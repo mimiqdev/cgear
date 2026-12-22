@@ -1,0 +1,839 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use mmq_contracts::adapter::{
+    ProviderAdapter, ProviderEvent, ProviderInterruptTurnInput, ProviderOpenSessionInput,
+    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
+    ProviderSteerTurnInput, ProviderTurnMessage,
+};
+use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
+use mmq_contracts::orchestration::{
+    Actor, ApprovalDecision, CreationSource, RuntimeRequestKind, ToolCallStatus,
+};
+use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
+use mmq_contracts::provider::{
+    ModelSelection, ProviderDriverKind, ProviderOptionSelection, ProviderOptionValue,
+    ProviderStatus, RuntimePolicyEnforcement,
+};
+use mmq_provider_codex::{
+    CODEX_DEFAULT_MODEL, CodexAdapterConfig, CodexProviderAdapter, MMQ_MCP_BEARER_TOKEN_ENV,
+    MMQ_MCP_URL_ENV, build_mcp_config_args, parse_version_output, probe_status,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_fake_codex(dir: &Path) -> (String, PathBuf) {
+    let args_log = dir.join("args.log");
+    let script_path = dir.join("fake-codex");
+    let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+
+args_log = os.environ.get("FAKE_CODEX_ARGS_LOG")
+if args_log:
+    with open(args_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(sys.argv[1:]) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active_turn_id = None
+pending_approval = None
+pending_question = None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    msg_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "id": msg_id,
+            "result": {
+                "userAgent": "mmq-studio/0.179.0 (Linux; x86_64)",
+                "codexHome": "/tmp/fake-codex-home",
+                "platformFamily": "unix",
+                "platformOs": "linux",
+            },
+        })
+    elif method == "initialized":
+        continue
+    elif method == "model/list":
+        send({
+            "id": msg_id,
+            "result": {
+                "data": [
+                    {
+                        "id": "gpt-6.3-astra",
+                        "model": "gpt-6.3-astra",
+                        "displayName": "GPT-6.3-Astra",
+                        "description": "Most capable model",
+                        "hidden": False,
+                        "isDefault": True,
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Fast"},
+                            {"reasoningEffort": "medium", "description": "Balanced"},
+                            {"reasoningEffort": "high", "description": "Deep"},
+                            {"reasoningEffort": "xhigh", "description": "Extra deep"},
+                            {"reasoningEffort": "max", "description": "Maximum"},
+                        ],
+                    },
+                    {
+                        "id": "hidden-model",
+                        "model": "hidden-model",
+                        "displayName": "Hidden",
+                        "hidden": True,
+                        "isDefault": False,
+                        "supportedReasoningEfforts": [],
+                    },
+                ],
+                "nextCursor": None,
+            },
+        })
+    elif method == "thread/start":
+        send({
+            "id": msg_id,
+            "result": {
+                "thread": {"id": "codex-thread-1"},
+                "approvalPolicy": params.get("approvalPolicy"),
+                "sandbox": params.get("sandbox"),
+            },
+        })
+    elif method == "thread/resume":
+        send({
+            "id": msg_id,
+            "result": {
+                "thread": {"id": params.get("threadId")},
+            },
+        })
+    elif method == "turn/start":
+        text = params["input"][0]["text"]
+        active_turn_id = "turn-1" if text != "interrupt-me" else "turn-interrupt"
+        send({
+            "id": msg_id,
+            "result": {
+                "turn": {"id": active_turn_id, "status": "inProgress"},
+            },
+        })
+        send({
+            "method": "turn/started",
+            "params": {
+                "threadId": params["threadId"],
+                "turn": {"id": active_turn_id, "status": "inProgress"},
+            },
+        })
+        if text == "stream-all":
+            send({
+                "method": "item/reasoning/summaryTextDelta",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "itemId": "rsn-1",
+                    "summaryIndex": 0,
+                    "delta": "Thinking carefully...",
+                },
+            })
+            send({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "itemId": "msg-1",
+                    "delta": "Hello ",
+                },
+            })
+            send({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "itemId": "msg-1",
+                    "delta": "world!",
+                },
+            })
+            send({
+                "method": "item/started",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "startedAtMs": 1,
+                    "item": {
+                        "id": "cmd-1",
+                        "type": "commandExecution",
+                        "command": "echo hi",
+                        "commandActions": [],
+                        "cwd": "/tmp",
+                        "status": "inProgress",
+                    },
+                },
+            })
+            send({
+                "method": "item/commandExecution/outputDelta",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "itemId": "cmd-1",
+                    "delta": "hi\n",
+                },
+            })
+            send({
+                "method": "item/completed",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "completedAtMs": 2,
+                    "item": {
+                        "id": "cmd-1",
+                        "type": "commandExecution",
+                        "command": "echo hi",
+                        "commandActions": [],
+                        "cwd": "/tmp",
+                        "status": "completed",
+                        "exitCode": 0,
+                        "aggregatedOutput": "hi\n",
+                    },
+                },
+            })
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turn": {"id": active_turn_id, "status": "completed"},
+                },
+            })
+        elif text == "needs-approval":
+            pending_approval = 9001
+            send({
+                "id": pending_approval,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "itemId": "cmd-approve",
+                    "command": "rm -rf /tmp/test-dir",
+                    "cwd": "/tmp",
+                    "reason": "Clean temp files",
+                    "startedAtMs": 1,
+                },
+            })
+        elif text == "needs-question":
+            pending_question = 9002
+            send({
+                "id": pending_question,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "itemId": "q-1",
+                    "isBlocking": True,
+                    "questions": [
+                        {
+                            "id": "color",
+                            "header": "Color",
+                            "question": "Pick a color",
+                            "options": [
+                                {"label": "Blue", "description": "Cool"},
+                                {"label": "Green", "description": "Fresh"},
+                            ],
+                        }
+                    ],
+                },
+            })
+        elif text == "interrupt-me":
+            send({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "itemId": "msg-int",
+                    "delta": "Working...",
+                },
+            })
+    elif method == "turn/steer":
+        send({"id": msg_id, "result": {"accepted": True}})
+        send({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": params["threadId"],
+                "turnId": params["expectedTurnId"],
+                "itemId": "msg-steer",
+                "delta": "Steered: " + params["input"][0]["text"],
+            },
+        })
+    elif method == "turn/interrupt":
+        send({"id": msg_id, "result": {}})
+        send({
+            "method": "turn/completed",
+            "params": {
+                "threadId": params["threadId"],
+                "turn": {"id": params["turnId"], "status": "interrupted"},
+            },
+        })
+    elif msg_id is not None and method is None:
+        result = msg.get("result") or {}
+        if msg_id == pending_approval:
+            pending_approval = None
+            send({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": "codex-thread-1",
+                    "turnId": active_turn_id,
+                    "itemId": "msg-after-approval",
+                    "delta": "decision=" + str(result.get("decision")),
+                },
+            })
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "codex-thread-1",
+                    "turn": {"id": active_turn_id, "status": "completed"},
+                },
+            })
+        elif msg_id == pending_question:
+            pending_question = None
+            ans = (result.get("answers") or {}).get("color", {}).get("answers", [])
+            send({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": "codex-thread-1",
+                    "turnId": active_turn_id,
+                    "itemId": "msg-after-question",
+                    "delta": "answer=" + ",".join(ans),
+                },
+            })
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "codex-thread-1",
+                    "turn": {"id": active_turn_id, "status": "completed"},
+                },
+            })
+"#;
+    fs::write(&script_path, script).expect("write fake codex");
+    let mut perms = fs::metadata(&script_path).expect("stat").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod");
+    (script_path.to_string_lossy().into_owned(), args_log)
+}
+
+fn test_adapter(binary: String, args_log: &Path) -> CodexProviderAdapter {
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_CODEX_ARGS_LOG".to_owned(),
+        args_log.to_string_lossy().into_owned(),
+    );
+    let config = CodexAdapterConfig::new(ProviderInstanceId::new("codex-test"))
+        .with_binary_path(binary)
+        .with_env(env)
+        .with_request_timeout(Duration::from_secs(5))
+        .with_initialize_timeout(Duration::from_secs(5))
+        .with_model_list_timeout(Duration::from_secs(5));
+    CodexProviderAdapter::new(config)
+}
+
+fn base_policy(mode: RuntimeMode) -> ProviderRuntimePolicy {
+    ProviderRuntimePolicy {
+        runtime_mode: mode,
+        interaction_mode: InteractionMode::Default,
+        cwd: Some("/tmp".to_owned()),
+        max_runtime_mode: None,
+        env: BTreeMap::new(),
+    }
+}
+
+fn turn_message(text: &str) -> ProviderTurnMessage {
+    ProviderTurnMessage {
+        text: text.to_owned(),
+        sender_thread_id: None,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+    }
+}
+
+async fn recv_event(rx: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> ProviderEvent {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for event")
+        .expect("event channel closed")
+}
+
+#[test]
+fn version_and_mcp_args_helpers() {
+    assert_eq!(parse_version_output("codex-cli 0.179.0\n", ""), Some("0.179.0".to_owned()));
+    assert_eq!(
+        parse_version_output("codex-cli 0.160.0-alpha.1", ""),
+        Some("0.160.0-alpha.1".to_owned())
+    );
+    assert_eq!(parse_version_output("other-tool 1.2.3", ""), None);
+
+    let mut env = BTreeMap::new();
+    assert!(build_mcp_config_args(&env).is_empty());
+    env.insert(MMQ_MCP_URL_ENV.to_owned(), "http://127.0.0.1:4321/mcp".to_owned());
+    assert!(build_mcp_config_args(&env).is_empty());
+    env.insert(MMQ_MCP_BEARER_TOKEN_ENV.to_owned(), "secret".to_owned());
+    let args = build_mcp_config_args(&env);
+    assert_eq!(
+        args,
+        vec![
+            "-c",
+            "mcp_servers.mmq.url=\"http://127.0.0.1:4321/mcp\"",
+            "-c",
+            "mcp_servers.mmq.bearer_token_env_var=MMQ_MCP_BEARER_TOKEN",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn probe_status_and_list_models() {
+    let tmp = TempDir::new("codex-models");
+    let (binary, args_log) = write_fake_codex(tmp.path());
+    let adapter = test_adapter(binary.clone(), &args_log);
+
+    assert_eq!(adapter.driver(), ProviderDriverKind::Codex);
+    assert_eq!(
+        adapter.capabilities().runtime_policy_enforcement,
+        RuntimePolicyEnforcement::Native
+    );
+    assert_eq!(probe_status(&binary, &BTreeMap::new()).await, ProviderStatus::Ready);
+
+    let models = adapter.list_models().await.expect("list_models");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, CODEX_DEFAULT_MODEL);
+    assert_eq!(models[1].id, "gpt-6.3-astra");
+    assert_eq!(models[1].label.as_deref(), Some("GPT-6.3-Astra"));
+    assert_eq!(models[1].is_default, Some(true));
+    let effort = models[1]
+        .options
+        .iter()
+        .find(|o| o.id == "reasoningEffort")
+        .expect("reasoningEffort option");
+    assert_eq!(
+        effort.values,
+        vec![
+            ProviderOptionValue::String("low".to_owned()),
+            ProviderOptionValue::String("medium".to_owned()),
+            ProviderOptionValue::String("high".to_owned()),
+            ProviderOptionValue::String("xhigh".to_owned()),
+            ProviderOptionValue::String("max".to_owned()),
+        ]
+    );
+    assert_eq!(
+        effort.default,
+        Some(ProviderOptionValue::String("medium".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
+    let tmp = TempDir::new("codex-stream");
+    let (binary, args_log) = write_fake_codex(tmp.path());
+    let adapter = test_adapter(binary, &args_log);
+
+    let mut policy = base_policy(RuntimeMode::Auto);
+    policy
+        .env
+        .insert(MMQ_MCP_URL_ENV.to_owned(), "http://127.0.0.1:9999/mcp".to_owned());
+    policy
+        .env
+        .insert(MMQ_MCP_BEARER_TOKEN_ENV.to_owned(), "tok-123".to_owned());
+
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let run_id = RunId::generate();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let native_thread_id = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: "gpt-6.3-astra".to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: policy.clone(),
+                native_thread_id: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open_session");
+    assert_eq!(native_thread_id, "codex-thread-1");
+
+    // Verify MCP override args were passed to codex app-server.
+    let logged = fs::read_to_string(&args_log).expect("read args log");
+    let spawned_args: Vec<String> = serde_json::from_str(logged.trim()).expect("parse args");
+    assert!(spawned_args.contains(&"app-server".to_owned()));
+    assert!(
+        spawned_args
+            .iter()
+            .any(|a| a == "mcp_servers.mmq.url=\"http://127.0.0.1:9999/mcp\"")
+    );
+    assert!(
+        spawned_args
+            .iter()
+            .any(|a| a == "mcp_servers.mmq.bearer_token_env_var=MMQ_MCP_BEARER_TOKEN")
+    );
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: "gpt-6.3-astra".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "reasoningEffort".to_owned(),
+                    value: ProviderOptionValue::String("high".to_owned()),
+                }],
+            },
+            runtime_policy: policy,
+            message: turn_message("stream-all"),
+        })
+        .await
+        .expect("start_turn");
+
+    let mut saw_started = false;
+    let mut reasoning = String::new();
+    let mut text = String::new();
+    let mut saw_tool_start = false;
+    let mut saw_tool_update = false;
+    let mut saw_tool_done = false;
+    let mut saw_settled = false;
+
+    while !saw_settled {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TurnStarted { native_turn_id, .. } => {
+                assert_eq!(native_turn_id.as_deref(), Some("turn-1"));
+                saw_started = true;
+            }
+            ProviderEvent::ReasoningDelta { delta, .. } => reasoning.push_str(&delta),
+            ProviderEvent::TextDelta { delta, .. } => text.push_str(&delta),
+            ProviderEvent::ToolCallStarted { tool_name, .. } => {
+                assert_eq!(tool_name, "commandExecution");
+                saw_tool_start = true;
+            }
+            ProviderEvent::ToolCallUpdated { status, .. } => {
+                assert_eq!(status, ToolCallStatus::InProgress);
+                saw_tool_update = true;
+            }
+            ProviderEvent::ToolCallCompleted {
+                status,
+                exit_code,
+                output,
+                ..
+            } => {
+                assert_eq!(status, ToolCallStatus::Completed);
+                assert_eq!(exit_code, Some(0));
+                assert_eq!(output, Some(Value::String("hi\n".to_owned())));
+                saw_tool_done = true;
+            }
+            ProviderEvent::TurnSettled { .. } => saw_settled = true,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    assert!(saw_started);
+    assert_eq!(reasoning, "Thinking carefully...");
+    assert_eq!(text, "Hello world!");
+    assert!(saw_tool_start && saw_tool_update && saw_tool_done);
+
+    adapter.close_session(&session_id).await.expect("close");
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        ProviderEvent::SessionClosed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn approval_question_steer_and_interrupt_round_trips() {
+    let tmp = TempDir::new("codex-control");
+    let (binary, args_log) = write_fake_codex(tmp.path());
+    let adapter = test_adapter(binary, &args_log);
+
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: base_policy(RuntimeMode::ApprovalRequired),
+                native_thread_id: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open_session");
+
+    // 1. Command approval round-trip
+    let run1 = RunId::generate();
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run1,
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::ApprovalRequired),
+            message: turn_message("needs-approval"),
+        })
+        .await
+        .expect("start approval turn");
+
+    let req_event = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::RuntimeRequestOpened {
+                request_id,
+                native_request_id,
+                kind,
+                prompt,
+                reason,
+                ..
+            } => {
+                assert_eq!(kind, RuntimeRequestKind::Command);
+                assert_eq!(native_request_id.as_deref(), Some("9001"));
+                assert!(prompt.unwrap_or_default().contains("rm -rf /tmp/test-dir"));
+                assert_eq!(reason.as_deref(), Some("Clean temp files"));
+                break request_id;
+            }
+            ProviderEvent::TurnStarted { .. } => continue,
+            other => panic!("unexpected event before approval: {other:?}"),
+        }
+    };
+
+    adapter
+        .respond_to_request(ProviderRespondRequestInput {
+            session_id: session_id.clone(),
+            request_id: req_event,
+            native_request_id: None,
+            decision: Some(ApprovalDecision::AcceptForSession),
+            feedback: None,
+            answers: None,
+        })
+        .await
+        .expect("respond approval");
+
+    let mut approval_text = String::new();
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TextDelta { delta, .. } => approval_text.push_str(&delta),
+            ProviderEvent::TurnSettled { .. } => break,
+            other => panic!("unexpected event after approval: {other:?}"),
+        }
+    }
+    assert_eq!(approval_text, "decision=acceptForSession");
+
+    // 2. Structured user input question round-trip
+    let run2 = RunId::generate();
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run2,
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::ApprovalRequired),
+            message: turn_message("needs-question"),
+        })
+        .await
+        .expect("start question turn");
+
+    let q_req_id = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::RuntimeRequestOpened {
+                request_id,
+                kind,
+                questions,
+                ..
+            } => {
+                assert_eq!(kind, RuntimeRequestKind::UserInput);
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0].id, "color");
+                break request_id;
+            }
+            ProviderEvent::TurnStarted { .. } => continue,
+            other => panic!("unexpected event before question: {other:?}"),
+        }
+    };
+
+    adapter
+        .respond_to_request(ProviderRespondRequestInput {
+            session_id: session_id.clone(),
+            request_id: q_req_id,
+            native_request_id: None,
+            decision: None,
+            feedback: None,
+            answers: Some(json!({ "color": "Green" })),
+        })
+        .await
+        .expect("respond question");
+
+    let mut answer_text = String::new();
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TextDelta { delta, .. } => answer_text.push_str(&delta),
+            ProviderEvent::TurnSettled { .. } => break,
+            other => panic!("unexpected event after question: {other:?}"),
+        }
+    }
+    assert_eq!(answer_text, "answer=Green");
+
+    // 3. Steer + Interrupt
+    let run3 = RunId::generate();
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run3.clone(),
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::FullAccess),
+            message: turn_message("interrupt-me"),
+        })
+        .await
+        .expect("start interrupt turn");
+
+    // Wait for TurnStarted so native_turn_id is bound.
+    loop {
+        if matches!(recv_event(&mut rx).await, ProviderEvent::TurnStarted { .. }) {
+            break;
+        }
+    }
+
+    adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run3.clone(),
+            message: turn_message("hurry"),
+        })
+        .await
+        .expect("steer_turn");
+
+    let mut saw_steer = false;
+    while !saw_steer {
+        if let ProviderEvent::TextDelta { delta, .. } = recv_event(&mut rx).await
+            && delta == "Steered: hurry"
+        {
+            saw_steer = true;
+        }
+    }
+
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: run3,
+        })
+        .await
+        .expect("interrupt_turn");
+
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TurnSettled {
+                summary,
+                native_turn_id,
+                ..
+            } => {
+                assert_eq!(summary.as_deref(), Some("Interrupted"));
+                assert_eq!(native_turn_id.as_deref(), Some("turn-interrupt"));
+                break;
+            }
+            ProviderEvent::TextDelta { .. } => continue,
+            other => panic!("unexpected event after interrupt: {other:?}"),
+        }
+    }
+
+    adapter.close_session(&session_id).await.expect("close");
+}
+
+#[tokio::test]
+#[ignore = "requires real codex CLI installed and authenticated on PATH"]
+async fn real_codex_probe_status_and_list_models() {
+    let adapter = CodexProviderAdapter::new(CodexAdapterConfig::new(ProviderInstanceId::new(
+        "codex-real",
+    )));
+    let status = adapter.probe_status().await;
+    assert_eq!(status, ProviderStatus::Ready);
+
+    let models = adapter.list_models().await.expect("list_models");
+    println!("real codex models ({}):", models.len());
+    for m in &models {
+        let efforts: Vec<String> = m
+            .options
+            .iter()
+            .find(|o| o.id == "reasoningEffort")
+            .map(|o| {
+                o.values
+                    .iter()
+                    .filter_map(|v| match v {
+                        ProviderOptionValue::String(s) => Some(s.clone()),
+                        ProviderOptionValue::Bool(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "  - {} ({}) default={:?} efforts={:?}",
+            m.id,
+            m.label.as_deref().unwrap_or(""),
+            m.is_default,
+            efforts
+        );
+    }
+    assert!(models.len() > 1, "expected real codex models beyond default");
+}
