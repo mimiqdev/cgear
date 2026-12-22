@@ -692,6 +692,17 @@ async fn execute_effect(
                     .ensure_session(thread_id, &run.provider_instance_id, open_input)
                     .await?;
 
+                // Re-check run status after async session startup so an interrupt
+                // arriving during open_session cannot be bypassed by start_turn.
+                let still_active = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    ProjectionStore::get_run(db.connection(), run_id)?
+                        .is_some_and(|current| !current.status.is_terminal())
+                };
+                if !still_active {
+                    return Ok::<(), anyhow::Error>(());
+                }
+
                 let start_input = ProviderStartTurnInput {
                     session_id,
                     thread_id: thread_id.clone(),

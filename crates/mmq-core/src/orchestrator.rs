@@ -1788,16 +1788,28 @@ fn build_command(
                 });
             }
             run.status = RunStatus::Cancelled;
-            run.completed_at = Some(now);
+            run.completed_at = Some(now.clone());
+            let mut events = vec![thread_event(
+                &thread_id,
+                OrchestrationEvent::RunUpdated { run },
+            )];
+            if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
+                && thread.active_run_id.as_ref() == Some(&run_id)
+            {
+                thread.active_run_id = None;
+                thread.status = ThreadStatus::Idle;
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+            }
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
                 aggregate_id: thread_id.to_string(),
                 command_type,
-                events: vec![thread_event(
-                    &thread_id,
-                    OrchestrationEvent::RunUpdated { run },
-                )],
+                events,
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))

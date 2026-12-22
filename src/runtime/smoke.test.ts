@@ -161,7 +161,7 @@ test("thread stream applies snapshot and streaming text deltas", () => {
     expect(item.streaming).toBe(true);
   }
 
-  // Duplicate delta seq ignored.
+  // Ephemeral text deltas share the latest persisted seq and must append.
   store.applyThreadMessage("t1", {
     type: "textDelta",
     seq: 7,
@@ -171,8 +171,18 @@ test("thread stream applies snapshot and streaming text deltas", () => {
     delta: "!",
     isReasoning: false,
   });
+  // Stale delta seq (< currentSeq) is still ignored.
+  store.applyThreadMessage("t1", {
+    type: "textDelta",
+    seq: 6,
+    threadId: "t1",
+    runId: "r1",
+    itemId: "i1",
+    delta: "stale",
+    isReasoning: false,
+  });
   if (store.activeThreadDetail()?.items[0]?.type === "assistant_message") {
-    expect((store.activeThreadDetail()?.items[0] as { text: string }).text).toBe("Hello");
+    expect((store.activeThreadDetail()?.items[0] as { text: string }).text).toBe("Hello!");
   }
 
   // Stale snapshot for this thread ignored.

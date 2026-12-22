@@ -17,12 +17,24 @@ pub const MAX_THREAD_REPLAY_GAP: u64 = 256;
 /// Live shell stream subscription that replays missed events (or falls back to an
 /// authoritative snapshot) before delivering live deltas with sequence deduplication.
 pub struct ShellSubscription {
+    db: Arc<Mutex<Database>>,
     initial: VecDeque<ShellStreamMessage>,
     live: broadcast::Receiver<ShellStreamMessage>,
     head_seq: u64,
 }
 
 impl ShellSubscription {
+    fn resync_snapshot(&mut self) -> Option<ShellStreamMessage> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        let snap = ProjectionStore::get_shell_snapshot(db.connection()).ok()?;
+        self.head_seq = snap.seq;
+        Some(ShellStreamMessage::Snapshot {
+            seq: snap.seq,
+            projects: snap.projects,
+            threads: snap.threads,
+        })
+    }
+
     pub async fn recv(&mut self) -> Option<ShellStreamMessage> {
         if let Some(msg) = self.initial.pop_front() {
             return Some(msg);
@@ -37,7 +49,11 @@ impl ShellSubscription {
                     self.head_seq = seq;
                     return Some(msg);
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(snap) = self.resync_snapshot() {
+                        return Some(snap);
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -57,7 +73,11 @@ impl ShellSubscription {
                     self.head_seq = seq;
                     return Some(msg);
                 }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    if let Some(snap) = self.resync_snapshot() {
+                        return Some(snap);
+                    }
+                }
                 Err(_) => return None,
             }
         }
@@ -67,6 +87,7 @@ impl ShellSubscription {
 /// Live thread stream subscription with snapshot-or-replay catch-up and ephemeral
 /// `TextDelta` forwarding.
 pub struct ThreadSubscription {
+    db: Arc<Mutex<Database>>,
     thread_id: ThreadId,
     initial: VecDeque<ThreadStreamMessage>,
     live: broadcast::Receiver<ThreadStreamMessage>,
@@ -76,6 +97,14 @@ pub struct ThreadSubscription {
 impl ThreadSubscription {
     pub fn thread_id(&self) -> &ThreadId {
         &self.thread_id
+    }
+
+    fn resync_snapshot(&mut self) -> Option<ThreadStreamMessage> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        let detail = ProjectionStore::get_thread_detail(db.connection(), &self.thread_id).ok()??;
+        let seq = detail.seq;
+        self.head_seq = seq;
+        Some(ThreadStreamMessage::Snapshot { seq, detail })
     }
 
     pub async fn recv(&mut self) -> Option<ThreadStreamMessage> {
@@ -90,7 +119,11 @@ impl ThreadSubscription {
                     }
                     return Some(msg);
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(snap) = self.resync_snapshot() {
+                        return Some(snap);
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -108,7 +141,11 @@ impl ThreadSubscription {
                     }
                     return Some(msg);
                 }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    if let Some(snap) = self.resync_snapshot() {
+                        return Some(snap);
+                    }
+                }
                 Err(_) => return None,
             }
         }
@@ -178,6 +215,7 @@ impl ShellStream {
         };
 
         Ok(ShellSubscription {
+            db: Arc::clone(&self.db),
             initial,
             live,
             head_seq,
@@ -240,6 +278,7 @@ impl ThreadStream {
         };
 
         Ok(Some(ThreadSubscription {
+            db: Arc::clone(&self.db),
             thread_id: thread_id.clone(),
             initial,
             live,

@@ -265,7 +265,12 @@ export class EnvironmentStore {
       return;
     }
 
-    if (msg.seq <= currentSeq) return;
+    // Ephemeral text/reasoning deltas share the latest persisted sequence and must flow when seq >= currentSeq.
+    if (msg.type === "textDelta") {
+      if (msg.seq < currentSeq) return;
+    } else if (msg.seq <= currentSeq) {
+      return;
+    }
 
     let detail = this.threadDetails.get(threadId);
     if (detail === undefined) {
