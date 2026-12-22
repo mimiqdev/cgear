@@ -2,9 +2,11 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import { narrowRuntimeMode } from "../contracts";
 import type {
+  AuthorizedSessionInfo,
   CheckpointRecord,
   CommandId,
   CommandReceipt,
+  CreateInviteResponse,
   EnvironmentId,
   FileContent,
   FileEntry,
@@ -17,6 +19,7 @@ import type {
   GitFilePatch,
   GitStatusSnapshot,
   HandoffId,
+  McpServerConfig,
   ModelSelection,
   OrchestrationCommand,
   PairingExchangeRequest,
@@ -28,9 +31,13 @@ import type {
   ProviderModelInfo,
   RunId,
   RuntimeMode,
+  ScheduledTaskRecord,
+  ServerSettings,
+  SessionId,
   TerminalCreateRequest,
   TerminalId,
   TerminalSessionInfo,
+  ThreadGoalAction,
   ThreadHandoffRecord,
   ThreadId,
   WorkspaceMode,
@@ -41,15 +48,24 @@ import {
   cancelThreadHandoff as cancelThreadHandoffHttp,
   checkoutVcsBranch as checkoutVcsBranchHttp,
   commitVcsChanges as commitVcsChangesHttp,
+  createMcpServer as createMcpServerHttp,
+  createPairingInvite as createPairingInviteHttp,
+  createScheduledTask as createScheduledTaskHttp,
   createTerminal as createTerminalHttp,
+  deleteMcpServer as deleteMcpServerHttp,
+  deleteScheduledTask as deleteScheduledTaskHttp,
   deleteTerminal as deleteTerminalHttp,
   discardVcsFile as discardVcsFileHttp,
   exchangePairingCode,
+  fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
   fetchFiles as fetchFilesHttp,
+  fetchMcpServers as fetchMcpServersHttp,
   fetchModels,
   fetchPeerLinks as fetchPeerLinksHttp,
   fetchProviders,
+  fetchScheduledTasks as fetchScheduledTasksHttp,
+  fetchServerSettings as fetchServerSettingsHttp,
   fetchTerminals as fetchTerminalsHttp,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
@@ -57,18 +73,30 @@ import {
   pairPeerLink as pairPeerLinkHttp,
   previewThreadHandoff as previewThreadHandoffHttp,
   readRemoteFile as readRemoteFileHttp,
+  refreshProviderDescriptor as refreshProviderDescriptorHttp,
+  revokeAuthorizedSession as revokeAuthorizedSessionHttp,
   revokePeerLink as revokePeerLinkHttp,
   rollbackCheckpoint as rollbackCheckpointHttp,
+  runScheduledTaskNow as runScheduledTaskNowHttp,
   searchRemoteFiles as searchRemoteFilesHttp,
   stageVcsFile as stageVcsFileHttp,
   startThreadHandoff as startThreadHandoffHttp,
   unstageVcsFile as unstageVcsFileHttp,
+  updateMcpServer as updateMcpServerHttp,
+  updateScheduledTask as updateScheduledTaskHttp,
+  updateServerSettings as updateServerSettingsHttp,
   writeRemoteFile as writeRemoteFileHttp,
+  type CreateInviteRequest,
   type DirectTarget,
   type HandoffPreviewRequest,
   type HandoffPreviewResponse,
+  type McpServerCreateRequest,
+  type McpServerUpdateRequest,
   type OkResponse,
   type PairPeerLinkRequest,
+  type RunScheduledTaskResponse,
+  type ScheduledTaskCreateRequest,
+  type ScheduledTaskUpdateRequest,
   type StartHandoffRequest,
 } from "./rpcClient";
 import {
@@ -554,6 +582,7 @@ export class ClientRegistry {
     const connection = environmentId === null ? undefined : this.connections.get(environmentId);
     if (connection !== undefined) {
       connection.store.setActiveThread(threadId);
+      if (threadId !== null) connection.store.markThreadRead(threadId);
       const threadChanged =
         previousEnvironmentId !== environmentId || previousThreadId !== threadId;
       if (threadId !== null && threadChanged) {
@@ -1089,7 +1118,198 @@ export class ClientRegistry {
     );
   }
 
+  // --- Phase 5 settings, MCP, scheduler, access, and provider refresh ------
+
+  async getServerSettings(environmentId: EnvironmentId): Promise<ServerSettings> {
+    const connection = this.requireConnection(environmentId);
+    return fetchServerSettingsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async saveServerSettings(
+    environmentId: EnvironmentId,
+    settings: ServerSettings,
+  ): Promise<ServerSettings> {
+    const connection = this.requireConnection(environmentId);
+    return updateServerSettingsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      settings,
+    );
+  }
+
+  async listMcpServers(environmentId: EnvironmentId): Promise<McpServerConfig[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchMcpServersHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async createMcpServer(
+    environmentId: EnvironmentId,
+    body: McpServerCreateRequest,
+  ): Promise<McpServerConfig> {
+    const connection = this.requireConnection(environmentId);
+    return createMcpServerHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      body,
+    );
+  }
+
+  async updateMcpServer(
+    environmentId: EnvironmentId,
+    id: string,
+    body: McpServerUpdateRequest,
+  ): Promise<McpServerConfig> {
+    const connection = this.requireConnection(environmentId);
+    return updateMcpServerHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+      body,
+    );
+  }
+
+  async deleteMcpServer(environmentId: EnvironmentId, id: string): Promise<{ ok: boolean }> {
+    const connection = this.requireConnection(environmentId);
+    return deleteMcpServerHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+    );
+  }
+
+  async listScheduledTasks(environmentId: EnvironmentId): Promise<ScheduledTaskRecord[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchScheduledTasksHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async createScheduledTask(
+    environmentId: EnvironmentId,
+    body: ScheduledTaskCreateRequest,
+  ): Promise<ScheduledTaskRecord> {
+    const connection = this.requireConnection(environmentId);
+    return createScheduledTaskHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      body,
+    );
+  }
+
+  async updateScheduledTask(
+    environmentId: EnvironmentId,
+    id: string,
+    body: ScheduledTaskUpdateRequest,
+  ): Promise<ScheduledTaskRecord> {
+    const connection = this.requireConnection(environmentId);
+    return updateScheduledTaskHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+      body,
+    );
+  }
+
+  async deleteScheduledTask(
+    environmentId: EnvironmentId,
+    id: string,
+  ): Promise<{ ok: boolean }> {
+    const connection = this.requireConnection(environmentId);
+    return deleteScheduledTaskHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+    );
+  }
+
+  async runScheduledTaskNow(
+    environmentId: EnvironmentId,
+    id: string,
+  ): Promise<RunScheduledTaskResponse> {
+    const connection = this.requireConnection(environmentId);
+    return runScheduledTaskNowHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+    );
+  }
+
+  async listAuthorizedSessions(environmentId: EnvironmentId): Promise<AuthorizedSessionInfo[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchAuthorizedSessionsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async revokeAuthorizedSession(
+    environmentId: EnvironmentId,
+    sessionId: SessionId,
+  ): Promise<{ ok: boolean }> {
+    const connection = this.requireConnection(environmentId);
+    return revokeAuthorizedSessionHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      sessionId,
+    );
+  }
+
+  async createPairingInvite(
+    environmentId: EnvironmentId,
+    body?: CreateInviteRequest,
+  ): Promise<CreateInviteResponse> {
+    const connection = this.requireConnection(environmentId);
+    return createPairingInviteHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      body,
+    );
+  }
+
+  async refreshProvider(
+    environmentId: EnvironmentId,
+    instanceId: ProviderInstanceId,
+  ): Promise<ProviderInstanceDescriptor> {
+    const connection = this.requireConnection(environmentId);
+    const descriptor = await refreshProviderDescriptorHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      instanceId,
+    );
+    connection.store.upsertProvider(descriptor);
+    return descriptor;
+  }
+
   // --- thread actions ------------------------------------------------------
+
+  async updateThreadGoal(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    action: ThreadGoalAction,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadGoalUpdate",
+      threadId,
+      action,
+    });
+  }
+
+  async compactThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    summary?: string,
+  ): Promise<CommandReceipt> {
+    const command: OrchestrationCommandInput = { type: "threadCompact", threadId };
+    if (summary !== undefined) command.summary = summary;
+    return this.dispatchCommand(environmentId, command);
+  }
 
   async renameThread(
     environmentId: EnvironmentId,
@@ -1167,6 +1387,10 @@ export class ClientRegistry {
 
   getConnection(environmentId: EnvironmentId): EnvironmentConnection | null {
     return this.connections.get(environmentId) ?? null;
+  }
+
+  isThreadUnread(environmentId: EnvironmentId, threadId: ThreadId): boolean {
+    return this.connections.get(environmentId)?.store.isThreadUnread(threadId) ?? false;
   }
 
   private requireConnection(environmentId: EnvironmentId): EnvironmentConnection {

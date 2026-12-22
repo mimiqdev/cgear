@@ -96,6 +96,10 @@ export class EnvironmentStore {
 
   readonly activeThreadId: Signal<ThreadId | null> = signal<ThreadId | null>(null);
   readonly activeThreadDetail: Accessor<ThreadDetail | null>;
+  /** Threads with background activity not yet seen, keyed by thread id. */
+  readonly unreadThreadIds: Signal<Record<ThreadId, boolean>> = signal<
+    Record<ThreadId, boolean>
+  >({});
 
   /** Remote peer links associated with this environment. */
   readonly peerLinks: Signal<PeerLinkRecord[]> = signal<PeerLinkRecord[]>([]);
@@ -154,6 +158,19 @@ export class EnvironmentStore {
     }));
   }
 
+  /** Replaces or appends a single provider descriptor and its model list. */
+  upsertProvider(provider: ProviderInstanceDescriptor): void {
+    batch(() => {
+      this.providers.update((providers) =>
+        upsertById(providers, provider, (entry) => entry.instanceId),
+      );
+      this.modelsByProvider.update((current) => ({
+        ...current,
+        [provider.instanceId]: [...(provider.models ?? [])],
+      }));
+    });
+  }
+
   getModels(providerInstanceId: ProviderInstanceId): ProviderModelInfo[] {
     return this.modelsByProvider()[providerInstanceId] ?? [];
   }
@@ -165,12 +182,13 @@ export class EnvironmentStore {
 
     if (msg.type === "snapshot") {
       if (msg.seq < currentSeq) return;
+      const present = new Set<ThreadId>(msg.threads.map((thread) => thread.id));
       batch(() => {
         this.projects.set([...msg.projects]);
         this.threads.set([...msg.threads]);
         this.shellSeq.set(msg.seq);
+        this.pruneUnreadThreads(present);
       });
-      const present = new Set<ThreadId>(msg.threads.map((thread) => thread.id));
       for (const threadId of [...this.threadDetails.keys()]) {
         if (!present.has(threadId)) {
           this.threadDetails.delete(threadId);
@@ -217,11 +235,13 @@ export class EnvironmentStore {
         });
         for (const threadId of removedThreadIds) {
           this.removeThreadFromCache(threadId);
+          this.markThreadRead(threadId);
         }
         return;
       }
 
-      case "threadUpserted":
+      case "threadUpserted": {
+        const previous = this.threads().find((thread) => thread.id === msg.thread.id);
         batch(() => {
           this.threads.update((threads) =>
             upsertById(threads, msg.thread, (thread) => thread.id),
@@ -229,7 +249,9 @@ export class EnvironmentStore {
           this.shellSeq.set(msg.seq);
         });
         this.updateCachedThreadShell(msg.thread);
+        this.noteIncomingThreadShell(previous, msg.thread);
         return;
+      }
 
       case "threadRemoved":
         batch(() => {
@@ -237,6 +259,7 @@ export class EnvironmentStore {
           this.shellSeq.set(msg.seq);
         });
         this.removeThreadFromCache(msg.threadId);
+        this.markThreadRead(msg.threadId);
         return;
 
       case "synchronized":
@@ -261,6 +284,52 @@ export class EnvironmentStore {
     if (this.activeThreadId() === thread.id) {
       this.detailsRevision.update((revision) => revision + 1);
     }
+  }
+
+  private noteIncomingThreadShell(previous: ThreadShell | undefined, next: ThreadShell): void {
+    if (next.id === this.activeThreadId()) return;
+    const wasBusy =
+      previous !== undefined &&
+      (previous.status === "running" || previous.status === "waiting_approval");
+    const nowSettled =
+      next.status === "idle" || next.status === "error" || next.status === "interrupted";
+    const settled = wasBusy && nowSettled;
+    const grew = next.itemCount > (previous?.itemCount ?? 0);
+    if (settled || grew) {
+      this.markThreadUnread(next.id);
+    }
+  }
+
+  private markThreadUnread(threadId: ThreadId): void {
+    const current = this.unreadThreadIds();
+    if (current[threadId] === true) return;
+    this.unreadThreadIds.set({ ...current, [threadId]: true });
+  }
+
+  private pruneUnreadThreads(present: ReadonlySet<ThreadId>): void {
+    const current = this.unreadThreadIds();
+    let changed = false;
+    const next: Record<ThreadId, boolean> = {};
+    for (const [threadId, value] of Object.entries(current)) {
+      if (value && present.has(threadId)) {
+        next[threadId] = true;
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) this.unreadThreadIds.set(next);
+  }
+
+  markThreadRead(threadId: ThreadId): void {
+    const current = this.unreadThreadIds();
+    if (!(threadId in current)) return;
+    const next = { ...current };
+    delete next[threadId];
+    this.unreadThreadIds.set(next);
+  }
+
+  isThreadUnread(threadId: ThreadId): boolean {
+    return this.unreadThreadIds()[threadId] === true;
   }
 
   // --- thread stream -------------------------------------------------------
@@ -585,6 +654,7 @@ export class EnvironmentStore {
       this.threads.set([]);
       this.shellSeq.set(0);
       this.activeThreadId.set(null);
+      this.unreadThreadIds.set({});
       this.peerLinks.set([]);
       this.peerThreadDetails.set({});
       this.terminalBuffers.set({});

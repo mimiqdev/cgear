@@ -1,8 +1,10 @@
 import { connect, type WebSocketConnection } from "websocket";
 
 import type {
+  AuthorizedSessionInfo,
   CheckpointRecord,
   CommandReceipt,
+  CreateInviteResponse,
   EnvironmentDescriptor,
   EnvironmentId,
   FileContent,
@@ -17,6 +19,9 @@ import type {
   GitStatusSnapshot,
   HandoffId,
   HandoffWorkspaceSummary,
+  IsoDateTime,
+  McpServerConfig,
+  McpTransport,
   OrchestrationCommand,
   PairingExchangeRequest,
   PairingExchangeResponse,
@@ -30,6 +35,9 @@ import type {
   RpcError,
   RunId,
   RuntimeMode,
+  ScheduledTaskRecord,
+  ServerSettings,
+  SessionId,
   ShellStreamMessage,
   TerminalCreateRequest,
   TerminalId,
@@ -451,6 +459,14 @@ function postJsonInit(token: string, body: unknown): RequestInit {
   };
 }
 
+function putJsonInit(token: string, body: unknown): RequestInit {
+  return {
+    method: "PUT",
+    headers: authJsonHeaders(token),
+    body: JSON.stringify(body),
+  };
+}
+
 export async function fetchVcsStatus(
   baseUrl: string,
   token: string,
@@ -762,6 +778,240 @@ export async function cancelThreadHandoff(
     postJsonInit(token, { handoffId }),
   );
   return expectRecord<ThreadHandoffRecord>(payload, "handoff cancel");
+}
+
+// --- Phase 5 settings, MCP servers, scheduled tasks, and access ------------
+
+export interface McpServerCreateRequest {
+  id?: string;
+  name: string;
+  transport: McpTransport;
+  enabled?: boolean;
+}
+
+export interface McpServerUpdateRequest {
+  name?: string;
+  transport?: McpTransport;
+  enabled?: boolean;
+}
+
+export interface ScheduledTaskCreateRequest {
+  id?: string;
+  name?: string;
+  prompt: string;
+  projectId?: ProjectId;
+  threadId?: ThreadId;
+  cronExpression?: string | null;
+  runAt?: IsoDateTime | null;
+  enabled?: boolean;
+}
+
+export interface ScheduledTaskUpdateRequest {
+  name?: string;
+  prompt?: string;
+  projectId?: ProjectId;
+  threadId?: ThreadId | null;
+  cronExpression?: string | null;
+  runAt?: IsoDateTime | null;
+  enabled?: boolean;
+}
+
+export interface CreateInviteRequest {
+  label?: string;
+  ttlSecs?: number;
+  maxRuntimeMode?: RuntimeMode;
+}
+
+export interface RunScheduledTaskResponse {
+  task: ScheduledTaskRecord;
+  threadId: ThreadId;
+  runId: RunId;
+}
+
+export async function fetchServerSettings(
+  baseUrl: string,
+  token: string,
+): Promise<ServerSettings> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/settings"),
+    getInit(token),
+  );
+  return expectRecord<ServerSettings>(payload, "server settings");
+}
+
+export async function updateServerSettings(
+  baseUrl: string,
+  token: string,
+  settings: ServerSettings,
+): Promise<ServerSettings> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/settings"),
+    putJsonInit(token, settings),
+  );
+  return expectRecord<ServerSettings>(payload, "server settings update");
+}
+
+export async function fetchMcpServers(
+  baseUrl: string,
+  token: string,
+): Promise<McpServerConfig[]> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/mcp-servers"),
+    getInit(token),
+  );
+  return expectArray<McpServerConfig>(payload, "MCP servers");
+}
+
+export async function createMcpServer(
+  baseUrl: string,
+  token: string,
+  body: McpServerCreateRequest,
+): Promise<McpServerConfig> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/mcp-servers"),
+    postJsonInit(token, body),
+  );
+  return expectRecord<McpServerConfig>(payload, "MCP server create");
+}
+
+export async function updateMcpServer(
+  baseUrl: string,
+  token: string,
+  id: string,
+  body: McpServerUpdateRequest,
+): Promise<McpServerConfig> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/mcp-servers/${encodeURIComponent(id)}`),
+    putJsonInit(token, body),
+  );
+  return expectRecord<McpServerConfig>(payload, "MCP server update");
+}
+
+export async function deleteMcpServer(
+  baseUrl: string,
+  token: string,
+  id: string,
+): Promise<{ ok: boolean }> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/mcp-servers/${encodeURIComponent(id)}`),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  return expectOk(payload, "MCP server delete");
+}
+
+export async function fetchScheduledTasks(
+  baseUrl: string,
+  token: string,
+): Promise<ScheduledTaskRecord[]> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/scheduled-tasks"),
+    getInit(token),
+  );
+  return expectArray<ScheduledTaskRecord>(payload, "scheduled tasks");
+}
+
+export async function createScheduledTask(
+  baseUrl: string,
+  token: string,
+  body: ScheduledTaskCreateRequest,
+): Promise<ScheduledTaskRecord> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/scheduled-tasks"),
+    postJsonInit(token, body),
+  );
+  return expectRecord<ScheduledTaskRecord>(payload, "scheduled task create");
+}
+
+export async function updateScheduledTask(
+  baseUrl: string,
+  token: string,
+  id: string,
+  body: ScheduledTaskUpdateRequest,
+): Promise<ScheduledTaskRecord> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/scheduled-tasks/${encodeURIComponent(id)}`),
+    putJsonInit(token, body),
+  );
+  return expectRecord<ScheduledTaskRecord>(payload, "scheduled task update");
+}
+
+export async function deleteScheduledTask(
+  baseUrl: string,
+  token: string,
+  id: string,
+): Promise<{ ok: boolean }> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/scheduled-tasks/${encodeURIComponent(id)}`),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  return expectOk(payload, "scheduled task delete");
+}
+
+export async function runScheduledTaskNow(
+  baseUrl: string,
+  token: string,
+  id: string,
+): Promise<RunScheduledTaskResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/scheduled-tasks/${encodeURIComponent(id)}/run`),
+    postJsonInit(token, {}),
+  );
+  const response = expectRecord<RunScheduledTaskResponse>(payload, "scheduled task run");
+  if (
+    !isRecord(response.task) ||
+    typeof response.threadId !== "string" ||
+    typeof response.runId !== "string"
+  ) {
+    throw new Error("Invalid scheduled task run response.");
+  }
+  return response;
+}
+
+export async function fetchAuthorizedSessions(
+  baseUrl: string,
+  token: string,
+): Promise<AuthorizedSessionInfo[]> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/sessions"),
+    getInit(token),
+  );
+  return expectArray<AuthorizedSessionInfo>(payload, "authorized sessions");
+}
+
+export async function revokeAuthorizedSession(
+  baseUrl: string,
+  token: string,
+  sessionId: SessionId,
+): Promise<{ ok: boolean }> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/sessions/${encodeURIComponent(sessionId)}`),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  return expectOk(payload, "session revoke");
+}
+
+export async function createPairingInvite(
+  baseUrl: string,
+  token: string,
+  body?: CreateInviteRequest,
+): Promise<CreateInviteResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/invites"),
+    postJsonInit(token, body ?? {}),
+  );
+  return expectRecord<CreateInviteResponse>(payload, "pairing invite");
+}
+
+export async function refreshProviderDescriptor(
+  baseUrl: string,
+  token: string,
+  instanceId: ProviderInstanceId,
+): Promise<ProviderInstanceDescriptor> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/providers/${encodeURIComponent(instanceId)}/refresh`),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<ProviderInstanceDescriptor>(payload, "provider refresh");
 }
 
 export function isEndpointUnavailableError(error: unknown): boolean {

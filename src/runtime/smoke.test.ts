@@ -2,7 +2,9 @@ import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 
 import type {
+  AuthorizedSessionInfo,
   CheckpointRecord,
+  CreateInviteResponse,
   EnvironmentDescriptor,
   FileContent,
   FileEntry,
@@ -12,15 +14,38 @@ import type {
   GitCommitResult,
   GitFilePatch,
   GitStatusSnapshot,
+  McpServerConfig,
   PeerLinkRecord,
   ProjectShell,
+  ProviderInstanceDescriptor,
+  ScheduledTaskRecord,
+  ServerSettings,
   TerminalSessionInfo,
   ThreadDetail,
   ThreadHandoffRecord,
   ThreadShell,
 } from "../contracts";
 import { EnvironmentStore, peerThreadKey } from "./environmentStore";
-import { checkoutVcsBranch, discardVcsFile, fetchVcsBranches } from "./rpcClient";
+import {
+  checkoutVcsBranch,
+  createMcpServer,
+  createPairingInvite,
+  createScheduledTask,
+  deleteMcpServer,
+  deleteScheduledTask,
+  discardVcsFile,
+  fetchAuthorizedSessions,
+  fetchMcpServers,
+  fetchScheduledTasks,
+  fetchServerSettings,
+  fetchVcsBranches,
+  refreshProviderDescriptor,
+  revokeAuthorizedSession,
+  runScheduledTaskNow,
+  updateMcpServer,
+  updateScheduledTask,
+  updateServerSettings,
+} from "./rpcClient";
 import { EnvironmentSupervisor, retryDelayMs, RETRY_MAX_DELAY_MS } from "./supervisor";
 import {
   clearDraftsForEnvironment,
@@ -89,6 +114,50 @@ function makeDetail(thread: ThreadShell): ThreadDetail {
     delegatedTasks: [],
     checkpoints: [],
     seq: 0,
+  };
+}
+
+function makeProviderDescriptor(
+  instanceId = "pi",
+  modelId = "default",
+): ProviderInstanceDescriptor {
+  return {
+    instanceId,
+    driver: "pi",
+    displayName: "Pi",
+    enabled: true,
+    status: { type: "ready" },
+    capabilities: {
+      sessions: {
+        supportsModelSwitchInSession: true,
+        supportsRuntimeModeSwitchInSession: true,
+        canResumeAfterRestart: true,
+      },
+      turns: {
+        supportsInterrupt: true,
+        supportsActiveSteering: true,
+        supportsQueuedMessages: true,
+        emitsTurnStarted: true,
+        emitsTurnCompleted: true,
+      },
+      streaming: {
+        streamsAssistantText: true,
+        streamsReasoning: true,
+        streamsToolOutput: true,
+      },
+      tools: {
+        emitsToolStarted: true,
+        emitsToolCompleted: true,
+        supportsMcpTools: true,
+      },
+      approvals: {
+        supportsCommandApproval: true,
+        supportsFileChangeApproval: true,
+        supportsStructuredQuestions: true,
+      },
+      runtimePolicyEnforcement: "native",
+    },
+    models: [{ id: modelId, label: modelId, isDefault: true }],
   };
 }
 
@@ -1217,6 +1286,749 @@ test("registry dispatches rename, pin, and fork commands", async () => {
     }
     expect(rejected).toBe(true);
     expect(registry.activeThreadId()).toBe(forked);
+
+    await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Phase 5 HTTP helpers target exact routes, methods, and payloads", async () => {
+  const requests: Array<{
+    url: string;
+    method: string;
+    auth: string | null;
+    body: unknown;
+  }> = [];
+  const settings: ServerSettings = {
+    defaultRuntimeMode: "auto",
+    defaultWorkspaceMode: "worktree",
+    autoTitleEnabled: true,
+    piBin: null,
+    codexBin: "/usr/bin/codex",
+    agyBin: null,
+    agyGeminiDir: null,
+    customInstructions: "Be concise.",
+  };
+  const stdioTransport = {
+    type: "stdio" as const,
+    command: "mcp-files",
+    args: ["--root", "."],
+    env: { TOKEN: "x" },
+  };
+  const httpTransport = {
+    type: "http" as const,
+    url: "http://127.0.0.1:9001/mcp",
+    headers: { Authorization: "Bearer x" },
+  };
+  const mcpServer: McpServerConfig = {
+    id: "mcp 1",
+    name: "Files",
+    transport: stdioTransport,
+    enabled: true,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const updatedMcp: McpServerConfig = {
+    ...mcpServer,
+    name: "Remote Files",
+    transport: httpTransport,
+    enabled: false,
+    updatedAt: "2026-01-02T00:00:00Z",
+  };
+  const task: ScheduledTaskRecord = {
+    id: "sched 1",
+    projectId: "p1",
+    threadId: null,
+    name: "Nightly",
+    cronExpression: "0 3 * * *",
+    runAt: null,
+    prompt: "Summarize the repository",
+    enabled: true,
+    lastRunAt: null,
+    nextRunAt: "2026-01-02T03:00:00Z",
+    lastError: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const session: AuthorizedSessionInfo = {
+    sessionId: "sess 1",
+    label: "Laptop",
+    scopes: ["orchestration:read", "access:write"],
+    maxRuntimeMode: "auto",
+    createdAt: "2026-01-01T00:00:00Z",
+    lastSeenAt: null,
+    revokedAt: null,
+  };
+  const invite: CreateInviteResponse = {
+    code: "ABCD-1234",
+    expiresAt: "2026-01-01T01:00:00Z",
+    label: "Guest",
+    maxRuntimeMode: "approval-required",
+  };
+  const provider = makeProviderDescriptor("pi 1", "pi-model");
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const rawBody = typeof init?.body === "string" ? init.body : "";
+    const body = rawBody === "" ? null : (JSON.parse(rawBody) as unknown);
+    requests.push({ url, method, auth: headers.Authorization ?? null, body });
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/settings")) return json(settings);
+    if (url.endsWith("/api/mcp-servers") && method === "GET") return json([mcpServer]);
+    if (url.endsWith("/api/mcp-servers") && method === "POST") return json(mcpServer);
+    if (url.endsWith("/api/mcp-servers/mcp%201") && method === "PUT") return json(updatedMcp);
+    if (url.endsWith("/api/mcp-servers/mcp%201") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/api/scheduled-tasks") && method === "GET") return json([task]);
+    if (url.endsWith("/api/scheduled-tasks") && method === "POST") return json(task);
+    if (url.endsWith("/api/scheduled-tasks/sched%201/run")) {
+      return json({ task, threadId: "t1", runId: "run-1" });
+    }
+    if (url.endsWith("/api/scheduled-tasks/sched%201") && method === "PUT") return json(task);
+    if (url.endsWith("/api/scheduled-tasks/sched%201") && method === "DELETE") {
+      return json({ ok: true });
+    }
+    if (url.endsWith("/api/sessions") && method === "GET") return json([session]);
+    if (url.endsWith("/api/sessions/sess%201") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/api/invites") && method === "POST") return json(invite);
+    if (url.endsWith("/api/providers/pi%201/refresh") && method === "POST") {
+      return json(provider);
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const base = "http://127.0.0.1:8080/";
+    const token = "tok-1";
+    const last = () => requests[requests.length - 1];
+
+    const fetchedSettings = await fetchServerSettings(base, token);
+    expect(fetchedSettings).toEqual(settings);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/settings",
+      method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const savedSettings = await updateServerSettings(base, token, settings);
+    expect(savedSettings).toEqual(settings);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/settings",
+      method: "PUT",
+      auth: "Bearer tok-1",
+      body: settings,
+    });
+
+    const mcpServers = await fetchMcpServers(base, token);
+    expect(mcpServers.length).toBe(1);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers",
+      method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const createMcpBody = { name: "Files", transport: stdioTransport, enabled: true };
+    const createdMcp = await createMcpServer(base, token, createMcpBody);
+    expect(createdMcp.id).toBe("mcp 1");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: createMcpBody,
+    });
+
+    const updateMcpBody = {
+      name: "Remote Files",
+      transport: httpTransport,
+      enabled: false,
+    };
+    const updated = await updateMcpServer(base, token, "mcp 1", updateMcpBody);
+    expect(updated.name).toBe("Remote Files");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers/mcp%201",
+      method: "PUT",
+      auth: "Bearer tok-1",
+      body: updateMcpBody,
+    });
+
+    const deletedMcp = await deleteMcpServer(base, token, "mcp 1");
+    expect(deletedMcp.ok).toBe(true);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers/mcp%201",
+      method: "DELETE",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const tasks = await fetchScheduledTasks(base, token);
+    expect(tasks.length).toBe(1);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks",
+      method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const createTaskBody = {
+      name: "Nightly",
+      prompt: "Summarize the repository",
+      projectId: "p1",
+      cronExpression: "0 3 * * *",
+    };
+    const createdTask = await createScheduledTask(base, token, createTaskBody);
+    expect(createdTask.id).toBe("sched 1");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: createTaskBody,
+    });
+
+    const updateTaskBody = { enabled: false, cronExpression: null };
+    const updatedTask = await updateScheduledTask(base, token, "sched 1", updateTaskBody);
+    expect(updatedTask.id).toBe("sched 1");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks/sched%201",
+      method: "PUT",
+      auth: "Bearer tok-1",
+      body: updateTaskBody,
+    });
+
+    const deletedTask = await deleteScheduledTask(base, token, "sched 1");
+    expect(deletedTask.ok).toBe(true);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks/sched%201",
+      method: "DELETE",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const run = await runScheduledTaskNow(base, token, "sched 1");
+    expect(run.threadId).toBe("t1");
+    expect(run.runId).toBe("run-1");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks/sched%201/run",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: {},
+    });
+
+    const sessions = await fetchAuthorizedSessions(base, token);
+    expect(sessions.length).toBe(1);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/sessions",
+      method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const revoked = await revokeAuthorizedSession(base, token, "sess 1");
+    expect(revoked.ok).toBe(true);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/sessions/sess%201",
+      method: "DELETE",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const defaultInvite = await createPairingInvite(base, token);
+    expect(defaultInvite.code).toBe("ABCD-1234");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/invites",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: {},
+    });
+
+    const inviteBody = { label: "Guest", ttlSecs: 3600, maxRuntimeMode: "auto" as const };
+    await createPairingInvite(base, token, inviteBody);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/invites",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: inviteBody,
+    });
+
+    const refreshed = await refreshProviderDescriptor(base, token, "pi 1");
+    expect(refreshed.models[0]?.id).toBe("pi-model");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/providers/pi%201/refresh",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: {},
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("registry exposes Phase 5 settings, MCP, scheduler, session, invite, and provider refresh APIs", async () => {
+  await Storage.clear();
+  const requests: Array<{
+    url: string;
+    method: string;
+    auth: string | null;
+    body: unknown;
+  }> = [];
+  const settings: ServerSettings = {
+    defaultRuntimeMode: "full-access",
+    defaultWorkspaceMode: "shared",
+    autoTitleEnabled: false,
+    piBin: "/usr/bin/pi",
+    codexBin: null,
+    agyBin: null,
+    agyGeminiDir: null,
+    customInstructions: null,
+  };
+  const mcpServer: McpServerConfig = {
+    id: "mcp-1",
+    name: "Files",
+    transport: { type: "stdio", command: "mcp-files", args: [], env: {} },
+    enabled: true,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const task: ScheduledTaskRecord = {
+    id: "sched-1",
+    projectId: "p1",
+    threadId: null,
+    name: "Nightly",
+    cronExpression: "0 3 * * *",
+    runAt: null,
+    prompt: "Summarize",
+    enabled: true,
+    lastRunAt: null,
+    nextRunAt: "2026-01-02T03:00:00Z",
+    lastError: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const session: AuthorizedSessionInfo = {
+    sessionId: "sess-1",
+    label: "Laptop",
+    scopes: ["orchestration:read"],
+    maxRuntimeMode: "full-access",
+    createdAt: "2026-01-01T00:00:00Z",
+    lastSeenAt: null,
+    revokedAt: null,
+  };
+  const invite: CreateInviteResponse = {
+    code: "INV-1",
+    expiresAt: "2026-01-01T01:00:00Z",
+    label: null,
+    maxRuntimeMode: "approval-required",
+  };
+  const provider = makeProviderDescriptor("pi", "pi-refreshed");
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const rawBody = typeof init?.body === "string" ? init.body : "";
+    const body = rawBody === "" ? null : (JSON.parse(rawBody) as unknown);
+    requests.push({ url, method, auth: headers.Authorization ?? null, body });
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        environment: envDescriptor,
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/settings")) return json(settings);
+    if (url.endsWith("/api/mcp-servers") && method === "GET") return json([mcpServer]);
+    if (url.endsWith("/api/mcp-servers") && method === "POST") return json(mcpServer);
+    if (url.endsWith("/api/mcp-servers/mcp-1") && method === "PUT") return json(mcpServer);
+    if (url.endsWith("/api/mcp-servers/mcp-1") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/api/scheduled-tasks") && method === "GET") return json([task]);
+    if (url.endsWith("/api/scheduled-tasks") && method === "POST") return json(task);
+    if (url.endsWith("/api/scheduled-tasks/sched-1/run")) {
+      return json({ task, threadId: "t1", runId: "run-1" });
+    }
+    if (url.endsWith("/api/scheduled-tasks/sched-1") && method === "PUT") return json(task);
+    if (url.endsWith("/api/scheduled-tasks/sched-1") && method === "DELETE") {
+      return json({ ok: true });
+    }
+    if (url.endsWith("/api/sessions") && method === "GET") return json([session]);
+    if (url.endsWith("/api/sessions/sess-1") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/api/invites") && method === "POST") return json(invite);
+    if (url.endsWith("/api/providers/pi/refresh") && method === "POST") return json(provider);
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+    const last = () => requests[requests.length - 1];
+
+    expect(await registry.getServerSettings("env-1")).toEqual(settings);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/settings",
+      method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    await registry.saveServerSettings("env-1", settings);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/settings",
+      method: "PUT",
+      auth: "Bearer tok-1",
+      body: settings,
+    });
+
+    expect((await registry.listMcpServers("env-1")).length).toBe(1);
+    const createMcpBody = {
+      name: "Files",
+      transport: { type: "stdio" as const, command: "mcp-files", args: [], env: {} },
+    };
+    await registry.createMcpServer("env-1", createMcpBody);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: createMcpBody,
+    });
+    await registry.updateMcpServer("env-1", "mcp-1", { enabled: false });
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers/mcp-1",
+      method: "PUT",
+      auth: "Bearer tok-1",
+      body: { enabled: false },
+    });
+    expect((await registry.deleteMcpServer("env-1", "mcp-1")).ok).toBe(true);
+    expect(last().method).toBe("DELETE");
+
+    expect((await registry.listScheduledTasks("env-1")).length).toBe(1);
+    const createTaskBody = { name: "Nightly", prompt: "Summarize", projectId: "p1" };
+    await registry.createScheduledTask("env-1", createTaskBody);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: createTaskBody,
+    });
+    await registry.updateScheduledTask("env-1", "sched-1", { enabled: false });
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks/sched-1",
+      method: "PUT",
+      auth: "Bearer tok-1",
+      body: { enabled: false },
+    });
+    expect((await registry.deleteScheduledTask("env-1", "sched-1")).ok).toBe(true);
+    const run = await registry.runScheduledTaskNow("env-1", "sched-1");
+    expect(run.threadId).toBe("t1");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/scheduled-tasks/sched-1/run",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: {},
+    });
+
+    expect((await registry.listAuthorizedSessions("env-1")).length).toBe(1);
+    expect((await registry.revokeAuthorizedSession("env-1", "sess-1")).ok).toBe(true);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/sessions/sess-1",
+      method: "DELETE",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const inviteResult = await registry.createPairingInvite("env-1", {
+      label: "Guest",
+      maxRuntimeMode: "auto",
+    });
+    expect(inviteResult.code).toBe("INV-1");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/invites",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: { label: "Guest", maxRuntimeMode: "auto" },
+    });
+
+    const refreshed = await registry.refreshProvider("env-1", "pi");
+    expect(refreshed.instanceId).toBe("pi");
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/providers/pi/refresh",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: {},
+    });
+    const store = registry.getStore("env-1");
+    expect(store?.providers().map((entry) => entry.instanceId)).toEqual(["pi"]);
+    expect(store?.modelsByProvider()["pi"]?.[0]?.id).toBe("pi-refreshed");
+
+    await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("registry dispatches thread goal updates and compaction", async () => {
+  await Storage.clear();
+  const dispatchBodies: Array<Record<string, unknown>> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const rawBody = typeof init?.body === "string" ? init.body : "";
+    const body = rawBody === "" ? null : (JSON.parse(rawBody) as Record<string, unknown>);
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        environment: envDescriptor,
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/rpc/dispatch")) {
+      const command = body as { commandId: string; type: string };
+      dispatchBodies.push(command);
+      return json({
+        commandId: command.commandId,
+        aggregateKind: "thread",
+        aggregateId: "t1",
+        commandType: command.type,
+        acceptedAt: "2026-01-01T00:00:00Z",
+        resultSequence: 1,
+        status: "accepted",
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+
+    const goalReceipt = await registry.updateThreadGoal("env-1", "t1", {
+      type: "set",
+      objective: "Ship Phase 5",
+    });
+    expect(goalReceipt.status).toBe("accepted");
+    expect(dispatchBodies[0]).toMatchObject({
+      type: "threadGoalUpdate",
+      threadId: "t1",
+      action: { type: "set", objective: "Ship Phase 5" },
+    });
+    expect(typeof dispatchBodies[0]?.commandId).toBe("string");
+
+    await registry.updateThreadGoal("env-1", "t1", { type: "pause" });
+    expect(dispatchBodies[1]).toMatchObject({
+      type: "threadGoalUpdate",
+      threadId: "t1",
+      action: { type: "pause" },
+    });
+
+    const compactReceipt = await registry.compactThread("env-1", "t1", "Short summary");
+    expect(compactReceipt.status).toBe("accepted");
+    expect(dispatchBodies[2]).toMatchObject({
+      type: "threadCompact",
+      threadId: "t1",
+      summary: "Short summary",
+    });
+
+    await registry.compactThread("env-1", "t1");
+    expect(dispatchBodies[3]).toMatchObject({
+      type: "threadCompact",
+      threadId: "t1",
+    });
+    expect(dispatchBodies[3]?.summary).toBeUndefined();
+
+    await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("background thread activity marks unread and selection clears it", async () => {
+  const store = new EnvironmentStore("env-1");
+  const active = { ...makeThread("t1"), status: "running" as const, itemCount: 1 };
+  const running = { ...makeThread("t2"), status: "running" as const, itemCount: 1 };
+  const waiting = { ...makeThread("t3"), status: "waiting_approval" as const, itemCount: 2 };
+  const waiting2 = { ...makeThread("t4"), status: "waiting_approval" as const, itemCount: 2 };
+  const idle = { ...makeThread("t5"), status: "idle" as const, itemCount: 1 };
+  store.applyShellMessage({
+    type: "snapshot",
+    seq: 1,
+    projects: [project],
+    threads: [active, running, waiting, waiting2, idle],
+  });
+  store.setActiveThread("t1");
+
+  // Running -> idle for a background thread marks it unread.
+  store.applyShellMessage({
+    type: "threadUpserted",
+    seq: 2,
+    thread: { ...running, status: "idle" },
+  });
+  expect(store.isThreadUnread("t2")).toBe(true);
+  expect(store.unreadThreadIds()["t2"]).toBe(true);
+
+  // Waiting approval -> error and interrupted both mark unread.
+  store.applyShellMessage({
+    type: "threadUpserted",
+    seq: 3,
+    thread: { ...waiting, status: "error" },
+  });
+  expect(store.isThreadUnread("t3")).toBe(true);
+  store.applyShellMessage({
+    type: "threadUpserted",
+    seq: 4,
+    thread: { ...waiting2, status: "interrupted" },
+  });
+  expect(store.isThreadUnread("t4")).toBe(true);
+
+  // The active thread never becomes unread, even when it settles or grows.
+  store.applyShellMessage({
+    type: "threadUpserted",
+    seq: 5,
+    thread: { ...active, status: "idle", itemCount: 3 },
+  });
+  expect(store.isThreadUnread("t1")).toBe(false);
+
+  // Increasing itemCount on a background thread marks unread.
+  store.applyShellMessage({
+    type: "threadUpserted",
+    seq: 6,
+    thread: { ...idle, itemCount: 2 },
+  });
+  expect(store.isThreadUnread("t5")).toBe(true);
+
+  store.markThreadRead("t2");
+  expect(store.isThreadUnread("t2")).toBe(false);
+  store.markThreadRead("t2");
+
+  // Removing a thread clears its unread flag.
+  store.applyShellMessage({ type: "threadRemoved", seq: 7, threadId: "t3" });
+  expect(store.isThreadUnread("t3")).toBe(false);
+
+  store.reset();
+  expect(store.isThreadUnread("t4")).toBe(false);
+  expect(store.unreadThreadIds()).toEqual({});
+
+  // Registry selection clears unread flags via selectThread and
+  // selectEnvironmentProjectThread.
+  await Storage.clear();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        environment: envDescriptor,
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+    const registryStore = registry.getStore("env-1");
+    if (registryStore === null) throw new Error("missing store");
+    registryStore.applyShellMessage({
+      type: "snapshot",
+      seq: 1,
+      projects: [project],
+      threads: [
+        { ...makeThread("r1"), status: "running", itemCount: 1 },
+        { ...makeThread("r2"), status: "running", itemCount: 1 },
+      ],
+    });
+    registry.selectEnvironmentProjectThread("env-1", "p1", "r1");
+    registryStore.applyShellMessage({
+      type: "threadUpserted",
+      seq: 2,
+      thread: { ...makeThread("r2"), status: "idle", itemCount: 1 },
+    });
+    expect(registry.isThreadUnread("env-1", "r2")).toBe(true);
+    expect(registry.isThreadUnread("missing-env", "r2")).toBe(false);
+
+    registry.selectThread("r2");
+    expect(registry.activeThreadId()).toBe("r2");
+    expect(registry.isThreadUnread("env-1", "r2")).toBe(false);
+
+    registry.selectThread("r1");
+    registryStore.applyShellMessage({
+      type: "threadUpserted",
+      seq: 3,
+      thread: { ...makeThread("r2"), status: "idle", itemCount: 2 },
+    });
+    expect(registry.isThreadUnread("env-1", "r2")).toBe(true);
+    registry.selectEnvironmentProjectThread("env-1", "p1", "r2");
+    expect(registry.activeThreadId()).toBe("r2");
+    expect(registry.isThreadUnread("env-1", "r2")).toBe(false);
 
     await registry.forgetEnvironment("env-1");
   } finally {
