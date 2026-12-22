@@ -1,0 +1,897 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use mmq_contracts::{
+    Actor, AggregateKind, CreationSource, EffectLane, IsoDateTime, OrchestrationCommand,
+    OrchestrationEvent, OutboxEffect, ProviderAdapter, ProviderEvent, ProviderInstanceDescriptor,
+    ProviderInstanceId, ProviderInterruptTurnInput, ProviderOpenSessionInput,
+    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
+    ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage, RequestStatus, RunId, RunStatus,
+    SessionId, ThreadId, ThreadStatus,
+};
+use rusqlite::params;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, warn};
+use uuid::Uuid;
+
+use crate::event_sink::{InternalWrite, PendingEvent};
+use crate::orchestrator::{Orchestrator, delegated_completion_text};
+use crate::projection::{ProjectionStore, ProviderSessionRecord, StoredOutboxEffect};
+
+const WORKER_IDLE_FALLBACK_POLL: Duration = Duration::from_millis(250);
+
+/// Environment variables injected into a provider session/turn for MCP access
+/// (e.g., per-run loopback URL + bearer token provided by M3).
+#[derive(Debug, Clone, Default)]
+pub struct McpEnvInjection {
+    pub env: BTreeMap<String, String>,
+}
+
+/// Optional factory hook registered by M3 so `mmq-core` can inject per-run MCP
+/// credentials into provider sessions without depending on `mmq-server`.
+#[async_trait]
+pub trait McpSessionFactory: Send + Sync {
+    async fn prepare_run(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<McpEnvInjection>;
+
+    async fn revoke_run(&self, run_id: &RunId) {
+        let _ = run_id;
+    }
+}
+
+#[derive(Clone)]
+pub struct RegisteredProvider {
+    pub adapter: Arc<dyn ProviderAdapter>,
+    pub display_name: String,
+    pub enabled: bool,
+}
+
+/// Registry of active `ProviderAdapter` instances and an optional `McpSessionFactory`.
+#[derive(Clone, Default)]
+pub struct ProviderRegistry {
+    providers: Arc<RwLock<HashMap<ProviderInstanceId, RegisteredProvider>>>,
+    mcp_factory: Arc<RwLock<Option<Arc<dyn McpSessionFactory>>>>,
+}
+
+impl ProviderRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &self,
+        adapter: Arc<dyn ProviderAdapter>,
+        display_name: impl Into<String>,
+        enabled: bool,
+    ) {
+        let id = adapter.instance_id().clone();
+        let mut map = self.providers.write().expect("providers lock poisoned");
+        map.insert(
+            id,
+            RegisteredProvider {
+                adapter,
+                display_name: display_name.into(),
+                enabled,
+            },
+        );
+    }
+
+    pub fn get(&self, instance_id: &ProviderInstanceId) -> Option<RegisteredProvider> {
+        let map = self.providers.read().expect("providers lock poisoned");
+        map.get(instance_id).cloned()
+    }
+
+    pub async fn list_descriptors(&self) -> Vec<ProviderInstanceDescriptor> {
+        let entries: Vec<RegisteredProvider> = {
+            let map = self.providers.read().expect("providers lock poisoned");
+            map.values().cloned().collect()
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (status, models) = if !entry.enabled {
+                (
+                    ProviderStatus::Unavailable {
+                        reason: "disabled".to_owned(),
+                    },
+                    Vec::new(),
+                )
+            } else {
+                match entry.adapter.list_models().await {
+                    Ok(models) => (ProviderStatus::Ready, models),
+                    Err(err) => (
+                        ProviderStatus::Error {
+                            message: err.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            };
+            out.push(ProviderInstanceDescriptor {
+                instance_id: entry.adapter.instance_id().clone(),
+                driver: entry.adapter.driver(),
+                display_name: entry.display_name,
+                enabled: entry.enabled,
+                status,
+                capabilities: entry.adapter.capabilities(),
+                models,
+            });
+        }
+        out
+    }
+
+    pub fn set_mcp_session_factory(&self, factory: Arc<dyn McpSessionFactory>) {
+        let mut slot = self.mcp_factory.write().expect("mcp_factory lock poisoned");
+        *slot = Some(factory);
+    }
+
+    pub fn mcp_session_factory(&self) -> Option<Arc<dyn McpSessionFactory>> {
+        let slot = self.mcp_factory.read().expect("mcp_factory lock poisoned");
+        slot.clone()
+    }
+}
+
+struct ActiveSession {
+    session_id: SessionId,
+    provider_instance_id: ProviderInstanceId,
+    adapter: Arc<dyn ProviderAdapter>,
+    ingestor: JoinHandle<()>,
+}
+
+/// Manages active provider sessions per thread and spawns `ProviderEventIngestor`
+/// tasks that stream normalized `ProviderEvent`s back into `Orchestrator`.
+#[derive(Clone)]
+pub struct ProviderSessionManager {
+    registry: ProviderRegistry,
+    orchestrator: Orchestrator,
+    sessions: Arc<AsyncMutex<HashMap<ThreadId, ActiveSession>>>,
+}
+
+impl ProviderSessionManager {
+    pub fn new(registry: ProviderRegistry, orchestrator: Orchestrator) -> Self {
+        Self {
+            registry,
+            orchestrator,
+            sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn get_active(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Option<(SessionId, Arc<dyn ProviderAdapter>)> {
+        let map = self.sessions.lock().await;
+        map.get(thread_id)
+            .map(|s| (s.session_id.clone(), Arc::clone(&s.adapter)))
+    }
+
+    pub async fn ensure_session(
+        &self,
+        thread_id: &ThreadId,
+        provider_instance_id: &ProviderInstanceId,
+        input: ProviderOpenSessionInput,
+    ) -> Result<(SessionId, Arc<dyn ProviderAdapter>)> {
+        let mut map = self.sessions.lock().await;
+        if let Some(existing) = map.get(thread_id)
+            && &existing.provider_instance_id == provider_instance_id
+        {
+            return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
+        }
+
+        if let Some(stale) = map.remove(thread_id) {
+            let _ = stale.adapter.close_session(&stale.session_id).await;
+            stale.ingestor.abort();
+            mark_session_stopped(&self.orchestrator, &stale.session_id);
+        }
+
+        let registered = self
+            .registry
+            .get(provider_instance_id)
+            .ok_or_else(|| anyhow::anyhow!("provider instance {provider_instance_id} not registered"))?;
+        if !registered.enabled {
+            anyhow::bail!("provider instance {provider_instance_id} is disabled");
+        }
+
+        let adapter = registered.adapter;
+        let session_id = input.session_id.clone();
+        let runtime_mode = input.runtime_policy.runtime_mode;
+        let interaction_mode = input.runtime_policy.interaction_mode;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let native_thread_id = adapter.open_session(input, tx).await?;
+
+        let now = IsoDateTime::now();
+        {
+            let mut db = self
+                .orchestrator
+                .db()
+                .lock()
+                .expect("database mutex poisoned");
+            db.transaction(|tx| -> Result<()> {
+                ProjectionStore::upsert_provider_session(
+                    tx,
+                    &ProviderSessionRecord {
+                        session_id: session_id.clone(),
+                        thread_id: thread_id.clone(),
+                        provider_instance_id: provider_instance_id.clone(),
+                        driver: adapter.driver(),
+                        native_thread_id: Some(native_thread_id),
+                        status: "ready".to_owned(),
+                        runtime_mode,
+                        interaction_mode,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        closed_at: None,
+                    },
+                )
+            })?;
+        }
+
+        let ingestor = ProviderEventIngestor::spawn(
+            self.orchestrator.clone(),
+            self.registry.clone(),
+            Arc::clone(&self.sessions),
+            thread_id.clone(),
+            session_id.clone(),
+            rx,
+        );
+
+        map.insert(
+            thread_id.clone(),
+            ActiveSession {
+                session_id: session_id.clone(),
+                provider_instance_id: provider_instance_id.clone(),
+                adapter: Arc::clone(&adapter),
+                ingestor,
+            },
+        );
+
+        Ok((session_id, adapter))
+    }
+
+    pub async fn close_session(&self, thread_id: &ThreadId, session_id: &SessionId) -> Result<()> {
+        let removed = {
+            let mut map = self.sessions.lock().await;
+            match map.get(thread_id) {
+                Some(s) if &s.session_id == session_id => map.remove(thread_id),
+                _ => None,
+            }
+        };
+        if let Some(active) = removed {
+            let _ = active.adapter.close_session(&active.session_id).await;
+            active.ingestor.abort();
+        }
+        mark_session_stopped(&self.orchestrator, session_id);
+        Ok(())
+    }
+
+    pub async fn shutdown_all(&self) {
+        let entries: Vec<ActiveSession> = {
+            let mut map = self.sessions.lock().await;
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for active in entries {
+            let _ = active.adapter.close_session(&active.session_id).await;
+            active.ingestor.abort();
+            mark_session_stopped(&self.orchestrator, &active.session_id);
+        }
+    }
+}
+
+fn mark_session_stopped(orchestrator: &Orchestrator, session_id: &SessionId) {
+    let now = IsoDateTime::now();
+    let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+    let _ = db.connection_mut().execute(
+        "UPDATE provider_sessions SET status = 'stopped', closed_at = ?1, updated_at = ?1 WHERE session_id = ?2",
+        params![now.as_str(), session_id.as_str()],
+    );
+}
+
+/// Background task forwarding normalized `ProviderEvent`s from one provider session
+/// into `Orchestrator`.
+pub struct ProviderEventIngestor;
+
+impl ProviderEventIngestor {
+    fn spawn(
+        orchestrator: Orchestrator,
+        registry: ProviderRegistry,
+        sessions: Arc<AsyncMutex<HashMap<ThreadId, ActiveSession>>>,
+        thread_id: ThreadId,
+        session_id: SessionId,
+        mut rx: mpsc::UnboundedReceiver<ProviderEvent>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let run_to_revoke = match &event {
+                    ProviderEvent::TurnSettled { run_id, .. }
+                    | ProviderEvent::TurnFailed { run_id, .. } => Some(run_id.clone()),
+                    _ => None,
+                };
+                let is_closed = matches!(&event, ProviderEvent::SessionClosed { .. });
+
+                if let Err(err) = orchestrator.ingest_provider_event(event).await {
+                    error!(
+                        thread_id = %thread_id,
+                        session_id = %session_id,
+                        error = %err,
+                        "failed to ingest provider event"
+                    );
+                }
+
+                if let Some(run_id) = run_to_revoke
+                    && let Some(factory) = registry.mcp_session_factory()
+                {
+                    factory.revoke_run(&run_id).await;
+                }
+
+                if is_closed {
+                    let mut map = sessions.lock().await;
+                    if let Some(active) = map.get(&thread_id)
+                        && active.session_id == session_id
+                    {
+                        map.remove(&thread_id);
+                    }
+                    break;
+                }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoverySummary {
+    pub interrupted_runs: usize,
+    pub interrupted_threads: usize,
+    pub cancelled_requests: usize,
+    pub interrupted_tasks: usize,
+    pub settled_effects: usize,
+    pub stopped_sessions: usize,
+}
+
+/// Startup recovery service: marks runs, tasks, requests, sessions, and unsettled
+/// outbox rows left over from a prior process as interrupted without auto-replaying them.
+pub struct ProviderRuntimeRecoveryService;
+
+impl ProviderRuntimeRecoveryService {
+    pub fn recover_on_startup(orchestrator: &Orchestrator) -> Result<RecoverySummary> {
+        let now = IsoDateTime::now();
+        let reason = "interrupted by server restart".to_owned();
+        let mut summary = RecoverySummary::default();
+
+        orchestrator.event_sink().write_internal_with(|tx| {
+            let mut events = Vec::new();
+
+            // 1. Mark any queued/running runs as interrupted.
+            let active_runs = ProjectionStore::list_active_runs(tx)?;
+            for mut run in active_runs {
+                run.status = RunStatus::Interrupted;
+                run.completed_at = Some(now.clone());
+                run.error = Some(reason.clone());
+                events.push(PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: run.thread_id.to_string(),
+                    event: OrchestrationEvent::RunUpdated { run },
+                });
+                summary.interrupted_runs += 1;
+            }
+
+            // 2. Mark threads that were running/waiting_approval or holding active_run_id.
+            let threads = ProjectionStore::list_threads(tx, true)?;
+            for mut thread in threads {
+                let pending_reqs = ProjectionStore::list_pending_requests(tx, &thread.id)?;
+                for mut req in pending_reqs {
+                    req.status = RequestStatus::Cancelled;
+                    req.resolved_at = Some(now.clone());
+                    events.push(PendingEvent {
+                        aggregate_kind: AggregateKind::Thread,
+                        stream_id: thread.id.to_string(),
+                        event: OrchestrationEvent::RuntimeRequestUpdated { request: req },
+                    });
+                    summary.cancelled_requests += 1;
+                }
+
+                let tasks = ProjectionStore::list_delegated_tasks(tx, &thread.id)?;
+                for mut task in tasks {
+                    if task.status.is_active() {
+                        task.status = RunStatus::Interrupted;
+                        task.work_state = mmq_contracts::DelegatedTaskWorkState::Failed;
+                        task.summary = Some(reason.clone());
+                        task.has_pending_approval = false;
+                        task.has_pending_question = false;
+                        task.updated_at = now.clone();
+                        task.completed_at = Some(now.clone());
+                        events.push(PendingEvent {
+                            aggregate_kind: AggregateKind::Thread,
+                            stream_id: task.parent_thread_id.to_string(),
+                            event: OrchestrationEvent::DelegatedTaskUpdated { task },
+                        });
+                        summary.interrupted_tasks += 1;
+                    }
+                }
+
+                if thread.active_run_id.is_some()
+                    || matches!(
+                        thread.status,
+                        ThreadStatus::Running | ThreadStatus::WaitingApproval
+                    )
+                    || thread.pending_request_count > 0
+                {
+                    thread.active_run_id = None;
+                    thread.pending_request_count = 0;
+                    thread.status = ThreadStatus::Interrupted;
+                    thread.last_error = Some(reason.clone());
+                    thread.updated_at = now.clone();
+                    events.push(PendingEvent {
+                        aggregate_kind: AggregateKind::Thread,
+                        stream_id: thread.id.to_string(),
+                        event: OrchestrationEvent::ThreadUpdated { thread },
+                    });
+                    summary.interrupted_threads += 1;
+                }
+            }
+
+            // 3. Settle unsettled outbox rows as failed (schema CHECK allows pending/running/succeeded/failed).
+            let affected_effects = tx.execute(
+                "UPDATE effect_outbox
+                 SET status = 'failed', completed_at = ?1, updated_at = ?1, last_error = ?2
+                 WHERE status IN ('pending', 'running')",
+                params![now.as_str(), reason],
+            )?;
+            summary.settled_effects = affected_effects;
+
+            // 4. Mark any non-closed provider sessions as stopped.
+            let affected_sessions = tx.execute(
+                "UPDATE provider_sessions
+                 SET status = 'stopped', closed_at = ?1, updated_at = ?1
+                 WHERE status IN ('starting', 'ready', 'running', 'waiting')",
+                params![now.as_str()],
+            )?;
+            summary.stopped_sessions = affected_sessions;
+
+            Ok(InternalWrite {
+                events,
+                ..Default::default()
+            })
+        })?;
+
+        Ok(summary)
+    }
+}
+
+/// Lane-separated outbox executor.
+///
+/// Runs independent worker loops for `TurnStart`, `Control`, and `Notification` so a
+/// hung turn start never blocks `InterruptTurn`, `RespondRuntimeRequest`, or `CloseSession`.
+/// Within each lane, at most one effect per thread runs at a time to preserve ordering.
+pub struct EffectWorker {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    lane_handles: Vec<JoinHandle<()>>,
+    session_manager: ProviderSessionManager,
+}
+
+impl EffectWorker {
+    pub fn start(orchestrator: Orchestrator, registry: ProviderRegistry) -> Self {
+        let session_manager = ProviderSessionManager::new(registry.clone(), orchestrator.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let busy_threads = Arc::new(StdMutex::new(HashMap::<EffectLane, Vec<ThreadId>>::new()));
+
+        let lanes = [
+            EffectLane::TurnStart,
+            EffectLane::Control,
+            EffectLane::Notification,
+        ];
+        let mut lane_handles = Vec::with_capacity(lanes.len());
+        for lane in lanes {
+            let worker_id = format!("worker_{lane:?}_{}", Uuid::new_v4());
+            let orch = orchestrator.clone();
+            let reg = registry.clone();
+            let sm = session_manager.clone();
+            let busy = Arc::clone(&busy_threads);
+            let rx = shutdown_rx.clone();
+
+            lane_handles.push(tokio::spawn(async move {
+                run_lane_loop(lane, worker_id, orch, reg, sm, busy, rx).await;
+            }));
+        }
+
+        Self {
+            shutdown_tx,
+            lane_handles,
+            session_manager,
+        }
+    }
+
+    pub fn session_manager(&self) -> &ProviderSessionManager {
+        &self.session_manager
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        for handle in self.lane_handles {
+            let _ = handle.await;
+        }
+        self.session_manager.shutdown_all().await;
+    }
+}
+
+async fn run_lane_loop(
+    lane: EffectLane,
+    worker_id: String,
+    orchestrator: Orchestrator,
+    registry: ProviderRegistry,
+    session_manager: ProviderSessionManager,
+    busy_threads: Arc<StdMutex<HashMap<EffectLane, Vec<ThreadId>>>>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let notifier = orchestrator.hub().lane_notifier(lane);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        // Register notification future before claiming so wakeups between DB read and await aren't lost.
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+
+        let claimed = {
+            let busy_list = {
+                let map = busy_threads.lock().expect("busy_threads mutex poisoned");
+                map.get(&lane).cloned().unwrap_or_default()
+            };
+            let now = IsoDateTime::now();
+            let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+            db.transaction(|tx| -> Result<Option<StoredOutboxEffect>> {
+                ProjectionStore::claim_next_outbox_effect(tx, lane, &worker_id, &busy_list, &now)
+            })
+        };
+
+        let effect = match claimed {
+            Ok(Some(eff)) => eff,
+            Ok(None) => {
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(WORKER_IDLE_FALLBACK_POLL) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(err) => {
+                error!(lane = ?lane, error = %err, "failed to claim outbox effect");
+                tokio::time::sleep(WORKER_IDLE_FALLBACK_POLL).await;
+                continue;
+            }
+        };
+
+        let thread_id = effect.thread_id.clone();
+        {
+            let mut map = busy_threads.lock().expect("busy_threads mutex poisoned");
+            map.entry(lane).or_default().push(thread_id.clone());
+        }
+
+        let orch_exec = orchestrator.clone();
+        let reg_exec = registry.clone();
+        let sm_exec = session_manager.clone();
+        let busy_exec = Arc::clone(&busy_threads);
+
+        // Spawn execution per claimed effect so multiple threads in the same lane run concurrently
+        // while same-thread effects stay serialized within the lane.
+        let notify_done = Arc::clone(&notifier);
+        tokio::spawn(async move {
+            let res = execute_effect(&orch_exec, &reg_exec, &sm_exec, &effect).await;
+            let now = IsoDateTime::now();
+            let err_msg = res.as_ref().err().map(ToString::to_string);
+            if let Some(ref e) = err_msg {
+                warn!(
+                    lane = ?lane,
+                    effect_id = %effect.effect_id,
+                    thread_id = %effect.thread_id,
+                    error = %e,
+                    "outbox effect execution failed"
+                );
+            } else {
+                debug!(
+                    lane = ?lane,
+                    effect_id = %effect.effect_id,
+                    thread_id = %effect.thread_id,
+                    "outbox effect succeeded"
+                );
+            }
+
+            {
+                let mut db = orch_exec.db().lock().expect("database mutex poisoned");
+                let _ = db.transaction(|tx| -> Result<()> {
+                    ProjectionStore::settle_outbox_effect(
+                        tx,
+                        &effect.effect_id,
+                        res.is_ok(),
+                        err_msg.as_deref(),
+                        &now,
+                    )
+                });
+            }
+
+            {
+                let mut map = busy_exec.lock().expect("busy_threads mutex poisoned");
+                if let Some(list) = map.get_mut(&lane)
+                    && let Some(pos) = list.iter().position(|t| t == &thread_id)
+                {
+                    list.swap_remove(pos);
+                }
+            }
+            notify_done.notify_waiters();
+        });
+    }
+}
+
+async fn execute_effect(
+    orchestrator: &Orchestrator,
+    registry: &ProviderRegistry,
+    session_manager: &ProviderSessionManager,
+    stored: &StoredOutboxEffect,
+) -> Result<()> {
+    match &stored.effect {
+        OutboxEffect::StartTurn {
+            thread_id,
+            run_id,
+            prompt,
+        } => {
+            let (thread, run, project) = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
+                    return Ok(());
+                };
+                let Some(run) = ProjectionStore::get_run(conn, run_id)? else {
+                    return Ok(());
+                };
+                let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
+                (thread, run, project)
+            };
+
+            if run.status.is_terminal() {
+                return Ok(());
+            }
+
+            let mut env = BTreeMap::new();
+            if let Some(factory) = registry.mcp_session_factory() {
+                match factory.prepare_run(thread_id, run_id).await {
+                    Ok(injection) => {
+                        env.extend(injection.env);
+                    }
+                    Err(err) => {
+                        warn!(run_id = %run_id, error = %err, "mcp prepare_run failed");
+                    }
+                }
+            }
+
+            let policy = ProviderRuntimePolicy {
+                runtime_mode: run.runtime_mode,
+                interaction_mode: run.interaction_mode,
+                cwd: project.map(|p| p.workspace_root),
+                max_runtime_mode: Some(orchestrator.config().host_max_runtime_mode),
+                env,
+            };
+
+            let open_input = ProviderOpenSessionInput {
+                session_id: SessionId::generate(),
+                thread_id: thread_id.clone(),
+                model_selection: run.model_selection.clone(),
+                runtime_policy: policy.clone(),
+                native_thread_id: thread.active_provider_thread_id.clone(),
+            };
+
+            let start_result = async {
+                let (session_id, adapter) = session_manager
+                    .ensure_session(thread_id, &run.provider_instance_id, open_input)
+                    .await?;
+
+                let start_input = ProviderStartTurnInput {
+                    session_id,
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                    model_selection: run.model_selection.clone(),
+                    runtime_policy: policy,
+                    message: ProviderTurnMessage {
+                        text: prompt.clone(),
+                        sender_thread_id: thread.lineage.parent_thread_id.clone(),
+                        created_by: run.created_by,
+                        creation_source: run.creation_source,
+                    },
+                };
+                adapter.start_turn(start_input).await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+
+            if let Err(err) = start_result {
+                let _ = orchestrator
+                    .ingest_provider_event(ProviderEvent::TurnFailed {
+                        thread_id: thread_id.clone(),
+                        run_id: run_id.clone(),
+                        native_turn_id: None,
+                        message: err.to_string(),
+                        code: Some("turn_start_failed".to_owned()),
+                        retryable: false,
+                        failed_at: IsoDateTime::now(),
+                    })
+                    .await;
+                return Err(err);
+            }
+            Ok(())
+        }
+        OutboxEffect::SteerTurn {
+            thread_id,
+            run_id,
+            text,
+            ..
+        } => {
+            let Some((session_id, adapter)) = session_manager.get_active(thread_id).await else {
+                anyhow::bail!("no active session for thread {thread_id}");
+            };
+            adapter
+                .steer_turn(ProviderSteerTurnInput {
+                    session_id,
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                    message: ProviderTurnMessage {
+                        text: text.clone(),
+                        sender_thread_id: None,
+                        created_by: Actor::User,
+                        creation_source: CreationSource::Client,
+                    },
+                })
+                .await?;
+            Ok(())
+        }
+        OutboxEffect::InterruptTurn {
+            thread_id, run_id, ..
+        } => {
+            let Some((session_id, adapter)) = session_manager.get_active(thread_id).await else {
+                // Session already closed; treat as interrupted.
+                return Ok(());
+            };
+            let _ = adapter
+                .interrupt_turn(ProviderInterruptTurnInput {
+                    session_id,
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                })
+                .await;
+            Ok(())
+        }
+        OutboxEffect::RespondRuntimeRequest {
+            thread_id,
+            request_id,
+            decision,
+            feedback,
+            answers,
+            ..
+        } => {
+            let Some((session_id, adapter)) = session_manager.get_active(thread_id).await else {
+                return Ok(());
+            };
+            let native_request_id = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                ProjectionStore::get_runtime_request(db.connection(), request_id)?
+                    .and_then(|r| r.native_request_id)
+            };
+            adapter
+                .respond_to_request(ProviderRespondRequestInput {
+                    session_id,
+                    request_id: request_id.clone(),
+                    native_request_id,
+                    decision: *decision,
+                    feedback: feedback.clone(),
+                    answers: answers.clone(),
+                })
+                .await?;
+            Ok(())
+        }
+        OutboxEffect::CloseSession {
+            session_id,
+            thread_id,
+        } => session_manager.close_session(thread_id, session_id).await,
+        OutboxEffect::DeliverDelegatedResult {
+            parent_thread_id,
+            task_id,
+            ..
+        } => {
+            let claimed = {
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<_> {
+                    ProjectionStore::claim_notification_for_source(
+                        tx,
+                        parent_thread_id,
+                        "delegated_task",
+                        task_id.as_str(),
+                    )
+                })?
+            };
+            let Some(entry) = claimed else {
+                return Ok(());
+            };
+
+            let (parent_thread, child_thread_id) = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                let parent = ProjectionStore::get_thread_shell(conn, parent_thread_id)?;
+                let task = ProjectionStore::get_delegated_task(conn, task_id)?;
+                (parent, task.map(|t| t.child_thread_id))
+            };
+
+            let text = delegated_completion_text(task_id);
+            let mut steered = false;
+
+            if let Some(parent) = parent_thread
+                && let Some(active_run_id) = parent.active_run_id
+                && parent.status == ThreadStatus::Running
+                && let Some((_, adapter)) = session_manager.get_active(parent_thread_id).await
+                && adapter.capabilities().turns.supports_active_steering
+            {
+                let receipt = orchestrator
+                    .dispatch(OrchestrationCommand::RunSteer {
+                        command_id: mmq_contracts::CommandId::generate(),
+                        thread_id: parent_thread_id.clone(),
+                        target_run_id: active_run_id,
+                        text: text.clone(),
+                        created_by: Actor::Agent,
+                        creation_source: CreationSource::Server,
+                    })
+                    .await?;
+                if receipt.status == mmq_contracts::CommandReceiptStatus::Accepted {
+                    steered = true;
+                }
+            }
+
+            if !steered {
+                orchestrator
+                    .dispatch(OrchestrationCommand::RunSendMessage {
+                        command_id: mmq_contracts::CommandId::generate(),
+                        thread_id: parent_thread_id.clone(),
+                        run_id: RunId::generate(),
+                        text,
+                        created_by: Actor::Agent,
+                        creation_source: CreationSource::Server,
+                        sender_thread_id: child_thread_id,
+                        model_selection: None,
+                        queue_if_running: true,
+                    })
+                    .await?;
+            }
+
+            let now = IsoDateTime::now();
+            let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+            db.transaction(|tx| -> Result<()> {
+                ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)
+            })?;
+            Ok(())
+        }
+        OutboxEffect::NotifyDelegatedQuestion {
+            parent_thread_id,
+            request_id,
+            ..
+        } => {
+            let now = IsoDateTime::now();
+            let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+            db.transaction(|tx| -> Result<()> {
+                if let Some(entry) = ProjectionStore::claim_notification_for_source(
+                    tx,
+                    parent_thread_id,
+                    "delegated_question",
+                    request_id.as_str(),
+                )? {
+                    ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)?;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+    }
+}
