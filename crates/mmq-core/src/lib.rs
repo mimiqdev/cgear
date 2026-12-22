@@ -1,9 +1,11 @@
 pub mod effect_worker;
 pub mod event_sink;
 pub mod orchestrator;
+pub mod peer_store;
 pub mod persistence;
 pub mod projection;
 pub mod streams;
+pub mod workspace_hooks;
 
 pub use effect_worker::{
     EffectWorker, McpEnvInjection, McpSessionFactory, ProviderEventIngestor, ProviderRegistry,
@@ -16,6 +18,7 @@ pub use event_sink::{
 pub use orchestrator::{
     CreateDelegatedTaskInput, Orchestrator, OrchestratorConfig, delegated_completion_text,
 };
+pub use peer_store::PeerStore;
 pub use persistence::Database;
 pub use projection::{
     DEFAULT_EVENT_RETENTION, EnvironmentMeta, NotificationMailboxEntry, ProjectionStore,
@@ -25,3 +28,4 @@ pub use streams::{
     MAX_SHELL_REPLAY_GAP, MAX_THREAD_REPLAY_GAP, ShellStream, ShellSubscription, ThreadStream,
     ThreadSubscription,
 };
+pub use workspace_hooks::CheckpointEngine;

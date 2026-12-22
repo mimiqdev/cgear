@@ -1,0 +1,26 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use mmq_contracts::{CheckpointRollbackSafety, RunId, ThreadId};
+
+/// Decoupled checkpoint hook implemented by `mmq-workspace` and injected into
+/// `mmq-core` so turn-end capture and rollback stay independent of Git details.
+#[async_trait]
+pub trait CheckpointEngine: Send + Sync {
+    /// Captures the workspace state at the end of `run_id` and returns `(git_ref, tree_sha)`.
+    async fn capture(
+        &self,
+        root_path: &str,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<(String, String)>;
+
+    /// Verifies whether rolling back `root_path` to `git_ref` is safe.
+    async fn check_rollback_safety(
+        &self,
+        root_path: &str,
+        git_ref: &str,
+    ) -> Result<CheckpointRollbackSafety>;
+
+    /// Restores `root_path` to the tree referenced by `git_ref`.
+    async fn rollback(&self, root_path: &str, git_ref: &str) -> Result<()>;
+}

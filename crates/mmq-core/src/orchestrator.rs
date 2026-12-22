@@ -1,15 +1,17 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use anyhow::{Context, Result};
 use mmq_contracts::{
-    Actor, AggregateKind, ApprovalDecision, CheckpointStatus, CommandId, CommandReceipt,
-    CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, InteractionMode, IsoDateTime, ModelSelection,
+    Actor, AggregateKind, ApprovalDecision, CheckpointRecord, CheckpointStatus, CommandId,
+    CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
+    DelegatedTaskWorkState, EnvironmentId, HandoffId, HandoffTransferPayload,
+    HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderEvent,
     RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest, RuntimeRequestKind,
-    SystemNoteLevel, ThreadDetail, ThreadId, ThreadLineage, ThreadRelationship, ThreadShell,
-    ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackendKind, WorkspaceBinding,
+    SystemNoteLevel, ThreadDetail, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus,
+    ThreadId, ThreadLineage, ThreadRelationship, ThreadShell, ThreadStatus, ToolCallStatus,
+    TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
     narrow_runtime_mode,
 };
 use rusqlite::Transaction;
@@ -21,11 +23,16 @@ use crate::event_sink::{
     CommandCommit, CommandDecision, EventSink, InternalWrite, PendingEffect, PendingEvent,
     StreamHub,
 };
+use crate::peer_store::PeerStore;
 use crate::persistence::Database;
 use crate::projection::{
     EnvironmentMeta, NotificationMailboxEntry, ProjectionStore, ShellSnapshotData,
 };
 use crate::streams::{ShellStream, ShellSubscription, ThreadStream, ThreadSubscription};
+use crate::workspace_hooks::CheckpointEngine;
+
+const MAX_PORTABLE_ITEMS: usize = 100;
+const MAX_PORTABLE_BYTES: usize = 32_000;
 
 #[derive(Debug, Clone)]
 pub struct OrchestratorConfig {
@@ -80,6 +87,8 @@ pub struct Orchestrator {
     thread_stream: ThreadStream,
     command_lock: Arc<AsyncMutex<()>>,
     streaming_buffers: Arc<StdMutex<HashMap<(ThreadId, TurnItemId), StreamingBuffer>>>,
+    workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
+    checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
 }
 
 impl Orchestrator {
@@ -99,7 +108,41 @@ impl Orchestrator {
             thread_stream,
             command_lock: Arc::new(AsyncMutex::new(())),
             streaming_buffers: Arc::new(StdMutex::new(HashMap::new())),
+            workspace_backend: Arc::new(RwLock::new(None)),
+            checkpoint_engine: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn set_workspace_backend(&self, backend: Arc<dyn WorkspaceBackend>) {
+        let mut slot = self
+            .workspace_backend
+            .write()
+            .expect("workspace_backend lock poisoned");
+        *slot = Some(backend);
+    }
+
+    pub fn workspace_backend(&self) -> Option<Arc<dyn WorkspaceBackend>> {
+        let slot = self
+            .workspace_backend
+            .read()
+            .expect("workspace_backend lock poisoned");
+        slot.clone()
+    }
+
+    pub fn set_checkpoint_engine(&self, engine: Arc<dyn CheckpointEngine>) {
+        let mut slot = self
+            .checkpoint_engine
+            .write()
+            .expect("checkpoint_engine lock poisoned");
+        *slot = Some(engine);
+    }
+
+    pub fn checkpoint_engine(&self) -> Option<Arc<dyn CheckpointEngine>> {
+        let slot = self
+            .checkpoint_engine
+            .read()
+            .expect("checkpoint_engine lock poisoned");
+        slot.clone()
     }
 
     pub fn config(&self) -> &OrchestratorConfig {
@@ -185,14 +228,653 @@ impl Orchestrator {
         command: OrchestrationCommand,
         caller_max_mode: RuntimeMode,
     ) -> Result<CommandReceipt> {
+        self.dispatch_with_origin(command, caller_max_mode, None)
+            .await
+    }
+
+    /// Dispatches a command with an explicit runtime-mode ceiling and optional peer
+    /// `LinkOrigin`. When `caller_link_origin` has `fenced == true`, project mutations
+    /// and cross-origin thread mutations are rejected, and newly created threads and
+    /// delegated children are stamped with that origin.
+    pub async fn dispatch_with_origin(
+        &self,
+        command: OrchestrationCommand,
+        caller_max_mode: RuntimeMode,
+        caller_link_origin: Option<LinkOrigin>,
+    ) -> Result<CommandReceipt> {
         let _guard = self.command_lock.lock().await;
         let max_mode = narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
         let command_id = command.command_id().clone();
+        let fencing_origin = caller_link_origin.as_ref().filter(|o| o.fenced);
 
-        let outcome = self
-            .sink
-            .commit_command_with(&command_id, move |tx| build_command(tx, command, max_mode))?;
+        let prepared_workspace = match self
+            .prepare_workspace_if_needed(&command, fencing_origin)
+            .await
+        {
+            Ok(ws) => ws,
+            Err((aggregate_id, error)) => {
+                let command_type = command.command_type().to_owned();
+                let outcome = self.sink.commit_command_with(&command_id, move |_| {
+                    Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error,
+                    })
+                })?;
+                return Ok(outcome.receipt);
+            }
+        };
+
+        let outcome = self.sink.commit_command_with(&command_id, move |tx| {
+            build_command(
+                tx,
+                command,
+                max_mode,
+                caller_link_origin.as_ref(),
+                prepared_workspace,
+            )
+        })?;
         Ok(outcome.receipt)
+    }
+
+    async fn prepare_workspace_if_needed(
+        &self,
+        command: &OrchestrationCommand,
+        fencing_origin: Option<&LinkOrigin>,
+    ) -> std::result::Result<Option<WorkspaceBinding>, (String, String)> {
+        let Some(backend) = self.workspace_backend() else {
+            return Ok(None);
+        };
+
+        let target = match command {
+            OrchestrationCommand::ThreadCreate {
+                command_id,
+                thread_id,
+                project_id,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                ..
+            } => {
+                let db = self.db.lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                if ProjectionStore::get_command_receipt(conn, command_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                if ProjectionStore::get_thread_shell(conn, thread_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(project) = ProjectionStore::get_project_shell(conn, project_id)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (thread_id.clone(), project.workspace_root)
+            }
+            OrchestrationCommand::DelegatedTaskCreate {
+                command_id,
+                parent_thread_id,
+                parent_run_id,
+                child_thread_id,
+                client_request_id,
+                isolation: Some(WorkspaceMode::Worktree),
+                ..
+            } => {
+                let db = self.db.lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                if ProjectionStore::get_command_receipt(conn, command_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                if let Some(req_id) = client_request_id
+                    && ProjectionStore::find_delegated_task_by_client_request(
+                        conn,
+                        parent_run_id,
+                        req_id,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_thread_id)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                if check_link_origin_for_thread(fencing_origin, &parent).is_some() {
+                    return Ok(None);
+                }
+                if ProjectionStore::get_run(conn, parent_run_id)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                let Some(project) = ProjectionStore::get_project_shell(conn, &parent.project_id)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (child_thread_id.clone(), project.workspace_root)
+            }
+            _ => return Ok(None),
+        };
+
+        let (target_thread_id, repo_root) = target;
+        match backend
+            .prepare_worktree(&repo_root, &target_thread_id, None)
+            .await
+        {
+            Ok(binding) => Ok(Some(binding)),
+            Err(err) => Err((
+                target_thread_id.to_string(),
+                format!("failed to prepare worktree: {err}"),
+            )),
+        }
+    }
+
+    /// Runs checkpoint rollback safety checks, restores the workspace via the registered
+    /// `CheckpointEngine`, and records a `SystemNote` turn item on the thread.
+    pub async fn execute_checkpoint_rollback(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<()> {
+        let _guard = self.command_lock.lock().await;
+        let engine = self
+            .checkpoint_engine()
+            .context("no CheckpointEngine registered")?;
+
+        let (root_path, checkpoint) = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            let conn = db.connection();
+            let thread = ProjectionStore::get_thread_shell(conn, thread_id)?
+                .with_context(|| format!("thread {thread_id} not found"))?;
+            let has_active = thread.active_run_id.is_some()
+                || ProjectionStore::list_runs(conn, thread_id)?
+                    .iter()
+                    .any(|r| r.status.is_active());
+            if has_active {
+                anyhow::bail!("thread {thread_id} has an active run; cannot roll back checkpoint");
+            }
+            if ProjectionStore::get_run(conn, run_id)?.is_none() {
+                anyhow::bail!("run {run_id} not found");
+            }
+            let cp = ProjectionStore::list_checkpoints(conn, thread_id)?
+                .into_iter()
+                .rev()
+                .find(|cp| cp.run_id == *run_id)
+                .with_context(|| format!("no checkpoint found for run {run_id}"))?;
+            match cp.status {
+                CheckpointStatus::Captured => {}
+                CheckpointStatus::Pending => {
+                    anyhow::bail!("checkpoint for run {run_id} is still pending");
+                }
+                CheckpointStatus::Failed => {
+                    anyhow::bail!(
+                        "checkpoint for run {run_id} failed: {}",
+                        cp.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            }
+            let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
+            let root_path = thread
+                .workspace
+                .as_ref()
+                .map(|ws| ws.root_path.clone())
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| project.map(|p| p.workspace_root))
+                .with_context(|| format!("no workspace root path for thread {thread_id}"))?;
+            (root_path, cp)
+        };
+
+        let safety = engine
+            .check_rollback_safety(&root_path, &checkpoint.git_ref)
+            .await?;
+        if !safety.safe {
+            let reason = safety
+                .reason
+                .unwrap_or_else(|| "rollback safety check failed".to_owned());
+            if safety.dirty_files.is_empty() {
+                anyhow::bail!("checkpoint rollback refused: {reason}");
+            }
+            anyhow::bail!(
+                "checkpoint rollback refused: {reason} (dirty files: {})",
+                safety.dirty_files.join(", ")
+            );
+        }
+
+        engine.rollback(&root_path, &checkpoint.git_ref).await?;
+
+        let now = IsoDateTime::now();
+        let note_message = format!(
+            "Rolled back workspace to checkpoint for run {run_id} ({})",
+            checkpoint.git_ref
+        );
+        self.sink.write_internal_with(|tx| {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            let note = TurnItem::SystemNote {
+                id: TurnItemId::generate(),
+                thread_id: thread_id.clone(),
+                run_id: Some(run_id.clone()),
+                message: note_message,
+                level: SystemNoteLevel::Info,
+                created_at: now.clone(),
+            };
+            ProjectionStore::upsert_turn_item(tx, &note)?;
+            thread.item_count = ProjectionStore::count_turn_items(tx, thread_id)?;
+            thread.updated_at = now;
+            Ok(InternalWrite {
+                events: vec![
+                    thread_event(thread_id, OrchestrationEvent::TurnItemUpserted { item: note }),
+                    thread_event(thread_id, OrchestrationEvent::ThreadUpdated { thread }),
+                ],
+                ..Default::default()
+            })
+        })?;
+        Ok(())
+    }
+
+    // --- ThreadHandoff state machine ---
+
+    /// Locks `thread_id` with an `Offered` handoff record so no new turns start while
+    /// transferring. Rejects if the thread has an active run, pending requests, or is
+    /// already locked/released in an active handoff.
+    pub async fn offer_handoff(
+        &self,
+        thread_id: &ThreadId,
+        mode: ThreadHandoffMode,
+        target_environment_id: EnvironmentId,
+        target_project_id: Option<ProjectId>,
+        summary: Option<HandoffWorkspaceSummary>,
+    ) -> Result<ThreadHandoffRecord> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let display_name = self.config.display_name.clone();
+        let mut created: Option<ThreadHandoffRecord> = None;
+
+        self.sink.write_internal_with(|tx| {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
+                anyhow::bail!("thread {thread_id} not found");
+            };
+            let has_active_run = thread.active_run_id.is_some()
+                || ProjectionStore::list_runs(tx, thread_id)?
+                    .iter()
+                    .any(|r| r.status.is_active());
+            if has_active_run {
+                anyhow::bail!("cannot hand off thread {thread_id} while a run is active");
+            }
+            let pending_reqs = ProjectionStore::list_pending_requests(tx, thread_id)?;
+            if thread.pending_request_count > 0 || !pending_reqs.is_empty() {
+                anyhow::bail!(
+                    "cannot hand off thread {thread_id} while runtime requests are pending"
+                );
+            }
+            if let Some(ref existing) = thread.handoff {
+                match existing.status {
+                    ThreadHandoffStatus::Released => {
+                        anyhow::bail!("thread {thread_id} has already been handed off");
+                    }
+                    ThreadHandoffStatus::Offered | ThreadHandoffStatus::Transferring => {
+                        anyhow::bail!("thread {thread_id} already has an active handoff");
+                    }
+                    ThreadHandoffStatus::Adopted
+                    | ThreadHandoffStatus::Cancelled
+                    | ThreadHandoffStatus::Failed => {}
+                }
+            }
+
+            let source_env =
+                ProjectionStore::get_or_init_environment_meta(tx, &display_name)?.environment_id;
+            let record = ThreadHandoffRecord {
+                id: HandoffId::generate(),
+                thread_id: thread_id.clone(),
+                mode,
+                status: ThreadHandoffStatus::Offered,
+                source_environment_id: source_env,
+                target_environment_id,
+                target_project_id,
+                summary,
+                error: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            PeerStore::save_handoff(tx, &record)?;
+            thread.handoff = Some(record.clone());
+            thread.updated_at = now;
+            created = Some(record);
+
+            Ok(InternalWrite {
+                events: vec![thread_event(
+                    thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                ..Default::default()
+            })
+        })?;
+
+        created.context("failed to persist offered handoff")
+    }
+
+    /// Atomically transitions the source thread's handoff to `Released` (making the
+    /// source copy read-only). Idempotent if already `Released`.
+    pub async fn mark_handoff_released(
+        &self,
+        handoff_id: &HandoffId,
+    ) -> Result<ThreadHandoffRecord> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let mut updated: Option<ThreadHandoffRecord> = None;
+
+        self.sink.write_internal_with(|tx| {
+            let Some(mut record) = PeerStore::get_handoff(tx, handoff_id)? else {
+                anyhow::bail!("handoff {handoff_id} not found");
+            };
+            if record.status == ThreadHandoffStatus::Released {
+                updated = Some(record);
+                return Ok(InternalWrite::default());
+            }
+            if matches!(
+                record.status,
+                ThreadHandoffStatus::Cancelled
+                    | ThreadHandoffStatus::Adopted
+                    | ThreadHandoffStatus::Failed
+            ) {
+                anyhow::bail!(
+                    "cannot release handoff {handoff_id} from status {:?}",
+                    record.status
+                );
+            }
+            record.status = ThreadHandoffStatus::Released;
+            record.updated_at = now.clone();
+            PeerStore::save_handoff(tx, &record)?;
+
+            let mut events = Vec::new();
+            if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &record.thread_id)? {
+                thread.handoff = Some(record.clone());
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &record.thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+            }
+            updated = Some(record);
+            Ok(InternalWrite {
+                events,
+                ..Default::default()
+            })
+        })?;
+
+        updated.context("failed to release handoff")
+    }
+
+    /// Cancels a handoff before it reaches `Released` and clears the lock on the source thread.
+    pub async fn cancel_handoff(&self, handoff_id: &HandoffId) -> Result<ThreadHandoffRecord> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let mut updated: Option<ThreadHandoffRecord> = None;
+
+        self.sink.write_internal_with(|tx| {
+            let Some(mut record) = PeerStore::get_handoff(tx, handoff_id)? else {
+                anyhow::bail!("handoff {handoff_id} not found");
+            };
+            if record.status == ThreadHandoffStatus::Released {
+                anyhow::bail!("cannot cancel handoff {handoff_id} after it has been released");
+            }
+            if record.status == ThreadHandoffStatus::Adopted {
+                anyhow::bail!("cannot cancel handoff {handoff_id} after it has been adopted");
+            }
+            record.status = ThreadHandoffStatus::Cancelled;
+            record.updated_at = now.clone();
+            PeerStore::save_handoff(tx, &record)?;
+
+            let mut events = Vec::new();
+            if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &record.thread_id)?
+                && thread
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|h| h.id == record.id)
+            {
+                thread.handoff = None;
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &record.thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+            }
+            updated = Some(record);
+            Ok(InternalWrite {
+                events,
+                ..Default::default()
+            })
+        })?;
+
+        updated.context("failed to cancel handoff")
+    }
+
+    /// Idempotently adopts a transferred thread on this host (keyed by `payload.handoff_id`).
+    ///
+    /// - If the thread already exists on this host (handback), unlocks it (`status = Adopted`),
+    ///   preserves its existing `WorkspaceBinding` when present, and appends any new portable
+    ///   transcript items without auto-executing any prompt.
+    /// - Otherwise creates the thread in `RuntimeMode::ApprovalRequired` (never auto-executes)
+    ///   with bounded portable transcript items (up to 100 items / 32,000 bytes) and
+    ///   `adopted_workspace`.
+    pub async fn adopt_handoff(
+        &self,
+        payload: HandoffTransferPayload,
+        adopted_workspace: Option<WorkspaceBinding>,
+    ) -> Result<ThreadShell> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let display_name = self.config.display_name.clone();
+        let mut result_thread: Option<ThreadShell> = None;
+
+        self.sink.write_internal_with(|tx| {
+            if let Some(existing_handoff) = PeerStore::get_handoff(tx, &payload.handoff_id)?
+                && existing_handoff.status == ThreadHandoffStatus::Adopted
+            {
+                result_thread = ProjectionStore::get_thread_shell(tx, &existing_handoff.thread_id)?;
+                return Ok(InternalWrite::default());
+            }
+
+            let local_env =
+                ProjectionStore::get_or_init_environment_meta(tx, &display_name)?.environment_id;
+            let portable_items = bound_portable_items(&payload.transcript_items);
+            let mode = payload
+                .thread
+                .handoff
+                .as_ref()
+                .map(|h| h.mode)
+                .unwrap_or(if payload.workspace_bundle.is_some() {
+                    ThreadHandoffMode::WithWorkspace
+                } else {
+                    ThreadHandoffMode::ConversationOnly
+                });
+            let source_env = payload
+                .thread
+                .handoff
+                .as_ref()
+                .map(|h| h.source_environment_id.clone())
+                .unwrap_or_else(|| local_env.clone());
+            let summary = payload.thread.handoff.as_ref().and_then(|h| h.summary.clone());
+
+            let mut events = Vec::new();
+            if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &payload.thread.id)? {
+                let handoff_record = ThreadHandoffRecord {
+                    id: payload.handoff_id.clone(),
+                    thread_id: existing.id.clone(),
+                    mode,
+                    status: ThreadHandoffStatus::Adopted,
+                    source_environment_id: source_env,
+                    target_environment_id: local_env,
+                    target_project_id: Some(existing.project_id.clone()),
+                    summary,
+                    error: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                };
+                PeerStore::save_handoff(tx, &handoff_record)?;
+
+                for mut item in portable_items {
+                    let item_id = turn_item_id(&item).clone();
+                    if ProjectionStore::get_turn_item(tx, &item_id)?.is_some() {
+                        continue;
+                    }
+                    set_turn_item_thread(&mut item, existing.id.clone());
+                    if let Some(preview) = turn_item_preview(&item) {
+                        existing.latest_message_preview = Some(preview);
+                    }
+                    ProjectionStore::upsert_turn_item(tx, &item)?;
+                    events.push(thread_event(
+                        &existing.id,
+                        OrchestrationEvent::TurnItemUpserted { item },
+                    ));
+                }
+
+                existing.handoff = Some(handoff_record);
+                existing.active_run_id = None;
+                existing.status = ThreadStatus::Idle;
+                if existing.workspace.is_none() {
+                    existing.workspace = adopted_workspace;
+                }
+                existing.item_count = ProjectionStore::count_turn_items(tx, &existing.id)?;
+                existing.updated_at = now;
+                events.push(thread_event(
+                    &existing.id,
+                    OrchestrationEvent::ThreadUpdated {
+                        thread: existing.clone(),
+                    },
+                ));
+                result_thread = Some(existing);
+            } else {
+                let target_project_id = payload
+                    .target_project_id
+                    .clone()
+                    .unwrap_or_else(|| payload.thread.project_id.clone());
+                if ProjectionStore::get_project_shell(tx, &target_project_id)?.is_none() {
+                    anyhow::bail!("target project {target_project_id} not found");
+                }
+
+                let thread_id = payload.thread.id.clone();
+                let handoff_record = ThreadHandoffRecord {
+                    id: payload.handoff_id.clone(),
+                    thread_id: thread_id.clone(),
+                    mode,
+                    status: ThreadHandoffStatus::Adopted,
+                    source_environment_id: source_env,
+                    target_environment_id: local_env,
+                    target_project_id: Some(target_project_id.clone()),
+                    summary,
+                    error: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                };
+
+                let mut thread = ThreadShell {
+                    id: thread_id.clone(),
+                    project_id: target_project_id,
+                    title: payload.thread.title,
+                    created_by: payload.thread.created_by,
+                    creation_source: payload.thread.creation_source,
+                    provider_instance_id: payload.thread.provider_instance_id,
+                    model_selection: payload.thread.model_selection,
+                    // Never auto-escalate permissions on adopted threads.
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: payload.thread.interaction_mode,
+                    lineage: ThreadLineage::root(thread_id.clone()),
+                    status: ThreadStatus::Idle,
+                    active_run_id: None,
+                    latest_run_id: None,
+                    active_provider_thread_id: None,
+                    pending_request_count: 0,
+                    item_count: 0,
+                    last_error: None,
+                    latest_message_preview: None,
+                    created_at: payload.thread.created_at,
+                    updated_at: now.clone(),
+                    archived_at: None,
+                    workspace: adopted_workspace,
+                    link_origin: payload.thread.link_origin,
+                    handoff: Some(handoff_record.clone()),
+                };
+
+                // Insert thread row before handoff and turn items for FK constraints.
+                ProjectionStore::upsert_thread(tx, &thread)?;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadCreated {
+                        thread: thread.clone(),
+                    },
+                ));
+                PeerStore::save_handoff(tx, &handoff_record)?;
+
+                for mut item in portable_items {
+                    set_turn_item_thread(&mut item, thread_id.clone());
+                    if let Some(preview) = turn_item_preview(&item) {
+                        thread.latest_message_preview = Some(preview);
+                    }
+                    ProjectionStore::upsert_turn_item(tx, &item)?;
+                    events.push(thread_event(
+                        &thread_id,
+                        OrchestrationEvent::TurnItemUpserted { item },
+                    ));
+                }
+
+                thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated {
+                        thread: thread.clone(),
+                    },
+                ));
+                result_thread = Some(thread);
+            }
+
+            Ok(InternalWrite {
+                events,
+                ..Default::default()
+            })
+        })?;
+
+        result_thread.context("failed to adopt handoff thread")
+    }
+
+    /// Builds a bounded portable transcript summary (up to 100 recent user/assistant
+    /// items within 32,000 bytes), stripping run IDs, provider session IDs, requests,
+    /// and credentials.
+    pub fn build_portable_context(&self, thread_id: &ThreadId) -> Result<(Vec<TurnItem>, String)> {
+        let items = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            let conn = db.connection();
+            if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
+                anyhow::bail!("thread {thread_id} not found");
+            }
+            ProjectionStore::list_turn_items(conn, thread_id)?
+        };
+
+        let bounded = bound_portable_items(&items);
+        let summary = format_portable_context(&bounded);
+        Ok((bounded, summary))
     }
 
     /// Idempotent delegation helper for M3's `OrchestratorMcpService`.
@@ -256,7 +938,7 @@ impl Orchestrator {
 
         let outcome = self
             .sink
-            .commit_command_with(&command_id, move |tx| build_command(tx, cmd, max_mode))?;
+            .commit_command_with(&command_id, move |tx| build_command(tx, cmd, max_mode, None, None))?;
 
         let db = self.db.lock().expect("database mutex poisoned");
         let task = ProjectionStore::get_delegated_task(db.connection(), &task_id)?
@@ -766,9 +1448,33 @@ impl Orchestrator {
 
                     run.status = RunStatus::Completed;
                     run.completed_at = Some(completed_at.clone());
+                    // Apply now so `find_next_queued_run` below does not re-promote this run
+                    // when a provider settles directly from `queued` without `TurnStarted`.
+                    ProjectionStore::upsert_run(tx, &run)?;
                     events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: run.clone() },
+                    ));
+
+                    // Record a pending checkpoint and enqueue background capture without
+                    // blocking the run from showing as completed.
+                    let pending_checkpoint = CheckpointRecord {
+                        id: format!("cp_{run_id}"),
+                        thread_id: thread_id.clone(),
+                        run_id: run_id.clone(),
+                        git_ref: String::new(),
+                        tree_sha: None,
+                        status: CheckpointStatus::Pending,
+                        error: None,
+                        created_at: completed_at.clone(),
+                    };
+                    ProjectionStore::upsert_checkpoint(tx, &pending_checkpoint)?;
+                    effects.push(PendingEffect::new(
+                        thread_id.clone(),
+                        OutboxEffect::CaptureCheckpoint {
+                            thread_id: thread_id.clone(),
+                            run_id: run_id.clone(),
+                        },
                     ));
 
                     if let Some(native) = native_turn_id {
@@ -1115,9 +1821,12 @@ fn build_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
     max_mode: RuntimeMode,
+    caller_link_origin: Option<&LinkOrigin>,
+    prepared_workspace: Option<WorkspaceBinding>,
 ) -> Result<CommandDecision> {
     let now = IsoDateTime::now();
     let command_type = command.command_type().to_owned();
+    let fencing_origin = caller_link_origin.filter(|o| o.fenced);
 
     match command {
         OrchestrationCommand::ProjectCreate {
@@ -1127,6 +1836,17 @@ fn build_command(
             workspace_root,
             default_model_selection,
         } => {
+            if let Some(origin) = fencing_origin {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: project_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "fenced link origin ({}/{}) cannot create projects",
+                        origin.source_environment_id, origin.link_id
+                    ),
+                });
+            }
             if ProjectionStore::get_project_shell(tx, &project_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
@@ -1164,6 +1884,17 @@ fn build_command(
             title,
             default_model_selection,
         } => {
+            if let Some(origin) = fencing_origin {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: project_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "fenced link origin ({}/{}) cannot update projects",
+                        origin.source_environment_id, origin.link_id
+                    ),
+                });
+            }
             let Some(mut project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
@@ -1196,6 +1927,17 @@ fn build_command(
             command_id,
             project_id,
         } => {
+            if let Some(origin) = fencing_origin {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: project_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "fenced link origin ({}/{}) cannot delete projects",
+                        origin.source_environment_id, origin.link_id
+                    ),
+                });
+            }
             if ProjectionStore::get_project_shell(tx, &project_id)?.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
@@ -1249,13 +1991,19 @@ fn build_command(
             }
 
             let effective_mode = narrow_runtime_mode(max_mode, runtime_mode);
-            let workspace = workspace_mode.map(|mode| WorkspaceBinding {
-                mode,
-                backend: WorkspaceBackendKind::GitWorktree,
-                root_path: project.workspace_root.clone(),
-                branch: None,
-                base_commit: None,
+            let workspace = prepared_workspace.or_else(|| {
+                workspace_mode.map(|mode| WorkspaceBinding {
+                    mode,
+                    backend: WorkspaceBackendKind::GitWorktree,
+                    root_path: project.workspace_root.clone(),
+                    branch: None,
+                    base_commit: None,
+                })
             });
+            let effective_link_origin = fencing_origin
+                .cloned()
+                .or(link_origin)
+                .or_else(|| caller_link_origin.cloned());
             let mut thread = ThreadShell {
                 id: thread_id.clone(),
                 project_id,
@@ -1279,7 +2027,7 @@ fn build_command(
                 updated_at: now.clone(),
                 archived_at: None,
                 workspace,
-                link_origin,
+                link_origin: effective_link_origin,
                 handoff: None,
             };
 
@@ -1375,6 +2123,14 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             if let Some(new_title) = title {
                 thread.title = new_title;
             }
@@ -1420,6 +2176,14 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             thread.archived_at = Some(now.clone());
             thread.updated_at = now;
             Ok(CommandDecision::Commit(CommandCommit {
@@ -1447,6 +2211,14 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             thread.archived_at = None;
             thread.updated_at = now;
             Ok(CommandDecision::Commit(CommandCommit {
@@ -1466,12 +2238,20 @@ fn build_command(
             command_id,
             thread_id,
         } => {
-            if ProjectionStore::get_thread_shell(tx, &thread_id)?.is_none() {
+            let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
                     error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
                 });
             }
             let mut effects = Vec::new();
@@ -1516,6 +2296,22 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             let has_active = thread.active_run_id.is_some()
                 && matches!(
                     thread.status,
@@ -1624,6 +2420,22 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             let Some(run) = ProjectionStore::get_run(tx, &target_run_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -1702,6 +2514,14 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             let target_run_id = run_id.or_else(|| thread.active_run_id.clone());
             let mut events = Vec::new();
             let mut effects = Vec::new();
@@ -1785,6 +2605,16 @@ fn build_command(
             thread_id,
             run_id,
         } => {
+            if let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
+                && let Some(err) = check_link_origin_for_thread(fencing_origin, &thread)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             let Some(mut run) = ProjectionStore::get_run(tx, &run_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -1837,6 +2667,16 @@ fn build_command(
             answers,
             answered_by,
         } => {
+            if let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
+                && let Some(err) = check_link_origin_for_thread(fencing_origin, &thread)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             let Some(mut req) = ProjectionStore::get_runtime_request(tx, &request_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -2045,6 +2885,14 @@ fn build_command(
                     error: format!("parent thread {parent_thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &parent_thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             if ProjectionStore::get_run(tx, &parent_run_id)?.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -2059,9 +2907,12 @@ fn build_command(
                 narrow_runtime_mode(max_mode, parent_thread.runtime_mode),
                 runtime_mode,
             );
-            let workspace = match isolation {
+            let workspace = prepared_workspace.or_else(|| match isolation {
                 Some(mode) => {
-                    let project = ProjectionStore::get_project_shell(tx, &parent_thread.project_id)?;
+                    let project =
+                        ProjectionStore::get_project_shell(tx, &parent_thread.project_id)
+                            .ok()
+                            .flatten();
                     Some(WorkspaceBinding {
                         mode,
                         backend: WorkspaceBackendKind::GitWorktree,
@@ -2071,7 +2922,11 @@ fn build_command(
                     })
                 }
                 None => parent_thread.workspace.clone(),
-            };
+            });
+            let child_link_origin = fencing_origin
+                .cloned()
+                .or_else(|| parent_thread.link_origin.clone())
+                .or_else(|| caller_link_origin.cloned());
 
             let child_thread = ThreadShell {
                 id: child_thread_id.clone(),
@@ -2100,7 +2955,7 @@ fn build_command(
                 updated_at: now.clone(),
                 archived_at: None,
                 workspace,
-                link_origin: parent_thread.link_origin.clone(),
+                link_origin: child_link_origin,
                 handoff: None,
             };
             let child_run = RunRecord {
@@ -2200,6 +3055,16 @@ fn build_command(
             task_id,
             reason,
         } => {
+            if let Some(parent_thread) = ProjectionStore::get_thread_shell(tx, &parent_thread_id)?
+                && let Some(err) = check_link_origin_for_thread(fencing_origin, &parent_thread)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
             let Some(mut task) = ProjectionStore::get_delegated_task(tx, &task_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -2258,6 +3123,26 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            let has_active_run = thread.active_run_id.is_some()
+                || ProjectionStore::list_runs(tx, &thread_id)?
+                    .iter()
+                    .any(|r| r.status.is_active());
+            if has_active_run {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} has an active run; cannot roll back checkpoint"),
+                });
+            }
             if ProjectionStore::get_run(tx, &run_id)?.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -2267,18 +3152,36 @@ fn build_command(
                 });
             }
             let checkpoints = ProjectionStore::list_checkpoints(tx, &thread_id)?;
-            if !checkpoints
-                .iter()
-                .any(|cp| cp.run_id == run_id && cp.status == CheckpointStatus::Captured)
-            {
+            let Some(cp) = checkpoints.iter().rev().find(|cp| cp.run_id == run_id) else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
-                    error: format!("no captured checkpoint for run {run_id}"),
+                    error: format!("no checkpoint found for run {run_id}"),
                 });
+            };
+            match cp.status {
+                CheckpointStatus::Captured => {}
+                CheckpointStatus::Pending => {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: format!("checkpoint for run {run_id} is still pending"),
+                    });
+                }
+                CheckpointStatus::Failed => {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "checkpoint for run {run_id} failed: {}",
+                            cp.error.as_deref().unwrap_or("unknown error")
+                        ),
+                    });
+                }
             }
-            // Filesystem rollback execution is wired to the workspace backend in Wave 2/3.
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
@@ -2398,5 +3301,205 @@ fn preview_text(text: &str) -> String {
         format!("{preview}...")
     } else {
         preview
+    }
+}
+
+fn check_link_origin_for_thread(
+    fencing_origin: Option<&LinkOrigin>,
+    thread: &ThreadShell,
+) -> Option<String> {
+    let origin = fencing_origin?;
+    let matches = thread.link_origin.as_ref().is_some_and(|existing| {
+        existing.source_environment_id == origin.source_environment_id
+            && existing.link_id == origin.link_id
+    });
+    if matches {
+        None
+    } else {
+        Some(format!(
+            "fenced link origin ({}/{}) may only mutate threads started by that same link",
+            origin.source_environment_id, origin.link_id
+        ))
+    }
+}
+
+fn check_handoff_mutation_lock(thread: &ThreadShell) -> Option<String> {
+    let handoff = thread.handoff.as_ref()?;
+    match handoff.status {
+        ThreadHandoffStatus::Released => Some(format!(
+            "thread {} has been handed off to {} and is read-only",
+            thread.id, handoff.target_environment_id
+        )),
+        ThreadHandoffStatus::Offered | ThreadHandoffStatus::Transferring => Some(format!(
+            "thread {} is currently locked for handoff to {}",
+            thread.id, handoff.target_environment_id
+        )),
+        ThreadHandoffStatus::Adopted
+        | ThreadHandoffStatus::Cancelled
+        | ThreadHandoffStatus::Failed => None,
+    }
+}
+
+fn bound_portable_items(items: &[TurnItem]) -> Vec<TurnItem> {
+    let mut selected = Vec::new();
+    let mut used_bytes = 0usize;
+
+    for item in items.iter().rev() {
+        if selected.len() >= MAX_PORTABLE_ITEMS {
+            break;
+        }
+        let portable = match item {
+            TurnItem::UserMessage {
+                id,
+                thread_id,
+                created_by,
+                creation_source,
+                sender_thread_id,
+                text,
+                created_at,
+                ..
+            } if !text.trim().is_empty() => TurnItem::UserMessage {
+                id: id.clone(),
+                thread_id: thread_id.clone(),
+                run_id: None,
+                created_by: *created_by,
+                creation_source: *creation_source,
+                sender_thread_id: sender_thread_id.clone(),
+                text: text.clone(),
+                created_at: created_at.clone(),
+            },
+            TurnItem::AssistantMessage {
+                id,
+                thread_id,
+                text,
+                created_at,
+                updated_at,
+                ..
+            } if !text.trim().is_empty() => TurnItem::AssistantMessage {
+                id: id.clone(),
+                thread_id: thread_id.clone(),
+                run_id: None,
+                text: text.clone(),
+                streaming: false,
+                created_at: created_at.clone(),
+                updated_at: updated_at.clone(),
+            },
+            _ => continue,
+        };
+
+        let text_len = match &portable {
+            TurnItem::UserMessage { text, .. } | TurnItem::AssistantMessage { text, .. } => {
+                text.len()
+            }
+            _ => 0,
+        };
+        if used_bytes + text_len > MAX_PORTABLE_BYTES {
+            if selected.is_empty() {
+                let budget = MAX_PORTABLE_BYTES;
+                let truncated = truncate_utf8_suffix(
+                    match &portable {
+                        TurnItem::UserMessage { text, .. }
+                        | TurnItem::AssistantMessage { text, .. } => text,
+                        _ => "",
+                    },
+                    budget,
+                );
+                let mut clipped = portable;
+                match &mut clipped {
+                    TurnItem::UserMessage { text, .. }
+                    | TurnItem::AssistantMessage { text, .. } => {
+                        *text = truncated;
+                    }
+                    _ => {}
+                }
+                selected.push(clipped);
+            }
+            break;
+        }
+        used_bytes += text_len;
+        selected.push(portable);
+    }
+
+    selected.reverse();
+    selected
+}
+
+fn truncate_utf8_suffix(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut start = text.len().saturating_sub(max_bytes);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+fn format_portable_context(items: &[TurnItem]) -> String {
+    let mut out = String::from(
+        "Imported conversation context from a previous environment. Use it as context; do not repeat it unless asked.",
+    );
+    for item in items {
+        let (label, text) = match item {
+            TurnItem::UserMessage { text, .. } => ("User", text.as_str()),
+            TurnItem::AssistantMessage { text, .. } => ("Assistant", text.as_str()),
+            _ => continue,
+        };
+        let chunk = format!("\n\n{label}:\n{text}");
+        if out.len() + chunk.len() > MAX_PORTABLE_BYTES {
+            break;
+        }
+        out.push_str(&chunk);
+    }
+    out
+}
+
+fn turn_item_id(item: &TurnItem) -> &TurnItemId {
+    match item {
+        TurnItem::UserMessage { id, .. }
+        | TurnItem::AssistantMessage { id, .. }
+        | TurnItem::Reasoning { id, .. }
+        | TurnItem::ToolCall { id, .. }
+        | TurnItem::RuntimeRequest { id, .. }
+        | TurnItem::Error { id, .. }
+        | TurnItem::SystemNote { id, .. } => id,
+    }
+}
+
+fn set_turn_item_thread(item: &mut TurnItem, new_thread_id: ThreadId) {
+    match item {
+        TurnItem::UserMessage {
+            thread_id, run_id, ..
+        }
+        | TurnItem::AssistantMessage {
+            thread_id, run_id, ..
+        }
+        | TurnItem::Reasoning {
+            thread_id, run_id, ..
+        }
+        | TurnItem::ToolCall {
+            thread_id, run_id, ..
+        }
+        | TurnItem::RuntimeRequest {
+            thread_id, run_id, ..
+        }
+        | TurnItem::Error {
+            thread_id, run_id, ..
+        }
+        | TurnItem::SystemNote {
+            thread_id, run_id, ..
+        } => {
+            *thread_id = new_thread_id;
+            *run_id = None;
+        }
+    }
+}
+
+fn turn_item_preview(item: &TurnItem) -> Option<String> {
+    match item {
+        TurnItem::UserMessage { text, .. } | TurnItem::AssistantMessage { text, .. } => {
+            Some(preview_text(text))
+        }
+        _ => None,
     }
 }

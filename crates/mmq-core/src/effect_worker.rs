@@ -5,12 +5,12 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use mmq_contracts::{
-    Actor, AggregateKind, CreationSource, EffectLane, IsoDateTime, OrchestrationCommand,
-    OrchestrationEvent, OutboxEffect, ProviderAdapter, ProviderEvent, ProviderInstanceDescriptor,
-    ProviderInstanceId, ProviderInterruptTurnInput, ProviderOpenSessionInput,
-    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
-    ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage, RequestStatus, RunId, RunStatus,
-    SessionId, ThreadId, ThreadStatus,
+    Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CreationSource, EffectLane,
+    IsoDateTime, OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProviderAdapter,
+    ProviderEvent, ProviderInstanceDescriptor, ProviderInstanceId, ProviderInterruptTurnInput,
+    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
+    ProviderStartTurnInput, ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage,
+    RequestStatus, RunId, RunStatus, SessionId, ThreadId, ThreadStatus, WorkspaceBackend,
 };
 use rusqlite::params;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::event_sink::{InternalWrite, PendingEvent};
 use crate::orchestrator::{Orchestrator, delegated_completion_text};
 use crate::projection::{ProjectionStore, ProviderSessionRecord, StoredOutboxEffect};
+use crate::workspace_hooks::CheckpointEngine;
 
 const WORKER_IDLE_FALLBACK_POLL: Duration = Duration::from_millis(250);
 
@@ -49,11 +50,13 @@ pub struct RegisteredProvider {
     pub enabled: bool,
 }
 
-/// Registry of active `ProviderAdapter` instances and an optional `McpSessionFactory`.
+/// Registry of active `ProviderAdapter` instances and optional runtime hooks.
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     providers: Arc<RwLock<HashMap<ProviderInstanceId, RegisteredProvider>>>,
     mcp_factory: Arc<RwLock<Option<Arc<dyn McpSessionFactory>>>>,
+    workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
+    checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
 }
 
 impl ProviderRegistry {
@@ -129,6 +132,38 @@ impl ProviderRegistry {
 
     pub fn mcp_session_factory(&self) -> Option<Arc<dyn McpSessionFactory>> {
         let slot = self.mcp_factory.read().expect("mcp_factory lock poisoned");
+        slot.clone()
+    }
+
+    pub fn set_workspace_backend(&self, backend: Arc<dyn WorkspaceBackend>) {
+        let mut slot = self
+            .workspace_backend
+            .write()
+            .expect("workspace_backend lock poisoned");
+        *slot = Some(backend);
+    }
+
+    pub fn workspace_backend(&self) -> Option<Arc<dyn WorkspaceBackend>> {
+        let slot = self
+            .workspace_backend
+            .read()
+            .expect("workspace_backend lock poisoned");
+        slot.clone()
+    }
+
+    pub fn set_checkpoint_engine(&self, engine: Arc<dyn CheckpointEngine>) {
+        let mut slot = self
+            .checkpoint_engine
+            .write()
+            .expect("checkpoint_engine lock poisoned");
+        *slot = Some(engine);
+    }
+
+    pub fn checkpoint_engine(&self) -> Option<Arc<dyn CheckpointEngine>> {
+        let slot = self
+            .checkpoint_engine
+            .read()
+            .expect("checkpoint_engine lock poisoned");
         slot.clone()
     }
 }
@@ -671,10 +706,17 @@ async fn execute_effect(
                 }
             }
 
+            let cwd = thread
+                .workspace
+                .as_ref()
+                .map(|ws| ws.root_path.clone())
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| project.map(|p| p.workspace_root));
+
             let policy = ProviderRuntimePolicy {
                 runtime_mode: run.runtime_mode,
                 interaction_mode: run.interaction_mode,
-                cwd: project.map(|p| p.workspace_root),
+                cwd,
                 max_runtime_mode: Some(orchestrator.config().host_max_runtime_mode),
                 env,
             };
@@ -905,12 +947,88 @@ async fn execute_effect(
             Ok(())
         }
         OutboxEffect::CaptureCheckpoint { thread_id, run_id } => {
-            debug!(
-                thread_id = %thread_id,
-                run_id = %run_id,
-                "captureCheckpoint effect received; workspace checkpoint capture lands in Wave 2"
-            );
-            Ok(())
+            let Some(engine) = registry
+                .checkpoint_engine()
+                .or_else(|| orchestrator.checkpoint_engine())
+            else {
+                debug!(
+                    thread_id = %thread_id,
+                    run_id = %run_id,
+                    "captureCheckpoint skipped; no CheckpointEngine registered"
+                );
+                return Ok(());
+            };
+
+            let (existing_cp, root_path) = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
+                    return Ok(());
+                };
+                let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
+                let existing = ProjectionStore::list_checkpoints(conn, thread_id)?
+                    .into_iter()
+                    .rev()
+                    .find(|cp| cp.run_id == *run_id);
+                let root_path = thread
+                    .workspace
+                    .as_ref()
+                    .map(|ws| ws.root_path.clone())
+                    .filter(|p| !p.trim().is_empty())
+                    .or_else(|| project.map(|p| p.workspace_root));
+                (existing, root_path)
+            };
+
+            if existing_cp
+                .as_ref()
+                .is_some_and(|cp| cp.status == CheckpointStatus::Captured)
+            {
+                return Ok(());
+            }
+
+            let mut checkpoint = existing_cp.unwrap_or_else(|| CheckpointRecord {
+                id: format!("cp_{run_id}"),
+                thread_id: thread_id.clone(),
+                run_id: run_id.clone(),
+                git_ref: String::new(),
+                tree_sha: None,
+                status: CheckpointStatus::Pending,
+                error: None,
+                created_at: IsoDateTime::now(),
+            });
+
+            let Some(root_path) = root_path else {
+                checkpoint.status = CheckpointStatus::Failed;
+                checkpoint.error = Some("no workspace root path available for checkpoint".to_owned());
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<()> {
+                    ProjectionStore::upsert_checkpoint(tx, &checkpoint)
+                })?;
+                anyhow::bail!("no workspace root path available for checkpoint");
+            };
+
+            match engine.capture(&root_path, thread_id, run_id).await {
+                Ok((git_ref, tree_sha)) => {
+                    checkpoint.git_ref = git_ref;
+                    checkpoint.tree_sha = Some(tree_sha);
+                    checkpoint.status = CheckpointStatus::Captured;
+                    checkpoint.error = None;
+                    let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                    db.transaction(|tx| -> Result<()> {
+                        ProjectionStore::upsert_checkpoint(tx, &checkpoint)
+                    })?;
+                    Ok(())
+                }
+                Err(err) => {
+                    checkpoint.status = CheckpointStatus::Failed;
+                    checkpoint.error = Some(err.to_string());
+                    let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                    db.transaction(|tx| -> Result<()> {
+                        ProjectionStore::upsert_checkpoint(tx, &checkpoint)
+                    })?;
+                    Err(err)
+                }
+            }
         }
     }
 }

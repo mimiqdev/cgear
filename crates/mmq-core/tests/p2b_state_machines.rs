@@ -1,0 +1,1226 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mmq_contracts::{
+    Actor, CheckpointRollbackSafety, CheckpointStatus, CommandId, CommandReceiptStatus,
+    CreationSource, DelegatedTaskId, EnvironmentId, HandoffId, HandoffTransferPayload,
+    InteractionMode, IsoDateTime, LinkOrigin, ModelSelection, OrchestrationCommand, PeerLinkId,
+    PeerLinkRecord, ProjectId, ProviderAdapter, ProviderAdapterError, ProviderApprovalCapabilities,
+    ProviderCapabilities, ProviderDriverKind, ProviderEvent, ProviderInstanceId,
+    ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+    ProviderRespondRequestInput, ProviderSessionCapabilities, ProviderStartTurnInput,
+    ProviderSteerTurnInput, ProviderStreamingCapabilities, ProviderToolCapabilities,
+    ProviderTurnCapabilities, RemoteDelegationRecord, RequestId, RunId, RunStatus, RuntimeMode,
+    RuntimePolicyEnforcement, RuntimeRequestKind, SessionId, ThreadHandoffMode,
+    ThreadHandoffStatus, ThreadId, ThreadStatus, TurnItem, TurnItemId, WorkspaceBackend,
+    WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
+};
+use mmq_core::{
+    CheckpointEngine, Database, EffectWorker, Orchestrator, OrchestratorConfig, PeerStore,
+    ProjectionStore, ProviderRegistry,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+fn test_capabilities() -> ProviderCapabilities {
+    ProviderCapabilities {
+        sessions: ProviderSessionCapabilities {
+            supports_model_switch_in_session: true,
+            supports_runtime_mode_switch_in_session: true,
+            can_resume_after_restart: false,
+        },
+        turns: ProviderTurnCapabilities {
+            supports_interrupt: true,
+            supports_active_steering: true,
+            supports_queued_messages: true,
+            emits_turn_started: true,
+            emits_turn_completed: true,
+        },
+        streaming: ProviderStreamingCapabilities {
+            streams_assistant_text: true,
+            streams_reasoning: false,
+            streams_tool_output: false,
+        },
+        tools: ProviderToolCapabilities {
+            emits_tool_started: true,
+            emits_tool_completed: true,
+            supports_mcp_tools: true,
+        },
+        approvals: ProviderApprovalCapabilities {
+            supports_command_approval: true,
+            supports_file_change_approval: true,
+            supports_structured_questions: true,
+        },
+        runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+    }
+}
+
+#[derive(Default)]
+struct RecordingProviderState {
+    senders: HashMap<SessionId, UnboundedSender<ProviderEvent>>,
+    opened_cwds: Vec<Option<String>>,
+    started_cwds: Vec<Option<String>>,
+    started_runs: Vec<(ThreadId, RunId)>,
+    auto_settle: bool,
+}
+
+#[derive(Clone)]
+struct RecordingProvider {
+    instance_id: ProviderInstanceId,
+    state: Arc<Mutex<RecordingProviderState>>,
+}
+
+impl RecordingProvider {
+    fn new(id: &str, auto_settle: bool) -> Self {
+        Self {
+            instance_id: ProviderInstanceId::new(id),
+            state: Arc::new(Mutex::new(RecordingProviderState {
+                auto_settle,
+                ..Default::default()
+            })),
+        }
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for RecordingProvider {
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.instance_id
+    }
+
+    fn driver(&self) -> ProviderDriverKind {
+        ProviderDriverKind::Pi
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        test_capabilities()
+    }
+
+    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+        Ok(vec![ProviderModelInfo {
+            id: "mock-model".to_owned(),
+            label: Some("Mock".to_owned()),
+            description: None,
+            options: Vec::new(),
+            context_window: Some(128_000),
+            is_default: Some(true),
+        }])
+    }
+
+    async fn open_session(
+        &self,
+        input: ProviderOpenSessionInput,
+        events: UnboundedSender<ProviderEvent>,
+    ) -> Result<String, ProviderAdapterError> {
+        let mut st = self.state.lock().unwrap();
+        st.opened_cwds.push(input.runtime_policy.cwd.clone());
+        st.senders.insert(input.session_id.clone(), events);
+        Ok(format!("native_{}", input.thread_id))
+    }
+
+    async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        let (tx, auto_settle) = {
+            let mut st = self.state.lock().unwrap();
+            st.started_cwds.push(input.runtime_policy.cwd.clone());
+            st.started_runs
+                .push((input.thread_id.clone(), input.run_id.clone()));
+            (st.senders.get(&input.session_id).cloned(), st.auto_settle)
+        };
+        if let Some(tx) = tx {
+            let now = IsoDateTime::now();
+            let _ = tx.send(ProviderEvent::TurnStarted {
+                thread_id: input.thread_id.clone(),
+                run_id: input.run_id.clone(),
+                native_turn_id: Some(format!("turn_{}", input.run_id)),
+                started_at: now.clone(),
+            });
+            if auto_settle {
+                let _ = tx.send(ProviderEvent::TextDelta {
+                    thread_id: input.thread_id.clone(),
+                    run_id: input.run_id.clone(),
+                    item_id: TurnItemId::generate(),
+                    delta: "done".to_owned(),
+                });
+                let _ = tx.send(ProviderEvent::TurnSettled {
+                    thread_id: input.thread_id,
+                    run_id: input.run_id,
+                    native_turn_id: None,
+                    summary: Some("done".to_owned()),
+                    completed_at: IsoDateTime::now(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn interrupt_turn(
+        &self,
+        _input: ProviderInterruptTurnInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn respond_to_request(
+        &self,
+        _input: ProviderRespondRequestInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+        self.state.lock().unwrap().senders.remove(session_id);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MockWorkspaceState {
+    prepared: Vec<(String, ThreadId)>,
+}
+
+#[derive(Clone, Default)]
+struct MockWorkspaceBackend {
+    state: Arc<Mutex<MockWorkspaceState>>,
+}
+
+#[async_trait]
+impl WorkspaceBackend for MockWorkspaceBackend {
+    fn kind(&self) -> WorkspaceBackendKind {
+        WorkspaceBackendKind::GitWorktree
+    }
+
+    async fn prepare_worktree(
+        &self,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        self.state
+            .lock()
+            .unwrap()
+            .prepared
+            .push((repo_root.to_owned(), thread_id.clone()));
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::GitWorktree,
+            root_path: format!("/tmp/worktrees/{thread_id}"),
+            branch: Some(format!("mmq/{thread_id}")),
+            base_commit: Some("abc1234".to_owned()),
+        })
+    }
+
+    async fn remove_worktree(
+        &self,
+        _binding: &WorkspaceBinding,
+    ) -> Result<(), WorkspaceBackendError> {
+        Ok(())
+    }
+
+    async fn inspect_workspace(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Shared,
+            backend: WorkspaceBackendKind::GitWorktree,
+            root_path: path.to_owned(),
+            branch: Some("main".to_owned()),
+            base_commit: Some("abc1234".to_owned()),
+        })
+    }
+}
+
+#[derive(Default)]
+struct MockCheckpointState {
+    captures: Vec<(String, ThreadId, RunId)>,
+    rollbacks: Vec<(String, String)>,
+    fail_capture: bool,
+    safety: Option<CheckpointRollbackSafety>,
+}
+
+#[derive(Clone, Default)]
+struct MockCheckpointEngine {
+    state: Arc<Mutex<MockCheckpointState>>,
+}
+
+#[async_trait]
+impl CheckpointEngine for MockCheckpointEngine {
+    async fn capture(
+        &self,
+        root_path: &str,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> anyhow::Result<(String, String)> {
+        let mut st = self.state.lock().unwrap();
+        st.captures
+            .push((root_path.to_owned(), thread_id.clone(), run_id.clone()));
+        if st.fail_capture {
+            anyhow::bail!("simulated git failure");
+        }
+        Ok((format!("refs/mmq/checkpoints/{run_id}"), format!("tree_{run_id}")))
+    }
+
+    async fn check_rollback_safety(
+        &self,
+        _root_path: &str,
+        _git_ref: &str,
+    ) -> anyhow::Result<CheckpointRollbackSafety> {
+        let st = self.state.lock().unwrap();
+        Ok(st.safety.clone().unwrap_or(CheckpointRollbackSafety {
+            safe: true,
+            reason: None,
+            dirty_files: Vec::new(),
+        }))
+    }
+
+    async fn rollback(&self, root_path: &str, git_ref: &str) -> anyhow::Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .rollbacks
+            .push((root_path.to_owned(), git_ref.to_owned()));
+        Ok(())
+    }
+}
+
+fn model_selection(instance_id: &str) -> ModelSelection {
+    ModelSelection {
+        instance_id: ProviderInstanceId::new(instance_id),
+        model: "mock-model".to_owned(),
+        options: Vec::new(),
+    }
+}
+
+async fn wait_until<F>(timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("condition not met within {timeout:?}");
+}
+
+fn make_orchestrator() -> Orchestrator {
+    let db = Database::open_in_memory().unwrap();
+    Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "host-a".to_owned(),
+            event_retention: 2_000,
+        },
+    )
+}
+
+async fn create_project(orch: &Orchestrator, id: &str, root: &str) -> ProjectId {
+    let project_id = ProjectId::new(id);
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: id.to_owned(),
+            workspace_root: root.to_owned(),
+            default_model_selection: Some(model_selection("pi-mock")),
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    project_id
+}
+
+#[tokio::test]
+async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
+    let orch = make_orchestrator();
+    let ws = MockWorkspaceBackend::default();
+    orch.set_workspace_backend(Arc::new(ws.clone()));
+
+    let provider = RecordingProvider::new("pi-mock", true);
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider.clone()), "Mock Pi", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "proj_wt", "/repo/main").await;
+    let thread_id = ThreadId::new("thr_wt");
+
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id,
+            title: "Worktree thread".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("hello worktree".to_owned()),
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            link_origin: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let thread = orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    let expected_root = format!("/tmp/worktrees/{thread_id}");
+    assert_eq!(
+        thread.workspace.as_ref().map(|w| w.root_path.as_str()),
+        Some(expected_root.as_str())
+    );
+    assert_eq!(
+        thread.workspace.as_ref().map(|w| w.mode),
+        Some(WorkspaceMode::Worktree)
+    );
+    assert_eq!(ws.state.lock().unwrap().prepared.len(), 1);
+
+    wait_until(Duration::from_secs(3), || {
+        !provider.state.lock().unwrap().started_cwds.is_empty()
+    })
+    .await;
+
+    let st = provider.state.lock().unwrap();
+    assert_eq!(st.opened_cwds.first(), Some(&Some(expected_root.clone())));
+    assert_eq!(st.started_cwds.first(), Some(&Some(expected_root)));
+
+    // Also confirm DelegatedTaskCreate with isolation: Worktree gets its own checkout.
+    drop(st);
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_shell(&thread_id)
+            .unwrap()
+            .is_some_and(|t| t.status == ThreadStatus::Idle)
+    })
+    .await;
+    let parent_run_id = orch
+        .get_thread_shell(&thread_id)
+        .unwrap()
+        .unwrap()
+        .latest_run_id
+        .unwrap();
+    let child_thread_id = ThreadId::new("thr_child_wt");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: thread_id,
+            parent_run_id,
+            child_thread_id: child_thread_id.clone(),
+            child_run_id: RunId::generate(),
+            title: "Child worktree".to_owned(),
+            task: "work isolated".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some("req_wt_1".to_owned()),
+            isolation: Some(WorkspaceMode::Worktree),
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let child_thread = orch.get_thread_shell(&child_thread_id).unwrap().unwrap();
+    let expected_child_root = format!("/tmp/worktrees/{child_thread_id}");
+    assert_eq!(
+        child_thread.workspace.as_ref().map(|w| w.root_path.as_str()),
+        Some(expected_child_root.as_str())
+    );
+    wait_until(Duration::from_secs(3), || {
+        provider
+            .state
+            .lock()
+            .unwrap()
+            .started_cwds
+            .contains(&Some(expected_child_root.clone()))
+    })
+    .await;
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn checkpoint_capture_and_safe_rollback() {
+    let orch = make_orchestrator();
+    let cp_engine = MockCheckpointEngine::default();
+    orch.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+
+    let project_id = create_project(&orch, "proj_cp", "/repo/cp").await;
+    let thread_id = ThreadId::new("thr_cp");
+    let run_id = RunId::new("run_cp_1");
+
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        project_id,
+        title: "CP Thread".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        workspace_mode: None,
+        link_origin: None,
+    })
+    .await
+    .unwrap();
+
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        text: "edit file".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: false,
+    })
+    .await
+    .unwrap();
+
+    // Complete turn WITHOUT starting EffectWorker first so checkpoint stays Pending.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        native_turn_id: None,
+        summary: Some("done".to_owned()),
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.runs[0].status, RunStatus::Completed);
+    assert_eq!(detail.checkpoints.len(), 1);
+    assert_eq!(detail.checkpoints[0].status, CheckpointStatus::Pending);
+
+    // Rejects rollback while checkpoint is still pending.
+    let pending_reject = orch
+        .dispatch(OrchestrationCommand::CheckpointRollback {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending_reject.status, CommandReceiptStatus::Rejected);
+    assert!(
+        pending_reject
+            .error
+            .unwrap()
+            .contains("pending")
+    );
+
+    // Start EffectWorker with CheckpointEngine registered -> captures checkpoint.
+    let registry = ProviderRegistry::new();
+    registry.set_checkpoint_engine(Arc::new(cp_engine.clone()));
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .is_some_and(|d| {
+                d.checkpoints
+                    .iter()
+                    .any(|cp| cp.run_id == run_id && cp.status == CheckpointStatus::Captured)
+            })
+    })
+    .await;
+
+    let cp = orch
+        .get_thread_detail(&thread_id)
+        .unwrap()
+        .unwrap()
+        .checkpoints
+        .into_iter()
+        .find(|c| c.run_id == run_id)
+        .unwrap();
+    assert_eq!(cp.git_ref, format!("refs/mmq/checkpoints/{run_id}"));
+    assert_eq!(cp.tree_sha.as_deref(), Some("tree_run_cp_1"));
+
+    // Safety check refusal stops rollback.
+    cp_engine.state.lock().unwrap().safety = Some(CheckpointRollbackSafety {
+        safe: false,
+        reason: Some("uncommitted edits".to_owned()),
+        dirty_files: vec!["src/main.rs".to_owned()],
+    });
+    let err = orch
+        .execute_checkpoint_rollback(&thread_id, &run_id)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("uncommitted edits"));
+    assert!(cp_engine.state.lock().unwrap().rollbacks.is_empty());
+
+    // Clear refusal -> command accepts and execute_checkpoint_rollback succeeds + logs SystemNote.
+    cp_engine.state.lock().unwrap().safety = Some(CheckpointRollbackSafety {
+        safe: true,
+        reason: None,
+        dirty_files: Vec::new(),
+    });
+    let ok_receipt = orch
+        .dispatch(OrchestrationCommand::CheckpointRollback {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_receipt.status, CommandReceiptStatus::Accepted);
+
+    orch.execute_checkpoint_rollback(&thread_id, &run_id)
+        .await
+        .unwrap();
+    assert_eq!(cp_engine.state.lock().unwrap().rollbacks.len(), 1);
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert!(detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::SystemNote { message, .. } if message.contains("Rolled back")
+    )));
+
+    // Failure during capture records Failed status while run stays Completed.
+    cp_engine.state.lock().unwrap().fail_capture = true;
+    let run_id_2 = RunId::new("run_cp_2");
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: run_id_2.clone(),
+        text: "second turn".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: false,
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_id_2.clone(),
+        native_turn_id: None,
+        summary: Some("done 2".to_owned()),
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .is_some_and(|d| {
+                d.checkpoints
+                    .iter()
+                    .any(|cp| cp.run_id == run_id_2 && cp.status == CheckpointStatus::Failed)
+            })
+    })
+    .await;
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .runs
+            .iter()
+            .find(|r| r.id == run_id_2)
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    let failed_reject = orch
+        .dispatch(OrchestrationCommand::CheckpointRollback {
+            command_id: CommandId::generate(),
+            thread_id,
+            run_id: run_id_2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(failed_reject.status, CommandReceiptStatus::Rejected);
+    assert!(failed_reject.error.unwrap().contains("failed"));
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch, "proj_lo", "/repo/lo").await;
+    let host_thread = ThreadId::new("thr_host");
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: host_thread.clone(),
+        project_id: project_id.clone(),
+        title: "Host thread".to_owned(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        workspace_mode: None,
+        link_origin: None,
+    })
+    .await
+    .unwrap();
+
+    let fenced_a = LinkOrigin {
+        source_environment_id: EnvironmentId::new("env_peer_a"),
+        link_id: PeerLinkId::new("peer_a"),
+        fenced: true,
+    };
+    let fenced_b = LinkOrigin {
+        source_environment_id: EnvironmentId::new("env_peer_b"),
+        link_id: PeerLinkId::new("peer_b"),
+        fenced: true,
+    };
+
+    // Fenced caller cannot create/update/delete projects.
+    let create_proj = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: ProjectId::new("proj_denied"),
+                title: "Denied".to_owned(),
+                workspace_root: "/nope".to_owned(),
+                default_model_selection: None,
+            },
+            RuntimeMode::FullAccess,
+            Some(fenced_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_proj.status, CommandReceiptStatus::Rejected);
+
+    let update_proj = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::ProjectUpdate {
+                command_id: CommandId::generate(),
+                project_id: project_id.clone(),
+                title: Some("Hijack".to_owned()),
+                default_model_selection: None,
+            },
+            RuntimeMode::FullAccess,
+            Some(fenced_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_proj.status, CommandReceiptStatus::Rejected);
+
+    let delete_proj = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::ProjectDelete {
+                command_id: CommandId::generate(),
+                project_id: project_id.clone(),
+            },
+            RuntimeMode::FullAccess,
+            Some(fenced_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_proj.status, CommandReceiptStatus::Rejected);
+
+    // Fenced caller cannot mutate host thread.
+    let mutate_host = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::ThreadUpdate {
+                command_id: CommandId::generate(),
+                thread_id: host_thread.clone(),
+                title: Some("Hijack".to_owned()),
+                model_selection: None,
+                runtime_mode: None,
+                interaction_mode: None,
+            },
+            RuntimeMode::FullAccess,
+            Some(fenced_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mutate_host.status, CommandReceiptStatus::Rejected);
+
+    // Fenced caller creates a thread -> stamped with fenced_a.
+    let peer_thread = ThreadId::new("thr_peer_a");
+    let create_peer = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: peer_thread.clone(),
+                project_id,
+                title: "Peer A thread".to_owned(),
+                model_selection: model_selection("pi-mock"),
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Mcp,
+                initial_text: Some("start".to_owned()),
+                workspace_mode: None,
+                // Attempt to spoof None origin; fencing must overwrite it.
+                link_origin: None,
+            },
+            RuntimeMode::Auto,
+            Some(fenced_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_peer.status, CommandReceiptStatus::Accepted);
+    let stored = orch.get_thread_shell(&peer_thread).unwrap().unwrap();
+    assert_eq!(stored.link_origin.as_ref(), Some(&fenced_a));
+
+    // Another fenced link cannot mutate peer_a's thread.
+    let cross_origin = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::ThreadUpdate {
+                command_id: CommandId::generate(),
+                thread_id: peer_thread.clone(),
+                title: Some("Cross".to_owned()),
+                model_selection: None,
+                runtime_mode: None,
+                interaction_mode: None,
+            },
+            RuntimeMode::FullAccess,
+            Some(fenced_b),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status, CommandReceiptStatus::Rejected);
+
+    // Same fenced link CAN mutate its own thread and spawn a stamped child thread.
+    let same_origin = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::ThreadUpdate {
+                command_id: CommandId::generate(),
+                thread_id: peer_thread.clone(),
+                title: Some("Updated by Peer A".to_owned()),
+                model_selection: None,
+                runtime_mode: None,
+                interaction_mode: None,
+            },
+            RuntimeMode::Auto,
+            Some(fenced_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin.status, CommandReceiptStatus::Accepted);
+
+    let parent_run_id = stored.latest_run_id.unwrap();
+    let child_id = ThreadId::new("thr_peer_a_child");
+    let spawn = orch
+        .dispatch_with_origin(
+            OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: peer_thread,
+                parent_run_id,
+                child_thread_id: child_id.clone(),
+                child_run_id: RunId::generate(),
+                title: "Child".to_owned(),
+                task: "help".to_owned(),
+                role: None,
+                model_selection: model_selection("pi-mock"),
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: None,
+            },
+            RuntimeMode::Auto,
+            Some(fenced_a.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spawn.status, CommandReceiptStatus::Accepted);
+    let child = orch.get_thread_shell(&child_id).unwrap().unwrap();
+    assert_eq!(child.link_origin.as_ref(), Some(&fenced_a));
+}
+
+#[tokio::test]
+async fn thread_handoff_state_machine_and_handback() {
+    let source = make_orchestrator();
+    let target = {
+        let db = Database::open_in_memory().unwrap();
+        Orchestrator::new(
+            db,
+            OrchestratorConfig {
+                host_max_runtime_mode: RuntimeMode::FullAccess,
+                display_name: "host-b".to_owned(),
+                event_retention: 2_000,
+            },
+        )
+    };
+    let source_ws = MockWorkspaceBackend::default();
+    source.set_workspace_backend(Arc::new(source_ws));
+
+    let src_project = create_project(&source, "proj_src", "/repo/src").await;
+    let dst_project = create_project(&target, "proj_dst", "/repo/dst").await;
+    let thread_id = ThreadId::new("thr_ho");
+    let run_id = RunId::new("run_ho_1");
+
+    source
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id: src_project,
+            title: "Portable thread".to_owned(),
+            model_selection: model_selection("pi-mock"),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            workspace_mode: Some(WorkspaceMode::Worktree),
+            link_origin: None,
+        })
+        .await
+        .unwrap();
+
+    let original_ws = source
+        .get_thread_shell(&thread_id)
+        .unwrap()
+        .unwrap()
+        .workspace
+        .unwrap();
+
+    // Start a run -> offer_handoff must fail while active.
+    source
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            text: "working".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+        })
+        .await
+        .unwrap();
+    let target_env = target.get_or_init_environment_meta().unwrap().environment_id;
+    assert!(
+        source
+            .offer_handoff(
+                &thread_id,
+                ThreadHandoffMode::WithWorkspace,
+                target_env.clone(),
+                Some(dst_project.clone()),
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    // Open a pending request and settle run -> still blocked by pending request.
+    let req_id = RequestId::generate();
+    source
+        .ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            request_id: req_id.clone(),
+            native_request_id: None,
+            kind: RuntimeRequestKind::Command,
+            prompt: Some("approve?".to_owned()),
+            reason: None,
+            tool_name: None,
+            input: None,
+            questions: Vec::new(),
+            created_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    source
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            native_turn_id: None,
+            summary: Some("answer".to_owned()),
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        source
+            .offer_handoff(
+                &thread_id,
+                ThreadHandoffMode::WithWorkspace,
+                target_env.clone(),
+                Some(dst_project.clone()),
+                None,
+            )
+            .await
+            .is_err()
+    );
+
+    // Resolve pending request -> offer_handoff succeeds and locks thread.
+    source
+        .dispatch(OrchestrationCommand::RuntimeRequestRespond {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: req_id,
+            decision: Some(mmq_contracts::ApprovalDecision::Accept),
+            feedback: None,
+            answers: None,
+            answered_by: Actor::User,
+        })
+        .await
+        .unwrap();
+
+    let offered = source
+        .offer_handoff(
+            &thread_id,
+            ThreadHandoffMode::WithWorkspace,
+            target_env.clone(),
+            Some(dst_project.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offered.status, ThreadHandoffStatus::Offered);
+
+    // Cancel before release unlocks the thread.
+    let cancelled = source.cancel_handoff(&offered.id).await.unwrap();
+    assert_eq!(cancelled.status, ThreadHandoffStatus::Cancelled);
+    assert!(
+        source
+            .get_thread_shell(&thread_id)
+            .unwrap()
+            .unwrap()
+            .handoff
+            .is_none()
+    );
+
+    // Re-offer and release -> source is read-only and cancel is refused.
+    let offered2 = source
+        .offer_handoff(
+            &thread_id,
+            ThreadHandoffMode::WithWorkspace,
+            target_env.clone(),
+            Some(dst_project.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    let released = source.mark_handoff_released(&offered2.id).await.unwrap();
+    assert_eq!(released.status, ThreadHandoffStatus::Released);
+    assert!(source.cancel_handoff(&offered2.id).await.is_err());
+
+    let blocked_send = source
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: RunId::generate(),
+            text: "should fail".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(blocked_send.status, CommandReceiptStatus::Rejected);
+    assert!(blocked_send.error.unwrap().contains("read-only"));
+
+    // Build portable context (strips run_ids and keeps only user/assistant items).
+    let (items, portable_context) = source.build_portable_context(&thread_id).unwrap();
+    assert!(!items.is_empty());
+    assert!(portable_context.len() <= 32_000);
+    assert!(items.iter().all(|it| matches!(
+        it,
+        TurnItem::UserMessage { run_id: None, .. }
+            | TurnItem::AssistantMessage { run_id: None, .. }
+    )));
+
+    // Adopt on target host -> lands in approval-required, idle, no auto-run.
+    let src_shell = source.get_thread_shell(&thread_id).unwrap().unwrap();
+    let payload = HandoffTransferPayload {
+        handoff_id: offered2.id.clone(),
+        thread: src_shell,
+        transcript_items: items,
+        portable_context,
+        workspace_bundle: None,
+        target_project_id: Some(dst_project),
+    };
+    let adopted_ws = WorkspaceBinding {
+        mode: WorkspaceMode::Worktree,
+        backend: WorkspaceBackendKind::GitWorktree,
+        root_path: "/repo/dst-wt".to_owned(),
+        branch: Some("handoff/thr_ho".to_owned()),
+        base_commit: None,
+    };
+    let adopted = target
+        .adopt_handoff(payload.clone(), Some(adopted_ws.clone()))
+        .await
+        .unwrap();
+    assert_eq!(adopted.runtime_mode, RuntimeMode::ApprovalRequired);
+    assert_eq!(adopted.status, ThreadStatus::Idle);
+    assert!(adopted.active_run_id.is_none());
+    assert_eq!(adopted.workspace, Some(adopted_ws.clone()));
+    assert_eq!(
+        adopted.handoff.as_ref().map(|h| h.status),
+        Some(ThreadHandoffStatus::Adopted)
+    );
+
+    // Repeating adopt_handoff with the same handoff_id is idempotent.
+    let adopted_again = target
+        .adopt_handoff(payload, Some(adopted_ws))
+        .await
+        .unwrap();
+    assert_eq!(adopted_again.item_count, adopted.item_count);
+
+    // Add a new message on target and hand back to source -> unlocks source, preserves original workspace, appends only new items!
+    let new_item = TurnItem::UserMessage {
+        id: TurnItemId::new("item_from_target"),
+        thread_id: thread_id.clone(),
+        run_id: None,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        text: "follow-up on target".to_owned(),
+        created_at: IsoDateTime::now(),
+    };
+    let (target_items, target_context) = {
+        let (mut existing_items, ctx) = target.build_portable_context(&thread_id).unwrap();
+        existing_items.push(new_item.clone());
+        (existing_items, ctx)
+    };
+    let handback_payload = HandoffTransferPayload {
+        handoff_id: HandoffId::new("handoff_back_1"),
+        thread: target.get_thread_shell(&thread_id).unwrap().unwrap(),
+        transcript_items: target_items,
+        portable_context: target_context,
+        workspace_bundle: None,
+        target_project_id: None,
+    };
+    let handed_back = source.adopt_handoff(handback_payload, None).await.unwrap();
+    assert_eq!(
+        handed_back.handoff.as_ref().map(|h| h.status),
+        Some(ThreadHandoffStatus::Adopted)
+    );
+    assert_eq!(handed_back.workspace, Some(original_ws));
+    let src_detail = source.get_thread_detail(&thread_id).unwrap().unwrap();
+    let count_new = src_detail
+        .items
+        .iter()
+        .filter(|it| matches!(it, TurnItem::UserMessage { id, .. } if id.as_str() == "item_from_target"))
+        .count();
+    assert_eq!(count_new, 1);
+
+    // Source is now unlocked and accepts new messages again.
+    let resumed_send = source
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id,
+            run_id: RunId::generate(),
+            text: "back home".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed_send.status, CommandReceiptStatus::Accepted);
+}
+
+#[test]
+fn peer_store_crud_and_idempotency() {
+    let db = Database::open_in_memory().unwrap();
+    let conn = db.connection();
+
+    // Seed project, thread, run for FK constraints on remote_delegations.
+    let now = IsoDateTime::now();
+    let project_id = ProjectId::new("proj_ps");
+    let thread_id = ThreadId::new("thr_ps");
+    let run_id = RunId::new("run_ps");
+    conn.execute(
+        "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
+         VALUES (?1, 'P', '/r', ?2, ?2)",
+        [project_id.as_str(), now.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads (id, project_id, title, created_by, creation_source, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, root_thread_id, status, created_at, updated_at)
+         VALUES (?1, ?2, 'T', 'user', 'client', 'pi', '{\"instanceId\":\"pi\",\"model\":\"m\"}', 'auto', 'default', ?1, 'idle', ?3, ?3)",
+        [thread_id.as_str(), project_id.as_str(), now.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runs (id, thread_id, ordinal, status, provider_instance_id, model_selection_json, runtime_mode, interaction_mode, created_by, creation_source, requested_at)
+         VALUES (?1, ?2, 1, 'running', 'pi', '{\"instanceId\":\"pi\",\"model\":\"m\"}', 'auto', 'default', 'user', 'client', ?3)",
+        [run_id.as_str(), thread_id.as_str(), now.as_str()],
+    )
+    .unwrap();
+
+    // peer_links CRUD
+    let link = PeerLinkRecord {
+        id: PeerLinkId::new("peer_1"),
+        peer_environment_id: EnvironmentId::new("env_2"),
+        peer_name: "Laptop".to_owned(),
+        peer_base_url: "http://127.0.0.1:4000".to_owned(),
+        max_runtime_mode: RuntimeMode::AutoAcceptEdits,
+        access_token_hint: "abcd".to_owned(),
+        created_at: now.clone(),
+        revoked_at: None,
+    };
+    PeerStore::insert_peer_link(conn, &link, "secret-token").unwrap();
+    assert_eq!(PeerStore::list_peer_links(conn, false).unwrap().len(), 1);
+    let (fetched, token) = PeerStore::get_peer_link_with_token(conn, &link.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.id, link.id);
+    assert_eq!(token, "secret-token");
+    assert!(PeerStore::revoke_peer_link(conn, &link.id, &now).unwrap());
+    assert!(PeerStore::list_peer_links(conn, false).unwrap().is_empty());
+    assert_eq!(PeerStore::list_peer_links(conn, true).unwrap().len(), 1);
+
+    // remote_delegations idempotent upsert by (parent_run_id, client_request_id)
+    let del1 = RemoteDelegationRecord {
+        task_id: DelegatedTaskId::new("task_r1"),
+        parent_thread_id: thread_id.clone(),
+        parent_run_id: run_id.clone(),
+        target_environment_id: EnvironmentId::new("env_2"),
+        remote_thread_id: None,
+        remote_run_id: None,
+        client_request_id: Some("idem_1".to_owned()),
+        status: RunStatus::Queued,
+        summary: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let mut del2 = del1.clone();
+    del2.task_id = DelegatedTaskId::new("task_r2");
+    let first = PeerStore::upsert_remote_delegation(conn, &del1).unwrap();
+    let second = PeerStore::upsert_remote_delegation(conn, &del2).unwrap();
+    assert_eq!(first.task_id, DelegatedTaskId::new("task_r1"));
+    assert_eq!(second.task_id, DelegatedTaskId::new("task_r1"));
+    assert_eq!(
+        PeerStore::list_remote_delegations(conn, &thread_id)
+            .unwrap()
+            .len(),
+        1
+    );
+    let updated = PeerStore::update_remote_delegation_status(
+        conn,
+        &del1.task_id,
+        RunStatus::Completed,
+        Some("finished"),
+        &now,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(updated.status, RunStatus::Completed);
+    assert_eq!(updated.summary.as_deref(), Some("finished"));
+
+    // Verify ProjectionStore::list_checkpoints returns empty cleanly.
+    assert!(
+        ProjectionStore::list_checkpoints(conn, &thread_id)
+            .unwrap()
+            .is_empty()
+    );
+}
