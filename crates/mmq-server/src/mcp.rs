@@ -42,10 +42,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "delegate_task",
     "task_status",
     "task_cancel",
-    "t3_thread_list",
-    "t3_thread_read",
-    "t3_thread_send",
-    "t3_thread_interrupt",
+    "mmq_thread_list",
+    "mmq_thread_read",
+    "mmq_thread_send",
+    "mmq_thread_interrupt",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -244,10 +244,10 @@ impl OrchestratorMcpService {
             "delegate_task" => self.delegate_task(args).await,
             "task_status" => self.task_status(args).await,
             "task_cancel" => self.task_cancel(args).await,
-            "t3_thread_list" => self.thread_list(args),
-            "t3_thread_read" => self.thread_read(args),
-            "t3_thread_send" => self.thread_send(args).await,
-            "t3_thread_interrupt" => self.thread_interrupt(args).await,
+            "mmq_thread_list" => self.thread_list(args),
+            "mmq_thread_read" => self.thread_read(args),
+            "mmq_thread_send" => self.thread_send(args).await,
+            "mmq_thread_interrupt" => self.thread_interrupt(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -1517,7 +1517,7 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "t3_thread_list",
+            "name": "mmq_thread_list",
             "description": "List threads in the current project, newest first.",
             "inputSchema": {
                 "type": "object",
@@ -1536,7 +1536,7 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "t3_thread_read",
+            "name": "mmq_thread_read",
             "description": "Read one thread with its runs, items, pending requests, and delegated tasks.",
             "inputSchema": {
                 "type": "object",
@@ -1555,7 +1555,7 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "t3_thread_send",
+            "name": "mmq_thread_send",
             "description": "Send a message to another thread. mode auto queues when the target is running; queue always queues; steer steers an active run; restart interrupts then sends.",
             "inputSchema": {
                 "type": "object",
@@ -1574,7 +1574,7 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "t3_thread_interrupt",
+            "name": "mmq_thread_interrupt",
             "description": "Interrupt a thread's running turn. No runId targets the active run.",
             "inputSchema": {
                 "type": "object",

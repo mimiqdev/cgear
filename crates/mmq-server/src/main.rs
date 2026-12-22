@@ -74,6 +74,9 @@ struct ServeArgs {
     /// Path to the `agy` (Antigravity) executable.
     #[arg(long)]
     agy_bin: Option<String>,
+    /// Optional Antigravity `--gemini-dir` profile directory (also read from `MMQ_AGY_GEMINI_DIR`).
+    #[arg(long)]
+    agy_gemini_dir: Option<PathBuf>,
     /// Optional directory containing packaged NSH Web UI assets (e.g. `.nsh/out/web/mmq-studio`).
     #[arg(long)]
     web_dir: Option<PathBuf>,
@@ -204,8 +207,15 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let codex_adapter = Arc::new(CodexProviderAdapter::new(codex_config));
 
     let agy_instance_id = ProviderInstanceId::new("antigravity");
-    let agy_config = AntigravityAdapterConfig::new(agy_instance_id)
+    let mut agy_config = AntigravityAdapterConfig::new(agy_instance_id)
         .with_binary_path(args.agy_bin.clone().unwrap_or_else(|| "agy".to_owned()));
+    if let Some(gemini_dir) = args
+        .agy_gemini_dir
+        .clone()
+        .or_else(|| std::env::var_os("MMQ_AGY_GEMINI_DIR").map(PathBuf::from))
+    {
+        agy_config = agy_config.with_gemini_dir(gemini_dir);
+    }
     let agy_adapter = Arc::new(AntigravityProviderAdapter::new(agy_config));
 
     let registry = ProviderRegistry::new();

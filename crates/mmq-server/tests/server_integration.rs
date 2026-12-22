@@ -768,10 +768,10 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         "delegate_task",
         "task_status",
         "task_cancel",
-        "t3_thread_list",
-        "t3_thread_read",
-        "t3_thread_send",
-        "t3_thread_interrupt",
+        "mmq_thread_list",
+        "mmq_thread_read",
+        "mmq_thread_send",
+        "mmq_thread_interrupt",
     ] {
         assert!(
             names.contains(&expected),
@@ -879,7 +879,7 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         "expected delegated summary from fake pi: {completed}"
     );
 
-    let listed_threads = mcp_call_tool(addr, &mcp_token, 7, "t3_thread_list", json!({})).await;
+    let listed_threads = mcp_call_tool(addr, &mcp_token, 7, "mmq_thread_list", json!({})).await;
     assert_eq!(listed_threads["isError"], false, "{listed_threads}");
     let threads = listed_threads["structuredContent"]["threads"]
         .as_array()
@@ -899,7 +899,7 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         addr,
         &mcp_token,
         8,
-        "t3_thread_read",
+        "mmq_thread_read",
         json!({ "threadId": child_thread_id, "limit": 5 }),
     )
     .await;
@@ -936,12 +936,12 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     assert_eq!(cancelled["structuredContent"]["status"], "cancelled");
     assert_eq!(cancelled["structuredContent"]["workState"], "cancelled");
 
-    // t3_thread_send + t3_thread_interrupt drive another thread over MCP.
+    // mmq_thread_send + mmq_thread_interrupt drive another thread over MCP.
     let sent = mcp_call_tool(
         addr,
         &mcp_token,
         11,
-        "t3_thread_send",
+        "mmq_thread_send",
         json!({ "threadId": child_thread_id, "text": "WAIT_FOR_MCP", "mode": "auto" }),
     )
     .await;
@@ -951,7 +951,7 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         addr,
         &mcp_token,
         12,
-        "t3_thread_interrupt",
+        "mmq_thread_interrupt",
         json!({
             "threadId": child_thread_id,
             "runId": sent["structuredContent"]["runId"],

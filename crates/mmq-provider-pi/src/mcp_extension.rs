@@ -275,7 +275,7 @@ function parseSseOrJson(body, contentType) {
 }
 
 function shouldRegisterTool(name) {
-  return ORCHESTRATION_TOOL_ALLOWLIST.has(name) || name.startsWith("t3_thread_");
+  return ORCHESTRATION_TOOL_ALLOWLIST.has(name) || name.startsWith("mmq_thread_");
 }
 
 function mcpModelContent(result) {
