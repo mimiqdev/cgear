@@ -4,10 +4,12 @@ import type {
   CommandReceipt,
   EnvironmentId,
   OrchestrationCommand,
+  PeerLinkId,
   RpcError,
+  TerminalId,
   ThreadId,
 } from "../contracts";
-import type { ConnectionState, EnvironmentStore } from "./environmentStore";
+import { peerThreadKey, type ConnectionState, type EnvironmentStore } from "./environmentStore";
 import {
   CommandRejectedError,
   RpcWebSocket,
@@ -15,6 +17,7 @@ import {
   buildWsUrl,
   dispatchCommand as dispatchCommandHttp,
   fetchEnvironmentDescriptor,
+  fetchPeerLinks,
   fetchProviders,
   isAuthHttpError,
   isAuthRpcError,
@@ -49,6 +52,11 @@ interface PendingCommand {
   resolve(receipt: CommandReceipt): void;
   reject(error: unknown): void;
   timer: number;
+}
+
+interface PeerThreadSubscription {
+  linkId: PeerLinkId;
+  remoteThreadId: ThreadId;
 }
 
 export interface EnvironmentSupervisorOptions {
@@ -86,6 +94,8 @@ export class EnvironmentSupervisor {
   private failureCount = 0;
   private socket: RpcWebSocket | null = null;
   private subscribedThreadId: ThreadId | null = null;
+  private readonly peerThreadSubscriptions = new Map<string, PeerThreadSubscription>();
+  private readonly activeTerminals = new Map<TerminalId, ThreadId>();
   private retryTimer: number | undefined;
   private sleepResolve: ((reason: "timeout" | "retry" | "stopped") => void) | null = null;
   private connectGeneration = 0;
@@ -205,6 +215,75 @@ export class EnvironmentSupervisor {
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     void socket.unsubscribeThread(threadId).catch(() => undefined);
+  }
+
+  /** Subscribes to a remote thread stream relayed through a peer link. */
+  subscribePeerThread(linkId: PeerLinkId, remoteThreadId: ThreadId, afterSeq?: number): void {
+    this.peerThreadSubscriptions.set(peerThreadKey(linkId, remoteThreadId), {
+      linkId,
+      remoteThreadId,
+    });
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    const seq = afterSeq ?? this.store.getPeerThreadSeq(linkId, remoteThreadId);
+    void socket
+      .subscribePeerThread(linkId, remoteThreadId, seq > 0 ? seq : undefined)
+      .catch((error) => {
+        if (!this.stopped) this.store.lastError.set(messageOf(error));
+      });
+  }
+
+  unsubscribePeerThread(linkId: PeerLinkId, remoteThreadId: ThreadId): void {
+    this.peerThreadSubscriptions.delete(peerThreadKey(linkId, remoteThreadId));
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    void socket.unsubscribePeerThread(linkId, remoteThreadId).catch(() => undefined);
+  }
+
+  /**
+   * Attaches a terminal stream. The attachment is remembered and re-sent after
+   * every reconnect so the terminal keeps streaming across transport drops.
+   */
+  async terminalAttach(threadId: ThreadId, terminalId: TerminalId): Promise<void> {
+    this.activeTerminals.set(terminalId, threadId);
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    try {
+      await socket.terminalAttach(threadId, terminalId);
+    } catch (error) {
+      if (!this.stopped) this.store.lastError.set(messageOf(error));
+    }
+  }
+
+  async terminalDetach(terminalId: TerminalId): Promise<void> {
+    this.activeTerminals.delete(terminalId);
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    try {
+      await socket.terminalDetach(terminalId);
+    } catch {
+      // Detach is best-effort; the socket may already be closing.
+    }
+  }
+
+  async terminalInput(terminalId: TerminalId, data: string): Promise<void> {
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    try {
+      await socket.terminalInput(terminalId, data);
+    } catch (error) {
+      if (!this.stopped) this.store.lastError.set(messageOf(error));
+    }
+  }
+
+  async terminalResize(terminalId: TerminalId, cols: number, rows: number): Promise<void> {
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    try {
+      await socket.terminalResize(terminalId, cols, rows);
+    } catch (error) {
+      if (!this.stopped) this.store.lastError.set(messageOf(error));
+    }
   }
 
   private async runLoop(): Promise<void> {
@@ -333,6 +412,19 @@ export class EnvironmentSupervisor {
       const threadSeq = this.store.getThreadSeq(threadId);
       await socket.subscribeThread(threadId, threadSeq > 0 ? threadSeq : undefined);
     }
+
+    for (const subscription of this.peerThreadSubscriptions.values()) {
+      const seq = this.store.getPeerThreadSeq(subscription.linkId, subscription.remoteThreadId);
+      await socket.subscribePeerThread(
+        subscription.linkId,
+        subscription.remoteThreadId,
+        seq > 0 ? seq : undefined,
+      );
+    }
+
+    for (const [terminalId, terminalThreadId] of this.activeTerminals) {
+      await socket.terminalAttach(terminalThreadId, terminalId);
+    }
   }
 
   private createSocketHandlers(): RpcWebSocketHandlers {
@@ -348,6 +440,15 @@ export class EnvironmentSupervisor {
       },
       onError: (error, requestId) => {
         this.handleServerError(error, requestId);
+      },
+      onTerminalOutput: (terminalId, data) => {
+        if (!this.stopped) this.store.applyTerminalOutput(terminalId, data);
+      },
+      onTerminalExit: (terminalId, exitCode) => {
+        if (!this.stopped) this.store.applyTerminalExit(terminalId, exitCode);
+      },
+      onPeerThreadEvent: (linkId, remoteThreadId, message) => {
+        if (!this.stopped) this.store.applyPeerThreadMessage(linkId, remoteThreadId, message);
       },
     };
   }
@@ -429,6 +530,9 @@ export class EnvironmentSupervisor {
       const providers = await fetchProviders(this.baseUrl, this.token);
       if (this.stopped || generation !== this.connectGeneration) return;
       this.store.setProviders(providers);
+      const peerLinks = await fetchPeerLinks(this.baseUrl, this.token);
+      if (this.stopped || generation !== this.connectGeneration) return;
+      this.store.setPeerLinks(peerLinks);
     } catch (error) {
       if (this.stopped || generation !== this.connectGeneration) return;
       if (isAuthHttpError(error)) {

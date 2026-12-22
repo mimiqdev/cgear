@@ -3,11 +3,14 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 import type {
   EnvironmentDescriptor,
   EnvironmentId,
+  PeerLinkId,
+  PeerLinkRecord,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
   ProjectShell,
   ShellStreamMessage,
+  TerminalId,
   ThreadDetail,
   ThreadId,
   ThreadShell,
@@ -21,6 +24,22 @@ export type ConnectionState =
   | "connected"
   | "reconnecting"
   | "auth_error";
+
+export function peerThreadKey(linkId: PeerLinkId, remoteThreadId: ThreadId): string {
+  return `${linkId}:${remoteThreadId}`;
+}
+
+export interface TerminalBuffer {
+  terminalId: TerminalId;
+  chunks: string[];
+  output: string;
+  exitCode: number | null;
+  exited: boolean;
+}
+
+function emptyTerminalBuffer(terminalId: TerminalId): TerminalBuffer {
+  return { terminalId, chunks: [], output: "", exitCode: null, exited: false };
+}
 
 function upsertById<T>(list: readonly T[], value: T, idOf: (entry: T) => string): T[] {
   const targetId = idOf(value);
@@ -78,10 +97,23 @@ export class EnvironmentStore {
   readonly activeThreadId: Signal<ThreadId | null> = signal<ThreadId | null>(null);
   readonly activeThreadDetail: Accessor<ThreadDetail | null>;
 
+  /** Remote peer links associated with this environment. */
+  readonly peerLinks: Signal<PeerLinkRecord[]> = signal<PeerLinkRecord[]>([]);
+  /** Peer thread detail cache, keyed by `${linkId}:${remoteThreadId}`. */
+  readonly peerThreadDetails: Signal<Record<string, ThreadDetail>> = signal<
+    Record<string, ThreadDetail>
+  >({});
+  /** Terminal output buffers, keyed by terminal id. */
+  readonly terminalBuffers: Signal<Record<TerminalId, TerminalBuffer>> = signal<
+    Record<TerminalId, TerminalBuffer>
+  >({});
+
   /** Per-thread detail cache, keyed by thread id. */
   readonly threadDetails = new Map<ThreadId, ThreadDetail>();
   /** Last committed thread stream sequence per thread. */
   readonly threadSeqMap = new Map<ThreadId, number>();
+  /** Last committed peer thread stream sequence per `${linkId}:${remoteThreadId}`. */
+  readonly peerThreadSeqMap = new Map<string, number>();
 
   private readonly detailsRevision = signal<number>(0);
 
@@ -252,34 +284,62 @@ export class EnvironmentStore {
 
   private applyThreadMessageTo(threadId: ThreadId, msg: ThreadStreamMessage): void {
     const currentSeq = this.threadSeqMap.get(threadId) ?? 0;
+    const result = this.applyStreamMessage(
+      this.threadDetails.get(threadId),
+      currentSeq,
+      msg,
+      () => this.threads().find((thread) => thread.id === threadId),
+    );
+    if (result === null) return;
+    this.threadDetails.set(threadId, result.detail);
+    this.threadSeqMap.set(threadId, result.seq);
+    if (this.activeThreadId() === threadId) {
+      this.detailsRevision.update((revision) => revision + 1);
+    }
+  }
 
+  /** Applies a peer thread stream message to the remote thread cache. */
+  applyPeerThreadMessage(
+    linkId: PeerLinkId,
+    remoteThreadId: ThreadId,
+    msg: ThreadStreamMessage,
+  ): void {
+    const key = peerThreadKey(linkId, remoteThreadId);
+    const currentSeq = this.peerThreadSeqMap.get(key) ?? 0;
+    const current = this.peerThreadDetails();
+    const result = this.applyStreamMessage(current[key], currentSeq, msg, () => undefined);
+    if (result === null) return;
+    this.peerThreadSeqMap.set(key, result.seq);
+    this.peerThreadDetails.set({ ...current, [key]: result.detail });
+  }
+
+  private applyStreamMessage(
+    detail: ThreadDetail | undefined,
+    currentSeq: number,
+    msg: ThreadStreamMessage,
+    shellForHydration: () => ThreadShell | undefined,
+  ): { detail: ThreadDetail; seq: number } | null {
     if (msg.type === "snapshot") {
       // A stale snapshot must not overwrite a newer state for this thread.
-      if (msg.seq < currentSeq) return;
-      const detail: ThreadDetail = { ...msg.detail, seq: msg.seq };
-      this.threadDetails.set(threadId, detail);
-      this.threadSeqMap.set(threadId, msg.seq);
-      if (this.activeThreadId() === threadId) {
-        this.detailsRevision.update((revision) => revision + 1);
-      }
-      return;
+      if (msg.seq < currentSeq) return null;
+      return { detail: { ...msg.detail, seq: msg.seq }, seq: msg.seq };
     }
 
     // Ephemeral text/reasoning deltas share the latest persisted sequence and must flow when seq >= currentSeq.
     if (msg.type === "textDelta") {
-      if (msg.seq < currentSeq) return;
+      if (msg.seq < currentSeq) return null;
     } else if (msg.seq <= currentSeq) {
-      return;
+      return null;
     }
 
-    let detail = this.threadDetails.get(threadId);
-    if (detail === undefined) {
-      const shell = this.threads().find((thread) => thread.id === threadId);
+    let base = detail;
+    if (base === undefined) {
+      const shell = msg.type === "threadUpdated" ? msg.thread : shellForHydration();
       if (shell === undefined) {
         // Wait for the snapshot instead of advancing the sequence without state.
-        return;
+        return null;
       }
-      detail = {
+      base = {
         thread: shell,
         runs: [],
         items: [],
@@ -290,12 +350,8 @@ export class EnvironmentStore {
       };
     }
 
-    const next = this.reduceThreadDetail(detail, msg);
-    this.threadDetails.set(threadId, { ...next, seq: msg.seq });
-    this.threadSeqMap.set(threadId, msg.seq);
-    if (this.activeThreadId() === threadId) {
-      this.detailsRevision.update((revision) => revision + 1);
-    }
+    const next = this.reduceThreadDetail(base, msg);
+    return { detail: { ...next, seq: msg.seq }, seq: msg.seq };
   }
 
   private reduceThreadDetail(
@@ -387,6 +443,111 @@ export class EnvironmentStore {
     return { ...detail, items, seq: msg.seq };
   }
 
+  // --- peer links and remote thread cache ---------------------------------
+
+  setPeerLinks(links: readonly PeerLinkRecord[]): void {
+    this.peerLinks.set([...links]);
+  }
+
+  upsertPeerLink(record: PeerLinkRecord): void {
+    this.peerLinks.update((links) => upsertById(links, record, (link) => link.id));
+  }
+
+  removePeerLink(linkId: PeerLinkId): void {
+    this.peerLinks.update((links) => links.filter((link) => link.id !== linkId));
+    this.clearPeerThreadCache(linkId);
+  }
+
+  getPeerLink(linkId: PeerLinkId): PeerLinkRecord | null {
+    return this.peerLinks().find((link) => link.id === linkId) ?? null;
+  }
+
+  getPeerThreadDetail(linkId: PeerLinkId, remoteThreadId: ThreadId): ThreadDetail | null {
+    return this.peerThreadDetails()[peerThreadKey(linkId, remoteThreadId)] ?? null;
+  }
+
+  getPeerThreadSeq(linkId: PeerLinkId, remoteThreadId: ThreadId): number {
+    return this.peerThreadSeqMap.get(peerThreadKey(linkId, remoteThreadId)) ?? 0;
+  }
+
+  /** Clears cached remote thread details for all links, one link, or one remote thread. */
+  clearPeerThreadCache(linkId?: PeerLinkId, remoteThreadId?: ThreadId): void {
+    if (linkId !== undefined && remoteThreadId !== undefined) {
+      const key = peerThreadKey(linkId, remoteThreadId);
+      this.peerThreadSeqMap.delete(key);
+      const current = this.peerThreadDetails();
+      if (key in current) {
+        const next = { ...current };
+        delete next[key];
+        this.peerThreadDetails.set(next);
+      }
+      return;
+    }
+    if (linkId !== undefined) {
+      const prefix = `${linkId}:`;
+      for (const key of [...this.peerThreadSeqMap.keys()]) {
+        if (key.startsWith(prefix)) this.peerThreadSeqMap.delete(key);
+      }
+      const current = this.peerThreadDetails();
+      const next: Record<string, ThreadDetail> = {};
+      let changed = false;
+      for (const [key, value] of Object.entries(current)) {
+        if (key.startsWith(prefix)) {
+          changed = true;
+          continue;
+        }
+        next[key] = value;
+      }
+      if (changed) this.peerThreadDetails.set(next);
+      return;
+    }
+    this.peerThreadSeqMap.clear();
+    if (Object.keys(this.peerThreadDetails()).length > 0) {
+      this.peerThreadDetails.set({});
+    }
+  }
+
+  // --- terminal buffers ----------------------------------------------------
+
+  applyTerminalOutput(terminalId: TerminalId, data: string): void {
+    if (data === "") return;
+    const current = this.terminalBuffers();
+    const existing = current[terminalId] ?? emptyTerminalBuffer(terminalId);
+    const next: TerminalBuffer = {
+      ...existing,
+      chunks: [...existing.chunks, data],
+      output: existing.output + data,
+    };
+    this.terminalBuffers.set({ ...current, [terminalId]: next });
+  }
+
+  applyTerminalExit(terminalId: TerminalId, exitCode: number | null): void {
+    const current = this.terminalBuffers();
+    const existing = current[terminalId] ?? emptyTerminalBuffer(terminalId);
+    this.terminalBuffers.set({
+      ...current,
+      [terminalId]: { ...existing, exitCode, exited: true },
+    });
+  }
+
+  getTerminalBuffer(terminalId: TerminalId): TerminalBuffer | null {
+    return this.terminalBuffers()[terminalId] ?? null;
+  }
+
+  clearTerminalBuffer(terminalId?: TerminalId): void {
+    if (terminalId === undefined) {
+      if (Object.keys(this.terminalBuffers()).length > 0) {
+        this.terminalBuffers.set({});
+      }
+      return;
+    }
+    const current = this.terminalBuffers();
+    if (!(terminalId in current)) return;
+    const next = { ...current };
+    delete next[terminalId];
+    this.terminalBuffers.set(next);
+  }
+
   // --- selection / cache helpers -------------------------------------------
 
   setActiveThread(threadId: ThreadId | null): void {
@@ -424,9 +585,13 @@ export class EnvironmentStore {
       this.threads.set([]);
       this.shellSeq.set(0);
       this.activeThreadId.set(null);
+      this.peerLinks.set([]);
+      this.peerThreadDetails.set({});
+      this.terminalBuffers.set({});
       this.detailsRevision.update((revision) => revision + 1);
     });
     this.threadDetails.clear();
     this.threadSeqMap.clear();
+    this.peerThreadSeqMap.clear();
   }
 }

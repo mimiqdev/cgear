@@ -2,12 +2,23 @@ import { expect, test } from "nsh/test";
 import { Storage } from "nsh";
 
 import type {
+  CheckpointRecord,
   EnvironmentDescriptor,
+  FileContent,
+  FileEntry,
+  FileSearchMatch,
+  FileWriteResult,
+  GitCommitResult,
+  GitFilePatch,
+  GitStatusSnapshot,
+  PeerLinkRecord,
   ProjectShell,
+  TerminalSessionInfo,
   ThreadDetail,
+  ThreadHandoffRecord,
   ThreadShell,
 } from "../contracts";
-import { EnvironmentStore } from "./environmentStore";
+import { EnvironmentStore, peerThreadKey } from "./environmentStore";
 import { EnvironmentSupervisor, retryDelayMs, RETRY_MAX_DELAY_MS } from "./supervisor";
 import {
   clearDraftsForEnvironment,
@@ -412,6 +423,407 @@ test("registry pairs, dispatches with generated commandId, and forgets", async (
     expect(registry.getDraft("env-1", "t1")).toBe("");
     expect((await loadSavedEnvironments()).length).toBe(0);
     expect((await loadDrafts())["env-1:t1"]).toBeUndefined();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("peer thread messages reuse the detail reducer and stay isolated per link", () => {
+  const store = new EnvironmentStore("env-1");
+  const remote = makeThread("remote-1", "remote-project");
+
+  store.applyPeerThreadMessage("link-a", remote.id, {
+    type: "snapshot",
+    seq: 4,
+    detail: makeDetail(remote),
+  });
+  store.applyPeerThreadMessage("link-a", remote.id, {
+    type: "textDelta",
+    seq: 4,
+    threadId: remote.id,
+    runId: "r1",
+    itemId: "i1",
+    delta: "Hi ",
+    isReasoning: false,
+  });
+  store.applyPeerThreadMessage("link-a", remote.id, {
+    type: "textDelta",
+    seq: 5,
+    threadId: remote.id,
+    runId: "r1",
+    itemId: "i1",
+    delta: "there",
+    isReasoning: false,
+  });
+
+  const key = peerThreadKey("link-a", remote.id);
+  const detail = store.peerThreadDetails()[key];
+  expect(store.getPeerThreadSeq("link-a", remote.id)).toBe(5);
+  expect(detail?.items.length).toBe(1);
+  const item = detail?.items[0];
+  if (item?.type === "assistant_message") {
+    expect(item.text).toBe("Hi there");
+  }
+  // Local thread cache is untouched by remote peer streams.
+  expect(store.getThreadDetail(remote.id)).toBeNull();
+
+  // Same remote thread id under another link keeps its own cache entry.
+  store.applyPeerThreadMessage("link-b", remote.id, {
+    type: "snapshot",
+    seq: 1,
+    detail: makeDetail({ ...remote, title: "Remote B" }),
+  });
+  expect(store.getPeerThreadDetail("link-b", remote.id)?.thread.title).toBe("Remote B");
+  expect(store.getPeerThreadDetail("link-a", remote.id)?.thread.title).toBe("Thread remote-1");
+
+  // Stale events are ignored, while threadUpdated reuses the same reducer.
+  store.applyPeerThreadMessage("link-a", remote.id, {
+    type: "textDelta",
+    seq: 3,
+    threadId: remote.id,
+    runId: "r1",
+    itemId: "i1",
+    delta: "stale",
+    isReasoning: false,
+  });
+  store.applyPeerThreadMessage("link-a", remote.id, {
+    type: "threadUpdated",
+    seq: 6,
+    thread: { ...remote, title: "Updated remote" },
+  });
+  const updated = store.getPeerThreadDetail("link-a", remote.id);
+  expect(updated?.thread.title).toBe("Updated remote");
+  expect(store.getPeerThreadSeq("link-a", remote.id)).toBe(6);
+  if (updated?.items[0]?.type === "assistant_message") {
+    expect(updated.items[0].text).toBe("Hi there");
+  }
+
+  // Removing a link prunes its cached remote threads.
+  store.upsertPeerLink({
+    id: "link-a",
+    peerEnvironmentId: "env-remote",
+    peerName: "Remote",
+    peerBaseUrl: "http://127.0.0.1:9000",
+    maxRuntimeMode: "auto",
+    accessTokenHint: "abc…",
+    createdAt: "2026-01-01T00:00:00Z",
+  });
+  expect(store.getPeerLink("link-a")?.peerName).toBe("Remote");
+  store.removePeerLink("link-a");
+  expect(store.getPeerLink("link-a")).toBeNull();
+  expect(store.getPeerThreadDetail("link-a", remote.id)).toBeNull();
+  expect(store.getPeerThreadDetail("link-b", remote.id)?.thread.title).toBe("Remote B");
+});
+
+test("terminal output accumulates into buffers and records exit codes", () => {
+  const store = new EnvironmentStore("env-1");
+  store.applyTerminalOutput("term-1", "hel");
+  store.applyTerminalOutput("term-1", "lo");
+  store.applyTerminalOutput("term-2", "other");
+
+  const buffers = store.terminalBuffers();
+  expect(buffers["term-1"]?.output).toBe("hello");
+  expect(buffers["term-1"]?.chunks).toEqual(["hel", "lo"]);
+  expect(buffers["term-1"]?.exitCode).toBeNull();
+  expect(buffers["term-1"]?.exited).toBe(false);
+  expect(store.getTerminalBuffer("term-1")?.output).toBe("hello");
+
+  store.applyTerminalExit("term-1", 0);
+  expect(store.getTerminalBuffer("term-1")?.exitCode).toBe(0);
+  expect(store.getTerminalBuffer("term-1")?.exited).toBe(true);
+  expect(store.getTerminalBuffer("term-1")?.output).toBe("hello");
+  expect(store.getTerminalBuffer("term-2")?.output).toBe("other");
+  expect(store.getTerminalBuffer("term-2")?.exitCode).toBeNull();
+
+  store.clearTerminalBuffer("term-1");
+  expect(store.getTerminalBuffer("term-1")).toBeNull();
+  expect(store.getTerminalBuffer("term-2")?.output).toBe("other");
+});
+
+test("registry exposes VCS, files, terminals, peers, and handoff endpoints", async () => {
+  await Storage.clear();
+  const requests: Array<{
+    url: string;
+    method: string;
+    auth: string | null;
+    body: unknown;
+  }> = [];
+  const vcsStatus: GitStatusSnapshot = {
+    rootPath: "/tmp/p1",
+    branch: "main",
+    ahead: 0,
+    behind: 0,
+    entries: [{ path: "a.ts", staged: false, unstaged: true, status: "modified" }],
+  };
+  const diff: GitFilePatch = {
+    path: "a.ts",
+    staged: true,
+    patch: "@@ -1 +1 @@",
+    truncated: false,
+    binary: false,
+  };
+  const commitResult: GitCommitResult = { commitSha: "abc123", summary: "1 file changed" };
+  const checkpoints: CheckpointRecord[] = [
+    {
+      id: "cp1",
+      threadId: "t1",
+      runId: "run-1",
+      gitRef: "refs/mmq/cp1",
+      status: "captured",
+      createdAt: "2026-01-01T00:00:00Z",
+    },
+  ];
+  const fileEntry: FileEntry = { path: "a.ts", name: "a.ts", isDir: false, sizeBytes: 2 };
+  const fileContent: FileContent = {
+    path: "a.ts",
+    content: "hi",
+    sha256: "abc123",
+    sizeBytes: 2,
+    binary: false,
+  };
+  const writeResult: FileWriteResult = { path: "a.ts", sha256: "def456", conflict: false };
+  const searchMatch: FileSearchMatch = { path: "a.ts", line: 1, preview: "hi" };
+  const terminalInfo: TerminalSessionInfo = {
+    id: "term-1",
+    threadId: "t1",
+    cwd: "/tmp/p1",
+    shell: "/bin/sh",
+    cols: 80,
+    rows: 24,
+    running: true,
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+  const peerLink: PeerLinkRecord = {
+    id: "link-1",
+    peerEnvironmentId: "env-2",
+    peerName: "Peer",
+    peerBaseUrl: "http://127.0.0.1:9000",
+    maxRuntimeMode: "auto",
+    accessTokenHint: "tok…",
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+  const preview = {
+    source: { rootPath: "/tmp/p1", unpushedCommits: 0, dirtyFiles: ["a.ts"] },
+    targetEnvironmentId: "env-2",
+    targetProjects: [project],
+  };
+  const handoff: ThreadHandoffRecord = {
+    id: "handoff-1",
+    threadId: "t1",
+    mode: "with-workspace",
+    status: "offered",
+    sourceEnvironmentId: "env-1",
+    targetEnvironmentId: "env-2",
+    targetProjectId: "p1",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const rawBody = typeof init?.body === "string" ? init.body : "";
+    requests.push({
+      url,
+      method,
+      auth: headers.Authorization ?? null,
+      body: rawBody === "" ? null : JSON.parse(rawBody),
+    });
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        environment: envDescriptor,
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.includes("/vcs/status")) return json(vcsStatus);
+    if (url.includes("/vcs/diff")) return json(diff);
+    if (url.endsWith("/vcs/stage") || url.endsWith("/vcs/unstage")) return json(vcsStatus);
+    if (url.endsWith("/vcs/commit")) return json(commitResult);
+    if (url.includes("/checkpoints") && url.endsWith("/rollback")) return json({ ok: true });
+    if (url.endsWith("/checkpoints")) return json(checkpoints);
+    if (url.includes("/files/read")) return json(fileContent);
+    if (url.includes("/files/search")) return json([searchMatch]);
+    if (url.endsWith("/files/write")) return json(writeResult);
+    if (url.includes("/files?")) return json([fileEntry]);
+    if (url.endsWith("/terminals") && method === "GET") return json([terminalInfo]);
+    if (url.endsWith("/terminals") && method === "POST") return json(terminalInfo);
+    if (url.includes("/terminals/term-1") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/api/peer-links") && method === "GET") return json([peerLink]);
+    if (url.endsWith("/api/peer-links/pair")) return json(peerLink);
+    if (url.includes("/api/peer-links/link-1") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/handoff/preview")) return json(preview);
+    if (url.endsWith("/handoff/start")) return json(handoff);
+    if (url.endsWith("/handoff/cancel")) return json(handoff);
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+    const lastRequest = () => requests[requests.length - 1];
+
+    const status = await registry.fetchVcsStatus("env-1", "t 1");
+    expect(status.branch).toBe("main");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t%201/vcs/status");
+    expect(lastRequest()?.method).toBe("GET");
+    expect(lastRequest()?.auth).toBe("Bearer tok-1");
+
+    const patch = await registry.fetchVcsDiff("env-1", "t1", "src/a b.ts", true);
+    expect(patch.path).toBe("a.ts");
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/vcs/diff?path=src%2Fa%20b.ts&staged=true",
+    );
+
+    await registry.stageFile("env-1", "t1", "a.ts");
+    expect(lastRequest()?.method).toBe("POST");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/stage");
+    expect(lastRequest()?.body).toEqual({ path: "a.ts" });
+
+    await registry.unstageFile("env-1", "t1", "a.ts");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/unstage");
+    expect(lastRequest()?.body).toEqual({ path: "a.ts" });
+
+    const commit = await registry.commitChanges("env-1", "t1", "fix: thing");
+    expect(commit.commitSha).toBe("abc123");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/commit");
+    expect(lastRequest()?.body).toEqual({ message: "fix: thing" });
+
+    const cpList = await registry.fetchCheckpoints("env-1", "t1");
+    expect(cpList.length).toBe(1);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/checkpoints");
+
+    const rolled = await registry.rollbackCheckpoint("env-1", "t1", "run-1");
+    expect(rolled.ok).toBe(true);
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/checkpoints/run-1/rollback",
+    );
+    expect(lastRequest()?.method).toBe("POST");
+
+    const entries = await registry.listFiles("env-1", "t1", "src");
+    expect(entries.length).toBe(1);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/files?dir=src");
+
+    const content = await registry.readFile("env-1", "t1", "src/a.ts");
+    expect(content.content).toBe("hi");
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/files/read?path=src%2Fa.ts",
+    );
+
+    const written = await registry.writeFile("env-1", "t1", {
+      path: "a.ts",
+      content: "hi",
+      expectedSha256: "abc123",
+    });
+    expect(written.sha256).toBe("def456");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/files/write");
+    expect(lastRequest()?.body).toEqual({
+      path: "a.ts",
+      content: "hi",
+      expectedSha256: "abc123",
+    });
+
+    const matches = await registry.searchFiles("env-1", "t1", "needle &");
+    expect(matches[0]?.line).toBe(1);
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/files/search?q=needle%20%26",
+    );
+
+    const terminal = await registry.createTerminal("env-1", "t1", { cols: 80, rows: 24 });
+    expect(terminal.id).toBe("term-1");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/terminals");
+    expect(lastRequest()?.method).toBe("POST");
+    expect(lastRequest()?.body).toEqual({ cols: 80, rows: 24 });
+
+    const terminals = await registry.listTerminals("env-1", "t1");
+    expect(terminals.length).toBe(1);
+    expect(lastRequest()?.method).toBe("GET");
+
+    const deleted = await registry.deleteTerminal("env-1", "t1", "term-1");
+    expect(deleted.ok).toBe(true);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/terminals/term-1");
+    expect(lastRequest()?.method).toBe("DELETE");
+
+    const links = await registry.refreshPeerLinks("env-1");
+    expect(links.length).toBe(1);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/peer-links");
+    expect(registry.getStore("env-1")?.peerLinks().length).toBe(1);
+
+    const paired = await registry.pairPeerLink("env-1", {
+      host: "127.0.0.2",
+      port: 9000,
+      code: "pair-code",
+      label: "Peer",
+      maxRuntimeMode: "auto",
+    });
+    expect(paired.id).toBe("link-1");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/peer-links/pair");
+    expect(lastRequest()?.body).toEqual({
+      host: "127.0.0.2",
+      port: 9000,
+      code: "pair-code",
+      label: "Peer",
+      maxRuntimeMode: "auto",
+    });
+    expect(registry.getStore("env-1")?.getPeerLink("link-1")?.id).toBe("link-1");
+
+    const revoked = await registry.revokePeerLink("env-1", "link-1");
+    expect(revoked.ok).toBe(true);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/peer-links/link-1");
+    expect(lastRequest()?.method).toBe("DELETE");
+    expect(registry.getStore("env-1")?.peerLinks().length).toBe(0);
+
+    const handoffPreview = await registry.previewHandoff("env-1", "t1", {
+      linkId: "link-1",
+      targetProjectId: "p1",
+    });
+    expect(handoffPreview.targetEnvironmentId).toBe("env-2");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/handoff/preview");
+    expect(lastRequest()?.method).toBe("POST");
+    expect(lastRequest()?.body).toEqual({ linkId: "link-1", targetProjectId: "p1" });
+
+    const started = await registry.startHandoff("env-1", "t1", {
+      linkId: "link-1",
+      targetProjectId: "p1",
+      mode: "with-workspace",
+    });
+    expect(started.status).toBe("offered");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/handoff/start");
+    expect(lastRequest()?.body).toEqual({
+      linkId: "link-1",
+      targetProjectId: "p1",
+      mode: "with-workspace",
+    });
+
+    const cancelled = await registry.cancelHandoff("env-1", "t1", "handoff-1");
+    expect(cancelled.id).toBe("handoff-1");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/handoff/cancel");
+    expect(lastRequest()?.body).toEqual({ handoffId: "handoff-1" });
+
+    await registry.forgetEnvironment("env-1");
   } finally {
     globalThis.fetch = originalFetch;
   }

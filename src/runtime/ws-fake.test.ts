@@ -295,3 +295,212 @@ test("supervisor reconnects and resubscribes with committed sequences", async ()
     globalThis.fetch = originalFetch;
   }
 });
+
+test("RpcWebSocket sends terminal and peer frames and dispatches their events", async () => {
+  const conn = new FakeConnection();
+  const outputs: unknown[] = [];
+  const exits: unknown[] = [];
+  const peerEvents: unknown[] = [];
+  const socket = makeSocket(conn, {
+    onTerminalOutput: (terminalId, data) => outputs.push({ terminalId, data }),
+    onTerminalExit: (terminalId, exitCode) => exits.push({ terminalId, exitCode }),
+    onPeerThreadEvent: (linkId, remoteThreadId, message) =>
+      peerEvents.push({ linkId, remoteThreadId, message }),
+  });
+
+  await socket.terminalAttach("t1", "term-1");
+  await socket.terminalInput("term-1", "ls\n");
+  await socket.terminalResize("term-1", 120, 40);
+  await socket.terminalDetach("term-1");
+  await socket.subscribePeerThread("link-1", "rt-1", 7);
+  await socket.subscribePeerThread("link-1", "rt-2");
+  await socket.unsubscribePeerThread("link-1", "rt-1");
+
+  const sent = conn.frames();
+  expect(sent[0]).toEqual({ type: "terminalAttach", threadId: "t1", terminalId: "term-1" });
+  expect(sent[1]).toEqual({ type: "terminalInput", terminalId: "term-1", data: "ls\n" });
+  expect(sent[2]).toEqual({ type: "terminalResize", terminalId: "term-1", cols: 120, rows: 40 });
+  expect(sent[3]).toEqual({ type: "terminalDetach", terminalId: "term-1" });
+  expect(sent[4]).toEqual({
+    type: "subscribePeerThread",
+    linkId: "link-1",
+    remoteThreadId: "rt-1",
+    afterSeq: 7,
+  });
+  expect(sent[5]).toEqual({
+    type: "subscribePeerThread",
+    linkId: "link-1",
+    remoteThreadId: "rt-2",
+  });
+  expect(sent[6]).toEqual({
+    type: "unsubscribePeerThread",
+    linkId: "link-1",
+    remoteThreadId: "rt-1",
+  });
+
+  conn.push({ type: "terminalOutput", terminalId: "term-1", data: "hello" });
+  conn.push({ type: "terminalExit", terminalId: "term-1", exitCode: null });
+  conn.push({
+    type: "peerThreadEvent",
+    linkId: "link-1",
+    remoteThreadId: "rt-1",
+    message: { type: "synchronized", seq: 3 },
+  });
+  await waitFor(() => outputs.length === 1 && exits.length === 1 && peerEvents.length === 1);
+  expect(outputs[0]).toEqual({ terminalId: "term-1", data: "hello" });
+  expect(exits[0]).toEqual({ terminalId: "term-1", exitCode: null });
+  expect(peerEvents[0]).toEqual({
+    linkId: "link-1",
+    remoteThreadId: "rt-1",
+    message: { type: "synchronized", seq: 3 },
+  });
+
+  await socket.close();
+});
+
+test("supervisor reattaches terminals and peer subscriptions after reconnect", async () => {
+  const originalConnect = RpcWebSocket.connect;
+  const originalFetch = globalThis.fetch;
+  const connections: FakeConnection[] = [];
+
+  RpcWebSocket.connect = async (options: RpcWebSocketConnectOptions) => {
+    const conn = new FakeConnection();
+    connections.push(conn);
+    return makeSocket(conn, options.handlers);
+  };
+
+  globalThis.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(JSON.stringify({ ticket: `ticket-${connections.length + 1}` }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/api/environment")) {
+      return new Response(
+        JSON.stringify({
+          environmentId: "env-term",
+          name: "Term",
+          version: "0.1.0",
+          protocolVersion: 1,
+          listenAddr: "127.0.0.1:9998",
+          requiresPairing: true,
+          providers: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/providers")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/api/peer-links")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const store = new EnvironmentStore("env-term");
+    const supervisor = new EnvironmentSupervisor({
+      environmentId: "env-term",
+      target: { host: "127.0.0.1", port: 9998, useTls: false },
+      token: "tok",
+      store,
+    });
+    supervisor.start();
+    await waitFor(() => connections.length === 1 && store.connectionState() === "connected");
+    const conn1 = connections[0];
+    if (conn1 === undefined) throw new Error("missing conn1");
+
+    await supervisor.terminalAttach("t1", "term-1");
+    supervisor.subscribePeerThread("link-1", "rt-1");
+    await waitFor(
+      () =>
+        conn1.frames().some((frame) => frame.type === "terminalAttach") &&
+        conn1.frames().some((frame) => frame.type === "subscribePeerThread"),
+    );
+
+    const remoteThread = {
+      id: "rt-1",
+      projectId: "remote-p",
+      title: "Remote",
+      createdBy: "user",
+      creationSource: "client",
+      providerInstanceId: "pi",
+      modelSelection: { instanceId: "pi", model: "m" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "rt-1" },
+      status: "idle",
+      activeRunId: null,
+      latestRunId: null,
+      activeProviderThreadId: null,
+      pendingRequestCount: 0,
+      itemCount: 0,
+      lastError: null,
+      latestMessagePreview: null,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      archivedAt: null,
+    };
+
+    conn1.push({ type: "terminalOutput", terminalId: "term-1", data: "hi" });
+    conn1.push({
+      type: "peerThreadEvent",
+      linkId: "link-1",
+      remoteThreadId: "rt-1",
+      message: { type: "threadUpdated", seq: 2, thread: remoteThread },
+    });
+    await waitFor(
+      () =>
+        store.getTerminalBuffer("term-1")?.output === "hi" &&
+        store.getPeerThreadSeq("link-1", "rt-1") === 2,
+    );
+    expect(store.getPeerThreadDetail("link-1", "rt-1")?.thread.id).toBe("rt-1");
+
+    conn1.fail(new Error("connection reset"));
+    await waitFor(() => store.connectionState() === "reconnecting", 2000);
+    await waitFor(() => connections.length === 2, 3000);
+    const conn2 = connections[1];
+    if (conn2 === undefined) throw new Error("missing conn2");
+    await waitFor(() => store.connectionState() === "connected");
+    await waitFor(
+      () =>
+        conn2.frames().some((frame) => frame.type === "terminalAttach") &&
+        conn2.frames().some((frame) => frame.type === "subscribePeerThread"),
+    );
+
+    const conn2Frames = conn2.frames();
+    expect(conn2Frames.find((frame) => frame.type === "terminalAttach")).toEqual({
+      type: "terminalAttach",
+      threadId: "t1",
+      terminalId: "term-1",
+    });
+    expect(conn2Frames.find((frame) => frame.type === "subscribePeerThread")).toEqual({
+      type: "subscribePeerThread",
+      linkId: "link-1",
+      remoteThreadId: "rt-1",
+      afterSeq: 2,
+    });
+
+    conn2.push({ type: "terminalOutput", terminalId: "term-1", data: "!" });
+    conn2.push({ type: "terminalExit", terminalId: "term-1", exitCode: 0 });
+    await waitFor(() => store.getTerminalBuffer("term-1")?.output === "hi!");
+    expect(store.getTerminalBuffer("term-1")?.exitCode).toBe(0);
+
+    await supervisor.terminalDetach("term-1");
+    await waitFor(() => conn2.frames().some((frame) => frame.type === "terminalDetach"));
+    await supervisor.stop();
+    expect(store.connectionState()).toBe("disconnected");
+  } finally {
+    RpcWebSocket.connect = originalConnect;
+    globalThis.fetch = originalFetch;
+  }
+});

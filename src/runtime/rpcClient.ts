@@ -1,16 +1,40 @@
 import { connect, type WebSocketConnection } from "websocket";
 
 import type {
+  CheckpointRecord,
   CommandReceipt,
   EnvironmentDescriptor,
+  EnvironmentId,
+  FileContent,
+  FileEntry,
+  FileSearchMatch,
+  FileWriteRequest,
+  FileWriteResult,
+  GitCommitRequest,
+  GitCommitResult,
+  GitFilePatch,
+  GitStatusSnapshot,
+  HandoffId,
+  HandoffWorkspaceSummary,
   OrchestrationCommand,
   PairingExchangeRequest,
   PairingExchangeResponse,
+  PeerLinkId,
+  PeerLinkRecord,
+  ProjectId,
+  ProjectShell,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
   RpcError,
+  RunId,
+  RuntimeMode,
   ShellStreamMessage,
+  TerminalCreateRequest,
+  TerminalId,
+  TerminalSessionInfo,
+  ThreadHandoffMode,
+  ThreadHandoffRecord,
   ThreadId,
   ThreadStreamMessage,
   WsClientFrame,
@@ -344,6 +368,361 @@ export async function mintWsTicket(
   throw new Error("Invalid WebSocket ticket response.");
 }
 
+// --- Phase 2 & Phase 3 HTTP surface -----------------------------------------
+
+export interface OkResponse {
+  ok: true;
+}
+
+export interface PairPeerLinkRequest {
+  host: string;
+  port: number;
+  useTls?: boolean;
+  code: string;
+  label?: string;
+  maxRuntimeMode?: RuntimeMode;
+}
+
+export interface HandoffPreviewRequest {
+  linkId: PeerLinkId;
+  targetProjectId: ProjectId;
+}
+
+export interface HandoffPreviewResponse {
+  source: HandoffWorkspaceSummary;
+  targetEnvironmentId: EnvironmentId;
+  targetProjects?: ProjectShell[];
+}
+
+export interface StartHandoffRequest {
+  linkId: PeerLinkId;
+  targetProjectId: ProjectId;
+  mode: ThreadHandoffMode;
+}
+
+function expectRecord<T>(payload: unknown, label: string): T {
+  if (!isRecord(payload)) {
+    throw new Error(`Invalid ${label} response.`);
+  }
+  return payload as unknown as T;
+}
+
+function expectArray<T>(payload: unknown, label: string): T[] {
+  if (!Array.isArray(payload)) {
+    throw new Error(`Invalid ${label} response.`);
+  }
+  return payload as T[];
+}
+
+function expectOk(payload: unknown, label: string): OkResponse {
+  if (!isRecord(payload) || payload.ok !== true) {
+    throw new Error(`Invalid ${label} response.`);
+  }
+  return { ok: true };
+}
+
+function threadApiUrl(baseUrl: string, threadId: ThreadId, suffix: string): string {
+  return joinUrl(baseUrl, `/api/threads/${encodeURIComponent(threadId)}${suffix}`);
+}
+
+function encodeQuery(params: ReadonlyArray<readonly [string, string | undefined]>): string {
+  const parts: string[] = [];
+  for (const [key, value] of params) {
+    if (value === undefined) continue;
+    parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+  }
+  return parts.length === 0 ? "" : `?${parts.join("&")}`;
+}
+
+function getInit(token: string, signal?: AbortSignal): RequestInit {
+  return {
+    method: "GET",
+    headers: authGetHeaders(token),
+    ...(signal !== undefined ? { signal } : {}),
+  };
+}
+
+function postJsonInit(token: string, body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: authJsonHeaders(token),
+    body: JSON.stringify(body),
+  };
+}
+
+export async function fetchVcsStatus(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<GitStatusSnapshot> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/status"),
+    getInit(token, signal),
+  );
+  return expectRecord<GitStatusSnapshot>(payload, "VCS status");
+}
+
+export async function fetchVcsDiff(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  path: string,
+  staged = false,
+  signal?: AbortSignal,
+): Promise<GitFilePatch> {
+  const query = encodeQuery([
+    ["path", path],
+    ["staged", staged ? "true" : "false"],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/diff") + query,
+    getInit(token, signal),
+  );
+  return expectRecord<GitFilePatch>(payload, "VCS diff");
+}
+
+export async function stageVcsFile(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  path: string,
+): Promise<GitStatusSnapshot> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/stage"),
+    postJsonInit(token, { path }),
+  );
+  return expectRecord<GitStatusSnapshot>(payload, "VCS stage");
+}
+
+export async function unstageVcsFile(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  path: string,
+): Promise<GitStatusSnapshot> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/unstage"),
+    postJsonInit(token, { path }),
+  );
+  return expectRecord<GitStatusSnapshot>(payload, "VCS unstage");
+}
+
+export async function commitVcsChanges(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: GitCommitRequest,
+): Promise<GitCommitResult> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/commit"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<GitCommitResult>(payload, "VCS commit");
+}
+
+export async function fetchCheckpoints(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<CheckpointRecord[]> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/checkpoints"),
+    getInit(token, signal),
+  );
+  return expectArray<CheckpointRecord>(payload, "checkpoints");
+}
+
+export async function rollbackCheckpoint(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  runId: RunId,
+): Promise<OkResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/checkpoints/${encodeURIComponent(runId)}/rollback`),
+    postJsonInit(token, {}),
+  );
+  return expectOk(payload, "checkpoint rollback");
+}
+
+export async function fetchFiles(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  dir?: string,
+  signal?: AbortSignal,
+): Promise<FileEntry[]> {
+  const query = encodeQuery([["dir", dir ?? ""]]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/files") + query,
+    getInit(token, signal),
+  );
+  return expectArray<FileEntry>(payload, "files");
+}
+
+export async function readRemoteFile(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FileContent> {
+  const query = encodeQuery([["path", path]]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/files/read") + query,
+    getInit(token, signal),
+  );
+  return expectRecord<FileContent>(payload, "file read");
+}
+
+export async function writeRemoteFile(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: FileWriteRequest,
+): Promise<FileWriteResult> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/files/write"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<FileWriteResult>(payload, "file write");
+}
+
+export async function searchRemoteFiles(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  query: string,
+  signal?: AbortSignal,
+): Promise<FileSearchMatch[]> {
+  const suffix = encodeQuery([["q", query]]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/files/search") + suffix,
+    getInit(token, signal),
+  );
+  return expectArray<FileSearchMatch>(payload, "file search");
+}
+
+export async function createTerminal(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: TerminalCreateRequest,
+): Promise<TerminalSessionInfo> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/terminals"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<TerminalSessionInfo>(payload, "terminal create");
+}
+
+export async function fetchTerminals(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<TerminalSessionInfo[]> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/terminals"),
+    getInit(token, signal),
+  );
+  return expectArray<TerminalSessionInfo>(payload, "terminals");
+}
+
+export async function deleteTerminal(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  terminalId: TerminalId,
+): Promise<OkResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/terminals/${encodeURIComponent(terminalId)}`),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  return expectOk(payload, "terminal delete");
+}
+
+export async function fetchPeerLinks(
+  baseUrl: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<PeerLinkRecord[]> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/peer-links"),
+    getInit(token, signal),
+  );
+  return expectArray<PeerLinkRecord>(payload, "peer links");
+}
+
+export async function pairPeerLink(
+  baseUrl: string,
+  token: string,
+  request: PairPeerLinkRequest,
+): Promise<PeerLinkRecord> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/peer-links/pair"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<PeerLinkRecord>(payload, "peer link pair");
+}
+
+export async function revokePeerLink(
+  baseUrl: string,
+  token: string,
+  linkId: PeerLinkId,
+): Promise<OkResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/peer-links/${encodeURIComponent(linkId)}`),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  return expectOk(payload, "peer link revoke");
+}
+
+export async function previewThreadHandoff(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: HandoffPreviewRequest,
+  signal?: AbortSignal,
+): Promise<HandoffPreviewResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/handoff/preview"),
+    {
+      ...postJsonInit(token, request),
+      ...(signal !== undefined ? { signal } : {}),
+    },
+  );
+  return expectRecord<HandoffPreviewResponse>(payload, "handoff preview");
+}
+
+export async function startThreadHandoff(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: StartHandoffRequest,
+): Promise<ThreadHandoffRecord> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/handoff/start"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<ThreadHandoffRecord>(payload, "handoff start");
+}
+
+export async function cancelThreadHandoff(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  handoffId: HandoffId,
+): Promise<ThreadHandoffRecord> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/handoff/cancel"),
+    postJsonInit(token, { handoffId }),
+  );
+  return expectRecord<ThreadHandoffRecord>(payload, "handoff cancel");
+}
+
 export function isEndpointUnavailableError(error: unknown): boolean {
   if (error instanceof RpcHttpError) {
     return error.status === 404 || error.status === 405 || error.status === 501;
@@ -412,6 +791,13 @@ export interface RpcWebSocketHandlers {
   onThreadMessage?: (threadId: ThreadId, message: ThreadStreamMessage) => void;
   onCommandResult?: (requestId: string, receipt: CommandReceipt) => void;
   onError?: (error: RpcError, requestId?: string) => void;
+  onTerminalOutput?: (terminalId: TerminalId, data: string) => void;
+  onTerminalExit?: (terminalId: TerminalId, exitCode: number | null) => void;
+  onPeerThreadEvent?: (
+    linkId: PeerLinkId,
+    remoteThreadId: ThreadId,
+    message: ThreadStreamMessage,
+  ) => void;
   onPong?: (ts: number) => void;
   onClose?: (error: RpcWebSocketError | null) => void;
 }
@@ -517,6 +903,38 @@ export class RpcWebSocket {
     await this.send({ type: "dispatchCommand", requestId, command });
   }
 
+  async terminalAttach(threadId: ThreadId, terminalId: TerminalId): Promise<void> {
+    await this.send({ type: "terminalAttach", threadId, terminalId });
+  }
+
+  async terminalInput(terminalId: TerminalId, data: string): Promise<void> {
+    await this.send({ type: "terminalInput", terminalId, data });
+  }
+
+  async terminalResize(terminalId: TerminalId, cols: number, rows: number): Promise<void> {
+    await this.send({ type: "terminalResize", terminalId, cols, rows });
+  }
+
+  async terminalDetach(terminalId: TerminalId): Promise<void> {
+    await this.send({ type: "terminalDetach", terminalId });
+  }
+
+  async subscribePeerThread(
+    linkId: PeerLinkId,
+    remoteThreadId: ThreadId,
+    afterSeq?: number,
+  ): Promise<void> {
+    const frame: WsClientFrame =
+      afterSeq !== undefined && afterSeq > 0
+        ? { type: "subscribePeerThread", linkId, remoteThreadId, afterSeq }
+        : { type: "subscribePeerThread", linkId, remoteThreadId };
+    await this.send(frame);
+  }
+
+  async unsubscribePeerThread(linkId: PeerLinkId, remoteThreadId: ThreadId): Promise<void> {
+    await this.send({ type: "unsubscribePeerThread", linkId, remoteThreadId });
+  }
+
   async ping(ts: number): Promise<void> {
     await this.send({ type: "ping", ts });
   }
@@ -590,6 +1008,15 @@ export class RpcWebSocket {
         break;
       case "error":
         this.handlers.onError?.(frame.error, frame.requestId);
+        break;
+      case "terminalOutput":
+        this.handlers.onTerminalOutput?.(frame.terminalId, frame.data);
+        break;
+      case "terminalExit":
+        this.handlers.onTerminalExit?.(frame.terminalId, frame.exitCode);
+        break;
+      case "peerThreadEvent":
+        this.handlers.onPeerThreadEvent?.(frame.linkId, frame.remoteThreadId, frame.message);
         break;
       case "pong":
         this.handlers.onPong?.(frame.ts);

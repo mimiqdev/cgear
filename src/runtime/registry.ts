@@ -1,24 +1,67 @@
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import type {
+  CheckpointRecord,
   CommandId,
   CommandReceipt,
   EnvironmentId,
+  FileContent,
+  FileEntry,
+  FileSearchMatch,
+  FileWriteRequest,
+  FileWriteResult,
+  GitCommitRequest,
+  GitCommitResult,
+  GitFilePatch,
+  GitStatusSnapshot,
+  HandoffId,
   OrchestrationCommand,
   PairingExchangeRequest,
+  PeerLinkId,
+  PeerLinkRecord,
   ProjectId,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
+  RunId,
+  TerminalCreateRequest,
+  TerminalId,
+  TerminalSessionInfo,
+  ThreadHandoffRecord,
   ThreadId,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
 import {
   buildHttpBaseUrl,
+  cancelThreadHandoff as cancelThreadHandoffHttp,
+  commitVcsChanges as commitVcsChangesHttp,
+  createTerminal as createTerminalHttp,
+  deleteTerminal as deleteTerminalHttp,
   exchangePairingCode,
+  fetchCheckpoints as fetchCheckpointsHttp,
+  fetchFiles as fetchFilesHttp,
   fetchModels,
+  fetchPeerLinks as fetchPeerLinksHttp,
   fetchProviders,
+  fetchTerminals as fetchTerminalsHttp,
+  fetchVcsDiff as fetchVcsDiffHttp,
+  fetchVcsStatus as fetchVcsStatusHttp,
+  pairPeerLink as pairPeerLinkHttp,
+  previewThreadHandoff as previewThreadHandoffHttp,
+  readRemoteFile as readRemoteFileHttp,
+  revokePeerLink as revokePeerLinkHttp,
+  rollbackCheckpoint as rollbackCheckpointHttp,
+  searchRemoteFiles as searchRemoteFilesHttp,
+  stageVcsFile as stageVcsFileHttp,
+  startThreadHandoff as startThreadHandoffHttp,
+  unstageVcsFile as unstageVcsFileHttp,
+  writeRemoteFile as writeRemoteFileHttp,
   type DirectTarget,
+  type HandoffPreviewRequest,
+  type HandoffPreviewResponse,
+  type OkResponse,
+  type PairPeerLinkRequest,
+  type StartHandoffRequest,
 } from "./rpcClient";
 import {
   clearDraft as clearPersistedDraft,
@@ -424,6 +467,358 @@ export class ClientRegistry {
 
   retryEnvironment(environmentId: EnvironmentId): void {
     this.connections.get(environmentId)?.supervisor.retryNow();
+  }
+
+  // --- VCS and checkpoints -------------------------------------------------
+
+  async fetchVcsStatus(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<GitStatusSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return fetchVcsStatusHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+  }
+
+  async fetchVcsDiff(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    path: string,
+    staged = false,
+    signal?: AbortSignal,
+  ): Promise<GitFilePatch> {
+    const connection = this.requireConnection(environmentId);
+    return fetchVcsDiffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      path,
+      staged,
+      signal,
+    );
+  }
+
+  async stageFile(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    path: string,
+  ): Promise<GitStatusSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return stageVcsFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      path,
+    );
+  }
+
+  async unstageFile(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    path: string,
+  ): Promise<GitStatusSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return unstageVcsFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      path,
+    );
+  }
+
+  async commitChanges(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: GitCommitRequest | string,
+  ): Promise<GitCommitResult> {
+    const connection = this.requireConnection(environmentId);
+    const body: GitCommitRequest = typeof request === "string" ? { message: request } : request;
+    return commitVcsChangesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      body,
+    );
+  }
+
+  async fetchCheckpoints(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<CheckpointRecord[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchCheckpointsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+  }
+
+  async rollbackCheckpoint(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    runId: RunId,
+  ): Promise<OkResponse> {
+    const connection = this.requireConnection(environmentId);
+    return rollbackCheckpointHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      runId,
+    );
+  }
+
+  // --- remote filesystem ---------------------------------------------------
+
+  async listFiles(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    dir?: string,
+    signal?: AbortSignal,
+  ): Promise<FileEntry[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchFilesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      dir,
+      signal,
+    );
+  }
+
+  async readFile(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<FileContent> {
+    const connection = this.requireConnection(environmentId);
+    return readRemoteFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      path,
+      signal,
+    );
+  }
+
+  async writeFile(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: FileWriteRequest,
+  ): Promise<FileWriteResult> {
+    const connection = this.requireConnection(environmentId);
+    return writeRemoteFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async searchFiles(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<FileSearchMatch[]> {
+    const connection = this.requireConnection(environmentId);
+    return searchRemoteFilesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      query,
+      signal,
+    );
+  }
+
+  // --- remote terminals ----------------------------------------------------
+
+  async createTerminal(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: TerminalCreateRequest,
+  ): Promise<TerminalSessionInfo> {
+    const connection = this.requireConnection(environmentId);
+    return createTerminalHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async listTerminals(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<TerminalSessionInfo[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchTerminalsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+  }
+
+  async deleteTerminal(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    terminalId: TerminalId,
+  ): Promise<OkResponse> {
+    const connection = this.requireConnection(environmentId);
+    const result = await deleteTerminalHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      terminalId,
+    );
+    await connection.supervisor.terminalDetach(terminalId);
+    return result;
+  }
+
+  async attachTerminal(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    terminalId: TerminalId,
+  ): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    await connection.supervisor.terminalAttach(threadId, terminalId);
+  }
+
+  async sendTerminalInput(
+    environmentId: EnvironmentId,
+    terminalId: TerminalId,
+    data: string,
+  ): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    await connection.supervisor.terminalInput(terminalId, data);
+  }
+
+  async resizeTerminal(
+    environmentId: EnvironmentId,
+    terminalId: TerminalId,
+    cols: number,
+    rows: number,
+  ): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    await connection.supervisor.terminalResize(terminalId, cols, rows);
+  }
+
+  async detachTerminal(environmentId: EnvironmentId, terminalId: TerminalId): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    await connection.supervisor.terminalDetach(terminalId);
+  }
+
+  // --- peers and handoff ---------------------------------------------------
+
+  async refreshPeerLinks(
+    environmentId: EnvironmentId,
+    signal?: AbortSignal,
+  ): Promise<PeerLinkRecord[]> {
+    const connection = this.requireConnection(environmentId);
+    const links = await fetchPeerLinksHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      signal,
+    );
+    connection.store.setPeerLinks(links);
+    return links;
+  }
+
+  async pairPeerLink(
+    environmentId: EnvironmentId,
+    request: PairPeerLinkRequest,
+  ): Promise<PeerLinkRecord> {
+    const connection = this.requireConnection(environmentId);
+    const record = await pairPeerLinkHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
+    );
+    connection.store.upsertPeerLink(record);
+    return record;
+  }
+
+  async revokePeerLink(environmentId: EnvironmentId, linkId: PeerLinkId): Promise<OkResponse> {
+    const connection = this.requireConnection(environmentId);
+    const result = await revokePeerLinkHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      linkId,
+    );
+    connection.store.removePeerLink(linkId);
+    return result;
+  }
+
+  async subscribePeerThread(
+    environmentId: EnvironmentId,
+    linkId: PeerLinkId,
+    remoteThreadId: ThreadId,
+    afterSeq?: number,
+  ): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    connection.supervisor.subscribePeerThread(linkId, remoteThreadId, afterSeq);
+  }
+
+  async unsubscribePeerThread(
+    environmentId: EnvironmentId,
+    linkId: PeerLinkId,
+    remoteThreadId: ThreadId,
+  ): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    connection.supervisor.unsubscribePeerThread(linkId, remoteThreadId);
+  }
+
+  async previewHandoff(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: HandoffPreviewRequest,
+    signal?: AbortSignal,
+  ): Promise<HandoffPreviewResponse> {
+    const connection = this.requireConnection(environmentId);
+    return previewThreadHandoffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+      signal,
+    );
+  }
+
+  async startHandoff(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: StartHandoffRequest,
+  ): Promise<ThreadHandoffRecord> {
+    const connection = this.requireConnection(environmentId);
+    return startThreadHandoffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async cancelHandoff(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    handoffId: HandoffId,
+  ): Promise<ThreadHandoffRecord> {
+    const connection = this.requireConnection(environmentId);
+    return cancelThreadHandoffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      handoffId,
+    );
   }
 
   // --- accessors -----------------------------------------------------------
