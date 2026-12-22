@@ -1116,11 +1116,41 @@ impl OrchestratorMcpService {
     }
 
     async fn resolve_model_selection(&self, args: &Value) -> Result<ModelSelection, McpToolError> {
-        let requested_model = optional_str(args, &["model"])?;
+        let target_obj = arg_value(args, &["target"]).and_then(Value::as_object);
+        let requested_provider = optional_str(
+            args,
+            &[
+                "providerInstanceId",
+                "provider_instance_id",
+                "provider",
+                "driverKind",
+                "driver_kind",
+            ],
+        )?
+        .or_else(|| {
+            target_obj.and_then(|obj| {
+                obj.get("providerInstanceId")
+                    .or_else(|| obj.get("driverKind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
+        let requested_model = optional_str(args, &["model"])?.or_else(|| {
+            target_obj.and_then(|obj| obj.get("model").and_then(Value::as_str).map(str::to_owned))
+        });
         let thinking = optional_str(args, &["thinking"])?;
+        let reasoning_effort = optional_str(args, &["reasoningEffort", "reasoning_effort"])?;
+        let thought_level = optional_str(args, &["thought_level", "thoughtLevel"])?;
         let descriptors = self.registry.list_descriptors().await;
 
-        let provider = if let Some(ref model) = requested_model {
+        let provider = if let Some(ref requested) = requested_provider {
+            let needle = requested.trim().to_ascii_lowercase();
+            descriptors.iter().find(|p| {
+                p.enabled
+                    && (p.instance_id.as_str().eq_ignore_ascii_case(&needle)
+                        || format!("{:?}", p.driver).eq_ignore_ascii_case(&needle))
+            })
+        } else if let Some(ref model) = requested_model {
             descriptors
                 .iter()
                 .find(|p| p.enabled && p.models.iter().any(|m| m.id == *model))
@@ -1134,7 +1164,10 @@ impl OrchestratorMcpService {
         let Some(provider) = provider else {
             return Err(McpToolError::new(
                 "provider_unavailable",
-                "No enabled provider is registered.",
+                match requested_provider {
+                    Some(req) => format!("Provider `{req}` is not registered or enabled."),
+                    None => "No enabled provider is registered.".to_owned(),
+                },
             ));
         };
 
@@ -1169,12 +1202,54 @@ impl OrchestratorMcpService {
         };
 
         let mut options = Vec::new();
-        if let Some(level) = thinking {
+        if let Some(opts_obj) = target_obj
+            .and_then(|obj| obj.get("options"))
+            .or_else(|| arg_value(args, &["options"]))
+            .and_then(Value::as_object)
+        {
+            for (key, value) in opts_obj {
+                if let Some(s) = value.as_str() {
+                    options.push(ProviderOptionSelection {
+                        id: key.clone(),
+                        value: ProviderOptionValue::String(s.to_owned()),
+                    });
+                } else if let Some(b) = value.as_bool() {
+                    options.push(ProviderOptionSelection {
+                        id: key.clone(),
+                        value: ProviderOptionValue::Bool(b),
+                    });
+                }
+            }
+        }
+
+        let explicit_effort: Option<(&str, String)> = if let Some(v) = reasoning_effort {
+            Some(("reasoningEffort", v))
+        } else if let Some(v) = thought_level {
+            Some(("thought_level", v))
+        } else {
+            thinking.map(|v| ("thinking", v))
+        };
+
+        if let Some((requested_key, level)) = explicit_effort {
             let model_info = provider.models.iter().find(|info| info.id == model_id);
-            if let Some(thinking_opt) =
-                model_info.and_then(|info| info.options.iter().find(|opt| opt.id == "thinking"))
-            {
-                let allowed: Vec<&str> = thinking_opt
+            let target_opt = model_info.and_then(|info| {
+                info.options
+                    .iter()
+                    .find(|opt| opt.id == requested_key)
+                    .or_else(|| {
+                        info.options.iter().find(|opt| {
+                            matches!(
+                                opt.id.as_str(),
+                                "thinking" | "reasoningEffort" | "thought_level"
+                            )
+                        })
+                    })
+            });
+            let option_id = target_opt
+                .map(|opt| opt.id.clone())
+                .unwrap_or_else(|| requested_key.to_owned());
+            if let Some(opt) = target_opt {
+                let allowed: Vec<&str> = opt
                     .values
                     .iter()
                     .filter_map(|value| match value {
@@ -1182,20 +1257,21 @@ impl OrchestratorMcpService {
                         ProviderOptionValue::Bool(_) => None,
                     })
                     .collect();
-                if !allowed.iter().any(|v| *v == level) {
+                if !allowed.is_empty() && !allowed.iter().any(|v| *v == level) {
                     return Err(McpToolError::invalid(format!(
-                        "Invalid thinking level `{level}` for model `{model_id}`. Allowed: {}",
+                        "Invalid `{option_id}` value `{level}` for model `{model_id}`. Allowed: {}",
                         allowed.join(", ")
                     )));
                 }
-            } else if !is_pi_thinking_level(&level) {
+            } else if option_id == "thinking" && !is_pi_thinking_level(&level) {
                 return Err(McpToolError::invalid(format!(
                     "Invalid thinking level `{level}`. Allowed: {}",
                     PI_THINKING_LEVELS.join(", ")
                 )));
             }
+            options.retain(|opt| opt.id != option_id);
             options.push(ProviderOptionSelection {
-                id: "thinking".to_owned(),
+                id: option_id,
                 value: ProviderOptionValue::String(level),
             });
         }

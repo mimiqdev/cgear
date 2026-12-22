@@ -710,6 +710,8 @@ dependencies = [
  "hex",
  "mmq-contracts",
  "mmq-core",
+ "mmq-provider-antigravity",
+ "mmq-provider-codex",
  "mmq-provider-pi",
  "mmq-workspace",
  "rand",

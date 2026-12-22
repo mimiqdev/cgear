@@ -4,7 +4,7 @@ import { Button } from "nsh/base";
 import type { ClientRegistry } from "../runtime";
 import {
   connectionMeta,
-  defaultThinkingForModel,
+  currentEffortValue,
   environmentById,
   findModelInfoForSelection,
   formatHostPort,
@@ -84,14 +84,11 @@ export function ChatHeader(props: ChatHeaderProps) {
   const thinkingSummary = computed(() => {
     const thread = activeThread();
     if (thread === null) return null;
-    const explicit = thread.modelSelection.options?.find((entry) => entry.id === "thinking");
-    if (explicit !== undefined && typeof explicit.value === "string") {
-      return thinkingLabel(explicit.value);
-    }
-    const fallback = defaultThinkingForModel(
+    const effort = currentEffortValue(
       findModelInfoForSelection(store(), thread.modelSelection),
+      thread.modelSelection,
     );
-    return fallback === null ? null : thinkingLabel(fallback);
+    return effort === null ? null : thinkingLabel(effort.value);
   });
 
   const goToParent = () => {

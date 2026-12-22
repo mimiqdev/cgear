@@ -12,6 +12,8 @@ use mmq_core::{
     Database, EffectWorker, Orchestrator, OrchestratorConfig, ProjectionStore, ProviderRegistry,
     ProviderRuntimeRecoveryService,
 };
+use mmq_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAdapter};
+use mmq_provider_codex::{CodexAdapterConfig, CodexProviderAdapter};
 use mmq_provider_pi::{PI_INHERIT_MODEL_SLUG, PiAdapterConfig, PiProviderAdapter};
 use mmq_server::auth::{
     auth_scope_to_str, create_invite, default_scopes, list_sessions, revoke_session,
@@ -66,6 +68,12 @@ struct ServeArgs {
     /// Path to the `pi` executable.
     #[arg(long)]
     pi_bin: Option<String>,
+    /// Path to the `codex` executable.
+    #[arg(long)]
+    codex_bin: Option<String>,
+    /// Path to the `agy` (Antigravity) executable.
+    #[arg(long)]
+    agy_bin: Option<String>,
     /// Optional directory containing packaged NSH Web UI assets (e.g. `.nsh/out/web/mmq-studio`).
     #[arg(long)]
     web_dir: Option<PathBuf>,
@@ -188,9 +196,22 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let pi_config = PiAdapterConfig::new(pi_instance_id.clone())
         .with_binary_path(args.pi_bin.clone().unwrap_or_else(|| "pi".to_owned()))
         .with_extension_cache_dir(data_dir.join("pi-extensions"));
-    let adapter = Arc::new(PiProviderAdapter::new(pi_config));
+    let pi_adapter = Arc::new(PiProviderAdapter::new(pi_config));
+
+    let codex_instance_id = ProviderInstanceId::new("codex");
+    let codex_config = CodexAdapterConfig::new(codex_instance_id)
+        .with_binary_path(args.codex_bin.clone().unwrap_or_else(|| "codex".to_owned()));
+    let codex_adapter = Arc::new(CodexProviderAdapter::new(codex_config));
+
+    let agy_instance_id = ProviderInstanceId::new("antigravity");
+    let agy_config = AntigravityAdapterConfig::new(agy_instance_id)
+        .with_binary_path(args.agy_bin.clone().unwrap_or_else(|| "agy".to_owned()));
+    let agy_adapter = Arc::new(AntigravityProviderAdapter::new(agy_config));
+
     let registry = ProviderRegistry::new();
-    registry.register(adapter, "Pi", true);
+    registry.register(pi_adapter, "Pi", true);
+    registry.register(codex_adapter, "Codex", true);
+    registry.register(agy_adapter, "Antigravity", true);
 
     for project in &args.projects {
         let workspace_root = std::fs::canonicalize(project).unwrap_or_else(|_| project.clone());

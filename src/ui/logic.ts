@@ -96,6 +96,10 @@ export function thinkingLabel(level: string): string {
       return "Extra high";
     case "max":
       return "Max";
+    case "ultra":
+      return "Ultra";
+    case "persistent":
+      return "Persistent";
     default:
       return level;
   }
@@ -298,7 +302,11 @@ export function modelSelectItems(
       const value = encodeModelValue(provider.instanceId, model.id);
       if (seen.has(value)) continue;
       seen.add(value);
-      const baseTitle = model.label ?? (model.id === "default" ? "Pi default" : model.id);
+      const baseTitle =
+        model.label ??
+        (model.id === "default" || model.id === "antigravity-default"
+          ? `${provider.displayName} default`
+          : model.id);
       const item: ModelSelectItem = {
         value,
         title: showGroup ? `${baseTitle} · ${provider.displayName}` : baseTitle,
@@ -313,7 +321,10 @@ export function modelSelectItems(
     if (!seen.has(current)) {
       items.unshift({
         value: current,
-        title: selection.model === "default" ? "Pi default" : selection.model,
+        title:
+          selection.model === "default" || selection.model === "antigravity-default"
+            ? `${selection.instanceId} default`
+            : selection.model,
       });
     }
   }
@@ -330,20 +341,93 @@ export function modelSelectItems(
   return items;
 }
 
+const EFFORT_OPTION_IDS = ["thinking", "reasoningEffort", "thought_level"] as const;
+
+export interface EffortOptionDescriptor {
+  id: string;
+  label: string;
+  values: string[];
+  defaultValue: string | null;
+}
+
+export function primaryEffortOption(
+  model: ProviderModelInfo | null,
+  instanceId?: ProviderInstanceId,
+): EffortOptionDescriptor | null {
+  if (model !== null) {
+    const opt =
+      model.options?.find((entry) =>
+        (EFFORT_OPTION_IDS as readonly string[]).includes(entry.id),
+      ) ??
+      model.options?.find((entry) => entry.values.some((v) => typeof v === "string"));
+    if (opt === undefined) return null;
+    const values = opt.values.filter((v): v is string => typeof v === "string");
+    if (values.length === 0) return null;
+    return {
+      id: opt.id,
+      label: opt.id === "reasoningEffort" ? "Effort" : "Thinking",
+      values,
+      defaultValue: typeof opt.default === "string" ? opt.default : (values[0] ?? null),
+    };
+  }
+  if (instanceId === undefined || instanceId === "pi") {
+    return {
+      id: "thinking",
+      label: "Thinking",
+      values: [...PI_THINKING_LEVELS],
+      defaultValue: "off",
+    };
+  }
+  return null;
+}
+
+export function currentEffortValue(
+  model: ProviderModelInfo | null,
+  selection: ModelSelection | null,
+): { optionId: string; label: string; value: string; values: string[] } | null {
+  const descriptor = primaryEffortOption(model, selection?.instanceId);
+  if (descriptor === null) return null;
+  const explicit = selection?.options?.find((entry) => entry.id === descriptor.id);
+  const value =
+    explicit !== undefined && typeof explicit.value === "string"
+      ? explicit.value
+      : (descriptor.defaultValue ?? descriptor.values[0] ?? "off");
+  return {
+    optionId: descriptor.id,
+    label: descriptor.label,
+    value,
+    values: descriptor.values,
+  };
+}
+
+export function withModelOption(
+  selection: ModelSelection,
+  optionId: string,
+  value: string,
+): ModelSelection {
+  const options = (selection.options ?? []).filter(
+    (entry) =>
+      entry.id !== optionId && !(EFFORT_OPTION_IDS as readonly string[]).includes(entry.id),
+  );
+  options.push({ id: optionId, value });
+  return { ...selection, options };
+}
+
 export function thinkingLevelsForModel(model: ProviderModelInfo | null): string[] | null {
   if (model === null) return null;
-  const option = model.options?.find((entry) => entry.id === "thinking");
-  if (option === undefined) return [];
-  return option.values.filter((value): value is string => typeof value === "string");
+  const option = primaryEffortOption(model);
+  if (option === null) return [];
+  return option.values;
 }
 
 export function defaultThinkingForModel(model: ProviderModelInfo | null): string | null {
-  const option = model?.options?.find((entry) => entry.id === "thinking");
-  return option !== undefined && typeof option.default === "string" ? option.default : null;
+  return primaryEffortOption(model)?.defaultValue ?? null;
 }
 
 export function currentThinkingLevel(selection: ModelSelection | null): string {
-  const explicit = selection?.options?.find((entry) => entry.id === "thinking");
+  const explicit = selection?.options?.find((entry) =>
+    (EFFORT_OPTION_IDS as readonly string[]).includes(entry.id),
+  );
   return explicit !== undefined && typeof explicit.value === "string" ? explicit.value : "off";
 }
 
@@ -351,9 +435,7 @@ export function withThinkingLevel(
   selection: ModelSelection,
   level: string,
 ): ModelSelection {
-  const options = (selection.options ?? []).filter((entry) => entry.id !== "thinking");
-  options.push({ id: "thinking", value: level });
-  return { ...selection, options };
+  return withModelOption(selection, "thinking", level);
 }
 
 export function effectiveRuntimeModeCeiling(

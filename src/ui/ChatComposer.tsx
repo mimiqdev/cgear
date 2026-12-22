@@ -5,10 +5,9 @@ import { Input, Select } from "nsh/base";
 import type { ModelSelection, RuntimeMode } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import {
-  PI_THINKING_LEVELS,
   RUNTIME_MODES,
+  currentEffortValue,
   decodeModelValue,
-  defaultThinkingForModel,
   describeError,
   dispatchChecked,
   effectiveRuntimeModeCeiling,
@@ -18,11 +17,11 @@ import {
   findModelInfoForSelection,
   modelLabelForSelection,
   modelSelectItems,
+  primaryEffortOption,
   runtimeModeAllowed,
   runtimeModeLabel,
   thinkingLabel,
-  thinkingLevelsForModel,
-  withThinkingLevel,
+  withModelOption,
 } from "./logic";
 import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
@@ -72,25 +71,20 @@ export function ChatComposer(props: ChatComposerProps) {
     return encodeModelValue(selection.instanceId, selection.model);
   });
   const modelInfo = computed(() => findModelInfoForSelection(store(), modelSelection()));
-  const thinkingValue = computed(() => {
-    const selection = modelSelection();
-    if (selection === null) return "off";
-    const explicit = selection.options?.find((entry) => entry.id === "thinking");
-    if (explicit !== undefined && typeof explicit.value === "string") return explicit.value;
-    return defaultThinkingForModel(modelInfo()) ?? "off";
-  });
+  const effortState = computed(() => currentEffortValue(modelInfo(), modelSelection()));
+  const thinkingValue = computed(() => effortState()?.value ?? "off");
+  const thinkingLabelPrefix = computed(() => effortState()?.label ?? "Thinking");
   const thinkingItems = computed(() => {
-    const allowed = thinkingLevelsForModel(modelInfo());
-    const current = thinkingValue();
-    return PI_THINKING_LEVELS.map((level) => {
-      const unsupported = allowed !== null && !allowed.includes(level);
-      const disabled = unsupported && level !== current;
-      return {
-        value: level,
-        title: unsupported ? `${thinkingLabel(level)} (not supported)` : thinkingLabel(level),
-        disabled,
-      };
-    });
+    const state = effortState();
+    if (state === null) return [];
+    const values = state.values.includes(state.value)
+      ? state.values
+      : [state.value, ...state.values];
+    return values.map((level) => ({
+      value: level,
+      title: thinkingLabel(level),
+      disabled: false,
+    }));
   });
   const runtimeCeiling = computed(() =>
     effectiveRuntimeModeCeiling(savedEnvironment(), activeThread(), threads()),
@@ -164,33 +158,32 @@ export function ChatComposer(props: ChatComposerProps) {
     const thread = activeThread();
     if (thread === null) return;
     const info = findModelInfo(store(), parsed.instanceId, parsed.model);
-    const allowed = thinkingLevelsForModel(info);
-    const previousExplicit = thread.modelSelection.options?.find(
-      (entry) => entry.id === "thinking",
-    );
-    const previousThinking = thinkingValue();
-    let thinking: string | null = null;
-    if (
-      previousExplicit !== undefined &&
-      (allowed === null || allowed.includes(previousThinking))
-    ) {
-      thinking = previousThinking;
-    } else {
-      thinking = defaultThinkingForModel(info);
-    }
+    const nextOption = primaryEffortOption(info, parsed.instanceId);
+    const previousValue = effortState()?.value ?? null;
     let selection: ModelSelection = {
       instanceId: parsed.instanceId,
       model: parsed.model,
     };
-    if (thinking !== null) selection = withThinkingLevel(selection, thinking);
+    if (nextOption !== null) {
+      const nextLevel =
+        previousValue !== null && nextOption.values.includes(previousValue)
+          ? previousValue
+          : nextOption.defaultValue;
+      if (nextLevel !== null) {
+        selection = withModelOption(selection, nextOption.id, nextLevel);
+      }
+    }
     void updateThread({ modelSelection: selection });
   };
 
   const changeThinking = (value: string | null) => {
     if (value === null) return;
     const thread = activeThread();
-    if (thread === null) return;
-    void updateThread({ modelSelection: withThinkingLevel(thread.modelSelection, value) });
+    const state = effortState();
+    if (thread === null || state === null) return;
+    void updateThread({
+      modelSelection: withModelOption(thread.modelSelection, state.optionId, value),
+    });
   };
 
   const changeRuntimeMode = (value: string | null) => {
@@ -322,21 +315,23 @@ export function ChatComposer(props: ChatComposerProps) {
             itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
             groupClass="px-2 pb-1 pt-2 text-xs text-muted-foreground"
           />
-          <Select
-            items={thinkingItems()}
-            value={thinkingValue()}
-            onChange={({ value }) => changeThinking(value)}
-            accessibilityLabel="Thinking level"
-            trigger={
-              <SelectTrigger
-                label={`Thinking: ${thinkingLabel(thinkingValue())}`}
-                minWidth={128}
-                maxWidth={180}
-              />
-            }
-            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-          />
+          <If when={thinkingItems().length > 0}>
+            <Select
+              items={thinkingItems()}
+              value={thinkingValue()}
+              onChange={({ value }) => changeThinking(value)}
+              accessibilityLabel={thinkingLabelPrefix()}
+              trigger={
+                <SelectTrigger
+                  label={`${thinkingLabelPrefix()}: ${thinkingLabel(thinkingValue())}`}
+                  minWidth={128}
+                  maxWidth={180}
+                />
+              }
+              popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+              itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+            />
+          </If>
           <Select
             items={runtimeItems()}
             value={runtimeValue()}
