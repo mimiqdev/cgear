@@ -7,6 +7,8 @@ use crate::ids::ProviderInstanceId;
 #[serde(rename_all = "camelCase")]
 pub enum ProviderDriverKind {
     Pi,
+    Codex,
+    Antigravity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

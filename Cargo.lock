@@ -656,6 +656,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmq-provider-antigravity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "mmq-contracts",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "mmq-provider-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "mmq-contracts",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "mmq-provider-pi"
 version = "0.1.0"
 dependencies = [
