@@ -1,3 +1,4 @@
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,6 +44,8 @@ enum Commands {
     Status(StatusArgs),
     /// Revoke a paired session.
     Revoke(RevokeArgs),
+    /// Pair this server with a remote peer using a single-use invite code.
+    PeerPair(PeerPairArgs),
 }
 
 #[derive(Debug, Args)]
@@ -88,6 +91,28 @@ struct RevokeArgs {
     session_id: String,
 }
 
+#[derive(Debug, Args)]
+struct PeerPairArgs {
+    #[arg(long)]
+    host: String,
+    #[arg(long)]
+    port: u16,
+    /// Connect to the peer using HTTPS/WSS.
+    #[arg(long)]
+    tls: bool,
+    /// Single-use pairing invite code. Reads from stdin when omitted.
+    #[arg(long)]
+    code: Option<String>,
+    /// Friendly label for the linked peer.
+    #[arg(long)]
+    label: Option<String>,
+    /// Maximum runtime mode permitted over this peer link.
+    #[arg(long = "max-permission", value_parser = parse_runtime_mode_arg)]
+    max_permission: Option<RuntimeMode>,
+    #[arg(long)]
+    json: bool,
+}
+
 fn parse_runtime_mode_arg(raw: &str) -> Result<RuntimeMode, String> {
     runtime_mode_from_str(raw).ok_or_else(|| {
         format!(
@@ -115,6 +140,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Invite(args) => run_invite(data_dir, args),
         Commands::Status(args) => run_status(data_dir, args),
         Commands::Revoke(args) => run_revoke(data_dir, args),
+        Commands::PeerPair(args) => run_peer_pair(data_dir, args).await,
     }
 }
 
@@ -206,7 +232,12 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind {}:{}", args.host, args.port))?;
     let addr = listener.local_addr()?;
-    let state = AppState::new(orchestrator.clone(), registry.clone(), addr);
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        data_dir.join("worktrees"),
+    );
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
 
     tracing::info!(
@@ -314,6 +345,50 @@ fn run_revoke(data_dir: PathBuf, args: RevokeArgs) -> anyhow::Result<()> {
     } else {
         anyhow::bail!("session {session_id} not found")
     }
+}
+
+async fn run_peer_pair(data_dir: PathBuf, args: PeerPairArgs) -> anyhow::Result<()> {
+    let code = match args.code {
+        Some(code) => code,
+        None => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read invite code from stdin")?;
+            buf
+        }
+    };
+    let db_path = data_dir.join("mmq.db");
+    let db = Database::open(&db_path)?;
+    let local_label = ProjectionStore::get_or_init_environment_meta(db.connection(), "mmq-studio")?
+        .display_name;
+    let db_mutex = std::sync::Mutex::new(db);
+    let client = mmq_server::peer::build_http_client();
+    let record = mmq_server::peer::pair_with_remote(
+        &client,
+        &db_mutex,
+        &args.host,
+        args.port,
+        args.tls,
+        &code,
+        args.label,
+        args.max_permission,
+        local_label,
+    )
+    .await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+    } else {
+        println!(
+            "paired {}  env={}  url={}  max={}  hint={}",
+            record.id,
+            record.peer_environment_id,
+            record.peer_base_url,
+            runtime_mode_to_str(record.max_runtime_mode),
+            record.access_token_hint
+        );
+    }
+    Ok(())
 }
 
 async fn shutdown_signal() {

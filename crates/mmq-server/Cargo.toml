@@ -9,20 +9,19 @@ async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+futures-util = "0.3"
 hex.workspace = true
 mmq-contracts.workspace = true
 mmq-core.workspace = true
 mmq-provider-pi.workspace = true
+mmq-workspace.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
-futures-util = "0.3"
 tokio-tungstenite = "0.29"
+tracing.workspace = true
+tracing-subscriber = "0.3"
+uuid.workspace = true

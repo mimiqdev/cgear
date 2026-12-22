@@ -1,8 +1,12 @@
 //! Headless direct-IP server for mmq-studio.
 
 pub mod auth;
+pub mod handoff;
 pub mod http_ws;
 pub mod mcp;
+pub mod peer;
+pub mod peer_http;
+pub mod workspace_api;
 
 pub use auth::{
     AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, create_invite,
@@ -11,6 +15,7 @@ pub use auth::{
 };
 pub use http_ws::{AppState, build_router, extract_bearer_token};
 pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
+pub use workspace_api::WorkspaceCheckpointEngine;
 
 use std::future::Future;
 

@@ -681,6 +681,7 @@ dependencies = [
  "mmq-contracts",
  "mmq-core",
  "mmq-provider-pi",
+ "mmq-workspace",
  "rand",
  "rusqlite",
  "serde",

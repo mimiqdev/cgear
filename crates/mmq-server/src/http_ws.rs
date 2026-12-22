@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,13 +11,16 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use mmq_contracts::{
-    AuthScope, EnvironmentDescriptor, OrchestrationCommand, PairingExchangeRequest,
-    PairingExchangeResponse, ProviderInstanceId, RpcError, SessionId, WsClientFrame, WsServerFrame,
+    AuthScope, EnvironmentDescriptor, EnvironmentId, LinkOrigin, OrchestrationCommand,
+    PairingExchangeRequest, PairingExchangeResponse, PeerLinkId, ProjectShell,
+    ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail, ThreadId,
+    WsClientFrame, WsServerFrame, narrow_runtime_mode,
 };
-use mmq_core::{Orchestrator, ProviderRegistry};
+use mmq_core::{Orchestrator, ProjectionStore, ProviderRegistry};
+use mmq_workspace::{GitWorktreeBackend, PtyEvent, PtyManager};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -24,9 +28,15 @@ use tokio::task::JoinHandle;
 
 use crate::auth::{
     AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, exchange_invite,
-    is_session_active, require_scope,
+    is_session_active, require_scope, runtime_mode_from_str,
 };
+use crate::handoff;
 use crate::mcp::{self, McpSessionRegistry};
+use crate::peer::{
+    self, HEADER_MODE_LIMIT, HEADER_PEER_LINK_ID, HEADER_SOURCE_ENV, build_http_client,
+    get_active_peer_link_with_token, spawn_peer_thread_relay,
+};
+use crate::workspace_api::{self, WorkspaceCheckpointEngine};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -34,6 +44,9 @@ pub struct AppState {
     pub registry: ProviderRegistry,
     pub mcp_registry: Arc<McpSessionRegistry>,
     pub tickets: Arc<WsTicketStore>,
+    pub pty_manager: Arc<PtyManager>,
+    pub worktrees_root: PathBuf,
+    pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
     pub version: String,
 }
@@ -44,14 +57,40 @@ impl AppState {
         registry: ProviderRegistry,
         listen_addr: SocketAddr,
     ) -> Self {
+        let default_worktrees = std::env::temp_dir().join(format!(
+            "mmq-server-worktrees-{}-{}",
+            std::process::id(),
+            listen_addr.port()
+        ));
+        Self::new_with_worktrees_root(orchestrator, registry, listen_addr, default_worktrees)
+    }
+
+    pub fn new_with_worktrees_root(
+        orchestrator: Orchestrator,
+        registry: ProviderRegistry,
+        listen_addr: SocketAddr,
+        worktrees_root: PathBuf,
+    ) -> Self {
+        let worktree_backend = Arc::new(GitWorktreeBackend::new(&worktrees_root));
+        orchestrator.set_workspace_backend(worktree_backend.clone());
+        registry.set_workspace_backend(worktree_backend);
+
+        let checkpoint_engine = Arc::new(WorkspaceCheckpointEngine::new());
+        orchestrator.set_checkpoint_engine(checkpoint_engine.clone());
+        registry.set_checkpoint_engine(checkpoint_engine);
+
         let endpoint = mcp::mcp_endpoint(listen_addr);
         let mcp_registry = Arc::new(McpSessionRegistry::new(orchestrator.clone(), endpoint));
         registry.set_mcp_session_factory(mcp_registry.clone());
+
         Self {
             orchestrator,
             registry,
             mcp_registry,
             tickets: Arc::new(WsTicketStore::new()),
+            pty_manager: Arc::new(PtyManager::new()),
+            worktrees_root,
+            http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
@@ -81,7 +120,7 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
 }
 
 #[derive(Debug)]
-struct ApiError {
+pub(crate) struct ApiError {
     status: StatusCode,
     code: String,
     message: String,
@@ -89,7 +128,7 @@ struct ApiError {
 }
 
 impl ApiError {
-    fn new(
+    pub(crate) fn new(
         status: StatusCode,
         code: impl Into<String>,
         message: impl Into<String>,
@@ -103,19 +142,19 @@ impl ApiError {
         }
     }
 
-    fn unauthorized(message: impl Into<String>) -> Self {
+    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message, false)
     }
 
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", message, false)
     }
 
-    fn not_found(message: impl Into<String>) -> Self {
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message, false)
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -124,7 +163,7 @@ impl ApiError {
         )
     }
 
-    fn from_auth(err: AuthError) -> Self {
+    pub(crate) fn from_auth(err: AuthError) -> Self {
         let code = err.code().to_owned();
         let retryable = matches!(err, AuthError::Internal(_));
         let status = match err {
@@ -159,7 +198,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<Json<T>, ApiError>;
+pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
 
 fn authenticate_request(
     state: &AppState,
@@ -171,7 +210,7 @@ fn authenticate_request(
     authenticate_bearer(&db, &token).map_err(ApiError::from_auth)
 }
 
-fn authenticate_with_scope(
+pub(crate) fn authenticate_with_scope(
     state: &AppState,
     headers: &HeaderMap,
     scope: AuthScope,
@@ -179,6 +218,21 @@ fn authenticate_with_scope(
     let session = authenticate_request(state, headers)?;
     require_scope(&session, scope).map_err(ApiError::from_auth)?;
     Ok(session)
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> Result<Option<String>, ApiError> {
+    let Some(value) = headers.get(name) else {
+        return Ok(None);
+    };
+    let text = value
+        .to_str()
+        .map_err(|_| ApiError::bad_request(format!("Invalid UTF-8 in header {name}.")))?
+        .trim();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text.to_owned()))
+    }
 }
 
 async fn environment_descriptor(state: &AppState) -> Result<EnvironmentDescriptor, ApiError> {
@@ -219,20 +273,84 @@ async fn post_rpc_dispatch(
     payload: Result<Json<OrchestrationCommand>, JsonRejection>,
 ) -> ApiResult<mmq_contracts::CommandReceipt> {
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let mode_limit = match header_str(&headers, HEADER_MODE_LIMIT)? {
+        Some(raw) => Some(runtime_mode_from_str(&raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "Invalid {HEADER_MODE_LIMIT} header `{raw}`; expected approval-required, auto-accept-edits, auto, or full-access."
+            ))
+        })?),
+        None => None,
+    };
+    let effective_ceiling = mode_limit.map_or(session.max_runtime_mode, |limit| {
+        narrow_runtime_mode(session.max_runtime_mode, limit)
+    });
+
+    let source_env = header_str(&headers, HEADER_SOURCE_ENV)?;
+    let peer_link_id = header_str(&headers, HEADER_PEER_LINK_ID)?;
+    let link_origin = match (source_env, peer_link_id) {
+        (Some(source_environment_id), Some(link_id)) => Some(LinkOrigin {
+            source_environment_id: EnvironmentId::new(source_environment_id),
+            link_id: PeerLinkId::new(link_id),
+            fenced: effective_ceiling != RuntimeMode::FullAccess,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "Both X-MMQ-Source-Env and X-MMQ-Peer-Link-Id headers must be provided together.",
+            ));
+        }
+    };
+
     let Json(command) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let receipt = state
-        .orchestrator
-        .dispatch_with_ceiling(command, session.max_runtime_mode)
-        .await
-        .map_err(|err| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dispatch_failed",
-                err.to_string(),
-                true,
-            )
-        })?;
+    let receipt = match link_origin {
+        Some(origin) => {
+            state
+                .orchestrator
+                .dispatch_with_origin(command, effective_ceiling, Some(origin))
+                .await
+        }
+        None => {
+            state
+                .orchestrator
+                .dispatch_with_ceiling(command, effective_ceiling)
+                .await
+        }
+    }
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dispatch_failed",
+            err.to_string(),
+            true,
+        )
+    })?;
     Ok(Json(receipt))
+}
+
+async fn get_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<ProjectShell>> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let db = state.db();
+    let projects = ProjectionStore::list_projects(db.connection(), false)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(projects))
+}
+
+async fn get_thread_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<ThreadDetail> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let detail = state
+        .orchestrator
+        .get_thread_detail(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+    Ok(Json(detail))
 }
 
 async fn get_providers(
@@ -394,7 +512,9 @@ async fn close_revoked(socket: &mut WebSocket, frame: Option<&WsServerFrame>) {
 async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedSession) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let mut shell_task: Option<JoinHandle<()>> = None;
-    let mut thread_tasks: HashMap<mmq_contracts::ThreadId, JoinHandle<()>> = HashMap::new();
+    let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
+    let mut terminal_tasks: HashMap<TerminalId, JoinHandle<()>> = HashMap::new();
+    let mut peer_thread_tasks: HashMap<(PeerLinkId, ThreadId), JoinHandle<()>> = HashMap::new();
     let mut revoke_check = tokio::time::interval(Duration::from_millis(500));
     revoke_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -526,60 +646,128 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
                                     } else {
-                                        queue_error(
-                                            &out_tx,
-                                            None,
-                                            "not_implemented",
-                                            format!("Terminal attach for thread {thread_id} terminal {terminal_id} is not available yet."),
-                                            false,
-                                        );
+                                        let belongs = state
+                                            .pty_manager
+                                            .list_sessions(&thread_id)
+                                            .iter()
+                                            .any(|info| info.id == terminal_id);
+                                        if !belongs {
+                                            queue_error(
+                                                &out_tx,
+                                                None,
+                                                "terminal_not_found",
+                                                format!("Terminal {terminal_id} not found for thread {thread_id}."),
+                                                false,
+                                            );
+                                        } else {
+                                            match state.pty_manager.attach(&terminal_id) {
+                                                Ok((snapshot, mut rx)) => {
+                                                    if let Some(handle) = terminal_tasks.remove(&terminal_id) {
+                                                        handle.abort();
+                                                    }
+                                                    if !snapshot.is_empty() {
+                                                        queue_frame(
+                                                            &out_tx,
+                                                            &WsServerFrame::TerminalOutput {
+                                                                terminal_id: terminal_id.clone(),
+                                                                data: snapshot,
+                                                            },
+                                                        );
+                                                    }
+                                                    let tx = out_tx.clone();
+                                                    let tid = terminal_id.clone();
+                                                    let handle = tokio::spawn(async move {
+                                                        loop {
+                                                            match rx.recv().await {
+                                                                Ok(PtyEvent::Output(data)) => {
+                                                                    if !queue_frame(
+                                                                        &tx,
+                                                                        &WsServerFrame::TerminalOutput {
+                                                                            terminal_id: tid.clone(),
+                                                                            data,
+                                                                        },
+                                                                    ) {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                Ok(PtyEvent::Exit(exit_code)) => {
+                                                                    let _ = queue_frame(
+                                                                        &tx,
+                                                                        &WsServerFrame::TerminalExit {
+                                                                            terminal_id: tid.clone(),
+                                                                            exit_code,
+                                                                        },
+                                                                    );
+                                                                    break;
+                                                                }
+                                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                                            }
+                                                        }
+                                                    });
+                                                    terminal_tasks.insert(terminal_id, handle);
+                                                }
+                                                Err(err) => {
+                                                    queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 WsClientFrame::TerminalInput { terminal_id, data } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
-                                    } else {
-                                        queue_error(
-                                            &out_tx,
-                                            None,
-                                            "not_implemented",
-                                            format!("Terminal input for {terminal_id} ({} bytes) is not available yet.", data.len()),
-                                            false,
-                                        );
+                                    } else if let Err(err) = state.pty_manager.write_input(&terminal_id, &data) {
+                                        queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
                                     }
                                 }
                                 WsClientFrame::TerminalResize { terminal_id, cols, rows } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
-                                    } else {
-                                        queue_error(
-                                            &out_tx,
-                                            None,
-                                            "not_implemented",
-                                            format!("Terminal resize for {terminal_id} to {cols}x{rows} is not available yet."),
-                                            false,
-                                        );
+                                    } else if let Err(err) = state.pty_manager.resize(&terminal_id, cols, rows) {
+                                        queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
                                     }
                                 }
                                 WsClientFrame::TerminalDetach { terminal_id } => {
-                                    let _ = terminal_id;
+                                    // Abort forwarder only — keep the underlying PTY running.
+                                    if let Some(handle) = terminal_tasks.remove(&terminal_id) {
+                                        handle.abort();
+                                    }
                                 }
                                 WsClientFrame::SubscribePeerThread { link_id, remote_thread_id, after_seq } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
                                     } else {
-                                        let _ = after_seq;
-                                        queue_error(
-                                            &out_tx,
-                                            None,
-                                            "not_implemented",
-                                            format!("Peer thread subscription for link {link_id} thread {remote_thread_id} is not available yet."),
-                                            false,
-                                        );
+                                        let link_result = {
+                                            let db = state.db();
+                                            get_active_peer_link_with_token(&db, &link_id)
+                                        };
+                                        match link_result {
+                                            Ok((link, peer_token)) => {
+                                                let key = (link_id.clone(), remote_thread_id.clone());
+                                                if let Some(handle) = peer_thread_tasks.remove(&key) {
+                                                    handle.abort();
+                                                }
+                                                let handle = spawn_peer_thread_relay(
+                                                    link.peer_base_url,
+                                                    peer_token,
+                                                    link_id,
+                                                    remote_thread_id,
+                                                    after_seq,
+                                                    out_tx.clone(),
+                                                );
+                                                peer_thread_tasks.insert(key, handle);
+                                            }
+                                            Err(err) => {
+                                                queue_error(&out_tx, None, err.code, err.message, err.retryable);
+                                            }
+                                        }
                                     }
                                 }
                                 WsClientFrame::UnsubscribePeerThread { link_id, remote_thread_id } => {
-                                    let _ = (link_id, remote_thread_id);
+                                    if let Some(handle) = peer_thread_tasks.remove(&(link_id, remote_thread_id)) {
+                                        handle.abort();
+                                    }
                                 }
                             }
                         }
@@ -612,6 +800,12 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
     for (_, handle) in thread_tasks.drain() {
         handle.abort();
     }
+    for (_, handle) in terminal_tasks.drain() {
+        handle.abort();
+    }
+    for (_, handle) in peer_thread_tasks.drain() {
+        handle.abort();
+    }
 }
 
 async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
@@ -623,9 +817,84 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/environment", get(get_environment))
         .route("/api/pairing/exchange", post(post_pairing_exchange))
         .route("/api/rpc/dispatch", post(post_rpc_dispatch))
+        .route("/api/projects", get(get_projects))
+        .route("/api/threads/{thread_id}", get(get_thread_detail))
         .route("/api/providers", get(get_providers))
         .route("/api/providers/{id}/models", get(get_provider_models))
         .route("/api/ws-ticket", post(post_ws_ticket))
+        // Phase 2 workspace routes
+        .route(
+            "/api/threads/{thread_id}/vcs/status",
+            get(workspace_api::get_vcs_status),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/diff",
+            get(workspace_api::get_vcs_diff),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/stage",
+            post(workspace_api::post_vcs_stage),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/unstage",
+            post(workspace_api::post_vcs_unstage),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/commit",
+            post(workspace_api::post_vcs_commit),
+        )
+        .route(
+            "/api/threads/{thread_id}/checkpoints",
+            get(workspace_api::get_checkpoints),
+        )
+        .route(
+            "/api/threads/{thread_id}/checkpoints/{run_id}/rollback",
+            post(workspace_api::post_checkpoint_rollback),
+        )
+        .route(
+            "/api/threads/{thread_id}/files",
+            get(workspace_api::get_files),
+        )
+        .route(
+            "/api/threads/{thread_id}/files/read",
+            get(workspace_api::get_file_read),
+        )
+        .route(
+            "/api/threads/{thread_id}/files/write",
+            post(workspace_api::post_file_write),
+        )
+        .route(
+            "/api/threads/{thread_id}/files/search",
+            get(workspace_api::get_file_search),
+        )
+        .route(
+            "/api/threads/{thread_id}/terminals",
+            post(workspace_api::post_terminal_create).get(workspace_api::get_terminals),
+        )
+        .route(
+            "/api/threads/{thread_id}/terminals/{terminal_id}",
+            delete(workspace_api::delete_terminal),
+        )
+        // Phase 3 peer links & handoff routes
+        .route("/api/peer-links", get(peer::get_peer_links))
+        .route("/api/peer-links/pair", post(peer::post_peer_link_pair))
+        .route("/api/peer-links/{link_id}", delete(peer::delete_peer_link))
+        .route(
+            "/api/threads/{thread_id}/handoff/preview",
+            post(handoff::post_handoff_preview),
+        )
+        .route(
+            "/api/threads/{thread_id}/handoff/start",
+            post(handoff::post_handoff_start),
+        )
+        .route(
+            "/api/threads/{thread_id}/handoff/cancel",
+            post(handoff::post_handoff_cancel),
+        )
+        .route(
+            "/api/peer/handoff/receive",
+            post(handoff::post_peer_handoff_receive),
+        )
         .route("/ws", get(ws_upgrade))
         .route("/api/ws", get(ws_upgrade))
         .route("/mcp", post(post_mcp))
