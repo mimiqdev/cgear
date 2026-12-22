@@ -52,6 +52,20 @@ impl ThreadLineage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadStatus {
@@ -207,6 +221,8 @@ pub struct ThreadShell {
     pub updated_at: IsoDateTime,
     pub archived_at: Option<IsoDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_origin: Option<LinkOrigin>,
@@ -235,6 +251,8 @@ pub struct RunRecord {
     pub started_at: Option<IsoDateTime>,
     pub completed_at: Option<IsoDateTime>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -250,6 +268,8 @@ pub enum TurnItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_thread_id: Option<ThreadId>,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ChatAttachment>,
         created_at: IsoDateTime,
     },
     #[serde(rename_all = "camelCase")]
@@ -486,11 +506,25 @@ pub enum OrchestrationCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         model_selection: Option<ModelSelection>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runtime_mode: Option<RuntimeMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interaction_mode: Option<InteractionMode>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadFork {
+        command_id: CommandId,
+        source_thread_id: ThreadId,
+        new_thread_id: ThreadId,
+        #[serde(default)]
+        up_to_run_id: Option<RunId>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        workspace_mode: Option<WorkspaceMode>,
     },
     #[serde(rename_all = "camelCase")]
     ThreadArchive {
@@ -521,6 +555,8 @@ pub enum OrchestrationCommand {
         model_selection: Option<ModelSelection>,
         #[serde(default)]
         queue_if_running: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ChatAttachment>,
     },
     #[serde(rename_all = "camelCase")]
     RunSteer {
@@ -603,6 +639,7 @@ impl OrchestrationCommand {
             | Self::ProjectDelete { command_id, .. }
             | Self::ThreadCreate { command_id, .. }
             | Self::ThreadUpdate { command_id, .. }
+            | Self::ThreadFork { command_id, .. }
             | Self::ThreadArchive { command_id, .. }
             | Self::ThreadUnarchive { command_id, .. }
             | Self::ThreadDelete { command_id, .. }
@@ -624,6 +661,7 @@ impl OrchestrationCommand {
             Self::ProjectDelete { .. } => "projectDelete",
             Self::ThreadCreate { .. } => "threadCreate",
             Self::ThreadUpdate { .. } => "threadUpdate",
+            Self::ThreadFork { .. } => "threadFork",
             Self::ThreadArchive { .. } => "threadArchive",
             Self::ThreadUnarchive { .. } => "threadUnarchive",
             Self::ThreadDelete { .. } => "threadDelete",

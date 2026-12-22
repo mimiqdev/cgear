@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS threads (
     archived_at TEXT,
     workspace_json TEXT,
     link_origin_json TEXT,
-    handoff_json TEXT
+    handoff_json TEXT,
+    pinned_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_threads_project_updated
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at TEXT,
     completed_at TEXT,
     error TEXT,
+    attachments_json TEXT,
     UNIQUE (thread_id, ordinal)
 );
 

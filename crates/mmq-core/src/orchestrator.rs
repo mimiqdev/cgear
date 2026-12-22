@@ -377,6 +377,46 @@ impl Orchestrator {
                 };
                 (thread_id.clone(), project.workspace_root)
             }
+            OrchestrationCommand::ThreadFork {
+                command_id,
+                source_thread_id,
+                new_thread_id,
+                workspace_mode: Some(WorkspaceMode::Worktree),
+                ..
+            } => {
+                let db = self.db.lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                if ProjectionStore::get_command_receipt(conn, command_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                if ProjectionStore::get_thread_shell(conn, new_thread_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(source) = ProjectionStore::get_thread_shell(conn, source_thread_id)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                if check_link_origin_for_thread(fencing_origin, &source).is_some() {
+                    return Ok(None);
+                }
+                let Some(project) = ProjectionStore::get_project_shell(conn, &source.project_id)
+                    .ok()
+                    .flatten()
+                else {
+                    return Ok(None);
+                };
+                (new_thread_id.clone(), project.workspace_root)
+            }
             OrchestrationCommand::DelegatedTaskCreate {
                 command_id,
                 parent_thread_id,
@@ -926,6 +966,7 @@ impl Orchestrator {
                     created_at: payload.thread.created_at,
                     updated_at: now.clone(),
                     archived_at: None,
+                    pinned_at: None,
                     workspace: adopted_workspace,
                     link_origin: payload.thread.link_origin,
                     handoff: Some(handoff_record.clone()),
@@ -2140,6 +2181,7 @@ fn build_command(
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 archived_at: None,
+                pinned_at: None,
                 workspace,
                 link_origin: effective_link_origin,
                 handoff: None,
@@ -2172,6 +2214,7 @@ fn build_command(
                     started_at: None,
                     completed_at: None,
                     error: None,
+                    attachments: Vec::new(),
                 };
                 let user_item = TurnItem::UserMessage {
                     id: TurnItemId::generate(),
@@ -2181,6 +2224,7 @@ fn build_command(
                     creation_source,
                     sender_thread_id: None,
                     text: text.clone(),
+                    attachments: Vec::new(),
                     created_at: now,
                 };
                 thread.status = ThreadStatus::Running;
@@ -2225,6 +2269,7 @@ fn build_command(
             command_id,
             thread_id,
             title,
+            pinned,
             model_selection,
             runtime_mode,
             interaction_mode,
@@ -2247,6 +2292,15 @@ fn build_command(
             }
             if let Some(new_title) = title {
                 thread.title = new_title;
+            }
+            if let Some(pinned) = pinned {
+                if pinned {
+                    if thread.pinned_at.is_none() {
+                        thread.pinned_at = Some(now.clone());
+                    }
+                } else {
+                    thread.pinned_at = None;
+                }
             }
             if let Some(selection) = model_selection {
                 thread.provider_instance_id = selection.instance_id.clone();
@@ -2274,6 +2328,161 @@ fn build_command(
                     &thread_id,
                     OrchestrationEvent::ThreadUpdated { thread },
                 )],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadFork {
+            command_id,
+            source_thread_id,
+            new_thread_id,
+            up_to_run_id,
+            title,
+            workspace_mode,
+        } => {
+            let Some(source) = ProjectionStore::get_thread_shell(tx, &source_thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: source_thread_id.to_string(),
+                    command_type,
+                    error: format!("source thread {source_thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &source) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: source_thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if ProjectionStore::get_thread_shell(tx, &new_thread_id)?.is_some() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: new_thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {new_thread_id} already exists"),
+                });
+            }
+
+            let source_runs = ProjectionStore::list_runs(tx, &source_thread_id)?;
+            let source_items = ProjectionStore::list_turn_items(tx, &source_thread_id)?;
+            let copied_items = if let Some(run_id) = up_to_run_id.as_ref() {
+                let Some(target_run) = source_runs.iter().find(|run| &run.id == run_id) else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: source_thread_id.to_string(),
+                        command_type,
+                        error: format!("run {run_id} not found in thread {source_thread_id}"),
+                    });
+                };
+                let cutoff = target_run.ordinal;
+                let run_ordinals: HashMap<RunId, u64> = source_runs
+                    .iter()
+                    .map(|run| (run.id.clone(), run.ordinal))
+                    .collect();
+                let last_index = source_items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| {
+                        turn_item_run_id(item)
+                            .and_then(|rid| run_ordinals.get(rid).copied())
+                            .filter(|ordinal| *ordinal <= cutoff)
+                            .map(|_| index)
+                    })
+                    .max();
+                match last_index {
+                    Some(index) => source_items[..=index]
+                        .iter()
+                        .map(|item| fork_turn_item(item, &new_thread_id))
+                        .collect::<Vec<_>>(),
+                    None => source_items
+                        .iter()
+                        .filter(|item| {
+                            turn_item_run_id(item)
+                                .and_then(|rid| run_ordinals.get(rid).copied())
+                                .is_none_or(|ordinal| ordinal <= cutoff)
+                        })
+                        .map(|item| fork_turn_item(item, &new_thread_id))
+                        .collect::<Vec<_>>(),
+                }
+            } else {
+                source_items
+                    .iter()
+                    .map(|item| fork_turn_item(item, &new_thread_id))
+                    .collect::<Vec<_>>()
+            };
+
+            let effective_mode = narrow_runtime_mode(max_mode, source.runtime_mode);
+            let workspace = if let Some(binding) = prepared_workspace {
+                Some(binding)
+            } else if let Some(mode) = workspace_mode {
+                let project = ProjectionStore::get_project_shell(tx, &source.project_id)?;
+                project.map(|project| WorkspaceBinding {
+                    mode,
+                    backend: WorkspaceBackendKind::GitWorktree,
+                    root_path: project.workspace_root,
+                    branch: None,
+                    base_commit: None,
+                })
+            } else {
+                None
+            };
+            let fork_link_origin = fencing_origin
+                .cloned()
+                .or_else(|| source.link_origin.clone())
+                .or_else(|| caller_link_origin.cloned());
+            let fork_title = title.unwrap_or_else(|| format!("{} (fork)", source.title));
+            let item_count = copied_items.len() as u32;
+            let latest_message_preview = copied_items.iter().rev().find_map(turn_item_preview);
+            let thread = ThreadShell {
+                id: new_thread_id.clone(),
+                project_id: source.project_id.clone(),
+                title: fork_title,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                provider_instance_id: source.provider_instance_id.clone(),
+                model_selection: source.model_selection.clone(),
+                runtime_mode: effective_mode,
+                interaction_mode: source.interaction_mode,
+                lineage: ThreadLineage {
+                    parent_thread_id: Some(source_thread_id.clone()),
+                    relationship_to_parent: Some(ThreadRelationship::Fork),
+                    root_thread_id: source.lineage.root_thread_id.clone(),
+                },
+                status: ThreadStatus::Idle,
+                active_run_id: None,
+                latest_run_id: None,
+                active_provider_thread_id: None,
+                pending_request_count: 0,
+                item_count,
+                last_error: None,
+                latest_message_preview,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                archived_at: None,
+                pinned_at: None,
+                workspace,
+                link_origin: fork_link_origin,
+                handoff: None,
+            };
+
+            let mut events = vec![thread_event(
+                &new_thread_id,
+                OrchestrationEvent::ThreadCreated { thread },
+            )];
+            for item in copied_items {
+                events.push(thread_event(
+                    &new_thread_id,
+                    OrchestrationEvent::TurnItemUpserted { item },
+                ));
+            }
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: new_thread_id.to_string(),
+                command_type,
+                events,
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -2401,6 +2610,7 @@ fn build_command(
             sender_thread_id,
             model_selection,
             queue_if_running,
+            attachments,
         } => {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                 return Ok(CommandDecision::Reject {
@@ -2467,6 +2677,7 @@ fn build_command(
                 started_at: None,
                 completed_at: None,
                 error: None,
+                attachments: attachments.clone(),
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -2476,6 +2687,7 @@ fn build_command(
                 creation_source,
                 sender_thread_id,
                 text: text.clone(),
+                attachments,
                 created_at: now.clone(),
             };
 
@@ -2584,6 +2796,7 @@ fn build_command(
                 creation_source,
                 sender_thread_id: None,
                 text: text.clone(),
+                attachments: Vec::new(),
                 created_at: now.clone(),
             };
             thread.item_count = thread.item_count.saturating_add(1);
@@ -3068,6 +3281,7 @@ fn build_command(
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 archived_at: None,
+                pinned_at: None,
                 workspace,
                 link_origin: child_link_origin,
                 handoff: None,
@@ -3089,6 +3303,7 @@ fn build_command(
                 started_at: None,
                 completed_at: None,
                 error: None,
+                attachments: Vec::new(),
             };
             let child_prompt_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -3098,6 +3313,7 @@ fn build_command(
                 creation_source: CreationSource::Mcp,
                 sender_thread_id: Some(parent_thread_id.clone()),
                 text: task.clone(),
+                attachments: Vec::new(),
                 created_at: now.clone(),
             };
             let delegated_task = DelegatedTaskRecord {
@@ -3480,6 +3696,7 @@ fn bound_portable_items(items: &[TurnItem]) -> Vec<TurnItem> {
                 creation_source: *creation_source,
                 sender_thread_id: sender_thread_id.clone(),
                 text: text.clone(),
+                attachments: Vec::new(),
                 created_at: created_at.clone(),
             },
             TurnItem::AssistantMessage {
@@ -3578,6 +3795,71 @@ fn turn_item_id(item: &TurnItem) -> &TurnItemId {
         | TurnItem::Error { id, .. }
         | TurnItem::SystemNote { id, .. } => id,
     }
+}
+
+fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
+    match item {
+        TurnItem::UserMessage { run_id, .. }
+        | TurnItem::AssistantMessage { run_id, .. }
+        | TurnItem::Reasoning { run_id, .. }
+        | TurnItem::ToolCall { run_id, .. }
+        | TurnItem::RuntimeRequest { run_id, .. }
+        | TurnItem::Error { run_id, .. }
+        | TurnItem::SystemNote { run_id, .. } => run_id.as_ref(),
+    }
+}
+
+fn fork_turn_item(item: &TurnItem, new_thread_id: &ThreadId) -> TurnItem {
+    let mut cloned = item.clone();
+    match &mut cloned {
+        TurnItem::UserMessage {
+            id,
+            thread_id,
+            run_id,
+            ..
+        }
+        | TurnItem::AssistantMessage {
+            id,
+            thread_id,
+            run_id,
+            ..
+        }
+        | TurnItem::Reasoning {
+            id,
+            thread_id,
+            run_id,
+            ..
+        }
+        | TurnItem::ToolCall {
+            id,
+            thread_id,
+            run_id,
+            ..
+        }
+        | TurnItem::RuntimeRequest {
+            id,
+            thread_id,
+            run_id,
+            ..
+        }
+        | TurnItem::Error {
+            id,
+            thread_id,
+            run_id,
+            ..
+        }
+        | TurnItem::SystemNote {
+            id,
+            thread_id,
+            run_id,
+            ..
+        } => {
+            *id = TurnItemId::generate();
+            *thread_id = new_thread_id.clone();
+            *run_id = None;
+        }
+    }
+    cloned
 }
 
 fn set_turn_item_thread(item: &mut TurnItem, new_thread_id: ThreadId) {

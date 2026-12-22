@@ -436,6 +436,84 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         .json()?;
     assert!(!commit_res["commitSha"].as_str().unwrap().is_empty());
 
+    // Phase 4 VCS branches, checkout, and discard routes.
+    let branches_before: Value = client
+        .get(&format!("{}/api/threads/{thread_id}/vcs/branches", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .send()
+        .await?
+        .json()?;
+    let original_branch = branches_before["current"]
+        .as_str()
+        .expect("current branch before checkout")
+        .to_owned();
+    let created_branch: Value = client
+        .post(&format!("{}/api/threads/{thread_id}/vcs/checkout", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({ "branch": "feature/phase4-test", "create": true }))
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(created_branch["branch"], "feature/phase4-test");
+    let branches_after_create: Value = client
+        .get(&format!("{}/api/threads/{thread_id}/vcs/branches", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(branches_after_create["current"], "feature/phase4-test");
+    assert!(
+        branches_after_create["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|branch| branch["name"] == "feature/phase4-test" && branch["current"] == true)
+    );
+    let switched_back: Value = client
+        .post(&format!("{}/api/threads/{thread_id}/vcs/checkout", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({ "branch": original_branch }))
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(switched_back["branch"], original_branch.as_str());
+
+    std::fs::write(wt_path.join("README.md"), "discard me\n")?;
+    std::fs::write(wt_path.join("untracked-discard.tmp"), "remove me\n")?;
+    let discarded_tracked: Value = client
+        .post(&format!("{}/api/threads/{thread_id}/vcs/discard", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({ "path": "README.md" }))
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("README.md"))?,
+        "hello world\nupdated line\n"
+    );
+    assert!(
+        !discarded_tracked["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "README.md")
+    );
+    let discarded_untracked: Value = client
+        .post(&format!("{}/api/threads/{thread_id}/vcs/discard", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({ "path": "untracked-discard.tmp" }))
+        .send()
+        .await?
+        .json()?;
+    assert!(!wt_path.join("untracked-discard.tmp").exists());
+    assert!(
+        !discarded_untracked["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "untracked-discard.tmp")
+    );
+
     // Checkpoint capture & rollback via WorkspaceCheckpointEngine.
     let tid = ThreadId::new(thread_id.clone());
     let run_id = RunId::generate();
@@ -472,6 +550,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 started_at: None,
                 completed_at: Some(mmq_contracts::IsoDateTime::now()),
                 error: None,
+                attachments: Vec::new(),
             },
         )?;
         ProjectionStore::upsert_checkpoint(
@@ -722,6 +801,7 @@ async fn phase3_peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            attachments: Vec::new(),
         })
         .send()
         .await?
@@ -938,6 +1018,7 @@ async fn phase3_peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            attachments: Vec::new(),
         })
         .send()
         .await?

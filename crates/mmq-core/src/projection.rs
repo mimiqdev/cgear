@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use mmq_contracts::{
-    Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CommandId, CommandReceipt,
-    CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
+    Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
+    CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, EffectLane, EnvironmentId, InteractionMode, IsoDateTime, LinkOrigin,
     ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderDriverKind,
     ProviderInstanceId, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
@@ -314,7 +314,7 @@ impl ProjectionStore {
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
-                    workspace_json, link_origin_json, handoff_json
+                    workspace_json, link_origin_json, handoff_json, pinned_at
              FROM threads ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -323,7 +323,7 @@ impl ProjectionStore {
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
-                    workspace_json, link_origin_json, handoff_json
+                    workspace_json, link_origin_json, handoff_json, pinned_at
              FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -346,7 +346,7 @@ impl ProjectionStore {
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
-                    workspace_json, link_origin_json, handoff_json
+                    workspace_json, link_origin_json, handoff_json, pinned_at
              FROM threads WHERE id = ?1",
             [thread_id.as_str()],
             map_thread_row,
@@ -383,6 +383,7 @@ impl ProjectionStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let pinned_at = thread.pinned_at.as_ref().map(IsoDateTime::as_str);
 
         tx.execute(
             "INSERT INTO threads (
@@ -392,8 +393,8 @@ impl ProjectionStore {
                 status, active_run_id, latest_run_id, active_provider_thread_id,
                 pending_request_count, item_count, last_error, latest_message_preview,
                 created_at, updated_at, archived_at,
-                workspace_json, link_origin_json, handoff_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                workspace_json, link_origin_json, handoff_json, pinned_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -412,7 +413,8 @@ impl ProjectionStore {
                 archived_at = excluded.archived_at,
                 workspace_json = excluded.workspace_json,
                 link_origin_json = excluded.link_origin_json,
-                handoff_json = excluded.handoff_json",
+                handoff_json = excluded.handoff_json,
+                pinned_at = excluded.pinned_at",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -440,6 +442,7 @@ impl ProjectionStore {
                 workspace_json,
                 link_origin_json,
                 handoff_json,
+                pinned_at,
             ],
         )?;
         Ok(())
@@ -542,7 +545,8 @@ impl ProjectionStore {
         let mut stmt = conn.prepare(
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
-                    parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error
+                    parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
+                    attachments_json
              FROM runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_run_row)?;
@@ -557,7 +561,8 @@ impl ProjectionStore {
         let mut stmt = conn.prepare(
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
-                    parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error
+                    parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
+                    attachments_json
              FROM runs WHERE status IN ('queued', 'running') ORDER BY requested_at ASC",
         )?;
         let rows = stmt.query_map([], map_run_row)?;
@@ -572,7 +577,8 @@ impl ProjectionStore {
         conn.query_row(
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
-                    parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error
+                    parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
+                    attachments_json
              FROM runs WHERE id = ?1",
             [run_id.as_str()],
             map_run_row,
@@ -588,13 +594,19 @@ impl ProjectionStore {
         let interaction_mode = enum_to_str(&run.interaction_mode)?;
         let created_by = enum_to_str(&run.created_by)?;
         let creation_source = enum_to_str(&run.creation_source)?;
+        let attachments_json = if run.attachments.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&run.attachments)?)
+        };
 
         tx.execute(
             "INSERT INTO runs (
                 id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                 runtime_mode, interaction_mode, created_by, creation_source,
-                parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
+                attachments_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 model_selection_json = excluded.model_selection_json,
@@ -602,7 +614,8 @@ impl ProjectionStore {
                 interaction_mode = excluded.interaction_mode,
                 started_at = excluded.started_at,
                 completed_at = excluded.completed_at,
-                error = excluded.error",
+                error = excluded.error,
+                attachments_json = excluded.attachments_json",
             params![
                 run.id.as_str(),
                 run.thread_id.as_str(),
@@ -620,6 +633,7 @@ impl ProjectionStore {
                 run.started_at.as_ref().map(IsoDateTime::as_str),
                 run.completed_at.as_ref().map(IsoDateTime::as_str),
                 run.error,
+                attachments_json,
             ],
         )?;
         Ok(())
@@ -1357,6 +1371,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
     let workspace_json: Option<String> = row.get(23)?;
     let link_origin_json: Option<String> = row.get(24)?;
     let handoff_json: Option<String> = row.get(25)?;
+    let pinned_at: Option<String> = row.get(26)?;
     let workspace: Option<WorkspaceBinding> = workspace_json
         .map(|raw| serde_json::from_str(&raw))
         .transpose()
@@ -1396,6 +1411,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         created_at: IsoDateTime::new(row.get::<_, String>(20)?),
         updated_at: IsoDateTime::new(row.get::<_, String>(21)?),
         archived_at: archived_at.map(IsoDateTime::new),
+        pinned_at: pinned_at.map(IsoDateTime::new),
         workspace,
         link_origin,
         handoff,
@@ -1434,6 +1450,12 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let delegated_task_id: Option<String> = row.get(11)?;
     let started_at: Option<String> = row.get(13)?;
     let completed_at: Option<String> = row.get(14)?;
+    let attachments_json: Option<String> = row.get(16)?;
+    let attachments: Vec<ChatAttachment> = attachments_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|error| from_sql_err(error.into()))?
+        .unwrap_or_default();
 
     Ok(RunRecord {
         id: RunId::new(row.get::<_, String>(0)?),
@@ -1452,6 +1474,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         started_at: started_at.map(IsoDateTime::new),
         completed_at: completed_at.map(IsoDateTime::new),
         error: row.get(15)?,
+        attachments,
     })
 }
 

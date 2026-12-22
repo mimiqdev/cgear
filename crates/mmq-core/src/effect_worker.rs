@@ -757,6 +757,7 @@ async fn execute_effect(
                         created_by: run.created_by,
                         creation_source: run.creation_source,
                     },
+                    attachments: run.attachments.clone(),
                 };
                 adapter.start_turn(start_input).await?;
                 Ok::<(), anyhow::Error>(())
@@ -915,6 +916,7 @@ async fn execute_effect(
                         sender_thread_id: child_thread_id,
                         model_selection: None,
                         queue_if_running: true,
+                        attachments: Vec::new(),
                     })
                     .await?;
             }

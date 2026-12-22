@@ -823,7 +823,11 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/environment", get(get_environment))
         .route("/api/pairing/exchange", post(post_pairing_exchange))
-        .route("/api/rpc/dispatch", post(post_rpc_dispatch))
+        .route(
+            "/api/rpc/dispatch",
+            post(post_rpc_dispatch)
+                .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
         .route("/api/projects", get(get_projects))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
         .route("/api/providers", get(get_providers))
@@ -849,6 +853,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/threads/{thread_id}/vcs/commit",
             post(workspace_api::post_vcs_commit),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/discard",
+            post(workspace_api::post_vcs_discard),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/branches",
+            get(workspace_api::get_vcs_branches),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/checkout",
+            post(workspace_api::post_vcs_checkout),
         )
         .route(
             "/api/threads/{thread_id}/checkpoints",

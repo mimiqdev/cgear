@@ -531,6 +531,7 @@ async fn open_session_injects_mcp_falls_back_from_load_and_streams_turn() {
             },
             runtime_policy: test_policy(RuntimeMode::Auto, env),
             message: test_message("STREAM"),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -680,6 +681,7 @@ async fn permission_request_approval_decline_and_user_input_round_trip() {
             },
             runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
             message: test_message("PERMISSION"),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -723,6 +725,7 @@ async fn permission_request_approval_decline_and_user_input_round_trip() {
             },
             runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
             message: test_message("DECLINE"),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -766,6 +769,7 @@ async fn permission_request_approval_decline_and_user_input_round_trip() {
             },
             runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env),
             message: test_message("QUESTION"),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -852,6 +856,7 @@ async fn interrupt_turn_sends_session_cancel_and_cancels_open_tools() {
             },
             runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env),
             message: test_message("CANCEL"),
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

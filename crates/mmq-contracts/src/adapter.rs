@@ -10,7 +10,8 @@ use crate::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
 use crate::orchestration::{
-    Actor, ApprovalDecision, CreationSource, RuntimeRequestKind, ToolCallStatus, UserInputQuestion,
+    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, ToolCallStatus,
+    UserInputQuestion,
 };
 use crate::permissions::{InteractionMode, RuntimeMode};
 use crate::provider::{
@@ -59,6 +60,8 @@ pub struct ProviderStartTurnInput {
     pub model_selection: ModelSelection,
     pub runtime_policy: ProviderRuntimePolicy,
     pub message: ProviderTurnMessage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

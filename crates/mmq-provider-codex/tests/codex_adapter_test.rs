@@ -526,6 +526,7 @@ async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
             },
             runtime_policy: policy,
             message: turn_message("stream-all"),
+            attachments: Vec::new(),
         })
         .await
         .expect("start_turn");
@@ -624,6 +625,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
             },
             runtime_policy: base_policy(RuntimeMode::ApprovalRequired),
             message: turn_message("needs-approval"),
+            attachments: Vec::new(),
         })
         .await
         .expect("start approval turn");
@@ -685,6 +687,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
             },
             runtime_policy: base_policy(RuntimeMode::ApprovalRequired),
             message: turn_message("needs-question"),
+            attachments: Vec::new(),
         })
         .await
         .expect("start question turn");
@@ -743,6 +746,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
             },
             runtime_policy: base_policy(RuntimeMode::FullAccess),
             message: turn_message("interrupt-me"),
+            attachments: Vec::new(),
         })
         .await
         .expect("start interrupt turn");

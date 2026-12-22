@@ -8,9 +8,10 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use mmq_contracts::{
-    GitChangeEntry, GitChangeStatus, GitCommitResult, GitFilePatch, GitStatusSnapshot,
-    HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary, ThreadId,
-    WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
+    GitBranchInfo, GitBranchesSnapshot, GitChangeEntry, GitChangeStatus, GitCommitResult,
+    GitFilePatch, GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle,
+    HandoffWorkspaceSummary, ThreadId, WorkspaceBackendError, WorkspaceBackendKind,
+    WorkspaceBinding, WorkspaceMode,
 };
 
 use crate::filesystem::{
@@ -415,6 +416,240 @@ pub fn git_unstage_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<(
     } else {
         run_git_stdout(root, &["rm", "--cached", "-q", "--", normalized.as_str()]).map(|_| ())
     }
+}
+
+fn contains_git_metadata(dir: &Path) -> Result<bool, WorkspaceBackendError> {
+    let entries = fs::read_dir(dir).map_err(|error| {
+        WorkspaceBackendError::Io(format!("failed to read {}: {error}", dir.display()))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| WorkspaceBackendError::Io(error.to_string()))?;
+        let name = entry.file_name();
+        if name.to_string_lossy().eq_ignore_ascii_case(".git") {
+            return Ok(true);
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() && !metadata.file_type().is_symlink() && contains_git_metadata(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn remove_discard_target(target: &Path) -> Result<(), WorkspaceBackendError> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(WorkspaceBackendError::Io(format!(
+                "failed to stat {}: {error}",
+                target.display()
+            )));
+        }
+    };
+    if metadata.file_type().is_symlink() || metadata.is_file() {
+        fs::remove_file(target).map_err(|error| {
+            WorkspaceBackendError::Io(format!("failed to remove {}: {error}", target.display()))
+        })?;
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        if contains_git_metadata(target)? {
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "refusing to discard directory containing nested .git metadata: {}",
+                target.display()
+            )));
+        }
+        fs::remove_dir_all(target).map_err(|error| {
+            WorkspaceBackendError::Io(format!("failed to remove {}: {error}", target.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Discard working-tree and staged changes for one workspace-relative path.
+///
+/// Tracked paths are restored from `HEAD` (unstaging first). Untracked files are removed;
+/// untracked directories are removed only when they contain no nested `.git` repository.
+pub fn git_discard_file(
+    root: &Path,
+    rel_path: &str,
+) -> Result<GitStatusSnapshot, WorkspaceBackendError> {
+    let normalized_path = normalize_relative_path(rel_path)
+        .map_err(|error| WorkspaceBackendError::Io(error.to_string()))?;
+    if normalized_path.as_os_str().is_empty() {
+        return Err(WorkspaceBackendError::CommandFailed(
+            "path must name a file or directory".to_owned(),
+        ));
+    }
+    if path_touches_git_metadata(&normalized_path) {
+        return Err(WorkspaceBackendError::CommandFailed(format!(
+            "refusing to discard .git metadata path: {rel_path}"
+        )));
+    }
+    let normalized = normalized_slash_path(rel_path)
+        .map_err(|error| WorkspaceBackendError::Io(error.to_string()))?;
+    let canonical_root = fs::canonicalize(root).map_err(|error| {
+        WorkspaceBackendError::Io(format!(
+            "workspace root does not exist: {}: {error}",
+            root.display()
+        ))
+    })?;
+    let resolved = resolve_safe_path(&canonical_root, &normalized)
+        .map_err(|error| WorkspaceBackendError::Io(error.to_string()))?;
+    if resolved == canonical_root {
+        return Err(WorkspaceBackendError::CommandFailed(
+            "path must name a file or directory".to_owned(),
+        ));
+    }
+    // Use the lexical path under the canonical root so deleting a symlink removes the link
+    // itself rather than its target inside the workspace.
+    let target = canonical_root.join(&normalized_path);
+
+    let tracked = git_succeeds(
+        root,
+        &["ls-files", "--error-unmatch", "--", normalized.as_str()],
+    );
+    if tracked {
+        let has_head = git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        if has_head {
+            let checkout_args = ["checkout", "HEAD", "--", normalized.as_str()];
+            let output = run_git_output(root, &checkout_args)
+                .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+            if !output.status.success() {
+                // The path is staged but absent from HEAD (e.g. a newly added file).
+                // Unstage it, then remove the working copy so discard leaves a clean tree.
+                let reset_args = ["reset", "-q", "HEAD", "--", normalized.as_str()];
+                let reset = run_git_output(root, &reset_args)
+                    .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+                if !reset.status.success() {
+                    return Err(WorkspaceBackendError::CommandFailed(
+                        command_failure(&reset_args, &reset).to_string(),
+                    ));
+                }
+                remove_discard_target(&target)?;
+            }
+        } else {
+            let rm_args = ["rm", "--cached", "-q", "--", normalized.as_str()];
+            let output = run_git_output(root, &rm_args)
+                .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+            if !output.status.success() {
+                return Err(WorkspaceBackendError::CommandFailed(
+                    command_failure(&rm_args, &output).to_string(),
+                ));
+            }
+            remove_discard_target(&target)?;
+        }
+    } else {
+        remove_discard_target(&target)?;
+    }
+
+    git_status(root).map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))
+}
+
+/// List local Git branches with current/upstream/head information.
+pub fn git_list_branches(root: &Path) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
+    let args = [
+        "for-each-ref",
+        "--format=%(HEAD)%09%(refname:short)%09%(upstream:short)%09%(objectname:short)",
+        "refs/heads",
+    ];
+    let output = run_git_output(root, &args)
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    if !output.status.success() {
+        return Err(WorkspaceBackendError::CommandFailed(
+            command_failure(&args, &output).to_string(),
+        ));
+    }
+
+    let mut current = current_branch(root);
+    let mut branches = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let is_current = fields[0].trim() == "*";
+        let name = fields[1].trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        if is_current && current.is_none() {
+            current = Some(name.clone());
+        }
+        let upstream = fields
+            .get(2)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let head_sha = fields
+            .get(3)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        branches.push(GitBranchInfo {
+            name,
+            current: is_current,
+            upstream,
+            head_sha,
+        });
+    }
+
+    Ok(GitBranchesSnapshot { current, branches })
+}
+
+fn validate_branch_name(root: &Path, branch: &str) -> Result<(), WorkspaceBackendError> {
+    if branch.is_empty()
+        || branch.trim() != branch
+        || branch.starts_with('-')
+        || branch.contains('\0')
+        || branch.chars().any(char::is_control)
+    {
+        return Err(WorkspaceBackendError::CommandFailed(format!(
+            "invalid branch name: {branch}"
+        )));
+    }
+    let args = ["check-ref-format", "--branch", branch];
+    let output = run_git_output(root, &args)
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    if !output.status.success() {
+        let detail = stderr_trim(&output.stderr);
+        let message = if detail.is_empty() {
+            format!("invalid branch name: {branch}")
+        } else {
+            format!("invalid branch name: {detail}")
+        };
+        return Err(WorkspaceBackendError::CommandFailed(message));
+    }
+    Ok(())
+}
+
+/// Checkout a local branch, optionally creating it first, and return the updated status.
+pub fn git_checkout_branch(
+    root: &Path,
+    branch: &str,
+    create: bool,
+) -> Result<GitStatusSnapshot, WorkspaceBackendError> {
+    validate_branch_name(root, branch)?;
+    let args: Vec<&str> = if create {
+        vec!["checkout", "-b", branch]
+    } else {
+        vec!["checkout", branch]
+    };
+    let output = run_git_output(root, &args)
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    if !output.status.success() {
+        return Err(WorkspaceBackendError::CommandFailed(
+            command_failure(&args, &output).to_string(),
+        ));
+    }
+    git_status(root).map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))
 }
 
 /// Commit currently staged changes and return the new commit SHA and subject summary.

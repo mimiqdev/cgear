@@ -180,6 +180,18 @@ export interface GitStatusSnapshot {
   entries: GitChangeEntry[];
 }
 
+export interface GitBranchInfo {
+  name: string;
+  current: boolean;
+  upstream?: string;
+  headSha?: string;
+}
+
+export interface GitBranchesSnapshot {
+  current?: string;
+  branches: GitBranchInfo[];
+}
+
 export interface GitFilePatch {
   path: string;
   staged: boolean;
@@ -372,6 +384,15 @@ export interface ThreadLineage {
   rootThreadId: ThreadId;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataBase64?: string;
+  filePath?: string;
+  sizeBytes?: number;
+}
+
 export type ThreadStatus =
   | "idle"
   | "running"
@@ -474,6 +495,7 @@ export interface ThreadShell {
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   archivedAt: IsoDateTime | null;
+  pinnedAt?: IsoDateTime;
   workspace?: WorkspaceBinding;
   linkOrigin?: LinkOrigin;
   handoff?: ThreadHandoffRecord;
@@ -496,6 +518,7 @@ export interface RunRecord {
   startedAt: IsoDateTime | null;
   completedAt: IsoDateTime | null;
   error: string | null;
+  attachments?: ChatAttachment[];
 }
 
 export type TurnItem =
@@ -508,6 +531,7 @@ export type TurnItem =
       creationSource: CreationSource;
       senderThreadId?: ThreadId;
       text: string;
+      attachments?: ChatAttachment[];
       createdAt: IsoDateTime;
     }
   | {
@@ -690,9 +714,19 @@ export type OrchestrationCommand =
       commandId: CommandId;
       threadId: ThreadId;
       title?: string;
+      pinned?: boolean;
       modelSelection?: ModelSelection;
       runtimeMode?: RuntimeMode;
       interactionMode?: InteractionMode;
+    }
+  | {
+      type: "threadFork";
+      commandId: CommandId;
+      sourceThreadId: ThreadId;
+      newThreadId: ThreadId;
+      upToRunId?: RunId;
+      title?: string;
+      workspaceMode?: WorkspaceMode;
     }
   | {
       type: "threadArchive";
@@ -720,6 +754,7 @@ export type OrchestrationCommand =
       senderThreadId?: ThreadId;
       modelSelection?: ModelSelection;
       queueIfRunning?: boolean;
+      attachments?: ChatAttachment[];
     }
   | {
       type: "runSteer";

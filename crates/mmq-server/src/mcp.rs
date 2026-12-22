@@ -547,6 +547,7 @@ impl OrchestratorMcpService {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            attachments: Vec::new(),
         };
         let send_receipt = peer_dispatch_command(
             &self.http_client,
@@ -997,6 +998,7 @@ impl OrchestratorMcpService {
                             sender_thread_id: Some(self.scope.parent_thread_id.clone()),
                             model_selection: None,
                             queue_if_running: false,
+                            attachments: Vec::new(),
                         },
                         ceiling,
                     )
@@ -1032,6 +1034,7 @@ impl OrchestratorMcpService {
                             sender_thread_id: Some(self.scope.parent_thread_id.clone()),
                             model_selection: None,
                             queue_if_running,
+                            attachments: Vec::new(),
                         },
                         ceiling,
                     )

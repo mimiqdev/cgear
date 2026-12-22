@@ -3,11 +3,11 @@
 
 pub use mmq_contracts::{
     CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, FileContent, FileEntry,
-    FileSearchMatch, FileWriteRequest, FileWriteResult, GitChangeEntry, GitChangeStatus,
-    GitCommitRequest, GitCommitResult, GitFilePatch, GitStatusSnapshot, HandoffUntrackedFile,
-    HandoffWorkspaceBundle, HandoffWorkspaceSummary, TerminalCreateRequest, TerminalId,
-    TerminalSessionInfo, WorkspaceBackend, WorkspaceBackendError, WorkspaceBackendKind,
-    WorkspaceBinding, WorkspaceMode,
+    FileSearchMatch, FileWriteRequest, FileWriteResult, GitBranchInfo, GitBranchesSnapshot,
+    GitChangeEntry, GitChangeStatus, GitCommitRequest, GitCommitResult, GitFilePatch,
+    GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary,
+    TerminalCreateRequest, TerminalId, TerminalSessionInfo, WorkspaceBackend,
+    WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
 };
 
 pub mod checkpoint;
@@ -25,8 +25,8 @@ pub use filesystem::{
 pub use pty::{PTY_RING_BUFFER_BYTES, PtyEvent, PtyManager};
 pub use vcs::{
     MAX_DIFF_PATCH_BYTES, MAX_HANDOFF_BUNDLE_BYTES, apply_handoff_bundle, export_handoff_bundle,
-    file_sha256, git_commit, git_file_diff, git_stage_file, git_status, git_unstage_file,
-    summarize_handoff_workspace,
+    file_sha256, git_checkout_branch, git_commit, git_discard_file, git_file_diff,
+    git_list_branches, git_stage_file, git_status, git_unstage_file, summarize_handoff_workspace,
 };
 pub use worktree::{
     GitWorktreeBackend, LayerFsStubBackend, branch_name_for_thread, worktree_path_for_thread,

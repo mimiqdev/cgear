@@ -10,9 +10,9 @@ use mmq_contracts::{
 use mmq_workspace::{
     GitWorktreeBackend, LayerFsStubBackend, PtyEvent, PtyManager, apply_handoff_bundle,
     branch_name_for_thread, capture_checkpoint, check_rollback_safety, export_handoff_bundle,
-    git_commit, git_file_diff, git_stage_file, git_status, git_unstage_file, list_entries,
-    read_file, resolve_safe_path, rollback_to_checkpoint, search_files,
-    summarize_handoff_workspace, write_file,
+    git_checkout_branch, git_commit, git_discard_file, git_file_diff, git_list_branches,
+    git_stage_file, git_status, git_unstage_file, list_entries, read_file, resolve_safe_path,
+    rollback_to_checkpoint, search_files, summarize_handoff_workspace, write_file,
 };
 
 struct TestDir {
@@ -398,6 +398,113 @@ fn vcs_operations_and_checkpoint_rollback() {
         "untracked payload\n"
     );
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_before);
+}
+
+#[test]
+fn vcs_discard_file_branches_and_checkout() {
+    let temp = TestDir::new("vcs-discard-branches");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    write_and_commit(&repo, &[("tracked.txt", "base\n")], "initial");
+
+    let initial_branch = git_status(&repo).unwrap().branch.expect("initial branch");
+
+    // Tracked file with staged + unstaged edits is restored and unstaged.
+    fs::write(repo.join("tracked.txt"), "staged\n").unwrap();
+    git_stage_file(&repo, "tracked.txt").unwrap();
+    fs::write(repo.join("tracked.txt"), "unstaged after staged\n").unwrap();
+    let snapshot = git_discard_file(&repo, "tracked.txt").expect("discard tracked");
+    assert!(snapshot.entries.is_empty());
+    assert_eq!(
+        fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+
+    // Untracked file is removed.
+    fs::write(repo.join("scratch.txt"), "temp\n").unwrap();
+    assert!(
+        git_status(&repo)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.path == "scratch.txt")
+    );
+    let snapshot = git_discard_file(&repo, "scratch.txt").expect("discard untracked");
+    assert!(!repo.join("scratch.txt").exists());
+    assert!(snapshot.entries.is_empty());
+
+    // Newly staged file is unstaged and removed.
+    fs::write(repo.join("added.txt"), "new\n").unwrap();
+    git_stage_file(&repo, "added.txt").unwrap();
+    let snapshot = git_discard_file(&repo, "added.txt").expect("discard staged new file");
+    assert!(!repo.join("added.txt").exists());
+    assert!(snapshot.entries.is_empty());
+
+    // Traversal, metadata, and symlink escapes are rejected.
+    assert!(git_discard_file(&repo, "../outside.txt").is_err());
+    assert!(git_discard_file(&repo, ".git/config").is_err());
+    let outside = temp.join("outside.txt");
+    fs::write(&outside, "keep\n").unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("escape.txt")).unwrap();
+    assert!(git_discard_file(&repo, "escape.txt").is_err());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep\n");
+    fs::remove_file(repo.join("escape.txt")).unwrap();
+
+    // Untracked directories are removed unless they contain a nested .git repo.
+    fs::create_dir_all(repo.join("nested").join(".git")).unwrap();
+    fs::write(repo.join("nested/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert!(git_discard_file(&repo, "nested").is_err());
+    assert!(repo.join("nested/.git/HEAD").exists());
+    fs::remove_dir_all(repo.join("nested")).unwrap();
+    fs::create_dir_all(repo.join("scratch-dir")).unwrap();
+    fs::write(repo.join("scratch-dir/file.txt"), "temp\n").unwrap();
+    git_discard_file(&repo, "scratch-dir").expect("discard untracked dir");
+    assert!(!repo.join("scratch-dir").exists());
+
+    // Branch creation, listing, and switching back.
+    let created = git_checkout_branch(&repo, "feature/discard-test", true).expect("create branch");
+    assert_eq!(created.branch.as_deref(), Some("feature/discard-test"));
+    let branches = git_list_branches(&repo).expect("list branches");
+    assert_eq!(branches.current.as_deref(), Some("feature/discard-test"));
+    let feature = branches
+        .branches
+        .iter()
+        .find(|branch| branch.name == "feature/discard-test")
+        .expect("feature branch listed");
+    assert!(feature.current);
+    assert!(feature.head_sha.is_some());
+    let initial_info = branches
+        .branches
+        .iter()
+        .find(|branch| branch.name == initial_branch)
+        .expect("initial branch listed");
+    assert!(!initial_info.current);
+
+    let switched = git_checkout_branch(&repo, &initial_branch, false).expect("switch back");
+    assert_eq!(switched.branch.as_deref(), Some(initial_branch.as_str()));
+    let branches = git_list_branches(&repo).expect("list after switch");
+    assert_eq!(branches.current.as_deref(), Some(initial_branch.as_str()));
+    assert!(
+        branches
+            .branches
+            .iter()
+            .find(|branch| branch.name == initial_branch)
+            .unwrap()
+            .current
+    );
+    assert!(
+        !branches
+            .branches
+            .iter()
+            .find(|branch| branch.name == "feature/discard-test")
+            .unwrap()
+            .current
+    );
+
+    // Invalid branch names and missing branches are rejected.
+    assert!(git_checkout_branch(&repo, "bad..name", true).is_err());
+    assert!(git_checkout_branch(&repo, "-bad", true).is_err());
+    assert!(git_checkout_branch(&repo, "missing-branch", false).is_err());
 }
 
 #[test]

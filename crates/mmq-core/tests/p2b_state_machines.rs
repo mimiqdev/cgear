@@ -484,6 +484,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        attachments: Vec::new(),
     })
     .await
     .unwrap();
@@ -596,6 +597,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        attachments: Vec::new(),
     })
     .await
     .unwrap();
@@ -732,6 +734,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 model_selection: None,
                 runtime_mode: None,
                 interaction_mode: None,
+                pinned: None,
             },
             RuntimeMode::FullAccess,
             Some(fenced_a.clone()),
@@ -778,6 +781,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 model_selection: None,
                 runtime_mode: None,
                 interaction_mode: None,
+                pinned: None,
             },
             RuntimeMode::FullAccess,
             Some(fenced_b),
@@ -796,6 +800,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 model_selection: None,
                 runtime_mode: None,
                 interaction_mode: None,
+                pinned: None,
             },
             RuntimeMode::Auto,
             Some(fenced_a.clone()),
@@ -893,6 +898,7 @@ async fn thread_handoff_state_machine_and_handback() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -1015,6 +1021,7 @@ async fn thread_handoff_state_machine_and_handback() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -1078,6 +1085,7 @@ async fn thread_handoff_state_machine_and_handback() {
         sender_thread_id: None,
         text: "follow-up on target".to_owned(),
         created_at: IsoDateTime::now(),
+        attachments: Vec::new(),
     };
     let (target_items, target_context) = {
         let (mut existing_items, ctx) = target.build_portable_context(&thread_id).unwrap();
@@ -1118,6 +1126,7 @@ async fn thread_handoff_state_machine_and_handback() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();

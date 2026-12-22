@@ -10,8 +10,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use mmq_contracts::{
     AuthScope, CheckpointRecord, CheckpointRollbackSafety, FileContent, FileEntry,
-    FileSearchMatch, FileWriteRequest, FileWriteResult, GitCommitRequest, GitCommitResult,
-    GitFilePatch, GitStatusSnapshot, RunId, TerminalCreateRequest, TerminalId,
+    FileSearchMatch, FileWriteRequest, FileWriteResult, GitBranchesSnapshot, GitCommitRequest,
+    GitCommitResult, GitFilePatch, GitStatusSnapshot, RunId, TerminalCreateRequest, TerminalId,
     TerminalSessionInfo, ThreadId,
 };
 use mmq_core::{CheckpointEngine, ProjectionStore};
@@ -130,6 +130,9 @@ fn map_workspace_err(code: &'static str, err: anyhow::Error) -> ApiError {
         || lower.contains("not a directory")
         || lower.contains("must name a file")
         || lower.contains("cannot be empty")
+        || lower.contains("invalid branch")
+        || lower.contains("nested .git")
+        || lower.contains("refusing to discard")
     {
         StatusCode::BAD_REQUEST
     } else if lower.contains("no such file") || lower.contains("not found") {
@@ -150,6 +153,13 @@ pub struct DiffQuery {
 #[derive(Debug, Deserialize)]
 pub struct VcsPathBody {
     pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VcsCheckoutBody {
+    pub branch: String,
+    #[serde(default)]
+    pub create: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,6 +264,62 @@ pub(crate) async fn post_vcs_commit(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("vcs_error", err))?;
     Ok(Json(result))
+}
+
+pub(crate) async fn post_vcs_discard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<VcsPathBody>, JsonRejection>,
+) -> ApiResult<GitStatusSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from(root);
+        vcs::git_discard_file(&root, &body.path)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("vcs_error", err.into()))?;
+    Ok(Json(snapshot))
+}
+
+pub(crate) async fn get_vcs_branches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<GitBranchesSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from(root);
+        vcs::git_list_branches(&root)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("vcs_error", err.into()))?;
+    Ok(Json(snapshot))
+}
+
+pub(crate) async fn post_vcs_checkout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<VcsCheckoutBody>, JsonRejection>,
+) -> ApiResult<GitStatusSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let create = body.create.unwrap_or(false);
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from(root);
+        vcs::git_checkout_branch(&root, &body.branch, create)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("vcs_error", err.into()))?;
+    Ok(Json(snapshot))
 }
 
 pub(crate) async fn get_checkpoints(

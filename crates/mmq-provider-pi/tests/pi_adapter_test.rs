@@ -444,6 +444,7 @@ async fn adapter_streams_text_tools_and_settles() {
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
             },
+            attachments: Vec::new(),
         })
         .await
         .expect("start turn");
@@ -549,6 +550,7 @@ async fn adapter_forwards_extension_ui_request_and_response() {
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
             },
+            attachments: Vec::new(),
         })
         .await
         .expect("start turn");
@@ -657,6 +659,7 @@ async fn adapter_stop_turn_aborts_and_settles_open_tools() {
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
             },
+            attachments: Vec::new(),
         })
         .await
         .expect("start turn");

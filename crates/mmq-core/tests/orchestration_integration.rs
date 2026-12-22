@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mmq_contracts::{
-    Actor, ApprovalDecision, CommandId, CommandReceiptStatus, CreationSource,
+    Actor, ApprovalDecision, ChatAttachment, CommandId, CommandReceiptStatus, CreationSource,
     DelegatedTaskWorkState, InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand,
     ProjectId, ProviderAdapter, ProviderAdapterError, ProviderApprovalCapabilities,
     ProviderCapabilities, ProviderDriverKind, ProviderEvent, ProviderInstanceId,
@@ -13,7 +13,7 @@ use mmq_contracts::{
     ProviderSteerTurnInput, ProviderStreamingCapabilities, ProviderToolCapabilities,
     ProviderTurnCapabilities, RequestId, RequestStatus, RunId, RunStatus, RuntimeMode,
     RuntimePolicyEnforcement, RuntimeRequestKind, SessionId, ShellStreamMessage, ThreadId,
-    ThreadStatus, ThreadStreamMessage, ToolCallStatus, TurnItem, TurnItemId,
+    ThreadRelationship, ThreadStatus, ThreadStreamMessage, ToolCallStatus, TurnItem, TurnItemId,
 };
 use mmq_core::{
     CreateDelegatedTaskInput, Database, EffectWorker, McpEnvInjection, McpSessionFactory,
@@ -383,6 +383,7 @@ async fn end_to_end_turn_streams_snapshots_deltas_and_mcp_env() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            attachments: Vec::new(),
         })
         .await
         .unwrap();
@@ -517,6 +518,7 @@ async fn idempotent_command_and_single_approval_consumption() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        attachments: Vec::new(),
     };
     let r1 = orch.dispatch(send_cmd.clone()).await.unwrap();
     let r2 = orch.dispatch(send_cmd).await.unwrap();
@@ -657,6 +659,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        attachments: Vec::new(),
     })
     .await
     .unwrap();
@@ -743,6 +746,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        attachments: Vec::new(),
     })
     .await
     .unwrap();
@@ -781,4 +785,282 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
     };
     assert_eq!(snap.projects.len(), 1);
     assert_eq!(snap.threads.len(), 2);
+}
+
+
+#[tokio::test]
+async fn thread_update_pin_fork_and_run_attachments() {
+    let db = Database::open_in_memory().unwrap();
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    let adapter = Arc::new(MockProviderAdapter::new("prov_mock"));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = ProjectId::generate();
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: project_id.clone(),
+        title: "Fork project".to_owned(),
+        workspace_root: "/tmp/fork-project".to_owned(),
+        default_model_selection: None,
+    })
+    .await
+    .unwrap();
+
+    let thread_id = ThreadId::generate();
+    let create = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id,
+            title: "Original".to_owned(),
+            model_selection: mock_model("prov_mock"),
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            workspace_mode: None,
+            link_origin: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(create.status, CommandReceiptStatus::Accepted);
+
+    // Rename + pin, then unpin through ThreadUpdate.
+    let rename_pin = orch
+        .dispatch(OrchestrationCommand::ThreadUpdate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            title: Some("Renamed".to_owned()),
+            pinned: Some(true),
+            model_selection: None,
+            runtime_mode: None,
+            interaction_mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rename_pin.status, CommandReceiptStatus::Accepted);
+    let pinned_shell = orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    assert_eq!(pinned_shell.title, "Renamed");
+    assert!(pinned_shell.pinned_at.is_some());
+
+    // Pinning an already-pinned thread preserves its original timestamp.
+    let first_pinned_at = pinned_shell.pinned_at.clone();
+    orch.dispatch(OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        title: None,
+        pinned: Some(true),
+        model_selection: None,
+        runtime_mode: None,
+        interaction_mode: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        orch.get_thread_shell(&thread_id)
+            .unwrap()
+            .unwrap()
+            .pinned_at,
+        first_pinned_at
+    );
+
+    let unpin = orch
+        .dispatch(OrchestrationCommand::ThreadUpdate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            title: None,
+            pinned: Some(false),
+            model_selection: None,
+            runtime_mode: None,
+            interaction_mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(unpin.status, CommandReceiptStatus::Accepted);
+    assert!(orch
+        .get_thread_shell(&thread_id)
+        .unwrap()
+        .unwrap()
+        .pinned_at
+        .is_none());
+
+    // Run 1 carries an attachment; Run 2 has none.
+    let attachment = ChatAttachment {
+        id: "att_1".to_owned(),
+        name: "photo.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        data_base64: Some("aGVsbG8=".to_owned()),
+        file_path: None,
+        size_bytes: Some(5),
+    };
+    let run1 = RunId::generate();
+    let send1 = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run1.clone(),
+            text: "first message".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: vec![attachment.clone()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(send1.status, CommandReceiptStatus::Accepted);
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|run| run.id == run1 && run.status == RunStatus::Completed)
+    })
+    .await;
+
+    let run2 = RunId::generate();
+    let send2 = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run2.clone(),
+            text: "second message".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(send2.status, CommandReceiptStatus::Accepted);
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|run| run.id == run2 && run.status == RunStatus::Completed)
+    })
+    .await;
+
+    // Attachments reached the provider adapter for run 1 only.
+    {
+        let started = adapter.state.lock().unwrap().started_turns.clone();
+        let first = started
+            .iter()
+            .find(|input| input.run_id == run1)
+            .expect("run1 started turn");
+        assert_eq!(first.attachments, vec![attachment.clone()]);
+        let second = started
+            .iter()
+            .find(|input| input.run_id == run2)
+            .expect("run2 started turn");
+        assert!(second.attachments.is_empty());
+    }
+
+    // Attachments persisted on the run record and user message item.
+    let source_detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    let run1_record = source_detail
+        .runs
+        .iter()
+        .find(|run| run.id == run1)
+        .expect("run1 record");
+    assert_eq!(run1_record.attachments, vec![attachment.clone()]);
+    let run1_message = source_detail
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TurnItem::UserMessage {
+                run_id: Some(rid),
+                text,
+                attachments,
+                ..
+            } if rid == &run1 => Some((text.clone(), attachments.clone())),
+            _ => None,
+        })
+        .expect("run1 user message");
+    assert_eq!(run1_message.0, "first message");
+    assert_eq!(run1_message.1, vec![attachment.clone()]);
+    assert_eq!(source_detail.items.len(), 4);
+
+    // Fork through run 1: copies only run 1 history with fresh item IDs and lineage.
+    let fork_thread_id = ThreadId::generate();
+    let fork = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: thread_id.clone(),
+            new_thread_id: fork_thread_id.clone(),
+            up_to_run_id: Some(run1.clone()),
+            title: None,
+            workspace_mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fork.status, CommandReceiptStatus::Accepted);
+
+    let fork_detail = orch.get_thread_detail(&fork_thread_id).unwrap().unwrap();
+    assert_eq!(fork_detail.thread.title, "Renamed (fork)");
+    assert_eq!(
+        fork_detail.thread.lineage.parent_thread_id.as_ref(),
+        Some(&thread_id)
+    );
+    assert_eq!(
+        fork_detail.thread.lineage.relationship_to_parent,
+        Some(ThreadRelationship::Fork)
+    );
+    assert_eq!(fork_detail.thread.lineage.root_thread_id, thread_id);
+    assert_eq!(fork_detail.thread.item_count, 2);
+    assert_eq!(fork_detail.items.len(), 2);
+    assert!(fork_detail.runs.is_empty());
+    assert!(fork_detail.thread.active_run_id.is_none());
+    assert_eq!(fork_detail.thread.status, ThreadStatus::Idle);
+
+    let source_item_ids: Vec<&TurnItemId> = source_detail
+        .items
+        .iter()
+        .map(|item| match item {
+            TurnItem::UserMessage { id, .. }
+            | TurnItem::AssistantMessage { id, .. }
+            | TurnItem::Reasoning { id, .. }
+            | TurnItem::ToolCall { id, .. }
+            | TurnItem::RuntimeRequest { id, .. }
+            | TurnItem::Error { id, .. }
+            | TurnItem::SystemNote { id, .. } => id,
+        })
+        .collect();
+    for item in &fork_detail.items {
+        let (item_thread_id, item_id) = match item {
+            TurnItem::UserMessage { id, thread_id, .. }
+            | TurnItem::AssistantMessage { id, thread_id, .. }
+            | TurnItem::Reasoning { id, thread_id, .. }
+            | TurnItem::ToolCall { id, thread_id, .. }
+            | TurnItem::RuntimeRequest { id, thread_id, .. }
+            | TurnItem::Error { id, thread_id, .. }
+            | TurnItem::SystemNote { id, thread_id, .. } => (thread_id, id),
+        };
+        assert_eq!(item_thread_id, &fork_thread_id);
+        assert!(!source_item_ids.contains(&item_id));
+    }
+    assert!(fork_detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage { text, attachments, .. }
+            if text == "first message" && attachments.len() == 1 && attachments[0] == attachment
+    )));
+    assert!(fork_detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::AssistantMessage { text, .. } if text == "Hello world!"
+    )));
+    assert!(!fork_detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage { text, .. } if text == "second message"
+    )));
+
+    worker.shutdown().await;
 }
