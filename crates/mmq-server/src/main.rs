@@ -216,6 +216,8 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     );
 
     let result = start_server_with_shutdown(listener, state, shutdown_signal()).await;
+    // Mark any still-active runs as interrupted before tearing down provider child processes.
+    let _ = ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator);
     worker.shutdown().await;
     result?;
     Ok(())
