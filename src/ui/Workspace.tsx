@@ -1,0 +1,208 @@
+import { computed, effect, signal, Text, View } from "nsh";
+import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+
+import type { ClientRegistry } from "../runtime";
+import { clientRegistry } from "../runtime";
+import { ApprovalBar } from "./ApprovalBar";
+import { ChatComposer } from "./ChatComposer";
+import { ChatHeader } from "./ChatHeader";
+import { connectionMeta, describeError } from "./logic";
+import { PairingDialog } from "./PairingDialog";
+import { Sidebar } from "./Sidebar";
+import { Timeline } from "./Timeline";
+import { UiBadge, UiButton } from "./primitives";
+
+export interface WorkspaceProps {
+  registry?: ClientRegistry;
+}
+
+export function Workspace(props: WorkspaceProps) {
+  const registry = props.registry ?? clientRegistry;
+  const sidebarWidth = signal(280);
+  const pairingOpen = signal(false);
+  const initError = signal<string | null>(null);
+
+  const environments = computed(() => registry.environments());
+  const activeStore = computed(() => registry.activeStore());
+  const activeThread = computed(() => {
+    const threadId = registry.activeThreadId();
+    if (threadId === null) return null;
+    const store = activeStore();
+    if (store === null) return null;
+    const detail = store.activeThreadDetail();
+    if (detail !== null && detail.thread.id === threadId) return detail.thread;
+    return store.threads().find((thread) => thread.id === threadId) ?? null;
+  });
+
+  effect(() => {
+    void registry.init().catch((error) => initError.set(describeError(error)));
+  });
+
+  let wasEmpty = false;
+  effect(() => {
+    const ready = registry.initialized();
+    const count = environments().length;
+    const isEmpty = ready && count === 0;
+    if (isEmpty && !wasEmpty) {
+      pairingOpen.set(true);
+    }
+    wasEmpty = isEmpty;
+  });
+
+  const attemptedModelLoads = new Set<string>();
+  effect(() => {
+    const environmentId = registry.activeEnvironmentId();
+    const store = activeStore();
+    if (environmentId === null || store === null) return;
+    if (store.connectionState() !== "connected") return;
+    const providers = store.providers();
+    const modelsByProvider = store.modelsByProvider();
+    for (const provider of providers) {
+      if (!provider.enabled) continue;
+      const key = `${environmentId}:${provider.instanceId}`;
+      if (attemptedModelLoads.has(key)) continue;
+      if ((modelsByProvider[provider.instanceId]?.length ?? 0) > 0) continue;
+      if ((provider.models?.length ?? 0) > 0) continue;
+      attemptedModelLoads.add(key);
+      void registry.loadModels(environmentId, provider.instanceId).catch(() => {
+        attemptedModelLoads.delete(key);
+      });
+    }
+  });
+
+  return (
+    <View class="flex-1 flex-col bg-background text-foreground">
+      <If when={initError()}>
+        {(error) => (
+          <View class="shrink-0 border-b border-red-500/30 bg-red-500/10 px-4 py-2">
+            <Text class="text-xs text-red-700 dark:text-red-300">
+              {`Failed to initialize workspace state: ${error()}`}
+            </Text>
+          </View>
+        )}
+      </If>
+
+      <ResizablePanelGroup
+        axis="horizontal"
+        class="flex-1 min-h-0"
+        handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
+        handleAccessibilityLabel="Resize sidebar"
+      >
+        <ResizablePanel
+          size={sidebarWidth()}
+          minSize={230}
+          maxSize={420}
+          fixed
+          onResize={({ size }) => sidebarWidth.set(size)}
+          class="h-full"
+        >
+          <Sidebar registry={registry} onOpenPairing={() => pairingOpen.set(true)} />
+        </ResizablePanel>
+
+        <ResizablePanel class="h-full min-w-0">
+          <View class="h-full flex-1 flex-col min-w-0 bg-background">
+            <ChatHeader registry={registry} />
+
+            <If when={!registry.initialized()}>
+              <View class="flex-1 items-center justify-center p-8">
+                <Text class="text-sm text-muted-foreground">Starting workspace…</Text>
+              </View>
+            </If>
+
+            <If when={registry.initialized() && activeThread() !== null}>
+              <Timeline registry={registry} />
+              <ApprovalBar registry={registry} />
+              <ChatComposer registry={registry} />
+            </If>
+
+            <If when={registry.initialized() && activeThread() === null}>
+              <WorkspaceEmpty
+                registry={registry}
+                onOpenPairing={() => pairingOpen.set(true)}
+              />
+            </If>
+          </View>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+
+      <PairingDialog
+        registry={registry}
+        open={pairingOpen()}
+        onOpenChange={(open) => pairingOpen.set(open)}
+      />
+    </View>
+  );
+}
+
+interface WorkspaceEmptyProps {
+  registry: ClientRegistry;
+  onOpenPairing: () => void;
+}
+
+function WorkspaceEmpty(props: WorkspaceEmptyProps) {
+  const environments = computed(() => props.registry.environments());
+  const store = computed(() => props.registry.activeStore());
+  const connectionState = computed(() => store()?.connectionState() ?? "disconnected");
+  const connectionStatus = computed(() => connectionMeta(connectionState()));
+  const projects = computed(() => store()?.projects() ?? []);
+  const activeProjectTitle = computed(() => {
+    const projectId = props.registry.activeProjectId();
+    if (projectId === null) return null;
+    return projects().find((project) => project.id === projectId)?.title ?? null;
+  });
+
+  return (
+    <View class="flex-1 min-h-0 items-center justify-center p-8">
+      <View class="w-full max-w-md items-center gap-3 rounded-xl border border-dashed border-border bg-card px-6 py-8">
+        <If when={environments().length === 0}>
+          <Text class="text-base font-semibold text-foreground">Pair an mmq-server</Text>
+          <Text class="text-center text-sm text-muted-foreground">
+            Connect to a server by direct IP and one-time invite code. For this machine, loopback
+            127.0.0.1:7319 works out of the box.
+          </Text>
+          <View class="pt-1">
+            <UiButton
+              variant="primary"
+              size="md"
+              label="Pair server"
+              onPress={props.onOpenPairing}
+              testID="empty-pair-server"
+            />
+          </View>
+        </If>
+
+        <If when={environments().length > 0 && projects().length === 0}>
+          <Text class="text-base font-semibold text-foreground">
+            {connectionState() === "connected" ? "No projects yet" : "Waiting for server…"}
+          </Text>
+          <Text class="text-center text-sm text-muted-foreground">
+            {connectionState() === "connected"
+              ? "Add a project in the sidebar with its title and workspace path, then start a thread."
+              : "The workspace will load projects and threads once the environment connects."}
+          </Text>
+          <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
+          <View class="pt-1">
+            <UiButton
+              variant="secondary"
+              size="md"
+              label="Environments"
+              onPress={props.onOpenPairing}
+            />
+          </View>
+        </If>
+
+        <If when={projects().length > 0}>
+          <Text class="text-base font-semibold text-foreground">
+            {activeProjectTitle() !== null
+              ? `Select a thread in ${activeProjectTitle()}`
+              : "Select a thread"}
+          </Text>
+          <Text class="text-center text-sm text-muted-foreground">
+            Choose a thread from the sidebar, or press New on a project to start a fresh
+            conversation.
+          </Text>
+        </If>
+      </View>
+    </View>
+  );
+}

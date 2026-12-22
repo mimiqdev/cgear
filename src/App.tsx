@@ -1,9 +1,21 @@
-import { Text, View } from "nsh";
+import { mount } from "nsh";
+import { Window } from "nsh/desktop";
 
-export default function App() {
+import { Workspace } from "./ui/Workspace";
+
+function App() {
   return (
-    <View class="flex-1 items-center justify-center bg-background p-6">
-      <Text class="text-lg font-semibold text-foreground">mmq-studio</Text>
-    </View>
+    <Window
+      id="main"
+      title="mmq-studio"
+      defaultSize={{ width: 1200, height: 800 }}
+      minSize={{ width: 760, height: 520 }}
+    >
+      <Workspace />
+    </Window>
   );
 }
+
+mount(App);
+
+export default App;
