@@ -1,0 +1,906 @@
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use mmq_contracts::adapter::{
+    ProviderAdapter, ProviderEvent, ProviderInterruptTurnInput, ProviderOpenSessionInput,
+    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
+    ProviderTurnMessage,
+};
+use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
+use mmq_contracts::orchestration::{
+    Actor, ApprovalDecision, CreationSource, RuntimeRequestKind, ToolCallStatus,
+};
+use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
+use mmq_contracts::provider::{
+    ModelSelection, ProviderDriverKind, ProviderOptionSelection, ProviderOptionValue,
+    ProviderStatus, RuntimePolicyEnforcement,
+};
+use mmq_provider_antigravity::{
+    ANTIGRAVITY_DEFAULT_MODEL, AntigravityAdapterConfig, AntigravityProviderAdapter,
+    MMQ_MCP_BEARER_TOKEN_ENV, MMQ_MCP_URL_ENV, antigravity_capabilities,
+    antigravity_permission_mode, antigravity_session_mode, probe_status,
+};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+const FAKE_AGY_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, sys, os
+
+log_path = os.environ.get("FAKE_AGY_LOG")
+
+def log(obj):
+    if not log_path:
+        return
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+    print("1.6.1")
+    sys.exit(0)
+
+# Log argv for verification
+log({"argv": sys.argv[1:]})
+
+session_id = "acp-session-123"
+pending_prompt_id = None
+pending_perm_id = None
+
+def read_config_options():
+    return [
+        {
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gemini-4-hydrogen",
+            "options": [
+                {"value": "gemini-4-hydrogen", "name": "Gemini Hydrogen"},
+                {"value": "gemini-4-neon", "name": "Gemini Neon"},
+            ],
+        },
+        {
+            "id": "thought_level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "medium",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+            ],
+        },
+    ]
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    log({"in": msg})
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "fake-agy", "version": "1.6.1"},
+                "agentCapabilities": {},
+            },
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "sessionId": session_id,
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [
+                        {"id": "default", "name": "Default"},
+                        {"id": "auto", "name": "Auto"},
+                    ],
+                },
+                "configOptions": read_config_options(),
+            },
+        })
+    elif method == "session/load":
+        if params.get("sessionId") == "missing-session":
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32002, "message": "Session not found"},
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "sessionId": params.get("sessionId"),
+                    "modes": {
+                        "currentModeId": "default",
+                        "availableModes": [{"id": "default", "name": "Default"}],
+                    },
+                    "configOptions": read_config_options(),
+                },
+            })
+    elif method in ("session/set_mode", "session/set_config_option", "session/set_model"):
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "configOptions": read_config_options(),
+            },
+        })
+    elif method == "session/prompt":
+        text = (params.get("prompt") or [{}])[0].get("text", "")
+        if text == "STREAM":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "Thinking..."},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "plan",
+                        "entries": [{"content": "Step 1", "status": "in_progress"}],
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-1",
+                        "title": "Run echo hi",
+                        "kind": "execute",
+                        "status": "in_progress",
+                        "rawInput": {"CommandLine": "echo hi"},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-1",
+                        "status": "completed",
+                        "rawOutput": {"combinedOutput": "hi\n", "exitCode": 0},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-fail",
+                        "title": "Run false",
+                        "kind": "execute",
+                        "status": "completed",
+                        "rawOutput": {"combinedOutput": "boom", "exitCode": 2},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Hello "},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "world!"},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"stopReason": "end_turn"},
+            })
+        elif text == "PERMISSION":
+            pending_prompt_id = msg_id
+            pending_perm_id = "perm-1"
+            send({
+                "jsonrpc": "2.0",
+                "id": pending_perm_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {
+                        "toolCallId": "tc-perm",
+                        "title": "Run rm -rf /tmp/x",
+                        "kind": "execute",
+                        "rawInput": {"CommandLine": "rm -rf /tmp/x"},
+                    },
+                    "options": [
+                        {"optionId": "allow-once", "kind": "allow_once", "name": "Allow once"},
+                        {"optionId": "deny-once", "kind": "reject_once", "name": "Deny"},
+                    ],
+                },
+            })
+        elif text == "DECLINE":
+            pending_prompt_id = msg_id
+            pending_perm_id = "perm-2"
+            send({
+                "jsonrpc": "2.0",
+                "id": pending_perm_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {
+                        "toolCallId": "tc-decline",
+                        "title": "Edit foo.rs",
+                        "kind": "edit",
+                    },
+                    "options": [
+                        {"optionId": "allow-once", "kind": "allow_once", "name": "Allow once"},
+                    ],
+                },
+            })
+        elif text == "QUESTION":
+            pending_prompt_id = msg_id
+            pending_perm_id = "q-1"
+            send({
+                "jsonrpc": "2.0",
+                "id": pending_perm_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {
+                        "toolCallId": "interaction_42",
+                        "title": "Pick a color",
+                        "kind": "other",
+                    },
+                    "options": [
+                        {"optionId": "opt_red", "kind": "allow_once", "name": "Red"},
+                        {"optionId": "opt_blue", "kind": "allow_once", "name": "Blue"},
+                    ],
+                },
+            })
+        elif text == "CANCEL":
+            pending_prompt_id = msg_id
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-hang",
+                        "title": "Sleep forever",
+                        "kind": "execute",
+                        "status": "in_progress",
+                    },
+                },
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"stopReason": "end_turn"},
+            })
+    elif method == "session/cancel":
+        if pending_prompt_id is not None:
+            send({
+                "jsonrpc": "2.0",
+                "id": pending_prompt_id,
+                "result": {"stopReason": "cancelled"},
+            })
+            pending_prompt_id = None
+    elif msg_id is not None and "result" in msg and msg_id == pending_perm_id:
+        outcome = msg["result"].get("outcome", {})
+        log({"permission_response": outcome})
+        pending_perm_id = None
+        if pending_prompt_id is not None:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": f"outcome={outcome.get('outcome')}:{outcome.get('optionId', '')}",
+                        },
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": pending_prompt_id,
+                "result": {"stopReason": "end_turn"},
+            })
+            pending_prompt_id = None
+"#;
+
+fn write_fake_agy(name: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "mmq-antigravity-test-{}-{}",
+        name,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-agy.py");
+    let log = dir.join("rpc.log");
+    std::fs::write(&script, FAKE_AGY_SCRIPT).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    (script, log)
+}
+
+fn read_log(path: &PathBuf) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn test_policy(runtime_mode: RuntimeMode, env: BTreeMap<String, String>) -> ProviderRuntimePolicy {
+    ProviderRuntimePolicy {
+        runtime_mode,
+        interaction_mode: InteractionMode::Default,
+        cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+        max_runtime_mode: None,
+        env,
+    }
+}
+
+fn test_message(text: &str) -> ProviderTurnMessage {
+    ProviderTurnMessage {
+        text: text.to_owned(),
+        sender_thread_id: None,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+    }
+}
+
+async fn recv_event(rx: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> ProviderEvent {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for ProviderEvent")
+        .expect("event channel closed unexpectedly")
+}
+
+#[test]
+fn capabilities_and_mode_mapping_match_contract() {
+    let caps = antigravity_capabilities();
+    assert_eq!(
+        caps.runtime_policy_enforcement,
+        RuntimePolicyEnforcement::Native
+    );
+    assert!(caps.streaming.streams_assistant_text);
+    assert!(caps.streaming.streams_reasoning);
+    assert!(caps.streaming.streams_tool_output);
+    assert!(caps.turns.supports_interrupt);
+    assert!(caps.tools.supports_mcp_tools);
+    assert!(caps.approvals.supports_command_approval);
+    assert!(caps.approvals.supports_file_change_approval);
+    assert!(caps.approvals.supports_structured_questions);
+
+    assert_eq!(antigravity_permission_mode(RuntimeMode::FullAccess), "yolo");
+    assert_eq!(
+        antigravity_permission_mode(RuntimeMode::AutoAcceptEdits),
+        "auto_edit"
+    );
+    assert_eq!(antigravity_permission_mode(RuntimeMode::Auto), "auto");
+    assert_eq!(
+        antigravity_permission_mode(RuntimeMode::ApprovalRequired),
+        "default"
+    );
+
+    assert_eq!(antigravity_session_mode("yolo", &[]), "default");
+    assert_eq!(antigravity_session_mode("auto_edit", &[]), "default");
+    assert_eq!(
+        antigravity_session_mode("auto", &["default".to_owned(), "auto".to_owned()]),
+        "auto"
+    );
+    assert_eq!(
+        antigravity_session_mode("auto", &["default".to_owned()]),
+        "default"
+    );
+}
+
+#[tokio::test]
+async fn list_models_reads_advertised_options_and_falls_back_when_missing() {
+    let (script, log) = write_fake_agy("models");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-test"))
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env),
+    );
+    assert_eq!(adapter.driver(), ProviderDriverKind::Antigravity);
+
+    let models = adapter.list_models().await.unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].id, ANTIGRAVITY_DEFAULT_MODEL);
+    assert_eq!(models[0].is_default, Some(true));
+    assert_eq!(models[1].id, "gemini-4-hydrogen");
+    assert_eq!(models[1].options.len(), 1);
+    assert_eq!(models[1].options[0].id, "thought_level");
+    assert_eq!(models[2].id, "gemini-4-neon");
+
+    // Fallback when binary does not exist.
+    let missing = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-missing"))
+            .with_binary_path("/nonexistent/path/to/agy-binary-does-not-exist"),
+    );
+    let fallback = missing.list_models().await.unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].id, ANTIGRAVITY_DEFAULT_MODEL);
+    assert_eq!(fallback[0].is_default, Some(true));
+}
+
+#[tokio::test]
+async fn open_session_injects_mcp_falls_back_from_load_and_streams_turn() {
+    let (script, log) = write_fake_agy("stream");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert(MMQ_MCP_URL_ENV.to_owned(), "http://127.0.0.1:4321/mcp".to_owned());
+    env.insert(MMQ_MCP_BEARER_TOKEN_ENV.to_owned(), "secret-token".to_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-stream");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+
+    let native_id = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                native_thread_id: Some("missing-session".to_owned()),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(native_id, "acp-session-123");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: "gemini-4-neon".to_owned(),
+                options: vec![ProviderOptionSelection {
+                    id: "thought_level".to_owned(),
+                    value: ProviderOptionValue::String("high".to_owned()),
+                }],
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("STREAM"),
+        })
+        .await
+        .unwrap();
+
+    let mut saw_reasoning = false;
+    let mut saw_plan = false;
+    let mut saw_tool_ok = false;
+    let mut saw_tool_fail = false;
+    let mut text = String::new();
+    let mut settled = false;
+
+    while !settled {
+        match recv_event(&mut rx).await {
+            ProviderEvent::ReasoningDelta { delta, .. } => {
+                assert_eq!(delta, "Thinking...");
+                saw_reasoning = true;
+            }
+            ProviderEvent::ToolCallStarted { tool_name, .. } if tool_name == "plan" => {
+                saw_plan = true;
+            }
+            ProviderEvent::ToolCallCompleted {
+                status,
+                exit_code: Some(0),
+                ..
+            } => {
+                assert_eq!(status, ToolCallStatus::Completed);
+                saw_tool_ok = true;
+            }
+            ProviderEvent::ToolCallCompleted {
+                status,
+                exit_code: Some(2),
+                ..
+            } => {
+                assert_eq!(status, ToolCallStatus::Failed);
+                saw_tool_fail = true;
+            }
+            ProviderEvent::TextDelta { delta, .. } => text.push_str(&delta),
+            ProviderEvent::TurnSettled { summary, .. } => {
+                assert_eq!(summary, None);
+                settled = true;
+            }
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    }
+
+    assert!(saw_reasoning);
+    assert!(saw_plan);
+    assert!(saw_tool_ok);
+    assert!(saw_tool_fail);
+    assert_eq!(text, "Hello world!");
+
+    adapter.close_session(&session_id).await.unwrap();
+
+    let entries = read_log(&log);
+    let session_new = entries
+        .iter()
+        .find(|e| e.pointer("/in/method") == Some(&json!("session/new")))
+        .expect("expected session/new fallback call");
+    assert_eq!(
+        session_new.pointer("/in/params/mcpServers/0"),
+        Some(&json!({
+            "type": "http",
+            "name": "mmq",
+            "url": "http://127.0.0.1:4321/mcp",
+            "headers": [
+                { "name": "Authorization", "value": "Bearer secret-token" }
+            ],
+        }))
+    );
+    let set_mode = entries
+        .iter()
+        .find(|e| e.pointer("/in/method") == Some(&json!("session/set_mode")))
+        .expect("expected session/set_mode call");
+    assert_eq!(set_mode.pointer("/in/params/modeId"), Some(&json!("auto")));
+
+    let model_cfg = entries
+        .iter()
+        .find(|e| {
+            e.pointer("/in/method") == Some(&json!("session/set_config_option"))
+                && e.pointer("/in/params/configId") == Some(&json!("model"))
+        })
+        .expect("expected model config option call");
+    assert_eq!(
+        model_cfg.pointer("/in/params/value"),
+        Some(&json!("gemini-4-neon"))
+    );
+
+    let thought_cfg = entries
+        .iter()
+        .find(|e| {
+            e.pointer("/in/method") == Some(&json!("session/set_config_option"))
+                && e.pointer("/in/params/configId") == Some(&json!("thought_level"))
+        })
+        .expect("expected thought_level config option call");
+    assert_eq!(
+        thought_cfg.pointer("/in/params/value"),
+        Some(&json!("high"))
+    );
+}
+
+#[tokio::test]
+async fn permission_request_approval_decline_and_user_input_round_trip() {
+    let (script, log) = write_fake_agy("perm");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-perm");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
+                native_thread_id: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    // 1. Accept approval
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: instance_id.clone(),
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
+            message: test_message("PERMISSION"),
+        })
+        .await
+        .unwrap();
+
+    let mut out = String::new();
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::RuntimeRequestOpened {
+                request_id, kind, ..
+            } => {
+                assert_eq!(kind, RuntimeRequestKind::Command);
+                adapter
+                    .respond_to_request(ProviderRespondRequestInput {
+                        session_id: session_id.clone(),
+                        request_id,
+                        native_request_id: None,
+                        decision: Some(ApprovalDecision::Accept),
+                        feedback: None,
+                        answers: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            ProviderEvent::TextDelta { delta, .. } => out.push_str(&delta),
+            ProviderEvent::TurnSettled { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(out, "outcome=selected:allow-once");
+
+    // 2. Decline with no reject option -> cancelled
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: instance_id.clone(),
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
+            message: test_message("DECLINE"),
+        })
+        .await
+        .unwrap();
+
+    let mut out = String::new();
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::RuntimeRequestOpened {
+                request_id, kind, ..
+            } => {
+                assert_eq!(kind, RuntimeRequestKind::FileChange);
+                adapter
+                    .respond_to_request(ProviderRespondRequestInput {
+                        session_id: session_id.clone(),
+                        request_id,
+                        native_request_id: None,
+                        decision: Some(ApprovalDecision::Decline),
+                        feedback: None,
+                        answers: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            ProviderEvent::TextDelta { delta, .. } => out.push_str(&delta),
+            ProviderEvent::TurnSettled { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(out, "outcome=cancelled:");
+
+    // 3. Structured question (`interaction_*`)
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env),
+            message: test_message("QUESTION"),
+        })
+        .await
+        .unwrap();
+
+    let mut out = String::new();
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::RuntimeRequestOpened {
+                request_id,
+                kind,
+                questions,
+                ..
+            } => {
+                assert_eq!(kind, RuntimeRequestKind::UserInput);
+                assert_eq!(questions.len(), 1);
+                assert_eq!(questions[0].id, "interaction_42");
+                adapter
+                    .respond_to_request(ProviderRespondRequestInput {
+                        session_id: session_id.clone(),
+                        request_id,
+                        native_request_id: None,
+                        decision: None,
+                        feedback: None,
+                        answers: Some(json!({ "interaction_42": "Blue" })),
+                    })
+                    .await
+                    .unwrap();
+            }
+            ProviderEvent::TextDelta { delta, .. } => out.push_str(&delta),
+            ProviderEvent::TurnSettled { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(out, "outcome=selected:opt_blue");
+
+    adapter.close_session(&session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_turn_sends_session_cancel_and_cancels_open_tools() {
+    let (script, log) = write_fake_agy("cancel");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-cancel");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let run_id = RunId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
+                native_thread_id: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env),
+            message: test_message("CANCEL"),
+        })
+        .await
+        .unwrap();
+
+    // Wait until the hanging tool call has started.
+    loop {
+        if let ProviderEvent::ToolCallStarted { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
+
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id,
+        })
+        .await
+        .unwrap();
+
+    let mut saw_cancelled_tool = false;
+    let mut saw_interrupted_turn = false;
+    while !saw_interrupted_turn {
+        match recv_event(&mut rx).await {
+            ProviderEvent::ToolCallCompleted { status, .. } => {
+                assert_eq!(status, ToolCallStatus::Cancelled);
+                saw_cancelled_tool = true;
+            }
+            ProviderEvent::TurnSettled { summary, .. } => {
+                assert_eq!(summary.as_deref(), Some("Interrupted"));
+                saw_interrupted_turn = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_cancelled_tool);
+    adapter.close_session(&session_id).await.unwrap();
+
+    let entries = read_log(&log);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.pointer("/in/method") == Some(&json!("session/cancel")))
+    );
+}
+
+#[tokio::test]
+async fn real_agy_version_probe_succeeds() {
+    let status = probe_status("agy", &BTreeMap::new()).await;
+    assert_eq!(status, ProviderStatus::Ready);
+}
