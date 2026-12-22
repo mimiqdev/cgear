@@ -65,6 +65,7 @@ function makeDetail(thread: ThreadShell): ThreadDetail {
     items: [],
     pendingRequests: [],
     delegatedTasks: [],
+    checkpoints: [],
     seq: 0,
   };
 }

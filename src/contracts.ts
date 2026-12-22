@@ -17,6 +17,9 @@ export type CommandId = string;
 export type ProviderInstanceId = string;
 export type DelegatedTaskId = string;
 export type SessionId = string;
+export type TerminalId = string;
+export type PeerLinkId = string;
+export type HandoffId = string;
 export type IsoDateTime = string;
 
 // --- permissions.rs ---
@@ -138,6 +141,223 @@ export interface ProviderInstanceDescriptor {
   models: ProviderModelInfo[];
 }
 
+// --- workspace.rs ---
+
+export type WorkspaceMode = "shared" | "worktree";
+
+export type WorkspaceBackendKind = "git-worktree" | "layerfs";
+
+export interface WorkspaceBinding {
+  mode: WorkspaceMode;
+  backend: WorkspaceBackendKind;
+  rootPath: string;
+  branch?: string;
+  baseCommit?: string;
+}
+
+export type GitChangeStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "untracked"
+  | "conflicted";
+
+export interface GitChangeEntry {
+  path: string;
+  oldPath?: string;
+  staged: boolean;
+  unstaged: boolean;
+  status: GitChangeStatus;
+}
+
+export interface GitStatusSnapshot {
+  rootPath: string;
+  branch?: string;
+  headCommit?: string;
+  ahead: number;
+  behind: number;
+  entries: GitChangeEntry[];
+}
+
+export interface GitFilePatch {
+  path: string;
+  staged: boolean;
+  patch: string;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export interface GitCommitRequest {
+  message: string;
+}
+
+export interface GitCommitResult {
+  commitSha: string;
+  summary: string;
+}
+
+export type CheckpointStatus = "pending" | "captured" | "failed";
+
+export interface CheckpointRecord {
+  id: string;
+  threadId: ThreadId;
+  runId: RunId;
+  gitRef: string;
+  treeSha?: string;
+  status: CheckpointStatus;
+  error?: string;
+  createdAt: IsoDateTime;
+}
+
+export interface CheckpointRollbackSafety {
+  safe: boolean;
+  reason?: string;
+  dirtyFiles: string[];
+}
+
+export interface FileEntry {
+  path: string;
+  name: string;
+  isDir: boolean;
+  sizeBytes: number;
+}
+
+export interface FileContent {
+  path: string;
+  content: string;
+  sha256: string;
+  sizeBytes: number;
+  binary: boolean;
+}
+
+export interface FileWriteRequest {
+  path: string;
+  content: string;
+  expectedSha256?: string;
+}
+
+export interface FileWriteResult {
+  path: string;
+  sha256: string;
+  conflict: boolean;
+  diskContent?: string;
+}
+
+export interface FileSearchMatch {
+  path: string;
+  line: number;
+  preview: string;
+}
+
+export interface TerminalSessionInfo {
+  id: TerminalId;
+  threadId: ThreadId;
+  cwd: string;
+  shell: string;
+  cols: number;
+  rows: number;
+  running: boolean;
+  exitCode?: number;
+  createdAt: IsoDateTime;
+}
+
+export interface TerminalCreateRequest {
+  cols: number;
+  rows: number;
+  shell?: string;
+}
+
+// --- peer.rs ---
+
+export interface PeerLinkRecord {
+  id: PeerLinkId;
+  peerEnvironmentId: EnvironmentId;
+  peerName: string;
+  peerBaseUrl: string;
+  maxRuntimeMode: RuntimeMode;
+  accessTokenHint: string;
+  createdAt: IsoDateTime;
+  revokedAt?: IsoDateTime;
+}
+
+export interface LinkOrigin {
+  sourceEnvironmentId: EnvironmentId;
+  linkId: PeerLinkId;
+  fenced: boolean;
+}
+
+export type ThreadHandoffMode = "conversation-only" | "with-workspace";
+
+export type ThreadHandoffStatus =
+  | "offered"
+  | "transferring"
+  | "released"
+  | "adopted"
+  | "cancelled"
+  | "failed";
+
+export interface HandoffWorkspaceSummary {
+  rootPath: string;
+  branch?: string;
+  headCommit?: string;
+  unpushedCommits: number;
+  dirtyFiles: string[];
+  bundleBytesEstimate?: number;
+}
+
+export interface ThreadHandoffRecord {
+  id: HandoffId;
+  threadId: ThreadId;
+  mode: ThreadHandoffMode;
+  status: ThreadHandoffStatus;
+  sourceEnvironmentId: EnvironmentId;
+  targetEnvironmentId: EnvironmentId;
+  targetProjectId?: ProjectId;
+  summary?: HandoffWorkspaceSummary;
+  error?: string;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
+export interface HandoffUntrackedFile {
+  path: string;
+  contentBase64: string;
+  sizeBytes: number;
+}
+
+export interface HandoffWorkspaceBundle {
+  baseCommit?: string;
+  branch?: string;
+  gitBundleBase64?: string;
+  dirtyPatch?: string;
+  untrackedFiles: HandoffUntrackedFile[];
+  totalBytes: number;
+}
+
+export interface HandoffTransferPayload {
+  handoffId: HandoffId;
+  thread: ThreadShell;
+  transcriptItems: TurnItem[];
+  portableContext: string;
+  workspaceBundle?: HandoffWorkspaceBundle;
+  targetProjectId?: ProjectId;
+}
+
+export interface RemoteDelegationRecord {
+  taskId: DelegatedTaskId;
+  parentThreadId: ThreadId;
+  parentRunId: RunId;
+  targetEnvironmentId: EnvironmentId;
+  remoteThreadId?: ThreadId;
+  remoteRunId?: RunId;
+  clientRequestId?: string;
+  status: RunStatus;
+  summary?: string;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
 // --- orchestration.rs ---
 
 export type Actor = "user" | "agent" | "system";
@@ -254,6 +474,9 @@ export interface ThreadShell {
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   archivedAt: IsoDateTime | null;
+  workspace?: WorkspaceBinding;
+  linkOrigin?: LinkOrigin;
+  handoff?: ThreadHandoffRecord;
 }
 
 export interface RunRecord {
@@ -407,6 +630,7 @@ export interface ThreadDetail {
   items: TurnItem[];
   pendingRequests: RuntimeRequest[];
   delegatedTasks: DelegatedTaskRecord[];
+  checkpoints: CheckpointRecord[];
   seq: number;
 }
 
@@ -458,6 +682,8 @@ export type OrchestrationCommand =
       createdBy: Actor;
       creationSource: CreationSource;
       initialText?: string;
+      workspaceMode?: WorkspaceMode;
+      linkOrigin?: LinkOrigin;
     }
   | {
       type: "threadUpdate";
@@ -542,6 +768,7 @@ export type OrchestrationCommand =
       runtimeMode: RuntimeMode;
       interactionMode: InteractionMode;
       clientRequestId?: string;
+      isolation?: WorkspaceMode;
     }
   | {
       type: "delegatedTaskCancel";
@@ -549,6 +776,12 @@ export type OrchestrationCommand =
       parentThreadId: ThreadId;
       taskId: DelegatedTaskId;
       reason?: string;
+    }
+  | {
+      type: "checkpointRollback";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
     };
 
 export type OrchestrationEvent =
@@ -609,6 +842,11 @@ export type OutboxEffect =
       parentThreadId: ThreadId;
       taskId: DelegatedTaskId;
       requestId: RequestId;
+    }
+  | {
+      type: "captureCheckpoint";
+      threadId: ThreadId;
+      runId: RunId;
     };
 
 export type ShellStreamMessage =
@@ -760,6 +998,21 @@ export type WsClientFrame =
   | { type: "subscribeThread"; threadId: ThreadId; afterSeq?: number }
   | { type: "unsubscribeThread"; threadId: ThreadId }
   | { type: "dispatchCommand"; requestId: string; command: OrchestrationCommand }
+  | { type: "terminalAttach"; threadId: ThreadId; terminalId: TerminalId }
+  | { type: "terminalInput"; terminalId: TerminalId; data: string }
+  | { type: "terminalResize"; terminalId: TerminalId; cols: number; rows: number }
+  | { type: "terminalDetach"; terminalId: TerminalId }
+  | {
+      type: "subscribePeerThread";
+      linkId: PeerLinkId;
+      remoteThreadId: ThreadId;
+      afterSeq?: number;
+    }
+  | {
+      type: "unsubscribePeerThread";
+      linkId: PeerLinkId;
+      remoteThreadId: ThreadId;
+    }
   | { type: "ping"; ts: number };
 
 export type WsServerFrame =
@@ -767,6 +1020,14 @@ export type WsServerFrame =
   | { type: "threadEvent"; threadId: ThreadId; message: ThreadStreamMessage }
   | { type: "commandResult"; requestId: string; receipt: CommandReceipt }
   | { type: "error"; requestId?: string; error: RpcError }
+  | { type: "terminalOutput"; terminalId: TerminalId; data: string }
+  | { type: "terminalExit"; terminalId: TerminalId; exitCode: number | null }
+  | {
+      type: "peerThreadEvent";
+      linkId: PeerLinkId;
+      remoteThreadId: ThreadId;
+      message: ThreadStreamMessage;
+    }
   | { type: "pong"; ts: number };
 
 // --- adapter.rs ---

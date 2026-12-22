@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result};
 use mmq_contracts::{
-    Actor, AggregateKind, ApprovalDecision, CommandId, CommandReceipt, CommandReceiptStatus,
-    CreationSource, DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState, InteractionMode,
-    IsoDateTime, ModelSelection, OrchestrationCommand, OrchestrationEvent, OutboxEffect,
-    ProjectId, ProjectShell, ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus,
-    RuntimeMode, RuntimeRequest, RuntimeRequestKind, SystemNoteLevel, ThreadDetail, ThreadId,
-    ThreadLineage, ThreadRelationship, ThreadShell, ThreadStatus, ToolCallStatus, TurnItem,
-    TurnItemId, narrow_runtime_mode,
+    Actor, AggregateKind, ApprovalDecision, CheckpointStatus, CommandId, CommandReceipt,
+    CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
+    DelegatedTaskWorkState, InteractionMode, IsoDateTime, ModelSelection,
+    OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderEvent,
+    RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest, RuntimeRequestKind,
+    SystemNoteLevel, ThreadDetail, ThreadId, ThreadLineage, ThreadRelationship, ThreadShell,
+    ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackendKind, WorkspaceBinding,
+    narrow_runtime_mode,
 };
 use rusqlite::Transaction;
 use serde_json::json;
@@ -250,6 +251,7 @@ impl Orchestrator {
             runtime_mode: input.runtime_mode,
             interaction_mode: input.interaction_mode,
             client_request_id: input.client_request_id,
+            isolation: None,
         };
 
         let outcome = self
@@ -1226,15 +1228,17 @@ fn build_command(
             created_by,
             creation_source,
             initial_text,
+            workspace_mode,
+            link_origin,
         } => {
-            if ProjectionStore::get_project_shell(tx, &project_id)?.is_none() {
+            let Some(project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
                     error: format!("project {project_id} not found"),
                 });
-            }
+            };
             if ProjectionStore::get_thread_shell(tx, &thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -1245,6 +1249,13 @@ fn build_command(
             }
 
             let effective_mode = narrow_runtime_mode(max_mode, runtime_mode);
+            let workspace = workspace_mode.map(|mode| WorkspaceBinding {
+                mode,
+                backend: WorkspaceBackendKind::GitWorktree,
+                root_path: project.workspace_root.clone(),
+                branch: None,
+                base_commit: None,
+            });
             let mut thread = ThreadShell {
                 id: thread_id.clone(),
                 project_id,
@@ -1267,6 +1278,9 @@ fn build_command(
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 archived_at: None,
+                workspace,
+                link_origin,
+                handoff: None,
             };
 
             let mut events = vec![thread_event(
@@ -1996,6 +2010,7 @@ fn build_command(
             runtime_mode,
             interaction_mode,
             client_request_id,
+            isolation,
         } => {
             if let Some(ref req_id) = client_request_id
                 && ProjectionStore::find_delegated_task_by_client_request(
@@ -2044,6 +2059,19 @@ fn build_command(
                 narrow_runtime_mode(max_mode, parent_thread.runtime_mode),
                 runtime_mode,
             );
+            let workspace = match isolation {
+                Some(mode) => {
+                    let project = ProjectionStore::get_project_shell(tx, &parent_thread.project_id)?;
+                    Some(WorkspaceBinding {
+                        mode,
+                        backend: WorkspaceBackendKind::GitWorktree,
+                        root_path: project.map(|p| p.workspace_root).unwrap_or_default(),
+                        branch: None,
+                        base_commit: None,
+                    })
+                }
+                None => parent_thread.workspace.clone(),
+            };
 
             let child_thread = ThreadShell {
                 id: child_thread_id.clone(),
@@ -2071,6 +2099,9 @@ fn build_command(
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 archived_at: None,
+                workspace,
+                link_origin: parent_thread.link_origin.clone(),
+                handoff: None,
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),
@@ -2211,6 +2242,50 @@ fn build_command(
                 command_type,
                 events,
                 effects,
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::CheckpointRollback {
+            command_id,
+            thread_id,
+            run_id,
+        } => {
+            let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if ProjectionStore::get_run(tx, &run_id)?.is_none() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} not found"),
+                });
+            }
+            let checkpoints = ProjectionStore::list_checkpoints(tx, &thread_id)?;
+            if !checkpoints
+                .iter()
+                .any(|cp| cp.run_id == run_id && cp.status == CheckpointStatus::Captured)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("no captured checkpoint for run {run_id}"),
+                });
+            }
+            // Filesystem rollback execution is wired to the workspace backend in Wave 2/3.
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread.id.to_string(),
+                command_type,
+                events: Vec::new(),
+                effects: Vec::new(),
                 notifications: Vec::new(),
             }))
         }

@@ -5,8 +5,10 @@ use crate::ids::{EnvironmentId, IsoDateTime, SessionId, ThreadId};
 use crate::orchestration::{
     CommandReceipt, OrchestrationCommand, ShellStreamMessage, ThreadStreamMessage,
 };
+use crate::peer::PeerLinkId;
 use crate::permissions::RuntimeMode;
 use crate::provider::ProviderInstanceDescriptor;
+use crate::workspace::TerminalId;
 
 /// Direct-IP authorization scopes (no T3 Connect / relay / guest-share scopes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,6 +124,38 @@ pub enum WsClientFrame {
         command: OrchestrationCommand,
     },
     #[serde(rename_all = "camelCase")]
+    TerminalAttach {
+        thread_id: ThreadId,
+        terminal_id: TerminalId,
+    },
+    #[serde(rename_all = "camelCase")]
+    TerminalInput {
+        terminal_id: TerminalId,
+        data: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    TerminalResize {
+        terminal_id: TerminalId,
+        cols: u16,
+        rows: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    TerminalDetach {
+        terminal_id: TerminalId,
+    },
+    #[serde(rename_all = "camelCase")]
+    SubscribePeerThread {
+        link_id: PeerLinkId,
+        remote_thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    UnsubscribePeerThread {
+        link_id: PeerLinkId,
+        remote_thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
     Ping { ts: i64 },
 }
 
@@ -145,6 +179,23 @@ pub enum WsServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
         error: RpcError,
+    },
+    #[serde(rename_all = "camelCase")]
+    TerminalOutput {
+        terminal_id: TerminalId,
+        data: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    TerminalExit {
+        terminal_id: TerminalId,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PeerThreadEvent {
+        link_id: PeerLinkId,
+        remote_thread_id: ThreadId,
+        message: ThreadStreamMessage,
     },
     #[serde(rename_all = "camelCase")]
     Pong { ts: i64 },

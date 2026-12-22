@@ -5,8 +5,10 @@ use crate::ids::{
     CommandId, DelegatedTaskId, IsoDateTime, ProjectId, ProviderInstanceId, RequestId, RunId,
     SessionId, ThreadId, TurnItemId,
 };
+use crate::peer::{LinkOrigin, ThreadHandoffRecord};
 use crate::permissions::{InteractionMode, RuntimeMode};
 use crate::provider::ModelSelection;
+use crate::workspace::{CheckpointRecord, WorkspaceBinding, WorkspaceMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,6 +206,12 @@ pub struct ThreadShell {
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
     pub archived_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_origin: Option<LinkOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<ThreadHandoffRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +402,8 @@ pub struct ThreadDetail {
     pub items: Vec<TurnItem>,
     pub pending_requests: Vec<RuntimeRequest>,
     pub delegated_tasks: Vec<DelegatedTaskRecord>,
+    #[serde(default)]
+    pub checkpoints: Vec<CheckpointRecord>,
     pub seq: u64,
 }
 
@@ -464,6 +474,10 @@ pub enum OrchestrationCommand {
         creation_source: CreationSource,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_mode: Option<WorkspaceMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_origin: Option<LinkOrigin>,
     },
     #[serde(rename_all = "camelCase")]
     ThreadUpdate {
@@ -562,6 +576,8 @@ pub enum OrchestrationCommand {
         interaction_mode: InteractionMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation: Option<WorkspaceMode>,
     },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCancel {
@@ -570,6 +586,12 @@ pub enum OrchestrationCommand {
         task_id: DelegatedTaskId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CheckpointRollback {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
     },
 }
 
@@ -590,7 +612,8 @@ impl OrchestrationCommand {
             | Self::RunCancelQueued { command_id, .. }
             | Self::RuntimeRequestRespond { command_id, .. }
             | Self::DelegatedTaskCreate { command_id, .. }
-            | Self::DelegatedTaskCancel { command_id, .. } => command_id,
+            | Self::DelegatedTaskCancel { command_id, .. }
+            | Self::CheckpointRollback { command_id, .. } => command_id,
         }
     }
 
@@ -611,6 +634,7 @@ impl OrchestrationCommand {
             Self::RuntimeRequestRespond { .. } => "runtimeRequestRespond",
             Self::DelegatedTaskCreate { .. } => "delegatedTaskCreate",
             Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",
+            Self::CheckpointRollback { .. } => "checkpointRollback",
         }
     }
 }
@@ -697,6 +721,11 @@ pub enum OutboxEffect {
         task_id: DelegatedTaskId,
         request_id: RequestId,
     },
+    #[serde(rename_all = "camelCase")]
+    CaptureCheckpoint {
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
 }
 
 impl OutboxEffect {
@@ -707,9 +736,9 @@ impl OutboxEffect {
             | Self::InterruptTurn { .. }
             | Self::RespondRuntimeRequest { .. }
             | Self::CloseSession { .. } => EffectLane::Control,
-            Self::DeliverDelegatedResult { .. } | Self::NotifyDelegatedQuestion { .. } => {
-                EffectLane::Notification
-            }
+            Self::DeliverDelegatedResult { .. }
+            | Self::NotifyDelegatedQuestion { .. }
+            | Self::CaptureCheckpoint { .. } => EffectLane::Notification,
         }
     }
 }

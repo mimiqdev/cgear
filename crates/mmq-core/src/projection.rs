@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use mmq_contracts::{
-    Actor, AggregateKind, CommandId, CommandReceipt, CommandReceiptStatus, CreationSource,
-    DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState, EffectLane, EnvironmentId,
-    InteractionMode, IsoDateTime, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
-    ProjectShell, ProviderDriverKind, ProviderInstanceId, RequestId, RunId, RunRecord, RunStatus,
-    RuntimeMode, RuntimeRequest, SessionId, ThreadId, ThreadLineage, ThreadRelationship,
-    ThreadShell, ThreadStatus, TurnItem, TurnItemId,
+    Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CommandId, CommandReceipt,
+    CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
+    DelegatedTaskWorkState, EffectLane, EnvironmentId, InteractionMode, IsoDateTime, LinkOrigin,
+    ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderDriverKind,
+    ProviderInstanceId, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
+    SessionId, ThreadHandoffRecord, ThreadId, ThreadLineage, ThreadRelationship, ThreadShell,
+    ThreadStatus, TurnItem, TurnItemId, WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -312,7 +313,8 @@ impl ProjectionStore {
                     parent_thread_id, relationship_to_parent, root_thread_id,
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
-                    created_at, updated_at, archived_at
+                    created_at, updated_at, archived_at,
+                    workspace_json, link_origin_json, handoff_json
              FROM threads ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -320,7 +322,8 @@ impl ProjectionStore {
                     parent_thread_id, relationship_to_parent, root_thread_id,
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
-                    created_at, updated_at, archived_at
+                    created_at, updated_at, archived_at,
+                    workspace_json, link_origin_json, handoff_json
              FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -342,7 +345,8 @@ impl ProjectionStore {
                     parent_thread_id, relationship_to_parent, root_thread_id,
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
-                    created_at, updated_at, archived_at
+                    created_at, updated_at, archived_at,
+                    workspace_json, link_origin_json, handoff_json
              FROM threads WHERE id = ?1",
             [thread_id.as_str()],
             map_thread_row,
@@ -364,6 +368,21 @@ impl ProjectionStore {
             .map(enum_to_str)
             .transpose()?;
         let status = enum_to_str(&thread.status)?;
+        let workspace_json = thread
+            .workspace
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let link_origin_json = thread
+            .link_origin
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let handoff_json = thread
+            .handoff
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         tx.execute(
             "INSERT INTO threads (
@@ -372,8 +391,9 @@ impl ProjectionStore {
                 parent_thread_id, relationship_to_parent, root_thread_id,
                 status, active_run_id, latest_run_id, active_provider_thread_id,
                 pending_request_count, item_count, last_error, latest_message_preview,
-                created_at, updated_at, archived_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                created_at, updated_at, archived_at,
+                workspace_json, link_origin_json, handoff_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -389,7 +409,10 @@ impl ProjectionStore {
                 last_error = excluded.last_error,
                 latest_message_preview = excluded.latest_message_preview,
                 updated_at = excluded.updated_at,
-                archived_at = excluded.archived_at",
+                archived_at = excluded.archived_at,
+                workspace_json = excluded.workspace_json,
+                link_origin_json = excluded.link_origin_json,
+                handoff_json = excluded.handoff_json",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -414,6 +437,9 @@ impl ProjectionStore {
                 thread.created_at.as_str(),
                 thread.updated_at.as_str(),
                 thread.archived_at.as_ref().map(IsoDateTime::as_str),
+                workspace_json,
+                link_origin_json,
+                handoff_json,
             ],
         )?;
         Ok(())
@@ -435,6 +461,7 @@ impl ProjectionStore {
         let items = Self::list_turn_items(conn, thread_id)?;
         let pending_requests = Self::list_pending_requests(conn, thread_id)?;
         let delegated_tasks = Self::list_delegated_tasks(conn, thread_id)?;
+        let checkpoints = Self::list_checkpoints(conn, thread_id)?;
         let seq = Self::latest_seq(conn)?;
         Ok(Some(mmq_contracts::ThreadDetail {
             thread,
@@ -442,8 +469,64 @@ impl ProjectionStore {
             items,
             pending_requests,
             delegated_tasks,
+            checkpoints,
             seq,
         }))
+    }
+
+    pub fn list_checkpoints(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<CheckpointRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
+             FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([thread_id.as_str()], map_checkpoint_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_checkpoint(
+        conn: &Connection,
+        checkpoint_id: &str,
+    ) -> Result<Option<CheckpointRecord>> {
+        conn.query_row(
+            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
+             FROM checkpoints WHERE id = ?1",
+            [checkpoint_id],
+            map_checkpoint_row,
+        )
+        .optional()
+        .context("failed to query checkpoint")
+    }
+
+    pub fn upsert_checkpoint(tx: &Transaction<'_>, checkpoint: &CheckpointRecord) -> Result<()> {
+        let status = enum_to_str(&checkpoint.status)?;
+        tx.execute(
+            "INSERT INTO checkpoints (
+                id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                git_ref = excluded.git_ref,
+                tree_sha = excluded.tree_sha,
+                status = excluded.status,
+                error = excluded.error",
+            params![
+                checkpoint.id,
+                checkpoint.thread_id.as_str(),
+                checkpoint.run_id.as_str(),
+                checkpoint.git_ref,
+                checkpoint.tree_sha,
+                status,
+                checkpoint.error,
+                checkpoint.created_at.as_str(),
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn next_run_ordinal(conn: &Connection, thread_id: &ThreadId) -> Result<u64> {
@@ -1271,6 +1354,21 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
     let active_run_id: Option<String> = row.get(13)?;
     let latest_run_id: Option<String> = row.get(14)?;
     let archived_at: Option<String> = row.get(22)?;
+    let workspace_json: Option<String> = row.get(23)?;
+    let link_origin_json: Option<String> = row.get(24)?;
+    let handoff_json: Option<String> = row.get(25)?;
+    let workspace: Option<WorkspaceBinding> = workspace_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+    let link_origin: Option<LinkOrigin> = link_origin_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+    let handoff: Option<ThreadHandoffRecord> = handoff_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
 
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
@@ -1298,6 +1396,24 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         created_at: IsoDateTime::new(row.get::<_, String>(20)?),
         updated_at: IsoDateTime::new(row.get::<_, String>(21)?),
         archived_at: archived_at.map(IsoDateTime::new),
+        workspace,
+        link_origin,
+        handoff,
+    })
+}
+
+fn map_checkpoint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointRecord> {
+    let status: CheckpointStatus =
+        enum_from_str(&row.get::<_, String>(5)?).map_err(from_sql_err)?;
+    Ok(CheckpointRecord {
+        id: row.get(0)?,
+        thread_id: ThreadId::new(row.get::<_, String>(1)?),
+        run_id: RunId::new(row.get::<_, String>(2)?),
+        git_ref: row.get(3)?,
+        tree_sha: row.get(4)?,
+        status,
+        error: row.get(6)?,
+        created_at: IsoDateTime::new(row.get::<_, String>(7)?),
     })
 }
 
@@ -1583,6 +1699,7 @@ pub fn outbox_effect_type(effect: &OutboxEffect) -> &'static str {
         OutboxEffect::CloseSession { .. } => "closeSession",
         OutboxEffect::DeliverDelegatedResult { .. } => "deliverDelegatedResult",
         OutboxEffect::NotifyDelegatedQuestion { .. } => "notifyDelegatedQuestion",
+        OutboxEffect::CaptureCheckpoint { .. } => "captureCheckpoint",
     }
 }
 

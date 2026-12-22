@@ -5,6 +5,7 @@ members = [
     "crates/mmq-core",
     "crates/mmq-provider-pi",
     "crates/mmq-server",
+    "crates/mmq-workspace",
 ]
 
 [workspace.package]
@@ -18,6 +19,7 @@ axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+libc = "0.2"
 rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,3 +33,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 mmq-contracts = { path = "crates/mmq-contracts" }
 mmq-core = { path = "crates/mmq-core" }
 mmq-provider-pi = { path = "crates/mmq-provider-pi" }
+mmq-workspace = { path = "crates/mmq-workspace" }

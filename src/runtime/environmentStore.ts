@@ -285,6 +285,7 @@ export class EnvironmentStore {
         items: [],
         pendingRequests: [],
         delegatedTasks: [],
+        checkpoints: [],
         seq: currentSeq,
       };
     }

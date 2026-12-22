@@ -904,5 +904,13 @@ async fn execute_effect(
             })?;
             Ok(())
         }
+        OutboxEffect::CaptureCheckpoint { thread_id, run_id } => {
+            debug!(
+                thread_id = %thread_id,
+                run_id = %run_id,
+                "captureCheckpoint effect received; workspace checkpoint capture lands in Wave 2"
+            );
+            Ok(())
+        }
     }
 }

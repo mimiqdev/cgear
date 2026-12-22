@@ -522,6 +522,65 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                         }
                                     }
                                 }
+                                WsClientFrame::TerminalAttach { thread_id, terminal_id } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        queue_error(
+                                            &out_tx,
+                                            None,
+                                            "not_implemented",
+                                            format!("Terminal attach for thread {thread_id} terminal {terminal_id} is not available yet."),
+                                            false,
+                                        );
+                                    }
+                                }
+                                WsClientFrame::TerminalInput { terminal_id, data } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        queue_error(
+                                            &out_tx,
+                                            None,
+                                            "not_implemented",
+                                            format!("Terminal input for {terminal_id} ({} bytes) is not available yet.", data.len()),
+                                            false,
+                                        );
+                                    }
+                                }
+                                WsClientFrame::TerminalResize { terminal_id, cols, rows } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        queue_error(
+                                            &out_tx,
+                                            None,
+                                            "not_implemented",
+                                            format!("Terminal resize for {terminal_id} to {cols}x{rows} is not available yet."),
+                                            false,
+                                        );
+                                    }
+                                }
+                                WsClientFrame::TerminalDetach { terminal_id } => {
+                                    let _ = terminal_id;
+                                }
+                                WsClientFrame::SubscribePeerThread { link_id, remote_thread_id, after_seq } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        let _ = after_seq;
+                                        queue_error(
+                                            &out_tx,
+                                            None,
+                                            "not_implemented",
+                                            format!("Peer thread subscription for link {link_id} thread {remote_thread_id} is not available yet."),
+                                            false,
+                                        );
+                                    }
+                                }
+                                WsClientFrame::UnsubscribePeerThread { link_id, remote_thread_id } => {
+                                    let _ = (link_id, remote_thread_id);
+                                }
                             }
                         }
                     }

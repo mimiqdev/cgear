@@ -86,6 +86,10 @@ mod tests {
         "provider_sessions",
         "pairing_links",
         "auth_sessions",
+        "checkpoints",
+        "peer_links",
+        "thread_handoffs",
+        "remote_delegations",
     ];
 
     #[test]

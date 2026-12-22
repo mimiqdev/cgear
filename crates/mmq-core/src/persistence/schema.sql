@@ -43,7 +43,10 @@ CREATE TABLE IF NOT EXISTS threads (
     latest_message_preview TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    archived_at TEXT
+    archived_at TEXT,
+    workspace_json TEXT,
+    link_origin_json TEXT,
+    handoff_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_threads_project_updated
@@ -265,3 +268,83 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_active
     ON auth_sessions(revoked_at, expires_at, issued_at);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    git_ref TEXT NOT NULL,
+    tree_sha TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'captured', 'failed')),
+    error TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkpoints_thread_created
+    ON checkpoints(thread_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_checkpoints_run
+    ON checkpoints(run_id);
+
+CREATE TABLE IF NOT EXISTS peer_links (
+    id TEXT PRIMARY KEY,
+    peer_environment_id TEXT NOT NULL,
+    peer_name TEXT NOT NULL,
+    peer_base_url TEXT NOT NULL,
+    max_runtime_mode TEXT NOT NULL CHECK (max_runtime_mode IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+    access_token_hint TEXT NOT NULL,
+    peer_access_token TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_links_active_environment
+    ON peer_links(peer_environment_id)
+    WHERE revoked_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_peer_links_created
+    ON peer_links(revoked_at, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS thread_handoffs (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK (mode IN ('conversation-only', 'with-workspace')),
+    status TEXT NOT NULL CHECK (status IN ('offered', 'transferring', 'released', 'adopted', 'cancelled', 'failed')),
+    source_environment_id TEXT NOT NULL,
+    target_environment_id TEXT NOT NULL,
+    target_project_id TEXT,
+    summary_json TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_handoffs_thread
+    ON thread_handoffs(thread_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_thread_handoffs_status
+    ON thread_handoffs(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS remote_delegations (
+    task_id TEXT PRIMARY KEY,
+    parent_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    parent_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    target_environment_id TEXT NOT NULL,
+    remote_thread_id TEXT,
+    remote_run_id TEXT,
+    client_request_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'interrupted', 'cancelled')),
+    summary TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_delegations_client_request
+    ON remote_delegations(parent_run_id, client_request_id)
+    WHERE client_request_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_remote_delegations_parent
+    ON remote_delegations(parent_thread_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_remote_delegations_target
+    ON remote_delegations(target_environment_id, status);
