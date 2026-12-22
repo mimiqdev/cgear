@@ -13,8 +13,9 @@ use mmq_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
 use mmq_contracts::orchestration::{
-    ApprovalDecision, ChatAttachment, RuntimeRequestKind, ToolCallStatus,
+    ApprovalDecision, ChatAttachment, RuntimeRequestKind, TokenUsage, ToolCallStatus,
 };
+use mmq_contracts::settings::{McpServerConfig, McpTransport};
 use mmq_contracts::permissions::RuntimeMode;
 use mmq_contracts::provider::{
     ModelSelection, ProviderCapabilities, ProviderDriverKind, ProviderModelInfo,
@@ -173,6 +174,7 @@ struct ActiveTurnState {
     current_stream: Option<(StreamKind, TurnItemId)>,
     plan_item_id: Option<TurnItemId>,
     open_tools: HashMap<String, OpenToolCall>,
+    usage: Option<TokenUsage>,
 }
 
 impl ActiveTurnState {
@@ -184,6 +186,7 @@ impl ActiveTurnState {
             current_stream: None,
             plan_item_id: None,
             open_tools: HashMap::new(),
+            usage: None,
         }
     }
 
@@ -318,7 +321,7 @@ impl AcpSessionHandle {
                     } else {
                         None
                     },
-                    usage: None,
+                    usage: turn.usage.take(),
                     completed_at: now,
                 });
             }
@@ -583,7 +586,51 @@ impl AntigravityProviderAdapter {
     }
 }
 
-fn build_mcp_servers(env: &BTreeMap<String, String>) -> Vec<Value> {
+fn build_mcp_servers(
+    env: &BTreeMap<String, String>,
+    extra_servers: &[McpServerConfig],
+) -> Vec<Value> {
+    let mut servers = build_builtin_mcp_servers(env);
+    for server in extra_servers {
+        if !server.enabled {
+            continue;
+        }
+        let name = server.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let entry = match &server.transport {
+            McpTransport::Http { url, headers } => {
+                let header_entries: Vec<Value> = headers
+                    .iter()
+                    .map(|(key, value)| json!({ "name": key, "value": value }))
+                    .collect();
+                json!({
+                    "type": "http",
+                    "name": name,
+                    "url": url,
+                    "headers": header_entries,
+                })
+            }
+            McpTransport::Stdio { command, args, env } => {
+                let env_entries: Vec<Value> = env
+                    .iter()
+                    .map(|(key, value)| json!({ "name": key, "value": value }))
+                    .collect();
+                json!({
+                    "name": name,
+                    "command": command,
+                    "args": args,
+                    "env": env_entries,
+                })
+            }
+        };
+        servers.push(entry);
+    }
+    servers
+}
+
+fn build_builtin_mcp_servers(env: &BTreeMap<String, String>) -> Vec<Value> {
     let url = env.get(MMQ_MCP_URL_ENV).map(String::as_str).filter(|s| !s.is_empty());
     let token = env
         .get(MMQ_MCP_BEARER_TOKEN_ENV)
@@ -727,7 +774,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             )));
         }
 
-        let mcp_servers = build_mcp_servers(&merged_env);
+        let mcp_servers = build_mcp_servers(&merged_env, &input.extra_mcp_servers);
 
         let (native_session_id, session_response) = if let Some(requested_id) =
             input.native_thread_id.as_deref().filter(|s| !s.trim().is_empty())
@@ -949,10 +996,16 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             match result {
                 Ok(resp) => {
                     let stop_reason = json_str(&resp, "stopReason").unwrap_or("end_turn");
-                    if stop_reason == "cancelled" {
-                        prompt_handle.state.lock().await.active_turn.as_mut().map(|t| {
-                            t.interrupted = true;
-                        });
+                    {
+                        let mut st = prompt_handle.state.lock().await;
+                        if let Some(turn) = st.active_turn.as_mut() {
+                            if stop_reason == "cancelled" {
+                                turn.interrupted = true;
+                            }
+                            if let Some(usage) = parse_antigravity_usage(&resp) {
+                                turn.usage = Some(usage);
+                            }
+                        }
                     }
                     prompt_handle
                         .settle_active_turn(Some(&run_id), None, None, true)
@@ -1111,6 +1164,14 @@ async fn handle_incoming_event(handle: &Arc<AcpSessionHandle>, event: AcpIncomin
         AcpIncomingEvent::Notification { method, params } => {
             if method == "session/update" {
                 handle_session_update(handle, &params).await;
+            } else if method == "usage_update" {
+                let update = params.get("update").unwrap_or(&params);
+                if let Some(usage) = parse_antigravity_usage(update) {
+                    let mut st = handle.state.lock().await;
+                    if let Some(turn) = st.active_turn.as_mut() {
+                        turn.usage = Some(usage);
+                    }
+                }
             } else {
                 debug!(method, "ignoring unhandled ACP notification");
             }
@@ -1260,6 +1321,67 @@ fn extract_chunk_text(update: &Value) -> Option<String> {
     None
 }
 
+fn antigravity_usage_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|v| *v >= 0.0).map(|v| v as u64))
+}
+
+fn parse_antigravity_usage_object(value: &Value) -> Option<TokenUsage> {
+    let obj = value.as_object()?;
+    let read = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|key| obj.get(*key).and_then(antigravity_usage_u64))
+    };
+    let input = read(&["inputTokens", "input_tokens", "input"]);
+    let output = read(&["outputTokens", "output_tokens", "output"]);
+    let cache_read = read(&[
+        "cachedReadTokens",
+        "cached_read_tokens",
+        "cachedInputTokens",
+        "cached_input_tokens",
+        "cacheReadTokens",
+        "cacheReadInputTokens",
+        "cache_read_tokens",
+        "cache_read",
+    ]);
+    let cache_write = read(&[
+        "cacheWriteTokens",
+        "cacheCreationInputTokens",
+        "cache_write_tokens",
+        "cache_write",
+    ]);
+    let total = read(&["totalTokens", "total_tokens", "total"]);
+    if input.is_none()
+        && output.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && total.is_none()
+    {
+        return None;
+    }
+    let input_tokens = input.unwrap_or(0);
+    let output_tokens = output.unwrap_or(0);
+    let cache_read_tokens = cache_read.unwrap_or(0);
+    let cache_write_tokens = cache_write.unwrap_or(0);
+    let total_tokens = total
+        .unwrap_or(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens);
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+    })
+}
+
+fn parse_antigravity_usage(value: &Value) -> Option<TokenUsage> {
+    if let Some(usage) = value.get("usage").and_then(parse_antigravity_usage_object) {
+        return Some(usage);
+    }
+    parse_antigravity_usage_object(value)
+}
+
 fn parse_tool_status(status: Option<&str>, kind: &str, exit_code: Option<i32>) -> ToolCallStatus {
     match status {
         Some("pending") => ToolCallStatus::Pending,
@@ -1317,6 +1439,14 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
     };
 
     match kind {
+        "usage_update" => {
+            if let Some(usage) = parse_antigravity_usage(update) {
+                let mut st = handle.state.lock().await;
+                if let Some(turn) = st.active_turn.as_mut() {
+                    turn.usage = Some(usage);
+                }
+            }
+        }
         "config_option_update" => {
             if let Some(opts) = update.get("configOptions").and_then(Value::as_array) {
                 handle.state.lock().await.config_options = opts.clone();

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use mmq_contracts::settings::{McpServerConfig, McpTransport};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -119,6 +120,85 @@ pub fn build_mcp_config_args(env: &BTreeMap<String, String>) -> Vec<String> {
         "-c".to_owned(),
         format!("mcp_servers.mmq.bearer_token_env_var={MMQ_MCP_BEARER_TOKEN_ENV}"),
     ]
+}
+
+fn sanitize_mcp_key(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn quoted_toml_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// Builds `-c` config override flags for user-configured custom MCP servers.
+/// Skips disabled servers and any sanitized key that would overwrite built-in `mmq`.
+pub fn build_extra_mcp_config_args(servers: &[McpServerConfig]) -> Vec<String> {
+    let mut args = Vec::new();
+    for server in servers {
+        if !server.enabled {
+            continue;
+        }
+        let key = sanitize_mcp_key(server.name.trim());
+        if key.is_empty() || key == "mmq" {
+            continue;
+        }
+        match &server.transport {
+            McpTransport::Http { url, headers } => {
+                args.push("-c".to_owned());
+                args.push(format!(
+                    "mcp_servers.{key}.url={}",
+                    quoted_toml_string(url)
+                ));
+                for (header, value) in headers {
+                    let header_key = sanitize_mcp_key(header.trim());
+                    if header_key.is_empty() {
+                        continue;
+                    }
+                    args.push("-c".to_owned());
+                    args.push(format!(
+                        "mcp_servers.{key}.http_headers.{header_key}={}",
+                        quoted_toml_string(value)
+                    ));
+                }
+            }
+            McpTransport::Stdio {
+                command,
+                args: command_args,
+                env,
+            } => {
+                args.push("-c".to_owned());
+                args.push(format!(
+                    "mcp_servers.{key}.command={}",
+                    quoted_toml_string(command)
+                ));
+                let args_json =
+                    serde_json::to_string(command_args).unwrap_or_else(|_| "[]".to_owned());
+                args.push("-c".to_owned());
+                args.push(format!("mcp_servers.{key}.args={args_json}"));
+                for (env_key, env_value) in env {
+                    let env_key = sanitize_mcp_key(env_key.trim());
+                    if env_key.is_empty() {
+                        continue;
+                    }
+                    args.push("-c".to_owned());
+                    args.push(format!(
+                        "mcp_servers.{key}.env.{env_key}={}",
+                        quoted_toml_string(env_value)
+                    ));
+                }
+            }
+        }
+    }
+    args
 }
 
 /// Strict LF-delimited JSONL framer.

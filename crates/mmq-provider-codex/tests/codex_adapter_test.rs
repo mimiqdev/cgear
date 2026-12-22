@@ -9,10 +9,12 @@ use mmq_contracts::adapter::{
     ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
     ProviderSteerTurnInput, ProviderTurnMessage,
 };
-use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
+use mmq_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId, ThreadId};
 use mmq_contracts::orchestration::{
-    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, ToolCallStatus,
+    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, TokenUsage,
+    ToolCallStatus,
 };
+use mmq_contracts::settings::{McpServerConfig, McpTransport};
 use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
 use mmq_contracts::provider::{
     ModelSelection, ProviderDriverKind, ProviderOptionSelection, ProviderOptionValue,
@@ -20,7 +22,8 @@ use mmq_contracts::provider::{
 };
 use mmq_provider_codex::{
     CODEX_DEFAULT_MODEL, CodexAdapterConfig, CodexProviderAdapter, MMQ_MCP_BEARER_TOKEN_ENV,
-    MMQ_MCP_URL_ENV, build_mcp_config_args, parse_version_output, probe_status,
+    MMQ_MCP_URL_ENV, build_extra_mcp_config_args, build_mcp_config_args, parse_version_output,
+    probe_status,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -290,6 +293,55 @@ for line in sys.stdin:
                     "turnId": active_turn_id,
                     "itemId": "msg-int",
                     "delta": "Working...",
+                },
+            })
+        elif text == "TOKEN_USAGE":
+            send({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turnId": active_turn_id,
+                    "tokenUsage": {
+                        "total": {
+                            "inputTokens": 100,
+                            "cachedInputTokens": 50,
+                            "outputTokens": 25,
+                            "reasoningOutputTokens": 5,
+                            "totalTokens": 180,
+                        },
+                        "last": {
+                            "inputTokens": 12,
+                            "cachedInputTokens": 4,
+                            "outputTokens": 6,
+                            "reasoningOutputTokens": 0,
+                            "totalTokens": 22,
+                        },
+                        "modelContextWindow": 200000,
+                    },
+                },
+            })
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turn": {"id": active_turn_id, "status": "completed"},
+                },
+            })
+        elif text == "TURN_COMPLETED_USAGE":
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turn": {
+                        "id": active_turn_id,
+                        "status": "completed",
+                        "usage": {
+                            "inputTokens": 7,
+                            "cachedInputTokens": 2,
+                            "outputTokens": 3,
+                            "totalTokens": 12,
+                        },
+                    },
                 },
             })
         elif text.startswith("ATTACHMENTS"):
@@ -598,6 +650,233 @@ async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
         recv_event(&mut rx).await,
         ProviderEvent::SessionClosed { .. }
     ));
+}
+
+#[test]
+fn extra_mcp_config_args_sanitize_and_skip_reserved_names() {
+    let now = IsoDateTime::now();
+    let servers = vec![
+        McpServerConfig {
+            id: "http-1".to_owned(),
+            name: "My HTTP Server!".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:5555/mcp?x=1".to_owned(),
+                headers: BTreeMap::from([("X-Api-Key".to_owned(), "abc\"123".to_owned())]),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "stdio-1".to_owned(),
+            name: "stdio server".to_owned(),
+            transport: McpTransport::Stdio {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), "pkg".to_owned()],
+                env: BTreeMap::from([("TOKEN".to_owned(), "env-val".to_owned())]),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "mmq-reserved".to_owned(),
+            name: "mmq".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:1/overwrite".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "disabled-1".to_owned(),
+            name: "disabled".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:2/disabled".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            enabled: false,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ];
+
+    let args = build_extra_mcp_config_args(&servers);
+    assert_eq!(
+        args,
+        vec![
+            "-c".to_owned(),
+            "mcp_servers.My_HTTP_Server_.url=\"http://127.0.0.1:5555/mcp?x=1\"".to_owned(),
+            "-c".to_owned(),
+            "mcp_servers.My_HTTP_Server_.http_headers.X-Api-Key=\"abc\\\"123\"".to_owned(),
+            "-c".to_owned(),
+            "mcp_servers.stdio_server.command=\"npx\"".to_owned(),
+            "-c".to_owned(),
+            "mcp_servers.stdio_server.args=[\"-y\",\"pkg\"]".to_owned(),
+            "-c".to_owned(),
+            "mcp_servers.stdio_server.env.TOKEN=\"env-val\"".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn open_session_wires_custom_mcp_servers_and_emits_token_usage() {
+    let tmp = TempDir::new("codex-custom-mcp-usage");
+    let (binary, args_log) = write_fake_codex(tmp.path());
+    let adapter = test_adapter(binary, &args_log);
+    let now = IsoDateTime::now();
+    let extra_mcp_servers = vec![
+        McpServerConfig {
+            id: "http".to_owned(),
+            name: "My HTTP Server".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:5555/mcp".to_owned(),
+                headers: BTreeMap::from([("X-Api-Key".to_owned(), "abc123".to_owned())]),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "stdio".to_owned(),
+            name: "stdio-server".to_owned(),
+            transport: McpTransport::Stdio {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), "pkg".to_owned()],
+                env: BTreeMap::from([("TOKEN".to_owned(), "abc".to_owned())]),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "reserved".to_owned(),
+            name: "mmq".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:1/overwrite".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "disabled".to_owned(),
+            name: "disabled".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:2/disabled".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            enabled: false,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ];
+
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: base_policy(RuntimeMode::Auto),
+                native_thread_id: None,
+                extra_mcp_servers,
+            },
+            tx,
+        )
+        .await
+        .expect("open_session");
+
+    let logged = fs::read_to_string(&args_log).expect("read args log");
+    let spawned_args: Vec<String> = serde_json::from_str(logged.trim()).expect("parse args");
+    assert!(spawned_args.contains(&"mcp_servers.My_HTTP_Server.url=\"http://127.0.0.1:5555/mcp\"".to_owned()));
+    assert!(spawned_args.contains(&"mcp_servers.My_HTTP_Server.http_headers.X-Api-Key=\"abc123\"".to_owned()));
+    assert!(spawned_args.contains(&"mcp_servers.stdio-server.command=\"npx\"".to_owned()));
+    assert!(spawned_args.contains(&"mcp_servers.stdio-server.args=[\"-y\",\"pkg\"]".to_owned()));
+    assert!(spawned_args.contains(&"mcp_servers.stdio-server.env.TOKEN=\"abc\"".to_owned()));
+    assert!(!spawned_args.iter().any(|a| a.contains("mcp_servers.mmq.url")));
+    assert!(!spawned_args.iter().any(|a| a.contains("disabled")));
+
+    let run_id = RunId::generate();
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::Auto),
+            message: turn_message("TOKEN_USAGE"),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start_turn");
+
+    let usage = loop {
+        if let ProviderEvent::TurnSettled { usage, .. } = recv_event(&mut rx).await {
+            break usage;
+        }
+    };
+    assert_eq!(
+        usage,
+        Some(TokenUsage {
+            input_tokens: 12,
+            output_tokens: 6,
+            cache_read_tokens: 4,
+            cache_write_tokens: 0,
+            total_tokens: 22,
+        })
+    );
+
+    let run_id2 = RunId::generate();
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: run_id2,
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::Auto),
+            message: turn_message("TURN_COMPLETED_USAGE"),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start_turn 2");
+
+    let usage2 = loop {
+        if let ProviderEvent::TurnSettled { usage, .. } = recv_event(&mut rx).await {
+            break usage;
+        }
+    };
+    assert_eq!(
+        usage2,
+        Some(TokenUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            cache_read_tokens: 2,
+            cache_write_tokens: 0,
+            total_tokens: 12,
+        })
+    );
+
+    adapter.close_session(&session_id).await.expect("close");
 }
 
 #[tokio::test]

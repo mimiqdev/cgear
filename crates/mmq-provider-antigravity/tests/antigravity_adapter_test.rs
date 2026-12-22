@@ -8,10 +8,12 @@ use mmq_contracts::adapter::{
     ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
     ProviderTurnMessage,
 };
-use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
+use mmq_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId, ThreadId};
 use mmq_contracts::orchestration::{
-    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, ToolCallStatus,
+    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, TokenUsage,
+    ToolCallStatus,
 };
+use mmq_contracts::settings::{McpServerConfig, McpTransport};
 use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
 use mmq_contracts::provider::{
     ModelSelection, ProviderDriverKind, ProviderOptionSelection, ProviderOptionValue,
@@ -313,6 +315,40 @@ while True:
                         "title": "Sleep forever",
                         "kind": "execute",
                         "status": "in_progress",
+                    },
+                },
+            })
+        elif text == "USAGE_NOTIFY":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "inputTokens": 10,
+                        "outputTokens": 5,
+                        "cachedReadTokens": 3,
+                        "totalTokens": 18,
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"stopReason": "end_turn"},
+            })
+        elif text == "USAGE_RESULT":
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 20,
+                        "outputTokens": 7,
+                        "cachedReadTokens": 4,
+                        "totalTokens": 31,
                     },
                 },
             })
@@ -998,6 +1034,180 @@ async fn session_prompt_includes_attachment_blocks() {
             },
             { "type": "image", "data": "AQID", "mimeType": "image/png" },
         ]))
+    );
+
+    adapter.close_session(&session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn open_session_wires_extra_mcp_servers_and_emits_token_usage() {
+    let (script, log) = write_fake_agy("extra-mcp-usage");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-extra-mcp");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+    let now = IsoDateTime::now();
+    let extra_mcp_servers = vec![
+        McpServerConfig {
+            id: "http".to_owned(),
+            name: "custom-http".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:4567/mcp".to_owned(),
+                headers: BTreeMap::from([("X-Token".to_owned(), "tok-1".to_owned())]),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "stdio".to_owned(),
+            name: "custom-stdio".to_owned(),
+            transport: McpTransport::Stdio {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), "pkg".to_owned()],
+                env: BTreeMap::from([("API_KEY".to_owned(), "secret".to_owned())]),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "disabled".to_owned(),
+            name: "disabled".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:1/disabled".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            enabled: false,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ];
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+
+    let native_id = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                native_thread_id: None,
+                extra_mcp_servers,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(native_id, "acp-session-123");
+
+    let entries = read_log(&log);
+    let session_new = entries
+        .iter()
+        .find(|e| e.pointer("/in/method") == Some(&json!("session/new")))
+        .expect("expected session/new call");
+    assert_eq!(
+        session_new.pointer("/in/params/mcpServers"),
+        Some(&json!([
+            {
+                "type": "http",
+                "name": "custom-http",
+                "url": "http://127.0.0.1:4567/mcp",
+                "headers": [
+                    { "name": "X-Token", "value": "tok-1" }
+                ],
+            },
+            {
+                "name": "custom-stdio",
+                "command": "npx",
+                "args": ["-y", "pkg"],
+                "env": [
+                    { "name": "API_KEY", "value": "secret" }
+                ],
+            }
+        ]))
+    );
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: instance_id.clone(),
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+            message: test_message("USAGE_NOTIFY"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let usage1 = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TurnSettled { usage, .. } => break usage,
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        usage1,
+        Some(TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 3,
+            cache_write_tokens: 0,
+            total_tokens: 18,
+        })
+    );
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("USAGE_RESULT"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let usage2 = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TurnSettled { usage, .. } => break usage,
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        usage2,
+        Some(TokenUsage {
+            input_tokens: 20,
+            output_tokens: 7,
+            cache_read_tokens: 4,
+            cache_write_tokens: 0,
+            total_tokens: 31,
+        })
     );
 
     adapter.close_session(&session_id).await.unwrap();

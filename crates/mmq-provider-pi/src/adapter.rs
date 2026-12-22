@@ -14,8 +14,8 @@ use mmq_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
 use mmq_contracts::orchestration::{
-    ApprovalDecision, ChatAttachment, RuntimeRequestKind, ToolCallStatus, UserInputOption,
-    UserInputQuestion,
+    ApprovalDecision, ChatAttachment, RuntimeRequestKind, TokenUsage, ToolCallStatus,
+    UserInputOption, UserInputQuestion,
 };
 use mmq_contracts::provider::{
     ProviderCapabilities, ProviderDriverKind, ProviderModelInfo, ProviderOptionValue,
@@ -26,8 +26,8 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
 use crate::mcp_extension::{
-    PI_FILE_CHANGE_TOOLS, PiMcpConfig, build_pi_rpc_launch, default_extension_cache_dir,
-    materialize_mcp_extension,
+    MMQ_EXTRA_MCP_SERVERS_ENV, PI_FILE_CHANGE_TOOLS, PiMcpConfig, build_pi_rpc_launch,
+    default_extension_cache_dir, extra_http_mcp_servers_json, materialize_mcp_extension,
 };
 use crate::models::{
     PI_INHERIT_MODEL_SLUG, PiReportedModel, build_catalog, find_reported_pi_model,
@@ -214,6 +214,7 @@ struct ActiveTurnState {
     stream_item_ids: HashMap<(u64, u64, bool), TurnItemId>,
     open_tools: HashMap<String, OpenToolCall>,
     pending_prompt_ids: HashSet<String>,
+    usage: Option<TokenUsage>,
 }
 
 impl ActiveTurnState {
@@ -229,6 +230,7 @@ impl ActiveTurnState {
             stream_item_ids: HashMap::new(),
             open_tools: HashMap::new(),
             pending_prompt_ids: HashSet::new(),
+            usage: None,
         }
     }
 
@@ -322,7 +324,7 @@ impl PiSessionHandle {
                     } else {
                         None
                     },
-                    usage: None,
+                    usage: turn.usage.take(),
                     completed_at: now,
                 });
             }
@@ -600,7 +602,9 @@ impl ProviderAdapter for PiProviderAdapter {
             .clone()
             .or_else(|| PiMcpConfig::from_env_map(&input.runtime_policy.env));
 
+        let extra_mcp_env = extra_http_mcp_servers_json(&input.extra_mcp_servers);
         let extension_path = if mcp.is_some()
+            || extra_mcp_env.is_some()
             || input.runtime_policy.runtime_mode != mmq_contracts::permissions::RuntimeMode::FullAccess
         {
             let path = materialize_mcp_extension(&self.config.extension_cache_dir)
@@ -615,7 +619,7 @@ impl ProviderAdapter for PiProviderAdapter {
             None
         };
 
-        let launch = build_pi_rpc_launch(
+        let mut launch = build_pi_rpc_launch(
             &self.config.extra_args,
             &base_env,
             input.native_thread_id.as_deref(),
@@ -623,6 +627,11 @@ impl ProviderAdapter for PiProviderAdapter {
             mcp.as_ref(),
             input.runtime_policy.runtime_mode,
         );
+        if let Some(extra_mcp) = extra_mcp_env {
+            launch
+                .env
+                .insert(MMQ_EXTRA_MCP_SERVERS_ENV.to_owned(), extra_mcp);
+        }
 
         let mut opts = PiRpcSpawnOptions::new(&self.config.binary_path, launch.args);
         opts.cwd = input.runtime_policy.cwd.as_deref().map(PathBuf::from);
@@ -997,6 +1006,10 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 return;
             }
             let stop_reason = pi_record_str(message, "stopReason");
+            let usage = message
+                .get("usage")
+                .or_else(|| record.get("usage"))
+                .and_then(parse_pi_usage);
             let mut st = handle.state.lock().await;
             if let Some(turn) = st.active_turn.as_mut() {
                 if stop_reason == Some("aborted") {
@@ -1006,6 +1019,9 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                         .unwrap_or("Pi reported a model error.")
                         .to_owned();
                     turn.failure = Some(msg);
+                }
+                if let Some(usage) = usage {
+                    accumulate_pi_usage(&mut turn.usage, &usage);
                 }
             }
         }
@@ -1138,16 +1154,112 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
             }
         }
         "agent_end" | "agent_settled" => {
-            if pi_record_bool(&record, "aborted") == Some(true) {
+            {
                 let mut st = handle.state.lock().await;
                 if let Some(turn) = st.active_turn.as_mut() {
-                    turn.native_aborted = true;
+                    if pi_record_bool(&record, "aborted") == Some(true) {
+                        turn.native_aborted = true;
+                    }
+                    if turn.usage.is_none()
+                        && let Some(usage) = extract_pi_agent_end_usage(&record)
+                    {
+                        turn.usage = Some(usage);
+                    }
                 }
             }
             handle.settle_active_turn(None, true).await;
         }
         _ => {}
     }
+}
+
+fn pi_usage_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|v| *v >= 0.0).map(|v| v as u64))
+}
+
+fn parse_pi_usage(value: &Value) -> Option<TokenUsage> {
+    let obj = value.as_object()?;
+    let read = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|key| obj.get(*key).and_then(pi_usage_u64))
+    };
+    let input = read(&["input", "inputTokens", "input_tokens"]);
+    let output = read(&["output", "outputTokens", "output_tokens"]);
+    let cache_read = read(&[
+        "cacheRead",
+        "cacheReadTokens",
+        "cache_read_tokens",
+        "cache_read",
+    ]);
+    let cache_write = read(&[
+        "cacheWrite",
+        "cacheWriteTokens",
+        "cache_write_tokens",
+        "cache_write",
+    ]);
+    let total = read(&["totalTokens", "total_tokens", "total"]);
+    if input.is_none()
+        && output.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && total.is_none()
+    {
+        return None;
+    }
+    let input_tokens = input.unwrap_or(0);
+    let output_tokens = output.unwrap_or(0);
+    let cache_read_tokens = cache_read.unwrap_or(0);
+    let cache_write_tokens = cache_write.unwrap_or(0);
+    let total_tokens = total
+        .unwrap_or(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens);
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+    })
+}
+
+fn accumulate_pi_usage(accumulator: &mut Option<TokenUsage>, delta: &TokenUsage) {
+    match accumulator {
+        Some(existing) => {
+            existing.input_tokens += delta.input_tokens;
+            existing.output_tokens += delta.output_tokens;
+            existing.cache_read_tokens += delta.cache_read_tokens;
+            existing.cache_write_tokens += delta.cache_write_tokens;
+            existing.total_tokens += delta.total_tokens;
+        }
+        None => *accumulator = Some(*delta),
+    }
+}
+
+fn extract_pi_agent_end_usage(record: &Value) -> Option<TokenUsage> {
+    if let Some(usage) = record
+        .get("usage")
+        .and_then(parse_pi_usage)
+        .or_else(|| {
+            record
+                .get("message")
+                .and_then(|message| message.get("usage"))
+                .and_then(parse_pi_usage)
+        })
+    {
+        return Some(usage);
+    }
+    let messages = record.get("messages")?.as_array()?;
+    let mut accumulated = None;
+    for message in messages {
+        if pi_record_str(message, "role") != Some("assistant") {
+            continue;
+        }
+        if let Some(usage) = message.get("usage").and_then(parse_pi_usage) {
+            accumulate_pi_usage(&mut accumulated, &usage);
+        }
+    }
+    accumulated
 }
 
 async fn handle_extension_ui_request(handle: &PiSessionHandle, event: &Value) {

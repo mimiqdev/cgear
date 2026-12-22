@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mmq_contracts::permissions::RuntimeMode;
+use mmq_contracts::settings::{McpServerConfig, McpTransport};
 
 pub const PI_MMQ_MCP_EXTENSION_FILENAME: &str = "pi-mmq-mcp-extension.mjs";
 pub const MMQ_MCP_URL_ENV: &str = "MMQ_MCP_URL";
 pub const MMQ_MCP_BEARER_TOKEN_ENV: &str = "MMQ_MCP_BEARER_TOKEN";
+pub const MMQ_EXTRA_MCP_SERVERS_ENV: &str = "MMQ_EXTRA_MCP_SERVERS";
 pub const MMQ_RUNTIME_MODE_ENV: &str = "MMQ_RUNTIME_MODE";
 pub const MMQ_PI_EXTENSION_PATH_ENV: &str = "MMQ_PI_EXTENSION_PATH";
 pub const PI_FILE_CHANGE_TOOLS: &[&str] = &["edit", "write"];
@@ -69,6 +71,32 @@ pub fn runtime_mode_env_value(mode: RuntimeMode) -> &'static str {
         RuntimeMode::AutoAcceptEdits => "auto-accept-edits",
         RuntimeMode::Auto => "auto",
         RuntimeMode::FullAccess => "full-access",
+    }
+}
+
+/// Serializes enabled HTTP custom MCP servers for `MMQ_EXTRA_MCP_SERVERS`.
+pub fn extra_http_mcp_servers_json(servers: &[McpServerConfig]) -> Option<String> {
+    let entries: Vec<serde_json::Value> = servers
+        .iter()
+        .filter(|server| server.enabled)
+        .filter_map(|server| match &server.transport {
+            McpTransport::Http { url, headers } => {
+                if url.trim().is_empty() {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "name": server.name,
+                    "url": url,
+                    "headers": headers,
+                }))
+            }
+            McpTransport::Stdio { .. } => None,
+        })
+        .collect();
+    if entries.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&entries).ok()
     }
 }
 
@@ -137,6 +165,7 @@ pub fn build_pi_rpc_launch(
     // Discard any inherited MCP credentials so they never leak across sessions.
     env.remove(MMQ_MCP_URL_ENV);
     env.remove(MMQ_MCP_BEARER_TOKEN_ENV);
+    env.remove(MMQ_EXTRA_MCP_SERVERS_ENV);
     env.remove(MMQ_PI_EXTENSION_PATH_ENV);
 
     if let Some(ext) = ext_str {
@@ -172,6 +201,7 @@ const URL_ENV = "MMQ_MCP_URL";
 const TOKEN_ENV = "MMQ_MCP_BEARER_TOKEN";
 const RUNTIME_MODE_ENV = "MMQ_RUNTIME_MODE";
 const EXTENSION_PATH_ENV = "MMQ_PI_EXTENSION_PATH";
+const EXTRA_SERVERS_ENV = "MMQ_EXTRA_MCP_SERVERS";
 const PROTOCOL = "2025-06-18";
 
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "tool_search"]);
@@ -199,6 +229,67 @@ function runtimeMode() {
     return value;
   }
   return "approval-required";
+}
+
+function sanitizeName(value, fallback) {
+  const cleaned = String(value ?? "")
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function normalizeHeaders(raw) {
+  const headers = {};
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (
+        entry &&
+        typeof entry === "object" &&
+        typeof entry.name === "string" &&
+        typeof entry.value === "string"
+      ) {
+        headers[entry.name] = entry.value;
+      }
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [key, value] of Object.entries(raw)) {
+      if (typeof value === "string") headers[key] = value;
+    }
+  }
+  return headers;
+}
+
+function parseExtraMcpServers() {
+  const raw = env(EXTRA_SERVERS_ENV);
+  if (!raw) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const servers = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object" || item.enabled === false) continue;
+    const name = typeof item.name === "string" ? item.name : "mcp";
+    let url = typeof item.url === "string" ? item.url : undefined;
+    let headers = item.headers;
+    if (item.transport && typeof item.transport === "object") {
+      if (item.transport.type === "http" && typeof item.transport.url === "string") {
+        url = item.transport.url;
+      }
+      if (headers === undefined) headers = item.transport.headers;
+    }
+    if (!url || url.length === 0) continue;
+    servers.push({
+      name: sanitizeName(name, "mcp"),
+      label: name,
+      url,
+      headers: normalizeHeaders(headers),
+    });
+  }
+  return servers;
 }
 
 function isInside(root, target) {
@@ -297,17 +388,20 @@ function mcpModelContent(result) {
   return content;
 }
 
-function createMcpClient(endpoint, token) {
+function createMcpClient(endpoint, token, customHeaders = {}) {
   let nextId = 1;
   let sessionId;
 
   const headers = () => {
     const next = {
       accept: "application/json, text/event-stream",
-      authorization: token.startsWith("Bearer ") ? token : `Bearer ${token}`,
       "content-type": "application/json",
       "mcp-protocol-version": PROTOCOL,
+      ...customHeaders,
     };
+    if (token) {
+      next.authorization = token.startsWith("Bearer ") ? token : `Bearer ${token}`;
+    }
     if (sessionId) next["mcp-session-id"] = sessionId;
     return next;
   };
@@ -415,24 +509,18 @@ export default async function mmqMcpExtension(pi) {
     }
   });
 
-  const endpoint = env(URL_ENV);
-  const token = env(TOKEN_ENV);
-  if (!endpoint || !token) return;
-
-  const client = createMcpClient(endpoint, token);
-  let started;
-
-  const registerTools = (catalog) => {
-    readOnlyMcpTools.clear();
+  const registerServerTools = (source, catalog) => {
     for (const tool of catalog) {
-      if (!tool?.name || !shouldRegisterTool(tool.name)) continue;
-      const toolName = `mcp__t3-code__${tool.name}`;
+      if (!tool?.name) continue;
+      if (source.filter && !source.filter(tool.name)) continue;
+      const registeredName = source.nameFor(tool.name);
+      if (!registeredName) continue;
       if (tool.annotations?.readOnlyHint === true) {
-        readOnlyMcpTools.add(toolName);
+        readOnlyMcpTools.add(registeredName);
       }
       const schema = tool.inputSchema ?? { type: "object", properties: {} };
       pi.registerTool({
-        name: toolName,
+        name: registeredName,
         label: tool.name,
         description: tool.description ?? tool.name,
         parameters: {
@@ -441,7 +529,7 @@ export default async function mmqMcpExtension(pi) {
           properties: schema.properties ?? {},
         },
         async execute(_toolCallId, params, signal) {
-          const result = await client.callTool(tool.name, params ?? {}, signal);
+          const result = await source.client.callTool(tool.name, params ?? {}, signal);
           const content = mcpModelContent(result);
           const isError = result?.isError === true;
           if (isError && !content.some((p) => p.type === "text" && p.text.length > 0)) {
@@ -449,7 +537,7 @@ export default async function mmqMcpExtension(pi) {
           }
           return {
             content,
-            details: { server: "t3-code", tool: tool.name },
+            details: { server: source.server, tool: tool.name },
             ...(isError ? { isError: true } : {}),
           };
         },
@@ -457,24 +545,49 @@ export default async function mmqMcpExtension(pi) {
     }
   };
 
-  const ensureStarted = () => {
-    if (started) return started;
+  const sources = [];
+  const endpoint = env(URL_ENV);
+  const token = env(TOKEN_ENV);
+  if (endpoint && token) {
+    sources.push({
+      client: createMcpClient(endpoint, token),
+      server: "t3-code",
+      filter: shouldRegisterTool,
+      nameFor: (toolName) => `mcp__t3-code__${toolName}`,
+    });
+  }
+  for (const extra of parseExtraMcpServers()) {
+    const serverKey = extra.name;
+    sources.push({
+      client: createMcpClient(extra.url, undefined, extra.headers),
+      server: extra.label,
+      filter: null,
+      nameFor: (toolName) => `mcp__${serverKey}__${sanitizeName(toolName, "tool")}`,
+    });
+  }
+  if (sources.length === 0) return;
+
+  const ensureSourceStarted = (source) => {
+    if (source.started) return source.started;
     const attempt = (async () => {
       const signal = AbortSignal.timeout(10_000);
-      await client.connect(signal);
-      const catalog = await client.listTools(signal);
-      registerTools(catalog);
+      await source.client.connect(signal);
+      const catalog = await source.client.listTools(signal);
+      registerServerTools(source, catalog);
     })();
-    started = attempt;
+    source.started = attempt;
     attempt.catch(() => {
-      if (started === attempt) started = undefined;
+      if (source.started === attempt) source.started = undefined;
     });
     return attempt;
   };
 
-  await ensureStarted().catch(() => undefined);
+  const ensureStarted = () =>
+    Promise.allSettled(sources.map((source) => ensureSourceStarted(source)));
+
+  await ensureStarted();
   pi.on("session_start", async () => {
-    await ensureStarted().catch(() => undefined);
+    await ensureStarted();
   });
 }
 "#;

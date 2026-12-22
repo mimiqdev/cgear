@@ -10,10 +10,12 @@ use mmq_contracts::adapter::{
     ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
     ProviderTurnMessage,
 };
-use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
+use mmq_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId, ThreadId};
 use mmq_contracts::orchestration::{
-    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, ToolCallStatus,
+    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, TokenUsage,
+    ToolCallStatus,
 };
+use mmq_contracts::settings::{McpServerConfig, McpTransport};
 use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
 use mmq_contracts::provider::{
     ModelSelection, ProviderOptionSelection, ProviderOptionValue, ProviderStatus,
@@ -73,6 +75,10 @@ function logRecord(obj) {
   if (!logPath) return;
   fs.appendFileSync(logPath, JSON.stringify(obj) + "\n");
 }
+logRecord({
+  type: "env",
+  extraMcpServers: process.env.MMQ_EXTRA_MCP_SERVERS ?? null,
+});
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -198,6 +204,27 @@ function handleRecord(msg) {
       send({
         type: "message_update",
         assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "attachments-ok" },
+      });
+      send({ type: "agent_end" });
+      return;
+    }
+
+    if (text === "TOKEN_USAGE") {
+      send({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 5, totalTokens: 155 },
+        },
+      });
+      send({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 0, totalTokens: 15 },
+        },
       });
       send({ type: "agent_end" });
       return;
@@ -359,6 +386,7 @@ async fn probe_status_and_extension_materialization() {
     assert!(content.contains("MMQ_MCP_URL"));
     assert!(content.contains("MMQ_MCP_BEARER_TOKEN"));
     assert!(content.contains("MMQ_RUNTIME_MODE"));
+    assert!(content.contains("MMQ_EXTRA_MCP_SERVERS"));
     assert!(content.contains("pi.registerTool"));
 
     let mcp = PiMcpConfig {
@@ -631,6 +659,160 @@ async fn adapter_passes_attachments_to_prompt_payload() {
             { "type": "image", "data": "AQID", "mimeType": "image/png" },
             { "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" },
         ]))
+    );
+
+    adapter.close_session(&session_id).await.expect("close session");
+}
+
+#[tokio::test]
+async fn adapter_injects_extra_mcp_env_and_emits_token_usage() {
+    let dir = TempDir::new("mmq-pi-extra-mcp-usage");
+    let fake_pi = write_fake_pi_script(dir.path());
+    let log_path = dir.path().join("events.log");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_PI_LOG".to_owned(),
+        log_path.to_string_lossy().into_owned(),
+    );
+    let adapter = PiProviderAdapter::new(
+        PiAdapterConfig::new(ProviderInstanceId::new("pi-test"))
+            .with_binary_path(fake_pi.to_str().unwrap())
+            .with_extension_cache_dir(dir.path().join("ext"))
+            .with_env(env),
+    );
+    let now = IsoDateTime::now();
+    let extra_mcp_servers = vec![
+        McpServerConfig {
+            id: "http".to_owned(),
+            name: "custom-http".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:6789/mcp".to_owned(),
+                headers: BTreeMap::from([("X-Key".to_owned(), "val-1".to_owned())]),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "stdio".to_owned(),
+            name: "custom-stdio".to_owned(),
+            transport: McpTransport::Stdio {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), "pkg".to_owned()],
+                env: BTreeMap::new(),
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        McpServerConfig {
+            id: "disabled".to_owned(),
+            name: "disabled-http".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:1/disabled".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            enabled: false,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ];
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::new("sess-extra-mcp");
+    let thread_id = ThreadId::new("thread-extra-mcp");
+    let run_id = RunId::new("run-extra-mcp");
+
+    adapter
+        .open_or_resume_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-test"),
+                    model: "default".to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: Some(dir.path().to_string_lossy().into_owned()),
+                    max_runtime_mode: None,
+                    env: BTreeMap::new(),
+                },
+                native_thread_id: None,
+                extra_mcp_servers,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    let log = fs::read_to_string(&log_path).expect("read event log");
+    let env_record = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record.get("type") == Some(&json!("env")))
+        .next_back()
+        .expect("env log record");
+    let raw_extra = env_record
+        .get("extraMcpServers")
+        .and_then(|value| value.as_str())
+        .expect("expected MMQ_EXTRA_MCP_SERVERS env");
+    let parsed_extra: serde_json::Value = serde_json::from_str(raw_extra).expect("valid JSON env");
+    assert_eq!(
+        parsed_extra,
+        json!([{
+            "name": "custom-http",
+            "url": "http://127.0.0.1:6789/mcp",
+            "headers": { "X-Key": "val-1" },
+        }])
+    );
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id,
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi-test"),
+                model: "default".to_owned(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                cwd: None,
+                max_runtime_mode: None,
+                env: BTreeMap::new(),
+            },
+            message: ProviderTurnMessage {
+                text: "TOKEN_USAGE".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("start turn");
+
+    let usage = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TurnSettled { usage, .. } => break usage,
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        usage,
+        Some(TokenUsage {
+            input_tokens: 110,
+            output_tokens: 22,
+            cache_read_tokens: 33,
+            cache_write_tokens: 5,
+            total_tokens: 170,
+        })
     );
 
     adapter.close_session(&session_id).await.expect("close session");

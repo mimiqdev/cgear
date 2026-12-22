@@ -13,8 +13,8 @@ use mmq_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
 use mmq_contracts::orchestration::{
-    ApprovalDecision, ChatAttachment, RuntimeRequestKind, ToolCallStatus, UserInputOption,
-    UserInputQuestion,
+    ApprovalDecision, ChatAttachment, RuntimeRequestKind, TokenUsage, ToolCallStatus,
+    UserInputOption, UserInputQuestion,
 };
 use mmq_contracts::permissions::RuntimeMode;
 use mmq_contracts::provider::{
@@ -31,7 +31,7 @@ use crate::models::{
 };
 use crate::rpc::{
     CodexRpcConnection, CodexRpcIncoming, CodexRpcSpawnOptions, DEFAULT_INITIALIZE_TIMEOUT,
-    DEFAULT_REQUEST_TIMEOUT, build_mcp_config_args,
+    DEFAULT_REQUEST_TIMEOUT, build_extra_mcp_config_args, build_mcp_config_args,
 };
 use crate::status::probe_status;
 
@@ -193,6 +193,7 @@ struct ActiveTurnState {
     item_ids: HashMap<String, TurnItemId>,
     delta_items: HashSet<String>,
     open_tools: HashMap<String, OpenToolCall>,
+    usage: Option<TokenUsage>,
 }
 
 impl ActiveTurnState {
@@ -207,6 +208,7 @@ impl ActiveTurnState {
             item_ids: HashMap::new(),
             delta_items: HashSet::new(),
             open_tools: HashMap::new(),
+            usage: None,
         }
     }
 
@@ -305,7 +307,7 @@ impl CodexSessionHandle {
                     } else {
                         None
                     },
-                    usage: None,
+                    usage: turn.usage.take(),
                     completed_at: now,
                 });
             }
@@ -499,6 +501,7 @@ impl ProviderAdapter for CodexProviderAdapter {
         let mut args = vec!["app-server".to_owned()];
         args.extend(self.config.extra_args.iter().cloned());
         args.extend(build_mcp_config_args(&merged_env));
+        args.extend(build_extra_mcp_config_args(&input.extra_mcp_servers));
 
         let mut opts = CodexRpcSpawnOptions::new(&self.config.binary_path, args);
         opts.cwd = input.runtime_policy.cwd.as_deref().map(PathBuf::from);
@@ -1146,6 +1149,14 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
                 }
             }
         }
+        "thread/tokenUsage/updated" => {
+            if let Some(usage) = extract_codex_notification_usage(method, params) {
+                let mut st = handle.state.lock().await;
+                if let Some(turn) = st.active_turn.as_mut() {
+                    turn.usage = Some(usage);
+                }
+            }
+        }
         "error" => {
             let will_retry = params
                 .get("willRetry")
@@ -1172,6 +1183,12 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
             }
         }
         "turn/completed" => {
+            if let Some(usage) = extract_codex_notification_usage(method, params) {
+                let mut st = handle.state.lock().await;
+                if let Some(turn) = st.active_turn.as_mut() {
+                    turn.usage = Some(usage);
+                }
+            }
             let turn_obj = params.get("turn");
             let native_turn_id = turn_obj
                 .and_then(|t| t.get("id"))
@@ -1441,6 +1458,114 @@ fn extract_reasoning_text(item: &Value) -> Option<String> {
         None
     } else {
         Some(joined)
+    }
+}
+
+fn codex_usage_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|v| *v >= 0.0).map(|v| v as u64))
+}
+
+fn parse_codex_usage_object(value: &Value) -> Option<TokenUsage> {
+    let obj = value.as_object()?;
+    let read = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|key| obj.get(*key).and_then(codex_usage_u64))
+    };
+    let input = read(&["inputTokens", "input_tokens", "input"]);
+    let output = read(&["outputTokens", "output_tokens", "output"]);
+    let cache_read = read(&[
+        "cachedInputTokens",
+        "cached_input_tokens",
+        "cacheReadInputTokens",
+        "cacheReadTokens",
+        "cache_read_tokens",
+        "cache_read",
+    ]);
+    let cache_write = read(&[
+        "cacheWriteInputTokens",
+        "cacheCreationInputTokens",
+        "cacheWriteTokens",
+        "cache_write_tokens",
+        "cache_write",
+    ]);
+    let total = read(&["totalTokens", "total_tokens", "total"]);
+    if input.is_none()
+        && output.is_none()
+        && cache_read.is_none()
+        && cache_write.is_none()
+        && total.is_none()
+    {
+        return None;
+    }
+    let input_tokens = input.unwrap_or(0);
+    let output_tokens = output.unwrap_or(0);
+    let cache_read_tokens = cache_read.unwrap_or(0);
+    let cache_write_tokens = cache_write.unwrap_or(0);
+    let total_tokens = total
+        .unwrap_or(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens);
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        total_tokens,
+    })
+}
+
+fn extract_codex_notification_usage(method: &str, params: &Value) -> Option<TokenUsage> {
+    match method {
+        "thread/tokenUsage/updated" => {
+            if let Some(root) = params
+                .get("tokenUsage")
+                .or_else(|| params.get("token_usage"))
+            {
+                let preferred = root
+                    .get("last")
+                    .or_else(|| root.get("lastTokenUsage"))
+                    .or_else(|| root.get("last_token_usage"));
+                if let Some(usage) = preferred.and_then(parse_codex_usage_object) {
+                    return Some(usage);
+                }
+                let cumulative = root
+                    .get("total")
+                    .or_else(|| root.get("totalTokenUsage"))
+                    .or_else(|| root.get("total_token_usage"));
+                if let Some(usage) = cumulative.and_then(parse_codex_usage_object) {
+                    return Some(usage);
+                }
+                if let Some(usage) = parse_codex_usage_object(root) {
+                    return Some(usage);
+                }
+            }
+            params
+                .get("usage")
+                .and_then(parse_codex_usage_object)
+                .or_else(|| {
+                    params
+                        .get("lastTokenUsage")
+                        .or_else(|| params.get("last_token_usage"))
+                        .and_then(parse_codex_usage_object)
+                })
+                .or_else(|| {
+                    params
+                        .get("totalTokenUsage")
+                        .or_else(|| params.get("total_token_usage"))
+                        .and_then(parse_codex_usage_object)
+                })
+                .or_else(|| parse_codex_usage_object(params))
+        }
+        "turn/completed" => params
+            .get("usage")
+            .and_then(parse_codex_usage_object)
+            .or_else(|| {
+                params
+                    .get("turn")
+                    .and_then(|turn| turn.get("usage"))
+                    .and_then(parse_codex_usage_object)
+            }),
+        _ => None,
     }
 }
 
