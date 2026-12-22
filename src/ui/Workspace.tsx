@@ -1,4 +1,4 @@
-import { computed, effect, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View, windowSize } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
 import type { ClientRegistry } from "../runtime";
@@ -6,8 +6,10 @@ import { clientRegistry } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
 import { ChatComposer } from "./ChatComposer";
 import { ChatHeader } from "./ChatHeader";
+import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError } from "./logic";
 import { PairingDialog } from "./PairingDialog";
+import { RightPanel } from "./RightPanel";
 import { Sidebar } from "./Sidebar";
 import { Timeline } from "./Timeline";
 import { UiBadge, UiButton } from "./primitives";
@@ -16,11 +18,23 @@ export interface WorkspaceProps {
   registry?: ClientRegistry;
 }
 
+const INSPECTOR_NARROW_BREAKPOINT = 1000;
+
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
   const sidebarWidth = signal(280);
+  const inspectorWidth = signal(380);
+  const inspectorOpen = signal(windowSize().width >= INSPECTOR_NARROW_BREAKPOINT);
   const pairingOpen = signal(false);
+  const handoffOpen = signal(false);
   const initError = signal<string | null>(null);
+
+  let lastNarrow = windowSize().width < INSPECTOR_NARROW_BREAKPOINT;
+  effect(() => {
+    const narrow = windowSize().width < INSPECTOR_NARROW_BREAKPOINT;
+    if (narrow && !lastNarrow) inspectorOpen.set(false);
+    lastNarrow = narrow;
+  });
 
   const environments = computed(() => registry.environments());
   const activeStore = computed(() => registry.activeStore());
@@ -101,7 +115,12 @@ export function Workspace(props: WorkspaceProps) {
 
         <ResizablePanel class="h-full min-w-0">
           <View class="h-full flex-1 flex-col min-w-0 bg-background">
-            <ChatHeader registry={registry} />
+            <ChatHeader
+              registry={registry}
+              inspectorOpen={inspectorOpen()}
+              onToggleInspector={() => inspectorOpen.update((open) => !open)}
+              onOpenHandoff={() => handoffOpen.set(true)}
+            />
 
             <If when={!registry.initialized()}>
               <View class="flex-1 items-center justify-center p-8">
@@ -123,12 +142,31 @@ export function Workspace(props: WorkspaceProps) {
             </If>
           </View>
         </ResizablePanel>
+
+        <ResizablePanel
+          size={inspectorWidth()}
+          minSize={300}
+          maxSize={640}
+          fixed
+          visible={inspectorOpen()}
+          onResize={({ size }) => inspectorWidth.set(size)}
+          class="h-full"
+        >
+          <If when={inspectorOpen()}>
+            <RightPanel registry={registry} onClose={() => inspectorOpen.set(false)} />
+          </If>
+        </ResizablePanel>
       </ResizablePanelGroup>
 
       <PairingDialog
         registry={registry}
         open={pairingOpen()}
         onOpenChange={(open) => pairingOpen.set(open)}
+      />
+      <HandoffDialog
+        registry={registry}
+        open={handoffOpen()}
+        onOpenChange={(open) => handoffOpen.set(open)}
       />
     </View>
   );

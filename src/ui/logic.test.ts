@@ -4,17 +4,28 @@ import type { ProviderModelInfo, ThreadShell } from "../contracts";
 import type { SavedEnvironment } from "../runtime";
 import { RpcHttpError } from "../runtime";
 import {
+  MAX_HANDOFF_BUNDLE_BYTES,
   buildThreadTreeRows,
+  checkpointStatusMeta,
+  classifyDiffLines,
   decodeModelValue,
   describeError,
   describePairingError,
   effectiveRuntimeModeCeiling,
   encodeModelValue,
+  formatBytes,
   formatPayload,
+  handoffModeLabel,
+  handoffStatusMeta,
   isQuestionRequest,
   modelSelectItems,
   runtimeModeAllowed,
+  shortCommit,
+  stripAnsi,
   thinkingLevelsForModel,
+  vcsChangeStatusLabel,
+  vcsChangeStatusTone,
+  vcsEntryRows,
   withThinkingLevel,
   defaultThinkingForModel,
   currentThinkingLevel,
@@ -191,4 +202,54 @@ test("question request detection covers user-input and structured questions", ()
       resolvedAt: null,
     }),
   ).toBe(false);
+});
+
+test("Phase 2/3 helpers format VCS, diff, checkpoints, bundles, and handoffs", () => {
+  expect(formatBytes(512)).toBe("512 B");
+  expect(formatBytes(1536)).toBe("1.5 KiB");
+  expect(formatBytes(MAX_HANDOFF_BUNDLE_BYTES)).toBe("50 MiB");
+  expect(shortCommit("abcdef1234567890")).toBe("abcdef12");
+  expect(shortCommit(undefined)).toBe("—");
+
+  expect(vcsChangeStatusLabel("modified")).toBe("Modified");
+  expect(vcsChangeStatusTone("conflicted")).toBe("danger");
+  expect(checkpointStatusMeta("captured")).toEqual({ label: "Captured", tone: "success" });
+  expect(checkpointStatusMeta("pending")).toEqual({ label: "Pending", tone: "warning" });
+  expect(handoffStatusMeta("released")).toEqual({ label: "Released", tone: "warning" });
+  expect(handoffModeLabel("conversation-only")).toBe("Conversation only");
+
+  const rows = vcsEntryRows({
+    rootPath: "/tmp/p",
+    branch: "main",
+    headCommit: "abcdef",
+    ahead: 1,
+    behind: 2,
+    entries: [
+      { path: "a.ts", staged: true, unstaged: true, status: "modified" },
+      { path: "b.ts", staged: false, unstaged: true, status: "untracked" },
+      { path: "c.ts", staged: true, unstaged: false, status: "added" },
+    ],
+  });
+  expect(rows.map((row) => [row.key, row.staged])).toEqual([
+    ["unstaged:a.ts", false],
+    ["staged:a.ts", true],
+    ["unstaged:b.ts", false],
+    ["staged:c.ts", true],
+  ]);
+
+  const lines = classifyDiffLines(
+    "diff --git a/a.ts b/a.ts\nindex 1..2\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n same\n",
+  );
+  expect(lines.map((line) => line.kind)).toEqual([
+    "meta",
+    "meta",
+    "meta",
+    "meta",
+    "hunk",
+    "del",
+    "add",
+    "context",
+  ]);
+
+  expect(stripAnsi("\u001b[31mred\u001b[0m normal")).toBe("red normal");
 });

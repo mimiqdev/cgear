@@ -2,7 +2,7 @@ import type { Accessor } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
-import type { ProjectId, ProjectShell, ThreadId } from "../contracts";
+import type { ProjectId, ProjectShell, ThreadId, WorkspaceMode } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import {
   buildThreadTreeRows,
@@ -30,6 +30,7 @@ export interface SidebarProps {
 export function Sidebar(props: SidebarProps) {
   const searchQuery = signal("");
   const showArchived = signal(false);
+  const workspaceMode = signal<WorkspaceMode>("shared");
   const addProjectOpen = signal(false);
   const sidebarError = signal<string | null>(null);
   const pendingThreadSelection = signal<ThreadId | null>(null);
@@ -85,6 +86,7 @@ export function Sidebar(props: SidebarProps) {
         interactionMode: "default",
         createdBy: "user",
         creationSource: "client",
+        workspaceMode: workspaceMode(),
       });
       props.registry.selectProject(projectId);
       pendingThreadSelection.set(threadId);
@@ -149,6 +151,27 @@ export function Sidebar(props: SidebarProps) {
             label={addProjectOpen() ? "Cancel" : "Add project"}
             onPress={() => addProjectOpen.update((open) => !open)}
             testID="toggle-add-project"
+          />
+        </View>
+        <View class="flex-row flex-wrap items-center gap-1.5">
+          <Text class="text-xs text-muted-foreground">New thread:</Text>
+          <UiButton
+            size="xs"
+            variant={workspaceMode() === "shared" ? "primary" : "secondary"}
+            selected={workspaceMode() === "shared"}
+            label="Shared"
+            accessibilityLabel="Create new threads in the shared workspace"
+            onPress={() => workspaceMode.set("shared")}
+            testID="new-thread-mode-shared"
+          />
+          <UiButton
+            size="xs"
+            variant={workspaceMode() === "worktree" ? "primary" : "secondary"}
+            selected={workspaceMode() === "worktree"}
+            label="Worktree"
+            accessibilityLabel="Create new threads in a Git worktree"
+            onPress={() => workspaceMode.set("worktree")}
+            testID="new-thread-mode-worktree"
           />
         </View>
       </View>
@@ -287,6 +310,9 @@ function ThreadRow(props: ThreadRowProps) {
   const active = computed(() => props.registry.activeThreadId() === thread().id);
   const archived = computed(() => thread().archivedAt !== null);
   const status = computed(() => threadStatusMeta(thread().status));
+  const branch = computed(() => thread().workspace?.branch ?? null);
+  const linkOrigin = computed(() => thread().linkOrigin ?? null);
+  const handoff = computed(() => thread().handoff ?? null);
 
   const openThread = () => {
     props.registry.selectThread(thread().id);
@@ -348,6 +374,40 @@ function ThreadRow(props: ThreadRowProps) {
             </View>
             <View class="flex-row flex-wrap items-center gap-1.5">
               <UiBadge label={status().label} tone={status().tone} />
+              <If when={branch()}>
+                {(branchName) => (
+                  <UiBadge
+                    label={branchName()}
+                    tone="neutral"
+                    testID={`thread-branch-${thread().id}`}
+                  />
+                )}
+              </If>
+              <If when={linkOrigin()}>
+                {(origin) => (
+                  <UiBadge
+                    label={origin().fenced ? "Linked · fenced" : "Linked"}
+                    tone={origin().fenced ? "warning" : "info"}
+                    testID={`thread-link-${thread().id}`}
+                  />
+                )}
+              </If>
+              <If when={handoff()}>
+                {(record) => (
+                  <UiBadge
+                    label="Handoff"
+                    tone={
+                      record().status === "failed"
+                        ? "danger"
+                        : record().status === "released" ||
+                            record().status === "adopted"
+                          ? "success"
+                          : "warning"
+                    }
+                    testID={`thread-handoff-${thread().id}`}
+                  />
+                )}
+              </If>
               <If when={thread().pendingRequestCount > 0}>
                 <Text class="text-xs text-amber-700 dark:text-amber-300">
                   {`${thread().pendingRequestCount} pending`}

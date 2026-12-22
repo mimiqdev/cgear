@@ -1,6 +1,9 @@
 import {
   RUNTIME_MODE_RANK,
   narrowRuntimeMode,
+  type CheckpointStatus,
+  type GitChangeStatus,
+  type GitStatusSnapshot,
   type ModelSelection,
   type ProviderInstanceId,
   type ProviderModelInfo,
@@ -8,6 +11,8 @@ import {
   type RuntimeRequest,
   type RuntimeRequestKind,
   type RequestStatus,
+  type ThreadHandoffMode,
+  type ThreadHandoffStatus,
   type ThreadShell,
   type ThreadStatus,
   type ToolCallStatus,
@@ -555,4 +560,182 @@ export function environmentById(
 ): SavedEnvironment | null {
   if (environmentId === null) return null;
   return environments.find((entry) => entry.environmentId === environmentId) ?? null;
+}
+
+// --- Phase 2 & Phase 3 UI helpers ------------------------------------------
+
+export const MAX_HANDOFF_BUNDLE_BYTES = 50 * 1024 * 1024;
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return `${bytes} B`;
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unitIndex = -1;
+  do {
+    value /= 1024;
+    unitIndex += 1;
+  } while (value >= 1024 && unitIndex < units.length - 1);
+  const rounded = Number(value.toFixed(1));
+  return `${rounded} ${units[unitIndex]}`;
+}
+
+export function shortCommit(sha: string | null | undefined): string {
+  if (sha === undefined || sha === null || sha === "") return "—";
+  return sha.slice(0, 8);
+}
+
+export function vcsChangeStatusLabel(status: GitChangeStatus): string {
+  switch (status) {
+    case "added":
+      return "Added";
+    case "modified":
+      return "Modified";
+    case "deleted":
+      return "Deleted";
+    case "renamed":
+      return "Renamed";
+    case "untracked":
+      return "Untracked";
+    case "conflicted":
+      return "Conflicted";
+  }
+}
+
+export function vcsChangeStatusTone(status: GitChangeStatus): Tone {
+  switch (status) {
+    case "added":
+    case "untracked":
+      return "success";
+    case "modified":
+    case "renamed":
+      return "info";
+    case "deleted":
+    case "conflicted":
+      return "danger";
+  }
+}
+
+export interface VcsEntryRow {
+  readonly key: string;
+  readonly path: string;
+  readonly status: GitChangeStatus;
+  readonly staged: boolean;
+  readonly oldPath?: string;
+}
+
+/** Splits a VCS status snapshot into staged/unstaged rows (a file may appear in both). */
+export function vcsEntryRows(
+  snapshot: GitStatusSnapshot | null,
+): VcsEntryRow[] {
+  if (snapshot === null) return [];
+  const rows: VcsEntryRow[] = [];
+  for (const entry of snapshot.entries) {
+    if (entry.unstaged) {
+      const row: VcsEntryRow = {
+        key: `unstaged:${entry.path}`,
+        path: entry.path,
+        status: entry.status,
+        staged: false,
+      };
+      if (entry.oldPath !== undefined) rows.push({ ...row, oldPath: entry.oldPath });
+      else rows.push(row);
+    }
+    if (entry.staged) {
+      const row: VcsEntryRow = {
+        key: `staged:${entry.path}`,
+        path: entry.path,
+        status: entry.status,
+        staged: true,
+      };
+      if (entry.oldPath !== undefined) rows.push({ ...row, oldPath: entry.oldPath });
+      else rows.push(row);
+    }
+  }
+  return rows;
+}
+
+export interface DiffDisplayLine {
+  readonly text: string;
+  readonly kind: "add" | "del" | "hunk" | "meta" | "context";
+}
+
+const DIFF_META_PREFIXES = [
+  "diff --git ",
+  "index ",
+  "new file mode ",
+  "deleted file mode ",
+  "old mode ",
+  "new mode ",
+  "similarity index ",
+  "dissimilarity index ",
+  "rename from ",
+  "rename to ",
+  "copy from ",
+  "copy to ",
+  "Binary files ",
+  "GIT binary patch",
+  "\\ No newline at end of file",
+];
+
+export function classifyDiffLines(patch: string): DiffDisplayLine[] {
+  if (patch === "") return [];
+  const lines = patch.replace(/\r\n/g, "\n").split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  const result: DiffDisplayLine[] = [];
+  for (const text of lines) {
+    let kind: DiffDisplayLine["kind"] = "context";
+    if (text.startsWith("+++") || text.startsWith("---")) {
+      kind = "meta";
+    } else if (DIFF_META_PREFIXES.some((prefix) => text.startsWith(prefix))) {
+      kind = "meta";
+    } else if (text.startsWith("@@")) {
+      kind = "hunk";
+    } else if (text.startsWith("+")) {
+      kind = "add";
+    } else if (text.startsWith("-")) {
+      kind = "del";
+    }
+    result.push({ text, kind });
+  }
+  return result;
+}
+
+export function checkpointStatusMeta(status: CheckpointStatus): StatusMeta {
+  switch (status) {
+    case "captured":
+      return { label: "Captured", tone: "success" };
+    case "pending":
+      return { label: "Pending", tone: "warning" };
+    case "failed":
+      return { label: "Failed", tone: "danger" };
+  }
+}
+
+export function handoffStatusMeta(status: ThreadHandoffStatus): StatusMeta {
+  switch (status) {
+    case "offered":
+      return { label: "Offered", tone: "warning" };
+    case "transferring":
+      return { label: "Transferring", tone: "info" };
+    case "released":
+      return { label: "Released", tone: "warning" };
+    case "adopted":
+      return { label: "Adopted", tone: "success" };
+    case "cancelled":
+      return { label: "Cancelled", tone: "neutral" };
+    case "failed":
+      return { label: "Failed", tone: "danger" };
+  }
+}
+
+export function handoffModeLabel(mode: ThreadHandoffMode): string {
+  return mode === "conversation-only" ? "Conversation only" : "With workspace";
+}
+
+export function stripAnsi(text: string): string {
+  // Covers CSI sequences (colors, cursor movement) and OSC title sequences.
+  return text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
 }

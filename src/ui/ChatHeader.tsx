@@ -17,6 +17,9 @@ import { UiBadge, UiButton } from "./primitives";
 
 export interface ChatHeaderProps {
   registry: ClientRegistry;
+  inspectorOpen?: boolean;
+  onToggleInspector?: () => void;
+  onOpenHandoff?: () => void;
 }
 
 export function ChatHeader(props: ChatHeaderProps) {
@@ -70,6 +73,9 @@ export function ChatHeader(props: ChatHeaderProps) {
     const thread = activeThread();
     return thread === null ? null : threadStatusMeta(thread.status);
   });
+  const branch = computed(() => activeThread()?.workspace?.branch ?? null);
+  const linkOrigin = computed(() => activeThread()?.linkOrigin ?? null);
+  const handoff = computed(() => activeThread()?.handoff ?? null);
   const modelSummary = computed(() => {
     const thread = activeThread();
     if (thread === null) return "";
@@ -122,6 +128,35 @@ export function ChatHeader(props: ChatHeaderProps) {
             <If when={status() !== null}>
               <UiBadge label={status()?.label ?? ""} tone={status()?.tone} />
             </If>
+            <If when={branch()}>
+              {(branchName) => (
+                <UiBadge label={branchName()} tone="neutral" testID="header-branch" />
+              )}
+            </If>
+            <If when={linkOrigin()}>
+              {(origin) => (
+                <UiBadge
+                  label={origin().fenced ? "Linked · fenced" : "Linked"}
+                  tone={origin().fenced ? "warning" : "info"}
+                  testID="header-link-origin"
+                />
+              )}
+            </If>
+            <If when={handoff()}>
+              {(record) => (
+                <UiBadge
+                  label="Handoff"
+                  tone={
+                    record().status === "failed"
+                      ? "danger"
+                      : record().status === "released" || record().status === "adopted"
+                        ? "success"
+                        : "warning"
+                  }
+                  testID="header-handoff"
+                />
+              )}
+            </If>
             <If when={(activeThread()?.archivedAt ?? null) !== null}>
               <UiBadge label="Archived" tone="neutral" />
             </If>
@@ -140,6 +175,15 @@ export function ChatHeader(props: ChatHeaderProps) {
               <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
             </If>
           </View>
+          <UiButton
+            size="sm"
+            variant={props.inspectorOpen === true ? "primary" : "secondary"}
+            selected={props.inspectorOpen === true}
+            label={props.inspectorOpen === true ? "Hide inspector" : "Inspector"}
+            accessibilityLabel="Toggle inspector panel"
+            onPress={() => props.onToggleInspector?.()}
+            testID="toggle-inspector"
+          />
         </View>
 
         <If when={activeThread() !== null}>
@@ -164,7 +208,26 @@ export function ChatHeader(props: ChatHeaderProps) {
                 activeThread()?.runtimeMode ?? "approval-required",
               )}`}
             </Text>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="Handoff"
+              accessibilityLabel="Open thread handoff dialog"
+              onPress={() => props.onOpenHandoff?.()}
+              testID="open-handoff"
+            />
           </View>
+          <If when={handoff()?.status === "released"}>
+            <View
+              testID="header-readonly-banner"
+              class="flex-row items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
+            >
+              <UiBadge label="Read-only" tone="warning" />
+              <Text class="flex-1 text-xs text-amber-800 dark:text-amber-200">
+                {`This thread was released to ${handoff()?.targetEnvironmentId ?? "another host"} and is read-only on this host.`}
+              </Text>
+            </View>
+          </If>
         </If>
       </View>
     </View>

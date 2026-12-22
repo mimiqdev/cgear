@@ -1,15 +1,23 @@
 import type { Accessor } from "nsh";
-import { computed, platform, Scroll, signal, Text, View } from "nsh";
-import { Dialog, Switch } from "nsh/base";
+import { computed, effect, platform, Scroll, signal, Text, View } from "nsh";
+import { Dialog, Select, Switch, Tab, Tabs } from "nsh/base";
 
+import type { PeerLinkRecord, RuntimeMode } from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import {
+  RUNTIME_MODES,
   connectionMeta,
   describeError,
   describePairingError,
   formatHostPort,
+  runtimeModeLabel,
 } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner, UiField } from "./primitives";
+import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField } from "./primitives";
+
+const PEER_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
+  value: mode,
+  title: runtimeModeLabel(mode),
+}));
 
 export interface PairingDialogProps {
   registry: ClientRegistry;
@@ -25,8 +33,112 @@ export function PairingDialog(props: PairingDialogProps) {
   const deviceLabel = signal(`mmq-studio (${platform.os})`);
   const busy = signal(false);
   const error = signal<string | null>(null);
+  const section = signal<"pair" | "peer-links">("pair");
 
   const environments = computed(() => props.registry.environments());
+  const activeEnvironment = computed(() => {
+    const id = props.registry.activeEnvironmentId();
+    if (id === null) return null;
+    return environments().find((entry) => entry.environmentId === id) ?? null;
+  });
+  const activeStore = computed(() => props.registry.activeStore());
+  const peerLinks = computed(() => activeStore()?.peerLinks() ?? []);
+
+  const peerHost = signal("127.0.0.1");
+  const peerPort = signal("7319");
+  const peerUseTls = signal(false);
+  const peerCode = signal("");
+  const peerLabel = signal("");
+  const peerMode = signal<RuntimeMode>("approval-required");
+  const peerBusy = signal(false);
+  const peerError = signal<string | null>(null);
+  const peerSuccess = signal<string | null>(null);
+  const peerLinksError = signal<string | null>(null);
+  const peerLinksLoading = signal(false);
+  const revokingId = signal<string | null>(null);
+  let peerLinksGeneration = 0;
+
+  const loadPeerLinks = async (env: string) => {
+    const mine = ++peerLinksGeneration;
+    peerLinksLoading.set(true);
+    peerLinksError.set(null);
+    try {
+      await props.registry.refreshPeerLinks(env);
+    } catch (fetchError) {
+      if (mine !== peerLinksGeneration) return;
+      peerLinksError.set(describeError(fetchError));
+    } finally {
+      if (mine === peerLinksGeneration) peerLinksLoading.set(false);
+    }
+  };
+
+  effect(() => {
+    if (!props.open || section() !== "peer-links") return;
+    const env = props.registry.activeEnvironmentId();
+    if (env === null) return;
+    void loadPeerLinks(env);
+  });
+
+  const pairPeer = async () => {
+    if (peerBusy()) return;
+    const env = props.registry.activeEnvironmentId();
+    if (env === null) {
+      peerError.set("Select an active environment first.");
+      return;
+    }
+    const hostValue = peerHost().trim();
+    const portValue = Number(peerPort().trim());
+    const codeValue = peerCode().trim();
+    if (hostValue === "") {
+      peerError.set("Peer host is required.");
+      return;
+    }
+    if (!Number.isInteger(portValue) || portValue < 1 || portValue > 65535) {
+      peerError.set("Peer port must be an integer between 1 and 65535.");
+      return;
+    }
+    if (codeValue === "") {
+      peerError.set("Peer pairing code is required.");
+      return;
+    }
+    const labelValue = peerLabel().trim();
+    peerBusy.set(true);
+    peerError.set(null);
+    peerSuccess.set(null);
+    try {
+      const record = await props.registry.pairPeerLink(env, {
+        host: hostValue,
+        port: portValue,
+        code: codeValue,
+        maxRuntimeMode: peerMode(),
+        ...(peerUseTls() ? { useTls: true } : {}),
+        ...(labelValue !== "" ? { label: labelValue } : {}),
+      });
+      peerCode.set("");
+      peerLabel.set("");
+      peerSuccess.set(`Paired with ${record.peerName}.`);
+    } catch (pairError) {
+      peerError.set(describeError(pairError));
+    } finally {
+      peerBusy.set(false);
+    }
+  };
+
+  const revokePeerLink = async (link: PeerLinkRecord) => {
+    const env = props.registry.activeEnvironmentId();
+    if (env === null || revokingId() !== null) return;
+    revokingId.set(link.id);
+    peerError.set(null);
+    peerSuccess.set(null);
+    try {
+      await props.registry.revokePeerLink(env, link.id);
+      peerSuccess.set(`Revoked ${link.peerName}.`);
+    } catch (revokeError) {
+      peerError.set(describeError(revokeError));
+    } finally {
+      revokingId.set(null);
+    }
+  };
 
   const useLoopback = () => {
     host.set("127.0.0.1");
@@ -88,6 +200,32 @@ export function PairingDialog(props: PairingDialogProps) {
           />
         </View>
 
+        <Tabs
+          orientation="horizontal"
+          class="flex-row items-center gap-1 border-b border-border pb-1"
+          accessibilityLabel="Pairing sections"
+        >
+          <Tab
+            selected={section() === "pair"}
+            onPress={() => section.set("pair")}
+            testID="pairing-tab-pair"
+            class="rounded-md px-2.5 py-1 hover:bg-accent"
+            classList={{ "bg-primary/10": section() === "pair" }}
+          >
+            <Text class="text-xs font-medium text-foreground">Pair server</Text>
+          </Tab>
+          <Tab
+            selected={section() === "peer-links"}
+            onPress={() => section.set("peer-links")}
+            testID="pairing-tab-peer-links"
+            class="rounded-md px-2.5 py-1 hover:bg-accent"
+            classList={{ "bg-primary/10": section() === "peer-links" }}
+          >
+            <Text class="text-xs font-medium text-foreground">Peer links</Text>
+          </Tab>
+        </Tabs>
+
+        <If when={section() === "pair"}>
         <View class="flex-row flex-wrap items-center gap-2">
           <UiButton
             variant="secondary"
@@ -203,6 +341,177 @@ export function PairingDialog(props: PairingDialogProps) {
             </Text>
           </If>
         </View>
+        </If>
+
+        <If when={section() === "peer-links"}>
+          <View class="gap-3">
+            <View class="flex-row items-center gap-2">
+              <View class="flex-1 min-w-0 gap-0.5">
+                <Text class="text-sm font-medium text-foreground">Peer links</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {activeEnvironment() !== null
+                    ? `Pair another mmq-server with ${activeEnvironment()?.displayName ?? ""}`
+                    : "Select or pair an environment first."}
+                </Text>
+              </View>
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label={peerLinksLoading() ? "Refreshing…" : "Refresh"}
+                disabled={peerLinksLoading()}
+                onPress={() => {
+                  const env = props.registry.activeEnvironmentId();
+                  if (env !== null) void loadPeerLinks(env);
+                }}
+                testID="peer-links-refresh"
+              />
+            </View>
+
+            <UiErrorBanner message={peerLinksError()} />
+            <UiErrorBanner message={peerError()} />
+            <UiErrorBanner message={peerSuccess()} tone="success" />
+
+            <View class="gap-1.5">
+              <Text class="text-xs font-medium text-muted-foreground">
+                {`Linked servers (${peerLinks().length})`}
+              </Text>
+              <If when={peerLinks().length === 0}>
+                <Text class="text-xs text-muted-foreground">
+                  No peer links yet. Pair another server below.
+                </Text>
+              </If>
+              <If when={peerLinks().length > 0}>
+                <Scroll style={{ maxHeight: 170 }} contentClass="gap-1.5 pr-1">
+                  <Each of={peerLinks()} key={(link) => link.id}>
+                    {(link) => (
+                      <View class="flex-row items-center gap-2 rounded-md border border-border bg-background p-2">
+                        <View class="flex-1 min-w-0 gap-0.5">
+                          <View class="flex-row items-center gap-1.5">
+                            <Text class="text-xs font-medium text-foreground truncate">
+                              {link().peerName}
+                            </Text>
+                            <UiBadge
+                              label={link().revokedAt !== undefined ? "Revoked" : "Active"}
+                              tone={link().revokedAt !== undefined ? "neutral" : "success"}
+                            />
+                          </View>
+                          <Text class="text-xs text-muted-foreground truncate">
+                            {link().peerBaseUrl}
+                          </Text>
+                          <Text class="text-xs text-muted-foreground truncate">
+                            {`Max permission: ${runtimeModeLabel(link().maxRuntimeMode)} · ${link().accessTokenHint}`}
+                          </Text>
+                        </View>
+                        <UiButton
+                          size="xs"
+                          variant="danger"
+                          label={revokingId() === link().id ? "Revoking…" : "Revoke"}
+                          busy={revokingId() === link().id}
+                          disabled={
+                            revokingId() !== null || link().revokedAt !== undefined
+                          }
+                          onPress={() => void revokePeerLink(link())}
+                          testID={`peer-revoke-${link().id}`}
+                        />
+                      </View>
+                    )}
+                  </Each>
+                </Scroll>
+              </If>
+            </View>
+
+            <View class="gap-2 rounded-md border border-border bg-background p-2.5">
+              <Text class="text-sm font-medium text-foreground">Pair a peer link</Text>
+              <View class="flex-row flex-wrap items-start gap-2">
+                <View class="flex-1 min-w-0">
+                  <UiField
+                    label="Peer host"
+                    value={peerHost()}
+                    onChange={peerHost.set}
+                    placeholder="127.0.0.1"
+                    testID="peer-host"
+                  />
+                </View>
+                <View class="w-24">
+                  <UiField
+                    label="Port"
+                    value={peerPort()}
+                    onChange={peerPort.set}
+                    placeholder="7319"
+                    testID="peer-port"
+                  />
+                </View>
+              </View>
+              <View class="flex-row flex-wrap items-start gap-2">
+                <View class="flex-1 min-w-0">
+                  <UiField
+                    label="Pairing code"
+                    value={peerCode()}
+                    onChange={peerCode.set}
+                    placeholder="One-time invite from the peer"
+                    masked
+                    testID="peer-code"
+                    onSubmit={() => void pairPeer()}
+                  />
+                </View>
+                <View class="flex-1 min-w-0">
+                  <UiField
+                    label="Label (optional)"
+                    value={peerLabel()}
+                    onChange={peerLabel.set}
+                    placeholder="Peer display name"
+                    testID="peer-label"
+                  />
+                </View>
+              </View>
+              <View class="flex-row flex-wrap items-center gap-3">
+                <Select
+                  items={PEER_MODE_ITEMS}
+                  value={peerMode()}
+                  onChange={({ value }) => {
+                    if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
+                      peerMode.set(value as RuntimeMode);
+                    }
+                  }}
+                  accessibilityLabel="Maximum permission for peer link"
+                  trigger={
+                    <SelectTrigger
+                      label={`Max permission: ${runtimeModeLabel(peerMode())}`}
+                      minWidth={168}
+                      maxWidth={230}
+                    />
+                  }
+                  popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                  itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                />
+                <View class="flex-row items-center gap-2">
+                  <Switch
+                    checked={peerUseTls()}
+                    onChange={({ checked }) => peerUseTls.set(checked)}
+                    accessibilityLabel="Use TLS for peer link"
+                    trackClass="h-5 w-9 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
+                    thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
+                  />
+                  <Text class="text-xs text-muted-foreground">Use TLS</Text>
+                </View>
+              </View>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <UiButton
+                  variant="primary"
+                  size="sm"
+                  label={peerBusy() ? "Pairing peer…" : "Pair peer"}
+                  busy={peerBusy()}
+                  disabled={peerBusy() || props.registry.activeEnvironmentId() === null}
+                  onPress={() => void pairPeer()}
+                  testID="peer-pair-submit"
+                />
+                <Text class="flex-1 text-xs text-muted-foreground">
+                  Links this environment with another mmq-server. Revoke a link at any time.
+                </Text>
+              </View>
+            </View>
+          </View>
+        </If>
       </View>
     </Dialog>
   );
