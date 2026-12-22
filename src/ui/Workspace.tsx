@@ -6,6 +6,7 @@ import { clientRegistry } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
 import { ChatComposer } from "./ChatComposer";
 import { ChatHeader } from "./ChatHeader";
+import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError } from "./logic";
 import { PairingDialog } from "./PairingDialog";
@@ -27,7 +28,14 @@ export function Workspace(props: WorkspaceProps) {
   const inspectorOpen = signal(windowSize().width >= INSPECTOR_NARROW_BREAKPOINT);
   const pairingOpen = signal(false);
   const handoffOpen = signal(false);
+  const commandPaletteOpen = signal(false);
+  const requestedFilePath = signal<string | null>(null);
   const initError = signal<string | null>(null);
+
+  const openFileInInspector = (path: string) => {
+    requestedFilePath.set(path);
+    inspectorOpen.set(true);
+  };
 
   let lastNarrow = windowSize().width < INSPECTOR_NARROW_BREAKPOINT;
   effect(() => {
@@ -110,7 +118,11 @@ export function Workspace(props: WorkspaceProps) {
           onResize={({ size }) => sidebarWidth.set(size)}
           class="h-full"
         >
-          <Sidebar registry={registry} onOpenPairing={() => pairingOpen.set(true)} />
+          <Sidebar
+            registry={registry}
+            onOpenPairing={() => pairingOpen.set(true)}
+            onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+          />
         </ResizablePanel>
 
         <ResizablePanel class="h-full min-w-0">
@@ -120,6 +132,7 @@ export function Workspace(props: WorkspaceProps) {
               inspectorOpen={inspectorOpen()}
               onToggleInspector={() => inspectorOpen.update((open) => !open)}
               onOpenHandoff={() => handoffOpen.set(true)}
+              onOpenCommandPalette={() => commandPaletteOpen.set(true)}
             />
 
             <If when={!registry.initialized()}>
@@ -129,7 +142,7 @@ export function Workspace(props: WorkspaceProps) {
             </If>
 
             <If when={registry.initialized() && activeThread() !== null}>
-              <Timeline registry={registry} />
+              <Timeline registry={registry} onOpenFile={openFileInInspector} />
               <ApprovalBar registry={registry} />
               <ChatComposer registry={registry} />
             </If>
@@ -153,7 +166,12 @@ export function Workspace(props: WorkspaceProps) {
           class="h-full"
         >
           <If when={inspectorOpen()}>
-            <RightPanel registry={registry} onClose={() => inspectorOpen.set(false)} />
+            <RightPanel
+              registry={registry}
+              onClose={() => inspectorOpen.set(false)}
+              requestedFilePath={requestedFilePath()}
+              onClearRequestedFile={() => requestedFilePath.set(null)}
+            />
           </If>
         </ResizablePanel>
       </ResizablePanelGroup>
@@ -167,6 +185,13 @@ export function Workspace(props: WorkspaceProps) {
         registry={registry}
         open={handoffOpen()}
         onOpenChange={(open) => handoffOpen.set(open)}
+      />
+      <CommandPalette
+        registry={registry}
+        open={commandPaletteOpen()}
+        onOpenChange={(open) => commandPaletteOpen.set(open)}
+        onOpenPairing={() => pairingOpen.set(true)}
+        onToggleInspector={() => inspectorOpen.update((open) => !open)}
       />
     </View>
   );

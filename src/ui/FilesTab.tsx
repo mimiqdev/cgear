@@ -14,6 +14,8 @@ import { UiBadge, UiButton, UiErrorBanner, UiField } from "./primitives";
 
 export interface FilesTabProps {
   registry: ClientRegistry;
+  requestedFilePath?: string | null;
+  onFileOpened?: () => void;
 }
 
 function sortEntries(entries: readonly FileEntry[]): FileEntry[] {
@@ -61,6 +63,7 @@ export function FilesTab(props: FilesTabProps) {
   let fileGeneration = 0;
   let lastContext = "";
   let lastLoadKey = "";
+  let lastRequestedPath: string | null = null;
 
   const resetFileState = () => {
     fileGeneration += 1;
@@ -102,6 +105,7 @@ export function FilesTab(props: FilesTabProps) {
     if (contextKey !== lastContext) {
       lastContext = contextKey;
       lastLoadKey = "";
+      lastRequestedPath = null;
       entriesGeneration += 1;
       searchGeneration += 1;
       dirStack.set([null]);
@@ -213,6 +217,22 @@ export function FilesTab(props: FilesTabProps) {
       if (mine === fileGeneration) fileLoading.set(false);
     }
   };
+
+  effect(() => {
+    const requested = props.requestedFilePath ?? null;
+    if (requested === null) {
+      lastRequestedPath = null;
+      return;
+    }
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    if (requested === lastRequestedPath) return;
+    lastRequestedPath = requested;
+    void openFile(requested).finally(() => {
+      if (lastRequestedPath === requested) props.onFileOpened?.();
+    });
+  });
 
   const save = async (force = false) => {
     const env = environmentId();

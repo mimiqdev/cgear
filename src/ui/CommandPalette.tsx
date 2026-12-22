@@ -1,0 +1,487 @@
+import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { Button, Dialog, Input } from "nsh/base";
+
+import type { EnvironmentId, ProjectId, ThreadId } from "../contracts";
+import type { ClientRegistry, ThemePreference } from "../runtime";
+import {
+  describeError,
+  dispatchChecked,
+  resolvePiModelSelection,
+  threadStatusMeta,
+  type StatusMeta,
+} from "./logic";
+import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+
+export interface CommandPaletteProps {
+  registry: ClientRegistry;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onOpenPairing?: () => void;
+  onToggleInspector?: () => void;
+}
+
+interface PaletteThreadItem {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly projectTitle: string;
+  readonly environmentName: string;
+  readonly branch: string | null;
+  readonly status: StatusMeta;
+  readonly pinned: boolean;
+}
+
+interface PaletteProjectItem {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly title: string;
+  readonly workspaceRoot: string;
+  readonly environmentName: string;
+}
+
+interface PaletteActionItem {
+  readonly key: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly keywords: string;
+  readonly disabled: boolean;
+  readonly run: () => void;
+}
+
+const THEME_ORDER: readonly ThemePreference[] = ["system", "dark", "light"];
+
+function nextTheme(current: ThemePreference): ThemePreference {
+  const index = THEME_ORDER.indexOf(current);
+  return THEME_ORDER[(index + 1) % THEME_ORDER.length] ?? "system";
+}
+
+function matchesQuery(
+  query: string,
+  ...fields: Array<string | null | undefined>
+): boolean {
+  if (query === "") return true;
+  const haystack = fields
+    .filter((field): field is string => field !== null && field !== undefined && field !== "")
+    .join(" ")
+    .toLowerCase();
+  return query
+    .split(/\s+/)
+    .filter((part) => part !== "")
+    .every((part) => haystack.includes(part));
+}
+
+export function CommandPalette(props: CommandPaletteProps) {
+  const query = signal("");
+  const actionError = signal<string | null>(null);
+  const actionBusy = signal<string | null>(null);
+
+  const normalizedQuery = computed(() => query().trim().toLowerCase());
+
+  const threadItems = computed<PaletteThreadItem[]>(() => {
+    const q = normalizedQuery();
+    const items: PaletteThreadItem[] = [];
+    for (const entry of props.registry.allEnvironmentEntries()) {
+      const environmentName = entry.saved.displayName;
+      const projectTitles = new Map(
+        entry.store.projects().map((project) => [project.id, project.title] as const),
+      );
+      for (const thread of entry.store.threads()) {
+        const projectTitle = projectTitles.get(thread.projectId) ?? "";
+        const branch = thread.workspace?.branch ?? null;
+        if (!matchesQuery(q, thread.title, projectTitle, environmentName, branch)) continue;
+        items.push({
+          key: `${entry.environmentId}:${thread.id}`,
+          environmentId: entry.environmentId,
+          projectId: thread.projectId,
+          threadId: thread.id,
+          title: thread.title,
+          projectTitle,
+          environmentName,
+          branch,
+          status: threadStatusMeta(thread.status),
+          pinned: thread.pinnedAt !== undefined && thread.pinnedAt !== null,
+        });
+      }
+    }
+    return items;
+  });
+
+  const projectItems = computed<PaletteProjectItem[]>(() => {
+    const q = normalizedQuery();
+    const items: PaletteProjectItem[] = [];
+    for (const entry of props.registry.allEnvironmentEntries()) {
+      const environmentName = entry.saved.displayName;
+      for (const project of entry.store.projects()) {
+        if (!matchesQuery(q, project.title, project.workspaceRoot, environmentName)) {
+          continue;
+        }
+        items.push({
+          key: `${entry.environmentId}:${project.id}`,
+          environmentId: entry.environmentId,
+          projectId: project.id,
+          title: project.title,
+          workspaceRoot: project.workspaceRoot,
+          environmentName,
+        });
+      }
+    }
+    return items;
+  });
+
+  const activeProject = computed(() => {
+    const environmentId = props.registry.activeEnvironmentId();
+    const projectId = props.registry.activeProjectId();
+    if (environmentId === null || projectId === null) return null;
+    const store = props.registry.getStore(environmentId);
+    if (store === null) return null;
+    return store.projects().find((project) => project.id === projectId) ?? null;
+  });
+  const currentTheme = computed(() => props.registry.theme());
+
+  const close = () => {
+    props.onOpenChange(false);
+  };
+
+  const selectThread = (item: PaletteThreadItem) => {
+    props.registry.selectEnvironmentProjectThread(
+      item.environmentId,
+      item.projectId,
+      item.threadId,
+    );
+    close();
+  };
+
+  const selectProject = (item: PaletteProjectItem) => {
+    props.registry.selectEnvironmentProjectThread(item.environmentId, item.projectId, null);
+    close();
+  };
+
+  const createNewThread = async () => {
+    if (actionBusy() !== null) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const projectId = props.registry.activeProjectId();
+    if (environmentId === null || projectId === null) {
+      actionError.set("Select a project before starting a new thread.");
+      return;
+    }
+    const store = props.registry.getStore(environmentId);
+    if (store === null) {
+      actionError.set("The active environment is not connected.");
+      return;
+    }
+    actionBusy.set("new-thread");
+    actionError.set(null);
+    try {
+      const threadId = crypto.randomUUID();
+      const modelSelection =
+        props.registry.getPreferredModelForProject(environmentId, projectId) ??
+        resolvePiModelSelection(store);
+      const runtimeMode = props.registry.getPreferredRuntimeMode(environmentId);
+      await dispatchChecked(props.registry, environmentId, {
+        type: "threadCreate",
+        threadId,
+        projectId,
+        title: "New thread",
+        modelSelection,
+        runtimeMode,
+        interactionMode: "default",
+        createdBy: "user",
+        creationSource: "client",
+        workspaceMode: "shared",
+      });
+      props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
+      close();
+    } catch (error) {
+      actionError.set(describeError(error));
+    } finally {
+      actionBusy.set(null);
+    }
+  };
+
+  const actionItems = computed<PaletteActionItem[]>(() => {
+    const q = normalizedQuery();
+    const theme = currentTheme();
+    const project = activeProject();
+    const hasActiveProject =
+      props.registry.activeEnvironmentId() !== null &&
+      props.registry.activeProjectId() !== null;
+    const allActions: PaletteActionItem[] = [
+      {
+        key: "new-thread",
+        title: "New thread in active project",
+        detail:
+          project !== null
+            ? `Start a thread in ${project.title}`
+            : "Select a project first",
+        keywords: "new thread create start active project chat",
+        disabled: !hasActiveProject || actionBusy() !== null,
+        run: () => {
+          void createNewThread();
+        },
+      },
+      {
+        key: "pair",
+        title: "Pair machine",
+        detail: "Connect another mmq-server by IP and invite code",
+        keywords: "pair server machine add environment connect invite",
+        disabled: props.onOpenPairing === undefined,
+        run: () => {
+          props.onOpenPairing?.();
+          close();
+        },
+      },
+      {
+        key: "toggle-inspector",
+        title: "Toggle Inspector",
+        detail: "Show or hide the right inspector panel",
+        keywords: "inspector panel right changes files terminal toggle",
+        disabled: props.onToggleInspector === undefined,
+        run: () => {
+          props.onToggleInspector?.();
+          close();
+        },
+      },
+      {
+        key: "cycle-theme",
+        title: "Cycle theme",
+        detail: `Current: ${theme} → next: ${nextTheme(theme)}`,
+        keywords: "theme appearance dark light system color",
+        disabled: false,
+        run: () => {
+          try {
+            const next = nextTheme(theme);
+            void Promise.resolve(props.registry.setTheme(next)).catch((error) =>
+              actionError.set(describeError(error)),
+            );
+            close();
+          } catch (error) {
+            actionError.set(describeError(error));
+          }
+        },
+      },
+    ];
+    if (q === "") return allActions;
+    return allActions.filter((action) =>
+      matchesQuery(q, action.title, action.keywords, action.detail),
+    );
+  });
+
+  effect(() => {
+    if (!props.open) {
+      query.set("");
+      actionError.set(null);
+    }
+  });
+
+  const activateFirstMatch = () => {
+    const thread = threadItems()[0];
+    if (thread !== undefined) {
+      selectThread(thread);
+      return;
+    }
+    const project = projectItems()[0];
+    if (project !== undefined) {
+      selectProject(project);
+      return;
+    }
+    const action = actionItems()[0];
+    if (action !== undefined && !action.disabled) {
+      action.run();
+    }
+  };
+
+  const hasMatches = computed(
+    () =>
+      threadItems().length > 0 ||
+      projectItems().length > 0 ||
+      actionItems().length > 0,
+  );
+  const environmentCount = computed(() => props.registry.allEnvironmentEntries().length);
+
+  return (
+    <Dialog
+      open={props.open}
+      animation="fade"
+      role="dialog"
+      accessibilityLabel="Command palette"
+      onOpenChange={({ open }) => props.onOpenChange(open)}
+      backdropClass="bg-black/40"
+      class="m-auto w-full max-w-2xl rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+    >
+      <View class="gap-2 p-3" testID="command-palette">
+        <View class="flex-row items-center gap-2">
+          <View class="flex-1 min-w-0 gap-0.5">
+            <Text class="text-sm font-semibold text-foreground">Command palette</Text>
+            <Text class="text-xs text-muted-foreground">
+              Search threads, projects, branches, and actions across all paired machines.
+            </Text>
+          </View>
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label="Close"
+            accessibilityLabel="Close command palette"
+            onPress={close}
+            testID="command-palette-close"
+          />
+        </View>
+
+        <Input
+          value={query()}
+          onChange={({ value }) => {
+            query.set(value);
+            actionError.set(null);
+          }}
+          onSubmit={() => activateFirstMatch()}
+          placeholder="Search threads, projects, branches, and actions…"
+          autoFocus={props.open}
+          autoCapitalize="none"
+          autoCorrect={false}
+          testID="command-palette-input"
+          class="w-full rounded-md border border-input bg-background px-2.5 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+        />
+
+        <UiErrorBanner message={actionError()} />
+
+        <Scroll style={{ maxHeight: 420 }} contentClass="gap-3 p-1">
+          <If when={environmentCount() === 0}>
+            <Text class="px-2 py-1 text-xs text-muted-foreground">
+              No machines paired yet. Pair a machine to browse its projects and threads here.
+            </Text>
+          </If>
+
+          <If when={threadItems().length > 0}>
+            <View class="gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">
+                {`Threads (${threadItems().length})`}
+              </Text>
+              <View class="gap-0.5">
+                <Each of={threadItems()} key={(item) => item.key}>
+                  {(item) => (
+                    <Button
+                      onPress={() => selectThread(item())}
+                      accessibilityLabel={`Open thread ${item().title} on ${item().environmentName}`}
+                      testID={`command-palette-thread-${item().threadId}`}
+                      class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent"
+                    >
+                      <View class="flex-1 min-w-0 gap-0.5">
+                        <View class="flex-row items-center gap-1.5">
+                          <Text class="truncate text-sm text-foreground">
+                            {item().title}
+                          </Text>
+                          <If when={item().pinned}>
+                            <UiBadge
+                              label="Pinned"
+                              tone="accent"
+                              testID={`command-palette-pinned-${item().threadId}`}
+                            />
+                          </If>
+                        </View>
+                        <View class="flex-row flex-wrap items-center gap-1.5">
+                          <UiBadge label={item().environmentName} tone="neutral" />
+                          <If when={item().projectTitle !== ""}>
+                            <Text class="truncate text-xs text-muted-foreground">
+                              {item().projectTitle}
+                            </Text>
+                          </If>
+                          <If when={item().branch !== null}>
+                            <UiBadge label={item().branch ?? ""} tone="neutral" />
+                          </If>
+                        </View>
+                      </View>
+                      <UiBadge label={item().status.label} tone={item().status.tone} />
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </If>
+
+          <If when={projectItems().length > 0}>
+            <View class="gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">
+                {`Projects (${projectItems().length})`}
+              </Text>
+              <View class="gap-0.5">
+                <Each of={projectItems()} key={(item) => item.key}>
+                  {(item) => (
+                    <Button
+                      onPress={() => selectProject(item())}
+                      accessibilityLabel={`Open project ${item().title} on ${item().environmentName}`}
+                      testID={`command-palette-project-${item().projectId}`}
+                      class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent"
+                    >
+                      <View class="flex-1 min-w-0 gap-0.5">
+                        <Text class="truncate text-sm text-foreground">
+                          {item().title}
+                        </Text>
+                        <Text class="truncate text-xs text-muted-foreground">
+                          {item().workspaceRoot}
+                        </Text>
+                      </View>
+                      <UiBadge label={item().environmentName} tone="neutral" />
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </If>
+
+          <If when={actionItems().length > 0}>
+            <View class="gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">Quick actions</Text>
+              <View class="gap-0.5">
+                <Each of={actionItems()} key={(item) => item.key}>
+                  {(item) => (
+                    <Button
+                      onPress={() => {
+                        if (!item().disabled) item().run();
+                      }}
+                      disabled={item().disabled}
+                      accessibilityLabel={item().title}
+                      testID={`command-palette-action-${item().key}`}
+                      class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent"
+                      classList={{ "opacity-40": item().disabled }}
+                    >
+                      <View class="flex-1 min-w-0 gap-0.5">
+                        <Text class="text-sm text-foreground">{item().title}</Text>
+                        <Text class="text-xs text-muted-foreground">{item().detail}</Text>
+                      </View>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </View>
+          </If>
+
+          <If when={!hasMatches()}>
+            <Text class="px-2 py-3 text-xs text-muted-foreground">
+              {query().trim() === ""
+                ? "No threads or projects yet."
+                : `No matches for “${query().trim()}”.`}
+            </Text>
+          </If>
+
+          <If
+            when={
+              query().trim() === "" &&
+              threadItems().length === 0 &&
+              projectItems().length === 0
+            }
+          >
+            <Text class="px-2 py-1 text-xs text-muted-foreground">
+              Projects and threads appear here once a paired machine connects.
+            </Text>
+          </If>
+        </Scroll>
+
+        <Text class="text-xs text-muted-foreground">
+          Enter opens the first match · Esc closes the palette
+        </Text>
+      </View>
+    </Dialog>
+  );
+}

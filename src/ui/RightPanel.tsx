@@ -1,4 +1,4 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 
 import type { ClientRegistry } from "../runtime";
@@ -12,10 +12,17 @@ export type InspectorTab = "changes" | "files" | "terminal";
 export interface RightPanelProps {
   registry: ClientRegistry;
   onClose?: () => void;
+  requestedFilePath?: string | null;
+  onClearRequestedFile?: () => void;
 }
 
 export function RightPanel(props: RightPanelProps) {
   const activeTab = signal<InspectorTab>("changes");
+
+  effect(() => {
+    const requested = props.requestedFilePath ?? null;
+    if (requested !== null) activeTab.set("files");
+  });
 
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const store = computed(() => props.registry.activeStore());
@@ -95,7 +102,11 @@ export function RightPanel(props: RightPanelProps) {
               <ChangesTab registry={props.registry} />
             </If>
             <If when={activeTab() === "files"}>
-              <FilesTab registry={props.registry} />
+              <FilesTab
+                registry={props.registry}
+                requestedFilePath={props.requestedFilePath ?? null}
+                onFileOpened={() => props.onClearRequestedFile?.()}
+              />
             </If>
             <If when={activeTab() === "terminal"}>
               <TerminalTab registry={props.registry} />
