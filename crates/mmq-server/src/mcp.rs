@@ -57,19 +57,28 @@ pub fn mcp_endpoint(addr: SocketAddr) -> String {
     format!("http://{host}:{}/mcp", addr.port())
 }
 
-/// Scope attached to a per-run MCP credential.
+/// Scope attached to a thread's persistent MCP credential, updated per active run.
 #[derive(Debug, Clone)]
 pub struct McpRunScope {
     pub parent_thread_id: ThreadId,
     pub parent_run_id: RunId,
     pub effective_runtime_mode: RuntimeMode,
+    pub active: bool,
+}
+
+#[derive(Default)]
+struct McpRegistryState {
+    /// Keyed by SHA-256 hex of bearer token.
+    sessions: HashMap<String, McpRunScope>,
+    /// Persistent bearer token per thread so a reused Pi process keeps working across turns.
+    thread_tokens: HashMap<ThreadId, String>,
 }
 
 #[derive(Clone)]
 pub struct McpSessionRegistry {
     orchestrator: Orchestrator,
     endpoint: String,
-    sessions: std::sync::Arc<Mutex<HashMap<String, McpRunScope>>>,
+    state: std::sync::Arc<Mutex<McpRegistryState>>,
 }
 
 impl McpSessionRegistry {
@@ -77,7 +86,7 @@ impl McpSessionRegistry {
         Self {
             orchestrator,
             endpoint: endpoint.into(),
-            sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            state: std::sync::Arc::new(Mutex::new(McpRegistryState::default())),
         }
     }
 
@@ -91,25 +100,37 @@ impl McpSessionRegistry {
             return None;
         }
         let key = sha256_hex(token);
-        let map = self.sessions.lock().expect("mcp sessions mutex poisoned");
-        map.get(&key).cloned()
+        let state = self.state.lock().expect("mcp sessions mutex poisoned");
+        state.sessions.get(&key).filter(|s| s.active).cloned()
     }
 
     pub fn active_count(&self) -> usize {
-        self.sessions
+        self.state
             .lock()
             .expect("mcp sessions mutex poisoned")
-            .len()
+            .sessions
+            .values()
+            .filter(|s| s.active)
+            .count()
     }
 
     pub fn revoke_run_token(&self, run_id: &RunId) {
-        let mut map = self.sessions.lock().expect("mcp sessions mutex poisoned");
-        map.retain(|_, scope| &scope.parent_run_id != run_id);
+        let mut state = self.state.lock().expect("mcp sessions mutex poisoned");
+        for scope in state.sessions.values_mut() {
+            if &scope.parent_run_id == run_id {
+                scope.active = false;
+            }
+        }
     }
 
     pub fn revoke_thread(&self, thread_id: &ThreadId) {
-        let mut map = self.sessions.lock().expect("mcp sessions mutex poisoned");
-        map.retain(|_, scope| &scope.parent_thread_id != thread_id);
+        let mut state = self.state.lock().expect("mcp sessions mutex poisoned");
+        if let Some(token) = state.thread_tokens.remove(thread_id) {
+            state.sessions.remove(&sha256_hex(&token));
+        }
+        state
+            .sessions
+            .retain(|_, scope| &scope.parent_thread_id != thread_id);
     }
 }
 
@@ -126,17 +147,25 @@ impl McpSessionFactory for McpSessionRegistry {
                 .with_context(|| format!("run {run_id} not found while issuing MCP credential"))?
         };
 
-        let token = random_hex(32);
-        let key = sha256_hex(&token);
-        let scope = McpRunScope {
-            parent_thread_id: run.thread_id.clone(),
-            parent_run_id: run.id.clone(),
-            effective_runtime_mode: run.runtime_mode,
+        let token = {
+            let mut state = self.state.lock().expect("mcp sessions mutex poisoned");
+            let token = state
+                .thread_tokens
+                .entry(run.thread_id.clone())
+                .or_insert_with(|| random_hex(32))
+                .clone();
+            let key = sha256_hex(&token);
+            state.sessions.insert(
+                key,
+                McpRunScope {
+                    parent_thread_id: run.thread_id.clone(),
+                    parent_run_id: run.id.clone(),
+                    effective_runtime_mode: run.runtime_mode,
+                    active: true,
+                },
+            );
+            token
         };
-        {
-            let mut map = self.sessions.lock().expect("mcp sessions mutex poisoned");
-            map.insert(key, scope);
-        }
 
         let mut env = BTreeMap::new();
         env.insert(MMQ_MCP_URL_ENV.to_owned(), self.endpoint.clone());
