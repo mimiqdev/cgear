@@ -962,5 +962,17 @@ async fn serve_web_asset(
         return StatusCode::NOT_FOUND.into_response();
     };
     let mime = content_type_for_path(&resolved);
-    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+    let cache_control = if resolved.extension().and_then(|e| e.to_str()) == Some("html") {
+        "no-cache, no-store, must-revalidate"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        bytes,
+    )
+        .into_response()
 }
