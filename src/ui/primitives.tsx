@@ -22,6 +22,7 @@ export interface UiButtonProps {
   accessibilityLabel?: string;
   style?: StyleProp<ViewStyle>;
   testID?: string;
+  mono?: boolean;
 }
 
 export function UiButton(props: UiButtonProps) {
@@ -39,18 +40,24 @@ export function UiButton(props: UiButtonProps) {
         "h-6 px-2 text-xs": props.size === "xs",
         "h-7 px-2.5 text-xs": props.size === "sm",
         "h-8 px-3 text-sm": props.size === "md" || props.size === undefined,
-        "border-transparent bg-primary text-primary-foreground hover:bg-primary/90":
+        "border-transparent bg-primary text-primary-foreground shadow-sm hover:bg-primary/90":
           props.variant === "primary",
-        "border-transparent bg-red-600 text-white hover:bg-red-700 dark:bg-red-500 dark:hover:bg-red-400":
+        "border-red-600/20 bg-red-600 text-white shadow-sm hover:bg-red-700 dark:border-red-400/30 dark:bg-red-500 dark:hover:bg-red-400":
           props.variant === "danger",
-        "border-transparent bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground":
+        "border-transparent bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground":
           props.variant === "ghost",
-        "border-border bg-card text-foreground hover:bg-accent hover:text-accent-foreground":
+        "border-border/80 bg-card text-foreground shadow-sm hover:border-border hover:bg-accent hover:text-accent-foreground":
           props.variant === "secondary" || props.variant === undefined,
       }}
     >
       <View class="flex-row items-center justify-center gap-1.5">
-        <If when={props.label}>{(label) => <Text class="truncate">{label()}</Text>}</If>
+        <If when={props.label}>
+          {(label) => (
+            <Text class="truncate" classList={{ "font-mono": props.mono === true }}>
+              {label()}
+            </Text>
+          )}
+        </If>
         {props.children}
       </View>
     </BaseButton>
@@ -61,26 +68,34 @@ export interface UiBadgeProps {
   label: string;
   tone?: Tone;
   testID?: string;
+  mono?: boolean;
 }
 
 export function UiBadge(props: UiBadgeProps) {
   return (
     <View
       testID={props.testID}
-      class="flex-row items-center rounded-full border px-2 py-0.5 text-xs font-medium"
+      class="flex-row items-center rounded-full border px-1.5 py-0.5"
       classList={{
-        "border-border bg-muted text-muted-foreground":
+        "border-border/80 bg-muted/70 text-muted-foreground":
           props.tone === undefined || props.tone === "neutral",
-        "border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-300": props.tone === "info",
-        "border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300":
+        "border-sky-500/25 bg-sky-500/12 text-sky-700 dark:border-sky-400/30 dark:text-sky-300":
+          props.tone === "info",
+        "border-emerald-500/25 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300":
           props.tone === "success",
-        "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300":
+        "border-amber-500/30 bg-amber-500/12 text-amber-800 dark:border-amber-400/30 dark:text-amber-300":
           props.tone === "warning",
-        "border-red-500/30 bg-red-500/15 text-red-700 dark:text-red-300": props.tone === "danger",
-        "border-primary/30 bg-primary/10 text-primary": props.tone === "accent",
+        "border-red-500/30 bg-red-500/12 text-red-700 dark:border-red-400/30 dark:text-red-300":
+          props.tone === "danger",
+        "border-primary/25 bg-primary/10 text-primary": props.tone === "accent",
       }}
     >
-      <Text class="text-xs">{props.label}</Text>
+      <Text
+        class="text-xs font-medium leading-none"
+        classList={{ "font-mono": props.mono === true }}
+      >
+        {props.label}
+      </Text>
     </View>
   );
 }
@@ -97,19 +112,19 @@ export function UiErrorBanner(props: UiErrorBannerProps) {
     <If when={props.message}>
       {(message) => (
         <View
-          class="flex-row items-start gap-2 rounded-md border px-2.5 py-2"
+          class="flex-row items-start gap-2 rounded-lg border px-2.5 py-2"
           classList={{
-            "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300":
+            "border-red-500/30 bg-red-500/10 text-red-700 dark:border-red-400/30 dark:text-red-300":
               props.tone === undefined || props.tone === "error",
-            "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300":
+            "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300":
               props.tone === "warning",
-            "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300":
+            "border-sky-500/30 bg-sky-500/10 text-sky-800 dark:border-sky-400/30 dark:text-sky-300":
               props.tone === "info",
-            "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300":
+            "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300":
               props.tone === "success",
           }}
         >
-          <Text class="flex-1 text-xs select-text">{message()}</Text>
+          <Text class="flex-1 text-xs leading-relaxed select-text">{message()}</Text>
           <If when={props.actionLabel && props.onAction}>
             <UiButton
               size="xs"
@@ -134,6 +149,7 @@ export interface UiFieldProps {
   hint?: string;
   testID?: string;
   onSubmit?: () => void;
+  mono?: boolean;
 }
 
 export function UiField(props: UiFieldProps) {
@@ -152,6 +168,7 @@ export function UiField(props: UiFieldProps) {
         autoCapitalize="none"
         autoCorrect={false}
         class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+        classList={{ "font-mono text-xs": props.mono === true }}
       />
       <If when={props.hint}>
         {(hint) => <Text class="text-xs text-muted-foreground">{hint()}</Text>}
@@ -164,15 +181,21 @@ export interface SelectTriggerProps {
   label: string;
   minWidth?: number;
   maxWidth?: number;
+  mono?: boolean;
 }
 
 export function SelectTrigger(props: SelectTriggerProps) {
   return (
     <View
-      class="flex-row items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground hover:bg-accent"
-      style={{ minWidth: props.minWidth ?? 112, maxWidth: props.maxWidth ?? 220 }}
+      class="h-7 flex-row items-center justify-between gap-1.5 rounded-md border border-border/80 bg-card px-2.5 text-xs text-foreground shadow-sm transition hover:border-border hover:bg-accent"
+      style={{ minWidth: props.minWidth ?? 104, maxWidth: props.maxWidth ?? 220 }}
     >
-      <Text class="flex-1 min-w-0 truncate text-xs">{props.label}</Text>
+      <Text
+        class="flex-1 min-w-0 truncate text-xs font-medium"
+        classList={{ "font-mono": props.mono === true }}
+      >
+        {props.label}
+      </Text>
       <Image src={CHEVRON_DOWN_ICON} class="size-3.5 shrink-0 tint-muted-foreground" />
     </View>
   );
@@ -204,15 +227,17 @@ export interface UiStatProps {
   label: string;
   value: string;
   tone?: Tone;
+  mono?: boolean;
 }
 
 export function UiStat(props: UiStatProps) {
   return (
-    <View class="flex-1 gap-0.5 rounded-md border border-border bg-card px-3 py-2">
+    <View class="flex-1 gap-0.5 rounded-lg border border-border/80 bg-card px-3 py-2 shadow-sm">
       <Text class="text-xs text-muted-foreground">{props.label}</Text>
       <Text
-        class="text-sm font-medium text-foreground"
+        class="text-sm font-semibold text-foreground"
         classList={{
+          "font-mono": props.mono === true,
           "text-foreground": props.tone === undefined || props.tone === "neutral",
           "text-sky-700 dark:text-sky-300": props.tone === "info",
           "text-emerald-700 dark:text-emerald-300": props.tone === "success",

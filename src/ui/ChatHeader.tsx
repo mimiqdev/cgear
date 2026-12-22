@@ -1,10 +1,11 @@
-import { computed, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { computed, effect, setColorScheme, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 
-import type { ClientRegistry } from "../runtime";
+import type { ClientRegistry, ThemePreference } from "../runtime";
 import {
   connectionMeta,
   currentEffortValue,
+  describeError,
   environmentById,
   findModelInfoForSelection,
   formatHostPort,
@@ -13,16 +14,36 @@ import {
   thinkingLabel,
   threadStatusMeta,
 } from "./logic";
-import { UiBadge, UiButton } from "./primitives";
+import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatHeaderProps {
   registry: ClientRegistry;
   inspectorOpen?: boolean;
   onToggleInspector?: () => void;
   onOpenHandoff?: () => void;
+  onOpenCommandPalette?: () => void;
+}
+
+const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
+
+function themeLabel(theme: ThemePreference): string {
+  switch (theme) {
+    case "system":
+      return "Theme: Auto";
+    case "dark":
+      return "Theme: Dark";
+    case "light":
+      return "Theme: Light";
+  }
 }
 
 export function ChatHeader(props: ChatHeaderProps) {
+  const editingTitle = signal(false);
+  const titleDraft = signal("");
+  const actionBusy = signal<string | null>(null);
+  const actionError = signal<string | null>(null);
+  let lastThreadId: string | null = null;
+
   const store = computed(() => props.registry.activeStore());
   const environments = computed(() => props.registry.environments());
   const activeEnvironment = computed(() =>
@@ -73,9 +94,11 @@ export function ChatHeader(props: ChatHeaderProps) {
     const thread = activeThread();
     return thread === null ? null : threadStatusMeta(thread.status);
   });
+  const isPinned = computed(() => (activeThread()?.pinnedAt ?? null) !== null);
   const branch = computed(() => activeThread()?.workspace?.branch ?? null);
   const linkOrigin = computed(() => activeThread()?.linkOrigin ?? null);
   const handoff = computed(() => activeThread()?.handoff ?? null);
+  const theme = computed(() => props.registry.theme());
   const modelSummary = computed(() => {
     const thread = activeThread();
     if (thread === null) return "";
@@ -91,21 +114,126 @@ export function ChatHeader(props: ChatHeaderProps) {
     return effort === null ? null : thinkingLabel(effort.value);
   });
 
+  effect(() => {
+    setColorScheme(props.registry.theme());
+  });
+
+  effect(() => {
+    const threadId = props.registry.activeThreadId();
+    if (threadId !== lastThreadId) {
+      lastThreadId = threadId;
+      editingTitle.set(false);
+      titleDraft.set("");
+      actionError.set(null);
+    }
+  });
+
   const goToParent = () => {
     const id = parentId();
     if (id !== null) props.registry.selectThread(id);
   };
 
+  const beginRename = () => {
+    const thread = activeThread();
+    if (thread === null) return;
+    actionError.set(null);
+    titleDraft.set(thread.title);
+    editingTitle.set(true);
+  };
+
+  const cancelRename = () => {
+    editingTitle.set(false);
+    titleDraft.set("");
+  };
+
+  const commitRename = async () => {
+    if (actionBusy() !== null) return;
+    const thread = activeThread();
+    const environmentId = props.registry.activeEnvironmentId();
+    if (thread === null || environmentId === null) return;
+    const nextTitle = titleDraft().trim();
+    if (nextTitle === "") {
+      actionError.set("Thread title cannot be empty.");
+      return;
+    }
+    if (nextTitle === thread.title) {
+      cancelRename();
+      return;
+    }
+    actionError.set(null);
+    actionBusy.set("rename");
+    try {
+      const receipt = await props.registry.renameThread(environmentId, thread.id, nextTitle);
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected the rename.");
+      }
+      editingTitle.set(false);
+    } catch (renameError) {
+      actionError.set(describeError(renameError));
+    } finally {
+      actionBusy.set(null);
+    }
+  };
+
+  const togglePin = async () => {
+    if (actionBusy() !== null) return;
+    const thread = activeThread();
+    const environmentId = props.registry.activeEnvironmentId();
+    if (thread === null || environmentId === null) return;
+    actionError.set(null);
+    actionBusy.set("pin");
+    try {
+      const receipt = await props.registry.togglePinThread(
+        environmentId,
+        thread.id,
+        !isPinned(),
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected the pin update.");
+      }
+    } catch (pinError) {
+      actionError.set(describeError(pinError));
+    } finally {
+      actionBusy.set(null);
+    }
+  };
+
+  const forkCurrentThread = async () => {
+    if (actionBusy() !== null) return;
+    const thread = activeThread();
+    const environmentId = props.registry.activeEnvironmentId();
+    if (thread === null || environmentId === null) return;
+    actionError.set(null);
+    actionBusy.set("fork");
+    try {
+      await props.registry.forkThread(environmentId, thread.id);
+    } catch (forkError) {
+      actionError.set(describeError(forkError));
+    } finally {
+      actionBusy.set(null);
+    }
+  };
+
+  const cycleTheme = () => {
+    const current = theme();
+    const idx = THEME_CYCLE.indexOf(current);
+    const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length] ?? "system";
+    setColorScheme(next);
+    void props.registry.setTheme(next).catch((themeError) => {
+      actionError.set(describeError(themeError));
+    });
+  };
+
   return (
-    <View class="shrink-0 border-b border-border bg-background">
-      <View class="gap-1.5 px-4 py-2.5">
+    <View class="shrink-0 border-b border-border/80 bg-background">
+      <View class="gap-1.5 px-4 py-2">
         <View class="flex-row flex-wrap items-center gap-2">
           <View class="flex-row items-center gap-1.5 flex-1 min-w-0">
             <If when={project() !== null}>
               <Text class="text-xs text-muted-foreground truncate">
                 {project()?.title}
               </Text>
-              <Text class="text-xs text-muted-foreground">/</Text>
+              <Text class="text-xs text-muted-foreground/60">/</Text>
             </If>
             <If when={parentId() !== null}>
               <Button
@@ -117,17 +245,67 @@ export function ChatHeader(props: ChatHeaderProps) {
                   {parentThread()?.title ?? "Parent thread"}
                 </Text>
               </Button>
-              <Text class="text-xs text-muted-foreground">/</Text>
+              <Text class="text-xs text-muted-foreground/60">/</Text>
             </If>
-            <Text class="text-sm font-semibold text-foreground truncate">
-              {activeThread()?.title ?? "mmq-studio"}
-            </Text>
+
+            <If when={editingTitle() && activeThread() !== null}>
+              <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                <Input
+                  value={titleDraft()}
+                  onChange={({ value }) => titleDraft.set(value)}
+                  onSubmit={() => void commitRename()}
+                  autoFocus
+                  submitBehavior="submit"
+                  placeholder="Thread title"
+                  testID="header-rename-input"
+                  class="flex-1 min-w-0 rounded-md border border-ring bg-background px-2 py-0.5 text-sm font-semibold text-foreground"
+                />
+                <UiButton
+                  size="xs"
+                  variant="primary"
+                  label="Save"
+                  busy={actionBusy() === "rename"}
+                  disabled={actionBusy() !== null}
+                  onPress={() => void commitRename()}
+                  testID="header-rename-save"
+                />
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label="Cancel"
+                  onPress={cancelRename}
+                  testID="header-rename-cancel"
+                />
+              </View>
+            </If>
+
+            <If when={!editingTitle()}>
+              <If when={activeThread() !== null}>
+                <Button
+                  onPress={beginRename}
+                  accessibilityLabel="Rename thread"
+                  testID="header-title-button"
+                  class="min-w-0 rounded-sm px-1 py-0.5 hover:bg-accent"
+                >
+                  <Text class="truncate text-sm font-semibold text-foreground">
+                    {activeThread()?.title}
+                  </Text>
+                </Button>
+              </If>
+              <If when={activeThread() === null}>
+                <Text class="text-sm font-semibold text-foreground truncate">mmq-studio</Text>
+              </If>
+            </If>
+
+            <If when={isPinned()}>
+              <UiBadge label="Pinned" tone="accent" testID="header-pinned" />
+            </If>
             <If when={status() !== null}>
               <UiBadge label={status()?.label ?? ""} tone={status()?.tone} />
             </If>
             <If when={branch()}>
               {(branchName) => (
-                <UiBadge label={branchName()} tone="neutral" testID="header-branch" />
+                <UiBadge label={branchName()} tone="neutral" mono testID="header-branch" />
               )}
             </If>
             <If when={linkOrigin()}>
@@ -159,13 +337,33 @@ export function ChatHeader(props: ChatHeaderProps) {
             </If>
           </View>
 
-          <View class="flex-row items-center gap-2 rounded-md border border-border bg-card px-2 py-1">
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label={themeLabel(theme())}
+            accessibilityLabel="Cycle color theme"
+            onPress={cycleTheme}
+            testID="header-theme-toggle"
+          />
+          <UiButton
+            size="xs"
+            variant="secondary"
+            label="⌘K"
+            mono
+            accessibilityLabel="Open command palette"
+            onPress={() => props.onOpenCommandPalette?.()}
+            testID="header-command-palette"
+          />
+
+          <View class="flex-row items-center gap-2 rounded-md border border-border/80 bg-card px-2 py-1 shadow-sm">
             <View class="gap-0 min-w-0">
               <Text class="text-xs font-medium text-foreground truncate">
                 {activeEnvironment()?.displayName ?? "No server"}
               </Text>
               <If when={activeEnvironmentHost()}>
-                {(host) => <Text class="text-xs text-muted-foreground">{host()}</Text>}
+                {(host) => (
+                  <Text class="text-xs font-mono text-muted-foreground">{host()}</Text>
+                )}
               </If>
             </View>
             <If when={activeEnvironment() !== null}>
@@ -196,15 +394,41 @@ export function ChatHeader(props: ChatHeaderProps) {
               <Text class="text-xs text-muted-foreground">{delegationText()}</Text>
             </If>
             <View class="flex-1" />
-            <Text class="text-xs text-muted-foreground">{`Model: ${modelSummary()}`}</Text>
+            <Text class="text-xs font-mono text-muted-foreground">{modelSummary()}</Text>
             <If when={thinkingSummary() !== null}>
-              <Text class="text-xs text-muted-foreground">{`· Thinking: ${thinkingSummary()}`}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {`· ${thinkingSummary()}`}
+              </Text>
             </If>
             <Text class="text-xs text-muted-foreground">
-              {`· Permission: ${runtimeModeLabel(
-                activeThread()?.runtimeMode ?? "approval-required",
-              )}`}
+              {`· ${runtimeModeLabel(activeThread()?.runtimeMode ?? "approval-required")}`}
             </Text>
+            <UiButton
+              size="xs"
+              variant="ghost"
+              label="Rename"
+              disabled={actionBusy() !== null}
+              onPress={beginRename}
+              testID="header-rename-button"
+            />
+            <UiButton
+              size="xs"
+              variant={isPinned() ? "primary" : "secondary"}
+              label={isPinned() ? "Unpin" : "Pin"}
+              busy={actionBusy() === "pin"}
+              disabled={actionBusy() !== null}
+              onPress={() => void togglePin()}
+              testID="header-pin-button"
+            />
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="Fork"
+              busy={actionBusy() === "fork"}
+              disabled={actionBusy() !== null}
+              onPress={() => void forkCurrentThread()}
+              testID="header-fork-button"
+            />
             <UiButton
               size="xs"
               variant="secondary"
@@ -226,6 +450,8 @@ export function ChatHeader(props: ChatHeaderProps) {
             </View>
           </If>
         </If>
+
+        <UiErrorBanner message={actionError()} />
       </View>
     </View>
   );

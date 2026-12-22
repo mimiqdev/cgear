@@ -1,20 +1,24 @@
 import type { Accessor, ScrollEvent, ViewRef } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Collapsible, TextView } from "nsh/base";
+import { Button, Collapsible, TextView } from "nsh/base";
 
-import type { TurnItem } from "../contracts";
+import type { DelegatedTaskRecord, RunId, RunRecord, TurnItem } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import {
+  describeError,
+  formatBytes,
   formatClock,
   formatPayload,
   requestKindLabel,
   requestStatusMeta,
   toolStatusMeta,
+  type Tone,
 } from "./logic";
-import { UiBadge, UiButton } from "./primitives";
+import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
 export interface TimelineProps {
   registry: ClientRegistry;
+  onOpenFile?: (path: string) => void;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -25,8 +29,92 @@ type RuntimeRequestItem = Extract<TurnItem, { type: "runtime_request" }>;
 type ErrorItem = Extract<TurnItem, { type: "error" }>;
 type SystemNoteItem = Extract<TurnItem, { type: "system_note" }>;
 
+const PATH_KEY_NAMES = ["path", "filePath", "file_path", "target_file", "filename", "file"] as const;
+const COMMAND_KEY_NAMES = ["command", "cmd", "script"] as const;
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function isLikelyFilePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.length > 260) return false;
+  if (trimmed.includes("\n") || trimmed.includes("\r")) return false;
+  if (/^https?:\/\//i.test(trimmed)) return false;
+  if (trimmed.includes("/") || /\.[a-z0-9]{1,10}$/i.test(trimmed)) {
+    return !/\s{2,}/.test(trimmed);
+  }
+  return false;
+}
+
+function extractToolPaths(input: unknown): string[] {
+  const record = asRecord(input);
+  if (record === null) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: unknown) => {
+    if (typeof candidate !== "string") return;
+    const trimmed = candidate.trim();
+    if (!isLikelyFilePath(trimmed) || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    found.push(trimmed);
+  };
+
+  for (const key of PATH_KEY_NAMES) {
+    if (key in record) add(record[key]);
+  }
+  if (Array.isArray(record.paths)) {
+    for (const entry of record.paths) add(entry);
+  }
+  if (Array.isArray(record.files)) {
+    for (const entry of record.files) add(entry);
+  }
+  return found.slice(0, 4);
+}
+
+function extractToolCommand(input: unknown): string | null {
+  const record = asRecord(input);
+  if (record === null) return null;
+  for (const key of COMMAND_KEY_NAMES) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim() !== "") {
+      return val.trim().replace(/\s+/g, " ");
+    }
+  }
+  return null;
+}
+
+function firstLinePreview(text: string, maxLen = 96): string {
+  const line = text
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .find((entry) => entry !== "");
+  if (line === undefined) return "";
+  return line.length > maxLen ? `${line.slice(0, maxLen)}…` : line;
+}
+
+function delegatedStateMeta(task: DelegatedTaskRecord): { label: string; tone: Tone } {
+  switch (task.workState) {
+    case "working":
+      return { label: "Working", tone: "info" };
+    case "waiting_for_children":
+      return { label: "Waiting", tone: "info" };
+    case "result_available":
+      return { label: "Result ready", tone: "success" };
+    case "completed":
+      return { label: "Completed", tone: "success" };
+    case "failed":
+      return { label: "Failed", tone: "danger" };
+    case "cancelled":
+      return { label: "Cancelled", tone: "neutral" };
+  }
+}
+
 export function Timeline(props: TimelineProps) {
   const stickToBottom = signal(true);
+  const forkError = signal<string | null>(null);
+  const forkingRunId = signal<RunId | null>(null);
   let bottomAnchor: ViewRef | undefined;
   let lastThreadId: string | null = null;
 
@@ -40,12 +128,57 @@ export function Timeline(props: TimelineProps) {
     return store()?.threads().find((entry) => entry.id === activeThreadId) ?? null;
   });
   const items = computed(() => detail()?.items ?? []);
+  const runsById = computed(() => {
+    const map = new Map<RunId, RunRecord>();
+    for (const run of detail()?.runs ?? []) {
+      map.set(run.id, run);
+    }
+    return map;
+  });
+
+  const lastItemIdByRun = computed(() => {
+    const map = new Map<RunId, string>();
+    for (const item of items()) {
+      if (item.runId !== null) {
+        map.set(item.runId, item.id);
+      }
+    }
+    return map;
+  });
+
+  const lastAssistantIdByRun = computed(() => {
+    const map = new Map<RunId, string>();
+    for (const item of items()) {
+      if (item.type === "assistant_message" && item.runId !== null) {
+        map.set(item.runId, item.id);
+      }
+    }
+    return map;
+  });
+
+  const delegatedTasksByParentRun = computed(() => {
+    const map = new Map<RunId, DelegatedTaskRecord[]>();
+    for (const task of detail()?.delegatedTasks ?? []) {
+      const list = map.get(task.parentRunId) ?? [];
+      list.push(task);
+      map.set(task.parentRunId, list);
+    }
+    return map;
+  });
+
+  const orphanDelegatedTasks = computed<DelegatedTaskRecord[]>(() => {
+    const lastIds = lastItemIdByRun();
+    const all = detail()?.delegatedTasks ?? [];
+    return all.filter((task) => !lastIds.has(task.parentRunId));
+  });
 
   effect(() => {
     const activeThreadId = props.registry.activeThreadId();
     if (activeThreadId !== lastThreadId) {
       lastThreadId = activeThreadId;
       stickToBottom.set(true);
+      forkError.set(null);
+      forkingRunId.set(null);
     }
   });
 
@@ -68,6 +201,38 @@ export function Timeline(props: TimelineProps) {
     bottomAnchor?.reveal({ vertical: "end", animated: true });
   };
 
+  const forkFromRun = async (runId: RunId) => {
+    if (forkingRunId() !== null) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const activeThread = thread();
+    if (environmentId === null || activeThread === null) return;
+    forkError.set(null);
+    forkingRunId.set(runId);
+    try {
+      await props.registry.forkThread(environmentId, activeThread.id, { upToRunId: runId });
+    } catch (error) {
+      forkError.set(describeError(error));
+    } finally {
+      forkingRunId.set(null);
+    }
+  };
+
+  const canForkItem = (item: TurnItem): boolean => {
+    if (item.type !== "assistant_message" || item.streaming || item.runId === null) {
+      return false;
+    }
+    if (lastAssistantIdByRun().get(item.runId) !== item.id) return false;
+    const run = runsById().get(item.runId);
+    if (run !== undefined) return run.status === "completed";
+    return true;
+  };
+
+  const delegatedTasksAfterItem = (item: TurnItem): DelegatedTaskRecord[] => {
+    if (item.runId === null) return [];
+    if (lastItemIdByRun().get(item.runId) !== item.id) return [];
+    return delegatedTasksByParentRun().get(item.runId) ?? [];
+  };
+
   return (
     <View class="flex-1 min-h-0 relative">
       <Scroll
@@ -77,12 +242,14 @@ export function Timeline(props: TimelineProps) {
         scrollEventThrottle={60}
         testID="timeline-scroll"
       >
-        <View class="w-full max-w-3xl self-center gap-4">
+        <View class="w-full max-w-3xl self-center gap-3.5">
+          <UiErrorBanner message={forkError()} />
+
           <If when={thread()?.status === "interrupted"}>
-            <View class="flex-row items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5">
+            <View class="flex-row items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2">
               <UiBadge label="Interrupted" tone="warning" />
               <View class="flex-1 gap-0.5">
-                <Text class="text-sm font-medium text-foreground">
+                <Text class="text-xs font-semibold text-foreground">
                   This run was interrupted
                 </Text>
                 <Text class="text-xs text-muted-foreground">
@@ -100,27 +267,65 @@ export function Timeline(props: TimelineProps) {
               (thread()?.lastError ?? "") !== ""
             }
           >
-            <View class="flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5">
+            <View class="flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2">
               <UiBadge label="Error" tone="danger" />
-              <Text class="flex-1 text-sm text-red-800 dark:text-red-200 select-text">
+              <Text class="flex-1 text-xs text-red-800 dark:text-red-200 select-text">
                 {thread()?.lastError}
               </Text>
             </View>
           </If>
 
-          <If when={items().length === 0}>
-            <View class="items-center gap-1 rounded-xl border border-dashed border-border px-4 py-10">
+          <If when={items().length === 0 && orphanDelegatedTasks().length === 0}>
+            <View class="items-center gap-1 rounded-xl border border-dashed border-border bg-card/40 px-4 py-10">
               <Text class="text-sm font-medium text-foreground">No messages yet</Text>
               <Text class="text-xs text-muted-foreground">
-                Send a message below to start the conversation. Approvals and questions from
-                child delegations also appear here inline.
+                Send a message below to start the conversation. Use @ to reference workspace files.
               </Text>
             </View>
           </If>
 
           <Each of={items()} key={(item) => item.id}>
-            {(item) => <TimelineItem item={item} />}
+            {(item) => (
+              <View class="gap-2">
+                <TimelineItem
+                  item={item}
+                  onOpenFile={props.onOpenFile}
+                  showFork={canForkItem(item())}
+                  forking={item().runId !== null && forkingRunId() === item().runId}
+                  onFork={() => {
+                    const runId = item().runId;
+                    if (runId !== null) void forkFromRun(runId);
+                  }}
+                />
+                <If when={delegatedTasksAfterItem(item()).length > 0}>
+                  <View class="gap-1.5 pl-3">
+                    <Each of={delegatedTasksAfterItem(item())} key={(task) => task.taskId}>
+                      {(task) => (
+                        <DelegatedTaskCard
+                          task={task}
+                          onOpenChild={() => props.registry.selectThread(task().childThreadId)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </If>
+              </View>
+            )}
           </Each>
+
+          <If when={orphanDelegatedTasks().length > 0}>
+            <View class="gap-1.5">
+              <Text class="px-1 text-xs font-medium text-muted-foreground">Delegated tasks</Text>
+              <Each of={orphanDelegatedTasks()} key={(task) => task.taskId}>
+                {(task) => (
+                  <DelegatedTaskCard
+                    task={task}
+                    onOpenChild={() => props.registry.selectThread(task().childThreadId)}
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
 
           <View ref={bottomAnchor} style={{ height: 1 }} />
         </View>
@@ -141,20 +346,37 @@ export function Timeline(props: TimelineProps) {
   );
 }
 
-function TimelineItem(props: { item: Accessor<TurnItem> }) {
+function TimelineItem(props: {
+  item: Accessor<TurnItem>;
+  onOpenFile: ((path: string) => void) | undefined;
+  showFork: boolean;
+  forking: boolean;
+  onFork: () => void;
+}) {
   return (
     <>
       <If when={props.item().type === "user_message"}>
-        <UserMessageRow item={props.item as Accessor<UserMessageItem>} />
+        <UserMessageRow
+          item={props.item as Accessor<UserMessageItem>}
+          onOpenFile={props.onOpenFile}
+        />
       </If>
       <If when={props.item().type === "assistant_message"}>
-        <AssistantMessageRow item={props.item as Accessor<AssistantMessageItem>} />
+        <AssistantMessageRow
+          item={props.item as Accessor<AssistantMessageItem>}
+          showFork={props.showFork}
+          forking={props.forking}
+          onFork={props.onFork}
+        />
       </If>
       <If when={props.item().type === "reasoning"}>
         <ReasoningRow item={props.item as Accessor<ReasoningItem>} />
       </If>
       <If when={props.item().type === "tool_call"}>
-        <ToolCallRow item={props.item as Accessor<ToolCallItem>} />
+        <ToolCallRow
+          item={props.item as Accessor<ToolCallItem>}
+          onOpenFile={props.onOpenFile}
+        />
       </If>
       <If when={props.item().type === "runtime_request"}>
         <RuntimeRequestRow item={props.item as Accessor<RuntimeRequestItem>} />
@@ -169,47 +391,114 @@ function TimelineItem(props: { item: Accessor<TurnItem> }) {
   );
 }
 
-function UserMessageRow(props: { item: Accessor<UserMessageItem> }) {
+function UserMessageRow(props: {
+  item: Accessor<UserMessageItem>;
+  onOpenFile: ((path: string) => void) | undefined;
+}) {
+  const attachments = computed(() => props.item().attachments ?? []);
   return (
     <View class="gap-1">
       <View class="flex-row items-center gap-2 px-1">
-        <Text class="text-xs font-medium text-muted-foreground">
+        <Text class="text-xs font-semibold text-foreground/80">
           {props.item().createdBy === "user"
             ? "You"
             : props.item().senderThreadId !== undefined
               ? "Delegated agent"
               : "Agent"}
         </Text>
-        <Text class="text-xs text-muted-foreground">
+        <Text class="text-xs font-mono text-muted-foreground">
           {formatClock(props.item().createdAt)}
         </Text>
       </View>
-      <View class="rounded-xl border border-border bg-muted/60 px-4 py-3" selectable>
-        <Text class="text-sm leading-relaxed text-foreground">{props.item().text}</Text>
+      <View class="gap-2 rounded-xl border border-border/80 bg-muted/65 px-3.5 py-2.5" selectable>
+        <If when={props.item().text !== ""}>
+          <Text class="text-sm leading-relaxed text-foreground">{props.item().text}</Text>
+        </If>
+        <If when={attachments().length > 0}>
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <Each of={attachments()} key={(att) => att.id}>
+              {(att) => (
+                <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
+                  <Button
+                    onPress={() => {
+                      const path = att().filePath;
+                      if (path !== undefined) props.onOpenFile?.(path);
+                    }}
+                    class="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-2 py-0.5 hover:bg-accent"
+                  >
+                    <UiBadge label="FILE" tone="neutral" mono />
+                    <Text class="max-w-48 truncate text-xs font-mono text-foreground">
+                      {att().name}
+                    </Text>
+                  </Button>
+                </If>
+              )}
+            </Each>
+            <Each of={attachments()} key={(att) => `static:${att.id}`}>
+              {(att) => (
+                <If when={att().filePath === undefined || props.onOpenFile === undefined}>
+                  <View class="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-2 py-0.5">
+                    <UiBadge
+                      label={att().filePath !== undefined ? "FILE" : "IMG"}
+                      tone={att().filePath !== undefined ? "neutral" : "info"}
+                      mono
+                    />
+                    <Text class="max-w-48 truncate text-xs font-mono text-foreground">
+                      {att().name}
+                    </Text>
+                    <If when={att().sizeBytes !== undefined}>
+                      <Text class="text-xs font-mono text-muted-foreground">
+                        {formatBytes(att().sizeBytes ?? 0)}
+                      </Text>
+                    </If>
+                  </View>
+                </If>
+              )}
+            </Each>
+          </View>
+        </If>
       </View>
     </View>
   );
 }
 
-function AssistantMessageRow(props: { item: Accessor<AssistantMessageItem> }) {
+function AssistantMessageRow(props: {
+  item: Accessor<AssistantMessageItem>;
+  showFork: boolean;
+  forking: boolean;
+  onFork: () => void;
+}) {
   const streaming = computed(() => props.item().streaming);
   return (
     <View class="gap-1">
       <View class="flex-row items-center gap-2 px-1">
-        <Text class="text-xs font-medium text-muted-foreground">Assistant</Text>
+        <Text class="text-xs font-semibold text-foreground/80">Assistant</Text>
         <If when={streaming()}>
-          <Text class="text-xs text-sky-700 dark:text-sky-300">Streaming…</Text>
+          <UiBadge label="Streaming…" tone="info" />
         </If>
         <If when={!streaming()}>
-          <Text class="text-xs text-muted-foreground">
+          <Text class="text-xs font-mono text-muted-foreground">
             {formatClock(props.item().updatedAt)}
           </Text>
         </If>
+        <View class="flex-1" />
+        <If when={props.showFork}>
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label={props.forking ? "Forking…" : "Fork from here"}
+            disabled={props.forking}
+            busy={props.forking}
+            onPress={props.onFork}
+            testID={`fork-from-run-${props.item().runId ?? ""}`}
+          />
+        </If>
       </View>
-      <View class="rounded-xl border border-border bg-card px-4 py-3">
+      <View class="rounded-xl border border-border/80 bg-card px-4 py-3 shadow-sm">
         <TextView
           markdown={props.item().text}
           options={{ streaming: streaming(), preserveLineBreaks: true }}
+          codeBlockActions={[{ id: "copy" }]}
           streamingCaret={
             streaming() ? <View class="ml-0.5 h-4 w-2 rounded-sm bg-primary" /> : undefined
           }
@@ -218,11 +507,11 @@ function AssistantMessageRow(props: { item: Accessor<AssistantMessageItem> }) {
           class="text-sm text-foreground"
           classes={{
             paragraph: "text-sm leading-relaxed",
-            codeBlock: "rounded-md border border-border bg-muted",
-            code: "rounded bg-muted px-1 py-0.5 text-xs",
-            heading1: "text-xl",
-            heading2: "text-lg",
-            heading3: "text-base",
+            codeBlock: "rounded-lg border border-border/80 bg-muted/60 font-mono text-xs",
+            code: "rounded border border-border/60 bg-muted/70 px-1 py-0.5 font-mono text-xs",
+            heading1: "text-lg font-semibold",
+            heading2: "text-base font-semibold",
+            heading3: "text-sm font-semibold",
           }}
         />
       </View>
@@ -233,8 +522,10 @@ function AssistantMessageRow(props: { item: Accessor<AssistantMessageItem> }) {
 function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
   const open = signal(props.item().streaming);
   const streaming = computed(() => props.item().streaming);
+  const preview = computed(() => firstLinePreview(props.item().text, 88));
+
   return (
-    <View class="rounded-lg border border-border/70 bg-muted/30">
+    <View class="rounded-lg border border-border/70 bg-muted/25">
       <Collapsible
         open={open()}
         reveal
@@ -243,13 +534,14 @@ function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
             <TextView
               markdown={props.item().text}
               options={{ streaming: streaming(), preserveLineBreaks: true }}
+              codeBlockActions={[{ id: "copy" }]}
               selectable
               onLinkPress={() => undefined}
               class="text-xs text-muted-foreground"
               classes={{
                 paragraph: "text-xs leading-relaxed",
-                codeBlock: "rounded-md border border-border bg-muted",
-                code: "rounded bg-muted px-1 py-0.5 text-xs",
+                codeBlock: "rounded-md border border-border/70 bg-muted font-mono text-xs",
+                code: "rounded bg-muted px-1 py-0.5 font-mono text-xs",
               }}
             />
           </View>
@@ -259,51 +551,84 @@ function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
           role="button"
           accessibilityState={{ expanded: open() }}
           onPress={() => open.update((value) => !value)}
-          class="flex-row items-center gap-2 px-3 py-2 active:opacity-70"
+          class="flex-row items-center gap-2 px-3 py-1.5 active:opacity-70"
         >
-          <Text class="text-xs font-medium text-muted-foreground">
-            {streaming() ? "Thinking…" : "Thought process"}
+          <Text class="shrink-0 text-xs font-medium text-muted-foreground">
+            {streaming() ? "Thinking…" : "Thought"}
           </Text>
-          <Text class="flex-1 text-xs text-muted-foreground truncate">
-            {streaming() ? "Receiving reasoning…" : "Review the model's reasoning"}
+          <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground/80">
+            {preview() !== "" ? preview() : "Reasoning"}
           </Text>
-          <Text class="text-xs text-muted-foreground">{open() ? "Hide" : "Show"}</Text>
+          <Text class="shrink-0 text-xs text-muted-foreground">{open() ? "Hide" : "Show"}</Text>
         </View>
       </Collapsible>
     </View>
   );
 }
 
-function ToolCallRow(props: { item: Accessor<ToolCallItem> }) {
+function ToolCallRow(props: {
+  item: Accessor<ToolCallItem>;
+  onOpenFile: ((path: string) => void) | undefined;
+}) {
   const open = signal(false);
   const status = computed(() => toolStatusMeta(props.item().status));
   const inputText = computed(() => formatPayload(props.item().input));
   const outputText = computed(() => formatPayload(props.item().output));
+  const detectedPaths = computed(() => extractToolPaths(props.item().input));
+  const commandSummary = computed(() => extractToolCommand(props.item().input));
   const hasDetails = computed(
     () =>
       inputText().trim() !== "" ||
       outputText().trim() !== "" ||
       props.item().exitCode !== undefined,
   );
-  const summary = computed(() => {
-    const exitCode = props.item().exitCode;
-    if (exitCode !== undefined) return `Exit code: ${exitCode}`;
-    if (props.item().status === "inProgress") return "Running tool…";
-    if (props.item().status === "pending") return "Waiting to start";
-    return status().label;
+  const inlineSummary = computed(() => {
+    const cmd = commandSummary();
+    if (cmd !== null) return `$ ${cmd}`;
+    const firstPath = detectedPaths()[0];
+    if (firstPath !== undefined) return firstPath;
+    if (props.item().status === "inProgress") return "Running…";
+    if (props.item().status === "pending") return "Queued";
+    return "";
   });
 
   return (
-    <View class="rounded-lg border border-border bg-card">
+    <View class="rounded-lg border border-border/80 bg-card/80">
       <Collapsible
         open={open()}
         reveal
         content={
-          <View class="border-t border-border/60 gap-2 px-3 py-2">
+          <View class="gap-2 border-t border-border/60 px-3 py-2">
+            <If when={detectedPaths().length > 0}>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Text class="text-xs text-muted-foreground">Files:</Text>
+                <Each of={detectedPaths()} key={(path) => path}>
+                  {(path) => (
+                    <If when={props.onOpenFile !== undefined}>
+                      <Button
+                        onPress={() => props.onOpenFile?.(path())}
+                        class="rounded-md border border-border bg-muted/60 px-2 py-0.5 hover:bg-accent"
+                      >
+                        <Text class="text-xs font-mono text-foreground">{path()}</Text>
+                      </Button>
+                    </If>
+                  )}
+                </Each>
+                <Each of={detectedPaths()} key={(path) => `plain:${path}`}>
+                  {(path) => (
+                    <If when={props.onOpenFile === undefined}>
+                      <View class="rounded-md border border-border bg-muted/60 px-2 py-0.5">
+                        <Text class="text-xs font-mono text-foreground">{path()}</Text>
+                      </View>
+                    </If>
+                  )}
+                </Each>
+              </View>
+            </If>
             <If when={inputText().trim() !== ""}>
               <View class="gap-1">
                 <Text class="text-xs font-medium text-muted-foreground">Arguments</Text>
-                <View class="rounded-md border border-border bg-muted/50 p-2" selectable>
+                <View class="rounded-md border border-border/70 bg-muted/45 p-2" selectable>
                   <Text class="text-xs font-mono text-foreground">{inputText()}</Text>
                 </View>
               </View>
@@ -311,14 +636,14 @@ function ToolCallRow(props: { item: Accessor<ToolCallItem> }) {
             <If when={outputText().trim() !== ""}>
               <View class="gap-1">
                 <Text class="text-xs font-medium text-muted-foreground">Output</Text>
-                <View class="rounded-md border border-border bg-muted/50 p-2" selectable>
+                <View class="rounded-md border border-border/70 bg-muted/45 p-2" selectable>
                   <Text class="text-xs font-mono text-foreground">{outputText()}</Text>
                 </View>
               </View>
             </If>
             <If when={!hasDetails()}>
               <Text class="text-xs text-muted-foreground">
-                This tool call has no arguments or output to show.
+                No arguments or output recorded for this tool call.
               </Text>
             </If>
           </View>
@@ -328,14 +653,84 @@ function ToolCallRow(props: { item: Accessor<ToolCallItem> }) {
           role="button"
           accessibilityState={{ expanded: open() }}
           onPress={() => open.update((value) => !value)}
-          class="flex-row items-center gap-2 px-3 py-2 active:opacity-70"
+          class="flex-row items-center gap-2 px-3 py-1.5 active:opacity-70"
         >
-          <Text class="text-xs font-semibold text-foreground">{props.item().toolName}</Text>
+          <Text class="shrink-0 text-xs font-mono font-semibold text-foreground">
+            {props.item().toolName}
+          </Text>
           <UiBadge label={status().label} tone={status().tone} />
-          <Text class="flex-1 text-xs text-muted-foreground truncate">{summary()}</Text>
-          <Text class="text-xs text-muted-foreground">{open() ? "Hide" : "Details"}</Text>
+          <If when={props.item().exitCode !== undefined}>
+            <UiBadge
+              label={`exit ${props.item().exitCode}`}
+              tone={props.item().exitCode === 0 ? "neutral" : "danger"}
+              mono
+            />
+          </If>
+          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground">
+            {inlineSummary()}
+          </Text>
+          <Text class="shrink-0 text-xs text-muted-foreground">{open() ? "Hide" : "Details"}</Text>
         </View>
       </Collapsible>
+      <If when={!open() && detectedPaths().length > 0 && props.onOpenFile !== undefined}>
+        <View class="flex-row flex-wrap items-center gap-1.5 border-t border-border/40 px-3 py-1">
+          <Each of={detectedPaths()} key={(path) => `chip:${path}`}>
+            {(path) => (
+              <Button
+                onPress={() => props.onOpenFile?.(path())}
+                class="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 hover:bg-accent"
+              >
+                <Text class="text-xs font-mono text-muted-foreground hover:text-foreground">
+                  {path()}
+                </Text>
+              </Button>
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function DelegatedTaskCard(props: {
+  task: Accessor<DelegatedTaskRecord>;
+  onOpenChild: () => void;
+}) {
+  const meta = computed(() => delegatedStateMeta(props.task()));
+  return (
+    <View class="gap-1.5 rounded-lg border border-sky-500/25 bg-sky-500/5 px-3 py-2">
+      <View class="flex-row flex-wrap items-center gap-2">
+        <UiBadge label={props.task().role ?? "Subagent"} tone="accent" />
+        <Text class="flex-1 min-w-0 truncate text-xs font-semibold text-foreground">
+          {props.task().title}
+        </Text>
+        <UiBadge label={meta().label} tone={meta().tone} />
+        <If when={props.task().hasPendingApproval}>
+          <UiBadge label="Approval needed" tone="warning" />
+        </If>
+        <If when={props.task().hasPendingQuestion}>
+          <UiBadge label="Question" tone="warning" />
+        </If>
+        <UiButton
+          size="xs"
+          variant="secondary"
+          label="Open child"
+          onPress={props.onOpenChild}
+          testID={`open-child-${props.task().taskId}`}
+        />
+      </View>
+      <View class="flex-row items-center gap-2">
+        <Text class="text-xs font-mono text-muted-foreground truncate">
+          {props.task().modelSelection.model}
+        </Text>
+        <If when={props.task().summary}>
+          {(summary) => (
+            <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
+              {`· ${summary()}`}
+            </Text>
+          )}
+        </If>
+      </View>
     </View>
   );
 }
@@ -356,11 +751,11 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
       }}
     >
       <View class="flex-row items-center gap-2">
-        <Text class="text-xs font-medium text-foreground">
+        <Text class="text-xs font-semibold text-foreground">
           {requestKindLabel(props.item().kind)}
         </Text>
         <UiBadge label={status().label} tone={status().tone} />
-        <Text class="flex-1 text-xs text-muted-foreground">
+        <Text class="flex-1 text-xs font-mono text-muted-foreground">
           {formatClock(props.item().createdAt)}
         </Text>
       </View>
@@ -394,7 +789,9 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
         )}
       </Each>
       <If when={props.item().decision !== undefined}>
-        <Text class="text-xs text-muted-foreground">{`Decision: ${props.item().decision}`}</Text>
+        <Text class="text-xs font-mono text-muted-foreground">
+          {`Decision: ${props.item().decision}`}
+        </Text>
       </If>
       <If when={props.item().answers !== undefined}>
         <View class="gap-1">
@@ -417,9 +814,9 @@ function ErrorRow(props: { item: Accessor<ErrorItem> }) {
       <View class="flex-row items-center gap-2">
         <UiBadge label="Error" tone="danger" />
         <If when={props.item().code}>
-          {(code) => <Text class="text-xs text-muted-foreground">{code()}</Text>}
+          {(code) => <Text class="text-xs font-mono text-muted-foreground">{code()}</Text>}
         </If>
-        <Text class="flex-1 text-xs text-muted-foreground">
+        <Text class="flex-1 text-xs font-mono text-muted-foreground">
           {formatClock(props.item().createdAt)}
         </Text>
       </View>
@@ -436,9 +833,9 @@ function ErrorRow(props: { item: Accessor<ErrorItem> }) {
 function SystemNoteRow(props: { item: Accessor<SystemNoteItem> }) {
   return (
     <View
-      class="rounded-md border px-3 py-2"
+      class="rounded-md border px-3 py-1.5"
       classList={{
-        "border-border bg-muted/40": props.item().level === "info",
+        "border-border/70 bg-muted/35": props.item().level === "info",
         "border-amber-500/30 bg-amber-500/10": props.item().level === "warning",
         "border-red-500/30 bg-red-500/10": props.item().level === "error",
       }}
@@ -451,7 +848,9 @@ function SystemNoteRow(props: { item: Accessor<SystemNoteItem> }) {
             : "System error"}
         {` · ${formatClock(props.item().createdAt)}`}
       </Text>
-      <Text class="text-sm text-foreground select-text">{props.item().message}</Text>
+      <Text class="text-xs leading-relaxed text-foreground select-text">
+        {props.item().message}
+      </Text>
     </View>
   );
 }

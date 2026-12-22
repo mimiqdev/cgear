@@ -1,38 +1,135 @@
 import type { InputRef } from "nsh";
-import { computed, effect, signal, Text, View } from "nsh";
-import { Input, Select } from "nsh/base";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { Button, Input, Select } from "nsh/base";
 
-import type { ModelSelection, RuntimeMode } from "../contracts";
+import type {
+  ChatAttachment,
+  ModelSelection,
+  ProviderInstanceId,
+  RuntimeMode,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { ModelPicker } from "./ModelPicker";
 import {
   RUNTIME_MODES,
   currentEffortValue,
-  decodeModelValue,
   describeError,
   dispatchChecked,
   effectiveRuntimeModeCeiling,
-  encodeModelValue,
   environmentById,
   findModelInfo,
   findModelInfoForSelection,
-  modelLabelForSelection,
-  modelSelectItems,
+  formatBytes,
   primaryEffortOption,
   runtimeModeAllowed,
   runtimeModeLabel,
   thinkingLabel,
   withModelOption,
 } from "./logic";
-import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
+import { SelectTrigger, UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
   registry: ClientRegistry;
+}
+
+interface MentionSuggestion {
+  path: string;
+  source: "file" | "dir" | "match";
+}
+
+function detectMention(text: string): { query: string; startIndex: number } | null {
+  const match = /(?:^|\s)@([^\s@]*)$/.exec(text);
+  if (match === null) return null;
+  const query = match[1] ?? "";
+  const atIndex = text.lastIndexOf(`@${query}`);
+  if (atIndex === -1) return null;
+  return { query, startIndex: atIndex };
+}
+
+function basenameOf(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx === -1 ? normalized : normalized.slice(idx + 1) || normalized;
+}
+
+function guessMimeType(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".md")) return "text/markdown";
+  if (lower.endsWith(".ts") || lower.endsWith(".tsx")) return "text/typescript";
+  if (lower.endsWith(".js") || lower.endsWith(".jsx")) return "text/javascript";
+  if (lower.endsWith(".rs")) return "text/x-rust";
+  return "text/plain";
+}
+
+function parseImageAttachmentInput(
+  raw: string,
+  customName: string,
+): { attachment: ChatAttachment } | { error: string } {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return { error: "Paste an image data URL or base64 payload." };
+  }
+
+  let mimeType = "image/png";
+  let dataBase64 = trimmed;
+  if (trimmed.startsWith("data:")) {
+    const match = /^data:([^;,]+)?(?:;base64)?,([\s\S]+)$/i.exec(trimmed);
+    if (match === null) {
+      return { error: "Invalid data URL. Expected data:image/png;base64,…" };
+    }
+    mimeType = (match[1] ?? "image/png").trim().toLowerCase();
+    dataBase64 = (match[2] ?? "").replace(/\s+/g, "");
+  } else {
+    dataBase64 = trimmed.replace(/\s+/g, "");
+  }
+
+  if (dataBase64 === "") {
+    return { error: "Image payload is empty." };
+  }
+
+  const padding = dataBase64.endsWith("==") ? 2 : dataBase64.endsWith("=") ? 1 : 0;
+  const sizeBytes = Math.max(0, Math.floor((dataBase64.length * 3) / 4) - padding);
+  const ext = mimeType.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+  const name = customName.trim() !== "" ? customName.trim() : `image-${Date.now()}.${ext}`;
+
+  return {
+    attachment: {
+      id: crypto.randomUUID(),
+      name,
+      mimeType,
+      dataBase64,
+      sizeBytes,
+    },
+  };
 }
 
 export function ChatComposer(props: ChatComposerProps) {
   const draft = signal("");
   const busyAction = signal<string | null>(null);
   const error = signal<string | null>(null);
+
+  // Attachments state
+  const attachments = signal<ChatAttachment[]>([]);
+  const attachPanelOpen = signal(false);
+  const attachTab = signal<"file" | "image">("file");
+  const attachFilePath = signal("");
+  const attachImageData = signal("");
+  const attachImageName = signal("");
+  const attachError = signal<string | null>(null);
+
+  // @ file mention autocomplete state
+  const mentionSuggestions = signal<MentionSuggestion[]>([]);
+  const mentionLoading = signal(false);
+  const dismissedMentionDraft = signal<string | null>(null);
+  const cachedDirEntries = new Map<string, MentionSuggestion[]>();
+  let mentionGeneration = 0;
+  let lastMentionContext = "";
   let composerInput: InputRef | undefined;
 
   const store = computed(() => props.registry.activeStore());
@@ -55,7 +152,17 @@ export function ChatComposer(props: ChatComposerProps) {
   effect(() => {
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
+    const contextKey = `${environmentId ?? ""}:${threadId ?? ""}`;
     error.set(null);
+    attachError.set(null);
+    if (contextKey !== lastMentionContext) {
+      lastMentionContext = contextKey;
+      cachedDirEntries.clear();
+      mentionSuggestions.set([]);
+      mentionLoading.set(false);
+      dismissedMentionDraft.set(null);
+      attachments.set([]);
+    }
     if (environmentId === null || threadId === null) {
       draft.set("");
       return;
@@ -63,13 +170,115 @@ export function ChatComposer(props: ChatComposerProps) {
     draft.set(props.registry.getDraft(environmentId, threadId));
   });
 
-  const modelSelection = computed(() => activeThread()?.modelSelection ?? null);
-  const modelItems = computed(() => modelSelectItems(store(), modelSelection()));
-  const modelValue = computed(() => {
-    const selection = modelSelection();
-    if (selection === null) return "";
-    return encodeModelValue(selection.instanceId, selection.model);
+  const activeMention = computed(() => {
+    const currentDraft = draft();
+    if (dismissedMentionDraft() === currentDraft) return null;
+    return detectMention(currentDraft);
   });
+
+  effect(() => {
+    const mention = activeMention();
+    const environmentId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (mention === null || environmentId === null || threadId === null) {
+      mentionGeneration += 1;
+      mentionSuggestions.set([]);
+      mentionLoading.set(false);
+      return;
+    }
+
+    const mine = ++mentionGeneration;
+    const rawQuery = mention.query;
+    const lowerQuery = rawQuery.toLowerCase();
+    const slashIdx = rawQuery.lastIndexOf("/");
+    const dir = slashIdx === -1 ? "" : rawQuery.slice(0, slashIdx);
+    const cacheKey = `${environmentId}:${threadId}:${dir}`;
+
+    const applyLocalFilter = (searchPaths: readonly string[] = []) => {
+      const merged: MentionSuggestion[] = [];
+      const seen = new Set<string>();
+      const push = (item: MentionSuggestion) => {
+        if (seen.has(item.path)) return;
+        if (lowerQuery !== "" && !item.path.toLowerCase().includes(lowerQuery)) return;
+        seen.add(item.path);
+        merged.push(item);
+      };
+
+      const fromDir = cachedDirEntries.get(cacheKey) ?? [];
+      for (const item of fromDir) push(item);
+      if (dir !== "") {
+        const rootEntries = cachedDirEntries.get(`${environmentId}:${threadId}:`) ?? [];
+        for (const item of rootEntries) push(item);
+      }
+      for (const path of searchPaths) {
+        if (seen.has(path)) continue;
+        seen.add(path);
+        merged.push({ path, source: "match" });
+      }
+      merged.sort((a, b) => {
+        const aNameMatch = basenameOf(a.path).toLowerCase().includes(lowerQuery);
+        const bNameMatch = basenameOf(b.path).toLowerCase().includes(lowerQuery);
+        if (aNameMatch !== bNameMatch) return aNameMatch ? -1 : 1;
+        if (a.source !== b.source) {
+          if (a.source === "file") return -1;
+          if (b.source === "file") return 1;
+        }
+        return a.path.localeCompare(b.path);
+      });
+      mentionSuggestions.set(merged.slice(0, 8));
+    };
+
+    if (cachedDirEntries.has(cacheKey)) {
+      applyLocalFilter();
+    }
+
+    const timer = setTimeout(() => {
+      mentionLoading.set(true);
+      const tasks: Promise<void>[] = [];
+      if (!cachedDirEntries.has(cacheKey)) {
+        tasks.push(
+          props.registry
+            .listFiles(environmentId, threadId, dir !== "" ? dir : undefined)
+            .then((entries) => {
+              if (mine !== mentionGeneration) return;
+              cachedDirEntries.set(
+                cacheKey,
+                entries.map((entry) => ({
+                  path: entry.path,
+                  source: entry.isDir ? "dir" : "file",
+                })),
+              );
+            })
+            .catch(() => undefined),
+        );
+      }
+
+      let foundSearchPaths: string[] = [];
+      if (rawQuery.length >= 2 && !rawQuery.endsWith("/")) {
+        tasks.push(
+          props.registry
+            .searchFiles(environmentId, threadId, rawQuery)
+            .then((matches) => {
+              if (mine !== mentionGeneration) return;
+              foundSearchPaths = matches.map((m) => m.path);
+            })
+            .catch(() => undefined),
+        );
+      }
+
+      void Promise.all(tasks).finally(() => {
+        if (mine !== mentionGeneration) return;
+        applyLocalFilter(foundSearchPaths);
+        mentionLoading.set(false);
+      });
+    }, rawQuery === "" ? 0 : 140);
+
+    cleanup(() => {
+      clearTimeout(timer);
+    });
+  });
+
+  const modelSelection = computed(() => activeThread()?.modelSelection ?? null);
   const modelInfo = computed(() => findModelInfoForSelection(store(), modelSelection()));
   const effortState = computed(() => currentEffortValue(modelInfo(), modelSelection()));
   const thinkingValue = computed(() => effortState()?.value ?? "off");
@@ -110,6 +319,9 @@ export function ChatComposer(props: ChatComposerProps) {
     if (thread === null) return false;
     return thread.status === "running" || thread.status === "waiting_approval";
   });
+  const canSend = computed(
+    () => busyAction() === null && (draft().trim() !== "" || attachments().length > 0),
+  );
 
   const changeDraft = (value: string) => {
     draft.set(value);
@@ -122,8 +334,58 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const clearComposer = () => {
+  const applyMention = (suggestion: MentionSuggestion) => {
+    const mention = activeMention();
+    if (mention === null) return;
+    const prefix = draft().slice(0, mention.startIndex);
+    const replacement = suggestion.source === "dir" ? `@${suggestion.path}/` : `@${suggestion.path} `;
+    changeDraft(`${prefix}${replacement}`);
+    if (suggestion.source !== "dir") {
+      mentionSuggestions.set([]);
+    }
+  };
+
+  const addFileAttachment = () => {
+    const path = attachFilePath().trim();
+    if (path === "") {
+      attachError.set("Enter a workspace file path.");
+      return;
+    }
+    attachError.set(null);
+    attachments.update((list) => [
+      ...list,
+      {
+        id: crypto.randomUUID(),
+        name: basenameOf(path),
+        mimeType: guessMimeType(path),
+        filePath: path,
+      },
+    ]);
+    attachFilePath.set("");
+  };
+
+  const addImageAttachment = () => {
+    const parsed = parseImageAttachmentInput(attachImageData(), attachImageName());
+    if ("error" in parsed) {
+      attachError.set(parsed.error);
+      return;
+    }
+    attachError.set(null);
+    attachments.update((list) => [...list, parsed.attachment]);
+    attachImageData.set("");
+    attachImageName.set("");
+  };
+
+  const removeAttachment = (id: string) => {
+    attachments.update((list) => list.filter((entry) => entry.id !== id));
+  };
+
+  const clearComposer = (clearAttachments: boolean) => {
     draft.set("");
+    if (clearAttachments) {
+      attachments.set([]);
+      attachPanelOpen.set(false);
+    }
     composerInput?.commitComposition();
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
@@ -151,19 +413,14 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const changeModel = (value: string | null) => {
-    if (value === null) return;
-    const parsed = decodeModelValue(value);
-    if (parsed === null) return;
+  const changeModel = (instanceId: ProviderInstanceId, modelId: string) => {
+    const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (thread === null) return;
-    const info = findModelInfo(store(), parsed.instanceId, parsed.model);
-    const nextOption = primaryEffortOption(info, parsed.instanceId);
+    const info = findModelInfo(store(), instanceId, modelId);
+    const nextOption = primaryEffortOption(info, instanceId);
     const previousValue = effortState()?.value ?? null;
-    let selection: ModelSelection = {
-      instanceId: parsed.instanceId,
-      model: parsed.model,
-    };
+    let selection: ModelSelection = { instanceId, model: modelId };
     if (nextOption !== null) {
       const nextLevel =
         previousValue !== null && nextOption.values.includes(previousValue)
@@ -172,6 +429,11 @@ export function ChatComposer(props: ChatComposerProps) {
       if (nextLevel !== null) {
         selection = withModelOption(selection, nextOption.id, nextLevel);
       }
+    }
+    if (environmentId !== null) {
+      void props.registry
+        .recordModelUsage(environmentId, thread.projectId, selection)
+        .catch(() => undefined);
     }
     void updateThread({ modelSelection: selection });
   };
@@ -190,13 +452,20 @@ export function ChatComposer(props: ChatComposerProps) {
     if (value === null) return;
     const mode = RUNTIME_MODES.find((entry) => entry === value);
     if (mode === undefined) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    if (environmentId !== null) {
+      void props.registry.setPreferredRuntimeMode(environmentId, mode).catch(() => undefined);
+    }
     void updateThread({ runtimeMode: mode });
   };
 
   const runAction = async (kind: "send" | "steer" | "queue") => {
     if (busyAction() !== null) return;
     const text = draft().trim();
-    if (text === "") return;
+    const currentAttachments = attachments();
+    if (kind === "steer" && text === "") return;
+    if (kind !== "steer" && text === "" && currentAttachments.length === 0) return;
+
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
@@ -212,7 +481,9 @@ export function ChatComposer(props: ChatComposerProps) {
           createdBy: "user",
           creationSource: "client",
           queueIfRunning: false,
+          ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
         });
+        clearComposer(true);
       } else if (kind === "steer") {
         const targetRunId =
           thread.activeRunId ??
@@ -229,6 +500,7 @@ export function ChatComposer(props: ChatComposerProps) {
           createdBy: "user",
           creationSource: "client",
         });
+        clearComposer(false);
       } else {
         await dispatchChecked(props.registry, environmentId, {
           type: "runSendMessage",
@@ -238,9 +510,10 @@ export function ChatComposer(props: ChatComposerProps) {
           createdBy: "user",
           creationSource: "client",
           queueIfRunning: true,
+          ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
         });
+        clearComposer(true);
       }
-      clearComposer();
     } catch (actionError) {
       error.set(describeError(actionError));
     } finally {
@@ -273,131 +546,318 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const submitFromKeyboard = () => {
-    if (busyAction() !== null || draft().trim() === "") return;
+    if (!canSend()) return;
     if (running()) void runAction("queue");
     else void runAction("send");
   };
 
   return (
-    <View class="shrink-0 border-t border-border bg-background p-3">
-      <View class="gap-2 rounded-xl border border-border bg-card p-3">
-        <Input
-          ref={composerInput}
-          value={draft()}
-          onChange={({ value }) => changeDraft(value)}
-          onSubmit={() => submitFromKeyboard()}
-          placeholder={running() ? "Queue a follow-up message…" : "Send a message…"}
-          multiline
-          submitBehavior="submit"
-          autoCapitalize="sentences"
-          autoCorrect={false}
-          testID="composer-input"
-          class="w-full text-sm text-foreground placeholder:text-muted-foreground"
-          style={{ minHeight: 52, maxHeight: 140 }}
-        />
-
-        <UiErrorBanner message={error()} />
-
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Select
-            items={modelItems()}
-            value={modelValue()}
-            onChange={({ value }) => changeModel(value)}
-            accessibilityLabel="Model"
-            trigger={
-              <SelectTrigger
-                label={modelLabelForSelection(store(), modelSelection())}
-                minWidth={136}
-                maxWidth={220}
+    <View class="shrink-0 border-t border-border/80 bg-background px-4 pb-3 pt-2">
+      <View class="w-full max-w-3xl self-center gap-1.5">
+        <If when={activeMention() !== null && (mentionSuggestions().length > 0 || mentionLoading())}>
+          <View
+            testID="composer-mention-list"
+            class="gap-1 rounded-lg border border-border bg-popover p-1.5 shadow-md"
+          >
+            <View class="flex-row items-center gap-2 px-1.5 py-0.5">
+              <Text class="text-xs font-medium text-muted-foreground">
+                {mentionLoading() ? "Searching workspace files…" : "Mention a file"}
+              </Text>
+              <View class="flex-1" />
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="Dismiss"
+                onPress={() => dismissedMentionDraft.set(draft())}
               />
+            </View>
+            <Scroll style={{ maxHeight: 176 }} contentClass="gap-0.5">
+              <Each of={mentionSuggestions()} key={(item) => `${item.source}:${item.path}`}>
+                {(item) => (
+                  <View
+                    role="button"
+                    onPress={() => applyMention(item())}
+                    class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent active:opacity-80"
+                  >
+                    <UiBadge
+                      label={item().source === "dir" ? "DIR" : item().source === "match" ? "HIT" : "FILE"}
+                      tone={item().source === "dir" ? "info" : "neutral"}
+                      mono
+                    />
+                    <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                      {item().path}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </Scroll>
+          </View>
+        </If>
+
+        <View class="gap-2 rounded-xl border border-border bg-card p-3 shadow-sm">
+          <Input
+            ref={composerInput}
+            value={draft()}
+            onChange={({ value }) => changeDraft(value)}
+            onSubmit={() => submitFromKeyboard()}
+            placeholder={
+              running()
+                ? "Queue a follow-up… (type @ to mention a file)"
+                : "Send a message… (type @ to mention a file)"
             }
-            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-            groupClass="px-2 pb-1 pt-2 text-xs text-muted-foreground"
+            multiline
+            submitBehavior="submit"
+            autoCapitalize="sentences"
+            autoCorrect={false}
+            testID="composer-input"
+            class="w-full text-sm leading-relaxed text-foreground placeholder:text-muted-foreground"
+            style={{ minHeight: 48, maxHeight: 148 }}
           />
-          <If when={thinkingItems().length > 0}>
+
+          <If when={attachPanelOpen()}>
+            <View
+              testID="composer-attach-panel"
+              class="gap-2 rounded-lg border border-border/80 bg-muted/40 p-2.5"
+            >
+              <View class="flex-row items-center gap-1.5">
+                <Button
+                  selected={attachTab() === "file"}
+                  onPress={() => {
+                    attachTab.set("file");
+                    attachError.set(null);
+                  }}
+                  class="rounded-md border px-2 py-0.5 text-xs font-medium"
+                  classList={{
+                    "border-primary/40 bg-primary/10 text-foreground": attachTab() === "file",
+                    "border-transparent text-muted-foreground hover:bg-accent":
+                      attachTab() !== "file",
+                  }}
+                >
+                  <Text class="text-xs font-medium">Workspace file</Text>
+                </Button>
+                <Button
+                  selected={attachTab() === "image"}
+                  onPress={() => {
+                    attachTab.set("image");
+                    attachError.set(null);
+                  }}
+                  class="rounded-md border px-2 py-0.5 text-xs font-medium"
+                  classList={{
+                    "border-primary/40 bg-primary/10 text-foreground": attachTab() === "image",
+                    "border-transparent text-muted-foreground hover:bg-accent":
+                      attachTab() !== "image",
+                  }}
+                >
+                  <Text class="text-xs font-medium">Image data URL / base64</Text>
+                </Button>
+                <View class="flex-1" />
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label="Done"
+                  onPress={() => attachPanelOpen.set(false)}
+                />
+              </View>
+
+              <If when={attachTab() === "file"}>
+                <View class="flex-row items-center gap-2">
+                  <Input
+                    value={attachFilePath()}
+                    onChange={({ value }) => attachFilePath.set(value)}
+                    onSubmit={addFileAttachment}
+                    placeholder="src/ui/Timeline.tsx"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    submitBehavior="submit"
+                    testID="composer-attach-file-input"
+                    class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
+                  />
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    label="Add file"
+                    onPress={addFileAttachment}
+                    testID="composer-attach-file-add"
+                  />
+                </View>
+              </If>
+
+              <If when={attachTab() === "image"}>
+                <View class="gap-1.5">
+                  <View class="flex-row items-center gap-2">
+                    <Input
+                      value={attachImageName()}
+                      onChange={({ value }) => attachImageName.set(value)}
+                      placeholder="screenshot.png (optional)"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      testID="composer-attach-image-name"
+                      class="w-48 rounded-md border border-input bg-background px-2.5 py-1 text-xs text-foreground placeholder:text-muted-foreground"
+                    />
+                    <Text class="flex-1 text-xs text-muted-foreground">
+                      Paste a data:image/...;base64,... URL or raw base64 string
+                    </Text>
+                  </View>
+                  <View class="flex-row items-center gap-2">
+                    <Input
+                      value={attachImageData()}
+                      onChange={({ value }) => attachImageData.set(value)}
+                      onSubmit={addImageAttachment}
+                      placeholder="data:image/png;base64,iVBORw0KGgo…"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      submitBehavior="submit"
+                      testID="composer-attach-image-input"
+                      class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="secondary"
+                      label="Add image"
+                      onPress={addImageAttachment}
+                      testID="composer-attach-image-add"
+                    />
+                  </View>
+                </View>
+              </If>
+
+              <UiErrorBanner message={attachError()} />
+            </View>
+          </If>
+
+          <If when={attachments().length > 0}>
+            <View class="flex-row flex-wrap items-center gap-1.5" testID="composer-attachments">
+              <Each of={attachments()} key={(item) => item.id}>
+                {(item) => (
+                  <View class="flex-row items-center gap-1.5 rounded-full border border-border bg-muted/60 pl-2 pr-1 py-0.5">
+                    <UiBadge
+                      label={item().filePath !== undefined ? "FILE" : "IMG"}
+                      tone={item().filePath !== undefined ? "neutral" : "info"}
+                      mono
+                    />
+                    <Text class="max-w-44 truncate text-xs font-mono text-foreground">
+                      {item().name}
+                    </Text>
+                    <If when={item().sizeBytes !== undefined}>
+                      <Text class="text-xs font-mono text-muted-foreground">
+                        {formatBytes(item().sizeBytes ?? 0)}
+                      </Text>
+                    </If>
+                    <Button
+                      accessibilityLabel={`Remove ${item().name}`}
+                      onPress={() => removeAttachment(item().id)}
+                      class="rounded-full px-1.5 py-0.5 hover:bg-accent"
+                    >
+                      <Text class="text-xs text-muted-foreground">×</Text>
+                    </Button>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+
+          <UiErrorBanner message={error()} />
+
+          <View class="flex-row flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+            <ModelPicker
+              registry={props.registry}
+              selection={modelSelection()}
+              onSelect={changeModel}
+              disabled={activeThread() === null}
+              testID="composer-model-picker"
+            />
+            <If when={thinkingItems().length > 0}>
+              <Select
+                items={thinkingItems()}
+                value={thinkingValue()}
+                onChange={({ value }) => changeThinking(value)}
+                accessibilityLabel={thinkingLabelPrefix()}
+                trigger={
+                  <SelectTrigger
+                    label={`${thinkingLabelPrefix()}: ${thinkingLabel(thinkingValue())}`}
+                    minWidth={112}
+                    maxWidth={170}
+                  />
+                }
+                popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+              />
+            </If>
             <Select
-              items={thinkingItems()}
-              value={thinkingValue()}
-              onChange={({ value }) => changeThinking(value)}
-              accessibilityLabel={thinkingLabelPrefix()}
+              items={runtimeItems()}
+              value={runtimeValue()}
+              onChange={({ value }) => changeRuntimeMode(value)}
+              accessibilityLabel="Thread permission"
               trigger={
                 <SelectTrigger
-                  label={`${thinkingLabelPrefix()}: ${thinkingLabel(thinkingValue())}`}
+                  label={runtimeModeLabel(runtimeValue())}
                   minWidth={128}
-                  maxWidth={180}
+                  maxWidth={190}
                 />
               }
               popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
               itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
             />
-          </If>
-          <Select
-            items={runtimeItems()}
-            value={runtimeValue()}
-            onChange={({ value }) => changeRuntimeMode(value)}
-            accessibilityLabel="Thread permission"
-            trigger={
-              <SelectTrigger
-                label={runtimeModeLabel(runtimeValue())}
-                minWidth={140}
-                maxWidth={200}
-              />
-            }
-            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-          />
+            <UiButton
+              size="sm"
+              variant={attachPanelOpen() ? "primary" : "ghost"}
+              selected={attachPanelOpen()}
+              label={attachments().length > 0 ? `Attach (${attachments().length})` : "Attach"}
+              onPress={() => attachPanelOpen.update((open) => !open)}
+              testID="composer-attach"
+            />
 
-          <View class="flex-1" />
+            <View class="flex-1" />
 
-          <View class="flex-row flex-wrap items-center gap-2">
-            <If when={running()}>
-              <UiButton
-                size="sm"
-                variant="secondary"
-                label="Stop"
-                disabled={busyAction() !== null}
-                onPress={() => void stopRun()}
-                testID="composer-stop"
-              />
-              <UiButton
-                size="sm"
-                variant="secondary"
-                label="Steer"
-                disabled={busyAction() !== null || draft().trim() === ""}
-                busy={busyAction() === "steer"}
-                onPress={() => void runAction("steer")}
-                testID="composer-steer"
-              />
-              <UiButton
-                size="sm"
-                variant="primary"
-                label="Queue"
-                disabled={busyAction() !== null || draft().trim() === ""}
-                busy={busyAction() === "queue"}
-                onPress={() => void runAction("queue")}
-                testID="composer-queue"
-              />
-            </If>
-            <If when={!running()}>
-              <UiButton
-                size="sm"
-                variant="primary"
-                label="Send"
-                disabled={busyAction() !== null || draft().trim() === ""}
-                busy={busyAction() === "send"}
-                onPress={() => void runAction("send")}
-                testID="composer-send"
-              />
-            </If>
+            <View class="flex-row flex-wrap items-center gap-1.5">
+              <If when={running()}>
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  label="Stop"
+                  disabled={busyAction() !== null}
+                  onPress={() => void stopRun()}
+                  testID="composer-stop"
+                />
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  label="Steer"
+                  disabled={busyAction() !== null || draft().trim() === ""}
+                  busy={busyAction() === "steer"}
+                  onPress={() => void runAction("steer")}
+                  testID="composer-steer"
+                />
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  label="Queue"
+                  disabled={!canSend()}
+                  busy={busyAction() === "queue"}
+                  onPress={() => void runAction("queue")}
+                  testID="composer-queue"
+                />
+              </If>
+              <If when={!running()}>
+                <UiButton
+                  size="sm"
+                  variant="primary"
+                  label="Send"
+                  disabled={!canSend()}
+                  busy={busyAction() === "send"}
+                  onPress={() => void runAction("send")}
+                  testID="composer-send"
+                />
+              </If>
+            </View>
           </View>
         </View>
 
-        <View class="flex-row flex-wrap items-center gap-2">
+        <View class="flex-row flex-wrap items-center gap-2 px-1">
           <Text class="text-xs text-muted-foreground">
             {running()
-              ? "Enter queues a follow-up · Shift+Enter adds a new line"
-              : "Enter sends · Shift+Enter adds a new line"}
+              ? "Enter queues · Shift+Enter new line · @ mention file"
+              : "Enter sends · Shift+Enter new line · @ mention file"}
           </Text>
           <View class="flex-1" />
           <If when={runtimeCeiling() !== "full-access"}>
