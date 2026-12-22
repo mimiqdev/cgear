@@ -1,0 +1,151 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ids::{EnvironmentId, IsoDateTime, SessionId, ThreadId};
+use crate::orchestration::{
+    CommandReceipt, OrchestrationCommand, ShellStreamMessage, ThreadStreamMessage,
+};
+use crate::permissions::RuntimeMode;
+use crate::provider::ProviderInstanceDescriptor;
+
+/// Direct-IP authorization scopes (no T3 Connect / relay / guest-share scopes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuthScope {
+    #[serde(rename = "orchestration:read")]
+    OrchestrationRead,
+    #[serde(rename = "orchestration:operate")]
+    OrchestrationOperate,
+    #[serde(rename = "providers:manage")]
+    ProvidersManage,
+    #[serde(rename = "access:read")]
+    AccessRead,
+    #[serde(rename = "access:write")]
+    AccessWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentDescriptor {
+    pub environment_id: EnvironmentId,
+    pub name: String,
+    pub version: String,
+    pub protocol_version: u32,
+    pub listen_addr: String,
+    pub requires_pairing: bool,
+    #[serde(default)]
+    pub providers: Vec<ProviderInstanceDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingInvite {
+    pub id: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub scopes: Vec<AuthScope>,
+    pub max_runtime_mode: RuntimeMode,
+    pub created_at: IsoDateTime,
+    pub expires_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingExchangeRequest {
+    pub code: String,
+    pub device_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingExchangeResponse {
+    pub session_id: SessionId,
+    pub access_token: String,
+    pub environment: EnvironmentDescriptor,
+    pub scopes: Vec<AuthScope>,
+    pub max_runtime_mode: RuntimeMode,
+    pub expires_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    pub session_id: SessionId,
+    pub device_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_type: Option<String>,
+    pub scopes: Vec<AuthScope>,
+    pub max_runtime_mode: RuntimeMode,
+    pub issued_at: IsoDateTime,
+    pub expires_at: IsoDateTime,
+    pub last_connected_at: Option<IsoDateTime>,
+    pub revoked_at: Option<IsoDateTime>,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum WsClientFrame {
+    #[serde(rename_all = "camelCase")]
+    SubscribeShell {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+    },
+    UnsubscribeShell,
+    #[serde(rename_all = "camelCase")]
+    SubscribeThread {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    UnsubscribeThread { thread_id: ThreadId },
+    #[serde(rename_all = "camelCase")]
+    DispatchCommand {
+        request_id: String,
+        command: OrchestrationCommand,
+    },
+    #[serde(rename_all = "camelCase")]
+    Ping { ts: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum WsServerFrame {
+    #[serde(rename_all = "camelCase")]
+    ShellEvent { message: ShellStreamMessage },
+    #[serde(rename_all = "camelCase")]
+    ThreadEvent {
+        thread_id: ThreadId,
+        message: ThreadStreamMessage,
+    },
+    #[serde(rename_all = "camelCase")]
+    CommandResult {
+        request_id: String,
+        receipt: CommandReceipt,
+    },
+    #[serde(rename_all = "camelCase")]
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        error: RpcError,
+    },
+    #[serde(rename_all = "camelCase")]
+    Pong { ts: i64 },
+}

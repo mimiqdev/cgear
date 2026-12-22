@@ -1,0 +1,863 @@
+/**
+ * Wire JSON contract mirror of `crates/mmq-contracts`.
+ *
+ * Keep field names, optionality, enum values, and tagged union discriminators
+ * strictly aligned with the Rust serde definitions.
+ */
+
+// --- ids.rs ---
+
+export type EnvironmentId = string;
+export type ProjectId = string;
+export type ThreadId = string;
+export type RunId = string;
+export type TurnItemId = string;
+export type RequestId = string;
+export type CommandId = string;
+export type ProviderInstanceId = string;
+export type DelegatedTaskId = string;
+export type SessionId = string;
+export type IsoDateTime = string;
+
+// --- permissions.rs ---
+
+export type RuntimeMode =
+  | "approval-required"
+  | "auto-accept-edits"
+  | "auto"
+  | "full-access";
+
+export const RUNTIME_MODE_RANK: Readonly<Record<RuntimeMode, number>> = {
+  "approval-required": 0,
+  "auto-accept-edits": 1,
+  auto: 2,
+  "full-access": 3,
+};
+
+export function narrowRuntimeMode(a: RuntimeMode, b: RuntimeMode): RuntimeMode {
+  return RUNTIME_MODE_RANK[a] <= RUNTIME_MODE_RANK[b] ? a : b;
+}
+
+export type InteractionMode = "default" | "plan";
+
+// --- provider.rs ---
+
+export type ProviderDriverKind = "pi";
+
+export type RuntimePolicyEnforcement = "native" | "client-boundary";
+
+export interface ProviderSessionCapabilities {
+  supportsModelSwitchInSession: boolean;
+  supportsRuntimeModeSwitchInSession: boolean;
+  canResumeAfterRestart: boolean;
+}
+
+export interface ProviderTurnCapabilities {
+  supportsInterrupt: boolean;
+  supportsActiveSteering: boolean;
+  supportsQueuedMessages: boolean;
+  emitsTurnStarted: boolean;
+  emitsTurnCompleted: boolean;
+}
+
+export interface ProviderStreamingCapabilities {
+  streamsAssistantText: boolean;
+  streamsReasoning: boolean;
+  streamsToolOutput: boolean;
+}
+
+export interface ProviderToolCapabilities {
+  emitsToolStarted: boolean;
+  emitsToolCompleted: boolean;
+  supportsMcpTools: boolean;
+}
+
+export interface ProviderApprovalCapabilities {
+  supportsCommandApproval: boolean;
+  supportsFileChangeApproval: boolean;
+  supportsStructuredQuestions: boolean;
+}
+
+export interface ProviderCapabilities {
+  sessions: ProviderSessionCapabilities;
+  turns: ProviderTurnCapabilities;
+  streaming: ProviderStreamingCapabilities;
+  tools: ProviderToolCapabilities;
+  approvals: ProviderApprovalCapabilities;
+  runtimePolicyEnforcement: RuntimePolicyEnforcement;
+}
+
+export type ProviderOptionValue = string | boolean;
+
+export interface ProviderModelOption {
+  id: string;
+  values: ProviderOptionValue[];
+  default?: ProviderOptionValue;
+}
+
+export interface ProviderOptionChoice {
+  id: string;
+  label: string;
+  description?: string;
+  isDefault?: boolean;
+}
+
+export interface ProviderOptionSelection {
+  id: string;
+  value: ProviderOptionValue;
+}
+
+export interface ProviderModelInfo {
+  id: string;
+  label?: string;
+  description?: string;
+  options?: ProviderModelOption[];
+  contextWindow?: number;
+  isDefault?: boolean;
+}
+
+export interface ModelSelection {
+  instanceId: ProviderInstanceId;
+  model: string;
+  options?: ProviderOptionSelection[];
+}
+
+export type ProviderStatus =
+  | { type: "ready" }
+  | { type: "starting" }
+  | { type: "unavailable"; reason: string }
+  | { type: "error"; message: string };
+
+export interface ProviderInstanceDescriptor {
+  instanceId: ProviderInstanceId;
+  driver: ProviderDriverKind;
+  displayName: string;
+  enabled: boolean;
+  status: ProviderStatus;
+  capabilities: ProviderCapabilities;
+  models: ProviderModelInfo[];
+}
+
+// --- orchestration.rs ---
+
+export type Actor = "user" | "agent" | "system";
+
+export type CreationSource = "client" | "mcp" | "provider" | "server";
+
+export type ThreadRelationship = "fork" | "subagent";
+
+export interface ThreadLineage {
+  parentThreadId: ThreadId | null;
+  relationshipToParent: ThreadRelationship | null;
+  rootThreadId: ThreadId;
+}
+
+export type ThreadStatus =
+  | "idle"
+  | "running"
+  | "waiting_approval"
+  | "error"
+  | "interrupted";
+
+export type RunStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
+
+export type ToolCallStatus =
+  | "pending"
+  | "inProgress"
+  | "completed"
+  | "failed"
+  | "declined"
+  | "cancelled";
+
+export type RuntimeRequestKind =
+  | "command"
+  | "file-read"
+  | "file-change"
+  | "mcp-elicitation"
+  | "permission"
+  | "user-input";
+
+export type RequestStatus =
+  | "pending"
+  | "approved"
+  | "denied"
+  | "answered"
+  | "cancelled";
+
+export type ApprovalDecision =
+  | "accept"
+  | "acceptForSession"
+  | "acceptAlways"
+  | "decline"
+  | "cancel";
+
+export interface UserInputOption {
+  label: string;
+  description: string;
+  value?: string;
+}
+
+export interface UserInputQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: UserInputOption[];
+  allowCustomAnswer?: boolean;
+  multiSelect: boolean;
+}
+
+export type SystemNoteLevel = "info" | "warning" | "error";
+
+export type DelegatedTaskWorkState =
+  | "working"
+  | "waiting_for_children"
+  | "result_available"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface ProjectShell {
+  id: ProjectId;
+  title: string;
+  workspaceRoot: string;
+  defaultModelSelection: ModelSelection | null;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+  archivedAt: IsoDateTime | null;
+}
+
+export interface ThreadShell {
+  id: ThreadId;
+  projectId: ProjectId;
+  title: string;
+  createdBy: Actor;
+  creationSource: CreationSource;
+  providerInstanceId: ProviderInstanceId;
+  modelSelection: ModelSelection;
+  runtimeMode: RuntimeMode;
+  interactionMode: InteractionMode;
+  lineage: ThreadLineage;
+  status: ThreadStatus;
+  activeRunId: RunId | null;
+  latestRunId: RunId | null;
+  activeProviderThreadId: string | null;
+  pendingRequestCount: number;
+  itemCount: number;
+  lastError: string | null;
+  latestMessagePreview: string | null;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+  archivedAt: IsoDateTime | null;
+}
+
+export interface RunRecord {
+  id: RunId;
+  threadId: ThreadId;
+  ordinal: number;
+  status: RunStatus;
+  providerInstanceId: ProviderInstanceId;
+  modelSelection: ModelSelection;
+  runtimeMode: RuntimeMode;
+  interactionMode: InteractionMode;
+  createdBy: Actor;
+  creationSource: CreationSource;
+  parentRunId?: RunId;
+  delegatedTaskId?: DelegatedTaskId;
+  requestedAt: IsoDateTime;
+  startedAt: IsoDateTime | null;
+  completedAt: IsoDateTime | null;
+  error: string | null;
+}
+
+export type TurnItem =
+  | {
+      type: "user_message";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      createdBy: Actor;
+      creationSource: CreationSource;
+      senderThreadId?: ThreadId;
+      text: string;
+      createdAt: IsoDateTime;
+    }
+  | {
+      type: "assistant_message";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      text: string;
+      streaming: boolean;
+      createdAt: IsoDateTime;
+      updatedAt: IsoDateTime;
+    }
+  | {
+      type: "reasoning";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      text: string;
+      streaming: boolean;
+      createdAt: IsoDateTime;
+      updatedAt: IsoDateTime;
+    }
+  | {
+      type: "tool_call";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      nativeItemId?: string;
+      toolName: string;
+      input: unknown;
+      output?: unknown;
+      status: ToolCallStatus;
+      exitCode?: number;
+      startedAt: IsoDateTime | null;
+      completedAt: IsoDateTime | null;
+      updatedAt: IsoDateTime;
+    }
+  | {
+      type: "runtime_request";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      requestId: RequestId;
+      kind: RuntimeRequestKind;
+      status: RequestStatus;
+      prompt?: string;
+      reason?: string;
+      questions?: UserInputQuestion[];
+      decision?: ApprovalDecision;
+      answers?: unknown;
+      createdAt: IsoDateTime;
+      resolvedAt: IsoDateTime | null;
+    }
+  | {
+      type: "error";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      message: string;
+      code?: string;
+      retryable: boolean;
+      createdAt: IsoDateTime;
+    }
+  | {
+      type: "system_note";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      message: string;
+      level: SystemNoteLevel;
+      createdAt: IsoDateTime;
+    };
+
+export interface RuntimeRequest {
+  id: RequestId;
+  threadId: ThreadId;
+  runId: RunId | null;
+  turnItemId?: TurnItemId;
+  nativeRequestId?: string;
+  kind: RuntimeRequestKind;
+  status: RequestStatus;
+  prompt?: string;
+  reason?: string;
+  toolName?: string;
+  input?: unknown;
+  questions?: UserInputQuestion[];
+  decision?: ApprovalDecision;
+  feedback?: string;
+  answers?: unknown;
+  answeredBy?: Actor;
+  createdAt: IsoDateTime;
+  resolvedAt: IsoDateTime | null;
+}
+
+export interface DelegatedTaskRecord {
+  taskId: DelegatedTaskId;
+  parentThreadId: ThreadId;
+  parentRunId: RunId;
+  childThreadId: ThreadId;
+  childRunId: RunId | null;
+  title: string;
+  role?: string;
+  modelSelection: ModelSelection;
+  runtimeMode: RuntimeMode;
+  interactionMode: InteractionMode;
+  workState: DelegatedTaskWorkState;
+  status: RunStatus;
+  summary?: string;
+  hasPendingQuestion: boolean;
+  hasPendingApproval: boolean;
+  clientRequestId?: string;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+  completedAt: IsoDateTime | null;
+}
+
+export interface ThreadDetail {
+  thread: ThreadShell;
+  runs: RunRecord[];
+  items: TurnItem[];
+  pendingRequests: RuntimeRequest[];
+  delegatedTasks: DelegatedTaskRecord[];
+  seq: number;
+}
+
+export type AggregateKind = "project" | "thread";
+
+export type CommandReceiptStatus = "accepted" | "rejected";
+
+export interface CommandReceipt {
+  commandId: CommandId;
+  aggregateKind: AggregateKind;
+  aggregateId: string;
+  commandType: string;
+  acceptedAt: IsoDateTime;
+  resultSequence: number;
+  status: CommandReceiptStatus;
+  error?: string;
+}
+
+export type OrchestrationCommand =
+  | {
+      type: "projectCreate";
+      commandId: CommandId;
+      projectId: ProjectId;
+      title: string;
+      workspaceRoot: string;
+      defaultModelSelection?: ModelSelection;
+    }
+  | {
+      type: "projectUpdate";
+      commandId: CommandId;
+      projectId: ProjectId;
+      title?: string;
+      defaultModelSelection?: ModelSelection;
+    }
+  | {
+      type: "projectDelete";
+      commandId: CommandId;
+      projectId: ProjectId;
+    }
+  | {
+      type: "threadCreate";
+      commandId: CommandId;
+      threadId: ThreadId;
+      projectId: ProjectId;
+      title: string;
+      modelSelection: ModelSelection;
+      runtimeMode: RuntimeMode;
+      interactionMode: InteractionMode;
+      createdBy: Actor;
+      creationSource: CreationSource;
+      initialText?: string;
+    }
+  | {
+      type: "threadUpdate";
+      commandId: CommandId;
+      threadId: ThreadId;
+      title?: string;
+      modelSelection?: ModelSelection;
+      runtimeMode?: RuntimeMode;
+      interactionMode?: InteractionMode;
+    }
+  | {
+      type: "threadArchive";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "threadUnarchive";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "threadDelete";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "runSendMessage";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
+      text: string;
+      createdBy: Actor;
+      creationSource: CreationSource;
+      senderThreadId?: ThreadId;
+      modelSelection?: ModelSelection;
+      queueIfRunning?: boolean;
+    }
+  | {
+      type: "runSteer";
+      commandId: CommandId;
+      threadId: ThreadId;
+      targetRunId: RunId;
+      text: string;
+      createdBy: Actor;
+      creationSource: CreationSource;
+    }
+  | {
+      type: "runInterrupt";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId?: RunId;
+      reason?: string;
+    }
+  | {
+      type: "runCancelQueued";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
+    }
+  | {
+      type: "runtimeRequestRespond";
+      commandId: CommandId;
+      threadId: ThreadId;
+      requestId: RequestId;
+      decision?: ApprovalDecision;
+      feedback?: string;
+      answers?: unknown;
+      answeredBy: Actor;
+    }
+  | {
+      type: "delegatedTaskCreate";
+      commandId: CommandId;
+      taskId: DelegatedTaskId;
+      parentThreadId: ThreadId;
+      parentRunId: RunId;
+      childThreadId: ThreadId;
+      childRunId: RunId;
+      title: string;
+      task: string;
+      role?: string;
+      modelSelection: ModelSelection;
+      runtimeMode: RuntimeMode;
+      interactionMode: InteractionMode;
+      clientRequestId?: string;
+    }
+  | {
+      type: "delegatedTaskCancel";
+      commandId: CommandId;
+      parentThreadId: ThreadId;
+      taskId: DelegatedTaskId;
+      reason?: string;
+    };
+
+export type OrchestrationEvent =
+  | { type: "projectUpserted"; project: ProjectShell }
+  | { type: "projectDeleted"; projectId: ProjectId }
+  | { type: "threadCreated"; thread: ThreadShell }
+  | { type: "threadUpdated"; thread: ThreadShell }
+  | { type: "threadDeleted"; threadId: ThreadId }
+  | { type: "runUpdated"; run: RunRecord }
+  | { type: "turnItemUpserted"; item: TurnItem }
+  | { type: "runtimeRequestUpdated"; request: RuntimeRequest }
+  | { type: "delegatedTaskUpdated"; task: DelegatedTaskRecord };
+
+export type EffectLane = "turnStart" | "control" | "notification";
+
+export type OutboxEffect =
+  | {
+      type: "startTurn";
+      threadId: ThreadId;
+      runId: RunId;
+      prompt: string;
+    }
+  | {
+      type: "steerTurn";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      runId: RunId;
+      text: string;
+    }
+  | {
+      type: "interruptTurn";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      runId: RunId;
+    }
+  | {
+      type: "respondRuntimeRequest";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      requestId: RequestId;
+      decision?: ApprovalDecision;
+      feedback?: string;
+      answers?: unknown;
+    }
+  | {
+      type: "closeSession";
+      sessionId: SessionId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "deliverDelegatedResult";
+      parentThreadId: ThreadId;
+      parentRunId: RunId;
+      taskId: DelegatedTaskId;
+    }
+  | {
+      type: "notifyDelegatedQuestion";
+      parentThreadId: ThreadId;
+      taskId: DelegatedTaskId;
+      requestId: RequestId;
+    };
+
+export type ShellStreamMessage =
+  | {
+      type: "snapshot";
+      seq: number;
+      projects: ProjectShell[];
+      threads: ThreadShell[];
+    }
+  | {
+      type: "projectUpserted";
+      seq: number;
+      project: ProjectShell;
+    }
+  | {
+      type: "projectRemoved";
+      seq: number;
+      projectId: ProjectId;
+    }
+  | {
+      type: "threadUpserted";
+      seq: number;
+      thread: ThreadShell;
+    }
+  | {
+      type: "threadRemoved";
+      seq: number;
+      threadId: ThreadId;
+    }
+  | {
+      type: "synchronized";
+      seq: number;
+    };
+
+export type ThreadStreamMessage =
+  | {
+      type: "snapshot";
+      seq: number;
+      detail: ThreadDetail;
+    }
+  | {
+      type: "threadUpdated";
+      seq: number;
+      thread: ThreadShell;
+    }
+  | {
+      type: "runUpdated";
+      seq: number;
+      run: RunRecord;
+    }
+  | {
+      type: "itemUpserted";
+      seq: number;
+      item: TurnItem;
+    }
+  | {
+      type: "textDelta";
+      seq: number;
+      threadId: ThreadId;
+      runId: RunId | null;
+      itemId: TurnItemId;
+      delta: string;
+      isReasoning: boolean;
+    }
+  | {
+      type: "requestUpdated";
+      seq: number;
+      request: RuntimeRequest;
+    }
+  | {
+      type: "delegatedTaskUpdated";
+      seq: number;
+      task: DelegatedTaskRecord;
+    }
+  | {
+      type: "synchronized";
+      seq: number;
+    };
+
+// --- rpc.rs ---
+
+export type AuthScope =
+  | "orchestration:read"
+  | "orchestration:operate"
+  | "providers:manage"
+  | "access:read"
+  | "access:write";
+
+export interface EnvironmentDescriptor {
+  environmentId: EnvironmentId;
+  name: string;
+  version: string;
+  protocolVersion: number;
+  listenAddr: string;
+  requiresPairing: boolean;
+  providers: ProviderInstanceDescriptor[];
+}
+
+export interface PairingInvite {
+  id: string;
+  code: string;
+  label?: string;
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  createdAt: IsoDateTime;
+  expiresAt: IsoDateTime;
+}
+
+export interface PairingExchangeRequest {
+  code: string;
+  deviceLabel: string;
+  deviceOs?: string;
+  deviceType?: string;
+}
+
+export interface PairingExchangeResponse {
+  sessionId: SessionId;
+  accessToken: string;
+  environment: EnvironmentDescriptor;
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  expiresAt: IsoDateTime;
+}
+
+export interface SessionInfo {
+  sessionId: SessionId;
+  deviceLabel: string;
+  deviceOs?: string;
+  deviceType?: string;
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  issuedAt: IsoDateTime;
+  expiresAt: IsoDateTime;
+  lastConnectedAt: IsoDateTime | null;
+  revokedAt: IsoDateTime | null;
+  current: boolean;
+}
+
+export interface RpcError {
+  code: string;
+  message: string;
+  retryable: boolean;
+  details?: unknown;
+}
+
+export type WsClientFrame =
+  | { type: "subscribeShell"; afterSeq?: number }
+  | { type: "unsubscribeShell" }
+  | { type: "subscribeThread"; threadId: ThreadId; afterSeq?: number }
+  | { type: "unsubscribeThread"; threadId: ThreadId }
+  | { type: "dispatchCommand"; requestId: string; command: OrchestrationCommand }
+  | { type: "ping"; ts: number };
+
+export type WsServerFrame =
+  | { type: "shellEvent"; message: ShellStreamMessage }
+  | { type: "threadEvent"; threadId: ThreadId; message: ThreadStreamMessage }
+  | { type: "commandResult"; requestId: string; receipt: CommandReceipt }
+  | { type: "error"; requestId?: string; error: RpcError }
+  | { type: "pong"; ts: number };
+
+// --- adapter.rs ---
+
+export type ProviderEvent =
+  | {
+      type: "turnStarted";
+      threadId: ThreadId;
+      runId: RunId;
+      nativeTurnId?: string;
+      startedAt: IsoDateTime;
+    }
+  | {
+      type: "textDelta";
+      threadId: ThreadId;
+      runId: RunId;
+      itemId: TurnItemId;
+      delta: string;
+    }
+  | {
+      type: "reasoningDelta";
+      threadId: ThreadId;
+      runId: RunId;
+      itemId: TurnItemId;
+      delta: string;
+    }
+  | {
+      type: "toolCallStarted";
+      threadId: ThreadId;
+      runId: RunId;
+      itemId: TurnItemId;
+      nativeItemId?: string;
+      toolName: string;
+      input: unknown;
+      startedAt: IsoDateTime;
+    }
+  | {
+      type: "toolCallUpdated";
+      threadId: ThreadId;
+      runId: RunId;
+      itemId: TurnItemId;
+      output?: unknown;
+      status: ToolCallStatus;
+      updatedAt: IsoDateTime;
+    }
+  | {
+      type: "toolCallCompleted";
+      threadId: ThreadId;
+      runId: RunId;
+      itemId: TurnItemId;
+      output?: unknown;
+      exitCode?: number;
+      status: ToolCallStatus;
+      completedAt: IsoDateTime;
+    }
+  | {
+      type: "runtimeRequestOpened";
+      threadId: ThreadId;
+      runId: RunId;
+      requestId: RequestId;
+      nativeRequestId?: string;
+      kind: RuntimeRequestKind;
+      prompt?: string;
+      reason?: string;
+      toolName?: string;
+      input?: unknown;
+      questions: UserInputQuestion[];
+      createdAt: IsoDateTime;
+    }
+  | {
+      type: "turnSettled";
+      threadId: ThreadId;
+      runId: RunId;
+      nativeTurnId?: string;
+      summary?: string;
+      completedAt: IsoDateTime;
+    }
+  | {
+      type: "turnFailed";
+      threadId: ThreadId;
+      runId: RunId;
+      nativeTurnId?: string;
+      message: string;
+      code?: string;
+      retryable: boolean;
+      failedAt: IsoDateTime;
+    }
+  | {
+      type: "sessionClosed";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      reason?: string;
+      closedAt: IsoDateTime;
+    };

@@ -1,0 +1,55 @@
+# 把工作台的编排能力交给 Agent
+
+[设计总览](architecture.md) · [全部工具名](inventory.md) · [上游工具声明](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/toolkits/orchestrator/tools.ts) · [业务处理](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/OrchestratorMcpService.ts#L3323)
+
+**移植目标**。同一任务从 NSH 或受管 Agent 发起，都应在同一线程树里出现，受同一权限机制管理。用户换到另一台设备能接着审批、发消息、看结果或停止。提供方无需修改自身源码，需要具备可配置的 MCP、桥接或扩展入口。没有这些能力时明确标为不支持。
+
+## 三种方向分别处理
+
+| 调用者与服务 | 上游路径 | 对 mmq 的意义 |
+|---|---|---|
+| 正在运行的 Agent 调用工作台工具 | [McpHttpServer](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/McpHttpServer.ts) → McpSessionRegistry、McpInvocationContext、McpToolAccess → [handlers](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/toolkits/orchestrator/handlers.ts) → OrchestratorMcpService | 第一优先。运行时注入身份，复用 UI 同一业务命令 |
+| 工作台接第三方工具和交互页面 | [McpGateway](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/McpGateway.ts)、AgentMcpServers、mcpApps | 服务发现、配置、上游登录、工具调用、界面渲染另行验收 |
+| 外部客户端访问工作台 | [outside-agents](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/user/outside-agents.md)、McpClientOAuth | 独立授权和撤销。外部会话缺少受管父运行，不能自动获得内部委派权 |
+
+[工具曝光策略](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/McpToolExposure.ts)会按客户端调整。延迟发现模式先给 capabilities、delegate、status 和 tool_search，代理模式还可使用 tool_call。18 组静态声明不是任一会话的实际工具清单。列举、搜索、代理调用、直接调用都必须经过同一访问判断。
+
+## 22 个编排工具覆盖什么
+
+| 能力 | 上游名称，花括号表示展开 | 移植依赖 |
+|---|---|---|
+| 查询和委派 4 | orchestrator_capabilities、delegate_task、task_status、task_cancel | 实例目录、父子运行、幂等回执与取消 |
+| 线程 8 | create_threads、t3_thread_{list,read,update,send,wait,interrupt,force_stop} | 同一查询投影、分页、消息投递和停止级别 |
+| 环境 4 | t3_thread_handoff、t3_environment_{links,link,unlink} | 设备信任、目标项目、远端授权与交接 |
+| 后台 2 | t3_workflow_stop、t3_background_wait | 工作流、后台活动与等待条件 |
+| 定时 3 | schedule_task、list_scheduled_tasks、delete_scheduled_task | 触发器持久化、时区、并发与重启对账 |
+| 人工输入 1 | request_secret | 用户同意、受限引用、日志脱敏 |
+
+其他 17 组还覆盖项目、工作树、线程组织、PR、Issue、附件、预览、设备、工作流、消息、工具发现等。必须按功能决定哪些动作能交给 Agent。上游工具名用于对照，无需复刻官方前缀或协议。
+
+## 委派一次的状态变化
+
+1. 主机为运行绑定环境、项目、线程、运行、provider 实例与权限上限。Handler 从会话取身份，工具参数只描述任务和允许选择的目标。上游本机路径验证活跃父运行和调用实例，限制在父项目。远端路径显式指定环境，由本地保留任务关联，目标机运行自己的线程。
+2. 在调用者范围内以 clientRequestId 去重。任务只携带指派内容，不隐式转发父历史。共享模式用同一工作区，隔离模式从提交创建工作树，未提交内容需要另行传递。父子权限、交互模式和远端限制逐级收窄，禁止通过更换模型扩大权限。
+3. 返回任务标识后可异步继续或限时等待。等待超时保留任务。区分任务生命周期与 workState，父回合结束时仍可能 waiting_for_children。问题或审批向父线程展示，阅读状态不授予批准权。通过 DelegatedTaskQuestionReactor、NotificationMailbox 和 ThreadMessageIntake 跟踪回送。恢复后区分结果已生成与已递交。
+4. [原生子代理与工作台委派](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/user/subagents.md)分开呈现。前者由 provider 拥有，通常只读，后者是有输入区的独立线程。停止父线程时处理其委派树，归档前等待或取消。远端不通时不得把未确认的停止标成成功。
+5. 跨机委派复用[环境连接](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/internals/05_remote.md)的权限上限、来源标记和请求命名空间。跨机读取使用同一份线程结构。来自受限链接的后代保留来源，不能借新线程修改其他项目或扩大授权。
+
+## mmq 当前实现
+
+- [mmq-mcp](../../crates/mmq/src/bin/mmq-mcp.rs) 通过 stdio 提供五个工具。服务端为每次运行分配独立的 [Unix 通道](../../crates/mmq/src/mcp_channel.rs)。[Pi](../../crates/mmq/src/pi_mcp.mjs) 通过显式扩展使用工具，[Codex](../../crates/mmq/src/codex.rs) 在当前命令配置中挂载工具。
+- [工具处理](../../crates/mmq/src/runtime/orchestration.rs) 根据调用通道确定运行身份。创建任务和发送使用相同事务，子线程继承父权限，Supervised 需要用户批准。父运行停止时递归停止委派树，结束后撤销通道。
+- [任务记录](../../crates/mmq/src/delegation.rs) 绑定父运行、子线程和首次运行。按当前父线程列出任务，task_status 返回首轮状态和有长度限制的结果。用户之后在子线程的独立对话不会进入任务摘要。
+- 当前限同一主机。默认 shared 沿用父线程实际目录，worktree 从父线程已提交的 HEAD 新建分支，不包含未提交修改。线程和任务返回 worktreeBranch 与 baseCommit。每个根运行最多同时有 8 个活动委派，最多向下 4 层。尚缺跨机派发与自动唤醒父 Agent。
+
+## 进一步的接口设计
+
+当前桥的 delegate_task 仅接收 task、requestId、provider、model、thinking、title、isolation。requestId 是必填的本地幂等键。provider 是 Codex 或 Pi 的固定枚举，尚不能区分同种 provider 的两个实例，也不能指定目标机器。后续按以下条件扩展。
+
+| 边界 | 建议行为 | 反例测试 |
+|---|---|---|
+| 能力查询 | 按当前会话列出可达环境、实例、模型、思考档和隔离方式，UI 使用同一来源 | 同一类型的第二个实例离线后不再可选，已运行任务仍保留实例归属 |
+| 任务创建 | 任务关联父运行、子线程和运行、目标环境、工作区、请求摘要。调用者范围内同一键与同一参数返回原 taskId | 处理成功后响应丢失，再次提交不多建工作树。同一键换任务明确报冲突 |
+| 远端任务 | 本地主机保存远端任务引用，远端处理自己的命令与回执。转发身份来自链接，目标环境显式选择 | 断网后本机不得代跑，恢复后查原任务，两台来源机器的同名键不冲突 |
+| 结果与人工输入 | 用独立条目标识记录问题、审批和结果递交。结果按订阅者确认，避免查询状态意外消费人工请求 | 两端读到同一问题，只能答复一次。父运行结束后仍能看到子任务的最终失败 |
+| 终止 | 取消请求和最终停止分开，保留子任务清理状态 | 父任务已请求停止、子任务仍在收尾时，列表不显示全部完成 |

@@ -1,0 +1,96 @@
+# T3 Code 移植设计审查
+
+2026-12-22 · [上游 64c0efd6](https://github.com/pingdotgg/t3code/tree/64c0efd6cbbda6866586c0c70b358f1208014f77) · [模块及接口索引](inventory.md) · [功能差距和验收](coverage.md) · [Agent 编排与 MCP](orchestration.md)
+
+**执行归属。** [NSH 入口](../../App.tsx) 只挂载[服务端工作台](../../RemoteWorkspace.tsx)。回环和异机共用 mmq-server，Agent 工具与用户操作共用 Rust 线程命令、权限和回执。
+
+本次以源码目录与声明全量清点、关键路径抽读、用户指南交叉核对。7 个应用、35 个包目录、46 个服务端一级目录、283 个 Rpc.make 和 104 个 Tool.make 是静态基线。没有把每个声明算成独立功能，也没有运行上游的全部客户端。下文区分上游行为、当前实现与建议。以下 S 代表 apps/server/src，O 代表 S/orchestration-v2，C 代表 packages/client-runtime/src。文件均可沿索引定位。
+
+## 一、谁拥有状态
+
+```mermaid
+flowchart TB
+  desktop[Electron 主进程和系统能力] --- web[Web 与桌面渲染层]
+  web --> runtime[client-runtime 每环境连接与读模型]
+  mobile[移动端共享逻辑及平台适配] --> runtime
+  runtime --> api[目标环境 HTTP 和 WS RPC]
+  cli[CLI] --> server[服务端业务服务]
+  api --> server
+  agent[受管 Agent] --> mcp[MCP 会话和工具授权]
+  mcp --> server
+  server --> engine[线程命令决策]
+  engine --> tx[事务写事件 投影 回执 待执行操作]
+  tx --> stream[工作台摘要与线程详情]
+  stream --> runtime
+  tx --> worker[按顺序执行副作用]
+  worker --> provider[Provider 实例与会话]
+  provider --> ingest[适配器事件归一化]
+  ingest --> engine
+  server --> host[工作区 Git PTY 文件和预览]
+  server --> peer[其他环境的受限调用]
+```
+
+这是责任图。文件浏览、终端字节流等有各自的服务和流，不能把每个按键都写进线程事件。参见[架构](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/internals/01_architecture.md)、[连接运行时](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/internals/09_connection-runtime.md)、[客户端一致性](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/internals/18_client-parity.md)。
+
+| 层 | 上游边界 | 移植决定 |
+|---|---|---|
+| 分发 | apps/server 提供 CLI、服务与网络入口。desktop 管窗口、IPC、系统集成和本机服务生命周期。web 管工作台。mobile 与 mobile-nitro 是不同移动实现。docs、marketing 支撑分发 | Rust 可单独启动，NSH 只管理自己启动的本机实例。关闭窗口不会关闭远端。移动端保留同一业务契约。上游要求多端同步交付，mmq 的 Linux 优先是本项目的阶段安排 |
+| 客户端 | contracts 定义传输结构，shared 放通用逻辑，client-runtime 管连接、鉴权、操作、状态合并。桌面和移动外观可不同 | 先抽出 TS 环境客户端和状态合并器。Rust 定义当前传输结构。布局、焦点、未发送草稿归客户端，项目策略和运行记录归主机 |
+| 运行时 | S/provider/Drivers 探测安装、账户、模型，O/Adapters 和 provider-* 处理运行。effect-acp、effect-codex-app-server 处理协议。Codex、Claude、Antigravity 有应用内部实现 | 实例 ID 区分同类型的多个配置。Pi 与 Codex 在同一能力和生命周期测试中验收，随后 Claude、ACP、OpenCode 等。不能从 packages 列表推断全部驱动 |
+| 外部系统 | source-control-* 对接多种代码托管服务，issue-tracker-* 对接 Jira、Linear，secret-provider-* 对接凭据系统。ssh、tailscale 解决可达性 | 本地 Git、托管平台、Issue 各有独立接口。优先直连 IP，其他路由可替换，身份随环境保持 |
+| 平台与工程 | terminal-ghostty、audio-cpp、native 承担终端、音频、截屏和监控。infra 下有 relay、state-key、task-cache。另有 evals、scripts、packaging、oxlint-plugin-t3code、skills | 保留平台能力与验收用例，构建链按 Rust 和 NSH 重建。libghostty 先验证终端解析与渲染边界。官方云端、商业站点与构建缓存无需复刻 |
+
+## 二、服务端全部一级目录按职责归组
+
+| 责任 | S 下目录 | 还要看的入口 |
+|---|---|---|
+| 启动、运行环境与路由 | cli, background, process, environment, auth, policy, guest, peer, cloud, relay, desktopUpdate | server.ts、ws.ts、HTTP 路由。访问授权与进程所有权独立 |
+| 执行、状态与自动化 | orchestration-v2, persistence, provider, checkpointing, scheduling, scheduledTasks, workflows, milestones, textGeneration | O/Orchestrator、EventSink、EffectWorker。定时触发与任务执行分离 |
+| 工作目录与评审 | project, workspace, git, vcs, sourceControl, pullRequest, review, issue, triage | 工作区绑定、Git 操作、平台 API 和评审上下文分层 |
+| 工具与交互 | mcp, mcpApps, secrets, assets, htmlRender, preview, device, speech, terminal | attachmentStore、工具会话、预览代理和 PTY 生命周期 |
+| 运行质量 | diagnostics, feedback, observability, resourceTelemetry, telemetry, usage, utils, testUtils | 区分用量、主机资源、产品分析和测试支撑 |
+
+## 三、沿一次操作追到结束
+
+1. **打开环境。** 地址只决定路线，环境 ID 决定身份。C/connection 管重试与凭据，环境分别订阅 O/ShellStream 的列表摘要和 O/ThreadStream 的当前详情。切换线程只切换订阅。连上 socket 后还要核对序号，缺口超出回放窗口则重取快照。离线环境不能拖住其他环境。[远端模型](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/internals/05_remote.md)
+2. **发送。** 输入区收集项目、工作区、模型实例、模式、附件和草稿。经 contracts/rpc 的 orchestration.dispatchCommand 到 S/ws.ts 和 O/Orchestrator。O/ThreadMessageIntake、CommandPolicy 负责输入和条件检查。客户端按请求 ID 对账后清理对应草稿。附件先上传再引用，重试不能重复消耗附件。
+3. **提交与运行。** [EventSink](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/orchestration-v2/EventSink.ts) 一次事务写入事件、读模型、命令回执及待执行操作，提交后发布。[EffectWorker](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/orchestration-v2/EffectWorker.ts) 按执行顺序消费，ProviderTurnStartService、ProviderSessionManager 调用适配器。ProviderEventIngestor 将流式文本、动作、问题和结束信号送回业务层。回执只证明命令被处理。事件回放有界，当前状态需要持久投影。不同类别的副作用分开执行，同一线程内仍要保持顺序。
+4. **运行中交互。** ProviderTurnControlService 区分引导、停止和后续排队。问题需要用户回答，审批需要针对具体动作授权，二者都要关联原运行。切换设备后同一决定只能生效一次。权限以线程为单位，主机策略、父任务和连接限制共同收窄。上游[默认 Full access](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/user/permission-modes.md)，mmq 当前默认 Supervised，建议保留并明确显示。批准启动一次 CLI 尚不能证明命令和改文件都受控。
+5. **收尾与回退。** Provider 结束后，RunFinalizationService、CheckpointCaptureService、ThreadSettlementService 还要处理检查点、关联评审和未结束的工作。逐轮差异依赖隐藏 Git 引用。恢复先做安全预检，协调 provider 历史与文件回退。上游此时允许界面显示运行已完成，并单独显示检查点待处理，命令端继续阻止依赖检查点的回退或后续操作。进程丢失时保留记录，未知结果不自动重跑。
+6. **开发与评审。** 从项目选择仓库、分支、已有或新工作树，workspace/TaskFolders 处理多仓和布局。VCS 状态订阅带动变更列表，review 与 pullRequest 关联行评论、检查和跟进。输入区引用的行必须指向原仓库及版本。终端从同一工作区创建，独立 attach 与恢复，窗口和 PTY 生命周期分开。[多仓](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/user/multi-repo-projects.md) · [源码管理](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/user/source-control.md) · [终端](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/user/terminal.md)
+7. **代理编排。** 受管 Agent 调用工具进入带身份的 MCP 会话，复用线程服务。委派会产生可观察的子线程，审批可回到父线程。父回复、子工作结束、结果送达是三个不同事件。具体工具、会话与测试见[编排审查](orchestration.md)。
+8. **换设备、换模型与迁移文件。** 同一环境换客户端只需重新订阅。跨环境代理操作经 PeerLinks，PeerThreadRelay 复用只读线程流。换模型或无法续接时，[ContextHandoffService](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/orchestration-v2/ContextHandoffService.ts) 按预算带入历史，保留新请求，遗漏消息可以回读。移动工作树另有 threads.moveWorkspace。跨主机 threadHandoff 还有 options/start/adopt/cancel 和独立导入过程，需单独验收。
+9. **跨机搬迁代码。** [HandoffGit](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/peer/handoff/HandoffGit.ts) 能将未推送提交和工作目录快照打包，限制为 50 MiB，检查基线、分支占用与分叉，失败清理新建检出。另有 HandoffScratch 和 HandoffImport。当前 [mmq 交接](../../crates/mmq/src/runtime/handoff.rs) 只搬会话文本并核对两端检出。目标机可能看见讨论却没有讨论中的修改。建议明确分成「仅交接对话」与「携带工作区」，后者需预览遗漏项、校验再接管，不能静默降级。
+
+10. **Agent 请求交接与用户接管。** [ThreadHandoff](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/peer/handoff/ThreadHandoff.ts)中，Agent 可提议目标，用户选择机器并确认。运行中接受时等待本轮结束，中途再发消息会取消等待。目标端 adopt 用于当地用户接管受来源限制的线程。mmq 目前直接阻止运行中交接，应保留该限制直到能可靠处理延迟和取消。
+11. **自动化。** [工作流](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/user/workflows.md)把定义版本、运行实例、触发、信号、提问、共享存储和并发配额分开。应测试重复触发只启动一次，信号先到也能唤醒后续等待，子任务仍活动时父工作流不提前结算。这部分独立于未来的 Pi Durable Bot。
+
+## 四、NSH 界面应该复用哪些逻辑
+
+上游的 [Nitro 移植试验](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/mobile-nitro/README.md)已经给出了跨渲染框架的参考。它复用 client-runtime，把平台、连接和云接入留给宿主。mmq 可沿用这个模块边界，同时让 NSH 客户端使用自己的 Rust 服务协议。
+
+| 用户操作 | apps/web/src 中的实现线索 | NSH 的状态边界与失败测试 |
+|---|---|---|
+| 新开、恢复、切换 | routes 下的 draft、environmentId + threadId、viaEnvironmentId + linkedEnvironmentId + linkedThreadId 三类路由，Sidebar、ThreadRouteView | 草稿与服务端线程使用不同标识。以环境和线程组成选择键，转发路由额外保存入口。两个环境故意使用相同 threadId 验证缓存隔离 |
+| 写消息、回答、看输出 | ChatView、chat/ChatCanvas、ChatComposer、ComposerAttachmentStrip、ChildThreadApprovals、CommandOutputPanel | 输入区、时间线、审批卡独立订阅。后台子线程提问时保留当前草稿和滚动位置。切换窗口后答案仍指向原问题 |
+| 查代码与运行 | RightPanelTabs、DiffPanel、PersistentThreadTerminals、chat/ChatTerminalDrawers | 面板可收起，文件缓冲、检出绑定与终端进程各有生命周期。文件外部变化时保留两版，确认后再覆盖 |
+| 找回工作 | CommandPaletteThreadActions、ThreadPopoutHost、ThreadNotificationCoordinator、settings 路由 | 命令面板、快捷键和菜单共用动作。通知准确跳转到环境和运行，两个窗口不得重复显示或重复审批 |
+
+建议拆分顺序为环境连接与缓存、线程选择与草稿、时间线与审批、工具面板、系统窗口。先用同一份服务端快照验证本地和异机界面，再接入执行主机上的工具服务。只在一个入口通过的组件留在原型状态。
+
+## 五、执行顺序与审查门槛
+
+- **A 统一写入路径。** 为环境、项目、工作区、线程、运行、条目、操作建立稳定 ID。Rust 事务记录待执行操作，恢复区分未启动、已确认与结果未知。先让同一 NSH 页面通过回环与远端发送并订阅。两端同时审批、断线及提交后崩溃均只产生一次可确认执行。
+- **B 打通首条工作流。** Pi、Codex 分别完成发送、工具审批、引导或排队、停止、恢复。同期接入 MCP 最小委派，父子任务可从第二台设备观察和处理。工作区绑定与检查点基础随首条流程落地，避免事后猜测消息或文件归属。
+- **C 并行完成开发与多机。** 一条线完成多仓、文件、PTY、diff、Git、PR、检查点恢复。另一条线完成设备撤销、执行权交接、工作区搬迁与冲突恢复。两条线共用工作区标识和变更快照。验收为 A 机派发隔离任务，B 机审批、看 diff、接手未推送工作并继续，原检出保持不变。
+- **D 扩展与平台。** 完成其余 provider、工作流、自动化、预览与工具生态，补齐移动、系统集成和发布。C 前就应保留窄屏、键盘和重连测试。Pi Durable 留给未来 Bot，Pi Roam 待评估。LayerFS 作为可选工作区实现，先用同一套 Git Worktree 用例验证。
+
+派工时明确业务入口和状态所有者，依据改动范围做针对性验证。后续升级上游时先更新脚本版本、重生成索引、比较契约与指南，再决定行为变化。
+
+## 复核方法
+
+在仓库根目录运行以下命令，将 T3 指向上面固定版本的干净源码目录。脚本只读上游，不执行上游代码。检查覆盖索引逐字一致、服务端一级目录归组唯一以及源码与仓库内相对文件路径。它无法判断工具是否在当前会话可用，也不能验证真实多机行为。
+
+```sh
+node scripts/inventory-t3.mjs "$T3" --check
+```

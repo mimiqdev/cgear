@@ -1,0 +1,764 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ids::{
+    CommandId, DelegatedTaskId, IsoDateTime, ProjectId, ProviderInstanceId, RequestId, RunId,
+    SessionId, ThreadId, TurnItemId,
+};
+use crate::permissions::{InteractionMode, RuntimeMode};
+use crate::provider::ModelSelection;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Actor {
+    User,
+    Agent,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CreationSource {
+    Client,
+    Mcp,
+    Provider,
+    Server,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadRelationship {
+    Fork,
+    Subagent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLineage {
+    pub parent_thread_id: Option<ThreadId>,
+    pub relationship_to_parent: Option<ThreadRelationship>,
+    pub root_thread_id: ThreadId,
+}
+
+impl ThreadLineage {
+    pub fn root(thread_id: ThreadId) -> Self {
+        Self {
+            parent_thread_id: None,
+            relationship_to_parent: None,
+            root_thread_id: thread_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    Running,
+    WaitingApproval,
+    Error,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+    Cancelled,
+}
+
+impl RunStatus {
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Interrupted | Self::Cancelled
+        )
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolCallStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Declined,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeRequestKind {
+    Command,
+    FileRead,
+    FileChange,
+    McpElicitation,
+    Permission,
+    UserInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStatus {
+    Pending,
+    Approved,
+    Denied,
+    Answered,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecision {
+    Accept,
+    AcceptForSession,
+    AcceptAlways,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInputOption {
+    pub label: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInputQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<UserInputOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_custom_answer: Option<bool>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemNoteLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedTaskWorkState {
+    Working,
+    WaitingForChildren,
+    ResultAvailable,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectShell {
+    pub id: ProjectId,
+    pub title: String,
+    pub workspace_root: String,
+    pub default_model_selection: Option<ModelSelection>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+    pub archived_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadShell {
+    pub id: ThreadId,
+    pub project_id: ProjectId,
+    pub title: String,
+    pub created_by: Actor,
+    pub creation_source: CreationSource,
+    pub provider_instance_id: ProviderInstanceId,
+    pub model_selection: ModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode,
+    pub lineage: ThreadLineage,
+    pub status: ThreadStatus,
+    pub active_run_id: Option<RunId>,
+    pub latest_run_id: Option<RunId>,
+    pub active_provider_thread_id: Option<String>,
+    pub pending_request_count: u32,
+    pub item_count: u32,
+    pub last_error: Option<String>,
+    pub latest_message_preview: Option<String>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+    pub archived_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRecord {
+    pub id: RunId,
+    pub thread_id: ThreadId,
+    pub ordinal: u64,
+    pub status: RunStatus,
+    pub provider_instance_id: ProviderInstanceId,
+    pub model_selection: ModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode,
+    pub created_by: Actor,
+    pub creation_source: CreationSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_task_id: Option<DelegatedTaskId>,
+    pub requested_at: IsoDateTime,
+    pub started_at: Option<IsoDateTime>,
+    pub completed_at: Option<IsoDateTime>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnItem {
+    #[serde(rename_all = "camelCase")]
+    UserMessage {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        created_by: Actor,
+        creation_source: CreationSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_thread_id: Option<ThreadId>,
+        text: String,
+        created_at: IsoDateTime,
+    },
+    #[serde(rename_all = "camelCase")]
+    AssistantMessage {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        text: String,
+        streaming: bool,
+        created_at: IsoDateTime,
+        updated_at: IsoDateTime,
+    },
+    #[serde(rename_all = "camelCase")]
+    Reasoning {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        text: String,
+        streaming: bool,
+        created_at: IsoDateTime,
+        updated_at: IsoDateTime,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToolCall {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_item_id: Option<String>,
+        tool_name: String,
+        input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<Value>,
+        status: ToolCallStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        started_at: Option<IsoDateTime>,
+        completed_at: Option<IsoDateTime>,
+        updated_at: IsoDateTime,
+    },
+    #[serde(rename_all = "camelCase")]
+    RuntimeRequest {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        request_id: RequestId,
+        kind: RuntimeRequestKind,
+        status: RequestStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<UserInputQuestion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<ApprovalDecision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Value>,
+        created_at: IsoDateTime,
+        resolved_at: Option<IsoDateTime>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Error {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        retryable: bool,
+        created_at: IsoDateTime,
+    },
+    #[serde(rename_all = "camelCase")]
+    SystemNote {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        message: String,
+        level: SystemNoteLevel,
+        created_at: IsoDateTime,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeRequest {
+    pub id: RequestId,
+    pub thread_id: ThreadId,
+    pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_item_id: Option<TurnItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_request_id: Option<String>,
+    pub kind: RuntimeRequestKind,
+    pub status: RequestStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<UserInputQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ApprovalDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<Actor>,
+    pub created_at: IsoDateTime,
+    pub resolved_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedTaskRecord {
+    pub task_id: DelegatedTaskId,
+    pub parent_thread_id: ThreadId,
+    pub parent_run_id: RunId,
+    pub child_thread_id: ThreadId,
+    pub child_run_id: Option<RunId>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub model_selection: ModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode,
+    pub work_state: DelegatedTaskWorkState,
+    pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub has_pending_question: bool,
+    pub has_pending_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+    pub completed_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDetail {
+    pub thread: ThreadShell,
+    pub runs: Vec<RunRecord>,
+    pub items: Vec<TurnItem>,
+    pub pending_requests: Vec<RuntimeRequest>,
+    pub delegated_tasks: Vec<DelegatedTaskRecord>,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateKind {
+    Project,
+    Thread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandReceiptStatus {
+    Accepted,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandReceipt {
+    pub command_id: CommandId,
+    pub aggregate_kind: AggregateKind,
+    pub aggregate_id: String,
+    pub command_type: String,
+    pub accepted_at: IsoDateTime,
+    pub result_sequence: u64,
+    pub status: CommandReceiptStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum OrchestrationCommand {
+    #[serde(rename_all = "camelCase")]
+    ProjectCreate {
+        command_id: CommandId,
+        project_id: ProjectId,
+        title: String,
+        workspace_root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model_selection: Option<ModelSelection>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ProjectUpdate {
+        command_id: CommandId,
+        project_id: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model_selection: Option<ModelSelection>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ProjectDelete {
+        command_id: CommandId,
+        project_id: ProjectId,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadCreate {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        project_id: ProjectId,
+        title: String,
+        model_selection: ModelSelection,
+        runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
+        created_by: Actor,
+        creation_source: CreationSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_text: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadUpdate {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_selection: Option<ModelSelection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_mode: Option<RuntimeMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interaction_mode: Option<InteractionMode>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadArchive {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadUnarchive {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadDelete {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunSendMessage {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        text: String,
+        created_by: Actor,
+        creation_source: CreationSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_selection: Option<ModelSelection>,
+        #[serde(default)]
+        queue_if_running: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunSteer {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        target_run_id: RunId,
+        text: String,
+        created_by: Actor,
+        creation_source: CreationSource,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunInterrupt {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunCancelQueued {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
+    #[serde(rename_all = "camelCase")]
+    RuntimeRequestRespond {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<ApprovalDecision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Value>,
+        answered_by: Actor,
+    },
+    #[serde(rename_all = "camelCase")]
+    DelegatedTaskCreate {
+        command_id: CommandId,
+        task_id: DelegatedTaskId,
+        parent_thread_id: ThreadId,
+        parent_run_id: RunId,
+        child_thread_id: ThreadId,
+        child_run_id: RunId,
+        title: String,
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        model_selection: ModelSelection,
+        runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_request_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    DelegatedTaskCancel {
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        task_id: DelegatedTaskId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl OrchestrationCommand {
+    pub fn command_id(&self) -> &CommandId {
+        match self {
+            Self::ProjectCreate { command_id, .. }
+            | Self::ProjectUpdate { command_id, .. }
+            | Self::ProjectDelete { command_id, .. }
+            | Self::ThreadCreate { command_id, .. }
+            | Self::ThreadUpdate { command_id, .. }
+            | Self::ThreadArchive { command_id, .. }
+            | Self::ThreadUnarchive { command_id, .. }
+            | Self::ThreadDelete { command_id, .. }
+            | Self::RunSendMessage { command_id, .. }
+            | Self::RunSteer { command_id, .. }
+            | Self::RunInterrupt { command_id, .. }
+            | Self::RunCancelQueued { command_id, .. }
+            | Self::RuntimeRequestRespond { command_id, .. }
+            | Self::DelegatedTaskCreate { command_id, .. }
+            | Self::DelegatedTaskCancel { command_id, .. } => command_id,
+        }
+    }
+
+    pub fn command_type(&self) -> &'static str {
+        match self {
+            Self::ProjectCreate { .. } => "projectCreate",
+            Self::ProjectUpdate { .. } => "projectUpdate",
+            Self::ProjectDelete { .. } => "projectDelete",
+            Self::ThreadCreate { .. } => "threadCreate",
+            Self::ThreadUpdate { .. } => "threadUpdate",
+            Self::ThreadArchive { .. } => "threadArchive",
+            Self::ThreadUnarchive { .. } => "threadUnarchive",
+            Self::ThreadDelete { .. } => "threadDelete",
+            Self::RunSendMessage { .. } => "runSendMessage",
+            Self::RunSteer { .. } => "runSteer",
+            Self::RunInterrupt { .. } => "runInterrupt",
+            Self::RunCancelQueued { .. } => "runCancelQueued",
+            Self::RuntimeRequestRespond { .. } => "runtimeRequestRespond",
+            Self::DelegatedTaskCreate { .. } => "delegatedTaskCreate",
+            Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum OrchestrationEvent {
+    #[serde(rename_all = "camelCase")]
+    ProjectUpserted { project: ProjectShell },
+    #[serde(rename_all = "camelCase")]
+    ProjectDeleted { project_id: ProjectId },
+    #[serde(rename_all = "camelCase")]
+    ThreadCreated { thread: ThreadShell },
+    #[serde(rename_all = "camelCase")]
+    ThreadUpdated { thread: ThreadShell },
+    #[serde(rename_all = "camelCase")]
+    ThreadDeleted { thread_id: ThreadId },
+    #[serde(rename_all = "camelCase")]
+    RunUpdated { run: RunRecord },
+    #[serde(rename_all = "camelCase")]
+    TurnItemUpserted { item: TurnItem },
+    #[serde(rename_all = "camelCase")]
+    RuntimeRequestUpdated { request: RuntimeRequest },
+    #[serde(rename_all = "camelCase")]
+    DelegatedTaskUpdated { task: DelegatedTaskRecord },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EffectLane {
+    TurnStart,
+    Control,
+    Notification,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum OutboxEffect {
+    #[serde(rename_all = "camelCase")]
+    StartTurn {
+        thread_id: ThreadId,
+        run_id: RunId,
+        prompt: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SteerTurn {
+        session_id: SessionId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    InterruptTurn {
+        session_id: SessionId,
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
+    #[serde(rename_all = "camelCase")]
+    RespondRuntimeRequest {
+        session_id: SessionId,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<ApprovalDecision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Value>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CloseSession {
+        session_id: SessionId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    DeliverDelegatedResult {
+        parent_thread_id: ThreadId,
+        parent_run_id: RunId,
+        task_id: DelegatedTaskId,
+    },
+    #[serde(rename_all = "camelCase")]
+    NotifyDelegatedQuestion {
+        parent_thread_id: ThreadId,
+        task_id: DelegatedTaskId,
+        request_id: RequestId,
+    },
+}
+
+impl OutboxEffect {
+    pub const fn lane(&self) -> EffectLane {
+        match self {
+            Self::StartTurn { .. } => EffectLane::TurnStart,
+            Self::SteerTurn { .. }
+            | Self::InterruptTurn { .. }
+            | Self::RespondRuntimeRequest { .. }
+            | Self::CloseSession { .. } => EffectLane::Control,
+            Self::DeliverDelegatedResult { .. } | Self::NotifyDelegatedQuestion { .. } => {
+                EffectLane::Notification
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ShellStreamMessage {
+    #[serde(rename_all = "camelCase")]
+    Snapshot {
+        seq: u64,
+        projects: Vec<ProjectShell>,
+        threads: Vec<ThreadShell>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ProjectUpserted { seq: u64, project: ProjectShell },
+    #[serde(rename_all = "camelCase")]
+    ProjectRemoved { seq: u64, project_id: ProjectId },
+    #[serde(rename_all = "camelCase")]
+    ThreadUpserted { seq: u64, thread: ThreadShell },
+    #[serde(rename_all = "camelCase")]
+    ThreadRemoved { seq: u64, thread_id: ThreadId },
+    #[serde(rename_all = "camelCase")]
+    Synchronized { seq: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ThreadStreamMessage {
+    #[serde(rename_all = "camelCase")]
+    Snapshot { seq: u64, detail: ThreadDetail },
+    #[serde(rename_all = "camelCase")]
+    ThreadUpdated { seq: u64, thread: ThreadShell },
+    #[serde(rename_all = "camelCase")]
+    RunUpdated { seq: u64, run: RunRecord },
+    #[serde(rename_all = "camelCase")]
+    ItemUpserted { seq: u64, item: TurnItem },
+    #[serde(rename_all = "camelCase")]
+    TextDelta {
+        seq: u64,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        item_id: TurnItemId,
+        delta: String,
+        is_reasoning: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequestUpdated { seq: u64, request: RuntimeRequest },
+    #[serde(rename_all = "camelCase")]
+    DelegatedTaskUpdated { seq: u64, task: DelegatedTaskRecord },
+    #[serde(rename_all = "camelCase")]
+    Synchronized { seq: u64 },
+}

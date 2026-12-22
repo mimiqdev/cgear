@@ -1,0 +1,20 @@
+{
+  "name": "mmq-studio",
+  "id": "dev.mmq.studio",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "src/App.tsx",
+  "capabilities": {
+    "windows": true,
+    "network": {
+      "hosts": [
+        "*"
+      ]
+    },
+    "process": {
+      "execute": [
+        "mmq-peer"
+      ]
+    }
+  }
+}

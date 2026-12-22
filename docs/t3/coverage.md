@@ -1,0 +1,43 @@
+# 移植差距与验收矩阵
+
+见[责任边界和路径](architecture.md)及[固定版本索引](inventory.md)。按用户能完成的流程分组，第二列给出索引中可检索的上游定位符。A 到 D 是建议的依赖顺序。**局部**表示只在部分入口可用，**原型**表示只有组件、桥或试验路径，**缺口**表示审查时没有找到贯通路径。所有行均需实际验收。未把模拟驱动、组件测试或工具声明折算为完成率。
+
+| 批次与功能 | T3 定位 | mmq 证据与差距 | 最小验收 |
+|---|---|---|---|
+| A 执行主机 | server、cli、background-service | 局部 [部署](../../deploy/README.md) 与 [App](../../App.tsx) 统一走 Rust 服务 | 无显示器独立运行，关闭桌面仍可用，由另一端继续 |
+| A 环境连接 | connection、subscribeAuthAccess、peerLinks | 局部 [transport](../../crates/mmq/src/transport.rs)、[客户端](../../remoteClient.ts) 有直连配对，缺按资源授权 | 指定 IP，换地址保持身份，过期、撤销后重连失败，受限设备只能操作获授权项目 |
+| A 线程同步 | ShellStream、ThreadStream | 局部 [远端界面](../../RemoteWorkspace.tsx) 每两秒刷新，未统一订阅 | 两端同步列表、详情、审批，重连补缺，重复事件去重，旧线程响应不覆盖新选择 |
+| A 持久化 | EventSink、CommandReceiptStore、EffectOutbox | 局部 [schema](../../crates/mmq/src/schema.sql)、[store](../../crates/mmq/src/store.rs) 已关联运行 ID，[dispatch](../../crates/mmq/src/dispatch.rs) 记录启动和 Pi 引导投递。仍缺可恢复的通用执行队列 | 在事务提交、进程启动、结果写入处分别中断，恢复可解释且不重复执行 |
+| A 项目与工作区 | projectClone、projects、TaskFolders | 局部 服务启动时注册项目目录 | 同名项目、路径迁移、空白 scratch 转项目、多仓绑定均不串历史 |
+| B 线程操作 | thread-sidebar、threadGroups、searchThreads | 局部 服务端支持自动标题、重命名、过滤、归档恢复和[设备端草稿](../../serverNavigation.ts)，缺正文搜索与分叉 | 搜索正文、置顶、归档恢复、分组、稍后处理、分叉和侧聊均能回到正确上下文 |
+| B 输入区 | composer、promptStashStore、attachments | 局部 [App](../../App.tsx) 有草稿与模型选项 | 引用回复、行范围、附件、粘贴、提示暂存与历史编辑可恢复，上传失败保留输入 |
+| B 时间线 | ThreadStream、WireProjection、activity-log | 局部 [MessageBody](../../MessageBody.tsx) 已接入两种工作区，支持运行分组、格式和日志折叠 | 分页长历史、流式代码、工具结果、费用、错误和中断可定位，滚动位置稳定 |
+| B 运行控制 | ProviderTurnControlService、ThreadMessageIntake | 局部 [runtime](../../crates/mmq/src/runtime.rs) 在 Pi 确认后写入引导消息，缺队列管理 | 区分已接收、已送达与失败，可引导、排序、撤回、停止和重试，不产生虚假已发送消息 |
+| B 模型与实例 | provider-core、Drivers、Adapters | 局部 [Pi](../../crates/mmq/src/pi.rs)、[Codex](../../crates/mmq/src/codex.rs) 服务端 | 同类双实例分开认证与恢复。Pi、Codex 均能选择可用模型、思考级别、查看工具和恢复会话 |
+| B 权限与问题 | permission-modes、CommandPolicy、question-attachments | 局部 [统一策略](../../crates/mmq/permissions.json) 约束启动，逐工具审批不完整 | 跨 provider 不改档，计划模式、问题、审批独立，双端同时回答只消费一次，不支持的动作明确阻止 |
+| B 多模型与目标 | composer、thread-sidebar、milestones | 缺口 | 后台新建、同题多模型隔离、计划确认、目标进度与中途停止能追溯到各运行 |
+| B 上下文 | ContextHandoffService、BackgroundCompaction | 局部 会话续接与跨机文本已有，缺换模型预算和回读 | 长线程换 provider 时保留当前请求和关键结果，能回读省略内容，不复制私有推理 |
+| B 委派 | orchestrator、subagents、NotificationMailbox | 局部 [受管工具](../../crates/mmq/src/runtime/orchestration.rs) 已接入共享与隔离委派，详见[编排审查](orchestration.md) | Pi 与 Codex 互派、隔离工作区、审批回送、级联停止、离线结果补投 |
+| C 工作树 | worktreeSetup、workspace、t3-json | 局部 [服务端工作树](../../crates/mmq/src/checkout/worktree.rs) 支持新建线程、委派、原目录恢复 | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。LayerFS 可选 |
+| C 文件 | filesystem、projects.searchContents、review | 原型 [文件读写](../../workspace.ts) 待移至执行主机 | 远端浏览、全文检索、跳行、未保存缓冲和磁盘冲突均指向原主机 |
+| C 终端 | terminal.attach、terminal-ghostty | 原型 [PTY](../../crates/mmq/src/bin/mmq-pty.rs)、[面板](../../PtyPanel.tsx) | 远端命令、缩放、重连、退出、Unicode、全屏程序可用，切线程不换进程目录 |
+| C 变更 | vcs、review、diffs | 局部 [ChangesPanel](../../ChangesPanel.tsx) 已接入[服务端审查](../../crates/mmq/src/checkout/review.rs)，尚缺逐轮关联和行评论 | 暂存与未暂存分开展示，单文件操作只改目标，行评论能放入下一轮 |
+| C 回退 | CheckpointCaptureService、CheckpointRollbackService | 缺口 | 两轮修改后回退一轮，恢复文件与可续接上下文，遇到外部修改、待完成快照或不支持时阻止部分恢复 |
+| C 协作 | pullRequests、sourceControl、issues、triage | 缺口 托管平台未接入 | 专用仓库完成推送、建 PR、检查、评审、更新、合并与跟踪，Issue 可开线程并回链。再覆盖堆叠 PR 与其他平台 |
+| C 主机交接 | peer/handoff、threadHandoff | 局部 [状态机](../../handoffModel.ts)、[双服务测试](../../scripts/test-handoff.mjs) 仅文本和检出预览 | 真双机验证断线续交、取消与单一执行权。未推送提交、脏文件、空白项目分开测，目标冲突不覆盖 |
+| C 代理跨机 | PeerThreadRelay、linkOrigin | 缺口 配对与 Agent 授权需区分 | 受限来源仅能管理自己的后代，断线不转本地，远端子任务可观察、可撤销 |
+| D 更多驱动 | provider-acp-registry、effect-acp、provider-* | 缺口 当前仅 Pi 和 Codex | Claude、ACP、OpenCode 先跑相同契约，其他驱动按安装、登录、模型、运行、工具、恢复逐一登记 |
+| D 自动化 | workflows、scheduledTasks、scheduling | 缺口 | 事件与定时触发、并发限制、等待、失败重试和停止可观测，重启不会重复触发 |
+| D 工具生态 | McpGateway、mcpApps、outside-agents、skills | 缺口 | 外部工具发现与撤销、技能执行、交互页面隔离、外部客户端受限访问分别通过 |
+| D 策略与凭据 | managed-policy、secrets、1Password | 缺口 | 用户批准后按范围提供，撤销生效，凭据不进历史、日志或交接包 |
+| D 预览与设备 | browser、preview、device、htmlRender、snap-shot | 缺口 | 预览目标主机服务，隔离浏览器数据，截图授权，HTML、PDF、设备操作可停止 |
+| D 配置与生产力 | project-settings、keybindings、appearance、voice-input、textGeneration | 局部 默认选项分散 | 区分全局、项目与本机偏好，快捷键、语音、朗读、建议、主题和语言可独立调整 |
+| D 运维 | usage、diagnostics、resourceTelemetry、updating | 局部 [Linux 包](../../scripts/package-linux.sh) | 用量、资源、错误导出与通知可检查，能定位异常的主机和进程 |
+| D 其他终端 | mobile、mobile-nitro、guest、homeWidgets、custom-frontends | 缺口 | 手机离线恢复、审批和通知，访客限定线程只读，组件和其他客户端复用同一授权 |
+| 边界 云与分发 | cloud、relay、ssh、tailscale、marketing、docs | 替代 直连为必需，官方账号与官方服务无依赖 | 无 T3 Connect 和官方服务可完成 A 至 C，额外路由不得改变主机身份 |
+
+## 复核优先级
+
+1. 先用故障测试证实回执、运行与消息的关系。已覆盖派发前后中断、引导拒绝与原请求重试。后续还要区分 Pi 确认入队和实际完成。
+2. 同一条测试任务从回环、异机和 MCP 三个入口运行，对照线程归属、有效权限、输出和终态。优先选择能串起改动的操作流程。
+3. 记录测试所用主机、提交、真实或模拟 provider、工作区初态与重启点。回环双进程不能代替两台物理设备，模拟工具不能代替真实代理发现和调用。

@@ -1,0 +1,105 @@
+use std::fmt;
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+macro_rules! entity_id {
+    ($name:ident, $prefix:expr) => {
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Self {
+                Self(value.into())
+            }
+
+            pub fn generate() -> Self {
+                Self(format!("{}_{}", $prefix, Uuid::new_v4()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_owned())
+            }
+        }
+    };
+}
+
+entity_id!(EnvironmentId, "env");
+entity_id!(ProjectId, "proj");
+entity_id!(ThreadId, "thread");
+entity_id!(RunId, "run");
+entity_id!(TurnItemId, "item");
+entity_id!(RequestId, "req");
+entity_id!(CommandId, "cmd");
+entity_id!(ProviderInstanceId, "prov");
+entity_id!(DelegatedTaskId, "task");
+entity_id!(SessionId, "sess");
+
+/// RFC 3339 UTC timestamp string (millisecond precision).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IsoDateTime(pub String);
+
+impl IsoDateTime {
+    pub fn now() -> Self {
+        Self(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true))
+    }
+
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for IsoDateTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for IsoDateTime {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for IsoDateTime {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for IsoDateTime {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
