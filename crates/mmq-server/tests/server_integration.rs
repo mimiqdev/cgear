@@ -1,0 +1,1038 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use futures_util::{SinkExt, StreamExt};
+use mmq_contracts::{ProviderInstanceId, RuntimeMode, SessionId};
+use mmq_core::{
+    Database, EffectWorker, Orchestrator, OrchestratorConfig, ProviderRegistry,
+    ProviderRuntimeRecoveryService,
+};
+use mmq_provider_pi::{PiAdapterConfig, PiProviderAdapter};
+use mmq_server::auth::{create_invite, default_scopes, revoke_session};
+use mmq_server::{AppState, start_server};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_fake_pi_script(dir: &Path) -> PathBuf {
+    let script_path = dir.join("fake-pi");
+    let script = r#"#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("1.2.3\n");
+  process.exit(0);
+}
+const outFile = process.env.MMQ_TEST_OUT_FILE;
+if (outFile && process.env.MMQ_MCP_URL && process.env.MMQ_MCP_BEARER_TOKEN) {
+  try {
+    fs.appendFileSync(
+      outFile,
+      JSON.stringify({
+        url: process.env.MMQ_MCP_URL,
+        token: process.env.MMQ_MCP_BEARER_TOKEN,
+        runtimeMode: process.env.MMQ_RUNTIME_MODE || "",
+        pid: process.pid,
+      }) + "\n"
+    );
+  } catch (_) {}
+}
+let model = { provider: "openai", id: "gpt-4o" };
+let thinkingLevel = "medium";
+let buffer = "";
+let activeTurn = false;
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+function handleRecord(msg) {
+  const { id, type } = msg;
+  if (type === "get_state") {
+    send({
+      id, type: "response", command: "get_state", success: true,
+      data: { sessionId: "fake-session", sessionFile: "/tmp/fake-session.jsonl", model, thinkingLevel },
+    });
+    return;
+  }
+  if (type === "get_available_models") {
+    send({
+      id, type: "response", command: "get_available_models", success: true,
+      data: { models: [
+        { provider: "openai", id: "gpt-4o", name: "GPT 4o", reasoning: true, thinkingLevelMap: { high: "high" }, contextWindow: 200000 },
+      ]},
+    });
+    return;
+  }
+  if (type === "set_model") {
+    model = { provider: msg.provider, id: msg.modelId };
+    send({ id, type: "response", command: "set_model", success: true, data: model });
+    return;
+  }
+  if (type === "set_thinking_level") {
+    thinkingLevel = msg.level;
+    send({ id, type: "response", command: "set_thinking_level", success: true, data: { level: thinkingLevel } });
+    return;
+  }
+  if (type === "clear_queue") {
+    send({ id, type: "response", command: "clear_queue", success: true, data: { steering: [], followUp: [] } });
+    return;
+  }
+  if (type === "abort") {
+    send({ id, type: "response", command: "abort", success: true, data: {} });
+    if (activeTurn) { activeTurn = false; send({ type: "agent_end", aborted: true }); }
+    return;
+  }
+  if (type === "steer" || type === "follow_up") {
+    send({ id, type: "response", command: type, success: true, data: {} });
+    return;
+  }
+  if (type === "extension_ui_response") {
+    if (activeTurn) { activeTurn = false; send({ type: "agent_end" }); }
+    return;
+  }
+  if (type === "prompt") {
+    send({ id, type: "response", command: "prompt", success: true, data: {} });
+    const text = String(msg.message ?? "");
+    activeTurn = true;
+    send({ type: "agent_start" });
+    send({ type: "turn_start" });
+    send({ type: "message_start", message: { role: "assistant" } });
+    if (text === "WAIT_FOR_MCP") {
+      return;
+    }
+    send({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Hello from fake pi" } });
+    activeTurn = false;
+    send({ type: "agent_end" });
+  }
+}
+process.stdin.on("data", (chunk) => {
+  buffer += chunk.toString("utf8");
+  for (;;) {
+    const nl = buffer.indexOf("\n");
+    if (nl < 0) break;
+    let line = buffer.slice(0, nl);
+    buffer = buffer.slice(nl + 1);
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    if (line.length === 0) continue;
+    handleRecord(JSON.parse(line));
+  }
+});
+"#;
+    std::fs::write(&script_path, script).expect("write fake pi script");
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(&script_path)
+        .expect("stat fake pi")
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod fake pi");
+    script_path
+}
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    if let Some(token) = bearer {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    let body_text = body.map(|value| value.to_string());
+    if let Some(ref text) = body_text {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            text.len()
+        ));
+    }
+    request.push_str("\r\n");
+    if let Some(ref text) = body_text {
+        request.push_str(text);
+    }
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write http request");
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .await
+        .expect("read http response");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("http status line");
+    (status, body.to_owned())
+}
+
+async fn mcp_post(addr: SocketAddr, token: Option<&str>, payload: &Value) -> (u16, String) {
+    http_request(addr, "POST", "/mcp", token, Some(payload)).await
+}
+
+async fn mcp_call_tool(
+    addr: SocketAddr,
+    token: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    });
+    let (status, body) = mcp_post(addr, Some(token), &payload).await;
+    assert_eq!(status, 200, "mcp tools/call {name} failed: {body}");
+    let response: Value = serde_json::from_str(&body).expect("mcp json response");
+    assert!(
+        response.get("error").is_none(),
+        "mcp tools/call {name} returned json-rpc error: {response}"
+    );
+    response["result"].clone()
+}
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct WsClient {
+    stream: WsStream,
+    pending: VecDeque<Value>,
+}
+
+impl WsClient {
+    async fn connect_bearer(addr: SocketAddr, token: &str) -> Result<Self> {
+        let mut request = format!("ws://{addr}/ws")
+            .into_client_request()
+            .map_err(|err| anyhow!("build ws request: {err}"))?;
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|err| anyhow!("auth header: {err}"))?,
+        );
+        let (stream, _) = connect_async(request)
+            .await
+            .map_err(|err| anyhow!("ws connect failed: {err}"))?;
+        Ok(Self {
+            stream,
+            pending: VecDeque::new(),
+        })
+    }
+
+    async fn connect_ticket(addr: SocketAddr, ticket: &str) -> Result<Self> {
+        let url = format!("ws://{addr}/ws?ticket={ticket}");
+        let (stream, _) = connect_async(url)
+            .await
+            .map_err(|err| anyhow!("ws ticket connect failed: {err}"))?;
+        Ok(Self {
+            stream,
+            pending: VecDeque::new(),
+        })
+    }
+
+    async fn send(&mut self, frame: Value) {
+        self.stream
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .expect("ws send");
+    }
+
+    async fn wait_for<F>(&mut self, timeout: Duration, predicate: F) -> Value
+    where
+        F: Fn(&Value) -> bool,
+    {
+        if let Some(index) = self.pending.iter().position(|value| predicate(value)) {
+            return self.pending.remove(index).expect("pending frame");
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for matching websocket frame"
+            );
+            let next = tokio::time::timeout(remaining, self.stream.next())
+                .await
+                .expect("timed out waiting for websocket frame");
+            match next {
+                None => panic!("websocket closed unexpectedly"),
+                Some(Err(err)) => panic!("websocket error: {err}"),
+                Some(Ok(Message::Text(text))) => {
+                    let value: Value =
+                        serde_json::from_str(text.as_str()).expect("parse ws server frame");
+                    if predicate(&value) {
+                        return value;
+                    }
+                    self.pending.push_back(value);
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    panic!("websocket closed unexpectedly: {frame:?}");
+                }
+                Some(Ok(_)) => continue,
+            }
+        }
+    }
+
+    async fn wait_close(&mut self, timeout: Duration) -> Option<u16> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for websocket close"
+            );
+            let next = tokio::time::timeout(remaining, self.stream.next())
+                .await
+                .expect("timed out waiting for websocket close");
+            match next {
+                None => return None,
+                Some(Err(_)) => return None,
+                Some(Ok(Message::Close(frame))) => {
+                    return frame.map(|close| u16::from(close.code));
+                }
+                Some(Ok(Message::Text(_))) => continue,
+                Some(Ok(_)) => continue,
+            }
+        }
+    }
+}
+
+async fn wait_for_mcp_token_line(path: &Path, timeout: Duration) -> Value {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(text) = tokio::fs::read_to_string(path).await {
+            for line in text.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    if value["token"].as_str().is_some_and(|t| !t.is_empty()) {
+                        return value;
+                    }
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for fake pi to report MCP env injection"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
+    let dir = TempDir::new("mmq-server-e2e");
+    let data_dir = dir.path().join("data");
+    let project_dir = dir.path().join("workspace");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let fake_pi = write_fake_pi_script(dir.path());
+    let token_out = dir.path().join("mcp-tokens.jsonl");
+
+    // --- Server fixture -----------------------------------------------------
+    let db_path = data_dir.join("mmq.db");
+    let db = Database::open(&db_path).expect("open sqlite db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::Auto,
+            display_name: "Test Env".to_owned(),
+            ..Default::default()
+        },
+    );
+    let meta = orchestrator
+        .get_or_init_environment_meta()
+        .expect("init env meta");
+    ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator).expect("recovery");
+
+    let pi_instance = ProviderInstanceId::new("pi");
+    let adapter = std::sync::Arc::new(PiProviderAdapter::new(
+        PiAdapterConfig::new(pi_instance.clone())
+            .with_binary_path(fake_pi.to_string_lossy().into_owned())
+            .with_extension_cache_dir(dir.path().join("pi-ext"))
+            .with_env(BTreeMap::from([(
+                "MMQ_TEST_OUT_FILE".to_owned(),
+                token_out.to_string_lossy().into_owned(),
+            )])),
+    ));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter, "Pi", true);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(orchestrator.clone(), registry.clone(), addr);
+    let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
+    let server = tokio::spawn(start_server(listener, state.clone()));
+
+    // --- 1. Environment, pairing exchange, bearer session -------------------
+    let (status, body) = http_request(addr, "GET", "/api/environment", None, None).await;
+    assert_eq!(status, 200, "GET /api/environment failed: {body}");
+    let environment: Value = serde_json::from_str(&body).expect("environment json");
+    assert_eq!(
+        environment["environmentId"].as_str(),
+        Some(meta.environment_id.as_str())
+    );
+    assert_eq!(environment["name"], "Test Env");
+    assert_eq!(environment["protocolVersion"], 1);
+    assert_eq!(environment["requiresPairing"], true);
+    let env_providers = environment["providers"]
+        .as_array()
+        .expect("providers array");
+    assert!(
+        env_providers
+            .iter()
+            .any(|provider| provider["instanceId"] == "pi"),
+        "expected registered Pi provider: {environment}"
+    );
+
+    let invite = {
+        let mut guard = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut guard,
+            Some("test-device".to_owned()),
+            default_scopes(),
+            RuntimeMode::Auto,
+            600,
+        )
+        .expect("create invite")
+    };
+    let exchange_body = json!({
+        "code": invite.code,
+        "deviceLabel": "test-device",
+        "deviceOs": "linux",
+        "deviceType": "desktop"
+    });
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&exchange_body),
+    )
+    .await;
+    assert_eq!(status, 200, "pairing exchange failed: {body}");
+    let exchange: Value = serde_json::from_str(&body).expect("exchange json");
+    let token = exchange["accessToken"]
+        .as_str()
+        .expect("accessToken")
+        .to_owned();
+    let session_id = exchange["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+    assert_eq!(exchange["maxRuntimeMode"], "auto");
+    assert_eq!(
+        exchange["environment"]["environmentId"].as_str(),
+        Some(meta.environment_id.as_str())
+    );
+
+    // Single-use invite code cannot be exchanged twice.
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&exchange_body),
+    )
+    .await;
+    assert_eq!(status, 401, "reused invite must be rejected");
+
+    let (status, body) = http_request(addr, "GET", "/api/providers", Some(&token), None).await;
+    assert_eq!(status, 200, "GET /api/providers failed: {body}");
+    let providers: Value = serde_json::from_str(&body).expect("providers json");
+    assert!(
+        providers
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .any(|provider| provider["instanceId"] == "pi")
+    );
+
+    let (status, body) =
+        http_request(addr, "GET", "/api/providers/pi/models", Some(&token), None).await;
+    assert_eq!(status, 200, "GET models failed: {body}");
+    let models: Value = serde_json::from_str(&body).expect("models json");
+    assert!(
+        models
+            .as_array()
+            .expect("models array")
+            .iter()
+            .any(|model| model["id"] == "default")
+    );
+
+    // Unauthenticated dispatch must be rejected.
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/dispatch",
+        None,
+        Some(&json!({
+            "type": "projectCreate",
+            "commandId": "cmd_unauth",
+            "projectId": "proj_unauth",
+            "title": "Unauth",
+            "workspaceRoot": "/tmp/unauth"
+        })),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // --- 2. WebSocket auth + shell/thread subscriptions + streaming ---------
+    let mut ws = WsClient::connect_bearer(addr, &token)
+        .await
+        .expect("ws connect with bearer token");
+    ws.send(json!({ "type": "subscribeShell" })).await;
+    let snapshot = ws
+        .wait_for(Duration::from_secs(5), |frame| {
+            frame["type"] == "shellEvent" && frame["message"]["type"] == "snapshot"
+        })
+        .await;
+    assert!(
+        snapshot["message"]["projects"]
+            .as_array()
+            .expect("snapshot projects")
+            .is_empty()
+    );
+    ws.wait_for(Duration::from_secs(5), |frame| {
+        frame["type"] == "shellEvent" && frame["message"]["type"] == "synchronized"
+    })
+    .await;
+
+    let project_id = "proj_ws_1".to_owned();
+    let workspace_root = project_dir.to_string_lossy().into_owned();
+    ws.send(json!({
+        "type": "dispatchCommand",
+        "requestId": "req-project",
+        "command": {
+            "type": "projectCreate",
+            "commandId": "cmd_project_1",
+            "projectId": project_id,
+            "title": "WS Project",
+            "workspaceRoot": workspace_root
+        }
+    }))
+    .await;
+    let result = ws
+        .wait_for(Duration::from_secs(5), |frame| {
+            frame["type"] == "commandResult" && frame["requestId"] == "req-project"
+        })
+        .await;
+    assert_eq!(result["receipt"]["status"], "accepted", "{result}");
+    ws.wait_for(Duration::from_secs(5), |frame| {
+        frame["type"] == "shellEvent"
+            && frame["message"]["type"] == "projectUpserted"
+            && frame["message"]["project"]["id"].as_str() == Some(project_id.as_str())
+    })
+    .await;
+
+    let thread_id = "thread_ws_1".to_owned();
+    ws.send(json!({
+        "type": "dispatchCommand",
+        "requestId": "req-thread",
+        "command": {
+            "type": "threadCreate",
+            "commandId": "cmd_thread_1",
+            "threadId": thread_id,
+            "projectId": project_id,
+            "title": "WS Thread",
+            "modelSelection": { "instanceId": "pi", "model": "default" },
+            "runtimeMode": "auto-accept-edits",
+            "interactionMode": "default",
+            "createdBy": "user",
+            "creationSource": "client"
+        }
+    }))
+    .await;
+    let result = ws
+        .wait_for(Duration::from_secs(5), |frame| {
+            frame["type"] == "commandResult" && frame["requestId"] == "req-thread"
+        })
+        .await;
+    assert_eq!(result["receipt"]["status"], "accepted", "{result}");
+    ws.wait_for(Duration::from_secs(5), |frame| {
+        frame["type"] == "shellEvent"
+            && frame["message"]["type"] == "threadUpserted"
+            && frame["message"]["thread"]["id"].as_str() == Some(thread_id.as_str())
+    })
+    .await;
+
+    ws.send(json!({ "type": "subscribeThread", "threadId": thread_id }))
+        .await;
+    let thread_snapshot = ws
+        .wait_for(Duration::from_secs(5), |frame| {
+            frame["type"] == "threadEvent"
+                && frame["threadId"].as_str() == Some(thread_id.as_str())
+                && frame["message"]["type"] == "snapshot"
+        })
+        .await;
+    assert_eq!(
+        thread_snapshot["message"]["detail"]["thread"]["id"].as_str(),
+        Some(thread_id.as_str())
+    );
+
+    ws.send(json!({ "type": "ping", "ts": 4242 })).await;
+    ws.wait_for(Duration::from_secs(5), |frame| {
+        frame["type"] == "pong" && frame["ts"] == 4242
+    })
+    .await;
+
+    let run_id = "run_ws_1".to_owned();
+    ws.send(json!({
+        "type": "dispatchCommand",
+        "requestId": "req-send",
+        "command": {
+            "type": "runSendMessage",
+            "commandId": "cmd_send_1",
+            "threadId": thread_id,
+            "runId": run_id,
+            "text": "Hello test",
+            "createdBy": "user",
+            "creationSource": "client",
+            "senderThreadId": null,
+            "modelSelection": null,
+            "queueIfRunning": false
+        }
+    }))
+    .await;
+    let result = ws
+        .wait_for(Duration::from_secs(5), |frame| {
+            frame["type"] == "commandResult" && frame["requestId"] == "req-send"
+        })
+        .await;
+    assert_eq!(result["receipt"]["status"], "accepted", "{result}");
+    ws.wait_for(Duration::from_secs(10), |frame| {
+        frame["type"] == "threadEvent"
+            && frame["threadId"].as_str() == Some(thread_id.as_str())
+            && frame["message"]["type"] == "itemUpserted"
+            && frame["message"]["item"]["type"] == "assistant_message"
+            && frame["message"]["item"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Hello from fake pi"))
+    })
+    .await;
+    ws.wait_for(Duration::from_secs(10), |frame| {
+        frame["type"] == "threadEvent"
+            && frame["threadId"].as_str() == Some(thread_id.as_str())
+            && frame["message"]["type"] == "runUpdated"
+            && frame["message"]["run"]["id"].as_str() == Some(run_id.as_str())
+            && frame["message"]["run"]["status"] == "completed"
+    })
+    .await;
+
+    // --- 3. MCP run credential + JSON-RPC tools -----------------------------
+    let mcp_thread_id = "thread_mcp_parent".to_owned();
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/dispatch",
+        Some(&token),
+        Some(&json!({
+            "type": "threadCreate",
+            "commandId": "cmd_thread_2",
+            "threadId": mcp_thread_id,
+            "projectId": project_id,
+            "title": "MCP Parent",
+            "modelSelection": { "instanceId": "pi", "model": "default" },
+            "runtimeMode": "auto-accept-edits",
+            "interactionMode": "default",
+            "createdBy": "user",
+            "creationSource": "client"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "HTTP dispatch threadCreate failed: {body}");
+    let receipt: Value = serde_json::from_str(&body).expect("receipt json");
+    assert_eq!(receipt["status"], "accepted", "{receipt}");
+
+    let _ = std::fs::remove_file(&token_out);
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/dispatch",
+        Some(&token),
+        Some(&json!({
+            "type": "runSendMessage",
+            "commandId": "cmd_run_2",
+            "threadId": mcp_thread_id,
+            "runId": "run_mcp_parent",
+            "text": "WAIT_FOR_MCP",
+            "createdBy": "user",
+            "creationSource": "client",
+            "senderThreadId": null,
+            "modelSelection": null,
+            "queueIfRunning": false
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "HTTP dispatch runSendMessage failed: {body}");
+
+    let injected = wait_for_mcp_token_line(&token_out, Duration::from_secs(15)).await;
+    let mcp_url = injected["url"].as_str().expect("mcp url").to_owned();
+    let mcp_token = injected["token"].as_str().expect("mcp token").to_owned();
+    assert_eq!(mcp_url, format!("http://127.0.0.1:{}/mcp", addr.port()));
+    assert_eq!(injected["runtimeMode"], "auto-accept-edits");
+
+    let (status, _) = mcp_post(
+        addr,
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, 401, "MCP without token must be rejected");
+
+    let (status, body) = mcp_post(
+        addr,
+        Some(&mcp_token),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "MCP initialize failed: {body}");
+    let init: Value = serde_json::from_str(&body).expect("initialize json");
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+
+    let (status, body) = mcp_post(
+        addr,
+        Some(&mcp_token),
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, 202, "notification should return 202: {body}");
+    assert!(body.trim().is_empty());
+
+    let (status, body) = mcp_post(
+        addr,
+        Some(&mcp_token),
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, 200, "MCP tools/list failed: {body}");
+    let listed: Value = serde_json::from_str(&body).expect("tools/list json");
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for expected in [
+        "orchestrator_capabilities",
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "t3_thread_list",
+        "t3_thread_read",
+        "t3_thread_send",
+        "t3_thread_interrupt",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "tools/list missing `{expected}`: {names:?}"
+        );
+    }
+
+    let capabilities =
+        mcp_call_tool(addr, &mcp_token, 3, "orchestrator_capabilities", json!({})).await;
+    assert_eq!(capabilities["isError"], false, "{capabilities}");
+    let cap = &capabilities["structuredContent"];
+    assert!(
+        cap["providers"]
+            .as_array()
+            .expect("capabilities providers")
+            .iter()
+            .any(|provider| provider["instanceId"] == "pi")
+    );
+    let runtime_modes: Vec<&str> = cap["runtimeModes"]
+        .as_array()
+        .expect("runtimeModes")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        runtime_modes,
+        vec!["approval-required", "auto-accept-edits"]
+    );
+
+    let delegated = mcp_call_tool(
+        addr,
+        &mcp_token,
+        4,
+        "delegate_task",
+        json!({
+            "task": "Do child work",
+            "title": "Child job",
+            "clientRequestId": "req-child-1",
+            "runtimeMode": "full-access",
+            "thinking": "high"
+        }),
+    )
+    .await;
+    assert_eq!(delegated["isError"], false, "{delegated}");
+    let task = &delegated["structuredContent"];
+    let task_id = task["taskId"].as_str().expect("taskId").to_owned();
+    let child_thread_id = task["childThreadId"]
+        .as_str()
+        .expect("childThreadId")
+        .to_owned();
+    assert!(task["childRunId"].as_str().is_some());
+    assert_eq!(task["status"], "queued");
+    assert_eq!(task["workState"], "working");
+    assert_eq!(
+        task["runtimeMode"], "auto-accept-edits",
+        "requested full-access must narrow to session/parent ceiling"
+    );
+
+    // Same clientRequestId on the same parent run must deduplicate.
+    let delegated_again = mcp_call_tool(
+        addr,
+        &mcp_token,
+        5,
+        "delegate_task",
+        json!({ "task": "Duplicate", "clientRequestId": "req-child-1" }),
+    )
+    .await;
+    assert_eq!(delegated_again["isError"], false, "{delegated_again}");
+    assert_eq!(
+        delegated_again["structuredContent"]["taskId"].as_str(),
+        Some(task_id.as_str())
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let completed = loop {
+        let status_result = mcp_call_tool(
+            addr,
+            &mcp_token,
+            6,
+            "task_status",
+            json!({ "taskId": task_id }),
+        )
+        .await;
+        assert_eq!(status_result["isError"], false, "{status_result}");
+        let content = status_result["structuredContent"].clone();
+        let work_state = content["workState"].as_str().unwrap_or("");
+        if work_state == "completed" {
+            break content;
+        }
+        assert!(
+            work_state == "working" || work_state == "waiting_for_children",
+            "unexpected delegated task work state `{work_state}`: {content}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for delegated task completion"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert!(
+        completed["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("Hello from fake pi")),
+        "expected delegated summary from fake pi: {completed}"
+    );
+
+    let listed_threads = mcp_call_tool(addr, &mcp_token, 7, "t3_thread_list", json!({})).await;
+    assert_eq!(listed_threads["isError"], false, "{listed_threads}");
+    let threads = listed_threads["structuredContent"]["threads"]
+        .as_array()
+        .expect("threads array");
+    assert!(
+        threads
+            .iter()
+            .any(|thread| thread["id"].as_str() == Some(mcp_thread_id.as_str()))
+    );
+    assert!(
+        threads
+            .iter()
+            .any(|thread| thread["id"].as_str() == Some(child_thread_id.as_str()))
+    );
+
+    let read_thread = mcp_call_tool(
+        addr,
+        &mcp_token,
+        8,
+        "t3_thread_read",
+        json!({ "threadId": child_thread_id, "limit": 5 }),
+    )
+    .await;
+    assert_eq!(read_thread["isError"], false, "{read_thread}");
+    assert_eq!(
+        read_thread["structuredContent"]["thread"]["id"].as_str(),
+        Some(child_thread_id.as_str())
+    );
+
+    // task_cancel stops a queued/running delegated task.
+    let cancel_delegate = mcp_call_tool(
+        addr,
+        &mcp_token,
+        9,
+        "delegate_task",
+        json!({ "task": "WAIT_FOR_MCP", "clientRequestId": "req-child-cancel" }),
+    )
+    .await;
+    assert_eq!(cancel_delegate["isError"], false, "{cancel_delegate}");
+    let cancel_task_id = cancel_delegate["structuredContent"]["taskId"]
+        .as_str()
+        .expect("cancel taskId")
+        .to_owned();
+    let cancelled = mcp_call_tool(
+        addr,
+        &mcp_token,
+        10,
+        "task_cancel",
+        json!({ "taskId": cancel_task_id, "reason": "test cancel" }),
+    )
+    .await;
+    assert_eq!(cancelled["isError"], false, "{cancelled}");
+    assert_eq!(cancelled["structuredContent"]["cancelled"], true);
+    assert_eq!(cancelled["structuredContent"]["status"], "cancelled");
+    assert_eq!(cancelled["structuredContent"]["workState"], "cancelled");
+
+    // t3_thread_send + t3_thread_interrupt drive another thread over MCP.
+    let sent = mcp_call_tool(
+        addr,
+        &mcp_token,
+        11,
+        "t3_thread_send",
+        json!({ "threadId": child_thread_id, "text": "WAIT_FOR_MCP", "mode": "auto" }),
+    )
+    .await;
+    assert_eq!(sent["isError"], false, "{sent}");
+    assert_eq!(sent["structuredContent"]["status"], "accepted");
+    let interrupt = mcp_call_tool(
+        addr,
+        &mcp_token,
+        12,
+        "t3_thread_interrupt",
+        json!({
+            "threadId": child_thread_id,
+            "runId": sent["structuredContent"]["runId"],
+            "reason": "test interrupt"
+        }),
+    )
+    .await;
+    assert_eq!(interrupt["isError"], false, "{interrupt}");
+    assert_eq!(interrupt["structuredContent"]["status"], "accepted");
+
+    // --- 4. WS ticket + session revocation closes live WS and rejects HTTP ---
+    let (status, body) = http_request(addr, "POST", "/api/ws-ticket", Some(&token), None).await;
+    assert_eq!(status, 200, "POST /api/ws-ticket failed: {body}");
+    let ticket_body: Value = serde_json::from_str(&body).expect("ws-ticket json");
+    let ticket = ticket_body["ticket"].as_str().expect("ticket").to_owned();
+    assert!(ticket_body["expiresAt"].is_string());
+
+    let mut ticket_ws = WsClient::connect_ticket(addr, &ticket)
+        .await
+        .expect("ws connect with ticket");
+    ticket_ws.send(json!({ "type": "ping", "ts": 9 })).await;
+    ticket_ws
+        .wait_for(Duration::from_secs(5), |frame| {
+            frame["type"] == "pong" && frame["ts"] == 9
+        })
+        .await;
+    drop(ticket_ws);
+
+    // Mint one more ticket before revocation so we can verify it is refused afterwards.
+    let (status, body) = http_request(addr, "POST", "/api/ws-ticket", Some(&token), None).await;
+    assert_eq!(status, 200, "{body}");
+    let pre_revoke_ticket: Value = serde_json::from_str(&body).expect("ws-ticket json");
+    let pre_revoke_ticket = pre_revoke_ticket["ticket"].as_str().unwrap().to_owned();
+
+    let revoked = {
+        let db = orchestrator.db().lock().expect("db lock");
+        revoke_session(&db, &SessionId::new(session_id.clone())).expect("revoke session")
+    };
+    assert!(revoked, "session should have been revoked");
+
+    let close_code = ws.wait_close(Duration::from_secs(5)).await;
+    assert_eq!(
+        close_code,
+        Some(4001),
+        "revoked session WS must close with 4001"
+    );
+
+    let (status, _) = http_request(addr, "GET", "/api/providers", Some(&token), None).await;
+    assert_eq!(status, 401, "revoked bearer must fail HTTP with 401");
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/dispatch",
+        Some(&token),
+        Some(&json!({
+            "type": "projectCreate",
+            "commandId": "cmd_after_revoke",
+            "projectId": "proj_after_revoke",
+            "title": "After revoke",
+            "workspaceRoot": "/tmp/after-revoke"
+        })),
+    )
+    .await;
+    assert_eq!(status, 401, "revoked bearer dispatch must fail with 401");
+    let (status, _) = http_request(addr, "POST", "/api/ws-ticket", Some(&token), None).await;
+    assert_eq!(status, 401, "revoked bearer ws-ticket must fail with 401");
+
+    assert!(
+        WsClient::connect_bearer(addr, &token).await.is_err(),
+        "revoked session must not open a new WebSocket"
+    );
+    assert!(
+        WsClient::connect_ticket(addr, &pre_revoke_ticket)
+            .await
+            .is_err(),
+        "pre-revocation ticket must not open a WebSocket after revocation"
+    );
+
+    // Keep the fixture state referenced so it drops after the server task is aborted.
+    let _ = state;
+    server.abort();
+    let _ = server.await;
+    worker.shutdown().await;
+}
