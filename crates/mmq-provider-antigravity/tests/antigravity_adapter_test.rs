@@ -10,7 +10,7 @@ use mmq_contracts::adapter::{
 };
 use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
 use mmq_contracts::orchestration::{
-    Actor, ApprovalDecision, CreationSource, RuntimeRequestKind, ToolCallStatus,
+    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, ToolCallStatus,
 };
 use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
 use mmq_contracts::provider::{
@@ -902,6 +902,101 @@ async fn interrupt_turn_sends_session_cancel_and_cancels_open_tools() {
             .iter()
             .any(|e| e.pointer("/in/method") == Some(&json!("session/cancel")))
     );
+}
+
+#[tokio::test]
+async fn session_prompt_includes_attachment_blocks() {
+    let (script, log) = write_fake_agy("attachments");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-attachments");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                native_thread_id: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("ATTACHMENTS"),
+            attachments: vec![
+                ChatAttachment {
+                    id: "att-inline".to_owned(),
+                    name: "inline.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    data_base64: Some("data:image/png;base64,AQID".to_owned()),
+                    file_path: None,
+                    size_bytes: Some(3),
+                },
+                ChatAttachment {
+                    id: "att-note".to_owned(),
+                    name: "notes.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    data_base64: None,
+                    file_path: Some("/tmp/notes.txt".to_owned()),
+                    size_bytes: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    loop {
+        if let ProviderEvent::TurnSettled { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
+
+    let entries = read_log(&log);
+    let prompt = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.pointer("/in/method") == Some(&json!("session/prompt")))
+        .expect("session/prompt request");
+    assert_eq!(
+        prompt.pointer("/in/params/prompt"),
+        Some(&json!([
+            {
+                "type": "text",
+                "text": "ATTACHMENTS\n\n[Attached file: notes.txt (/tmp/notes.txt)]"
+            },
+            { "type": "image", "data": "AQID", "mimeType": "image/png" },
+        ]))
+    );
+
+    adapter.close_session(&session_id).await.unwrap();
 }
 
 #[tokio::test]

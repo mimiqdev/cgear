@@ -12,7 +12,7 @@ use mmq_contracts::adapter::{
 };
 use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
 use mmq_contracts::orchestration::{
-    Actor, ApprovalDecision, CreationSource, RuntimeRequestKind, ToolCallStatus,
+    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, ToolCallStatus,
 };
 use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
 use mmq_contracts::provider::{
@@ -67,6 +67,12 @@ let thinkingLevel = "medium";
 let buffer = "";
 let pendingPromptForAbort = false;
 let activeToolId = null;
+const fs = require("fs");
+const logPath = process.env.FAKE_PI_LOG;
+function logRecord(obj) {
+  if (!logPath) return;
+  fs.appendFileSync(logPath, JSON.stringify(obj) + "\n");
+}
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -181,11 +187,21 @@ function handleRecord(msg) {
     return;
   }
   if (type === "prompt") {
+    logRecord(msg);
     send({ id, type: "response", command: "prompt", success: true, data: {} });
     const text = String(msg.message ?? "");
     send({ type: "agent_start" });
     send({ type: "turn_start" });
     send({ type: "message_start", message: { role: "assistant" } });
+
+    if (text.startsWith("ATTACHMENTS")) {
+      send({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "attachments-ok" },
+      });
+      send({ type: "agent_end" });
+      return;
+    }
 
     if (text === "STREAM_WITH_TOOL") {
       send({
@@ -484,6 +500,136 @@ async fn adapter_streams_text_tools_and_settles() {
     assert_eq!(saw_text, "hello\u{2028}world:magpie/office|codex/gpt-6.2|xhigh");
     assert!(saw_tool_start);
     assert!(saw_tool_end);
+
+    adapter.close_session(&session_id).await.expect("close session");
+}
+
+#[tokio::test]
+async fn adapter_passes_attachments_to_prompt_payload() {
+    let dir = TempDir::new("mmq-pi-attachments");
+    let fake_pi = write_fake_pi_script(dir.path());
+    let log_path = dir.path().join("prompt.log");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_PI_LOG".to_owned(),
+        log_path.to_string_lossy().into_owned(),
+    );
+    let adapter = PiProviderAdapter::new(
+        PiAdapterConfig::new(ProviderInstanceId::new("pi-test"))
+            .with_binary_path(fake_pi.to_str().unwrap())
+            .with_extension_cache_dir(dir.path().join("ext"))
+            .with_env(env),
+    );
+
+    let image_path = dir.path().join("from-disk.png");
+    fs::write(&image_path, b"hello").expect("write image");
+    let image_path = image_path.to_string_lossy().into_owned();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::new("sess-attachments");
+    let thread_id = ThreadId::new("thread-attachments");
+    let run_id = RunId::new("run-attachments");
+
+    adapter
+        .open_or_resume_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-test"),
+                    model: "default".to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: None,
+                    max_runtime_mode: None,
+                    env: BTreeMap::new(),
+                },
+                native_thread_id: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id,
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi-test"),
+                model: "default".to_owned(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                cwd: None,
+                max_runtime_mode: None,
+                env: BTreeMap::new(),
+            },
+            message: ProviderTurnMessage {
+                text: "ATTACHMENTS".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: vec![
+                ChatAttachment {
+                    id: "att-inline".to_owned(),
+                    name: "inline.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    data_base64: Some("data:image/png;base64,AQID".to_owned()),
+                    file_path: None,
+                    size_bytes: Some(3),
+                },
+                ChatAttachment {
+                    id: "att-file".to_owned(),
+                    name: "from-disk.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    data_base64: None,
+                    file_path: Some(image_path),
+                    size_bytes: Some(5),
+                },
+                ChatAttachment {
+                    id: "att-note".to_owned(),
+                    name: "notes.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    data_base64: None,
+                    file_path: Some("/tmp/notes.txt".to_owned()),
+                    size_bytes: None,
+                },
+            ],
+        })
+        .await
+        .expect("start turn");
+
+    loop {
+        if let ProviderEvent::TurnSettled { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
+
+    let log = fs::read_to_string(&log_path).expect("read prompt log");
+    let prompt = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record.get("type") == Some(&json!("prompt")))
+        .expect("prompt record");
+    assert_eq!(
+        prompt.get("message"),
+        Some(&json!("ATTACHMENTS\n\n[Attached file: notes.txt (/tmp/notes.txt)]"))
+    );
+    assert_eq!(
+        prompt.get("images"),
+        Some(&json!([
+            { "type": "image", "data": "AQID", "mimeType": "image/png" },
+            { "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" },
+        ]))
+    );
 
     adapter.close_session(&session_id).await.expect("close session");
 }

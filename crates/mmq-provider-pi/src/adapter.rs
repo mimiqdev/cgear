@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +14,8 @@ use mmq_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
 use mmq_contracts::orchestration::{
-    ApprovalDecision, RuntimeRequestKind, ToolCallStatus, UserInputOption, UserInputQuestion,
+    ApprovalDecision, ChatAttachment, RuntimeRequestKind, ToolCallStatus, UserInputOption,
+    UserInputQuestion,
 };
 use mmq_contracts::provider::{
     ProviderCapabilities, ProviderDriverKind, ProviderModelInfo, ProviderOptionValue,
@@ -38,6 +40,103 @@ use crate::rpc::{
 use crate::status::probe_status;
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PI_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+fn clean_base64_payload(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((_, payload)) = rest.split_once(";base64,")
+    {
+        return payload.trim();
+    }
+    trimmed
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut index = 0;
+    while index + 3 <= bytes.len() {
+        let n = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | bytes[index + 2] as u32;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        index += 3;
+    }
+    match bytes.len() - index {
+        1 => {
+            let n = (bytes[index] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn append_attachment_note(text: &mut String, name: &str, path: &str) {
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str("[Attached file: ");
+    text.push_str(name);
+    text.push_str(" (");
+    text.push_str(path);
+    text.push_str(")]");
+}
+
+fn read_image_file_base64(path: &str) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > MAX_PI_IMAGE_ATTACHMENT_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut limited = file.take(MAX_PI_IMAGE_ATTACHMENT_BYTES + 1);
+    limited.read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_PI_IMAGE_ATTACHMENT_BYTES {
+        return None;
+    }
+    Some(base64_encode(&bytes))
+}
+
+fn build_pi_prompt_payload(text: &str, attachments: &[ChatAttachment]) -> (String, Vec<Value>) {
+    let mut message = text.to_owned();
+    let mut images = Vec::new();
+    for attachment in attachments {
+        if attachment.mime_type.starts_with("image/") {
+            let data = match attachment.data_base64.as_deref() {
+                Some(raw) => Some(clean_base64_payload(raw).to_owned()),
+                None => attachment
+                    .file_path
+                    .as_deref()
+                    .and_then(read_image_file_base64),
+            };
+            if let Some(data) = data {
+                images.push(json!({
+                    "type": "image",
+                    "data": data,
+                    "mimeType": attachment.mime_type,
+                }));
+            }
+        } else if let Some(path) = attachment.file_path.as_deref() {
+            append_attachment_note(&mut message, &attachment.name, path);
+        }
+    }
+    (message, images)
+}
 
 #[derive(Debug, Clone)]
 pub struct PiAdapterConfig {
@@ -606,6 +705,9 @@ impl ProviderAdapter for PiProviderAdapter {
         self.apply_selection(&handle, &input.model_selection.model, thinking)
             .await?;
 
+        let (prompt_message, prompt_images) =
+            build_pi_prompt_payload(&input.message.text, &input.attachments);
+
         let prompt_id = {
             let mut st = handle.state.lock().await;
             if st.active_turn.is_some() {
@@ -628,15 +730,16 @@ impl ProviderAdapter for PiProviderAdapter {
             started_at: IsoDateTime::now(),
         });
 
-        if let Err(err) = handle
-            .conn
-            .send(json!({
-                "id": prompt_id,
-                "type": "prompt",
-                "message": input.message.text,
-            }))
-            .await
-        {
+        let mut prompt_record = json!({
+            "id": prompt_id,
+            "type": "prompt",
+            "message": prompt_message,
+        });
+        if !prompt_images.is_empty() {
+            prompt_record["images"] = Value::Array(prompt_images);
+        }
+
+        if let Err(err) = handle.conn.send(prompt_record).await {
             handle
                 .settle_active_turn(Some(err.to_string()), false)
                 .await;

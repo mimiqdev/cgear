@@ -11,7 +11,7 @@ use mmq_contracts::adapter::{
 };
 use mmq_contracts::ids::{ProviderInstanceId, RunId, SessionId, ThreadId};
 use mmq_contracts::orchestration::{
-    Actor, ApprovalDecision, CreationSource, RuntimeRequestKind, ToolCallStatus,
+    Actor, ApprovalDecision, ChatAttachment, CreationSource, RuntimeRequestKind, ToolCallStatus,
 };
 use mmq_contracts::permissions::{InteractionMode, RuntimeMode};
 use mmq_contracts::provider::{
@@ -63,6 +63,13 @@ if args_log:
     with open(args_log, "a", encoding="utf-8") as f:
         f.write(json.dumps(sys.argv[1:]) + "\n")
 
+rpc_log = os.environ.get("FAKE_CODEX_RPC_LOG")
+def log_rpc(obj):
+    if not rpc_log:
+        return
+    with open(rpc_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -76,6 +83,7 @@ for line in sys.stdin:
     if not line:
         continue
     msg = json.loads(line)
+    log_rpc(msg)
     msg_id = msg.get("id")
     method = msg.get("method")
     params = msg.get("params") or {}
@@ -282,6 +290,14 @@ for line in sys.stdin:
                     "turnId": active_turn_id,
                     "itemId": "msg-int",
                     "delta": "Working...",
+                },
+            })
+        elif text.startswith("ATTACHMENTS"):
+            send({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": params["threadId"],
+                    "turn": {"id": active_turn_id, "status": "completed"},
                 },
             })
     elif method == "turn/steer":
@@ -581,6 +597,123 @@ async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
         recv_event(&mut rx).await,
         ProviderEvent::SessionClosed { .. }
     ));
+}
+
+#[tokio::test]
+async fn turn_start_passes_attachments_in_input() {
+    let tmp = TempDir::new("codex-attachments");
+    let (binary, args_log) = write_fake_codex(tmp.path());
+    let rpc_log = tmp.path().join("rpc.log");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "FAKE_CODEX_ARGS_LOG".to_owned(),
+        args_log.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "FAKE_CODEX_RPC_LOG".to_owned(),
+        rpc_log.to_string_lossy().into_owned(),
+    );
+    let adapter = CodexProviderAdapter::new(
+        CodexAdapterConfig::new(ProviderInstanceId::new("codex-test"))
+            .with_binary_path(binary)
+            .with_env(env)
+            .with_request_timeout(Duration::from_secs(5))
+            .with_initialize_timeout(Duration::from_secs(5))
+            .with_model_list_timeout(Duration::from_secs(5)),
+    );
+
+    let image_path = tmp.path().join("local.png");
+    fs::write(&image_path, b"hello").expect("write image");
+    let image_path = image_path.to_string_lossy().into_owned();
+
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: base_policy(RuntimeMode::Auto),
+                native_thread_id: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open_session");
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: base_policy(RuntimeMode::Auto),
+            message: turn_message("ATTACHMENTS"),
+            attachments: vec![
+                ChatAttachment {
+                    id: "att-inline".to_owned(),
+                    name: "inline.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    data_base64: Some("data:image/png;base64,AQID".to_owned()),
+                    file_path: None,
+                    size_bytes: Some(3),
+                },
+                ChatAttachment {
+                    id: "att-file".to_owned(),
+                    name: "local.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    data_base64: None,
+                    file_path: Some(image_path.clone()),
+                    size_bytes: None,
+                },
+                ChatAttachment {
+                    id: "att-note".to_owned(),
+                    name: "notes.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    data_base64: None,
+                    file_path: Some("/tmp/notes.txt".to_owned()),
+                    size_bytes: None,
+                },
+            ],
+        })
+        .await
+        .expect("start_turn");
+
+    loop {
+        if let ProviderEvent::TurnSettled { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
+
+    let log = fs::read_to_string(&rpc_log).expect("read rpc log");
+    let turn_start = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| record.get("method") == Some(&json!("turn/start")))
+        .expect("turn/start request");
+    assert_eq!(
+        turn_start.pointer("/params/input"),
+        Some(&json!([
+            {
+                "type": "text",
+                "text": "ATTACHMENTS\n\n[Attached file: notes.txt (/tmp/notes.txt)]"
+            },
+            { "type": "image", "url": "data:image/png;base64,AQID" },
+            { "type": "localImage", "path": image_path },
+        ]))
+    );
+
+    adapter.close_session(&session_id).await.expect("close");
 }
 
 #[tokio::test]

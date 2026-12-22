@@ -13,7 +13,7 @@ use mmq_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
 use mmq_contracts::orchestration::{
-    ApprovalDecision, RuntimeRequestKind, ToolCallStatus,
+    ApprovalDecision, ChatAttachment, RuntimeRequestKind, ToolCallStatus,
 };
 use mmq_contracts::permissions::RuntimeMode;
 use mmq_contracts::provider::{
@@ -43,6 +43,51 @@ const CLIENT_INFO_NAME: &str = "mmq-studio";
 const CLIENT_INFO_VERSION: &str = "0.1.0";
 const ACP_PROTOCOL_VERSION: u64 = 1;
 const LIST_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn clean_base64_payload(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((_, payload)) = rest.split_once(";base64,")
+    {
+        return payload.trim();
+    }
+    trimmed
+}
+
+fn append_attachment_note(text: &mut String, name: &str, path: &str) {
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str("[Attached file: ");
+    text.push_str(name);
+    text.push_str(" (");
+    text.push_str(path);
+    text.push_str(")]");
+}
+
+fn build_antigravity_prompt_blocks(text: &str, attachments: &[ChatAttachment]) -> Vec<Value> {
+    let mut prompt_text = text.to_owned();
+    let mut images = Vec::new();
+    for attachment in attachments {
+        if attachment.mime_type.starts_with("image/") {
+            if let Some(raw) = attachment.data_base64.as_deref() {
+                images.push(json!({
+                    "type": "image",
+                    "data": clean_base64_payload(raw),
+                    "mimeType": attachment.mime_type,
+                }));
+            }
+        } else if let Some(path) = attachment.file_path.as_deref() {
+            append_attachment_note(&mut prompt_text, &attachment.name, path);
+        }
+    }
+    let mut prompt = vec![json!({
+        "type": "text",
+        "text": prompt_text,
+    })];
+    prompt.extend(images);
+    prompt
+}
 
 #[derive(Debug, Clone)]
 pub struct AntigravityAdapterConfig {
@@ -882,14 +927,11 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             started_at: IsoDateTime::now(),
         });
 
+        let prompt_blocks =
+            build_antigravity_prompt_blocks(&input.message.text, &input.attachments);
         let prompt_params = json!({
             "sessionId": native_session_id,
-            "prompt": [
-                {
-                    "type": "text",
-                    "text": input.message.text,
-                }
-            ],
+            "prompt": prompt_blocks,
         });
 
         let run_id = input.run_id;

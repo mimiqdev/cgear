@@ -13,7 +13,8 @@ use mmq_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
 };
 use mmq_contracts::orchestration::{
-    ApprovalDecision, RuntimeRequestKind, ToolCallStatus, UserInputOption, UserInputQuestion,
+    ApprovalDecision, ChatAttachment, RuntimeRequestKind, ToolCallStatus, UserInputOption,
+    UserInputQuestion,
 };
 use mmq_contracts::permissions::RuntimeMode;
 use mmq_contracts::provider::{
@@ -37,6 +38,56 @@ use crate::status::probe_status;
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MODEL_LIST_PAGES: usize = 16;
+
+fn clean_base64_payload(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((_, payload)) = rest.split_once(";base64,")
+    {
+        return payload.trim();
+    }
+    trimmed
+}
+
+fn append_attachment_note(text: &mut String, name: &str, path: &str) {
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str("[Attached file: ");
+    text.push_str(name);
+    text.push_str(" (");
+    text.push_str(path);
+    text.push_str(")]");
+}
+
+fn build_codex_turn_input(text: &str, attachments: &[ChatAttachment]) -> Vec<Value> {
+    let mut prompt_text = text.to_owned();
+    let mut images = Vec::new();
+    for attachment in attachments {
+        if attachment.mime_type.starts_with("image/") {
+            if let Some(raw) = attachment.data_base64.as_deref() {
+                images.push(json!({
+                    "type": "image",
+                    "url": format!(
+                        "data:{};base64,{}",
+                        attachment.mime_type,
+                        clean_base64_payload(raw)
+                    ),
+                }));
+            } else if let Some(path) = attachment.file_path.as_deref() {
+                images.push(json!({
+                    "type": "localImage",
+                    "path": path,
+                }));
+            }
+        } else if let Some(path) = attachment.file_path.as_deref() {
+            append_attachment_note(&mut prompt_text, &attachment.name, path);
+        }
+    }
+    let mut input = vec![json!({ "type": "text", "text": prompt_text })];
+    input.extend(images);
+    input
+}
 
 #[derive(Debug, Clone)]
 pub struct CodexAdapterConfig {
@@ -573,7 +624,10 @@ impl ProviderAdapter for CodexProviderAdapter {
         params.insert("threadId".to_owned(), json!(native_thread_id));
         params.insert(
             "input".to_owned(),
-            json!([{ "type": "text", "text": input.message.text }]),
+            Value::Array(build_codex_turn_input(
+                &input.message.text,
+                &input.attachments,
+            )),
         );
         params.insert("approvalPolicy".to_owned(), json!(approval_policy));
         params.insert("sandboxPolicy".to_owned(), sandbox_policy);
