@@ -10,6 +10,7 @@ import type {
   FileSearchMatch,
   FileWriteRequest,
   FileWriteResult,
+  GitBranchesSnapshot,
   GitCommitRequest,
   GitCommitResult,
   GitFilePatch,
@@ -506,6 +507,46 @@ export async function unstageVcsFile(
     postJsonInit(token, { path }),
   );
   return expectRecord<GitStatusSnapshot>(payload, "VCS unstage");
+}
+
+export async function discardVcsFile(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  path: string,
+): Promise<GitStatusSnapshot> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/discard"),
+    postJsonInit(token, { path }),
+  );
+  return expectRecord<GitStatusSnapshot>(payload, "VCS discard");
+}
+
+export async function fetchVcsBranches(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<GitBranchesSnapshot> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/branches"),
+    getInit(token, signal),
+  );
+  return expectRecord<GitBranchesSnapshot>(payload, "VCS branches");
+}
+
+export async function checkoutVcsBranch(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  branch: string,
+  create?: boolean,
+): Promise<GitStatusSnapshot> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/checkout"),
+    postJsonInit(token, { branch, create: create ?? false }),
+  );
+  return expectRecord<GitStatusSnapshot>(payload, "VCS checkout");
 }
 
 export async function commitVcsChanges(

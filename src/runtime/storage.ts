@@ -2,7 +2,11 @@ import { Storage } from "nsh";
 
 import type {
   EnvironmentId,
+  IsoDateTime,
+  ModelSelection,
   ProjectId,
+  ProviderInstanceId,
+  ProviderOptionSelection,
   RuntimeMode,
   SessionId,
   ThreadId,
@@ -26,15 +30,36 @@ export interface LastSelection {
   threadId: ThreadId | null;
 }
 
+export type ThemePreference = "system" | "dark" | "light";
+
+export interface RecentModelEntry {
+  instanceId: ProviderInstanceId;
+  model: string;
+  usedAt: IsoDateTime;
+}
+
 const ENVIRONMENTS_KEY = "mmq.environments";
 const LAST_SELECTION_KEY = "mmq.lastSelection";
 const DRAFTS_KEY = "mmq.drafts";
+const THEME_KEY = "mmq.theme";
+const RECENT_MODELS_KEY_PREFIX = "mmq.recentModels.";
+const PROJECT_MODELS_KEY_PREFIX = "mmq.projectModels.";
+const RUNTIME_MODE_KEY_PREFIX = "mmq.runtimeMode.";
+
+export const MAX_RECENT_MODELS = 8;
+export const DEFAULT_THEME: ThemePreference = "system";
 
 const RUNTIME_MODES: ReadonlySet<string> = new Set<RuntimeMode>([
   "approval-required",
   "auto-accept-edits",
   "auto",
   "full-access",
+]);
+
+const THEME_PREFERENCES: ReadonlySet<string> = new Set<ThemePreference>([
+  "system",
+  "dark",
+  "light",
 ]);
 
 export function draftKey(environmentId: EnvironmentId, threadId: ThreadId): string {
@@ -114,6 +139,97 @@ function parseDrafts(value: unknown): Record<string, string> {
   return drafts;
 }
 
+function parseTheme(value: unknown): ThemePreference {
+  if (typeof value === "string" && THEME_PREFERENCES.has(value)) {
+    return value as ThemePreference;
+  }
+  return DEFAULT_THEME;
+}
+
+function parseOptionSelection(value: unknown): ProviderOptionSelection | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== "string") return null;
+  if (typeof value.value !== "string" && typeof value.value !== "boolean") return null;
+  return { id: value.id, value: value.value };
+}
+
+function parseModelSelection(value: unknown): ModelSelection | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.instanceId !== "string" || typeof value.model !== "string") return null;
+  const selection: ModelSelection = {
+    instanceId: value.instanceId,
+    model: value.model,
+  };
+  if (Array.isArray(value.options)) {
+    const options: ProviderOptionSelection[] = [];
+    for (const entry of value.options) {
+      const parsed = parseOptionSelection(entry);
+      if (parsed !== null) options.push(parsed);
+    }
+    selection.options = options;
+  }
+  return selection;
+}
+
+function cloneModelSelection(selection: ModelSelection): ModelSelection {
+  const copy: ModelSelection = {
+    instanceId: selection.instanceId,
+    model: selection.model,
+  };
+  if (selection.options !== undefined) {
+    copy.options = selection.options.map((option) => ({ id: option.id, value: option.value }));
+  }
+  return copy;
+}
+
+function parseRecentModels(value: unknown): RecentModelEntry[] {
+  if (!Array.isArray(value)) return [];
+  const parsed: RecentModelEntry[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) continue;
+    const { instanceId, model, usedAt } = entry;
+    if (
+      typeof instanceId !== "string" ||
+      typeof model !== "string" ||
+      typeof usedAt !== "string"
+    ) {
+      continue;
+    }
+    parsed.push({ instanceId, model, usedAt });
+  }
+  return normalizeRecentModels(parsed);
+}
+
+function normalizeRecentModels(entries: readonly RecentModelEntry[]): RecentModelEntry[] {
+  const seen = new Set<string>();
+  const result: RecentModelEntry[] = [];
+  for (const entry of entries) {
+    const key = `${entry.instanceId}\u0000${entry.model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(entry);
+    if (result.length >= MAX_RECENT_MODELS) break;
+  }
+  return result;
+}
+
+function parseProjectModels(value: unknown): Record<ProjectId, ModelSelection> {
+  if (!isRecord(value)) return {};
+  const projects: Record<ProjectId, ModelSelection> = {};
+  for (const [projectId, selection] of Object.entries(value)) {
+    const parsed = parseModelSelection(selection);
+    if (parsed !== null) projects[projectId] = parsed;
+  }
+  return projects;
+}
+
+function parseRuntimeMode(value: unknown): RuntimeMode | null {
+  if (typeof value === "string" && RUNTIME_MODES.has(value)) {
+    return value as RuntimeMode;
+  }
+  return null;
+}
+
 // Storage calls are ordered by the host, but read-modify-write mutations issued
 // concurrently from JS could interleave. Serialize mutations through one chain.
 let mutationChain: Promise<unknown> = Promise.resolve();
@@ -153,6 +269,30 @@ async function readDrafts(): Promise<Record<string, string>> {
 
 async function writeDrafts(drafts: Record<string, string>): Promise<void> {
   await Storage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+}
+
+export function recentModelsStorageKey(environmentId: EnvironmentId): string {
+  return `${RECENT_MODELS_KEY_PREFIX}${environmentId}`;
+}
+
+export function projectModelsStorageKey(environmentId: EnvironmentId): string {
+  return `${PROJECT_MODELS_KEY_PREFIX}${environmentId}`;
+}
+
+export function runtimeModeStorageKey(environmentId: EnvironmentId): string {
+  return `${RUNTIME_MODE_KEY_PREFIX}${environmentId}`;
+}
+
+async function clearEnvironmentStorageUnlocked(environmentId: EnvironmentId): Promise<void> {
+  await Promise.all([
+    Storage.removeItem(recentModelsStorageKey(environmentId)),
+    Storage.removeItem(projectModelsStorageKey(environmentId)),
+    Storage.removeItem(runtimeModeStorageKey(environmentId)),
+  ]);
+}
+
+export async function clearEnvironmentStorage(environmentId: EnvironmentId): Promise<void> {
+  return enqueueMutation(() => clearEnvironmentStorageUnlocked(environmentId));
 }
 
 export async function loadSavedEnvironments(): Promise<SavedEnvironment[]> {
@@ -195,6 +335,7 @@ export async function removeEnvironment(environmentId: EnvironmentId): Promise<v
     const next = environments.filter((entry) => entry.environmentId !== environmentId);
     await writeSavedEnvironments(next);
     await clearDraftsForEnvironmentUnlocked(environmentId);
+    await clearEnvironmentStorageUnlocked(environmentId);
     const selection = parseLastSelection(await readStorageJson(LAST_SELECTION_KEY));
     if (selection.environmentId === environmentId) {
       await Storage.setItem(
@@ -255,9 +396,100 @@ export async function clearDraftsForEnvironment(environmentId: EnvironmentId): P
   return enqueueMutation(() => clearDraftsForEnvironmentUnlocked(environmentId));
 }
 
+// --- user preferences ------------------------------------------------------
+
+export async function loadTheme(): Promise<ThemePreference> {
+  return parseTheme(await readStorageJson(THEME_KEY));
+}
+
+export async function saveTheme(theme: ThemePreference): Promise<void> {
+  return enqueueMutation(async () => {
+    await Storage.setItem(THEME_KEY, JSON.stringify(theme));
+  });
+}
+
+/** Prepends a model usage record to an MRU list, deduping and capping at 8 entries. */
+export function mergeRecentModelEntry(
+  entries: readonly RecentModelEntry[],
+  entry: RecentModelEntry,
+): RecentModelEntry[] {
+  const filtered = entries.filter(
+    (existing) => !(existing.instanceId === entry.instanceId && existing.model === entry.model),
+  );
+  return normalizeRecentModels([entry, ...filtered]);
+}
+
+export async function loadRecentModels(
+  environmentId: EnvironmentId,
+): Promise<RecentModelEntry[]> {
+  return parseRecentModels(await readStorageJson(recentModelsStorageKey(environmentId)));
+}
+
+export async function recordRecentModel(
+  environmentId: EnvironmentId,
+  instanceId: ProviderInstanceId,
+  model: string,
+): Promise<RecentModelEntry[]> {
+  return enqueueMutation(async () => {
+    const key = recentModelsStorageKey(environmentId);
+    const existing = parseRecentModels(await readStorageJson(key));
+    const entry: RecentModelEntry = {
+      instanceId,
+      model,
+      usedAt: new Date().toISOString(),
+    };
+    const next = mergeRecentModelEntry(existing, entry);
+    await Storage.setItem(key, JSON.stringify(next));
+    return next;
+  });
+}
+
+export async function loadProjectModels(
+  environmentId: EnvironmentId,
+): Promise<Record<ProjectId, ModelSelection>> {
+  return parseProjectModels(await readStorageJson(projectModelsStorageKey(environmentId)));
+}
+
+export async function loadLastModelForProject(
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+): Promise<ModelSelection | null> {
+  const projects = await loadProjectModels(environmentId);
+  return projects[projectId] ?? null;
+}
+
+export async function saveLastModelForProject(
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  selection: ModelSelection,
+): Promise<void> {
+  return enqueueMutation(async () => {
+    const key = projectModelsStorageKey(environmentId);
+    const projects = parseProjectModels(await readStorageJson(key));
+    projects[projectId] = cloneModelSelection(selection);
+    await Storage.setItem(key, JSON.stringify(projects));
+  });
+}
+
+export async function loadLastRuntimeMode(
+  environmentId: EnvironmentId,
+): Promise<RuntimeMode | null> {
+  return parseRuntimeMode(await readStorageJson(runtimeModeStorageKey(environmentId)));
+}
+
+export async function saveLastRuntimeMode(
+  environmentId: EnvironmentId,
+  mode: RuntimeMode,
+): Promise<void> {
+  return enqueueMutation(async () => {
+    await Storage.setItem(runtimeModeStorageKey(environmentId), JSON.stringify(mode));
+  });
+}
+
 /** Keys used by persisted client state; exported for diagnostics and tests. */
 export const STORAGE_KEYS = {
   environments: ENVIRONMENTS_KEY,
   lastSelection: LAST_SELECTION_KEY,
   drafts: DRAFTS_KEY,
+  theme: THEME_KEY,
 } as const;

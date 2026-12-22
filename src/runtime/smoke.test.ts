@@ -8,6 +8,7 @@ import type {
   FileEntry,
   FileSearchMatch,
   FileWriteResult,
+  GitBranchesSnapshot,
   GitCommitResult,
   GitFilePatch,
   GitStatusSnapshot,
@@ -19,16 +20,26 @@ import type {
   ThreadShell,
 } from "../contracts";
 import { EnvironmentStore, peerThreadKey } from "./environmentStore";
+import { checkoutVcsBranch, discardVcsFile, fetchVcsBranches } from "./rpcClient";
 import { EnvironmentSupervisor, retryDelayMs, RETRY_MAX_DELAY_MS } from "./supervisor";
 import {
   clearDraftsForEnvironment,
+  clearEnvironmentStorage,
   getDraft,
   loadDrafts,
+  loadLastModelForProject,
+  loadLastRuntimeMode,
   loadLastSelection,
+  loadRecentModels,
   loadSavedEnvironments,
+  loadTheme,
+  recordRecentModel,
   removeEnvironment,
   saveEnvironment,
+  saveLastModelForProject,
+  saveLastRuntimeMode,
   saveLastSelection,
+  saveTheme,
   setDraft,
   type SavedEnvironment,
 } from "./storage";
@@ -555,6 +566,13 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     behind: 0,
     entries: [{ path: "a.ts", staged: false, unstaged: true, status: "modified" }],
   };
+  const vcsBranches: GitBranchesSnapshot = {
+    current: "main",
+    branches: [
+      { name: "main", current: true, upstream: "origin/main", headSha: "abc123" },
+      { name: "feature", current: false, upstream: "origin/feature" },
+    ],
+  };
   const diff: GitFilePatch = {
     path: "a.ts",
     staged: true,
@@ -655,6 +673,9 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     if (url.includes("/vcs/status")) return json(vcsStatus);
     if (url.includes("/vcs/diff")) return json(diff);
     if (url.endsWith("/vcs/stage") || url.endsWith("/vcs/unstage")) return json(vcsStatus);
+    if (url.endsWith("/vcs/discard")) return json(vcsStatus);
+    if (url.endsWith("/vcs/branches")) return json(vcsBranches);
+    if (url.endsWith("/vcs/checkout")) return json(vcsStatus);
     if (url.endsWith("/vcs/commit")) return json(commitResult);
     if (url.includes("/checkpoints") && url.endsWith("/rollback")) return json({ ok: true });
     if (url.endsWith("/checkpoints")) return json(checkpoints);
@@ -706,6 +727,29 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     await registry.unstageFile("env-1", "t1", "a.ts");
     expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/unstage");
     expect(lastRequest()?.body).toEqual({ path: "a.ts" });
+
+    const discarded = await registry.discardVcsFile("env-1", "t 1", "src/a b.ts");
+    expect(discarded.rootPath).toBe("/tmp/p1");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t%201/vcs/discard");
+    expect(lastRequest()?.method).toBe("POST");
+    expect(lastRequest()?.auth).toBe("Bearer tok-1");
+    expect(lastRequest()?.body).toEqual({ path: "src/a b.ts" });
+
+    const branches = await registry.listVcsBranches("env-1", "t1");
+    expect(branches.current).toBe("main");
+    expect(branches.branches.length).toBe(2);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/branches");
+    expect(lastRequest()?.method).toBe("GET");
+    expect(lastRequest()?.auth).toBe("Bearer tok-1");
+
+    const checkedOut = await registry.checkoutVcsBranch("env-1", "t1", "feature");
+    expect(checkedOut.branch).toBe("main");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/checkout");
+    expect(lastRequest()?.method).toBe("POST");
+    expect(lastRequest()?.body).toEqual({ branch: "feature", create: false });
+
+    await registry.checkoutVcsBranch("env-1", "t1", "new-branch", true);
+    expect(lastRequest()?.body).toEqual({ branch: "new-branch", create: true });
 
     const commit = await registry.commitChanges("env-1", "t1", "fix: thing");
     expect(commit.commitSha).toBe("abc123");
@@ -822,6 +866,357 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     expect(cancelled.id).toBe("handoff-1");
     expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/handoff/cancel");
     expect(lastRequest()?.body).toEqual({ handoffId: "handoff-1" });
+
+    await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Phase 4 VCS RPC helpers target exact routes and bodies", async () => {
+  const requests: Array<{
+    url: string;
+    method: string;
+    auth: string | null;
+    body: unknown;
+  }> = [];
+  const statusSnapshot: GitStatusSnapshot = {
+    rootPath: "/tmp/p1",
+    branch: "main",
+    ahead: 1,
+    behind: 0,
+    entries: [],
+  };
+  const branchesSnapshot: GitBranchesSnapshot = {
+    current: "main",
+    branches: [
+      { name: "main", current: true, upstream: "origin/main", headSha: "abc" },
+      { name: "feature", current: false },
+    ],
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const rawBody = typeof init?.body === "string" ? init.body : "";
+    requests.push({
+      url,
+      method,
+      auth: headers.Authorization ?? null,
+      body: rawBody === "" ? null : JSON.parse(rawBody),
+    });
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/vcs/discard")) return json(statusSnapshot);
+    if (url.endsWith("/vcs/branches")) return json(branchesSnapshot);
+    if (url.endsWith("/vcs/checkout")) return json({ ...statusSnapshot, branch: "feature" });
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const discarded = await discardVcsFile(
+      "http://127.0.0.1:8080/",
+      "tok-1",
+      "t 1",
+      "src/a b.ts",
+    );
+    expect(discarded.rootPath).toBe("/tmp/p1");
+    expect(requests[0]).toEqual({
+      url: "http://127.0.0.1:8080/api/threads/t%201/vcs/discard",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: { path: "src/a b.ts" },
+    });
+
+    const branches = await fetchVcsBranches("http://127.0.0.1:8080", "tok-1", "t1");
+    expect(branches.branches.length).toBe(2);
+    expect(requests[1]).toEqual({
+      url: "http://127.0.0.1:8080/api/threads/t1/vcs/branches",
+      method: "GET",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    const checkedOut = await checkoutVcsBranch(
+      "http://127.0.0.1:8080",
+      "tok-1",
+      "t1",
+      "feature",
+    );
+    expect(checkedOut.branch).toBe("feature");
+    expect(requests[2]).toEqual({
+      url: "http://127.0.0.1:8080/api/threads/t1/vcs/checkout",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: { branch: "feature", create: false },
+    });
+
+    await checkoutVcsBranch("http://127.0.0.1:8080", "tok-1", "t1", "new-branch", true);
+    expect(requests[3]?.body).toEqual({ branch: "new-branch", create: true });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("preferences persist theme, recent models, and per-environment settings", async () => {
+  await Storage.clear();
+  expect(await loadTheme()).toBe("system");
+  await saveTheme("light");
+  expect(await loadTheme()).toBe("light");
+
+  expect(await loadRecentModels("env-1")).toEqual([]);
+  expect(await loadLastRuntimeMode("env-1")).toBeNull();
+  expect(await loadLastModelForProject("env-1", "p1")).toBeNull();
+
+  for (let i = 0; i < 10; i++) {
+    await recordRecentModel("env-1", "pi", `model-${i}`);
+  }
+  let recent = await loadRecentModels("env-1");
+  expect(recent.length).toBe(8);
+  expect(recent[0]?.model).toBe("model-9");
+  expect(recent[7]?.model).toBe("model-2");
+  expect(typeof recent[0]?.usedAt).toBe("string");
+
+  // Duplicate moves to front and does not grow the list.
+  recent = await recordRecentModel("env-1", "pi", "model-5");
+  expect(recent.length).toBe(8);
+  expect(recent[0]?.model).toBe("model-5");
+  expect(recent.filter((entry) => entry.model === "model-5").length).toBe(1);
+  expect(recent.some((entry) => entry.model === "model-1")).toBe(false);
+
+  // Same model on another provider instance is a distinct entry.
+  recent = await recordRecentModel("env-1", "codex", "model-5");
+  expect(recent.length).toBe(8);
+  expect(recent[0]?.instanceId).toBe("codex");
+  expect(recent.some((entry) => entry.instanceId === "pi" && entry.model === "model-5")).toBe(true);
+
+  const selection = {
+    instanceId: "pi",
+    model: "gpt",
+    options: [{ id: "effort", value: "high" }],
+  };
+  await saveLastModelForProject("env-1", "p1", selection);
+  expect(await loadLastModelForProject("env-1", "p1")).toEqual(selection);
+  expect(await loadLastModelForProject("env-1", "p2")).toBeNull();
+
+  await saveLastRuntimeMode("env-1", "auto");
+  expect(await loadLastRuntimeMode("env-1")).toBe("auto");
+
+  // Safe parse falls back to defaults on corrupt storage.
+  await Storage.setItem("mmq.theme", "{not-json");
+  expect(await loadTheme()).toBe("system");
+  await saveTheme("dark");
+
+  await recordRecentModel("env-2", "pi", "other");
+  await saveLastRuntimeMode("env-2", "full-access");
+  await clearEnvironmentStorage("env-1");
+  expect(await loadRecentModels("env-1")).toEqual([]);
+  expect(await loadLastModelForProject("env-1", "p1")).toBeNull();
+  expect(await loadLastRuntimeMode("env-1")).toBeNull();
+  expect((await loadRecentModels("env-2"))[0]?.model).toBe("other");
+  expect(await loadLastRuntimeMode("env-2")).toBe("full-access");
+  expect(await loadTheme()).toBe("dark");
+});
+
+test("registry loads and updates theme, recent models, project model, and runtime mode", async () => {
+  await Storage.clear();
+  await saveTheme("light");
+  await saveEnvironment(savedEnv);
+  await saveEnvironment({
+    ...savedEnv,
+    environmentId: "env-2",
+    displayName: "Host 2",
+    port: 8081,
+    sessionId: "sess-2",
+    token: "tok-2",
+    maxRuntimeMode: "auto",
+  });
+  await saveLastModelForProject("env-1", "p1", { instanceId: "pi", model: "saved-model" });
+  await recordRecentModel("env-1", "pi", "saved-recent");
+  await saveLastRuntimeMode("env-2", "full-access");
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.init();
+
+    expect(registry.theme()).toBe("light");
+    expect(registry.getRecentModels("env-1")[0]?.model).toBe("saved-recent");
+    expect(registry.getPreferredModelForProject("env-1", "p1")).toEqual({
+      instanceId: "pi",
+      model: "saved-model",
+    });
+    expect(registry.getPreferredModelForProject("env-1", "missing")).toBeNull();
+
+    // Default runtime mode tracks the host ceiling; saved modes clamp to it.
+    expect(registry.getPreferredRuntimeMode("env-1")).toBe("full-access");
+    expect(registry.getPreferredRuntimeMode("env-2")).toBe("auto");
+
+    await registry.setTheme("dark");
+    expect(registry.theme()).toBe("dark");
+    expect(await loadTheme()).toBe("dark");
+
+    await registry.recordModelUsage("env-1", "p1", {
+      instanceId: "codex",
+      model: "new-model",
+      options: [{ id: "reasoning", value: "high" }],
+    });
+    expect(registry.getRecentModels("env-1")[0]?.model).toBe("new-model");
+    expect(registry.getPreferredModelForProject("env-1", "p1")).toEqual({
+      instanceId: "codex",
+      model: "new-model",
+      options: [{ id: "reasoning", value: "high" }],
+    });
+    expect((await loadRecentModels("env-1"))[0]?.model).toBe("new-model");
+    expect(await loadLastModelForProject("env-1", "p1")).toEqual({
+      instanceId: "codex",
+      model: "new-model",
+      options: [{ id: "reasoning", value: "high" }],
+    });
+
+    await registry.setPreferredRuntimeMode("env-1", "auto");
+    expect(registry.getPreferredRuntimeMode("env-1")).toBe("auto");
+    expect(await loadLastRuntimeMode("env-1")).toBe("auto");
+
+    await registry.setPreferredRuntimeMode("env-2", "full-access");
+    expect(registry.getPreferredRuntimeMode("env-2")).toBe("auto");
+    expect(await loadLastRuntimeMode("env-2")).toBe("auto");
+
+    await registry.forgetEnvironment("env-1");
+    expect(registry.recentModelsByEnv()["env-1"]).toBeUndefined();
+    expect(await loadRecentModels("env-1")).toEqual([]);
+    expect(await loadLastModelForProject("env-1", "p1")).toBeNull();
+    expect(await loadLastRuntimeMode("env-1")).toBeNull();
+    expect(await loadLastRuntimeMode("env-2")).toBe("auto");
+
+    await registry.forgetEnvironment("env-2");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("registry dispatches rename, pin, and fork commands", async () => {
+  await Storage.clear();
+  const dispatchBodies: Array<Record<string, unknown>> = [];
+  let rejectNext = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const rawBody = typeof init?.body === "string" ? init.body : "";
+    const body = rawBody === "" ? null : (JSON.parse(rawBody) as Record<string, unknown>);
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        environment: envDescriptor,
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/rpc/dispatch")) {
+      const command = body as { commandId: string; type: string };
+      dispatchBodies.push(command);
+      return json({
+        commandId: command.commandId,
+        aggregateKind: "thread",
+        aggregateId: "t1",
+        commandType: command.type,
+        acceptedAt: "2026-01-01T00:00:00Z",
+        resultSequence: 1,
+        status: rejectNext ? "rejected" : "accepted",
+        ...(rejectNext ? { error: "nope" } : {}),
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+    const store = registry.getStore("env-1");
+    if (store === null) throw new Error("missing store");
+    store.applyShellMessage({
+      type: "snapshot",
+      seq: 1,
+      projects: [project],
+      threads: [makeThread("t1")],
+    });
+    registry.selectProject("p1");
+    registry.selectThread("t1");
+
+    const renamed = await registry.renameThread("env-1", "t1", "Renamed");
+    expect(renamed.status).toBe("accepted");
+    expect(dispatchBodies[0]).toMatchObject({
+      type: "threadUpdate",
+      threadId: "t1",
+      title: "Renamed",
+    });
+
+    await registry.togglePinThread("env-1", "t1", true);
+    expect(dispatchBodies[1]).toMatchObject({
+      type: "threadUpdate",
+      threadId: "t1",
+      pinned: true,
+    });
+
+    const forked = await registry.forkThread("env-1", "t1", {
+      upToRunId: "run-1",
+      title: "Forked",
+      workspaceMode: "worktree",
+    });
+    expect(typeof forked).toBe("string");
+    expect(forked).not.toBe("t1");
+    expect(dispatchBodies[2]).toMatchObject({
+      type: "threadFork",
+      sourceThreadId: "t1",
+      newThreadId: forked,
+      upToRunId: "run-1",
+      title: "Forked",
+      workspaceMode: "worktree",
+    });
+    expect(registry.activeEnvironmentId()).toBe("env-1");
+    expect(registry.activeProjectId()).toBe("p1");
+    expect(registry.activeThreadId()).toBe(forked);
+
+    rejectNext = true;
+    let rejected = false;
+    try {
+      await registry.forkThread("env-1", "t1");
+    } catch {
+      rejected = true;
+    }
+    expect(rejected).toBe(true);
+    expect(registry.activeThreadId()).toBe(forked);
 
     await registry.forgetEnvironment("env-1");
   } finally {

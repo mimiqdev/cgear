@@ -1,5 +1,6 @@
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
+import { narrowRuntimeMode } from "../contracts";
 import type {
   CheckpointRecord,
   CommandId,
@@ -10,11 +11,13 @@ import type {
   FileSearchMatch,
   FileWriteRequest,
   FileWriteResult,
+  GitBranchesSnapshot,
   GitCommitRequest,
   GitCommitResult,
   GitFilePatch,
   GitStatusSnapshot,
   HandoffId,
+  ModelSelection,
   OrchestrationCommand,
   PairingExchangeRequest,
   PeerLinkId,
@@ -24,19 +27,23 @@ import type {
   ProviderInstanceId,
   ProviderModelInfo,
   RunId,
+  RuntimeMode,
   TerminalCreateRequest,
   TerminalId,
   TerminalSessionInfo,
   ThreadHandoffRecord,
   ThreadId,
+  WorkspaceMode,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
 import {
   buildHttpBaseUrl,
   cancelThreadHandoff as cancelThreadHandoffHttp,
+  checkoutVcsBranch as checkoutVcsBranchHttp,
   commitVcsChanges as commitVcsChangesHttp,
   createTerminal as createTerminalHttp,
   deleteTerminal as deleteTerminalHttp,
+  discardVcsFile as discardVcsFileHttp,
   exchangePairingCode,
   fetchCheckpoints as fetchCheckpointsHttp,
   fetchFiles as fetchFilesHttp,
@@ -44,6 +51,7 @@ import {
   fetchPeerLinks as fetchPeerLinksHttp,
   fetchProviders,
   fetchTerminals as fetchTerminalsHttp,
+  fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
   fetchVcsStatus as fetchVcsStatusHttp,
   pairPeerLink as pairPeerLinkHttp,
@@ -67,14 +75,25 @@ import {
   clearDraft as clearPersistedDraft,
   draftKey,
   loadDrafts,
+  loadLastRuntimeMode,
   loadLastSelection,
+  loadProjectModels,
+  loadRecentModels,
   loadSavedEnvironments,
+  loadTheme,
+  mergeRecentModelEntry,
+  recordRecentModel,
   removeEnvironment,
   saveEnvironment,
+  saveLastModelForProject,
+  saveLastRuntimeMode,
   saveLastSelection,
+  saveTheme,
   setDraft as persistDraft,
   type LastSelection,
+  type RecentModelEntry,
   type SavedEnvironment,
+  type ThemePreference,
 } from "./storage";
 import { EnvironmentSupervisor } from "./supervisor";
 
@@ -107,8 +126,25 @@ export interface EnvironmentConnection {
   readonly supervisor: EnvironmentSupervisor;
 }
 
+export interface ForkThreadOptions {
+  upToRunId?: RunId;
+  title?: string;
+  workspaceMode?: WorkspaceMode;
+}
+
 function targetOf(saved: SavedEnvironment): DirectTarget {
   return { host: saved.host, port: saved.port, useTls: saved.useTls };
+}
+
+function cloneModelSelection(selection: ModelSelection): ModelSelection {
+  if (selection.options === undefined) {
+    return { instanceId: selection.instanceId, model: selection.model };
+  }
+  return {
+    instanceId: selection.instanceId,
+    model: selection.model,
+    options: selection.options.map((option) => ({ id: option.id, value: option.value })),
+  };
 }
 
 /**
@@ -124,9 +160,20 @@ export class ClientRegistry {
   readonly activeThreadId: Signal<ThreadId | null> = signal<ThreadId | null>(null);
   readonly initialized: Signal<boolean> = signal<boolean>(false);
   readonly activeStore: Accessor<EnvironmentStore | null>;
+  readonly theme: Signal<ThemePreference> = signal<ThemePreference>("system");
+  readonly recentModelsByEnv: Signal<Record<string, RecentModelEntry[]>> = signal<
+    Record<string, RecentModelEntry[]>
+  >({});
+  readonly storesByEnvironment: Signal<Record<EnvironmentId, EnvironmentStore>> = signal<
+    Record<EnvironmentId, EnvironmentStore>
+  >({});
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
   private readonly connectionsRevision = signal<number>(0);
+  private readonly projectModelsByEnv = signal<
+    Record<EnvironmentId, Record<ProjectId, ModelSelection>>
+  >({});
+  private readonly runtimeModesByEnv = signal<Record<EnvironmentId, RuntimeMode>>({});
   private readonly drafts = new Map<string, string>();
   private lastSelection: LastSelection = {
     environmentId: null,
@@ -155,10 +202,11 @@ export class ClientRegistry {
   }
 
   private async doInit(): Promise<void> {
-    const [savedEnvironments, savedDrafts, savedSelection] = await Promise.all([
+    const [savedEnvironments, savedDrafts, savedSelection, savedTheme] = await Promise.all([
       loadSavedEnvironments(),
       loadDrafts(),
       loadLastSelection(),
+      loadTheme(),
     ]);
 
     this.drafts.clear();
@@ -166,11 +214,52 @@ export class ClientRegistry {
       if (text !== "") this.drafts.set(key, text);
     }
 
+    const [recentEntries, projectModels, runtimeModes] = await Promise.all([
+      Promise.all(
+        savedEnvironments.map(
+          async (saved) =>
+            [saved.environmentId, await loadRecentModels(saved.environmentId)] as const,
+        ),
+      ),
+      Promise.all(
+        savedEnvironments.map(
+          async (saved) =>
+            [saved.environmentId, await loadProjectModels(saved.environmentId)] as const,
+        ),
+      ),
+      Promise.all(
+        savedEnvironments.map(
+          async (saved) =>
+            [saved.environmentId, await loadLastRuntimeMode(saved.environmentId)] as const,
+        ),
+      ),
+    ]);
+
+    const recentByEnv: Record<string, RecentModelEntry[]> = {};
+    for (const [environmentId, entries] of recentEntries) {
+      recentByEnv[environmentId] = entries;
+    }
+    const projectModelsByEnv: Record<EnvironmentId, Record<ProjectId, ModelSelection>> = {};
+    for (const [environmentId, projects] of projectModels) {
+      projectModelsByEnv[environmentId] = projects;
+    }
+    const runtimeModesByEnv: Record<EnvironmentId, RuntimeMode> = {};
+    for (const [environmentId, mode] of runtimeModes) {
+      if (mode !== null) runtimeModesByEnv[environmentId] = mode;
+    }
+
+    batch(() => {
+      this.theme.set(savedTheme);
+      this.recentModelsByEnv.set(recentByEnv);
+      this.projectModelsByEnv.set(projectModelsByEnv);
+      this.runtimeModesByEnv.set(runtimeModesByEnv);
+    });
+
     const connections = savedEnvironments.map((saved) => this.createConnection(saved));
     for (const connection of connections) {
       this.connections.set(connection.environmentId, connection);
     }
-    this.connectionsRevision.update((revision) => revision + 1);
+    this.refreshConnectionSignals();
     this.environments.set([...savedEnvironments]);
 
     let environmentId: EnvironmentId | null = null;
@@ -203,6 +292,15 @@ export class ClientRegistry {
       connection.supervisor.start();
     }
     this.initialized.set(true);
+  }
+
+  private refreshConnectionSignals(): void {
+    this.connectionsRevision.update((revision) => revision + 1);
+    const stores: Record<EnvironmentId, EnvironmentStore> = {};
+    for (const [environmentId, connection] of this.connections) {
+      stores[environmentId] = connection.store;
+    }
+    this.storesByEnvironment.set(stores);
   }
 
   private createConnection(
@@ -271,9 +369,29 @@ export class ClientRegistry {
       await existing.supervisor.stop();
     }
 
+    const [recentModels, projectModels, runtimeMode] = await Promise.all([
+      loadRecentModels(saved.environmentId),
+      loadProjectModels(saved.environmentId),
+      loadLastRuntimeMode(saved.environmentId),
+    ]);
+    this.recentModelsByEnv.update((current) => ({
+      ...current,
+      [saved.environmentId]: recentModels,
+    }));
+    this.projectModelsByEnv.update((current) => ({
+      ...current,
+      [saved.environmentId]: projectModels,
+    }));
+    if (runtimeMode !== null) {
+      this.runtimeModesByEnv.update((current) => ({
+        ...current,
+        [saved.environmentId]: runtimeMode,
+      }));
+    }
+
     const connection = this.createConnection(saved, store);
     this.connections.set(saved.environmentId, connection);
-    this.connectionsRevision.update((revision) => revision + 1);
+    this.refreshConnectionSignals();
     this.environments.update((environments) => {
       const index = environments.findIndex((entry) => entry.environmentId === saved.environmentId);
       if (index === -1) return [...environments, saved];
@@ -299,7 +417,7 @@ export class ClientRegistry {
 
     if (connection !== undefined) {
       this.connections.delete(environmentId);
-      this.connectionsRevision.update((revision) => revision + 1);
+      this.refreshConnectionSignals();
     }
     if (wasActive) {
       batch(() => {
@@ -318,6 +436,24 @@ export class ClientRegistry {
     for (const key of [...this.drafts.keys()]) {
       if (key.startsWith(prefix)) this.drafts.delete(key);
     }
+    this.recentModelsByEnv.update((current) => {
+      if (!(environmentId in current)) return current;
+      const next = { ...current };
+      delete next[environmentId];
+      return next;
+    });
+    this.projectModelsByEnv.update((current) => {
+      if (!(environmentId in current)) return current;
+      const next = { ...current };
+      delete next[environmentId];
+      return next;
+    });
+    this.runtimeModesByEnv.update((current) => {
+      if (!(environmentId in current)) return current;
+      const next = { ...current };
+      delete next[environmentId];
+      return next;
+    });
     this.environments.update((environments) =>
       environments.filter((entry) => entry.environmentId !== environmentId),
     );
@@ -342,6 +478,19 @@ export class ClientRegistry {
       projectId = this.lastSelection.projectId;
       threadId = this.lastSelection.threadId;
     }
+    this.applySelection(environmentId, projectId, threadId);
+  }
+
+  /**
+   * Switches active environment, project, and thread together in one batch,
+   * subscribing the target environment's supervisor to the selected thread.
+   */
+  selectEnvironmentProjectThread(
+    environmentId: EnvironmentId,
+    projectId: ProjectId | null,
+    threadId: ThreadId | null,
+  ): void {
+    if (!this.connections.has(environmentId)) return;
     this.applySelection(environmentId, projectId, threadId);
   }
 
@@ -469,6 +618,81 @@ export class ClientRegistry {
     this.connections.get(environmentId)?.supervisor.retryNow();
   }
 
+  // --- preferences ---------------------------------------------------------
+
+  async setTheme(theme: ThemePreference): Promise<void> {
+    this.theme.set(theme);
+    await saveTheme(theme);
+  }
+
+  getRecentModels(environmentId: EnvironmentId): RecentModelEntry[] {
+    return this.recentModelsByEnv()[environmentId] ?? [];
+  }
+
+  getPreferredModelForProject(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ): ModelSelection | null {
+    return this.projectModelsByEnv()[environmentId]?.[projectId] ?? null;
+  }
+
+  async recordModelUsage(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    selection: ModelSelection,
+  ): Promise<void> {
+    const entry: RecentModelEntry = {
+      instanceId: selection.instanceId,
+      model: selection.model,
+      usedAt: new Date().toISOString(),
+    };
+    const optimisticRecent = mergeRecentModelEntry(
+      this.recentModelsByEnv()[environmentId] ?? [],
+      entry,
+    );
+    this.recentModelsByEnv.update((current) => ({
+      ...current,
+      [environmentId]: optimisticRecent,
+    }));
+    const snapshot = cloneModelSelection(selection);
+    this.projectModelsByEnv.update((current) => ({
+      ...current,
+      [environmentId]: {
+        ...(current[environmentId] ?? {}),
+        [projectId]: snapshot,
+      },
+    }));
+
+    const persistedRecent = await recordRecentModel(
+      environmentId,
+      selection.instanceId,
+      selection.model,
+    );
+    this.recentModelsByEnv.update((current) => ({
+      ...current,
+      [environmentId]: persistedRecent,
+    }));
+    await saveLastModelForProject(environmentId, projectId, selection);
+  }
+
+  getPreferredRuntimeMode(environmentId: EnvironmentId): RuntimeMode {
+    const saved = this.connections.get(environmentId)?.saved;
+    const maxRuntimeMode: RuntimeMode = saved?.maxRuntimeMode ?? "approval-required";
+    const stored = this.runtimeModesByEnv()[environmentId];
+    if (stored === undefined) return maxRuntimeMode;
+    return narrowRuntimeMode(stored, maxRuntimeMode);
+  }
+
+  async setPreferredRuntimeMode(
+    environmentId: EnvironmentId,
+    mode: RuntimeMode,
+  ): Promise<void> {
+    const saved = this.connections.get(environmentId)?.saved;
+    const effective = saved !== undefined ? narrowRuntimeMode(mode, saved.maxRuntimeMode) : mode;
+    this.runtimeModesByEnv.update((current) => ({ ...current, [environmentId]: effective }));
+    await saveLastRuntimeMode(environmentId, effective);
+  }
+
   // --- VCS and checkpoints -------------------------------------------------
 
   async fetchVcsStatus(
@@ -528,6 +752,50 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       path,
+    );
+  }
+
+  async discardVcsFile(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    path: string,
+  ): Promise<GitStatusSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return discardVcsFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      path,
+    );
+  }
+
+  async listVcsBranches(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<GitBranchesSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return fetchVcsBranchesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+  }
+
+  async checkoutVcsBranch(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    branch: string,
+    create?: boolean,
+  ): Promise<GitStatusSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return checkoutVcsBranchHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      branch,
+      create,
     );
   }
 
@@ -821,7 +1089,77 @@ export class ClientRegistry {
     );
   }
 
+  // --- thread actions ------------------------------------------------------
+
+  async renameThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    title: string,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadUpdate",
+      threadId,
+      title,
+    });
+  }
+
+  async togglePinThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    pinned: boolean,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadUpdate",
+      threadId,
+      pinned,
+    });
+  }
+
+  async forkThread(
+    environmentId: EnvironmentId,
+    sourceThreadId: ThreadId,
+    options?: ForkThreadOptions,
+  ): Promise<ThreadId> {
+    const connection = this.requireConnection(environmentId);
+    const newThreadId = crypto.randomUUID();
+    const command: OrchestrationCommandInput = {
+      type: "threadFork",
+      sourceThreadId,
+      newThreadId,
+    };
+    if (options?.upToRunId !== undefined) command.upToRunId = options.upToRunId;
+    if (options?.title !== undefined) command.title = options.title;
+    if (options?.workspaceMode !== undefined) {
+      command.workspaceMode = options.workspaceMode;
+    }
+    const receipt = await this.dispatchCommand(environmentId, command);
+    if (receipt.status !== "accepted") {
+      throw new Error(receipt.error ?? "The server rejected the fork command.");
+    }
+    const forked = connection.store.threads().find((thread) => thread.id === newThreadId);
+    const source = connection.store.threads().find((thread) => thread.id === sourceThreadId);
+    const projectId = forked?.projectId ?? source?.projectId ?? this.activeProjectId();
+    this.selectEnvironmentProjectThread(environmentId, projectId, newThreadId);
+    return newThreadId;
+  }
+
   // --- accessors -----------------------------------------------------------
+
+  /**
+   * Returns live connections for every paired environment, in saved order.
+   * Reads the reactive environment list and connection revision so callers in
+   * a reactive scope re-run when environments are paired, updated, or removed.
+   */
+  allEnvironmentEntries(): EnvironmentConnection[] {
+    const savedEnvironments = this.environments();
+    this.connectionsRevision();
+    const entries: EnvironmentConnection[] = [];
+    for (const saved of savedEnvironments) {
+      const connection = this.connections.get(saved.environmentId);
+      if (connection !== undefined) entries.push(connection);
+    }
+    return entries;
+  }
 
   getStore(environmentId: EnvironmentId): EnvironmentStore | null {
     return this.connections.get(environmentId)?.store ?? null;

@@ -1,11 +1,14 @@
 import { expect, test } from "nsh/test";
+import { Storage } from "nsh";
 
 import { EnvironmentStore } from "./environmentStore";
+import { ClientRegistry } from "./registry";
 import {
   RpcWebSocket,
   type RpcWebSocketConnectOptions,
   type RpcWebSocketHandlers,
 } from "./rpcClient";
+import { saveEnvironment, saveLastSelection, type SavedEnvironment } from "./storage";
 import { EnvironmentSupervisor } from "./supervisor";
 
 class FakeConnection {
@@ -499,6 +502,173 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
     await waitFor(() => conn2.frames().some((frame) => frame.type === "terminalDetach"));
     await supervisor.stop();
     expect(store.connectionState()).toBe("disconnected");
+  } finally {
+    RpcWebSocket.connect = originalConnect;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("registry auto-connects all environments and switches project+thread", async () => {
+  await Storage.clear();
+  const originalConnect = RpcWebSocket.connect;
+  const originalFetch = globalThis.fetch;
+  const connectionsByPort = new Map<number, FakeConnection[]>();
+
+  RpcWebSocket.connect = async (options: RpcWebSocketConnectOptions) => {
+    const port = options.wsUrl.includes(":8081") ? 8081 : 8082;
+    const conn = new FakeConnection();
+    const list = connectionsByPort.get(port) ?? [];
+    list.push(conn);
+    connectionsByPort.set(port, list);
+    return makeSocket(conn, options.handlers);
+  };
+
+  globalThis.fetch = async (input: string | URL | Request) => {
+    const url = String(input);
+    const port = url.includes(":8081") ? "8081" : "8082";
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(JSON.stringify({ ticket: `ticket-${port}` }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/api/environment")) {
+      const envId = port === "8081" ? "env-a" : "env-b";
+      return new Response(
+        JSON.stringify({
+          environmentId: envId,
+          name: envId,
+          version: "0.1.0",
+          protocolVersion: 1,
+          listenAddr: `127.0.0.1:${port}`,
+          requiresPairing: true,
+          providers: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const envA: SavedEnvironment = {
+    environmentId: "env-a",
+    displayName: "Host A",
+    host: "127.0.0.1",
+    port: 8081,
+    useTls: false,
+    sessionId: "sess-a",
+    token: "tok-a",
+    maxRuntimeMode: "auto",
+  };
+  const envB: SavedEnvironment = {
+    environmentId: "env-b",
+    displayName: "Host B",
+    host: "127.0.0.1",
+    port: 8082,
+    useTls: false,
+    sessionId: "sess-b",
+    token: "tok-b",
+    maxRuntimeMode: "full-access",
+  };
+  await saveEnvironment(envA);
+  await saveEnvironment(envB);
+  await saveLastSelection({ environmentId: "env-a", projectId: "p-a", threadId: "t-a" });
+
+  try {
+    const registry = new ClientRegistry();
+    await registry.init();
+
+    expect(registry.allEnvironmentEntries().length).toBe(2);
+    expect(registry.activeEnvironmentId()).toBe("env-a");
+    expect(registry.storesByEnvironment()["env-a"]).toBe(registry.getStore("env-a"));
+    expect(registry.storesByEnvironment()["env-b"]).toBe(registry.getStore("env-b"));
+
+    await waitFor(() =>
+      registry
+        .allEnvironmentEntries()
+        .every((entry) => entry.store.connectionState() === "connected"),
+    );
+    const connA = connectionsByPort.get(8081)?.[0];
+    const connB = connectionsByPort.get(8082)?.[0];
+    if (connA === undefined || connB === undefined) throw new Error("missing connections");
+    await waitFor(
+      () =>
+        connA.frames().some((frame) => frame.type === "subscribeShell") &&
+        connB.frames().some((frame) => frame.type === "subscribeShell") &&
+        connA.frames().some((frame) => frame.type === "subscribeThread"),
+    );
+    expect(connA.frames()[0]).toEqual({ type: "subscribeShell" });
+    expect(connB.frames()[0]).toEqual({ type: "subscribeShell" });
+    expect(connA.frames()[1]).toEqual({ type: "subscribeThread", threadId: "t-a" });
+
+    const projectA = {
+      id: "p-a",
+      title: "Project A",
+      workspaceRoot: "/tmp/a",
+      defaultModelSelection: null,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      archivedAt: null,
+    };
+    const projectB = {
+      id: "p-b",
+      title: "Project B",
+      workspaceRoot: "/tmp/b",
+      defaultModelSelection: null,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      archivedAt: null,
+    };
+    const threadA = { id: "t-a", projectId: "p-a", title: "Thread A" };
+    const threadB = { id: "t-b", projectId: "p-b", title: "Thread B" };
+
+    connA.push({
+      type: "shellEvent",
+      message: { type: "snapshot", seq: 1, projects: [projectA], threads: [threadA] },
+    });
+    connB.push({
+      type: "shellEvent",
+      message: { type: "snapshot", seq: 1, projects: [projectB], threads: [threadB] },
+    });
+    await waitFor(
+      () =>
+        (registry.getStore("env-a")?.threads().length ?? 0) === 1 &&
+        (registry.getStore("env-b")?.threads().length ?? 0) === 1,
+    );
+
+    // Non-active environment data is live without switching active selection.
+    expect(registry.activeEnvironmentId()).toBe("env-a");
+    const entryB = registry
+      .allEnvironmentEntries()
+      .find((entry) => entry.environmentId === "env-b");
+    expect(entryB?.store.projects()[0]?.id).toBe("p-b");
+    expect(entryB?.store.threads()[0]?.id).toBe("t-b");
+
+    registry.selectEnvironmentProjectThread("env-b", "p-b", "t-b");
+    expect(registry.activeEnvironmentId()).toBe("env-b");
+    expect(registry.activeProjectId()).toBe("p-b");
+    expect(registry.activeThreadId()).toBe("t-b");
+    await waitFor(() =>
+      connB.frames().some(
+        (frame) => frame.type === "subscribeThread" && frame.threadId === "t-b",
+      ),
+    );
+    expect(
+      connA.frames().some(
+        (frame) => frame.type === "unsubscribeThread" && frame.threadId === "t-a",
+      ),
+    ).toBe(true);
+    expect(registry.getStore("env-a")?.activeThreadId()).toBeNull();
+    expect(registry.getStore("env-b")?.activeThreadId()).toBe("t-b");
+
+    await registry.forgetEnvironment("env-a");
+    await registry.forgetEnvironment("env-b");
   } finally {
     RpcWebSocket.connect = originalConnect;
     globalThis.fetch = originalFetch;
