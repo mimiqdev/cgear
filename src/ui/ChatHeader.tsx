@@ -1,6 +1,7 @@
 import { computed, effect, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
+import type { RunRecord, ThreadGoalAction, ThreadGoalStatus, TokenUsage } from "../contracts";
 import type { ClientRegistry, ThemePreference } from "../runtime";
 import {
   connectionMeta,
@@ -13,6 +14,7 @@ import {
   runtimeModeLabel,
   thinkingLabel,
   threadStatusMeta,
+  type Tone,
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
@@ -35,6 +37,32 @@ function themeLabel(theme: ThemePreference): string {
     case "light":
       return "Theme: Light";
   }
+}
+
+function goalStatusMeta(status: ThreadGoalStatus): {
+  label: string;
+  tone: Tone;
+} {
+  switch (status) {
+    case "active":
+      return { label: "Goal · Active", tone: "info" };
+    case "paused":
+      return { label: "Goal · Paused", tone: "warning" };
+    case "completed":
+      return { label: "Goal · Completed", tone: "success" };
+    case "cancelled":
+      return { label: "Goal · Cancelled", tone: "neutral" };
+  }
+}
+
+function formatTokenCount(count: number): string {
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (count >= 1_000) {
+    return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return `${Math.max(0, Math.round(count))}`;
 }
 
 export function ChatHeader(props: ChatHeaderProps) {
@@ -93,6 +121,16 @@ export function ChatHeader(props: ChatHeaderProps) {
   const status = computed(() => {
     const thread = activeThread();
     return thread === null ? null : threadStatusMeta(thread.status);
+  });
+  const goal = computed(() => activeThread()?.goal ?? null);
+  const latestUsage = computed<TokenUsage | null>(() => {
+    const runs = detail()?.runs ?? [];
+    let latest: RunRecord | null = null;
+    for (const run of runs) {
+      if (run.usage === undefined) continue;
+      if (latest === null || run.ordinal >= latest.ordinal) latest = run;
+    }
+    return latest?.usage ?? null;
   });
   const isPinned = computed(() => (activeThread()?.pinnedAt ?? null) !== null);
   const branch = computed(() => activeThread()?.workspace?.branch ?? null);
@@ -222,6 +260,25 @@ export function ChatHeader(props: ChatHeaderProps) {
     void props.registry.setTheme(next).catch((themeError) => {
       actionError.set(describeError(themeError));
     });
+  };
+
+  const updateGoal = async (action: ThreadGoalAction) => {
+    if (actionBusy() !== null) return;
+    const thread = activeThread();
+    const environmentId = props.registry.activeEnvironmentId();
+    if (thread === null || environmentId === null) return;
+    actionError.set(null);
+    actionBusy.set("goal");
+    try {
+      const receipt = await props.registry.updateThreadGoal(environmentId, thread.id, action);
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected the goal update.");
+      }
+    } catch (goalError) {
+      actionError.set(describeError(goalError));
+    } finally {
+      actionBusy.set(null);
+    }
   };
 
   return (
@@ -381,6 +438,58 @@ export function ChatHeader(props: ChatHeaderProps) {
           />
         </View>
 
+        <If when={goal()}>
+          {(currentGoal) => (
+            <View
+              testID="header-goal-bar"
+              class="flex-row flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-muted/40 px-2.5 py-1.5"
+            >
+              <UiBadge
+                label={goalStatusMeta(currentGoal().status).label}
+                tone={goalStatusMeta(currentGoal().status).tone}
+                testID="header-goal-status"
+              />
+              <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                {currentGoal().objective}
+              </Text>
+              <Text class="shrink-0 text-xs font-mono text-muted-foreground">
+                {`iter ${currentGoal().iterations}`}
+              </Text>
+              <If when={currentGoal().status === "active"}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label="Pause"
+                  disabled={actionBusy() !== null}
+                  busy={actionBusy() === "goal"}
+                  onPress={() => void updateGoal({ type: "pause" })}
+                  testID="header-goal-pause"
+                />
+              </If>
+              <If when={currentGoal().status === "paused"}>
+                <UiButton
+                  size="xs"
+                  variant="primary"
+                  label="Resume"
+                  disabled={actionBusy() !== null}
+                  busy={actionBusy() === "goal"}
+                  onPress={() => void updateGoal({ type: "resume" })}
+                  testID="header-goal-resume"
+                />
+              </If>
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="Clear"
+                disabled={actionBusy() !== null}
+                busy={actionBusy() === "goal"}
+                onPress={() => void updateGoal({ type: "clear" })}
+                testID="header-goal-clear"
+              />
+            </View>
+          )}
+        </If>
+
         <If when={activeThread() !== null}>
           <View class="flex-row flex-wrap items-center gap-2">
             <If when={delegationText() !== null}>
@@ -403,6 +512,16 @@ export function ChatHeader(props: ChatHeaderProps) {
             <Text class="text-xs text-muted-foreground">
               {`· ${runtimeModeLabel(activeThread()?.runtimeMode ?? "approval-required")}`}
             </Text>
+            <If when={latestUsage()}>
+              {(usage) => (
+                <UiBadge
+                  label={`${formatTokenCount(usage().totalTokens)} tok`}
+                  tone="neutral"
+                  mono
+                  testID="header-token-usage"
+                />
+              )}
+            </If>
             <UiButton
               size="xs"
               variant="ghost"

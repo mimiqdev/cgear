@@ -30,6 +30,16 @@ import { SelectTrigger, UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
   registry: ClientRegistry;
+  pendingQuote?: { text: string; author: string } | null;
+  onClearQuote?: () => void;
+}
+
+function formatQuotedPrefix(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => `> ${line}`)
+    .join("\n");
+  return `${lines}\n\n`;
 }
 
 interface MentionSuggestion {
@@ -387,6 +397,7 @@ export function ChatComposer(props: ChatComposerProps) {
       attachPanelOpen.set(false);
     }
     composerInput?.commitComposition();
+    props.onClearQuote?.();
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (environmentId !== null && threadId !== null) {
@@ -469,6 +480,12 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const pendingQuote = props.pendingQuote ?? null;
+    const quotePrefix =
+      pendingQuote !== null && pendingQuote.text.trim() !== ""
+        ? formatQuotedPrefix(pendingQuote.text)
+        : "";
+    const outgoingText = `${quotePrefix}${text}`;
     error.set(null);
     busyAction.set(kind);
     try {
@@ -477,7 +494,7 @@ export function ChatComposer(props: ChatComposerProps) {
           type: "runSendMessage",
           threadId: thread.id,
           runId: crypto.randomUUID(),
-          text,
+          text: outgoingText,
           createdBy: "user",
           creationSource: "client",
           queueIfRunning: false,
@@ -496,7 +513,7 @@ export function ChatComposer(props: ChatComposerProps) {
           type: "runSteer",
           threadId: thread.id,
           targetRunId,
-          text,
+          text: outgoingText,
           createdBy: "user",
           creationSource: "client",
         });
@@ -506,7 +523,7 @@ export function ChatComposer(props: ChatComposerProps) {
           type: "runSendMessage",
           threadId: thread.id,
           runId: crypto.randomUUID(),
-          text,
+          text: outgoingText,
           createdBy: "user",
           creationSource: "client",
           queueIfRunning: true,
@@ -549,6 +566,32 @@ export function ChatComposer(props: ChatComposerProps) {
     if (!canSend()) return;
     if (running()) void runAction("queue");
     else void runAction("send");
+  };
+
+  const compactCurrentThread = async () => {
+    if (busyAction() !== null) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    if (running()) return;
+    error.set(null);
+    busyAction.set("compact");
+    try {
+      const receipt = await props.registry.compactThread(environmentId, thread.id);
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected thread compaction.");
+      }
+    } catch (compactError) {
+      error.set(describeError(compactError));
+    } finally {
+      busyAction.set(null);
+    }
+  };
+
+  const prefillGoal = () => {
+    const current = draft();
+    if (current.startsWith("/goal")) return;
+    changeDraft(current.trim() === "" ? "/goal " : `/goal ${current}`);
   };
 
   return (
@@ -595,6 +638,32 @@ export function ChatComposer(props: ChatComposerProps) {
         </If>
 
         <View class="gap-2 rounded-xl border border-border bg-card p-3 shadow-sm">
+          <If when={props.pendingQuote ?? null}>
+            {(quote) => (
+              <View
+                testID="composer-quote-preview"
+                class="flex-row items-center gap-2 rounded-lg border border-border/80 bg-muted/50 px-2.5 py-1.5"
+              >
+                <View class="flex-1 min-w-0 gap-0.5">
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    {`Quoting ${quote().author}`}
+                  </Text>
+                  <Text class="truncate text-xs text-foreground">
+                    {quote().text.replace(/\s+/g, " ").trim()}
+                  </Text>
+                </View>
+                <Button
+                  accessibilityLabel="Clear quoted text"
+                  onPress={() => props.onClearQuote?.()}
+                  testID="composer-quote-dismiss"
+                  class="rounded-full px-1.5 py-0.5 hover:bg-accent"
+                >
+                  <Text class="text-xs text-muted-foreground">×</Text>
+                </Button>
+              </View>
+            )}
+          </If>
+
           <Input
             ref={composerInput}
             value={draft()}
@@ -859,6 +928,27 @@ export function ChatComposer(props: ChatComposerProps) {
               ? "Enter queues · Shift+Enter new line · @ mention file"
               : "Enter sends · Shift+Enter new line · @ mention file"}
           </Text>
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label="/compact"
+            mono
+            accessibilityLabel="Compact thread context"
+            disabled={activeThread() === null || running() || busyAction() !== null}
+            busy={busyAction() === "compact"}
+            onPress={() => void compactCurrentThread()}
+            testID="composer-compact"
+          />
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label="/goal"
+            mono
+            accessibilityLabel="Prefill goal command"
+            disabled={activeThread() === null}
+            onPress={prefillGoal}
+            testID="composer-goal"
+          />
           <View class="flex-1" />
           <If when={runtimeCeiling() !== "full-access"}>
             <Text class="text-xs text-muted-foreground">

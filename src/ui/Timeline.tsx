@@ -16,9 +16,12 @@ import {
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
+export type QuotedSnippet = { text: string; author: string };
+
 export interface TimelineProps {
   registry: ClientRegistry;
   onOpenFile?: (path: string) => void;
+  onQuoteText?: (quote: QuotedSnippet) => void;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -28,6 +31,24 @@ type ToolCallItem = Extract<TurnItem, { type: "tool_call" }>;
 type RuntimeRequestItem = Extract<TurnItem, { type: "runtime_request" }>;
 type ErrorItem = Extract<TurnItem, { type: "error" }>;
 type SystemNoteItem = Extract<TurnItem, { type: "system_note" }>;
+
+function formatTokenCount(count: number): string {
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (count >= 1_000) {
+    return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return `${Math.max(0, Math.round(count))}`;
+}
+
+function userMessageAuthor(item: UserMessageItem): string {
+  return item.createdBy === "user"
+    ? "You"
+    : item.senderThreadId !== undefined
+      ? "Delegated agent"
+      : "Agent";
+}
 
 const PATH_KEY_NAMES = ["path", "filePath", "file_path", "target_file", "filename", "file"] as const;
 const COMMAND_KEY_NAMES = ["command", "cmd", "script"] as const;
@@ -290,6 +311,8 @@ export function Timeline(props: TimelineProps) {
                 <TimelineItem
                   item={item}
                   onOpenFile={props.onOpenFile}
+                  onQuoteText={props.onQuoteText}
+                  runsById={runsById}
                   showFork={canForkItem(item())}
                   forking={item().runId !== null && forkingRunId() === item().runId}
                   onFork={() => {
@@ -349,6 +372,8 @@ export function Timeline(props: TimelineProps) {
 function TimelineItem(props: {
   item: Accessor<TurnItem>;
   onOpenFile: ((path: string) => void) | undefined;
+  onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
+  runsById: Accessor<Map<RunId, RunRecord>>;
   showFork: boolean;
   forking: boolean;
   onFork: () => void;
@@ -359,11 +384,14 @@ function TimelineItem(props: {
         <UserMessageRow
           item={props.item as Accessor<UserMessageItem>}
           onOpenFile={props.onOpenFile}
+          onQuoteText={props.onQuoteText}
         />
       </If>
       <If when={props.item().type === "assistant_message"}>
         <AssistantMessageRow
           item={props.item as Accessor<AssistantMessageItem>}
+          runsById={props.runsById}
+          onQuoteText={props.onQuoteText}
           showFork={props.showFork}
           forking={props.forking}
           onFork={props.onFork}
@@ -394,21 +422,32 @@ function TimelineItem(props: {
 function UserMessageRow(props: {
   item: Accessor<UserMessageItem>;
   onOpenFile: ((path: string) => void) | undefined;
+  onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
 }) {
   const attachments = computed(() => props.item().attachments ?? []);
+  const author = computed(() => userMessageAuthor(props.item()));
   return (
     <View class="gap-1">
       <View class="flex-row items-center gap-2 px-1">
-        <Text class="text-xs font-semibold text-foreground/80">
-          {props.item().createdBy === "user"
-            ? "You"
-            : props.item().senderThreadId !== undefined
-              ? "Delegated agent"
-              : "Agent"}
-        </Text>
+        <Text class="text-xs font-semibold text-foreground/80">{author()}</Text>
         <Text class="text-xs font-mono text-muted-foreground">
           {formatClock(props.item().createdAt)}
         </Text>
+        <View class="flex-1" />
+        <If when={props.onQuoteText !== undefined}>
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label="Quote"
+            onPress={() =>
+              props.onQuoteText?.({
+                text: props.item().text.slice(0, 400),
+                author: author(),
+              })
+            }
+            testID={`quote-user-${props.item().id}`}
+          />
+        </If>
       </View>
       <View class="gap-2 rounded-xl border border-border/80 bg-muted/65 px-3.5 py-2.5" selectable>
         <If when={props.item().text !== ""}>
@@ -464,11 +503,23 @@ function UserMessageRow(props: {
 
 function AssistantMessageRow(props: {
   item: Accessor<AssistantMessageItem>;
+  runsById: Accessor<Map<RunId, RunRecord>>;
+  onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   showFork: boolean;
   forking: boolean;
   onFork: () => void;
 }) {
   const streaming = computed(() => props.item().streaming);
+  const usageBadge = computed(() => {
+    if (props.item().streaming) return null;
+    const runId = props.item().runId;
+    if (runId === null) return null;
+    const run = props.runsById().get(runId);
+    if (run === undefined || run.status !== "completed" || run.usage === undefined) {
+      return null;
+    }
+    return `in ${formatTokenCount(run.usage.inputTokens)} · out ${formatTokenCount(run.usage.outputTokens)}`;
+  });
   return (
     <View class="gap-1">
       <View class="flex-row items-center gap-2 px-1">
@@ -481,7 +532,31 @@ function AssistantMessageRow(props: {
             {formatClock(props.item().updatedAt)}
           </Text>
         </If>
+        <If when={usageBadge()}>
+          {(badge) => (
+            <UiBadge
+              label={badge()}
+              tone="neutral"
+              mono
+              testID={`assistant-usage-${props.item().runId ?? ""}`}
+            />
+          )}
+        </If>
         <View class="flex-1" />
+        <If when={props.onQuoteText !== undefined}>
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label="Quote"
+            onPress={() =>
+              props.onQuoteText?.({
+                text: props.item().text.slice(0, 400),
+                author: "Assistant",
+              })
+            }
+            testID={`quote-assistant-${props.item().id}`}
+          />
+        </If>
         <If when={props.showFork}>
           <UiButton
             size="xs"

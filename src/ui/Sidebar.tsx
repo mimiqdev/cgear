@@ -31,6 +31,7 @@ export interface SidebarProps {
   registry: ClientRegistry;
   onOpenPairing: () => void;
   onOpenCommandPalette?: () => void;
+  onOpenSettings?: () => void;
 }
 
 interface SidebarThreadTreeNode {
@@ -303,6 +304,22 @@ export function Sidebar(props: SidebarProps) {
           )}
         </Each>
       </Scroll>
+
+      <View
+        testID="sidebar-footer"
+        class="shrink-0 border-t border-sidebar-border bg-sidebar px-3 py-2"
+      >
+        <UiButton
+          size="sm"
+          variant="secondary"
+          label="Settings ⌘,"
+          accessibilityLabel="Open settings"
+          disabled={props.onOpenSettings === undefined}
+          onPress={() => props.onOpenSettings?.()}
+          testID="open-settings"
+          style={{ alignSelf: "stretch" }}
+        />
+      </View>
     </View>
   );
 }
@@ -564,6 +581,10 @@ function ThreadRow(props: ThreadRowProps) {
   const branch = computed(() => thread().workspace?.branch ?? null);
   const linkOrigin = computed(() => thread().linkOrigin ?? null);
   const handoff = computed(() => thread().handoff ?? null);
+  const unread = computed(() =>
+    props.registry.isThreadUnread(props.environmentId, thread().id),
+  );
+  const goalActive = computed(() => thread().goal?.status === "active");
 
   const openThread = () => {
     props.registry.selectEnvironmentProjectThread(
@@ -645,6 +666,13 @@ function ThreadRow(props: ThreadRowProps) {
           >
             <View class="flex-1 min-w-0 gap-0.5">
               <View class="flex-row items-center gap-1.5">
+                <If when={unread()}>
+                  <View
+                    testID={`thread-unread-${thread().id}`}
+                    accessibilityLabel="Unread thread"
+                    class="size-1.5 shrink-0 rounded-full bg-primary"
+                  />
+                </If>
                 <Text
                   class="truncate text-sm text-sidebar-foreground"
                   classList={{ "font-medium text-sidebar-accent-foreground": active() }}
@@ -656,6 +684,13 @@ function ThreadRow(props: ThreadRowProps) {
                     label="Pinned"
                     tone="accent"
                     testID={`thread-pinned-${thread().id}`}
+                  />
+                </If>
+                <If when={goalActive()}>
+                  <UiBadge
+                    label="Goal"
+                    tone="info"
+                    testID={`thread-goal-${thread().id}`}
                   />
                 </If>
                 <If when={thread().lineage.parentThreadId !== null}>

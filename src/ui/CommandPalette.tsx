@@ -18,6 +18,7 @@ export interface CommandPaletteProps {
   onOpenChange: (open: boolean) => void;
   onOpenPairing?: () => void;
   onToggleInspector?: () => void;
+  onOpenSettings?: () => void;
 }
 
 interface PaletteThreadItem {
@@ -241,6 +242,17 @@ export function CommandPalette(props: CommandPaletteProps) {
         disabled: props.onToggleInspector === undefined,
         run: () => {
           props.onToggleInspector?.();
+          close();
+        },
+      },
+      {
+        key: "open-settings",
+        title: "Open Settings",
+        detail: "Configure server defaults, MCP servers, scheduled tasks, and access",
+        keywords: "settings preferences config server mcp scheduler access account",
+        disabled: props.onOpenSettings === undefined,
+        run: () => {
+          props.onOpenSettings?.();
           close();
         },
       },

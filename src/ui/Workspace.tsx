@@ -1,4 +1,4 @@
-import { computed, effect, signal, Text, View, windowSize } from "nsh";
+import { cleanup, computed, effect, signal, Text, View, windowSize } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
 import type { ClientRegistry } from "../runtime";
@@ -11,8 +11,9 @@ import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError } from "./logic";
 import { PairingDialog } from "./PairingDialog";
 import { RightPanel } from "./RightPanel";
+import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
-import { Timeline } from "./Timeline";
+import { Timeline, type QuotedSnippet } from "./Timeline";
 import { UiBadge, UiButton } from "./primitives";
 
 export interface WorkspaceProps {
@@ -24,12 +25,15 @@ const INSPECTOR_NARROW_BREAKPOINT = 1000;
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
   const sidebarWidth = signal(280);
+  const sidebarOpen = signal(true);
   const inspectorWidth = signal(380);
   const inspectorOpen = signal(windowSize().width >= INSPECTOR_NARROW_BREAKPOINT);
   const pairingOpen = signal(false);
   const handoffOpen = signal(false);
   const commandPaletteOpen = signal(false);
+  const settingsOpen = signal(false);
   const requestedFilePath = signal<string | null>(null);
+  const pendingQuote = signal<QuotedSnippet | null>(null);
   const initError = signal<string | null>(null);
 
   const openFileInInspector = (path: string) => {
@@ -59,6 +63,66 @@ export function Workspace(props: WorkspaceProps) {
   effect(() => {
     void registry.init().catch((error) => initError.set(describeError(error)));
   });
+
+  // Global keyboard shortcuts when running in web/browser hosts.
+  const win = globalThis as unknown as {
+    addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+    removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  };
+  if (typeof win.addEventListener === "function" && typeof win.removeEventListener === "function") {
+    const onKeyDown = (raw: unknown) => {
+      const event = raw as {
+        key?: string;
+        metaKey?: boolean;
+        ctrlKey?: boolean;
+        preventDefault?: () => void;
+      };
+      const mod = Boolean(event.metaKey || event.ctrlKey);
+      const key = (event.key ?? "").toLowerCase();
+      if (mod && key === "k") {
+        event.preventDefault?.();
+        commandPaletteOpen.update((open) => !open);
+        return;
+      }
+      if (mod && key === ",") {
+        event.preventDefault?.();
+        settingsOpen.update((open) => !open);
+        return;
+      }
+      if (mod && key === "b") {
+        event.preventDefault?.();
+        sidebarOpen.update((open) => !open);
+        return;
+      }
+      if (
+        key === "escape" &&
+        !commandPaletteOpen() &&
+        !settingsOpen() &&
+        !pairingOpen() &&
+        !handoffOpen()
+      ) {
+        const envId = registry.activeEnvironmentId();
+        const thread = activeThread();
+        if (
+          envId !== null &&
+          thread !== null &&
+          thread.activeRunId !== null &&
+          (thread.status === "running" || thread.status === "waiting_approval")
+        ) {
+          void registry
+            .dispatchCommand(envId, {
+              type: "runInterrupt",
+              threadId: thread.id,
+              runId: thread.activeRunId,
+              reason: "Stopped via Esc shortcut.",
+            })
+            .catch(() => undefined);
+        }
+      }
+    };
+    win.addEventListener("keydown", onKeyDown);
+    cleanup(() => win.removeEventListener?.("keydown", onKeyDown));
+  }
 
   let wasEmpty = false;
   effect(() => {
@@ -115,6 +179,7 @@ export function Workspace(props: WorkspaceProps) {
           minSize={230}
           maxSize={420}
           fixed
+          visible={sidebarOpen()}
           onResize={({ size }) => sidebarWidth.set(size)}
           class="h-full"
         >
@@ -122,6 +187,7 @@ export function Workspace(props: WorkspaceProps) {
             registry={registry}
             onOpenPairing={() => pairingOpen.set(true)}
             onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+            onOpenSettings={() => settingsOpen.set(true)}
           />
         </ResizablePanel>
 
@@ -142,9 +208,17 @@ export function Workspace(props: WorkspaceProps) {
             </If>
 
             <If when={registry.initialized() && activeThread() !== null}>
-              <Timeline registry={registry} onOpenFile={openFileInInspector} />
+              <Timeline
+                registry={registry}
+                onOpenFile={openFileInInspector}
+                onQuoteText={(quote) => pendingQuote.set(quote)}
+              />
               <ApprovalBar registry={registry} />
-              <ChatComposer registry={registry} />
+              <ChatComposer
+                registry={registry}
+                pendingQuote={pendingQuote()}
+                onClearQuote={() => pendingQuote.set(null)}
+              />
             </If>
 
             <If when={registry.initialized() && activeThread() === null}>
@@ -192,6 +266,16 @@ export function Workspace(props: WorkspaceProps) {
         onOpenChange={(open) => commandPaletteOpen.set(open)}
         onOpenPairing={() => pairingOpen.set(true)}
         onToggleInspector={() => inspectorOpen.update((open) => !open)}
+        onOpenSettings={() => settingsOpen.set(true)}
+      />
+      <SettingsDialog
+        registry={registry}
+        open={settingsOpen()}
+        onOpenChange={(open) => settingsOpen.set(open)}
+        onOpenPairing={() => {
+          settingsOpen.set(false);
+          pairingOpen.set(true);
+        }}
       />
     </View>
   );
