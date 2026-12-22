@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::event_sink::{InternalWrite, PendingEvent};
 use crate::orchestrator::{Orchestrator, delegated_completion_text};
 use crate::projection::{ProjectionStore, ProviderSessionRecord, StoredOutboxEffect};
+use crate::settings_store::SettingsStore;
 use crate::workspace_hooks::CheckpointEngine;
 
 const WORKER_IDLE_FALLBACK_POLL: Duration = Duration::from_millis(250);
@@ -94,35 +95,18 @@ impl ProviderRegistry {
         };
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
-            let (status, models) = if !entry.enabled {
-                (
-                    ProviderStatus::Unavailable {
-                        reason: "disabled".to_owned(),
-                    },
-                    Vec::new(),
-                )
-            } else {
-                match entry.adapter.list_models().await {
-                    Ok(models) => (ProviderStatus::Ready, models),
-                    Err(err) => (
-                        ProviderStatus::Error {
-                            message: err.to_string(),
-                        },
-                        Vec::new(),
-                    ),
-                }
-            };
-            out.push(ProviderInstanceDescriptor {
-                instance_id: entry.adapter.instance_id().clone(),
-                driver: entry.adapter.driver(),
-                display_name: entry.display_name,
-                enabled: entry.enabled,
-                status,
-                capabilities: entry.adapter.capabilities(),
-                models,
-            });
+            out.push(descriptor_for_registered(entry).await);
         }
         out
+    }
+
+    /// Re-probes one registered provider's live status and model catalog.
+    pub async fn refresh_descriptor(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> Option<ProviderInstanceDescriptor> {
+        let entry = self.get(instance_id)?;
+        Some(descriptor_for_registered(entry).await)
     }
 
     pub fn set_mcp_session_factory(&self, factory: Arc<dyn McpSessionFactory>) {
@@ -165,6 +149,36 @@ impl ProviderRegistry {
             .read()
             .expect("checkpoint_engine lock poisoned");
         slot.clone()
+    }
+}
+
+async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanceDescriptor {
+    let (status, models) = if !entry.enabled {
+        (
+            ProviderStatus::Unavailable {
+                reason: "disabled".to_owned(),
+            },
+            Vec::new(),
+        )
+    } else {
+        match entry.adapter.list_models().await {
+            Ok(models) => (ProviderStatus::Ready, models),
+            Err(err) => (
+                ProviderStatus::Error {
+                    message: err.to_string(),
+                },
+                Vec::new(),
+            ),
+        }
+    };
+    ProviderInstanceDescriptor {
+        instance_id: entry.adapter.instance_id().clone(),
+        driver: entry.adapter.driver(),
+        display_name: entry.display_name,
+        enabled: entry.enabled,
+        status,
+        capabilities: entry.adapter.capabilities(),
+        models,
     }
 }
 
@@ -721,12 +735,25 @@ async fn execute_effect(
                 env,
             };
 
+            let extra_mcp_servers = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                SettingsStore::list_mcp_servers(db.connection())
+                    .map(|servers| {
+                        servers
+                            .into_iter()
+                            .filter(|server| server.enabled)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+
             let open_input = ProviderOpenSessionInput {
                 session_id: SessionId::generate(),
                 thread_id: thread_id.clone(),
                 model_selection: run.model_selection.clone(),
                 runtime_policy: policy.clone(),
                 native_thread_id: thread.active_provider_thread_id.clone(),
+                extra_mcp_servers,
             };
 
             let start_result = async {

@@ -505,6 +505,7 @@ async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
                 },
                 runtime_policy: policy.clone(),
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -641,6 +642,7 @@ async fn turn_start_passes_attachments_in_input() {
                 },
                 runtime_policy: base_policy(RuntimeMode::Auto),
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -738,6 +740,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
                 },
                 runtime_policy: base_policy(RuntimeMode::ApprovalRequired),
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )

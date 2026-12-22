@@ -5,6 +5,7 @@ use crate::ids::{
     CommandId, DelegatedTaskId, IsoDateTime, ProjectId, ProviderInstanceId, RequestId, RunId,
     SessionId, ThreadId, TurnItemId,
 };
+
 use crate::peer::{LinkOrigin, ThreadHandoffRecord};
 use crate::permissions::{InteractionMode, RuntimeMode};
 use crate::provider::ModelSelection;
@@ -184,6 +185,49 @@ pub enum DelegatedTaskWorkState {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadGoalStatus {
+    Active,
+    Paused,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGoal {
+    pub objective: String,
+    pub status: ThreadGoalStatus,
+    pub iterations: u32,
+    pub updated_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ThreadGoalAction {
+    #[serde(rename_all = "camelCase")]
+    Set { objective: String },
+    Pause,
+    Resume,
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectShell {
@@ -228,6 +272,8 @@ pub struct ThreadShell {
     pub link_origin: Option<LinkOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<ThreadHandoffRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<ThreadGoal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +299,8 @@ pub struct RunRecord {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<ChatAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -629,6 +677,19 @@ pub enum OrchestrationCommand {
         thread_id: ThreadId,
         run_id: RunId,
     },
+    #[serde(rename_all = "camelCase")]
+    ThreadGoalUpdate {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        action: ThreadGoalAction,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadCompact {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default)]
+        summary: Option<String>,
+    },
 }
 
 impl OrchestrationCommand {
@@ -650,7 +711,9 @@ impl OrchestrationCommand {
             | Self::RuntimeRequestRespond { command_id, .. }
             | Self::DelegatedTaskCreate { command_id, .. }
             | Self::DelegatedTaskCancel { command_id, .. }
-            | Self::CheckpointRollback { command_id, .. } => command_id,
+            | Self::CheckpointRollback { command_id, .. }
+            | Self::ThreadGoalUpdate { command_id, .. }
+            | Self::ThreadCompact { command_id, .. } => command_id,
         }
     }
 
@@ -673,6 +736,8 @@ impl OrchestrationCommand {
             Self::DelegatedTaskCreate { .. } => "delegatedTaskCreate",
             Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",
             Self::CheckpointRollback { .. } => "checkpointRollback",
+            Self::ThreadGoalUpdate { .. } => "threadGoalUpdate",
+            Self::ThreadCompact { .. } => "threadCompact",
         }
     }
 }

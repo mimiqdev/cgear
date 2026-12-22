@@ -1,0 +1,125 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{IsoDateTime, ProjectId, SessionId, ThreadId};
+use crate::permissions::RuntimeMode;
+use crate::rpc::AuthScope;
+use crate::workspace::WorkspaceMode;
+
+fn default_full_access_runtime_mode() -> RuntimeMode {
+    RuntimeMode::FullAccess
+}
+
+fn default_shared_workspace_mode() -> WorkspaceMode {
+    WorkspaceMode::Shared
+}
+
+fn default_auto_title_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSettings {
+    #[serde(default = "default_full_access_runtime_mode")]
+    pub default_runtime_mode: RuntimeMode,
+    #[serde(default = "default_shared_workspace_mode")]
+    pub default_workspace_mode: WorkspaceMode,
+    #[serde(default = "default_auto_title_enabled")]
+    pub auto_title_enabled: bool,
+    #[serde(default)]
+    pub pi_bin: Option<String>,
+    #[serde(default)]
+    pub codex_bin: Option<String>,
+    #[serde(default)]
+    pub agy_bin: Option<String>,
+    #[serde(default)]
+    pub agy_gemini_dir: Option<String>,
+    #[serde(default)]
+    pub custom_instructions: Option<String>,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            default_runtime_mode: RuntimeMode::FullAccess,
+            default_workspace_mode: WorkspaceMode::Shared,
+            auto_title_enabled: true,
+            pi_bin: None,
+            codex_bin: None,
+            agy_bin: None,
+            agy_gemini_dir: None,
+            custom_instructions: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum McpTransport {
+    #[serde(rename_all = "camelCase")]
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub transport: McpTransport,
+    pub enabled: bool,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskRecord {
+    pub id: String,
+    pub project_id: ProjectId,
+    pub thread_id: Option<ThreadId>,
+    pub name: String,
+    pub cron_expression: Option<String>,
+    pub run_at: Option<IsoDateTime>,
+    pub prompt: String,
+    pub enabled: bool,
+    pub last_run_at: Option<IsoDateTime>,
+    pub next_run_at: Option<IsoDateTime>,
+    pub last_error: Option<String>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedSessionInfo {
+    pub session_id: SessionId,
+    pub label: String,
+    pub scopes: Vec<AuthScope>,
+    pub max_runtime_mode: RuntimeMode,
+    pub created_at: IsoDateTime,
+    pub last_seen_at: Option<IsoDateTime>,
+    pub revoked_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInviteResponse {
+    pub code: String,
+    pub expires_at: IsoDateTime,
+    pub label: Option<String>,
+    pub max_runtime_mode: RuntimeMode,
+}

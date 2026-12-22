@@ -463,6 +463,29 @@ export type DelegatedTaskWorkState =
   | "failed"
   | "cancelled";
 
+export type ThreadGoalStatus = "active" | "paused" | "completed" | "cancelled";
+
+export interface ThreadGoal {
+  objective: string;
+  status: ThreadGoalStatus;
+  iterations: number;
+  updatedAt: IsoDateTime;
+}
+
+export type ThreadGoalAction =
+  | { type: "set"; objective: string }
+  | { type: "pause" }
+  | { type: "resume" }
+  | { type: "clear" };
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+}
+
 export interface ProjectShell {
   id: ProjectId;
   title: string;
@@ -499,6 +522,7 @@ export interface ThreadShell {
   workspace?: WorkspaceBinding;
   linkOrigin?: LinkOrigin;
   handoff?: ThreadHandoffRecord;
+  goal?: ThreadGoal;
 }
 
 export interface RunRecord {
@@ -519,6 +543,7 @@ export interface RunRecord {
   completedAt: IsoDateTime | null;
   error: string | null;
   attachments?: ChatAttachment[];
+  usage?: TokenUsage;
 }
 
 export type TurnItem =
@@ -817,6 +842,18 @@ export type OrchestrationCommand =
       commandId: CommandId;
       threadId: ThreadId;
       runId: RunId;
+    }
+  | {
+      type: "threadGoalUpdate";
+      commandId: CommandId;
+      threadId: ThreadId;
+      action: ThreadGoalAction;
+    }
+  | {
+      type: "threadCompact";
+      commandId: CommandId;
+      threadId: ThreadId;
+      summary?: string | null;
     };
 
 export type OrchestrationEvent =
@@ -1027,6 +1064,74 @@ export interface RpcError {
   details?: unknown;
 }
 
+// --- settings.rs ---
+
+export interface ServerSettings {
+  defaultRuntimeMode: RuntimeMode;
+  defaultWorkspaceMode: WorkspaceMode;
+  autoTitleEnabled: boolean;
+  piBin: string | null;
+  codexBin: string | null;
+  agyBin: string | null;
+  agyGeminiDir: string | null;
+  customInstructions: string | null;
+}
+
+export type McpTransport =
+  | {
+      type: "stdio";
+      command: string;
+      args: string[];
+      env: Record<string, string>;
+    }
+  | {
+      type: "http";
+      url: string;
+      headers: Record<string, string>;
+    };
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
+export interface ScheduledTaskRecord {
+  id: string;
+  projectId: ProjectId;
+  threadId: ThreadId | null;
+  name: string;
+  cronExpression: string | null;
+  runAt: IsoDateTime | null;
+  prompt: string;
+  enabled: boolean;
+  lastRunAt: IsoDateTime | null;
+  nextRunAt: IsoDateTime | null;
+  lastError: string | null;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
+export interface AuthorizedSessionInfo {
+  sessionId: SessionId;
+  label: string;
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  createdAt: IsoDateTime;
+  lastSeenAt: IsoDateTime | null;
+  revokedAt: IsoDateTime | null;
+}
+
+export interface CreateInviteResponse {
+  code: string;
+  expiresAt: IsoDateTime;
+  label: string | null;
+  maxRuntimeMode: RuntimeMode;
+}
+
 export type WsClientFrame =
   | { type: "subscribeShell"; afterSeq?: number }
   | { type: "unsubscribeShell" }
@@ -1064,6 +1169,25 @@ export type WsServerFrame =
       message: ThreadStreamMessage;
     }
   | { type: "pong"; ts: number };
+
+// --- adapter inputs ---
+
+export interface ProviderRuntimePolicy {
+  runtimeMode: RuntimeMode;
+  interactionMode: InteractionMode;
+  cwd: string | null;
+  maxRuntimeMode?: RuntimeMode;
+  env: Record<string, string>;
+}
+
+export interface ProviderOpenSessionInput {
+  sessionId: SessionId;
+  threadId: ThreadId;
+  modelSelection: ModelSelection;
+  runtimePolicy: ProviderRuntimePolicy;
+  nativeThreadId?: string;
+  extraMcpServers?: McpServerConfig[];
+}
 
 // --- adapter.rs ---
 
@@ -1138,6 +1262,7 @@ export type ProviderEvent =
       runId: RunId;
       nativeTurnId?: string;
       summary?: string;
+      usage?: TokenUsage;
       completedAt: IsoDateTime;
     }
   | {

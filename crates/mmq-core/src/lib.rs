@@ -4,6 +4,7 @@ pub mod orchestrator;
 pub mod peer_store;
 pub mod persistence;
 pub mod projection;
+pub mod settings_store;
 pub mod streams;
 pub mod workspace_hooks;
 
@@ -24,6 +25,7 @@ pub use projection::{
     DEFAULT_EVENT_RETENTION, EnvironmentMeta, NotificationMailboxEntry, ProjectionStore,
     ProviderSessionRecord, ShellSnapshotData, StoredEvent, StoredOutboxEffect,
 };
+pub use settings_store::SettingsStore;
 pub use streams::{
     MAX_SHELL_REPLAY_GAP, MAX_THREAD_REPLAY_GAP, ShellStream, ShellSubscription, ThreadStream,
     ThreadSubscription,

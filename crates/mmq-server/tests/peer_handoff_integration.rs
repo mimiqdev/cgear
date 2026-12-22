@@ -551,6 +551,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 completed_at: Some(mmq_contracts::IsoDateTime::now()),
                 error: None,
                 attachments: Vec::new(),
+                usage: None,
             },
         )?;
         ProjectionStore::upsert_checkpoint(

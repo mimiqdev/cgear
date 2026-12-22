@@ -226,6 +226,7 @@ impl ProviderAdapter for MockProviderAdapter {
                 run_id: input.run_id,
                 native_turn_id: None,
                 summary: Some("Hello world!".to_owned()),
+                usage: None,
                 completed_at: IsoDateTime::now(),
             });
         }

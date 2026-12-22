@@ -509,6 +509,7 @@ async fn open_session_injects_mcp_falls_back_from_load_and_streams_turn() {
                 },
                 runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
                 native_thread_id: Some("missing-session".to_owned()),
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -662,6 +663,7 @@ async fn permission_request_approval_decline_and_user_input_round_trip() {
                 },
                 runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -838,6 +840,7 @@ async fn interrupt_turn_sends_session_cancel_and_cancels_open_tools() {
                 },
                 runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -933,6 +936,7 @@ async fn session_prompt_includes_attachment_blocks() {
                 },
                 runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )

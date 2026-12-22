@@ -147,6 +147,7 @@ impl ProviderAdapter for RecordingProvider {
                     run_id: input.run_id,
                     native_turn_id: None,
                     summary: Some("done".to_owned()),
+                    usage: None,
                     completed_at: IsoDateTime::now(),
                 });
             }
@@ -495,6 +496,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         run_id: run_id.clone(),
         native_turn_id: None,
         summary: Some("done".to_owned()),
+        usage: None,
         completed_at: IsoDateTime::now(),
     })
     .await
@@ -606,6 +608,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         run_id: run_id_2.clone(),
         native_turn_id: None,
         summary: Some("done 2".to_owned()),
+        usage: None,
         completed_at: IsoDateTime::now(),
     })
     .await
@@ -940,6 +943,7 @@ async fn thread_handoff_state_machine_and_handback() {
             run_id: run_id.clone(),
             native_turn_id: None,
             summary: Some("answer".to_owned()),
+            usage: None,
             completed_at: IsoDateTime::now(),
         })
         .await

@@ -427,6 +427,7 @@ async fn adapter_streams_text_tools_and_settles() {
                     env: BTreeMap::new(),
                 },
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -548,6 +549,7 @@ async fn adapter_passes_attachments_to_prompt_payload() {
                     env: BTreeMap::new(),
                 },
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -667,6 +669,7 @@ async fn adapter_forwards_extension_ui_request_and_response() {
                     env: BTreeMap::new(),
                 },
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )
@@ -776,6 +779,7 @@ async fn adapter_stop_turn_aborts_and_settles_open_tools() {
                     env: BTreeMap::new(),
                 },
                 native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
             },
             tx,
         )

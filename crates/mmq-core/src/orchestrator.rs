@@ -9,9 +9,10 @@ use mmq_contracts::{
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderEvent,
     RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest, RuntimeRequestKind,
-    SystemNoteLevel, ThreadDetail, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus,
-    ThreadId, ThreadLineage, ThreadRelationship, ThreadShell, ThreadStatus, ToolCallStatus,
-    TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
+    SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction, ThreadGoalStatus,
+    ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId, ThreadLineage,
+    ThreadRelationship, ThreadShell, ThreadStatus, ToolCallStatus, TurnItem,
+    TurnItemId, WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
     narrow_runtime_mode,
 };
 use rusqlite::Transaction;
@@ -28,6 +29,7 @@ use crate::persistence::Database;
 use crate::projection::{
     EnvironmentMeta, NotificationMailboxEntry, ProjectionStore, ShellSnapshotData,
 };
+use crate::settings_store::SettingsStore;
 use crate::streams::{ShellStream, ShellSubscription, ThreadStream, ThreadSubscription};
 use crate::workspace_hooks::CheckpointEngine;
 
@@ -970,6 +972,7 @@ impl Orchestrator {
                     workspace: adopted_workspace,
                     link_origin: payload.thread.link_origin,
                     handoff: Some(handoff_record.clone()),
+                    goal: None,
                 };
 
                 // Insert thread row before handoff and turn items for FK constraints.
@@ -1569,6 +1572,7 @@ impl Orchestrator {
                 run_id,
                 native_turn_id,
                 summary,
+                usage,
                 completed_at,
             } => {
                 let _guard = self.command_lock.lock().await;
@@ -1589,10 +1593,12 @@ impl Orchestrator {
                     let mut effects = Vec::new();
                     let mut notifications = Vec::new();
                     let mut latest_preview = None;
+                    let mut latest_assistant_text: Option<String> = None;
 
                     for item in flushed {
                         if let TurnItem::AssistantMessage { ref text, .. } = item {
                             latest_preview = Some(preview_text(text));
+                            latest_assistant_text = Some(text.clone());
                         }
                         ProjectionStore::upsert_turn_item(tx, &item)?;
                         events.push(thread_event(
@@ -1600,9 +1606,15 @@ impl Orchestrator {
                             OrchestrationEvent::TurnItemUpserted { item },
                         ));
                     }
+                    if latest_assistant_text.is_none() {
+                        latest_assistant_text = ProjectionStore::latest_assistant_text_for_run(
+                            tx, &thread_id, &run_id,
+                        )?;
+                    }
 
                     run.status = RunStatus::Completed;
                     run.completed_at = Some(completed_at.clone());
+                    run.usage = usage;
                     // Apply now so `find_next_queued_run` below does not re-promote this run
                     // when a provider settles directly from `queued` without `TurnStarted`.
                     ProjectionStore::upsert_run(tx, &run)?;
@@ -1646,8 +1658,85 @@ impl Orchestrator {
                     thread.last_error = None;
                     thread.updated_at = completed_at.clone();
 
-                    // Promote next queued run if any.
-                    if let Some(next_run) = find_next_queued_run(tx, &thread_id)? {
+                    let next_queued = find_next_queued_run(tx, &thread_id)?;
+                    let mut continuation: Option<(RunRecord, String)> = None;
+                    let is_antigravity =
+                        thread.model_selection.instance_id.as_str() == "antigravity";
+                    if let Some(goal) = thread.goal.as_mut()
+                        && goal.status == ThreadGoalStatus::Active
+                    {
+                        let check_text = latest_assistant_text
+                            .as_deref()
+                            .or(summary.as_deref())
+                            .unwrap_or("");
+                        if check_text.contains("<!-- GOAL_COMPLETE -->") {
+                            goal.status = ThreadGoalStatus::Completed;
+                            goal.updated_at = completed_at.clone();
+                        } else if check_text.contains("<!-- GOAL_CANCELLED -->") {
+                            goal.status = ThreadGoalStatus::Cancelled;
+                            goal.updated_at = completed_at.clone();
+                        } else {
+                            goal.iterations = goal.iterations.saturating_add(1);
+                            goal.updated_at = completed_at.clone();
+                            if !is_antigravity && goal.iterations < 20 && next_queued.is_none() {
+                                let objective = goal.objective.clone();
+                                let continuation_text = format!(
+                                    "Continue working toward the goal: {objective}. Emit <!-- GOAL_COMPLETE --> when verified."
+                                );
+                                let new_run_id = RunId::generate();
+                                let ordinal =
+                                    ProjectionStore::next_run_ordinal(tx, &thread_id)?;
+                                let cont_run = RunRecord {
+                                    id: new_run_id.clone(),
+                                    thread_id: thread_id.clone(),
+                                    ordinal,
+                                    status: RunStatus::Queued,
+                                    provider_instance_id: thread.provider_instance_id.clone(),
+                                    model_selection: thread.model_selection.clone(),
+                                    runtime_mode: thread.runtime_mode,
+                                    interaction_mode: thread.interaction_mode,
+                                    created_by: Actor::Agent,
+                                    creation_source: CreationSource::Server,
+                                    parent_run_id: None,
+                                    delegated_task_id: None,
+                                    requested_at: completed_at.clone(),
+                                    started_at: None,
+                                    completed_at: None,
+                                    error: None,
+                                    attachments: Vec::new(),
+                                    usage: None,
+                                };
+                                let cont_item = TurnItem::UserMessage {
+                                    id: TurnItemId::generate(),
+                                    thread_id: thread_id.clone(),
+                                    run_id: Some(new_run_id.clone()),
+                                    created_by: Actor::Agent,
+                                    creation_source: CreationSource::Server,
+                                    sender_thread_id: None,
+                                    text: continuation_text.clone(),
+                                    attachments: Vec::new(),
+                                    created_at: completed_at.clone(),
+                                };
+                                ProjectionStore::upsert_run(tx, &cont_run)?;
+                                ProjectionStore::upsert_turn_item(tx, &cont_item)?;
+                                events.push(thread_event(
+                                    &thread_id,
+                                    OrchestrationEvent::RunUpdated {
+                                        run: cont_run.clone(),
+                                    },
+                                ));
+                                events.push(thread_event(
+                                    &thread_id,
+                                    OrchestrationEvent::TurnItemUpserted { item: cont_item },
+                                ));
+                                thread.item_count = thread.item_count.saturating_add(1);
+                                continuation = Some((cont_run, continuation_text));
+                            }
+                        }
+                    }
+
+                    // Promote next queued run if any, otherwise a goal continuation.
+                    if let Some(next_run) = next_queued {
                         thread.active_run_id = Some(next_run.id.clone());
                         thread.latest_run_id = Some(next_run.id.clone());
                         thread.status = ThreadStatus::Running;
@@ -1659,6 +1748,18 @@ impl Orchestrator {
                                 thread_id: thread_id.clone(),
                                 run_id: next_run.id,
                                 prompt,
+                            },
+                        ));
+                    } else if let Some((cont_run, cont_prompt)) = continuation {
+                        thread.active_run_id = Some(cont_run.id.clone());
+                        thread.latest_run_id = Some(cont_run.id.clone());
+                        thread.status = ThreadStatus::Running;
+                        effects.push(PendingEffect::new(
+                            thread_id.clone(),
+                            OutboxEffect::StartTurn {
+                                thread_id: thread_id.clone(),
+                                run_id: cont_run.id,
+                                prompt: cont_prompt,
                             },
                         ));
                     } else {
@@ -1972,6 +2073,174 @@ pub fn delegated_completion_text(task_id: &DelegatedTaskId) -> String {
     )
 }
 
+enum ParsedGoalCommand {
+    Show,
+    Clear,
+    Pause,
+    Resume,
+    Set(String),
+}
+
+fn parse_goal_command(text: &str) -> Option<ParsedGoalCommand> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix("/goal")?;
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let arg = rest.trim();
+    match arg.to_ascii_lowercase().as_str() {
+        "" | "edit" => Some(ParsedGoalCommand::Show),
+        "clear" => Some(ParsedGoalCommand::Clear),
+        "pause" => Some(ParsedGoalCommand::Pause),
+        "resume" => Some(ParsedGoalCommand::Resume),
+        _ => Some(ParsedGoalCommand::Set(arg.to_owned())),
+    }
+}
+
+fn parse_compact_command(text: &str) -> Option<Option<String>> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "/compact" {
+        return Some(None);
+    }
+    if lower.starts_with("/compact")
+        && trimmed
+            .as_bytes()
+            .get(8)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        let note = trimmed[8..].trim();
+        return Some(if note.is_empty() {
+            None
+        } else {
+            Some(note.to_owned())
+        });
+    }
+    None
+}
+
+fn derive_auto_title(text: &str) -> Option<String> {
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let stripped = if let Some(rest) = first_line.strip_prefix("/goal") {
+        if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
+            rest.trim()
+        } else {
+            first_line
+        }
+    } else {
+        first_line
+    };
+    let clean = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    let capped: String = clean.chars().take(60).collect();
+    let title = capped.trim_end();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_owned())
+    }
+}
+
+fn should_auto_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("New thread")
+        || trimmed.eq_ignore_ascii_case("Untitled")
+}
+
+fn goal_status_label(status: ThreadGoalStatus) -> &'static str {
+    match status {
+        ThreadGoalStatus::Active => "active",
+        ThreadGoalStatus::Paused => "paused",
+        ThreadGoalStatus::Completed => "completed",
+        ThreadGoalStatus::Cancelled => "cancelled",
+    }
+}
+
+fn make_system_note(
+    thread_id: &ThreadId,
+    run_id: Option<RunId>,
+    message: impl Into<String>,
+    now: &IsoDateTime,
+) -> TurnItem {
+    TurnItem::SystemNote {
+        id: TurnItemId::generate(),
+        thread_id: thread_id.clone(),
+        run_id,
+        message: message.into(),
+        level: SystemNoteLevel::Info,
+        created_at: now.clone(),
+    }
+}
+
+fn apply_compaction(
+    tx: &Transaction<'_>,
+    thread: &mut ThreadShell,
+    summary: Option<&str>,
+    now: &IsoDateTime,
+) -> Result<(Vec<PendingEvent>, Vec<PendingEffect>)> {
+    let mut events = Vec::new();
+    let mut effects = Vec::new();
+    let note_text = match summary.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => format!("Context compacted: {s}"),
+        None => {
+            let items = ProjectionStore::list_turn_items(tx, &thread.id)?;
+            let total = items.len();
+            let mut recent: Vec<String> = Vec::new();
+            for item in items.iter().rev() {
+                let line = match item {
+                    TurnItem::UserMessage { text, .. } => {
+                        Some(format!("user: {}", preview_text(text)))
+                    }
+                    TurnItem::AssistantMessage { text, .. } => {
+                        Some(format!("assistant: {}", preview_text(text)))
+                    }
+                    _ => None,
+                };
+                if let Some(line) = line {
+                    recent.push(line);
+                    if recent.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            recent.reverse();
+            if total == 0 {
+                "Context compacted (no prior turns).".to_owned()
+            } else if recent.is_empty() {
+                format!("Context compacted ({total} items).")
+            } else {
+                format!("Context compacted ({total} items): {}", recent.join(" | "))
+            }
+        }
+    };
+    let note = make_system_note(&thread.id, None, note_text, now);
+    ProjectionStore::upsert_turn_item(tx, &note)?;
+    events.push(thread_event(
+        &thread.id,
+        OrchestrationEvent::TurnItemUpserted { item: note },
+    ));
+    if let Some(session) = ProjectionStore::get_active_provider_session(tx, &thread.id)? {
+        effects.push(PendingEffect::new(
+            thread.id.clone(),
+            OutboxEffect::CloseSession {
+                session_id: session.session_id,
+                thread_id: thread.id.clone(),
+            },
+        ));
+    }
+    thread.active_provider_thread_id = None;
+    thread.item_count = ProjectionStore::count_turn_items(tx, &thread.id)?;
+    thread.updated_at = now.clone();
+    events.push(thread_event(
+        &thread.id,
+        OrchestrationEvent::ThreadUpdated { thread: thread.clone() },
+    ));
+    Ok((events, effects))
+}
+
 fn build_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
@@ -2185,6 +2454,7 @@ fn build_command(
                 workspace,
                 link_origin: effective_link_origin,
                 handoff: None,
+                goal: None,
             };
 
             let mut events = vec![thread_event(
@@ -2215,6 +2485,7 @@ fn build_command(
                     completed_at: None,
                     error: None,
                     attachments: Vec::new(),
+                    usage: None,
                 };
                 let user_item = TurnItem::UserMessage {
                     id: TurnItemId::generate(),
@@ -2465,6 +2736,7 @@ fn build_command(
                 workspace,
                 link_origin: fork_link_origin,
                 handoff: None,
+                goal: None,
             };
 
             let mut events = vec![thread_event(
@@ -2636,6 +2908,152 @@ fn build_command(
                     error: err,
                 });
             }
+
+            let thread_was_empty = thread.item_count == 0;
+            let mut goal_set_objective: Option<String> = None;
+            if attachments.is_empty() {
+                if let Some(goal_cmd) = parse_goal_command(&text) {
+                    match goal_cmd {
+                        ParsedGoalCommand::Show => {
+                            let message = match &thread.goal {
+                                Some(goal) => format!(
+                                    "Goal: {} ({}, {} iterations)",
+                                    goal.objective,
+                                    goal_status_label(goal.status),
+                                    goal.iterations
+                                ),
+                                None => "No goal is set.".to_owned(),
+                            };
+                            let note = make_system_note(&thread_id, None, message, &now);
+                            thread.item_count = thread.item_count.saturating_add(1);
+                            thread.updated_at = now.clone();
+                            return Ok(CommandDecision::Commit(CommandCommit {
+                                command_id,
+                                aggregate_kind: AggregateKind::Thread,
+                                aggregate_id: thread_id.to_string(),
+                                command_type,
+                                events: vec![
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::TurnItemUpserted { item: note },
+                                    ),
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::ThreadUpdated { thread },
+                                    ),
+                                ],
+                                effects: Vec::new(),
+                                notifications: Vec::new(),
+                            }));
+                        }
+                        ParsedGoalCommand::Pause => {
+                            let message = if let Some(goal) = thread.goal.as_mut() {
+                                goal.status = ThreadGoalStatus::Paused;
+                                goal.updated_at = now.clone();
+                                format!("Goal paused: {}", goal.objective)
+                            } else {
+                                "No goal is set.".to_owned()
+                            };
+                            let note = make_system_note(&thread_id, None, message, &now);
+                            thread.item_count = thread.item_count.saturating_add(1);
+                            thread.updated_at = now.clone();
+                            return Ok(CommandDecision::Commit(CommandCommit {
+                                command_id,
+                                aggregate_kind: AggregateKind::Thread,
+                                aggregate_id: thread_id.to_string(),
+                                command_type,
+                                events: vec![
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::TurnItemUpserted { item: note },
+                                    ),
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::ThreadUpdated { thread },
+                                    ),
+                                ],
+                                effects: Vec::new(),
+                                notifications: Vec::new(),
+                            }));
+                        }
+                        ParsedGoalCommand::Resume => {
+                            let message = if let Some(goal) = thread.goal.as_mut() {
+                                goal.status = ThreadGoalStatus::Active;
+                                goal.updated_at = now.clone();
+                                format!("Goal resumed: {}", goal.objective)
+                            } else {
+                                "No goal is set.".to_owned()
+                            };
+                            let note = make_system_note(&thread_id, None, message, &now);
+                            thread.item_count = thread.item_count.saturating_add(1);
+                            thread.updated_at = now.clone();
+                            return Ok(CommandDecision::Commit(CommandCommit {
+                                command_id,
+                                aggregate_kind: AggregateKind::Thread,
+                                aggregate_id: thread_id.to_string(),
+                                command_type,
+                                events: vec![
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::TurnItemUpserted { item: note },
+                                    ),
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::ThreadUpdated { thread },
+                                    ),
+                                ],
+                                effects: Vec::new(),
+                                notifications: Vec::new(),
+                            }));
+                        }
+                        ParsedGoalCommand::Clear => {
+                            let had_goal = thread.goal.take().is_some();
+                            let message = if had_goal {
+                                "Goal cleared."
+                            } else {
+                                "No goal is set."
+                            };
+                            let note = make_system_note(&thread_id, None, message, &now);
+                            thread.item_count = thread.item_count.saturating_add(1);
+                            thread.updated_at = now.clone();
+                            return Ok(CommandDecision::Commit(CommandCommit {
+                                command_id,
+                                aggregate_kind: AggregateKind::Thread,
+                                aggregate_id: thread_id.to_string(),
+                                command_type,
+                                events: vec![
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::TurnItemUpserted { item: note },
+                                    ),
+                                    thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::ThreadUpdated { thread },
+                                    ),
+                                ],
+                                effects: Vec::new(),
+                                notifications: Vec::new(),
+                            }));
+                        }
+                        ParsedGoalCommand::Set(objective) => {
+                            goal_set_objective = Some(objective);
+                        }
+                    }
+                } else if let Some(summary) = parse_compact_command(&text) {
+                    let (events, effects) =
+                        apply_compaction(tx, &mut thread, summary.as_deref(), &now)?;
+                    return Ok(CommandDecision::Commit(CommandCommit {
+                        command_id,
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        events,
+                        effects,
+                        notifications: Vec::new(),
+                    }));
+                }
+            }
+
             let has_active = thread.active_run_id.is_some()
                 && matches!(
                     thread.status,
@@ -2648,6 +3066,36 @@ fn build_command(
                     command_type,
                     error: format!("thread {thread_id} already has an active run"),
                 });
+            }
+
+            let mut pre_events = Vec::new();
+            if let Some(objective) = goal_set_objective {
+                let note = make_system_note(
+                    &thread_id,
+                    None,
+                    format!("Goal set: {objective}"),
+                    &now,
+                );
+                pre_events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::TurnItemUpserted { item: note },
+                ));
+                thread.goal = Some(ThreadGoal {
+                    objective,
+                    status: ThreadGoalStatus::Active,
+                    iterations: 0,
+                    updated_at: now.clone(),
+                });
+                thread.item_count = thread.item_count.saturating_add(1);
+            }
+            if thread_was_empty
+                && should_auto_title(&thread.title)
+                && SettingsStore::get_server_settings(tx)
+                    .map(|settings| settings.auto_title_enabled)
+                    .unwrap_or(true)
+                && let Some(title) = derive_auto_title(&text)
+            {
+                thread.title = title;
             }
 
             let effective_selection = model_selection.unwrap_or_else(|| thread.model_selection.clone());
@@ -2678,6 +3126,7 @@ fn build_command(
                 completed_at: None,
                 error: None,
                 attachments: attachments.clone(),
+                usage: None,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -2713,19 +3162,26 @@ fn build_command(
             thread.last_error = None;
             thread.updated_at = now;
 
+            let mut events = pre_events;
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::RunUpdated { run },
+            ));
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::TurnItemUpserted { item: user_item },
+            ));
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            ));
+
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
                 aggregate_id: thread_id.to_string(),
                 command_type,
-                events: vec![
-                    thread_event(&thread_id, OrchestrationEvent::RunUpdated { run }),
-                    thread_event(
-                        &thread_id,
-                        OrchestrationEvent::TurnItemUpserted { item: user_item },
-                    ),
-                    thread_event(&thread_id, OrchestrationEvent::ThreadUpdated { thread }),
-                ],
+                events,
                 effects,
                 notifications: Vec::new(),
             }))
@@ -3285,6 +3741,7 @@ fn build_command(
                 workspace,
                 link_origin: child_link_origin,
                 handoff: None,
+                goal: None,
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),
@@ -3304,6 +3761,7 @@ fn build_command(
                 completed_at: None,
                 error: None,
                 attachments: Vec::new(),
+                usage: None,
             };
             let child_prompt_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -3434,6 +3892,108 @@ fn build_command(
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
                 aggregate_id: parent_thread_id.to_string(),
+                command_type,
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadGoalUpdate {
+            command_id,
+            thread_id,
+            action,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            match action {
+                ThreadGoalAction::Set { objective } => {
+                    let objective = objective.trim().to_owned();
+                    if objective.is_empty() {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: "goal objective must not be empty".to_owned(),
+                        });
+                    }
+                    thread.goal = Some(ThreadGoal {
+                        objective,
+                        status: ThreadGoalStatus::Active,
+                        iterations: 0,
+                        updated_at: now.clone(),
+                    });
+                }
+                ThreadGoalAction::Pause => {
+                    if let Some(goal) = thread.goal.as_mut() {
+                        goal.status = ThreadGoalStatus::Paused;
+                        goal.updated_at = now.clone();
+                    }
+                }
+                ThreadGoalAction::Resume => {
+                    if let Some(goal) = thread.goal.as_mut() {
+                        goal.status = ThreadGoalStatus::Active;
+                        goal.updated_at = now.clone();
+                    }
+                }
+                ThreadGoalAction::Clear => {
+                    thread.goal = None;
+                }
+            }
+            thread.updated_at = now;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadCompact {
+            command_id,
+            thread_id,
+            summary,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            let (events, effects) =
+                apply_compaction(tx, &mut thread, summary.as_deref(), &now)?;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
                 command_type,
                 events,
                 effects,

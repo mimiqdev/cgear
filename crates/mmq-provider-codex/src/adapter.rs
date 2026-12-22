@@ -305,6 +305,7 @@ impl CodexSessionHandle {
                     } else {
                         None
                     },
+                    usage: None,
                     completed_at: now,
                 });
             }

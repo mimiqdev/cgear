@@ -90,6 +90,9 @@ mod tests {
         "peer_links",
         "thread_handoffs",
         "remote_delegations",
+        "server_settings",
+        "mcp_servers",
+        "scheduled_tasks",
     ];
 
     #[test]

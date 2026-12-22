@@ -6,6 +6,8 @@ pub mod http_ws;
 pub mod mcp;
 pub mod peer;
 pub mod peer_http;
+pub mod scheduler;
+pub mod settings_api;
 pub mod workspace_api;
 
 pub use auth::{
@@ -15,6 +17,7 @@ pub use auth::{
 };
 pub use http_ws::{AppState, build_router, extract_bearer_token};
 pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
+pub use scheduler::TaskScheduler;
 pub use workspace_api::WorkspaceCheckpointEngine;
 
 use std::future::Future;
@@ -37,8 +40,11 @@ pub async fn start_server_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, build_router(state))
+    let scheduler = TaskScheduler::start(state.orchestrator.clone());
+    let served = axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown)
-        .await?;
+        .await;
+    scheduler.shutdown().await;
+    served?;
     Ok(())
 }

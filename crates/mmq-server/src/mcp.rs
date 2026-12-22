@@ -15,12 +15,15 @@ use axum::response::{IntoResponse, Response};
 use mmq_contracts::{
     Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
     DelegatedTaskWorkState, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
-    OrchestrationCommand, ProviderOptionSelection, ProviderOptionValue, RemoteDelegationRecord,
-    RunId, RunStatus, RuntimeMode, ThreadId, ThreadShell, ThreadStatus, TurnItem, WorkspaceMode,
-    narrow_runtime_mode,
+    OrchestrationCommand, ProjectId, ProviderOptionSelection, ProviderOptionValue,
+    RemoteDelegationRecord, RunId, RunStatus, RuntimeMode, ScheduledTaskRecord, ThreadId, ThreadShell,
+    ThreadStatus,
+    TurnItem, WorkspaceMode, narrow_runtime_mode,
 };
 use mmq_core::projection::ProjectionStore;
-use mmq_core::{McpEnvInjection, McpSessionFactory, Orchestrator, PeerStore, ProviderRegistry};
+use mmq_core::{
+    McpEnvInjection, McpSessionFactory, Orchestrator, PeerStore, ProviderRegistry, SettingsStore,
+};
 use mmq_provider_pi::{
     MMQ_MCP_BEARER_TOKEN_ENV, MMQ_MCP_URL_ENV, MMQ_RUNTIME_MODE_ENV, PI_THINKING_LEVELS,
     is_pi_thinking_level, runtime_mode_env_value,
@@ -46,6 +49,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "mmq_thread_read",
     "mmq_thread_send",
     "mmq_thread_interrupt",
+    "schedule_task",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -248,6 +252,7 @@ impl OrchestratorMcpService {
             "mmq_thread_read" => self.thread_read(args),
             "mmq_thread_send" => self.thread_send(args).await,
             "mmq_thread_interrupt" => self.thread_interrupt(args).await,
+            "schedule_task" => self.schedule_task(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -1094,6 +1099,116 @@ impl OrchestratorMcpService {
         }))
     }
 
+    async fn schedule_task(&self, args: &Value) -> Result<Value, McpToolError> {
+        let prompt = required_str(args, &["prompt"])?;
+        let name = optional_str(args, &["name", "title"])?
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| derive_title(&prompt));
+        let cron = optional_str(args, &["cronExpression", "cron_expression", "cron"])?
+            .map(|expr| expr.trim().to_owned())
+            .filter(|expr| !expr.is_empty());
+        if let Some(ref expr) = cron
+            && !crate::scheduler::validate_cron(expr)
+        {
+            return Err(McpToolError::invalid(format!(
+                "Invalid cronExpression `{expr}`; expected 5 fields (minute hour dom month dow)."
+            )));
+        }
+        let run_at = optional_str(args, &["runAt", "run_at"])?
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty());
+        if let Some(ref raw) = run_at {
+            chrono::DateTime::parse_from_rfc3339(raw).map_err(|_| {
+                McpToolError::invalid(format!(
+                    "Invalid runAt `{raw}`; expected RFC 3339 date-time."
+                ))
+            })?;
+        }
+        let enabled = optional_bool(args, &["enabled"])?.unwrap_or(true);
+        let requested_thread = optional_str(args, &["threadId", "thread_id"])?;
+        let requested_project = optional_str(args, &["projectId", "project_id"])?;
+        let now = IsoDateTime::now();
+
+        let record = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .expect("database mutex poisoned");
+            let conn = db.connection();
+            let current_thread =
+                ProjectionStore::get_thread_shell(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                    .ok_or_else(|| {
+                        McpToolError::not_found(format!(
+                            "Thread {} not found.",
+                            self.scope.parent_thread_id
+                        ))
+                    })?;
+            let (project_id, thread_id) = if let Some(raw_thread) = requested_thread {
+                let tid = ThreadId::new(raw_thread);
+                let target = ProjectionStore::get_thread_shell(conn, &tid)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                    .ok_or_else(|| McpToolError::not_found(format!("Thread {tid} not found.")))?;
+                let project_id = match requested_project {
+                    Some(raw) => ProjectId::new(raw.trim()),
+                    None => target.project_id.clone(),
+                };
+                if project_id != target.project_id {
+                    return Err(McpToolError::invalid(format!(
+                        "Thread {tid} does not belong to project {project_id}."
+                    )));
+                }
+                (project_id, Some(tid))
+            } else {
+                let project_id = match requested_project {
+                    Some(raw) => ProjectId::new(raw.trim()),
+                    None => current_thread.project_id.clone(),
+                };
+                let thread_id = if project_id == current_thread.project_id {
+                    Some(self.scope.parent_thread_id.clone())
+                } else {
+                    None
+                };
+                (project_id, thread_id)
+            };
+            let project_exists = ProjectionStore::get_project_shell(conn, &project_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .is_some();
+            if !project_exists {
+                return Err(McpToolError::not_found(format!(
+                    "Project {project_id} not found."
+                )));
+            }
+            let run_at_iso = run_at.map(IsoDateTime::new);
+            let next_run_at = run_at_iso.clone().or_else(|| {
+                cron.as_deref()
+                    .and_then(|expr| crate::scheduler::next_cron_time(expr, &now))
+            });
+            let record = ScheduledTaskRecord {
+                id: format!("sched_{}", uuid::Uuid::new_v4()),
+                project_id,
+                thread_id,
+                name,
+                cron_expression: cron,
+                run_at: run_at_iso,
+                prompt,
+                enabled,
+                last_run_at: None,
+                next_run_at,
+                last_error: None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            SettingsStore::upsert_scheduled_task(conn, &record)
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+            record
+        };
+
+        serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
+    }
+
     fn ensure_thread_accessible(&self, thread_id: &ThreadId) -> Result<(), McpToolError> {
         let parent = self.parent_thread()?;
         let target = self
@@ -1421,6 +1536,17 @@ fn optional_str(args: &Value, names: &[&str]) -> Result<Option<String>, McpToolE
     }
 }
 
+fn optional_bool(args: &Value, names: &[&str]) -> Result<Option<bool>, McpToolError> {
+    match arg_value(args, names) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(McpToolError::invalid(format!(
+            "Argument `{}` must be a boolean.",
+            names[0]
+        ))),
+    }
+}
+
 fn optional_u64(args: &Value, names: &[&str]) -> Result<Option<u64>, McpToolError> {
     match arg_value(args, names) {
         None => Ok(None),
@@ -1591,6 +1717,30 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": {
                 "title": "Interrupt a thread",
+                "destructiveHint": true
+            }
+        }),
+        json!({
+            "name": "schedule_task",
+            "description": "Create a scheduled task for the current project/thread that runs a prompt on a cron schedule or at a specific time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "The prompt to send when the task fires." },
+                    "name": { "type": "string", "description": "Optional task display name." },
+                    "title": { "type": "string", "description": "Alias for name." },
+                    "cronExpression": { "type": "string", "description": "5-field cron expression (minute hour dom month dow)." },
+                    "cron": { "type": "string", "description": "Alias for cronExpression." },
+                    "runAt": { "type": "string", "description": "One-shot RFC 3339 run time." },
+                    "projectId": { "type": "string" },
+                    "threadId": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Schedule a task",
                 "destructiveHint": true
             }
         }),

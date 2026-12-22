@@ -11,7 +11,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use mmq_contracts::{
     AuthScope, EnvironmentDescriptor, EnvironmentId, LinkOrigin, OrchestrationCommand,
@@ -32,6 +32,7 @@ use crate::auth::{
 };
 use crate::handoff;
 use crate::mcp::{self, McpSessionRegistry};
+use crate::settings_api;
 use crate::peer::{
     self, HEADER_MODE_LIMIT, HEADER_PEER_LINK_ID, HEADER_SOURCE_ENV, build_http_client,
     get_active_peer_link_with_token, spawn_peer_thread_relay,
@@ -103,7 +104,7 @@ impl AppState {
         self
     }
 
-    fn db(&self) -> std::sync::MutexGuard<'_, mmq_core::Database> {
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, mmq_core::Database> {
         self.orchestrator
             .db()
             .lock()
@@ -920,6 +921,41 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(80 * 1024 * 1024)),
         )
         .route("/ws", get(ws_upgrade))
+        // Phase 5 settings, access, MCP servers & scheduled tasks routes
+        .route(
+            "/api/settings",
+            get(settings_api::get_settings).put(settings_api::put_settings),
+        )
+        .route(
+            "/api/mcp-servers",
+            get(settings_api::get_mcp_servers).post(settings_api::post_mcp_server),
+        )
+        .route(
+            "/api/mcp-servers/{id}",
+            put(settings_api::put_mcp_server).delete(settings_api::delete_mcp_server),
+        )
+        .route(
+            "/api/scheduled-tasks",
+            get(settings_api::get_scheduled_tasks).post(settings_api::post_scheduled_task),
+        )
+        .route(
+            "/api/scheduled-tasks/{id}",
+            put(settings_api::put_scheduled_task).delete(settings_api::delete_scheduled_task),
+        )
+        .route(
+            "/api/scheduled-tasks/{id}/run",
+            post(settings_api::post_run_scheduled_task),
+        )
+        .route("/api/sessions", get(settings_api::get_sessions))
+        .route(
+            "/api/sessions/{session_id}",
+            delete(settings_api::delete_session),
+        )
+        .route("/api/invites", post(settings_api::post_invite))
+        .route(
+            "/api/providers/{id}/refresh",
+            post(settings_api::post_provider_refresh),
+        )
         .route("/api/ws", get(ws_upgrade))
         .route("/mcp", post(post_mcp))
         .fallback(get(serve_web_asset))

@@ -318,6 +318,7 @@ impl AcpSessionHandle {
                     } else {
                         None
                     },
+                    usage: None,
                     completed_at: now,
                 });
             }

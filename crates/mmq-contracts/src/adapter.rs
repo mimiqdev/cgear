@@ -17,6 +17,8 @@ use crate::permissions::{InteractionMode, RuntimeMode};
 use crate::provider::{
     ModelSelection, ProviderCapabilities, ProviderDriverKind, ProviderModelInfo,
 };
+use crate::settings::McpServerConfig;
+use crate::orchestration::TokenUsage;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +51,8 @@ pub struct ProviderOpenSessionInput {
     pub runtime_policy: ProviderRuntimePolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_mcp_servers: Vec<McpServerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +187,8 @@ pub enum ProviderEvent {
         native_turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
         completed_at: IsoDateTime,
     },
     #[serde(rename_all = "camelCase")]

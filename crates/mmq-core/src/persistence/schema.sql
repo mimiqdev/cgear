@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS threads (
     workspace_json TEXT,
     link_origin_json TEXT,
     handoff_json TEXT,
-    pinned_at TEXT
+    pinned_at TEXT,
+    goal_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_threads_project_updated
@@ -74,6 +75,7 @@ CREATE TABLE IF NOT EXISTS runs (
     completed_at TEXT,
     error TEXT,
     attachments_json TEXT,
+    usage_json TEXT,
     UNIQUE (thread_id, ordinal)
 );
 
@@ -350,3 +352,34 @@ CREATE INDEX IF NOT EXISTS idx_remote_delegations_parent
 
 CREATE INDEX IF NOT EXISTS idx_remote_delegations_target
     ON remote_delegations(target_environment_id, status);
+
+CREATE TABLE IF NOT EXISTS server_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    transport_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    thread_id TEXT,
+    name TEXT NOT NULL,
+    cron_expression TEXT,
+    run_at TEXT,
+    prompt TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at TEXT,
+    next_run_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
