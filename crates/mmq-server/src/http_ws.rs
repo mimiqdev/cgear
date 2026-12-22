@@ -46,6 +46,7 @@ pub struct AppState {
     pub tickets: Arc<WsTicketStore>,
     pub pty_manager: Arc<PtyManager>,
     pub worktrees_root: PathBuf,
+    pub web_dir: Option<PathBuf>,
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
     pub version: String,
@@ -90,10 +91,16 @@ impl AppState {
             tickets: Arc::new(WsTicketStore::new()),
             pty_manager: Arc::new(PtyManager::new()),
             worktrees_root,
+            web_dir: None,
             http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
+    }
+
+    pub fn with_web_dir(mut self, web_dir: Option<PathBuf>) -> Self {
+        self.web_dir = web_dir.and_then(|dir| std::fs::canonicalize(&dir).ok().or(Some(dir)));
+        self
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, mmq_core::Database> {
@@ -899,5 +906,61 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/api/ws", get(ws_upgrade))
         .route("/mcp", post(post_mcp))
+        .fallback(get(serve_web_asset))
         .with_state(state)
+}
+
+fn content_type_for_path(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "wasm" => "application/wasm",
+        "json" => "application/json; charset=utf-8",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "bin" => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_web_asset(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(ref web_dir) = state.web_dir else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let req_path = uri.path();
+    if req_path.starts_with("/api/") || req_path == "/ws" || req_path == "/mcp" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let rel = req_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.split('/').any(|seg| seg == ".." || seg.is_empty()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let candidate = web_dir.join(rel);
+    let resolved = match tokio::fs::canonicalize(&candidate).await {
+        Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+        _ => {
+            // SPA fallback for client routes without a file extension
+            if !rel.contains('.') {
+                let index = web_dir.join("index.html");
+                match tokio::fs::canonicalize(&index).await {
+                    Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                }
+            } else {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+    };
+    let Ok(bytes) = tokio::fs::read(&resolved).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = content_type_for_path(&resolved);
+    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
 }

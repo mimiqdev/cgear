@@ -66,6 +66,9 @@ struct ServeArgs {
     /// Path to the `pi` executable.
     #[arg(long)]
     pi_bin: Option<String>,
+    /// Optional directory containing packaged NSH Web UI assets (e.g. `.nsh/out/web/mmq-studio`).
+    #[arg(long)]
+    web_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -237,7 +240,8 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         registry.clone(),
         addr,
         data_dir.join("worktrees"),
-    );
+    )
+    .with_web_dir(args.web_dir.clone());
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
 
     tracing::info!(
