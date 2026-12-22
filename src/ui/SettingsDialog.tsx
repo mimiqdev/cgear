@@ -1,0 +1,2138 @@
+import type { JSX } from "nsh";
+import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { Dialog, Input, Select, Tab, Tabs } from "nsh/base";
+
+import type {
+  AuthorizedSessionInfo,
+  CreateInviteResponse,
+  EnvironmentId,
+  McpServerConfig,
+  McpTransport,
+  ProviderInstanceDescriptor,
+  ProviderStatus,
+  RuntimeMode,
+  ScheduledTaskRecord,
+  ServerSettings,
+  WorkspaceMode,
+} from "../contracts";
+import type { ClientRegistry, ThemePreference } from "../runtime";
+import {
+  RUNTIME_MODES,
+  connectionMeta,
+  describeError,
+  formatHostPort,
+  runtimeModeDescription,
+  runtimeModeLabel,
+  type StatusMeta,
+} from "./logic";
+import {
+  SelectTrigger,
+  UiBadge,
+  UiButton,
+  UiErrorBanner,
+  UiStat,
+  UiToggle,
+} from "./primitives";
+
+export interface SettingsDialogProps {
+  registry: ClientRegistry;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onOpenPairing?: () => void;
+}
+
+type SettingsSection =
+  | "general"
+  | "providers"
+  | "mcp"
+  | "environments"
+  | "scheduler"
+  | "diagnostics";
+
+type McpTransportKind = "stdio" | "http";
+type ScheduleKind = "cron" | "one-shot";
+
+interface SectionNavItem {
+  readonly id: SettingsSection;
+  readonly label: string;
+  readonly description: string;
+}
+
+const SECTION_NAV: readonly SectionNavItem[] = [
+  { id: "general", label: "General", description: "Theme & server defaults" },
+  { id: "providers", label: "Providers", description: "Models & binary paths" },
+  { id: "mcp", label: "MCP Servers", description: "stdio & HTTP tools" },
+  { id: "environments", label: "Environments", description: "Invites & sessions" },
+  { id: "scheduler", label: "Scheduled Tasks", description: "Cron & one-shot jobs" },
+  { id: "diagnostics", label: "Diagnostics", description: "Shortcuts & status" },
+];
+
+const THEME_OPTIONS: ReadonlyArray<{ readonly value: ThemePreference; readonly label: string }> = [
+  { value: "system", label: "Auto" },
+  { value: "dark", label: "Dark" },
+  { value: "light", label: "Light" },
+];
+
+const RUNTIME_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
+  value: mode,
+  title: runtimeModeLabel(mode),
+}));
+
+const WORKSPACE_MODES: readonly WorkspaceMode[] = ["shared", "worktree"];
+
+const WORKSPACE_MODE_ITEMS = [
+  { value: "shared", title: "Shared workspace" },
+  { value: "worktree", title: "Isolated git worktree" },
+];
+
+const MCP_TRANSPORT_ITEMS = [
+  { value: "stdio", title: "stdio" },
+  { value: "http", title: "http" },
+];
+
+const SCHEDULE_KIND_ITEMS = [
+  { value: "cron", title: "Cron expression" },
+  { value: "one-shot", title: "One-shot ISO" },
+];
+
+interface KeybindingEntry {
+  readonly keys: string;
+  readonly action: string;
+  readonly detail: string;
+}
+
+const KEYBINDINGS: readonly KeybindingEntry[] = [
+  {
+    keys: "⌘/Ctrl+K",
+    action: "Command palette",
+    detail: "Search threads, projects, and quick actions",
+  },
+  {
+    keys: "⌘/Ctrl+,",
+    action: "Settings",
+    detail: "Open this settings dialog",
+  },
+  {
+    keys: "⌘/Ctrl+B",
+    action: "Toggle sidebar",
+    detail: "Show or collapse the workspace navigation sidebar",
+  },
+  {
+    keys: "Esc",
+    action: "Interrupt active run",
+    detail: "Stop the running agent turn or close an active overlay",
+  },
+  {
+    keys: "Enter / Shift+Enter",
+    action: "Send / Newline",
+    detail: "Submit the composer message or insert a line break",
+  },
+];
+
+const DEFAULT_SETTINGS: ServerSettings = {
+  defaultRuntimeMode: "approval-required",
+  defaultWorkspaceMode: "shared",
+  autoTitleEnabled: true,
+  piBin: null,
+  codexBin: null,
+  agyBin: null,
+  agyGeminiDir: null,
+  customInstructions: null,
+};
+
+function workspaceModeLabel(mode: WorkspaceMode): string {
+  return mode === "worktree" ? "Isolated git worktree" : "Shared workspace";
+}
+
+function normalizeOptionalString(value: string): string | null {
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+function providerStatusMeta(status: ProviderStatus): StatusMeta {
+  switch (status.type) {
+    case "ready":
+      return { label: "Ready", tone: "success" };
+    case "starting":
+      return { label: "Starting", tone: "info" };
+    case "unavailable":
+      return { label: "Unavailable", tone: "warning" };
+    case "error":
+      return { label: "Error", tone: "danger" };
+  }
+}
+
+function providerStatusDetail(status: ProviderStatus): string | null {
+  if (status.type === "unavailable") return status.reason;
+  if (status.type === "error") return status.message;
+  return null;
+}
+
+function formatTimestamp(iso: string | null | undefined): string {
+  if (iso === undefined || iso === null || iso === "") return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString();
+}
+
+function parseDelimitedLines(
+  raw: string,
+  separator: string,
+  label: string,
+  example: string,
+): { ok: true; value: Record<string, string> } | { ok: false; error: string } {
+  const result: Record<string, string> = {};
+  const lines = raw.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = (lines[index] ?? "").trim();
+    if (line === "") continue;
+    const sepIndex = line.indexOf(separator);
+    if (sepIndex <= 0) {
+      return {
+        ok: false,
+        error: `Invalid ${label} on line ${index + 1}. Expected format: ${example}.`,
+      };
+    }
+    const key = line.slice(0, sepIndex).trim();
+    const val = line.slice(sepIndex + separator.length).trim();
+    if (key === "") {
+      return {
+        ok: false,
+        error: `Missing ${label} name on line ${index + 1}. Expected format: ${example}.`,
+      };
+    }
+    result[key] = val;
+  }
+  return { ok: true, value: result };
+}
+
+function formatMcpTransportSummary(transport: McpTransport): string {
+  if (transport.type === "stdio") {
+    const args = transport.args.length > 0 ? ` ${transport.args.join(" ")}` : "";
+    return `${transport.command}${args}`;
+  }
+  return transport.url;
+}
+
+function formatMcpTransportMeta(transport: McpTransport): string | null {
+  if (transport.type === "stdio") {
+    const count = Object.keys(transport.env).length;
+    return count > 0 ? `${count} env ${count === 1 ? "var" : "vars"}` : null;
+  }
+  const count = Object.keys(transport.headers).length;
+  return count > 0 ? `${count} ${count === 1 ? "header" : "headers"}` : null;
+}
+
+interface SettingsFieldProps {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  multiline?: boolean;
+  minHeight?: number;
+  hint?: string;
+  mono?: boolean;
+  testID?: string;
+  onSubmit?: () => void;
+}
+
+function SettingsField(props: SettingsFieldProps) {
+  return (
+    <View class="gap-1 min-w-0">
+      <Text class="text-xs font-medium text-muted-foreground">{props.label}</Text>
+      <Input
+        testID={props.testID}
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        onSubmit={() => props.onSubmit?.()}
+        placeholder={props.placeholder}
+        multiline={props.multiline}
+        submitBehavior={props.multiline ? "newline" : "submit"}
+        autoCapitalize="none"
+        autoCorrect={false}
+        style={
+          props.multiline
+            ? { minHeight: props.minHeight ?? 76 }
+            : undefined
+        }
+        class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+        classList={{ "font-mono": props.mono === true }}
+      />
+      <If when={props.hint}>
+        {(hint) => <Text class="text-xs text-muted-foreground">{hint()}</Text>}
+      </If>
+    </View>
+  );
+}
+
+interface SettingsRowCardProps {
+  title: string;
+  description?: string;
+  trailing?: JSX.Element;
+  children?: JSX.Element;
+}
+
+function SettingsSectionHeading(props: {
+  title: string;
+  description: string;
+  actionLabel?: string;
+  actionBusy?: boolean;
+  actionDisabled?: boolean;
+  onAction?: () => void;
+  actionTestID?: string;
+}) {
+  return (
+    <View class="flex-row items-start justify-between gap-3 border-b border-border/70 pb-3">
+      <View class="flex-1 min-w-0 gap-0.5">
+        <Text class="text-base font-semibold text-foreground">{props.title}</Text>
+        <Text class="text-xs text-muted-foreground">{props.description}</Text>
+      </View>
+      <If when={props.actionLabel && props.onAction}>
+        <UiButton
+          size="xs"
+          variant="secondary"
+          label={props.actionLabel}
+          busy={props.actionBusy}
+          disabled={props.actionDisabled}
+          onPress={() => props.onAction?.()}
+          testID={props.actionTestID}
+        />
+      </If>
+    </View>
+  );
+}
+
+function SettingsCard(props: SettingsRowCardProps) {
+  return (
+    <View class="gap-3 rounded-lg border border-border/80 bg-background p-4">
+      <View class="flex-row items-start justify-between gap-3">
+        <View class="flex-1 min-w-0 gap-0.5">
+          <Text class="text-sm font-medium text-foreground">{props.title}</Text>
+          <If when={props.description}>
+            {(description) => (
+              <Text class="text-xs text-muted-foreground">{description()}</Text>
+            )}
+          </If>
+        </View>
+        {props.trailing}
+      </View>
+      {props.children}
+    </View>
+  );
+}
+
+function NoServerNotice(props: { onOpenPairing?: () => void }) {
+  return (
+    <View class="gap-2.5 rounded-lg border border-border/80 bg-background p-4">
+      <Text class="text-sm font-medium text-foreground">No active server selected</Text>
+      <Text class="text-xs text-muted-foreground">
+        Pair or select an mmq-server environment to edit server settings, manage providers, configure MCP
+        servers, and schedule tasks.
+      </Text>
+      <If when={props.onOpenPairing !== undefined}>
+        <View class="flex-row">
+          <UiButton
+            size="sm"
+            variant="primary"
+            label="Pair a server"
+            onPress={() => props.onOpenPairing?.()}
+            testID="settings-empty-pair"
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function DiagnosticRow(props: { label: string; value: string; mono?: boolean }) {
+  return (
+    <View class="flex-row items-center justify-between gap-4 border-b border-border/50 py-1.5">
+      <Text class="text-xs text-muted-foreground">{props.label}</Text>
+      <Text
+        class="text-xs font-medium text-foreground select-text truncate"
+        classList={{ "font-mono": props.mono === true }}
+      >
+        {props.value}
+      </Text>
+    </View>
+  );
+}
+
+export function SettingsDialog(props: SettingsDialogProps) {
+  const section = signal<SettingsSection>("general");
+
+  const activeEnvironmentId = computed(() => props.registry.activeEnvironmentId());
+  const environments = computed(() => props.registry.environments());
+  const activeEnvironment = computed(() => {
+    const id = activeEnvironmentId();
+    if (id === null) return null;
+    return environments().find((entry) => entry.environmentId === id) ?? null;
+  });
+  const activeConnection = computed(() => {
+    const id = activeEnvironmentId();
+    if (id === null) return null;
+    return props.registry.getConnection(id);
+  });
+  const activeStore = computed(() => props.registry.activeStore());
+  const currentTheme = computed(() => props.registry.theme());
+  const providers = computed(() => activeStore()?.providers() ?? []);
+  const projects = computed(() => activeStore()?.projects() ?? []);
+  const threads = computed(() => activeStore()?.threads() ?? []);
+  const descriptor = computed(() => activeStore()?.descriptor() ?? null);
+  const connectionState = computed(() => activeStore()?.connectionState() ?? "disconnected");
+  const connectionStatus = computed(() => connectionMeta(connectionState()));
+  const connectionError = computed(() => activeStore()?.lastError() ?? null);
+
+  // ServerSettings state (shared baseline so General & Providers saves never clobber each other).
+  const settingsBase = signal<ServerSettings>(DEFAULT_SETTINGS);
+  const settingsLoading = signal(false);
+  const settingsError = signal<string | null>(null);
+
+  const defaultRuntimeMode = signal<RuntimeMode>(DEFAULT_SETTINGS.defaultRuntimeMode);
+  const defaultWorkspaceMode = signal<WorkspaceMode>(DEFAULT_SETTINGS.defaultWorkspaceMode);
+  const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
+  const customInstructions = signal("");
+  const generalSaving = signal(false);
+  const generalError = signal<string | null>(null);
+  const generalSuccess = signal<string | null>(null);
+
+  const piBin = signal("");
+  const codexBin = signal("");
+  const agyBin = signal("");
+  const agyGeminiDir = signal("");
+  const pathsSaving = signal(false);
+  const pathsError = signal<string | null>(null);
+  const pathsSuccess = signal<string | null>(null);
+
+  // Providers state.
+  const providersRefreshingAll = signal(false);
+  const refreshingProviderId = signal<string | null>(null);
+  const providersError = signal<string | null>(null);
+  const providersSuccess = signal<string | null>(null);
+
+  // MCP servers state.
+  const mcpServers = signal<McpServerConfig[]>([]);
+  const mcpLoading = signal(false);
+  const mcpError = signal<string | null>(null);
+  const mcpSuccess = signal<string | null>(null);
+  const mcpBusyId = signal<string | null>(null);
+  const mcpCreating = signal(false);
+  const mcpNewKind = signal<McpTransportKind>("stdio");
+  const mcpNewName = signal("");
+  const mcpNewCommand = signal("");
+  const mcpNewArgs = signal("");
+  const mcpNewEnv = signal("");
+  const mcpNewUrl = signal("");
+  const mcpNewHeaders = signal("");
+
+  // Environments & Sessions state.
+  const sessions = signal<AuthorizedSessionInfo[]>([]);
+  const sessionsLoading = signal(false);
+  const sessionsError = signal<string | null>(null);
+  const sessionsSuccess = signal<string | null>(null);
+  const revokingSessionId = signal<string | null>(null);
+
+  const inviteLabel = signal("");
+  const inviteTtl = signal("600");
+  const inviteMaxMode = signal<RuntimeMode>("approval-required");
+  const inviteBusy = signal(false);
+  const inviteError = signal<string | null>(null);
+  const generatedInvite = signal<CreateInviteResponse | null>(null);
+
+  // Scheduled Tasks state.
+  const scheduledTasks = signal<ScheduledTaskRecord[]>([]);
+  const tasksLoading = signal(false);
+  const tasksError = signal<string | null>(null);
+  const tasksSuccess = signal<string | null>(null);
+  const taskBusyId = signal<string | null>(null);
+  const taskRunningId = signal<string | null>(null);
+  const taskCreating = signal(false);
+  const taskNewProjectId = signal<string | null>(null);
+  const taskNewName = signal("");
+  const taskNewScheduleKind = signal<ScheduleKind>("cron");
+  const taskNewScheduleValue = signal("");
+  const taskNewPrompt = signal("");
+
+  let loadGeneration = 0;
+  let lastLoadKey = "";
+
+  const applySettingsToForm = (loaded: ServerSettings) => {
+    settingsBase.set(loaded);
+    defaultRuntimeMode.set(loaded.defaultRuntimeMode);
+    defaultWorkspaceMode.set(loaded.defaultWorkspaceMode);
+    autoTitleEnabled.set(loaded.autoTitleEnabled);
+    customInstructions.set(loaded.customInstructions ?? "");
+    piBin.set(loaded.piBin ?? "");
+    codexBin.set(loaded.codexBin ?? "");
+    agyBin.set(loaded.agyBin ?? "");
+    agyGeminiDir.set(loaded.agyGeminiDir ?? "");
+  };
+
+  const resetFeedback = () => {
+    generalError.set(null);
+    generalSuccess.set(null);
+    pathsError.set(null);
+    pathsSuccess.set(null);
+    providersError.set(null);
+    providersSuccess.set(null);
+    mcpError.set(null);
+    mcpSuccess.set(null);
+    sessionsError.set(null);
+    sessionsSuccess.set(null);
+    inviteError.set(null);
+    tasksError.set(null);
+    tasksSuccess.set(null);
+  };
+
+  const loadSettings = async (envId: EnvironmentId, gen: number) => {
+    settingsLoading.set(true);
+    settingsError.set(null);
+    try {
+      const loaded = await props.registry.getServerSettings(envId);
+      if (gen !== loadGeneration) return;
+      applySettingsToForm(loaded);
+    } catch (error) {
+      if (gen !== loadGeneration) return;
+      settingsError.set(describeError(error));
+    } finally {
+      if (gen === loadGeneration) settingsLoading.set(false);
+    }
+  };
+
+  const loadMcpServers = async (envId: EnvironmentId, gen: number) => {
+    mcpLoading.set(true);
+    mcpError.set(null);
+    try {
+      const items = await props.registry.listMcpServers(envId);
+      if (gen !== loadGeneration) return;
+      mcpServers.set(items);
+    } catch (error) {
+      if (gen !== loadGeneration) return;
+      mcpError.set(describeError(error));
+    } finally {
+      if (gen === loadGeneration) mcpLoading.set(false);
+    }
+  };
+
+  const loadSessions = async (envId: EnvironmentId, gen: number) => {
+    sessionsLoading.set(true);
+    sessionsError.set(null);
+    try {
+      const items = await props.registry.listAuthorizedSessions(envId);
+      if (gen !== loadGeneration) return;
+      sessions.set(items);
+    } catch (error) {
+      if (gen !== loadGeneration) return;
+      sessionsError.set(describeError(error));
+    } finally {
+      if (gen === loadGeneration) sessionsLoading.set(false);
+    }
+  };
+
+  const loadTasks = async (envId: EnvironmentId, gen: number) => {
+    tasksLoading.set(true);
+    tasksError.set(null);
+    try {
+      const items = await props.registry.listScheduledTasks(envId);
+      if (gen !== loadGeneration) return;
+      scheduledTasks.set(items);
+    } catch (error) {
+      if (gen !== loadGeneration) return;
+      tasksError.set(describeError(error));
+    } finally {
+      if (gen === loadGeneration) tasksLoading.set(false);
+    }
+  };
+
+  const loadAll = (envId: EnvironmentId) => {
+    const gen = ++loadGeneration;
+    resetFeedback();
+    void loadSettings(envId, gen);
+    void loadMcpServers(envId, gen);
+    void loadSessions(envId, gen);
+    void loadTasks(envId, gen);
+  };
+
+  effect(() => {
+    const open = props.open;
+    const envId = activeEnvironmentId();
+    if (!open) {
+      lastLoadKey = "";
+      return;
+    }
+    const key = envId ?? "__none__";
+    if (key === lastLoadKey) return;
+    lastLoadKey = key;
+    generatedInvite.set(null);
+    if (envId === null) {
+      loadGeneration += 1;
+      resetFeedback();
+      mcpServers.set([]);
+      sessions.set([]);
+      scheduledTasks.set([]);
+      return;
+    }
+    const defaultProject = props.registry.activeProjectId() ?? projects()[0]?.id ?? null;
+    taskNewProjectId.set(defaultProject);
+    loadAll(envId);
+  });
+
+  // Ensure default project selection tracks available projects once loaded.
+  effect(() => {
+    const list = projects();
+    const current = taskNewProjectId();
+    if (current !== null && list.some((project) => project.id === current)) return;
+    const fallback = props.registry.activeProjectId();
+    if (fallback !== null && list.some((project) => project.id === fallback)) {
+      taskNewProjectId.set(fallback);
+    } else {
+      taskNewProjectId.set(list[0]?.id ?? null);
+    }
+  });
+
+  const projectItems = computed(() =>
+    projects().map((project) => ({ value: project.id, title: project.title })),
+  );
+
+  const selectedProjectLabel = computed(() => {
+    const id = taskNewProjectId();
+    if (id === null) return "Select project";
+    return projects().find((project) => project.id === id)?.title ?? id;
+  });
+
+  const projectTitleFor = (projectId: string): string => {
+    return projects().find((project) => project.id === projectId)?.title ?? projectId;
+  };
+
+  const navBadgeFor = (id: SettingsSection): string | null => {
+    if (activeEnvironmentId() === null) return null;
+    switch (id) {
+      case "providers":
+        return providers().length > 0 ? String(providers().length) : null;
+      case "mcp":
+        return mcpServers().length > 0 ? String(mcpServers().length) : null;
+      case "environments":
+        return sessions().length > 0 ? String(sessions().length) : null;
+      case "scheduler":
+        return scheduledTasks().length > 0 ? String(scheduledTasks().length) : null;
+      case "general":
+      case "diagnostics":
+        return null;
+    }
+  };
+
+  const openPairing = () => {
+    props.onOpenChange(false);
+    props.onOpenPairing?.();
+  };
+
+  // --- Handlers: General & Appearance --------------------------------------
+
+  const selectTheme = (theme: ThemePreference) => {
+    setColorScheme(theme);
+    void props.registry.setTheme(theme);
+  };
+
+  const saveGeneralSettings = async () => {
+    const envId = activeEnvironmentId();
+    if (envId === null || generalSaving()) return;
+    generalSaving.set(true);
+    generalError.set(null);
+    generalSuccess.set(null);
+    try {
+      const base = settingsBase();
+      const payload: ServerSettings = {
+        ...base,
+        defaultRuntimeMode: defaultRuntimeMode(),
+        defaultWorkspaceMode: defaultWorkspaceMode(),
+        autoTitleEnabled: autoTitleEnabled(),
+        customInstructions: normalizeOptionalString(customInstructions()),
+      };
+      const saved = await props.registry.saveServerSettings(envId, payload);
+      settingsBase.set(saved);
+      defaultRuntimeMode.set(saved.defaultRuntimeMode);
+      defaultWorkspaceMode.set(saved.defaultWorkspaceMode);
+      autoTitleEnabled.set(saved.autoTitleEnabled);
+      customInstructions.set(saved.customInstructions ?? "");
+      generalSuccess.set("Server settings saved.");
+    } catch (error) {
+      generalError.set(describeError(error));
+    } finally {
+      generalSaving.set(false);
+    }
+  };
+
+  // --- Handlers: Providers -------------------------------------------------
+
+  const refreshAllProviders = async () => {
+    const envId = activeEnvironmentId();
+    if (envId === null || providersRefreshingAll()) return;
+    providersRefreshingAll.set(true);
+    providersError.set(null);
+    providersSuccess.set(null);
+    try {
+      const list = await props.registry.refreshProviders(envId);
+      providersSuccess.set(`Refreshed ${list.length} ${list.length === 1 ? "provider" : "providers"}.`);
+    } catch (error) {
+      providersError.set(describeError(error));
+    } finally {
+      providersRefreshingAll.set(false);
+    }
+  };
+
+  const refreshSingleProvider = async (provider: ProviderInstanceDescriptor) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || refreshingProviderId() !== null) return;
+    refreshingProviderId.set(provider.instanceId);
+    providersError.set(null);
+    providersSuccess.set(null);
+    try {
+      const updated = await props.registry.refreshProvider(envId, provider.instanceId);
+      const count = updated.models.length;
+      providersSuccess.set(
+        `Refreshed ${updated.displayName}: ${count} ${count === 1 ? "model" : "models"}.`,
+      );
+    } catch (error) {
+      providersError.set(describeError(error));
+    } finally {
+      refreshingProviderId.set(null);
+    }
+  };
+
+  const saveProviderPaths = async () => {
+    const envId = activeEnvironmentId();
+    if (envId === null || pathsSaving()) return;
+    pathsSaving.set(true);
+    pathsError.set(null);
+    pathsSuccess.set(null);
+    try {
+      const base = settingsBase();
+      const payload: ServerSettings = {
+        ...base,
+        piBin: normalizeOptionalString(piBin()),
+        codexBin: normalizeOptionalString(codexBin()),
+        agyBin: normalizeOptionalString(agyBin()),
+        agyGeminiDir: normalizeOptionalString(agyGeminiDir()),
+      };
+      const saved = await props.registry.saveServerSettings(envId, payload);
+      settingsBase.set(saved);
+      piBin.set(saved.piBin ?? "");
+      codexBin.set(saved.codexBin ?? "");
+      agyBin.set(saved.agyBin ?? "");
+      agyGeminiDir.set(saved.agyGeminiDir ?? "");
+      pathsSuccess.set("Provider paths saved.");
+    } catch (error) {
+      pathsError.set(describeError(error));
+    } finally {
+      pathsSaving.set(false);
+    }
+  };
+
+  // --- Handlers: MCP Servers -----------------------------------------------
+
+  const toggleMcpServer = async (server: McpServerConfig, enabled: boolean) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || mcpBusyId() !== null) return;
+    mcpBusyId.set(server.id);
+    mcpError.set(null);
+    mcpSuccess.set(null);
+    try {
+      const updated = await props.registry.updateMcpServer(envId, server.id, { enabled });
+      mcpServers.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+      mcpSuccess.set(`${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`);
+    } catch (error) {
+      mcpError.set(describeError(error));
+    } finally {
+      mcpBusyId.set(null);
+    }
+  };
+
+  const removeMcpServer = async (server: McpServerConfig) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || mcpBusyId() !== null) return;
+    mcpBusyId.set(server.id);
+    mcpError.set(null);
+    mcpSuccess.set(null);
+    try {
+      await props.registry.deleteMcpServer(envId, server.id);
+      mcpServers.update((list) => list.filter((item) => item.id !== server.id));
+      mcpSuccess.set(`Deleted ${server.name}.`);
+    } catch (error) {
+      mcpError.set(describeError(error));
+    } finally {
+      mcpBusyId.set(null);
+    }
+  };
+
+  const addMcpServer = async () => {
+    const envId = activeEnvironmentId();
+    if (envId === null || mcpCreating()) return;
+    const name = mcpNewName().trim();
+    if (name === "") {
+      mcpError.set("Server name is required.");
+      return;
+    }
+
+    let transport: McpTransport;
+    if (mcpNewKind() === "stdio") {
+      const command = mcpNewCommand().trim();
+      if (command === "") {
+        mcpError.set("Command is required for stdio MCP servers.");
+        return;
+      }
+      const parsedEnv = parseDelimitedLines(mcpNewEnv(), "=", "environment variable", "KEY=VAL");
+      if (!parsedEnv.ok) {
+        mcpError.set(parsedEnv.error);
+        return;
+      }
+      const argsRaw = mcpNewArgs().trim();
+      const args = argsRaw === "" ? [] : argsRaw.split(/\s+/);
+      transport = { type: "stdio", command, args, env: parsedEnv.value };
+    } else {
+      const url = mcpNewUrl().trim();
+      if (url === "") {
+        mcpError.set("URL is required for HTTP MCP servers.");
+        return;
+      }
+      const parsedHeaders = parseDelimitedLines(mcpNewHeaders(), ":", "header", "Header: Value");
+      if (!parsedHeaders.ok) {
+        mcpError.set(parsedHeaders.error);
+        return;
+      }
+      transport = { type: "http", url, headers: parsedHeaders.value };
+    }
+
+    mcpCreating.set(true);
+    mcpError.set(null);
+    mcpSuccess.set(null);
+    try {
+      const created = await props.registry.createMcpServer(envId, {
+        name,
+        transport,
+        enabled: true,
+      });
+      mcpServers.update((list) => [...list, created]);
+      mcpNewName.set("");
+      mcpNewCommand.set("");
+      mcpNewArgs.set("");
+      mcpNewEnv.set("");
+      mcpNewUrl.set("");
+      mcpNewHeaders.set("");
+      mcpSuccess.set(`Added ${created.name}.`);
+    } catch (error) {
+      mcpError.set(describeError(error));
+    } finally {
+      mcpCreating.set(false);
+    }
+  };
+
+  // --- Handlers: Environments & Sessions -----------------------------------
+
+  const generateInvite = async () => {
+    const envId = activeEnvironmentId();
+    if (envId === null || inviteBusy()) return;
+    const ttlNumber = Number(inviteTtl().trim());
+    if (!Number.isInteger(ttlNumber) || ttlNumber <= 0) {
+      inviteError.set("TTL seconds must be a positive integer.");
+      return;
+    }
+    const label = inviteLabel().trim();
+    inviteBusy.set(true);
+    inviteError.set(null);
+    try {
+      const invite = await props.registry.createPairingInvite(envId, {
+        ...(label !== "" ? { label } : {}),
+        ttlSecs: ttlNumber,
+        maxRuntimeMode: inviteMaxMode(),
+      });
+      generatedInvite.set(invite);
+      inviteLabel.set("");
+    } catch (error) {
+      inviteError.set(describeError(error));
+    } finally {
+      inviteBusy.set(false);
+    }
+  };
+
+  const revokeSession = async (session: AuthorizedSessionInfo) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || revokingSessionId() !== null) return;
+    revokingSessionId.set(session.sessionId);
+    sessionsError.set(null);
+    sessionsSuccess.set(null);
+    try {
+      await props.registry.revokeAuthorizedSession(envId, session.sessionId);
+      const revokedAt = new Date().toISOString();
+      sessions.update((list) =>
+        list.map((entry) =>
+          entry.sessionId === session.sessionId ? { ...entry, revokedAt } : entry,
+        ),
+      );
+      sessionsSuccess.set(`Revoked session "${session.label}".`);
+    } catch (error) {
+      sessionsError.set(describeError(error));
+    } finally {
+      revokingSessionId.set(null);
+    }
+  };
+
+  // --- Handlers: Scheduled Tasks -------------------------------------------
+
+  const toggleScheduledTask = async (task: ScheduledTaskRecord, enabled: boolean) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || taskBusyId() !== null) return;
+    taskBusyId.set(task.id);
+    tasksError.set(null);
+    tasksSuccess.set(null);
+    try {
+      const updated = await props.registry.updateScheduledTask(envId, task.id, { enabled });
+      scheduledTasks.update((list) =>
+        list.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      tasksSuccess.set(`${updated.name} ${updated.enabled ? "enabled" : "paused"}.`);
+    } catch (error) {
+      tasksError.set(describeError(error));
+    } finally {
+      taskBusyId.set(null);
+    }
+  };
+
+  const runTaskNow = async (task: ScheduledTaskRecord) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || taskRunningId() !== null) return;
+    taskRunningId.set(task.id);
+    tasksError.set(null);
+    tasksSuccess.set(null);
+    try {
+      const response = await props.registry.runScheduledTaskNow(envId, task.id);
+      scheduledTasks.update((list) =>
+        list.map((item) => (item.id === response.task.id ? response.task : item)),
+      );
+      tasksSuccess.set(
+        `Started "${task.name}" (thread ${response.threadId.slice(0, 8)}).`,
+      );
+    } catch (error) {
+      tasksError.set(describeError(error));
+    } finally {
+      taskRunningId.set(null);
+    }
+  };
+
+  const removeScheduledTask = async (task: ScheduledTaskRecord) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || taskBusyId() !== null) return;
+    taskBusyId.set(task.id);
+    tasksError.set(null);
+    tasksSuccess.set(null);
+    try {
+      await props.registry.deleteScheduledTask(envId, task.id);
+      scheduledTasks.update((list) => list.filter((item) => item.id !== task.id));
+      tasksSuccess.set(`Deleted "${task.name}".`);
+    } catch (error) {
+      tasksError.set(describeError(error));
+    } finally {
+      taskBusyId.set(null);
+    }
+  };
+
+  const createTask = async () => {
+    const envId = activeEnvironmentId();
+    if (envId === null || taskCreating()) return;
+    const prompt = taskNewPrompt().trim();
+    if (prompt === "") {
+      tasksError.set("Prompt is required for a scheduled task.");
+      return;
+    }
+    const scheduleValue = taskNewScheduleValue().trim();
+    if (scheduleValue === "") {
+      tasksError.set(
+        taskNewScheduleKind() === "cron"
+          ? "Cron expression is required (e.g. 0 9 * * *)."
+          : "One-shot ISO timestamp is required (e.g. 2026-12-24T09:00:00Z).",
+      );
+      return;
+    }
+    const name = taskNewName().trim();
+    const projectId = taskNewProjectId();
+    taskCreating.set(true);
+    tasksError.set(null);
+    tasksSuccess.set(null);
+    try {
+      const created = await props.registry.createScheduledTask(envId, {
+        ...(name !== "" ? { name } : {}),
+        ...(projectId !== null ? { projectId } : {}),
+        prompt,
+        cronExpression: taskNewScheduleKind() === "cron" ? scheduleValue : null,
+        runAt: taskNewScheduleKind() === "one-shot" ? scheduleValue : null,
+        enabled: true,
+      });
+      scheduledTasks.update((list) => [...list, created]);
+      taskNewName.set("");
+      taskNewScheduleValue.set("");
+      taskNewPrompt.set("");
+      tasksSuccess.set(`Created "${created.name}".`);
+    } catch (error) {
+      tasksError.set(describeError(error));
+    } finally {
+      taskCreating.set(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open={props.open}
+      animation="fade"
+      role="dialog"
+      accessibilityLabel="Settings"
+      testID="settings-dialog"
+      onOpenChange={({ open }) => props.onOpenChange(open)}
+      backdropClass="bg-black/45"
+      class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+    >
+      <View style={{ height: 620 }}>
+        {/* Header */}
+        <View class="flex-row items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">
+          <View class="flex-1 min-w-0 gap-0.5">
+            <View class="flex-row items-center gap-2">
+              <Text class="text-base font-semibold text-foreground">Settings</Text>
+              <If when={activeEnvironment() !== null}>
+                <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
+              </If>
+            </View>
+            <Text class="text-xs text-muted-foreground truncate">
+              {activeEnvironment() !== null
+                ? `${activeEnvironment()?.displayName ?? ""} · ${formatHostPort(activeEnvironment()!)}`
+                : "No active server connected"}
+            </Text>
+          </View>
+          <UiButton
+            variant="ghost"
+            size="sm"
+            label="Close"
+            accessibilityLabel="Close settings dialog"
+            onPress={() => props.onOpenChange(false)}
+            testID="settings-close"
+          />
+        </View>
+
+        {/* Body: left rail + scrollable content pane */}
+        <View class="flex-row flex-1 min-h-0">
+          <View
+            class="shrink-0 border-r border-border bg-muted/30 p-2.5 gap-2"
+            style={{ width: 212 }}
+          >
+            <Text class="px-2 pt-1 text-xs font-medium text-muted-foreground">Configuration</Text>
+            <Tabs
+              orientation="vertical"
+              class="gap-1"
+              accessibilityLabel="Settings sections"
+            >
+              <Each of={SECTION_NAV} key={(item) => item.id}>
+                {(item) => (
+                  <Tab
+                    selected={section() === item().id}
+                    onPress={() => section.set(item().id)}
+                    testID={`settings-nav-${item().id}`}
+                    class="w-full rounded-md px-2.5 py-2 text-left transition hover:bg-accent/70"
+                    classList={{
+                      "bg-background border border-border/80 shadow-sm":
+                        section() === item().id,
+                      "border border-transparent": section() !== item().id,
+                    }}
+                  >
+                    <View class="gap-0.5">
+                      <View class="flex-row items-center justify-between gap-1.5">
+                        <Text
+                          class="text-xs font-medium truncate"
+                          classList={{
+                            "text-foreground": section() === item().id,
+                            "text-muted-foreground": section() !== item().id,
+                          }}
+                        >
+                          {item().label}
+                        </Text>
+                        <If when={navBadgeFor(item().id)}>
+                          {(count) => (
+                            <Text class="rounded-full bg-muted px-1.5 py-0.5 text-xs font-mono leading-none text-muted-foreground">
+                              {count()}
+                            </Text>
+                          )}
+                        </If>
+                      </View>
+                      <Text class="text-xs text-muted-foreground truncate">
+                        {item().description}
+                      </Text>
+                    </View>
+                  </Tab>
+                )}
+              </Each>
+            </Tabs>
+          </View>
+
+          <Scroll class="flex-1 min-w-0 min-h-0" contentClass="gap-4 p-5">
+            {/* 1. General & Appearance */}
+            <If when={section() === "general"}>
+              <View class="gap-4">
+                <SettingsSectionHeading
+                  title="General & Appearance"
+                  description="Choose your local interface theme and default orchestration behavior for the active server."
+                />
+
+                <SettingsCard
+                  title="Appearance"
+                  description="Follow your operating system setting or lock the app to dark or light mode."
+                >
+                  <View class="flex-row items-center gap-2">
+                    <Each of={THEME_OPTIONS} key={(option) => option.value}>
+                      {(option) => (
+                        <UiButton
+                          size="sm"
+                          variant={currentTheme() === option().value ? "primary" : "secondary"}
+                          selected={currentTheme() === option().value}
+                          label={option().label}
+                          onPress={() => selectTheme(option().value)}
+                          testID={`settings-theme-${option().value}`}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </SettingsCard>
+
+                <If
+                  when={activeEnvironmentId() !== null}
+                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                >
+                  <UiErrorBanner
+                    message={settingsError()}
+                    actionLabel="Retry"
+                    onAction={() => {
+                      const envId = activeEnvironmentId();
+                      if (envId !== null) void loadSettings(envId, ++loadGeneration);
+                    }}
+                  />
+
+                  <SettingsCard
+                    title="Server Defaults"
+                    description={
+                      settingsLoading()
+                        ? "Loading defaults from the active server…"
+                        : "Applied to newly created threads on this server."
+                    }
+                  >
+                    <View class="gap-3">
+                      <View class="flex-row flex-wrap items-start gap-4">
+                        <View class="flex-1 min-w-0 gap-1">
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            Default runtime mode
+                          </Text>
+                          <Select
+                            items={RUNTIME_MODE_ITEMS}
+                            value={defaultRuntimeMode()}
+                            onChange={({ value }) => {
+                              if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
+                                defaultRuntimeMode.set(value as RuntimeMode);
+                              }
+                            }}
+                            accessibilityLabel="Default runtime mode"
+                            testID="settings-default-runtime-mode"
+                            trigger={
+                              <SelectTrigger
+                                label={runtimeModeLabel(defaultRuntimeMode())}
+                                minWidth={180}
+                                maxWidth={260}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                          <Text class="text-xs text-muted-foreground">
+                            {runtimeModeDescription(defaultRuntimeMode())}
+                          </Text>
+                        </View>
+
+                        <View class="flex-1 min-w-0 gap-1">
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            Default workspace mode
+                          </Text>
+                          <Select
+                            items={WORKSPACE_MODE_ITEMS}
+                            value={defaultWorkspaceMode()}
+                            onChange={({ value }) => {
+                              if (
+                                value !== null &&
+                                WORKSPACE_MODES.includes(value as WorkspaceMode)
+                              ) {
+                                defaultWorkspaceMode.set(value as WorkspaceMode);
+                              }
+                            }}
+                            accessibilityLabel="Default workspace mode"
+                            testID="settings-default-workspace-mode"
+                            trigger={
+                              <SelectTrigger
+                                label={workspaceModeLabel(defaultWorkspaceMode())}
+                                minWidth={180}
+                                maxWidth={260}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                          <Text class="text-xs text-muted-foreground">
+                            Choose whether threads share the checkout or create a worktree.
+                          </Text>
+                        </View>
+                      </View>
+
+                      <View class="border-t border-border/60 pt-3">
+                        <UiToggle
+                          checked={autoTitleEnabled()}
+                          onChange={autoTitleEnabled.set}
+                          label="Automatically generate thread titles"
+                          accessibilityLabel="Auto title enabled"
+                        />
+                      </View>
+
+                      <SettingsField
+                        label="Custom instructions"
+                        value={customInstructions()}
+                        onChange={customInstructions.set}
+                        placeholder="Optional instructions prepended to agent sessions on this server…"
+                        multiline
+                        minHeight={96}
+                        testID="settings-custom-instructions"
+                      />
+
+                      <UiErrorBanner message={generalError()} />
+                      <UiErrorBanner message={generalSuccess()} tone="success" />
+
+                      <View class="flex-row items-center gap-2 pt-1">
+                        <UiButton
+                          variant="primary"
+                          size="sm"
+                          label={generalSaving() ? "Saving…" : "Save settings"}
+                          busy={generalSaving()}
+                          disabled={generalSaving() || settingsLoading()}
+                          onPress={() => void saveGeneralSettings()}
+                          testID="settings-save-general"
+                        />
+                      </View>
+                    </View>
+                  </SettingsCard>
+                </If>
+              </View>
+            </If>
+
+            {/* 2. Providers */}
+            <If when={section() === "providers"}>
+              <View class="gap-4">
+                <SettingsSectionHeading
+                  title="Providers"
+                  description="Inspect registered agent drivers, refresh discovered models, and configure binary paths."
+                  actionLabel={providersRefreshingAll() ? "Refreshing…" : "Refresh all"}
+                  actionBusy={providersRefreshingAll()}
+                  actionDisabled={providersRefreshingAll() || activeEnvironmentId() === null}
+                  onAction={() => void refreshAllProviders()}
+                  actionTestID="settings-providers-refresh-all"
+                />
+
+                <If
+                  when={activeEnvironmentId() !== null}
+                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                >
+                  <UiErrorBanner message={providersError()} />
+                  <UiErrorBanner message={providersSuccess()} tone="success" />
+
+                  <SettingsCard
+                    title={`Registered Providers (${providers().length})`}
+                    description="Pi, Codex, and Antigravity instances reported by the active server."
+                  >
+                    <If
+                      when={providers().length > 0}
+                      else={
+                        <Text class="text-xs text-muted-foreground">
+                          No providers reported yet. Try refreshing the provider list.
+                        </Text>
+                      }
+                    >
+                      <View class="gap-2">
+                        <Each of={providers()} key={(provider) => provider.instanceId}>
+                          {(provider) => (
+                            <View class="flex-row items-center justify-between gap-3 rounded-md border border-border/70 bg-card p-3">
+                              <View class="flex-1 min-w-0 gap-1">
+                                <View class="flex-row flex-wrap items-center gap-1.5">
+                                  <Text class="text-sm font-medium text-foreground truncate">
+                                    {provider().displayName}
+                                  </Text>
+                                  <UiBadge label={provider().driver} tone="neutral" mono />
+                                  <UiBadge
+                                    label={providerStatusMeta(provider().status).label}
+                                    tone={providerStatusMeta(provider().status).tone}
+                                  />
+                                  <If when={!provider().enabled}>
+                                    <UiBadge label="Disabled" tone="neutral" />
+                                  </If>
+                                </View>
+                                <View class="flex-row flex-wrap items-center gap-2">
+                                  <Text class="text-xs text-muted-foreground font-mono">
+                                    {`${provider().models.length} ${provider().models.length === 1 ? "model" : "models"}`}
+                                  </Text>
+                                  <Text class="text-xs text-muted-foreground font-mono">
+                                    {provider().instanceId}
+                                  </Text>
+                                </View>
+                                <If when={providerStatusDetail(provider().status)}>
+                                  {(detail) => (
+                                    <Text class="text-xs text-amber-700 dark:text-amber-300 select-text">
+                                      {detail()}
+                                    </Text>
+                                  )}
+                                </If>
+                              </View>
+                              <UiButton
+                                size="xs"
+                                variant="secondary"
+                                label={
+                                  refreshingProviderId() === provider().instanceId
+                                    ? "Refreshing…"
+                                    : "Refresh models"
+                                }
+                                busy={refreshingProviderId() === provider().instanceId}
+                                disabled={refreshingProviderId() !== null}
+                                onPress={() => void refreshSingleProvider(provider())}
+                                testID={`settings-provider-refresh-${provider().instanceId}`}
+                              />
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </SettingsCard>
+
+                  <SettingsCard
+                    title="Binary & Profile Paths"
+                    description="Leave blank to let mmq-server auto-detect executables and profile directories."
+                  >
+                    <View class="gap-3">
+                      <View class="flex-row flex-wrap items-start gap-3">
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label="Pi binary path"
+                            value={piBin()}
+                            onChange={piBin.set}
+                            placeholder="pi (auto-detected)"
+                            mono
+                            testID="settings-path-pi"
+                          />
+                        </View>
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label="Codex binary path"
+                            value={codexBin()}
+                            onChange={codexBin.set}
+                            placeholder="codex (auto-detected)"
+                            mono
+                            testID="settings-path-codex"
+                          />
+                        </View>
+                      </View>
+
+                      <View class="flex-row flex-wrap items-start gap-3">
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label="Antigravity binary path"
+                            value={agyBin()}
+                            onChange={agyBin.set}
+                            placeholder="agy (auto-detected)"
+                            mono
+                            testID="settings-path-agy"
+                          />
+                        </View>
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label="Antigravity Gemini dir"
+                            value={agyGeminiDir()}
+                            onChange={agyGeminiDir.set}
+                            placeholder="~/.gemini"
+                            mono
+                            testID="settings-path-agy-gemini"
+                          />
+                        </View>
+                      </View>
+
+                      <UiErrorBanner message={pathsError()} />
+                      <UiErrorBanner message={pathsSuccess()} tone="success" />
+
+                      <View class="flex-row items-center gap-2 pt-1">
+                        <UiButton
+                          variant="primary"
+                          size="sm"
+                          label={pathsSaving() ? "Saving…" : "Save paths"}
+                          busy={pathsSaving()}
+                          disabled={pathsSaving() || settingsLoading()}
+                          onPress={() => void saveProviderPaths()}
+                          testID="settings-save-paths"
+                        />
+                      </View>
+                    </View>
+                  </SettingsCard>
+                </If>
+              </View>
+            </If>
+
+            {/* 3. MCP Servers */}
+            <If when={section() === "mcp"}>
+              <View class="gap-4">
+                <SettingsSectionHeading
+                  title="MCP Servers"
+                  description="Manage Model Context Protocol tool servers exposed to agent sessions."
+                  actionLabel={mcpLoading() ? "Loading…" : "Refresh"}
+                  actionBusy={mcpLoading()}
+                  actionDisabled={mcpLoading() || activeEnvironmentId() === null}
+                  onAction={() => {
+                    const envId = activeEnvironmentId();
+                    if (envId !== null) void loadMcpServers(envId, loadGeneration);
+                  }}
+                  actionTestID="settings-mcp-refresh"
+                />
+
+                <If
+                  when={activeEnvironmentId() !== null}
+                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                >
+                  <UiErrorBanner message={mcpError()} />
+                  <UiErrorBanner message={mcpSuccess()} tone="success" />
+
+                  <SettingsCard
+                    title={`Configured Servers (${mcpServers().length})`}
+                    description="Toggle servers on or off without removing their configuration."
+                  >
+                    <If
+                      when={mcpServers().length > 0}
+                      else={
+                        <Text class="text-xs text-muted-foreground">
+                          {mcpLoading()
+                            ? "Loading MCP servers…"
+                            : "No MCP servers configured yet. Add a stdio or HTTP server below."}
+                        </Text>
+                      }
+                    >
+                      <View class="gap-2">
+                        <Each of={mcpServers()} key={(server) => server.id}>
+                          {(server) => (
+                            <View class="flex-row items-center justify-between gap-3 rounded-md border border-border/70 bg-card p-3">
+                              <View class="flex-1 min-w-0 gap-1">
+                                <View class="flex-row flex-wrap items-center gap-1.5">
+                                  <Text class="text-sm font-medium text-foreground truncate">
+                                    {server().name}
+                                  </Text>
+                                  <UiBadge
+                                    label={server().transport.type}
+                                    tone={server().transport.type === "http" ? "info" : "neutral"}
+                                    mono
+                                  />
+                                  <If when={formatMcpTransportMeta(server().transport)}>
+                                    {(meta) => (
+                                      <Text class="text-xs text-muted-foreground">{meta()}</Text>
+                                    )}
+                                  </If>
+                                </View>
+                                <Text class="text-xs font-mono text-muted-foreground truncate select-text">
+                                  {formatMcpTransportSummary(server().transport)}
+                                </Text>
+                              </View>
+                              <View class="flex-row items-center gap-3 shrink-0">
+                                <UiToggle
+                                  checked={server().enabled}
+                                  onChange={(checked) => void toggleMcpServer(server(), checked)}
+                                  label={server().enabled ? "Enabled" : "Disabled"}
+                                  accessibilityLabel={`Toggle ${server().name}`}
+                                />
+                                <UiButton
+                                  size="xs"
+                                  variant="danger"
+                                  label={mcpBusyId() === server().id ? "Deleting…" : "Delete"}
+                                  busy={mcpBusyId() === server().id}
+                                  disabled={mcpBusyId() !== null}
+                                  onPress={() => void removeMcpServer(server())}
+                                  testID={`settings-mcp-delete-${server().id}`}
+                                />
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </SettingsCard>
+
+                  <SettingsCard
+                    title="Add MCP server"
+                    description="Configure a local stdio process or a remote HTTP endpoint."
+                  >
+                    <View class="gap-3">
+                      <View class="flex-row flex-wrap items-end gap-3">
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label="Server name"
+                            value={mcpNewName()}
+                            onChange={mcpNewName.set}
+                            placeholder="e.g. filesystem"
+                            testID="settings-mcp-new-name"
+                          />
+                        </View>
+                        <View class="gap-1">
+                          <Text class="text-xs font-medium text-muted-foreground">Transport</Text>
+                          <Select
+                            items={MCP_TRANSPORT_ITEMS}
+                            value={mcpNewKind()}
+                            onChange={({ value }) => {
+                              if (value === "stdio" || value === "http") {
+                                mcpNewKind.set(value);
+                              }
+                            }}
+                            accessibilityLabel="MCP server transport"
+                            testID="settings-mcp-new-transport"
+                            trigger={
+                              <SelectTrigger
+                                label={mcpNewKind()}
+                                minWidth={104}
+                                maxWidth={140}
+                                mono
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                        </View>
+                      </View>
+
+                      <If when={mcpNewKind() === "stdio"}>
+                        <View class="gap-2.5">
+                          <View class="flex-row flex-wrap items-start gap-3">
+                            <View class="flex-1 min-w-0">
+                              <SettingsField
+                                label="Command"
+                                value={mcpNewCommand()}
+                                onChange={mcpNewCommand.set}
+                                placeholder="npx"
+                                mono
+                                testID="settings-mcp-new-command"
+                              />
+                            </View>
+                            <View class="flex-1 min-w-0">
+                              <SettingsField
+                                label="Arguments (space-separated)"
+                                value={mcpNewArgs()}
+                                onChange={mcpNewArgs.set}
+                                placeholder="-y @modelcontextprotocol/server-filesystem ."
+                                mono
+                                testID="settings-mcp-new-args"
+                              />
+                            </View>
+                          </View>
+                          <SettingsField
+                            label="Environment variables (optional, KEY=VAL per line)"
+                            value={mcpNewEnv()}
+                            onChange={mcpNewEnv.set}
+                            placeholder={"API_KEY=...\nLOG_LEVEL=info"}
+                            multiline
+                            minHeight={64}
+                            mono
+                            testID="settings-mcp-new-env"
+                          />
+                        </View>
+                      </If>
+
+                      <If when={mcpNewKind() === "http"}>
+                        <View class="gap-2.5">
+                          <SettingsField
+                            label="Server URL"
+                            value={mcpNewUrl()}
+                            onChange={mcpNewUrl.set}
+                            placeholder="http://127.0.0.1:8080/mcp"
+                            mono
+                            testID="settings-mcp-new-url"
+                          />
+                          <SettingsField
+                            label="Headers (optional, Header: Value per line)"
+                            value={mcpNewHeaders()}
+                            onChange={mcpNewHeaders.set}
+                            placeholder="Authorization: Bearer ..."
+                            multiline
+                            minHeight={64}
+                            mono
+                            testID="settings-mcp-new-headers"
+                          />
+                        </View>
+                      </If>
+
+                      <View class="flex-row items-center gap-2 pt-1">
+                        <UiButton
+                          variant="primary"
+                          size="sm"
+                          label={mcpCreating() ? "Adding…" : "Add MCP server"}
+                          busy={mcpCreating()}
+                          disabled={mcpCreating()}
+                          onPress={() => void addMcpServer()}
+                          testID="settings-mcp-add"
+                        />
+                      </View>
+                    </View>
+                  </SettingsCard>
+                </If>
+              </View>
+            </If>
+
+            {/* 4. Environments & Sessions */}
+            <If when={section() === "environments"}>
+              <View class="gap-4">
+                <SettingsSectionHeading
+                  title="Environments & Sessions"
+                  description="Generate one-time pairing invites, review authorized device sessions, and pair other machines."
+                  actionLabel={props.onOpenPairing ? "Pair another machine" : undefined}
+                  onAction={props.onOpenPairing ? openPairing : undefined}
+                  actionTestID="settings-open-pairing"
+                />
+
+                <If
+                  when={activeEnvironmentId() !== null}
+                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                >
+                  <SettingsCard
+                    title="Generate Pairing Invite"
+                    description="Create a single-use code for another device or peer to connect to this server."
+                  >
+                    <View class="gap-3">
+                      <View class="flex-row flex-wrap items-start gap-3">
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label="Label (optional)"
+                            value={inviteLabel()}
+                            onChange={inviteLabel.set}
+                            placeholder="e.g. Laptop"
+                            testID="settings-invite-label"
+                          />
+                        </View>
+                        <View style={{ width: 120 }}>
+                          <SettingsField
+                            label="TTL (seconds)"
+                            value={inviteTtl()}
+                            onChange={inviteTtl.set}
+                            placeholder="600"
+                            mono
+                            testID="settings-invite-ttl"
+                          />
+                        </View>
+                      </View>
+
+                      <View class="flex-row flex-wrap items-end justify-between gap-3">
+                        <View class="gap-1">
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            Max runtime mode
+                          </Text>
+                          <Select
+                            items={RUNTIME_MODE_ITEMS}
+                            value={inviteMaxMode()}
+                            onChange={({ value }) => {
+                              if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
+                                inviteMaxMode.set(value as RuntimeMode);
+                              }
+                            }}
+                            accessibilityLabel="Invite max runtime mode"
+                            testID="settings-invite-max-mode"
+                            trigger={
+                              <SelectTrigger
+                                label={runtimeModeLabel(inviteMaxMode())}
+                                minWidth={172}
+                                maxWidth={230}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                        </View>
+                        <UiButton
+                          variant="primary"
+                          size="sm"
+                          label={inviteBusy() ? "Generating…" : "Generate invite"}
+                          busy={inviteBusy()}
+                          disabled={inviteBusy()}
+                          onPress={() => void generateInvite()}
+                          testID="settings-invite-generate"
+                        />
+                      </View>
+
+                      <UiErrorBanner message={inviteError()} />
+
+                      <If when={generatedInvite()}>
+                        {(invite) => (
+                          <View
+                            testID="settings-invite-result"
+                            class="gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3.5"
+                          >
+                            <View class="flex-row items-center justify-between gap-2">
+                              <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                                One-time pairing invite code
+                              </Text>
+                              <UiBadge
+                                label={runtimeModeLabel(invite().maxRuntimeMode)}
+                                tone="success"
+                              />
+                            </View>
+                            <Text class="rounded-md border border-emerald-500/25 bg-background px-3 py-2 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
+                              {invite().code}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground select-text">
+                              {`Expires: ${formatTimestamp(invite().expiresAt)}${
+                                invite().label ? ` · Label: ${invite().label}` : ""
+                              }`}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
+                    </View>
+                  </SettingsCard>
+
+                  <SettingsCard
+                    title={`Authorized Sessions (${sessions().length})`}
+                    description="Active and revoked client sessions authorized on this server."
+                    trailing={
+                      <UiButton
+                        size="xs"
+                        variant="secondary"
+                        label={sessionsLoading() ? "Refreshing…" : "Refresh"}
+                        busy={sessionsLoading()}
+                        disabled={sessionsLoading()}
+                        onPress={() => {
+                          const envId = activeEnvironmentId();
+                          if (envId !== null) void loadSessions(envId, loadGeneration);
+                        }}
+                        testID="settings-sessions-refresh"
+                      />
+                    }
+                  >
+                    <UiErrorBanner message={sessionsError()} />
+                    <UiErrorBanner message={sessionsSuccess()} tone="success" />
+
+                    <If
+                      when={sessions().length > 0}
+                      else={
+                        <Text class="text-xs text-muted-foreground">
+                          {sessionsLoading()
+                            ? "Loading authorized sessions…"
+                            : "No authorized sessions returned by this server."}
+                        </Text>
+                      }
+                    >
+                      <View class="gap-2">
+                        <Each of={sessions()} key={(entry) => entry.sessionId}>
+                          {(entry) => (
+                            <View class="flex-row items-center justify-between gap-3 rounded-md border border-border/70 bg-card p-3">
+                              <View class="flex-1 min-w-0 gap-1">
+                                <View class="flex-row flex-wrap items-center gap-1.5">
+                                  <Text class="text-sm font-medium text-foreground truncate">
+                                    {entry().label}
+                                  </Text>
+                                  <UiBadge
+                                    label={entry().revokedAt !== null ? "Revoked" : "Active"}
+                                    tone={entry().revokedAt !== null ? "neutral" : "success"}
+                                  />
+                                  <If when={activeEnvironment()?.sessionId === entry().sessionId}>
+                                    <UiBadge label="This device" tone="accent" />
+                                  </If>
+                                </View>
+                                <Text class="text-xs text-muted-foreground">
+                                  {`Max permission: ${runtimeModeLabel(entry().maxRuntimeMode)}`}
+                                </Text>
+                                <Text class="text-xs text-muted-foreground">
+                                  {`Created: ${formatTimestamp(entry().createdAt)} · Last seen: ${
+                                    entry().lastSeenAt !== null
+                                      ? formatTimestamp(entry().lastSeenAt)
+                                      : "Never"
+                                  }`}
+                                </Text>
+                                <If when={entry().scopes.length > 0}>
+                                  <Text class="text-xs font-mono text-muted-foreground truncate">
+                                    {entry().scopes.join(", ")}
+                                  </Text>
+                                </If>
+                              </View>
+                              <UiButton
+                                size="xs"
+                                variant="danger"
+                                label={
+                                  revokingSessionId() === entry().sessionId ? "Revoking…" : "Revoke"
+                                }
+                                busy={revokingSessionId() === entry().sessionId}
+                                disabled={
+                                  revokingSessionId() !== null || entry().revokedAt !== null
+                                }
+                                onPress={() => void revokeSession(entry())}
+                                testID={`settings-session-revoke-${entry().sessionId}`}
+                              />
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </SettingsCard>
+                </If>
+              </View>
+            </If>
+
+            {/* 5. Scheduled Tasks */}
+            <If when={section() === "scheduler"}>
+              <View class="gap-4">
+                <SettingsSectionHeading
+                  title="Scheduled Tasks"
+                  description="Automate recurring cron prompts or one-shot runs on the active server."
+                  actionLabel={tasksLoading() ? "Loading…" : "Refresh"}
+                  actionBusy={tasksLoading()}
+                  actionDisabled={tasksLoading() || activeEnvironmentId() === null}
+                  onAction={() => {
+                    const envId = activeEnvironmentId();
+                    if (envId !== null) void loadTasks(envId, loadGeneration);
+                  }}
+                  actionTestID="settings-tasks-refresh"
+                />
+
+                <If
+                  when={activeEnvironmentId() !== null}
+                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                >
+                  <UiErrorBanner message={tasksError()} />
+                  <UiErrorBanner message={tasksSuccess()} tone="success" />
+
+                  <SettingsCard
+                    title={`Tasks (${scheduledTasks().length})`}
+                    description="Enable, trigger immediately, or delete scheduled prompts."
+                  >
+                    <If
+                      when={scheduledTasks().length > 0}
+                      else={
+                        <Text class="text-xs text-muted-foreground">
+                          {tasksLoading()
+                            ? "Loading scheduled tasks…"
+                            : "No scheduled tasks yet. Create one below."}
+                        </Text>
+                      }
+                    >
+                      <View class="gap-2">
+                        <Each of={scheduledTasks()} key={(task) => task.id}>
+                          {(task) => (
+                            <View class="gap-2 rounded-md border border-border/70 bg-card p-3">
+                              <View class="flex-row items-start justify-between gap-3">
+                                <View class="flex-1 min-w-0 gap-1">
+                                  <View class="flex-row flex-wrap items-center gap-1.5">
+                                    <Text class="text-sm font-medium text-foreground truncate">
+                                      {task().name}
+                                    </Text>
+                                    <UiBadge
+                                      label={projectTitleFor(task().projectId)}
+                                      tone="neutral"
+                                    />
+                                    <If when={task().cronExpression}>
+                                      {(cron) => (
+                                        <UiBadge label={cron()} tone="info" mono />
+                                      )}
+                                    </If>
+                                    <If when={!task().cronExpression}>
+                                      <If when={task().runAt}>
+                                        {(runAt) => (
+                                          <UiBadge
+                                            label={`At ${formatTimestamp(runAt())}`}
+                                            tone="info"
+                                          />
+                                        )}
+                                      </If>
+                                    </If>
+                                  </View>
+                                  <Text class="text-xs text-foreground/90 select-text">
+                                    {task().prompt}
+                                  </Text>
+                                  <Text class="text-xs text-muted-foreground">
+                                    {`Last run: ${formatTimestamp(task().lastRunAt)} · Next run: ${formatTimestamp(task().nextRunAt)}`}
+                                  </Text>
+                                  <If when={task().lastError}>
+                                    {(err) => (
+                                      <Text class="text-xs text-red-700 dark:text-red-300 select-text">
+                                        {`Last error: ${err()}`}
+                                      </Text>
+                                    )}
+                                  </If>
+                                </View>
+                                <View class="flex-row flex-wrap items-center gap-2 shrink-0">
+                                  <UiToggle
+                                    checked={task().enabled}
+                                    onChange={(checked) => void toggleScheduledTask(task(), checked)}
+                                    label={task().enabled ? "Enabled" : "Paused"}
+                                    accessibilityLabel={`Toggle ${task().name}`}
+                                  />
+                                </View>
+                              </View>
+
+                              <View class="flex-row items-center gap-2 border-t border-border/50 pt-2">
+                                <UiButton
+                                  size="xs"
+                                  variant="secondary"
+                                  label={taskRunningId() === task().id ? "Running…" : "Run now"}
+                                  busy={taskRunningId() === task().id}
+                                  disabled={taskRunningId() !== null}
+                                  onPress={() => void runTaskNow(task())}
+                                  testID={`settings-task-run-${task().id}`}
+                                />
+                                <UiButton
+                                  size="xs"
+                                  variant="danger"
+                                  label={taskBusyId() === task().id ? "Deleting…" : "Delete"}
+                                  busy={taskBusyId() === task().id}
+                                  disabled={taskBusyId() !== null}
+                                  onPress={() => void removeScheduledTask(task())}
+                                  testID={`settings-task-delete-${task().id}`}
+                                />
+                              </View>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </SettingsCard>
+
+                  <SettingsCard
+                    title="New scheduled task"
+                    description="Schedule a prompt using a cron expression or a single ISO timestamp."
+                  >
+                    <View class="gap-3">
+                      <View class="flex-row flex-wrap items-end gap-3">
+                        <View class="gap-1">
+                          <Text class="text-xs font-medium text-muted-foreground">Project</Text>
+                          <Select
+                            items={projectItems()}
+                            value={taskNewProjectId()}
+                            onChange={({ value }) => taskNewProjectId.set(value)}
+                            disabled={projectItems().length === 0}
+                            accessibilityLabel="Task project"
+                            testID="settings-task-new-project"
+                            trigger={
+                              <SelectTrigger
+                                label={selectedProjectLabel()}
+                                minWidth={160}
+                                maxWidth={220}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                        </View>
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label="Task name"
+                            value={taskNewName()}
+                            onChange={taskNewName.set}
+                            placeholder="e.g. Daily repo triage"
+                            testID="settings-task-new-name"
+                          />
+                        </View>
+                      </View>
+
+                      <View class="flex-row flex-wrap items-end gap-3">
+                        <View class="gap-1">
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            Schedule mode
+                          </Text>
+                          <Select
+                            items={SCHEDULE_KIND_ITEMS}
+                            value={taskNewScheduleKind()}
+                            onChange={({ value }) => {
+                              if (value === "cron" || value === "one-shot") {
+                                taskNewScheduleKind.set(value);
+                              }
+                            }}
+                            accessibilityLabel="Schedule mode"
+                            testID="settings-task-new-schedule-kind"
+                            trigger={
+                              <SelectTrigger
+                                label={
+                                  taskNewScheduleKind() === "cron"
+                                    ? "Cron expression"
+                                    : "One-shot ISO"
+                                }
+                                minWidth={148}
+                                maxWidth={180}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                        </View>
+                        <View class="flex-1 min-w-0">
+                          <SettingsField
+                            label={
+                              taskNewScheduleKind() === "cron"
+                                ? "Cron expression"
+                                : "Run at (ISO timestamp)"
+                            }
+                            value={taskNewScheduleValue()}
+                            onChange={taskNewScheduleValue.set}
+                            placeholder={
+                              taskNewScheduleKind() === "cron"
+                                ? "0 9 * * *"
+                                : "2026-12-24T09:00:00Z"
+                            }
+                            mono
+                            testID="settings-task-new-schedule-value"
+                          />
+                        </View>
+                      </View>
+
+                      <SettingsField
+                        label="Prompt"
+                        value={taskNewPrompt()}
+                        onChange={taskNewPrompt.set}
+                        placeholder="Summarize failing checks and open PRs…"
+                        multiline
+                        minHeight={72}
+                        testID="settings-task-new-prompt"
+                      />
+
+                      <View class="flex-row items-center gap-2 pt-1">
+                        <UiButton
+                          variant="primary"
+                          size="sm"
+                          label={taskCreating() ? "Creating…" : "Create task"}
+                          busy={taskCreating()}
+                          disabled={taskCreating()}
+                          onPress={() => void createTask()}
+                          testID="settings-task-create"
+                        />
+                      </View>
+                    </View>
+                  </SettingsCard>
+                </If>
+              </View>
+            </If>
+
+            {/* 6. Keybindings & Diagnostics */}
+            <If when={section() === "diagnostics"}>
+              <View class="gap-4">
+                <SettingsSectionHeading
+                  title="Keybindings & Diagnostics"
+                  description="Keyboard shortcut reference and live connection diagnostics for the active server."
+                />
+
+                <SettingsCard
+                  title="Keyboard Shortcuts"
+                  description="Core shortcuts available across the workspace."
+                >
+                  <View class="gap-1">
+                    <Each of={KEYBINDINGS} key={(binding) => binding.keys}>
+                      {(binding) => (
+                        <View class="flex-row items-center justify-between gap-4 border-b border-border/50 py-2">
+                          <View class="flex-1 min-w-0 gap-0.5">
+                            <Text class="text-xs font-medium text-foreground">
+                              {binding().action}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">
+                              {binding().detail}
+                            </Text>
+                          </View>
+                          <View class="shrink-0 rounded-md border border-border bg-muted/60 px-2 py-1">
+                            <Text class="font-mono text-xs font-medium text-foreground">
+                              {binding().keys}
+                            </Text>
+                          </View>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </SettingsCard>
+
+                <SettingsCard
+                  title="Active Server Diagnostics"
+                  description="Live snapshot of the currently selected mmq-server environment."
+                  trailing={
+                    <If when={activeEnvironment() !== null}>
+                      <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
+                    </If>
+                  }
+                >
+                  <If
+                    when={activeEnvironment() !== null}
+                    else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                  >
+                    <View class="gap-3">
+                      <View class="flex-row items-stretch gap-2.5">
+                        <UiStat label="Providers" value={String(providers().length)} mono />
+                        <UiStat label="Projects" value={String(projects().length)} mono />
+                        <UiStat label="Threads" value={String(threads().length)} mono />
+                      </View>
+
+                      <View class="gap-0.5">
+                        <DiagnosticRow
+                          label="Environment ID"
+                          value={activeEnvironment()?.environmentId ?? "—"}
+                          mono
+                        />
+                        <DiagnosticRow
+                          label="Host : Port"
+                          value={
+                            activeEnvironment() !== null
+                              ? formatHostPort(activeEnvironment()!)
+                              : "—"
+                          }
+                          mono
+                        />
+                        <DiagnosticRow
+                          label="Connection state"
+                          value={connectionStatus().label}
+                        />
+                        <DiagnosticRow
+                          label="Protocol version"
+                          value={
+                            descriptor() !== null
+                              ? String(descriptor()!.protocolVersion)
+                              : "—"
+                          }
+                          mono
+                        />
+                        <DiagnosticRow
+                          label="Server version"
+                          value={descriptor()?.version ?? "—"}
+                          mono
+                        />
+                        <DiagnosticRow
+                          label="Provider count"
+                          value={String(providers().length)}
+                          mono
+                        />
+                        <DiagnosticRow
+                          label="Project count"
+                          value={String(projects().length)}
+                          mono
+                        />
+                        <DiagnosticRow
+                          label="Thread count"
+                          value={String(threads().length)}
+                          mono
+                        />
+                        <DiagnosticRow
+                          label="Session max permission"
+                          value={
+                            activeConnection() !== null
+                              ? runtimeModeLabel(activeConnection()!.saved.maxRuntimeMode)
+                              : "—"
+                          }
+                        />
+                      </View>
+
+                      <UiErrorBanner message={connectionError()} />
+                    </View>
+                  </If>
+                </SettingsCard>
+              </View>
+            </If>
+          </Scroll>
+        </View>
+      </View>
+    </Dialog>
+  );
+}
