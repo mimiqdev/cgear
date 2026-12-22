@@ -699,6 +699,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
+ "chrono",
+ "hex",
  "libc",
  "mmq-contracts",
  "serde",
@@ -706,6 +709,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,644 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use mmq_contracts::{
+    FileWriteRequest, HandoffWorkspaceBundle, RunId, TerminalCreateRequest, ThreadId,
+    WorkspaceBackend, WorkspaceBackendError, WorkspaceBackendKind, WorkspaceMode,
+};
+use mmq_workspace::{
+    GitWorktreeBackend, LayerFsStubBackend, PtyEvent, PtyManager, apply_handoff_bundle,
+    branch_name_for_thread, capture_checkpoint, check_rollback_safety, export_handoff_bundle,
+    git_commit, git_file_diff, git_stage_file, git_status, git_unstage_file, list_entries,
+    read_file, resolve_safe_path, rollback_to_checkpoint, search_files,
+    summarize_handoff_workspace, write_file,
+};
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("mmq-ws-{label}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn join(&self, relative: &str) -> PathBuf {
+        self.path.join(relative)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run git {:?}: {error}", args));
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn init_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("create repo dir");
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "user.name", "Test User"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+}
+
+fn write_and_commit(dir: &Path, files: &[(&str, &str)], message: &str) -> String {
+    for (rel, content) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, content).expect("write file");
+    }
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn worktree_backend_creates_and_removes_isolated_worktree() {
+    let temp = TestDir::new("worktree");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    let head = write_and_commit(&repo, &[("README.md", "hello\n")], "initial");
+
+    let worktrees_root = temp.join("worktrees");
+    let backend = GitWorktreeBackend::new(worktrees_root.clone());
+    let thread_id = ThreadId::new("thread_worktree01");
+
+    let binding = backend
+        .prepare_worktree(&repo.to_string_lossy(), &thread_id, None)
+        .await
+        .expect("prepare worktree");
+    assert_eq!(binding.mode, WorkspaceMode::Worktree);
+    assert_eq!(binding.backend, WorkspaceBackendKind::GitWorktree);
+    assert_eq!(binding.branch, Some(branch_name_for_thread(&thread_id)));
+    assert_eq!(binding.base_commit.as_deref(), Some(head.as_str()));
+    let worktree_dir = PathBuf::from(&binding.root_path);
+    assert!(worktree_dir.join("README.md").exists());
+    assert!(worktree_dir.starts_with(worktrees_root.canonicalize().unwrap()));
+
+    // The main checkout stays completely untouched.
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    fs::write(worktree_dir.join("isolated.txt"), "worktree only\n").unwrap();
+    assert!(!repo.join("isolated.txt").exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+
+    let inspected = backend
+        .inspect_workspace(&binding.root_path)
+        .await
+        .expect("inspect workspace");
+    assert_eq!(inspected.mode, WorkspaceMode::Worktree);
+    assert_eq!(inspected.branch, binding.branch);
+    assert_eq!(inspected.base_commit.as_deref(), Some(head.as_str()));
+
+    backend
+        .remove_worktree(&binding)
+        .await
+        .expect("remove worktree");
+    assert!(!worktree_dir.exists());
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+
+    let stub = LayerFsStubBackend::new();
+    assert_eq!(stub.kind(), WorkspaceBackendKind::Layerfs);
+    let error = stub
+        .prepare_worktree(&repo.to_string_lossy(), &thread_id, None)
+        .await
+        .expect_err("LayerFS stub must reject");
+    match error {
+        WorkspaceBackendError::Unsupported { backend, operation } => {
+            assert_eq!(backend, WorkspaceBackendKind::Layerfs);
+            assert!(operation.contains("LayerFS is not mounted"));
+        }
+        other => panic!("unexpected LayerFS stub error: {other:?}"),
+    }
+}
+
+#[test]
+fn filesystem_read_write_conflict_and_jail() {
+    let temp = TestDir::new("fs");
+    let root = temp.join("root");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("node_modules")).unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+    fs::write(root.join(".git/config"), "[core]\n").unwrap();
+    fs::write(root.join("node_modules/pkg.js"), "module.exports = 1;\n").unwrap();
+    fs::write(root.join("target/artifact"), "build\n").unwrap();
+    fs::write(root.join("src/nested.txt"), "first line\nsecond line\n").unwrap();
+
+    let outside = temp.join("outside.txt");
+    fs::write(&outside, "top secret\n").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("escape_link")).unwrap();
+    std::os::unix::fs::symlink(temp.path(), root.join("escape_dir")).unwrap();
+
+    let entries = list_entries(&root, "").expect("list root");
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert!(!names.contains(&".git"));
+    assert!(!names.contains(&"node_modules"));
+    assert!(!names.contains(&"target"));
+    assert!(entries.iter().any(|entry| entry.path == "src" && entry.is_dir));
+
+    let initial = read_file(&root, "src/nested.txt").expect("read initial");
+    assert_eq!(initial.path, "src/nested.txt");
+    assert!(!initial.binary);
+    assert_eq!(initial.content, "first line\nsecond line\n");
+    assert_eq!(initial.size_bytes, 23);
+
+    let conflict = write_file(
+        &root,
+        FileWriteRequest {
+            path: "src/nested.txt".into(),
+            content: "overwritten\n".into(),
+            expected_sha256: Some("deadbeef".into()),
+        },
+    )
+    .expect("conflict result");
+    assert!(conflict.conflict);
+    assert_eq!(conflict.sha256, initial.sha256);
+    assert_eq!(conflict.disk_content.as_deref(), Some(initial.content.as_str()));
+    assert_eq!(
+        fs::read_to_string(root.join("src/nested.txt")).unwrap(),
+        "first line\nsecond line\n"
+    );
+
+    let success = write_file(
+        &root,
+        FileWriteRequest {
+            path: "src/nested.txt".into(),
+            content: "updated text\n".into(),
+            expected_sha256: Some(initial.sha256.clone()),
+        },
+    )
+    .expect("write with expected sha");
+    assert!(!success.conflict);
+    assert_ne!(success.sha256, initial.sha256);
+    let reread = read_file(&root, "src/nested.txt").expect("reread");
+    assert_eq!(reread.content, "updated text\n");
+    assert_eq!(reread.sha256, success.sha256);
+
+    let created = write_file(
+        &root,
+        FileWriteRequest {
+            path: "docs/new.md".into(),
+            content: "Needle in a NEW file\n".into(),
+            expected_sha256: None,
+        },
+    )
+    .expect("create nested file");
+    assert!(!created.conflict);
+    assert!(root.join("docs/new.md").exists());
+
+    // Path traversal and symlink escapes are rejected.
+    assert!(read_file(&root, "../outside.txt").is_err());
+    assert!(read_file(&root, "escape_link").is_err());
+    assert!(resolve_safe_path(&root, "../outside.txt").is_err());
+    assert!(resolve_safe_path(&root, "escape_dir/outside.txt").is_err());
+    assert!(
+        write_file(
+            &root,
+            FileWriteRequest {
+                path: "escape_link".into(),
+                content: "pwned\n".into(),
+                expected_sha256: None,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        write_file(
+            &root,
+            FileWriteRequest {
+                path: "escape_dir/pwned.txt".into(),
+                content: "pwned\n".into(),
+                expected_sha256: None,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "top secret\n");
+    assert!(!temp.join("pwned.txt").exists());
+
+    // Bounded case-insensitive search.
+    fs::write(root.join("src/other.txt"), "nothing here\nneedle lower case\n").unwrap();
+    let matches = search_files(&root, "NEEDLE", 10).expect("search");
+    assert!(matches.iter().any(|m| m.path == "docs/new.md" && m.line == 1));
+    assert!(matches.iter().any(|m| m.path == "src/other.txt" && m.line == 2));
+    let bounded = search_files(&root, "needle", 1).expect("bounded search");
+    assert_eq!(bounded.len(), 1);
+}
+
+#[test]
+fn vcs_operations_and_checkpoint_rollback() {
+    let temp = TestDir::new("vcs");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    let base = write_and_commit(
+        &repo,
+        &[("a.txt", "one\n"), ("b.txt", "two\n")],
+        "initial commit",
+    );
+
+    let status = git_status(&repo).expect("status clean");
+    assert_eq!(status.head_commit.as_deref(), Some(base.as_str()));
+    assert!(status.branch.is_some());
+    assert!(status.entries.is_empty());
+
+    fs::write(repo.join("a.txt"), "one modified\n").unwrap();
+    fs::write(repo.join("u.txt"), "untracked payload\n").unwrap();
+
+    let status = git_status(&repo).expect("status dirty");
+    let a_entry = status
+        .entries
+        .iter()
+        .find(|entry| entry.path == "a.txt")
+        .expect("a.txt entry");
+    assert!(!a_entry.staged);
+    assert!(a_entry.unstaged);
+    let u_entry = status
+        .entries
+        .iter()
+        .find(|entry| entry.path == "u.txt")
+        .expect("u.txt entry");
+    assert!(!u_entry.staged);
+
+    let unstaged = git_file_diff(&repo, "a.txt", false).expect("unstaged diff");
+    assert!(!unstaged.staged);
+    assert!(!unstaged.binary);
+    assert!(!unstaged.truncated);
+    assert!(unstaged.patch.contains("-one"));
+    assert!(unstaged.patch.contains("+one modified"));
+
+    let preview = git_file_diff(&repo, "u.txt", false).expect("untracked preview");
+    assert!(!preview.staged);
+    assert!(preview.patch.contains("new file mode"));
+    assert!(preview.patch.contains("+untracked payload"));
+
+    fs::write(repo.join("binary.dat"), [0u8, 1, 2, 3, 4, 5]).unwrap();
+    let binary_diff = git_file_diff(&repo, "binary.dat", false).expect("binary preview");
+    assert!(binary_diff.binary);
+    assert!(!binary_diff.truncated);
+
+    fs::write(repo.join("large.txt"), "0123456789abcdef\n".repeat(40_000)).unwrap();
+    let large_diff = git_file_diff(&repo, "large.txt", false).expect("large preview");
+    assert!(large_diff.truncated);
+    assert!(large_diff.patch.len() <= mmq_workspace::MAX_DIFF_PATCH_BYTES);
+    assert!(large_diff.patch.contains("[truncated]"));
+    fs::remove_file(repo.join("binary.dat")).unwrap();
+    fs::remove_file(repo.join("large.txt")).unwrap();
+
+    assert!(git_stage_file(&repo, "../outside.txt").is_err());
+
+    git_stage_file(&repo, "a.txt").expect("stage a.txt");
+    let status = git_status(&repo).expect("status staged");
+    let a_entry = status
+        .entries
+        .iter()
+        .find(|entry| entry.path == "a.txt")
+        .expect("a.txt staged entry");
+    assert!(a_entry.staged);
+    assert!(!a_entry.unstaged);
+    let staged_diff = git_file_diff(&repo, "a.txt", true).expect("staged diff");
+    assert!(staged_diff.staged);
+    assert!(staged_diff.patch.contains("+one modified"));
+
+    git_unstage_file(&repo, "a.txt").expect("unstage a.txt");
+    let status = git_status(&repo).expect("status unstaged again");
+    let a_entry = status
+        .entries
+        .iter()
+        .find(|entry| entry.path == "a.txt")
+        .expect("a.txt unstaged entry");
+    assert!(!a_entry.staged);
+    assert!(a_entry.unstaged);
+
+    git_stage_file(&repo, "a.txt").expect("restage a.txt");
+    let commit = git_commit(&repo, "feat: modify a").expect("commit");
+    assert_ne!(commit.commit_sha, base);
+    assert_eq!(commit.summary, "feat: modify a");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), commit.commit_sha);
+
+    // --- Checkpoint capture and rollback ---
+    let thread_id = ThreadId::new("thread_cp");
+    let run_id = RunId::new("run_cp1");
+
+    fs::write(repo.join("b.txt"), "two staged\n").unwrap();
+    git_stage_file(&repo, "b.txt").expect("stage b.txt");
+    fs::write(repo.join("a.txt"), "checkpoint a\n").unwrap();
+    fs::write(repo.join("keep.txt"), "keep me\n").unwrap();
+
+    let head_before = git(&repo, &["rev-parse", "HEAD"]);
+    let cached_before = git(&repo, &["diff", "--cached"]);
+
+    let (git_ref, tree_sha) =
+        capture_checkpoint(&repo, &thread_id, &run_id).expect("capture checkpoint");
+    assert_eq!(
+        git_ref,
+        format!("refs/mmq/checkpoints/{thread_id}/{run_id}")
+    );
+    assert_eq!(
+        git(&repo, &["rev-parse", &format!("{git_ref}^{{tree}}")]),
+        tree_sha
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(&repo, &["diff", "--cached"]), cached_before);
+
+    let safety = check_rollback_safety(&repo, &git_ref).expect("safety");
+    assert!(safety.safe);
+    for expected in ["a.txt", "b.txt", "keep.txt", "u.txt"] {
+        assert!(
+            safety.dirty_files.iter().any(|path| path == expected),
+            "expected dirty file {expected}, got {:?}",
+            safety.dirty_files
+        );
+    }
+
+    let missing = check_rollback_safety(&repo, "refs/mmq/checkpoints/missing/none")
+        .expect("missing safety");
+    assert!(!missing.safe);
+    assert!(missing.reason.is_some());
+
+    // Mutate the checkout after the checkpoint.
+    fs::write(repo.join("a.txt"), "after checkpoint\n").unwrap();
+    fs::write(repo.join("keep.txt"), "changed later\n").unwrap();
+    fs::remove_file(repo.join("b.txt")).unwrap();
+    fs::write(repo.join("extra.txt"), "not in checkpoint\n").unwrap();
+
+    rollback_to_checkpoint(&repo, &git_ref).expect("rollback");
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "checkpoint a\n");
+    assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep me\n");
+    assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "two staged\n");
+    assert!(!repo.join("extra.txt").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("u.txt")).unwrap(),
+        "untracked payload\n"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_before);
+}
+
+#[test]
+fn handoff_bundle_transfers_unpushed_commits_and_dirty_edits() {
+    let temp = TestDir::new("handoff");
+    let remote = temp.join("origin.git");
+    git(
+        temp.path(),
+        &["init", "--bare", "-q", &remote.to_string_lossy()],
+    );
+
+    let source = temp.join("src");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            &remote.to_string_lossy(),
+            &source.to_string_lossy(),
+        ],
+    );
+    git(&source, &["config", "user.name", "Test User"]);
+    git(&source, &["config", "user.email", "test@example.com"]);
+
+    let base_head = write_and_commit(&source, &[("app.txt", "base\n")], "base");
+    git(&source, &["push", "-q", "-u", "origin", "HEAD"]);
+
+    let unpushed_head = write_and_commit(
+        &source,
+        &[
+            ("app.txt", "committed change\n"),
+            ("committed.txt", "from unpushed commit\n"),
+        ],
+        "unpushed feature",
+    );
+
+    fs::write(source.join("app.txt"), "dirty working change\n").unwrap();
+    fs::write(source.join("untracked.txt"), "untracked payload\n").unwrap();
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::write(source.join("nested/extra.txt"), "nested payload\n").unwrap();
+
+    let summary = summarize_handoff_workspace(&source).expect("summarize handoff");
+    assert_eq!(summary.head_commit.as_deref(), Some(unpushed_head.as_str()));
+    assert_eq!(summary.unpushed_commits, 1);
+    assert!(summary.branch.is_some());
+    assert!(summary.dirty_files.iter().any(|path| path == "app.txt"));
+    assert!(summary.dirty_files.iter().any(|path| path == "untracked.txt"));
+    assert!(summary.bundle_bytes_estimate.unwrap_or(0) > 0);
+
+    let bundle = export_handoff_bundle(&source).expect("export bundle");
+    assert_eq!(bundle.base_commit.as_deref(), Some(base_head.as_str()));
+    assert!(bundle.branch.is_some());
+    assert!(bundle.git_bundle_base64.is_some());
+    let patch = bundle.dirty_patch.as_deref().expect("dirty patch present");
+    assert!(patch.contains("+dirty working change"));
+    let untracked_paths: Vec<&str> = bundle
+        .untracked_files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(untracked_paths, vec!["nested/extra.txt", "untracked.txt"]);
+    assert!(bundle.total_bytes > 0);
+    assert!(bundle.total_bytes <= mmq_workspace::MAX_HANDOFF_BUNDLE_BYTES);
+
+    // Apply into a second clone of the same origin.
+    let target = temp.join("target");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            &remote.to_string_lossy(),
+            &target.to_string_lossy(),
+        ],
+    );
+    git(&target, &["config", "user.name", "Test User"]);
+    git(&target, &["config", "user.email", "test@example.com"]);
+
+    let worktrees_root = temp.join("worktrees");
+    let thread_id = ThreadId::new("thread_handoff1");
+    let binding =
+        apply_handoff_bundle(&target, &bundle, &thread_id, &worktrees_root).expect("apply bundle");
+    assert_eq!(binding.mode, WorkspaceMode::Worktree);
+    assert_eq!(binding.backend, WorkspaceBackendKind::GitWorktree);
+    assert_eq!(binding.branch, Some(branch_name_for_thread(&thread_id)));
+    assert_eq!(binding.base_commit.as_deref(), Some(unpushed_head.as_str()));
+
+    let worktree = PathBuf::from(&binding.root_path);
+    assert_eq!(
+        fs::read_to_string(worktree.join("app.txt")).unwrap(),
+        "dirty working change\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("committed.txt")).unwrap(),
+        "from unpushed commit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("untracked.txt")).unwrap(),
+        "untracked payload\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("nested/extra.txt")).unwrap(),
+        "nested payload\n"
+    );
+    assert_eq!(
+        git(&worktree, &["rev-parse", "HEAD"]),
+        unpushed_head
+    );
+
+    // Target's main checkout is untouched.
+    assert_eq!(git(&target, &["status", "--porcelain"]), "");
+    assert!(!target.join("untracked.txt").exists());
+    assert!(!target.join("committed.txt").exists());
+
+    // A failing apply cleans up the worktree and branch it created.
+    let bad_bundle = HandoffWorkspaceBundle {
+        dirty_patch: Some("this is not a valid patch\n".into()),
+        ..bundle.clone()
+    };
+    let bad_thread = ThreadId::new("thread_badhandoff");
+    let bad_branch = branch_name_for_thread(&bad_thread);
+    let worktree_list_before = git(&target, &["worktree", "list", "--porcelain"]);
+    let error = apply_handoff_bundle(&target, &bad_bundle, &bad_thread, &worktrees_root)
+        .expect_err("invalid patch must fail");
+    assert!(error.to_string().contains("patch"), "unexpected error: {error}");
+    assert!(!worktrees_root.join(bad_thread.as_str()).exists());
+    assert_eq!(
+        git(&target, &["branch", "--list", &bad_branch]),
+        ""
+    );
+    assert_eq!(git(&target, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&target, &["worktree", "list", "--porcelain"]),
+        worktree_list_before
+    );
+}
+
+#[test]
+fn handoff_bundle_without_upstream_carries_full_head_history() {
+    let temp = TestDir::new("handoff-head");
+    let source = temp.join("source");
+    init_repo(&source);
+    let head = write_and_commit(
+        &source,
+        &[("history.txt", "first commit\n")],
+        "initial history",
+    );
+    fs::write(source.join("history.txt"), "dirty history\n").unwrap();
+    fs::write(source.join("new.txt"), "brand new\n").unwrap();
+
+    let bundle = export_handoff_bundle(&source).expect("export self-contained bundle");
+    assert_eq!(bundle.base_commit, None);
+    assert!(bundle.git_bundle_base64.is_some());
+
+    let target = temp.join("target");
+    init_repo(&target);
+    write_and_commit(&target, &[("target-only.txt", "target\n")], "target init");
+
+    let worktrees_root = temp.join("worktrees");
+    let thread_id = ThreadId::new("thread_selfcontained");
+    let binding =
+        apply_handoff_bundle(&target, &bundle, &thread_id, &worktrees_root).expect("apply");
+    assert_eq!(binding.base_commit.as_deref(), Some(head.as_str()));
+    let worktree = PathBuf::from(&binding.root_path);
+    assert_eq!(
+        fs::read_to_string(worktree.join("history.txt")).unwrap(),
+        "dirty history\n"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("new.txt")).unwrap(),
+        "brand new\n"
+    );
+    assert!(!worktree.join("target-only.txt").exists());
+    assert_eq!(git(&target, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
+async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
+    let temp = TestDir::new("pty");
+    let manager = PtyManager::new();
+    let thread_id = ThreadId::new("thread_pty");
+
+    let info = manager
+        .create_session(
+            &thread_id,
+            temp.path(),
+            TerminalCreateRequest {
+                cols: 80,
+                rows: 24,
+                shell: Some("/bin/sh".into()),
+            },
+        )
+        .expect("create pty session");
+    assert!(info.running);
+    assert_eq!(info.cols, 80);
+    assert_eq!(info.rows, 24);
+    assert_eq!(info.thread_id, thread_id);
+
+    let sessions = manager.list_sessions(&thread_id);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, info.id);
+    assert!(manager.list_sessions(&ThreadId::new("thread_other")).is_empty());
+
+    let (_initial_snapshot, mut receiver) = manager.attach(&info.id).expect("attach");
+    manager
+        .write_input(&info.id, "printf 'PTY_RESULT:%s\\n' \"$((6*7))\"\n")
+        .expect("write input");
+
+    let mut live_output = String::new();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !live_output.contains("PTY_RESULT:42") {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!("timed out waiting for PTY output; got {live_output:?}");
+        }
+        match tokio::time::timeout(remaining, receiver.recv()).await {
+            Ok(Ok(PtyEvent::Output(text))) => live_output.push_str(&text),
+            Ok(Ok(PtyEvent::Exit(_))) => continue,
+            Ok(Err(_)) => panic!("PTY broadcast closed before expected output"),
+            Err(_) => panic!("timed out waiting for PTY output; got {live_output:?}"),
+        }
+    }
+    assert!(live_output.contains("PTY_RESULT:42"));
+
+    // Detach, then reattach and read buffered output without losing history.
+    drop(receiver);
+    let (snapshot, receiver2) = manager.attach(&info.id).expect("reattach");
+    assert!(
+        snapshot.contains("PTY_RESULT:42"),
+        "reattached snapshot did not contain buffered output: {snapshot:?}"
+    );
+    drop(receiver2);
+
+    manager.resize(&info.id, 100, 40).expect("resize");
+    let sessions = manager.list_sessions(&thread_id);
+    assert_eq!(sessions[0].cols, 100);
+    assert_eq!(sessions[0].rows, 40);
+
+    manager.close_session(&info.id).expect("close session");
+    assert!(manager.list_sessions(&thread_id).is_empty());
+    assert!(manager.attach(&info.id).is_err());
+    // Closing again is idempotent.
+    manager.close_session(&info.id).expect("close again");
+}
