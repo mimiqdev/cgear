@@ -225,6 +225,16 @@ pub fn rollback_to_checkpoint(root_path: impl AsRef<Path>, git_ref: &str) -> Res
         .map(|record| String::from_utf8_lossy(record).into_owned())
         .collect();
 
+    // Restore tracked files via `git read-tree --reset -u` BEFORE removing untracked files,
+    // so any Git failure (e.g. an existing index.lock) aborts without deleting user data.
+    let output = run_git_output(&root, &["read-tree", "--reset", "-u", &tree_sha])?;
+    if !output.status.success() {
+        bail!(
+            "git read-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
     let untracked_output = run_git_output(
         &root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -250,6 +260,10 @@ pub fn rollback_to_checkpoint(root_path: impl AsRef<Path>, git_ref: &str) -> Res
         let target = root.join(&relative);
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() => {
+                // Never delete an untracked nested Git repository!
+                if target.join(".git").exists() {
+                    continue;
+                }
                 let _ = fs::remove_dir_all(&target);
             }
             Ok(_) => {
@@ -269,12 +283,5 @@ pub fn rollback_to_checkpoint(root_path: impl AsRef<Path>, git_ref: &str) -> Res
         }
     }
 
-    let output = run_git_output(&root, &["read-tree", "--reset", "-u", &tree_sha])?;
-    if !output.status.success() {
-        bail!(
-            "git read-tree failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
     Ok(())
 }

@@ -231,8 +231,11 @@ pub(crate) async fn post_handoff_start(
         let _ = PeerStore::save_handoff(db.connection(), &released);
     }
 
-    // 4. Push the payload to the target peer. If transfer fails after release, keep
-    //    the source durably locked read-only (fail closed) and record the error.
+    // 4. Push the payload to the target peer.
+    //    - On deterministic 4xx peer rejection (e.g. missing target project), target did not
+    //      adopt: transition handoff to Failed so source is unlocked.
+    //    - On network/5xx error (ambiguous delivery), keep source Released with error recorded
+    //      so retrying with the same target resumes using the same handoff_id.
     if let Err(err) = peer_post_handoff_receive(
         &state.http_client,
         &link.peer_base_url,
@@ -242,6 +245,32 @@ pub(crate) async fn post_handoff_start(
     .await
     {
         let err_msg = err.to_string();
+        let is_client_rejection = err_msg.contains("HTTP 400")
+            || err_msg.contains("HTTP 401")
+            || err_msg.contains("HTTP 403")
+            || err_msg.contains("HTTP 404")
+            || err_msg.contains("HTTP 409")
+            || err_msg.contains("HTTP 413")
+            || err_msg.contains("HTTP 422")
+            || err_msg.contains("status 400")
+            || err_msg.contains("status 401")
+            || err_msg.contains("status 403")
+            || err_msg.contains("status 404")
+            || err_msg.contains("status 409")
+            || err_msg.contains("status 413")
+            || err_msg.contains("status 422");
+        if is_client_rejection {
+            let _ = state
+                .orchestrator
+                .fail_handoff(&released.id, err_msg.clone())
+                .await;
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "handoff_rejected_by_peer",
+                err_msg,
+                false,
+            ));
+        }
         released.error = Some(err_msg.clone());
         {
             let db = state
@@ -291,11 +320,10 @@ pub(crate) async fn post_peer_handoff_receive(
         return Ok(Json(record));
     }
 
-    // Apply workspace bundle only when creating a new thread copy (or when the
-    // returning thread has no existing worktree to resume).
-    let adopted_workspace = if existing_workspace.is_some() {
-        existing_workspace
-    } else if let Some(bundle) = transfer.workspace_bundle.clone() {
+    // Always apply an incoming workspace bundle when present (including on handback
+    // so commits/dirty edits made on the remote peer are never silently dropped).
+    // Only reuse an existing workspace binding as-is for conversation-only handbacks.
+    let adopted_workspace = if let Some(bundle) = transfer.workspace_bundle.clone() {
         let target_project_id = transfer
             .target_project_id
             .clone()
@@ -325,7 +353,7 @@ pub(crate) async fn post_peer_handoff_receive(
         })?;
         Some(binding)
     } else {
-        None
+        existing_workspace
     };
 
     let adopted_thread = state

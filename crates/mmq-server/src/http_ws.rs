@@ -893,7 +893,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/peer/handoff/receive",
-            post(handoff::post_peer_handoff_receive),
+            post(handoff::post_peer_handoff_receive)
+                .layer(axum::extract::DefaultBodyLimit::max(80 * 1024 * 1024)),
         )
         .route("/ws", get(ws_upgrade))
         .route("/api/ws", get(ws_upgrade))

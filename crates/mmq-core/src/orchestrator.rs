@@ -242,6 +242,64 @@ impl Orchestrator {
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
     ) -> Result<CommandReceipt> {
+        if let OrchestrationCommand::CheckpointRollback {
+            command_id,
+            thread_id,
+            run_id,
+        } = command
+        {
+            if let Some(origin) = caller_link_origin.as_ref().filter(|o| o.fenced) {
+                let allowed = {
+                    let db = self.db.lock().expect("database mutex poisoned");
+                    ProjectionStore::get_thread_shell(db.connection(), &thread_id)?
+                        .and_then(|t| t.link_origin)
+                        .is_some_and(|existing| {
+                            existing.source_environment_id == origin.source_environment_id
+                                && existing.link_id == origin.link_id
+                        })
+                };
+                if !allowed {
+                    let outcome = self.sink.commit_command_with(&command_id, move |_| {
+                        Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type: "checkpointRollback".to_owned(),
+                            error: "fenced peer link cannot roll back a thread owned by another origin".to_owned(),
+                        })
+                    })?;
+                    return Ok(outcome.receipt);
+                }
+            }
+            match self.execute_checkpoint_rollback(&thread_id, &run_id).await {
+                Ok(()) => {
+                    let commit_cmd_id = command_id.clone();
+                    let outcome = self.sink.commit_command_with(&command_id, move |_| {
+                        Ok(CommandDecision::Commit(CommandCommit {
+                            command_id: commit_cmd_id,
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type: "checkpointRollback".to_owned(),
+                            events: Vec::new(),
+                            effects: Vec::new(),
+                            notifications: Vec::new(),
+                        }))
+                    })?;
+                    return Ok(outcome.receipt);
+                }
+                Err(err) => {
+                    let outcome = self.sink.commit_command_with(&command_id, move |_| {
+                        Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type: "checkpointRollback".to_owned(),
+                            error: err.to_string(),
+                        })
+                    })?;
+                    return Ok(outcome.receipt);
+                }
+            }
+        }
+
         let _guard = self.command_lock.lock().await;
         let max_mode = narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
         let command_id = command.command_id().clone();
@@ -531,6 +589,15 @@ impl Orchestrator {
             if let Some(ref existing) = thread.handoff {
                 match existing.status {
                     ThreadHandoffStatus::Released => {
+                        // Allow resuming an interrupted Released handoff to the exact same target
+                        // using the same handoff_id (idempotent delivery on target).
+                        if existing.error.is_some()
+                            && existing.target_environment_id == target_environment_id
+                            && existing.target_project_id == target_project_id
+                        {
+                            created = Some(existing.clone());
+                            return Ok(InternalWrite::default());
+                        }
                         anyhow::bail!("thread {thread_id} has already been handed off");
                     }
                     ThreadHandoffStatus::Offered | ThreadHandoffStatus::Transferring => {
@@ -668,6 +735,53 @@ impl Orchestrator {
         })?;
 
         updated.context("failed to cancel handoff")
+    }
+
+    /// Marks an offered or released handoff as `Failed` (e.g. deterministic 4xx peer rejection)
+    /// so the source thread is unlocked and not permanently bricked.
+    pub async fn fail_handoff(
+        &self,
+        handoff_id: &HandoffId,
+        error: String,
+    ) -> Result<ThreadHandoffRecord> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let mut updated: Option<ThreadHandoffRecord> = None;
+
+        self.sink.write_internal_with(|tx| {
+            let Some(mut record) = PeerStore::get_handoff(tx, handoff_id)? else {
+                anyhow::bail!("handoff {handoff_id} not found");
+            };
+            if record.status == ThreadHandoffStatus::Adopted {
+                anyhow::bail!("cannot fail handoff {handoff_id} after it has been adopted");
+            }
+            record.status = ThreadHandoffStatus::Failed;
+            record.error = Some(error.clone());
+            record.updated_at = now.clone();
+            PeerStore::save_handoff(tx, &record)?;
+
+            let mut events = Vec::new();
+            if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &record.thread_id)?
+                && thread
+                    .handoff
+                    .as_ref()
+                    .is_some_and(|h| h.id == record.id)
+            {
+                thread.handoff = Some(record.clone());
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &record.thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+            }
+            updated = Some(record);
+            Ok(InternalWrite {
+                events,
+                ..Default::default()
+            })
+        })?;
+
+        updated.context("failed to mark handoff failed")
     }
 
     /// Idempotently adopts a transferred thread on this host (keyed by `payload.handoff_id`).

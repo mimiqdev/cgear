@@ -576,10 +576,6 @@ async fn checkpoint_capture_and_safe_rollback() {
         .await
         .unwrap();
     assert_eq!(ok_receipt.status, CommandReceiptStatus::Accepted);
-
-    orch.execute_checkpoint_rollback(&thread_id, &run_id)
-        .await
-        .unwrap();
     assert_eq!(cp_engine.state.lock().unwrap().rollbacks.len(), 1);
     let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
     assert!(detail.items.iter().any(|item| matches!(
