@@ -710,6 +710,24 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         const matchRows = client.locator('[data-testid^="files-search-result-"]');
         const firstWindow = await matchRows.count();
         const firstGutter = await client.getByTestId("files-search-line-0").boundingBox();
+        const group = client.getByTestId("files-search-group-" + path.relative(projectDir, path.join(searchDir, "a.txt")));
+        // The result count above the group scrolls away before the header sticks.
+        await matchRows.nth(17).evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
+        await client.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const headerStart = await group.boundingBox();
+        const firstBefore = await matchRows.first().boundingBox();
+        await matchRows.nth(24).evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
+        await client.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const headerPinned = await group.boundingBox();
+        const firstMatch = await matchRows.first().boundingBox();
+        const midMatch = await matchRows.nth(24).boundingBox();
+        const hittable = await group.evaluate(el => {
+          const {x, y, width, height} = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+        });
+        record("file-search-sticky", hittable && firstMatch.y < firstBefore.y && firstBefore.y < headerStart.y &&
+          Math.abs(headerPinned.y - headerStart.y) < 2 &&
+          midMatch.y >= headerPinned.y + headerPinned.height, JSON.stringify({headerStart, headerPinned, firstBefore, firstMatch, midMatch, hittable}));
         await more.scrollIntoViewIfNeeded();
         await more.waitFor({ state: "detached" });
         await client.getByTestId("files-search-line-119").filter({hasText: "100000"}).waitFor();

@@ -68,3 +68,7 @@
    - 建议框架修复：让 headless/desktop/web 的焦点遍历使用逻辑树顺序（启用 `TreeOrder` / `needs_tree_order`），或让粘性重排不改变原生焦点遍历顺序；升级 NSH 后以上述最小 fixture 复测 `h1, r1, r2, h2, r3` 顺序。按本任务范围未改 `docs/t3/coverage.md` 的 DELAY 记录，留待协调者同步。
 2. **其余 A69 展示缺口保持**：语法高亮 token 彩色仍缺失；粘性组头视觉效果（背景模糊/圆角/滚动像素）仅经无头样式与布局验证，未在真实 Chromium/Linux 放映像素级核验。
 3. **未做全量/端到端回归**：仅运行上述定向无头测试与结构检查，未运行 `nsh test` 全量、Web 打包、隔离 `cgear-server`/Chromium 或 `cargo test`；共享覆盖表、路线图与复核文档由协调者统一更新。
+
+## 2026-12-24 主线 Web 补验
+
+NSH 全量 692 项通过。打包后隔离 Chromium 的 --approval 驱动 158 项通过。首轮将初始组头坐标当作吸顶位置，漏掉了会先滚走的 30px 统计行。改为比较滚到第 18、25 条时的实际位置。首条从 y=-170 移到 -380，两次组头均为 y=117、高 28，elementFromPoint 命中组头，目标行可见。NSH 无头 Tab 顺序限制仍保留。
