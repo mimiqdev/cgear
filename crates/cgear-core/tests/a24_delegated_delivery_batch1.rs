@@ -201,6 +201,7 @@ struct MockAdapter {
     starts: Mutex<Vec<ProviderStartTurnInput>>,
     steers: Mutex<Vec<ProviderSteerTurnInput>>,
     fail_steer: bool,
+    refuse_once: std::sync::atomic::AtomicBool,
     sessions: Mutex<HashMap<SessionId, UnboundedSender<ProviderEvent>>>,
 }
 
@@ -212,6 +213,7 @@ impl MockAdapter {
             starts: Mutex::default(),
             steers: Mutex::default(),
             fail_steer: false,
+            refuse_once: Default::default(),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -285,6 +287,15 @@ impl ProviderAdapter for MockAdapter {
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        if input.message.text.contains("crash-boundary-result")
+            && let Some(dir) = std::env::var_os("CGEAR_A24_CRASH_FIXTURE")
+        {
+            std::fs::write(std::path::PathBuf::from(dir).join("received"), input.run_id.as_str()).unwrap();
+            std::future::pending::<()>().await;
+        }
+        if self.refuse_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ProviderAdapterError::TurnStartFailed("fixture refusal".into()));
+        }
         self.starts.lock().unwrap().push(input.clone());
         if let Some(tx) = self.sessions.lock().unwrap().get(&input.session_id) {
             let _ = tx.send(ProviderEvent::TurnStarted {
@@ -584,11 +595,17 @@ async fn handoff_locked_and_archived_parents_never_forge_delivery() {
         .unwrap();
     }
 
-    let err = orch
-        .deliver_delegated_result(&parent, &task.task_id, None)
-        .await
-        .expect_err("handoff-locked parent must defer delivery");
-    assert!(err.to_string().contains("deferred"));
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(MockAdapter::new(false)), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    wait_until(Duration::from_secs(5), || {
+        orch.db().lock().unwrap().transaction(|tx| Ok::<_, rusqlite::Error>(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM effect_outbox WHERE thread_id = ?1
+             AND effect_type = 'deliverDelegatedResult' AND status = 'pending'
+             AND attempt_count > 0 AND available_at > updated_at)",
+            [parent.as_str()], |row| row.get::<_, bool>(0),
+        )?)).unwrap()
+    }).await;
     assert_eq!(
         notification_statuses(&orch, &parent, &task.task_id),
         vec!["pending".to_owned()]
@@ -607,12 +624,11 @@ async fn handoff_locked_and_archived_parents_never_forge_delivery() {
         })
         .unwrap();
     }
-    assert_eq!(
-        orch.deliver_delegated_result(&parent, &task.task_id, None)
-            .await
-            .unwrap(),
-        DelegatedResultDeliveryOutcome::Delivered
-    );
+    wait_until(Duration::from_secs(5), || {
+        orch.get_delegated_task(&task.task_id).unwrap().unwrap().work_state
+            == DelegatedTaskWorkState::Completed
+    }).await;
+    worker.shutdown().await;
     let delivered = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
     assert_eq!(delivered.work_state, DelegatedTaskWorkState::Completed);
     let obs_run = delivered.observed_by_parent_run_id.expect("observed run");
@@ -1486,6 +1502,115 @@ async fn disk_reopen_preserves_claims_observation_disposal_and_provider_acceptan
     assert_eq!(starts.len(), 1);
     let prompt = &starts[0].message.text;
     assert!(prompt.contains(ids[2].as_str()) && !prompt.contains(ids[0].as_str()) && !prompt.contains(ids[1].as_str()));
+    drop(orch);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unstarted_wake_survives_restart_and_refusal_but_not_explicit_stop() {
+    for stop in [true, false] {
+        let orch = make_orchestrator();
+        let project = create_project(&orch).await;
+        let parent = create_thread(&orch, &project, "Parent").await;
+        let run = RunId::generate();
+        send_user_message(&orch, &parent, run.clone(), "Audit", false).await;
+        let task = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+        settle_run(&orch, &parent, &run, "Finished").await;
+        settle_run(&orch, &task.child_thread_id, task.child_run_id.as_ref().unwrap(), "Review once").await;
+        orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap();
+        let detail = || orch.get_thread_detail(&parent).unwrap().unwrap();
+        let wake = detail().thread.active_run_id.unwrap();
+        let state = || orch.get_delegated_task(&task.task_id).unwrap().unwrap().completion_delivery.unwrap();
+        if stop {
+            orch.dispatch(OrchestrationCommand::RunInterrupt {
+                command_id: CommandId::generate(), thread_id: parent.clone(),
+                run_id: Some(wake.clone()), reason: None, hold_queue: None,
+            }).await.unwrap();
+        }
+        ProviderRuntimeRecoveryService::recover_on_startup(&orch).await.unwrap();
+        assert!(detail().thread.active_run_id.is_none());
+        if stop {
+            assert_eq!(state(), CompletionDelivery::Disposed);
+            assert_eq!(detail().runs[1].status, RunStatus::Interrupted);
+            assert_eq!(orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap(),
+                DelegatedResultDeliveryOutcome::Skipped);
+            continue;
+        }
+        assert!(detail().thread.queue_held);
+        let registry = ProviderRegistry::new();
+        let adapter = Arc::new(MockAdapter::new(false));
+        adapter.refuse_once.store(true, std::sync::atomic::Ordering::SeqCst);
+        registry.register(adapter.clone(), "Mock", true);
+        let worker = EffectWorker::start(orch.clone(), registry);
+        let resume = || orch.dispatch(OrchestrationCommand::QueueResume {
+            command_id: CommandId::generate(), thread_id: parent.clone(),
+        });
+        assert_eq!(resume().await.unwrap().status, CommandReceiptStatus::Accepted);
+        wait_until(Duration::from_secs(5), || detail().thread.queue_held).await;
+        assert!(adapter.starts.lock().unwrap().is_empty());
+        assert_eq!(state(), CompletionDelivery::Claimed { run_id: wake.clone() });
+        assert!(detail().thread.last_error.unwrap().contains("fixture refusal"));
+        assert_eq!(resume().await.unwrap().status, CommandReceiptStatus::Accepted);
+        wait_until(Duration::from_secs(5), || matches!(state(), CompletionDelivery::Delivered { .. })).await;
+        worker.shutdown().await;
+        let starts = adapter.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].run_id, wake);
+        assert!(starts[0].message.text.contains("Review once"));
+    }
+}
+
+#[tokio::test]
+async fn crash_unconfirmed_wake_never_auto_replays() {
+    const FIXTURE: &str = "CGEAR_A24_CRASH_FIXTURE";
+    let open = |dir: &std::path::Path| Orchestrator::new(
+        Database::open(dir.join("test.db")).unwrap(), OrchestratorConfig::default(),
+    );
+    if let Some(dir) = std::env::var_os(FIXTURE) {
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(MockAdapter::new(false)), "Mock", true);
+        let _worker = EffectWorker::start(open(std::path::Path::new(&dir)), registry);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        panic!("test process was not stopped at the delivery boundary");
+    }
+    let dir = std::env::temp_dir().join(format!("a24-{}", uuid::Uuid::new_v4()));
+    let orch = open(&dir);
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let run = RunId::generate();
+    send_user_message(&orch, &parent, run.clone(), "Audit", false).await;
+    let task = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &parent, &run, "Finished").await;
+    settle_run(&orch, &task.child_thread_id, task.child_run_id.as_ref().unwrap(),
+        "crash-boundary-result").await;
+    orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap();
+    let wake = orch.get_thread_detail(&parent).unwrap().unwrap().thread.active_run_id.unwrap();
+    drop(orch);
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_unconfirmed_wake_never_auto_replays", "--test-threads=1"])
+        .env(FIXTURE, &dir).spawn().unwrap();
+    let marker = dir.join("received");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline
+        && std::fs::read_to_string(&marker).ok().as_deref() != Some(wake.as_str())
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), wake.as_str());
+
+    let orch = open(&dir);
+    ProviderRuntimeRecoveryService::recover_on_startup(&orch).await.unwrap();
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert!(detail.thread.last_error.unwrap().contains("unconfirmed"));
+    assert_eq!(detail.runs[1].status, RunStatus::Interrupted);
+    assert_eq!(orch.get_delegated_task(&task.task_id).unwrap().unwrap().completion_delivery,
+        Some(CompletionDelivery::Claimed { run_id: wake }));
+    assert_eq!(orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap(),
+        DelegatedResultDeliveryOutcome::Skipped);
+    assert_eq!(orch.get_thread_detail(&parent).unwrap().unwrap().runs.len(), 2);
     drop(orch);
     std::fs::remove_dir_all(dir).unwrap();
 }

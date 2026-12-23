@@ -34,6 +34,7 @@ import {
 } from "./timelineMinimap";
 import {
   deriveDelegationNotification,
+  planWakeFolds,
   isSubagentReturnMessage,
   type TimelineDelegationNotification,
 } from "./timelineNotifications";
@@ -114,6 +115,7 @@ type TimelineSegment =
       kind: "delegation_notifications";
       key: string;
       notifications: readonly TimelineDelegationNotification[];
+      folded?: boolean;
       spacingClass: string;
     };
 
@@ -516,9 +518,21 @@ export function Timeline(props: TimelineProps) {
   const minimapAtEnd = signal(true);
   const minimapContainerHeight = signal(0);
   const minimapSideGutter = signal(48);
-  const itemRefs = new Map<string, ViewRef>();
+  // Ref callbacks may run before the context reset effect. Scope on access
+  // so that a reset cannot discard refs already mounted for the new thread.
+  let refsContext: string | undefined;
+  const mountedRows = new Map<string, ViewRef>();
+  const itemRefs = () => {
+    const key = timelineContext();
+    if (refsContext !== key) {
+      mountedRows.clear();
+      refsContext = key;
+    }
+    return mountedRows;
+  };
   let bottomAnchor: ViewRef | undefined;
   let lastContext: string | null = null;
+  const readyContext = signal<string | null>(null);
   let ignoreSubmitFromShiftEnter = false;
   let ignoreSubmitTimer: ReturnType<typeof setTimeout> | null = null;
   let escapePreviewTimer: ReturnType<typeof setTimeout> | null = null;
@@ -694,7 +708,11 @@ export function Timeline(props: TimelineProps) {
 
   const minimapItems = computed(() => deriveTimelineMinimapItems(items()));
 
+  const wakeFolds = computed(() =>
+    planWakeFolds(items(), runsById(), detail()?.delegatedTasks ?? []),
+  );
   const segments = computed<TimelineSegment[]>(() => {
+    const folds = wakeFolds();
     const list = items();
     const matches = searchMatchSet();
     const activeMatch = activeSearchMatchId();
@@ -702,7 +720,7 @@ export function Timeline(props: TimelineProps) {
 
     const raw: Array<
       | { kind: "work_group"; items: WorkLogItem[] }
-      | { kind: "delegation_notifications"; notifications: TimelineDelegationNotification[] }
+      | { kind: "delegation_notifications"; folded?: boolean; notifications: TimelineDelegationNotification[] }
       | { kind: "item"; item: NonWorkLogItem }
     > = [];
 
@@ -716,10 +734,11 @@ export function Timeline(props: TimelineProps) {
         }
         continue;
       }
+      if (folds.folded.has(item.id)) continue;
       const notification = deriveDelegationNotification(item);
       if (notification !== null) {
         const prev = raw[raw.length - 1];
-        if (prev !== undefined && prev.kind === "delegation_notifications") {
+        if (prev !== undefined && prev.kind === "delegation_notifications" && !prev.folded) {
           prev.notifications.push(notification);
         } else {
           raw.push({ kind: "delegation_notifications", notifications: [notification] });
@@ -727,6 +746,8 @@ export function Timeline(props: TimelineProps) {
         continue;
       }
       raw.push({ kind: "item", item });
+      const results = folds.atAnchor.get(item.id);
+      if (results) raw.push({ kind: "delegation_notifications", notifications: results, folded: true });
     }
 
     return raw.map((entry, index): TimelineSegment => {
@@ -768,7 +789,8 @@ export function Timeline(props: TimelineProps) {
             : "mb-4";
         return {
           kind: "delegation_notifications",
-          key: `dg:${first.id}`,
+          key: entry.folded ? `wake:${first.id}` : `dg:${first.id}`,
+          folded: entry.folded,
           notifications: entry.notifications,
           spacingClass,
         };
@@ -788,7 +810,10 @@ export function Timeline(props: TimelineProps) {
         next.kind === "item" &&
         next.item.type === "user_message" &&
         !isSubagentReturnMessage(next.item);
-      const spacingClass = isLast ? "mb-0" : groupedWithNext ? "mb-1" : "mb-4";
+      const continuation = next?.kind === "item" && next.item.type === "assistant_message" &&
+        next.item.runId && entry.item.runId && folds.targetByRunId.has(next.item.runId) &&
+        folds.targetByRunId.get(next.item.runId) === (folds.targetByRunId.get(entry.item.runId) ?? entry.item.runId);
+      const spacingClass = isLast ? "mb-0" : groupedWithNext || continuation ? "mb-1" : "mb-4";
 
       return {
         kind: "item",
@@ -865,8 +890,8 @@ export function Timeline(props: TimelineProps) {
     searchScrollTimer = setTimeout(() => {
       searchScrollTimer = null;
       const targetRef =
-        itemRefs.get(itemId) ??
-        (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
+        itemRefs().get(itemId) ??
+        (owningGroup !== undefined ? itemRefs().get(owningGroup.key) : undefined);
       targetRef?.reveal({ vertical: options.vertical, animated: options.animated });
     }, 0);
   };
@@ -1159,7 +1184,7 @@ export function Timeline(props: TimelineProps) {
     clearAnchorScrollTimer();
     pendingPaginationAnchor = null;
     savedFocusBeforeSearch = null;
-    itemRefs.clear();
+    mountedRows.clear();
   });
 
   effect(() => {
@@ -1197,12 +1222,12 @@ export function Timeline(props: TimelineProps) {
       clearAnchorScrollTimer();
       pendingPaginationAnchor = null;
       savedFocusBeforeSearch = null;
-      itemRefs.clear();
       lastRequestedKey = null;
       lastJumpCursorId = null;
       lastCitationKey = null;
       lastCitationCursorId = null;
       lastScrolledSearchKey = null;
+      readyContext.set(context);
     }
   });
 
@@ -1265,7 +1290,7 @@ export function Timeline(props: TimelineProps) {
       clearAnchorScrollTimer();
       anchorScrollTimer = setTimeout(() => {
         anchorScrollTimer = null;
-        itemRefs.get(anchorId)?.reveal({ vertical: "start", animated: false });
+        itemRefs().get(anchorId)?.reveal({ vertical: "start", animated: false });
       }, 0);
     }
   });
@@ -1358,6 +1383,8 @@ export function Timeline(props: TimelineProps) {
     const currentDetail = detail();
     const list = items();
     const isLoading = loadingEarlier();
+    // Navigation can arrive before the reset effect clears timers for the old thread.
+    if (readyContext() !== JSON.stringify([props.registry.activeEnvironmentId(), threadId])) return;
 
     if (reqId === null) {
       lastRequestedKey = null;
@@ -1396,8 +1423,8 @@ export function Timeline(props: TimelineProps) {
       clearRequestedScrollTimer();
       requestedScrollTimer = setTimeout(() => {
         const targetRef =
-          itemRefs.get(reqId) ??
-          (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
+          itemRefs().get(reqId) ??
+          (owningGroup !== undefined ? itemRefs().get(owningGroup.key) : undefined);
         // Let the initial layout and focus restoration finish before jumping.
         stickToBottom.set(false);
         targetRef?.reveal({ vertical: "center", animated: false });
@@ -1406,8 +1433,8 @@ export function Timeline(props: TimelineProps) {
         requestedScrollTimer = setTimeout(() => {
           requestedScrollTimer = null;
           if (highlightedItemId() !== reqId || targetThreadId() !== threadId) return;
-          const row = itemRefs.get(reqId) ??
-            (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
+          const row = itemRefs().get(reqId) ??
+            (owningGroup !== undefined ? itemRefs().get(owningGroup.key) : undefined);
           row?.reveal({ vertical: "nearest", animated: false });
         }, 120);
       }, 32);
@@ -1436,6 +1463,8 @@ export function Timeline(props: TimelineProps) {
     const currentDetail = detail();
     const list = items();
     const isLoading = loadingEarlier();
+    // Navigation can arrive before the reset effect clears timers for the old thread.
+    if (readyContext() !== JSON.stringify([props.registry.activeEnvironmentId(), threadId])) return;
 
     if (req === null) {
       lastCitationKey = null;
@@ -1499,7 +1528,7 @@ export function Timeline(props: TimelineProps) {
       clearRequestedScrollTimer();
       requestedScrollTimer = setTimeout(() => {
         requestedScrollTimer = null;
-        itemRefs.get(matched.id)?.reveal({ vertical: "center", animated: true });
+        itemRefs().get(matched.id)?.reveal({ vertical: "center", animated: true });
       }, 0);
       props.onClearRequestedCitation?.();
       return;
@@ -1781,7 +1810,7 @@ export function Timeline(props: TimelineProps) {
                     return (
                       <View
                         ref={(node) => {
-                          itemRefs.set(group().key, node);
+                          itemRefs().set(group().key, node);
                         }}
                         class="gap-2"
                       >
@@ -1791,7 +1820,7 @@ export function Timeline(props: TimelineProps) {
                           expanded={computed(() => expandedWorkGroups()[group().key] === true)}
                           highlightedItemId={highlightedItemId}
                           onItemRef={(id, node) => {
-                            itemRefs.set(id, node);
+                            itemRefs().set(id, node);
                           }}
                           onToggle={() => toggleWorkGroup(group().key)}
                           onOpenFile={props.onOpenFile}
@@ -1809,6 +1838,7 @@ export function Timeline(props: TimelineProps) {
                     );
                     return (
                       <DelegationNotificationGroup
+                        folded={group().folded === true}
                         notifications={computed(() => group().notifications)}
                         expandedIds={expandedDelegationNotifications}
                         highlightedItemId={highlightedItemId}
@@ -1818,7 +1848,7 @@ export function Timeline(props: TimelineProps) {
                         onOpenThread={openDelegationThread}
                         canOpenGroup={props.onOpenThread !== undefined}
                         onItemRef={(id, node) => {
-                          itemRefs.set(id, node);
+                          itemRefs().set(id, node);
                         }}
                       />
                     );
@@ -1833,7 +1863,7 @@ export function Timeline(props: TimelineProps) {
                     return (
                       <View
                         ref={(node) => {
-                          itemRefs.set(item().id, node);
+                          itemRefs().set(item().id, node);
                         }}
                         class="gap-2 rounded-lg"
                         classList={{
@@ -1989,6 +2019,7 @@ export function Timeline(props: TimelineProps) {
 }
 
 function DelegationNotificationGroup(props: {
+  folded: boolean;
   notifications: Accessor<readonly TimelineDelegationNotification[]>;
   expandedIds: Accessor<Record<TurnItemId, boolean>>;
   highlightedItemId: Accessor<TurnItemId | null>;
@@ -2003,7 +2034,7 @@ function DelegationNotificationGroup(props: {
   const compact = computed(() => {
     const rows = props.notifications();
     const parent = rows[0]?.completedParentRunId;
-    return rows.length > 1 && !!parent && rows.every(row => row.completedParentRunId === parent);
+    return props.folded || (rows.length > 1 && !!parent && rows.every(row => row.completedParentRunId === parent));
   });
   const showRows = signal(false);
   effect(() => {
@@ -2016,14 +2047,15 @@ function DelegationNotificationGroup(props: {
       testID={`timeline-delegation-group-${firstId()}`}
       class="gap-0.5 rounded-lg border border-border/50 bg-muted/15 p-1"
     >
-      <If when={props.notifications().length > 1}>
+      <If when={props.folded || props.notifications().length > 1}>
         <View class="flex-row items-center gap-1.5 px-1">
           <UiIcon name="bot" class="size-3 shrink-0 tint-muted-foreground" />
           <Text
             testID={`timeline-delegation-group-count-${firstId()}`}
             class="text-[11px] font-medium text-muted-foreground"
           >
-            {`${props.notifications().length} agent updates`}
+            {props.folded && props.notifications().length === 1
+              ? props.notifications()[0]?.preview : `${props.notifications().length} agent updates`}
           </Text>
           <If when={compact()}>
             <UiButton

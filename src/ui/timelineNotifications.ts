@@ -109,3 +109,60 @@ export function groupConsecutiveDelegationNotifications(
   flush();
   return groups;
 }
+
+// Group display only. The original run and item ids remain authoritative for
+// citations, forks, search and accounting. Never move an assistant reply.
+export function planWakeFolds(
+  items: readonly TurnItem[],
+  runs: ReadonlyMap<RunId, Pick<import("../contracts").RunRecord,
+    "threadId" | "status" | "createdBy" | "creationSource">>,
+  tasks: readonly Pick<import("../contracts").DelegatedTaskRecord,
+    "taskId" | "parentThreadId" | "parentRunId" | "childThreadId">[],
+) {
+  const owner = new Map(tasks.map(task => [task.taskId, task]));
+  const targetByRunId = new Map<RunId, RunId>();
+  const folded = new Set<TurnItemId>();
+  const atAnchor = new Map<TurnItemId, TimelineDelegationNotification[]>();
+  let anchor: SubagentReturnMessage | null = null;
+  let candidate: SubagentReturnMessage | null = null;
+  for (const item of items) {
+    if (item.type === "user_message") {
+      const source = projectDelegatedNotification(item)?.source;
+      const run = item.runId ? runs.get(item.runId) : undefined;
+      if (anchor?.runId && item.runId && item.runId !== anchor.runId &&
+          item.threadId === anchor.threadId && run?.threadId === item.threadId &&
+          run.status === "completed" && run.createdBy === "agent" && run.creationSource === "server" &&
+          source?.kind === "delegated_task" && source.status === "completed" &&
+          source.parentRunId === anchor.runId && source.taskIds.length > 0 &&
+          source.taskIds.every(id => {
+            const task = owner.get(id);
+            return task?.parentThreadId === item.threadId && task.parentRunId === source.parentRunId &&
+              (source.taskIds.length > 1 || task.childThreadId === item.senderThreadId);
+          })) {
+        candidate = item;
+      } else {
+        candidate = null;
+        anchor = item.createdBy === "user" ? item : null;
+      }
+      continue;
+    }
+    if (!anchor?.runId || !item.runId) continue;
+    if (candidate?.runId === item.runId && item.type === "assistant_message" &&
+        !item.streaming && item.text.trim() && item.threadId === anchor.threadId) {
+      const row = deriveDelegationNotification(candidate);
+      if (row) {
+        const rows = atAnchor.get(anchor.id) ?? [];
+        rows.push(row);
+        atAnchor.set(anchor.id, rows);
+        folded.add(candidate.id);
+        targetByRunId.set(item.runId, anchor.runId);
+      }
+      candidate = null;
+    } else if (item.runId !== candidate?.runId && item.runId !== anchor.runId &&
+               targetByRunId.get(item.runId) !== anchor.runId) {
+      anchor = null;
+      candidate = null;
+    }
+  }
+  return { atAnchor, folded, targetByRunId };
+}

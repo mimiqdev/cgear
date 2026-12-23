@@ -14,6 +14,7 @@ import {
   deriveDelegationNotification,
   groupConsecutiveDelegationNotifications,
   isSubagentReturnMessage,
+  planWakeFolds,
 } from "./timelineNotifications";
 
 type UserMessage = Extract<TurnItem, { type: "user_message" }>;
@@ -262,4 +263,36 @@ test("a mixed cohort opens the list and never masquerades as one child or a huma
   expect(row?.badge?.tone).toBe("danger");
   expect(deriveTimelineMinimapItems([item])).toHaveLength(0);
   expect(deriveDelegationNotification({ ...item, createdBy: "user" })).toBeNull();
+});
+
+test("completed wakes fold only into the uninterrupted owner of every task", () => {
+  const parent = makeUser("parent");
+  const wake: UserMessage = {
+    ...makeReturn("wake"), senderThreadId: undefined,
+    notification: { kind: "delegated_task", parentRunId: "run-parent", taskIds: ["a", "b"],
+      status: "completed", title: "Two tasks" },
+  };
+  const answer = makeAssistant("wake", "Answer");
+  answer.id = "answer";
+  const run = { threadId: parent.threadId, status: "completed", createdBy: "agent", creationSource: "server" } as const;
+  const tasks = ["a", "b"].map(taskId => ({
+    taskId, parentThreadId: parent.threadId, parentRunId: "run-parent", childThreadId: taskId,
+  }));
+  const runs = new Map([["run-wake", run]]);
+  const items = [parent, wake, answer];
+  const folded = planWakeFolds(items, runs, tasks);
+  expect(folded.folded.has(wake.id)).toBe(true);
+  expect(folded.targetByRunId.get("run-wake")).toBe("run-parent");
+  expect(folded.atAnchor.get("parent")?.[0]?.id).toBe(wake.id);
+  for (const list of [[wake, answer], [parent, wake], [parent, makeUser("next"), wake, answer],
+    [parent, wake, makeUser("next"), answer], [parent, makeAssistant("unrelated", "Other"), wake, answer]]) {
+    expect(planWakeFolds(list, runs, tasks).folded.size).toBe(0);
+  }
+  expect(planWakeFolds(items, runs, tasks.slice(1)).folded.size).toBe(0);
+  expect(planWakeFolds(items, runs, tasks.map(t => ({ ...t, parentThreadId: "elsewhere" }))).folded.size).toBe(0);
+  for (const status of ["queued", "running", "failed", "interrupted", "cancelled"] as const) {
+    expect(planWakeFolds(items, new Map([["run-wake", { ...run, status }]]), tasks).folded.size).toBe(0);
+  }
+  if (wake.notification?.kind === "delegated_task") wake.notification.status = "failed";
+  expect(planWakeFolds(items, runs, tasks).folded.size).toBe(0);
 });

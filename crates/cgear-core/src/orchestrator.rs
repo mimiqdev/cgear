@@ -56,6 +56,7 @@ impl Default for OrchestratorConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelegatedResultDeliveryOutcome {
+    Deferred,
     Delivered,
     Skipped,
 }
@@ -2055,6 +2056,41 @@ impl Orchestrator {
         Ok(updated_task)
     }
 
+    /// Preserve the original prompt for explicit resume. Never loop on a
+    /// provider refusal or silently replay an ambiguous transport failure.
+    pub(crate) async fn hold_unstarted_completion(
+        &self, effect_id: &str, thread_id: &ThreadId, run_id: &RunId, error: &str,
+    ) -> Result<bool> {
+        let _guard = self.command_lock.lock().await;
+        let mut held = false;
+        self.sink.write_internal_with(|tx| {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            let Some(run) = ProjectionStore::get_run(tx, run_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            if thread.archived_at.is_some() || thread.active_run_id.as_ref() != Some(run_id)
+                || run.thread_id != *thread_id || run.status != RunStatus::Queued || run.started_at.is_some()
+            {
+                return Ok(InternalWrite::default());
+            }
+            let now = IsoDateTime::now();
+            ProjectionStore::settle_outbox_effect(tx, effect_id, false, Some(error), &now)?;
+            thread.active_run_id = None;
+            thread.queue_held = true;
+            thread.status = ThreadStatus::Error;
+            thread.last_error = Some(format!("Delegated result delivery unconfirmed. Check before resuming the queue. {error}"));
+            thread.updated_at = now;
+            held = true;
+            Ok(InternalWrite {
+                events: vec![thread_event(thread_id, OrchestrationEvent::ThreadUpdated { thread })],
+                ..Default::default()
+            })
+        })?;
+        Ok(held)
+    }
+
     /// Commit provider acceptance and the successful outbox receipt together.
     /// A concurrent explicit observation or disposal takes precedence.
     pub(crate) async fn settle_completion_delivery(
@@ -2174,7 +2210,13 @@ impl Orchestrator {
             }
             if let Some(err) = check_handoff_mutation_lock(&parent_thread) {
                 release_claimed_notification(tx, &entry.id)?;
-                deferred_error = Some(err);
+                if parent_thread.handoff.as_ref().is_some_and(|h| matches!(
+                    h.status, ThreadHandoffStatus::Offered | ThreadHandoffStatus::Transferring
+                )) {
+                    outcome = DelegatedResultDeliveryOutcome::Deferred;
+                } else {
+                    deferred_error = Some(err);
+                }
                 return Ok(InternalWrite::default());
             }
 
@@ -6301,6 +6343,32 @@ fn build_command(
                 && let Some(mut run) = ProjectionStore::get_run(tx, &rid)?
                 && run.status.is_active()
             {
+                if run.thread_id != thread_id || thread.active_run_id.as_ref() != Some(&rid) {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: "interrupt target is not the active run".to_owned(),
+                    });
+                }
+                // Explicit stop wins over an outstanding automatic wake. A
+                // late provider receipt cannot resurrect the disposed claim.
+                if let Some(DelegatedNotification::DelegatedTask { task_ids, .. }) =
+                    ProjectionStore::run_input_origin(tx, &thread_id, &rid)?.1
+                {
+                    for id in task_ids {
+                        let Some(mut task) = ProjectionStore::get_delegated_task(tx, &id)? else { continue };
+                        if task.parent_thread_id == thread_id &&
+                            matches!(&task.completion_delivery, Some(CompletionDelivery::Claimed { run_id }) if run_id == &rid)
+                        {
+                            task.completion_delivery = Some(CompletionDelivery::Disposed);
+                            task.notification_disposed_at = Some(now.clone());
+                            task.observed_by_parent_run_id = None;
+                            task.updated_at = now.clone();
+                            events.push(thread_event(&thread_id, OrchestrationEvent::DelegatedTaskUpdated { task }));
+                        }
+                    }
+                }
                 interrupted_active = true;
                 run.status = RunStatus::Interrupted;
                 run.completed_at = Some(now.clone());
@@ -8325,7 +8393,8 @@ fn waiting_completion(
            ))
            AND NOT EXISTS (
              SELECT 1 FROM effect_outbox e WHERE e.thread_id = r.thread_id
-               AND e.effect_type = 'startTurn' AND json_extract(e.payload_json, '$.runId') = r.id
+               AND e.effect_type = 'startTurn' AND e.status != 'failed'
+               AND json_extract(e.payload_json, '$.runId') = r.id
            )
          ORDER BY r.ordinal DESC LIMIT 1",
         params![parent.id.as_str(), parent.active_run_id.as_ref().map(RunId::as_str),

@@ -294,14 +294,21 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
     await meta.filter({ hasText: "Turn 1 of 18" }).waitFor();
     await page.keyboard.press("Enter");
     const first = page.getByTestId("timeline-scroll").getByText("verify shared approval", { exact: true }).first();
-    const waitInView = async locator => page.waitForFunction(el => {
-      const container = el.closest('[data-testid="timeline-scroll"]').getBoundingClientRect();
-      const row = el.getBoundingClientRect();
-      return row.top >= container.top && row.bottom <= container.bottom;
-    }, await locator.elementHandle()).catch(async error => {
+    const waitInView = async locator => {
+      const deadline = Date.now() + 10000;
+      // Snapshots can replace the node while a thread opens. Re-resolve it
+      // each frame, still requiring the entire row inside its own viewport.
+      while (Date.now() < deadline) {
+        if (await locator.evaluate(el => {
+          const container = el.closest('[data-testid="timeline-scroll"]').getBoundingClientRect();
+          const row = el.getBoundingClientRect();
+          return row.height > 0 && row.top >= container.top && row.bottom <= container.bottom;
+        })) return;
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+      }
       await page.screenshot({ path: path.join(evidenceDir, "timeline-jump-failure.png") });
-      throw error;
-    });
+      throw new Error("Timeline target did not enter viewport: " + locator);
+    };
     await waitInView(first);
     record("timeline-home", true, "Home and Enter reveal the first prompt");
     await page.mouse.move(80, 200);
@@ -401,6 +408,14 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       modelSelection: { instanceId: "pi", model: "default", options: [] },
       runtimeMode: "approval-required", interactionMode: "default",
     });
+    const fold = page.getByTestId(/^timeline-delegation-group-toggle-/).first();
+    await fold.waitFor();
+    const reply = page.getByTestId("timeline-scroll").getByText("Parent received result", {exact:true});
+    await reply.waitFor();
+    record("delegation-fold", !await page.getByTestId(/^timeline-delegation-status-/).count() &&
+      await reply.count() === 1, "completed wake keeps one reply and folds the redundant result");
+    await page.screenshot({ path: path.join(evidenceDir, "delegated-fold.png") });
+    await fold.click();
     await page.getByTestId(/^timeline-delegation-status-/).filter({ hasText: "Completed" }).first().waitFor();
     const returns = (await detail()).items.filter(item => item.notification?.taskIds?.includes(resultTask));
     const result = returns[0];

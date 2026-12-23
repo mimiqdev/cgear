@@ -1,5 +1,14 @@
 # A24 委派回执第 1 批：原子结果投递、重启恢复、去重与队列保护（`cgear-core`）
 
+## 2026-12-24 · A24.3–6 本地联合验收
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/orchestration-v2/Orchestrator.ts` 18442–18564 与 [时间线归组](a24-timeline.md)。
+
+- Offered 或 Transferring 时释放邮箱认领，同一出箱项按 250 ms 至 32 s 指数退避。解除交接锁后继续。Released 不自动重试。
+- 未被工作进程领取的唤醒在重启时暂停。适配器拒收且尚未启动时保留原轮次，核实后用 Resume queue 恢复。用户显式中断会处置该轮尚未确认的唤醒。
+- 临时 SQLite 子进程在模拟适配器收到消息并写下标记、尚未返回时被测试父进程终止。重开后该运行中断，任务保留 claimed，线程提示未确认，重复请求不会生成第二个唤醒。请核实子线程结果。此测试不证明外部 CLI 和数据库之间能严格做到恰好一次。
+- `cargo test --offline -p cgear-core --test a24_delegated_delivery_batch1 --test phase1_restart_receipts --test a45_queue_batch1 --test restart_continuation_integration --test phase2_resilience -- --test-threads=1` 通过 54 项。未测试跨机回传与真实 CLI 断管。
+
 ## 2026-12-24 · A24.3 本地完成结果五态持久化
 
 参照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 下 `apps/server/src/orchestration-v2/Orchestrator.ts` 17536–17689、18442–18482 与 `apps/web/src/components/chat/ProviderSubagentBar.tsx`。保留 C-Gear 的直接引导和出箱机制。

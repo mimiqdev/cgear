@@ -1702,6 +1702,7 @@ fn reconcile_interrupted_state(
         let threads = ProjectionStore::list_threads(tx, true)?;
         let shells: HashMap<_, _> = threads.iter().map(|t| (&t.id, t)).collect();
         let mut held = std::collections::HashSet::new();
+        let mut unconfirmed = std::collections::HashSet::new();
         for mut run in ProjectionStore::list_active_runs(tx)? {
             let Some(thread) = shells.get(&run.thread_id) else { continue };
             let ordinary = thread.goal.is_none()
@@ -1709,13 +1710,17 @@ fn reconcile_interrupted_state(
                 && !is_handoff_locked(thread)
                 && run.created_by == Actor::User;
             if run.status == RunStatus::Queued {
+                let wake = run.created_by == Actor::Agent && run.creation_source == CreationSource::Server
+                    && thread.archived_at.is_none()
+                    && matches!(ProjectionStore::run_input_origin(tx, &run.thread_id, &run.id)?.1,
+                        Some(cgear_contracts::DelegatedNotification::DelegatedTask { .. }));
                 if thread.active_run_id.as_ref() != Some(&run.id) {
-                    if ordinary {
+                    if ordinary || wake {
                         held.insert(run.thread_id.clone());
                     }
                     continue;
                 }
-                if ordinary && run.started_at.is_none() && tx.query_row(
+                if (ordinary || wake) && run.started_at.is_none() && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM effect_outbox
                      WHERE thread_id = ?1 AND effect_type = 'startTurn'
                        AND json_extract(payload_json, '$.runId') = ?2
@@ -1732,6 +1737,21 @@ fn reconcile_interrupted_state(
                     });
                     continue;
                 }
+            }
+            // A process can die after writing to the adapter but before recording
+            // acceptance. Do not authorize replay, even on a goal thread.
+            if run.created_by == Actor::Agent && run.creation_source == CreationSource::Server
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM effect_outbox
+                     WHERE thread_id = ?1 AND effect_type = 'startTurn'
+                       AND json_extract(payload_json, '$.runId') = ?2 AND status = 'running')",
+                    params![run.thread_id.as_str(), run.id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )?
+                && matches!(ProjectionStore::run_input_origin(tx, &run.thread_id, &run.id)?.1,
+                    Some(cgear_contracts::DelegatedNotification::DelegatedTask { .. }))
+            {
+                unconfirmed.insert(run.thread_id.clone());
             }
             run.status = RunStatus::Interrupted;
             run.completed_at = Some(now.clone());
@@ -1807,7 +1827,11 @@ fn reconcile_interrupted_state(
                 thread.active_run_id = None;
                 thread.pending_request_count = 0;
                 thread.status = ThreadStatus::Interrupted;
-                thread.last_error = Some(reason.clone());
+                thread.last_error = Some(if unconfirmed.contains(&thread.id) {
+                    "Delegated delivery unconfirmed after interruption. Check the child result before sending again.".into()
+                } else {
+                    reason.clone()
+                });
                 thread.updated_at = now.clone();
                 events.push(PendingEvent {
                     aggregate_kind: AggregateKind::Thread,
@@ -2117,6 +2141,7 @@ async fn run_lane_loop(
             let now = IsoDateTime::now();
             let err_msg = match &res {
                 Ok(EffectOutcome::Completed | EffectOutcome::CompletionAccepted(..)) => None,
+                Ok(EffectOutcome::AlreadySettled) => Some("Delegated delivery deferred".to_owned()),
                 Ok(EffectOutcome::StartSkipped) => Some("Run stopped before provider delivery".to_owned()),
                 Err(err) => Some(err.to_string()),
             };
@@ -2138,7 +2163,9 @@ async fn run_lane_loop(
                 );
             }
 
-            if let Ok(EffectOutcome::CompletionAccepted(run_id, ids)) = &res {
+            if matches!(&res, Ok(EffectOutcome::AlreadySettled)) {
+                // The effect was held for review or rescheduled behind a handoff.
+            } else if let Ok(EffectOutcome::CompletionAccepted(run_id, ids)) = &res {
                 if let Err(error) = orch_exec.settle_completion_delivery(
                     &effect.effect_id, &effect.thread_id, run_id, ids, &now,
                 ).await {
@@ -2173,6 +2200,7 @@ async fn run_lane_loop(
 // Only a delivered StartTurn may consume a compaction summary. Skipped starts
 // settle unsuccessfully without emitting a second failure for a terminal run.
 enum EffectOutcome {
+    AlreadySettled,
     CompletionAccepted(RunId, Vec<DelegatedTaskId>),
     Completed,
     StartSkipped,
@@ -2297,6 +2325,7 @@ async fn execute_effect(
                 developer_instructions,
             };
 
+            let delegated_wake = matches!(&notification, Some(cgear_contracts::DelegatedNotification::DelegatedTask { .. }));
             let start_result = async {
                 let attachments = crate::attachments::AttachmentStore::hydrate_attachments(
                     orchestrator.attachment_store().as_deref(),
@@ -2452,6 +2481,11 @@ async fn execute_effect(
             .await;
 
             if let Err(err) = start_result {
+                if delegated_wake && orchestrator.hold_unstarted_completion(
+                    &stored.effect_id, thread_id, run_id, &err.to_string(),
+                ).await? {
+                    return Ok(EffectOutcome::AlreadySettled);
+                }
                 let still_eligible = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
@@ -2716,13 +2750,30 @@ async fn execute_effect(
                         .supports_active_steering
                         .then_some(sid)
                 });
-            orchestrator
+            let outcome = orchestrator
                 .deliver_delegated_result(
                     parent_thread_id,
                     task_id,
                     steerable_session_id.as_ref(),
                 )
                 .await?;
+            if outcome == crate::orchestrator::DelegatedResultDeliveryOutcome::Deferred {
+                // Only transient handoff locks qualify. No provider was called.
+                let delay_ms = 250_i64 << stored.attempt_count.saturating_sub(1).min(7);
+                let next = (chrono::Utc::now() + chrono::Duration::milliseconds(delay_ms))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<()> {
+                    tx.execute(
+                        "UPDATE effect_outbox SET status = 'pending', available_at = ?1,
+                         updated_at = ?2, lease_owner = NULL, lease_expires_at = NULL
+                         WHERE effect_id = ?3 AND status = 'running' AND attempt_count = ?4",
+                        params![next, IsoDateTime::now().as_str(), stored.effect_id, stored.attempt_count],
+                    )?;
+                    Ok(())
+                })?;
+                return Ok(EffectOutcome::AlreadySettled);
+            }
             Ok(EffectOutcome::Completed)
         }
         OutboxEffect::NotifyDelegatedQuestion {

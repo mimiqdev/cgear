@@ -1,5 +1,11 @@
 # 阶段 1：A24 时间线委派通知与用户消息分流（第 1 批）
 
+## 2026-12-24 · A24.5–6 归组与跨线程定位
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/client-runtime/src/state/subagentRuntime.ts` 125–152 与 `apps/web/src/components/chat/MessagesTimeline.logic.ts` 1253–1328。只有所有来源任务同属可见的人工父轮、自动唤醒已完成并有完整回复且没有跨过其他提问时，才将回执收至原轮次。原文可展开，回复顺序和引用 ID 保留。失败、提问与缺少父轮的回执保留独立显示。
+
+跨线程定位等待上下文重置完成，避免新请求的滚动定时器被旧线程清除。`nsh check` 和通知、缩略导航、引用、计划、Markdown、队列的 12 个测试文件共 55 项通过。隔离 Chromium `drive.mjs --approval` 72 项通过，含 `delegation-fold` 与 `search-jump`。
+
 2026-12-24 [合并回执](a24-batch1.md)以多个任务 ID 标识来源，点开进入子代理列表。单条回执仍直达对应子线程。
 
 ## 2026-12-24 主线集成与复测

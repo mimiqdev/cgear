@@ -1,6 +1,6 @@
 # Chat, Timeline, ModelPicker & Composer
 
-The approval driver holds a queue with one human follow-up, completes two sibling tasks and opens the combined result in the inspector. Check `delegated-cohort.png` for one editable human row and a single notification.
+Check `delegated-fold.png` for the collapsed result under its original parent turn. The approval driver holds a queue with one human follow-up, completes two sibling tasks and opens the combined result in the inspector. Check `delegated-cohort.png` for one editable human row and a single notification.
 
 ## Sub-features
 - Expand a delegated result in the timeline or open its child in the inspector. Successful consecutive results from the same parent turn share a collapsed group. Queued automatic deliveries stay outside the editable composer queue.
