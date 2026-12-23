@@ -5,16 +5,19 @@ type Input = Extract<TurnItem, { type: "user_message" }>;
 export type NotificationItem = Pick<Input, "id" | "threadId" | "runId" | "createdAt"> & {
   type: "notification";
   source: DelegatedNotification;
-  senderThreadId: string;
+  senderThreadId: string | null;
 };
 
 // Keep full prompts in the thread store for delivery and inspection. Never infer a
 // notification from text, lineage alone, or an unrelated server-generated turn.
 export function projectDelegatedNotification(item: TurnItem): NotificationItem | null {
   if (item.type !== "user_message" || item.createdBy !== "agent" ||
-      item.creationSource !== "server" || !item.senderThreadId || !item.notification) return null;
+      item.creationSource !== "server" || !item.notification) return null;
   const { id, threadId, runId, createdAt, senderThreadId, notification } = item;
-  return { type: "notification", id, threadId, runId, createdAt, senderThreadId, source: notification };
+  const combined = notification.kind === "delegated_task" && notification.taskIds.length > 1;
+  if (!combined && !senderThreadId?.trim()) return null;
+  return { type: "notification", id, threadId, runId, createdAt,
+    senderThreadId: combined ? null : senderThreadId!, source: notification };
 }
 
 // Match A46 for inputs present in the loaded window. An inline steer does not

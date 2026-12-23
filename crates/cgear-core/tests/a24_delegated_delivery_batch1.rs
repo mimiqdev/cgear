@@ -945,6 +945,11 @@ async fn delegated_delivery_respects_queue_held_and_existing_user_queue_priority
         send_user_message(&orch, &parent, user_queued.clone(), "User follow-up", true).await,
         CommandReceiptStatus::Accepted
     );
+    // Keep the human lane strictly earlier even on a millisecond clock.
+    orch.db().lock().unwrap().connection().execute(
+        "UPDATE runs SET requested_at='2026-01-01T00:00:00.000Z' WHERE id=?1",
+        [user_queued.as_str()],
+    ).unwrap();
     // Interrupting r1 with a queued user follow-up sets queue_held = true and leaves parent idle/interrupted.
     let interrupt_r = orch
         .dispatch(OrchestrationCommand::RunInterrupt {
@@ -1051,6 +1056,11 @@ async fn delegated_delivery_queues_behind_user_message_when_parent_is_running() 
         send_user_message(&orch, &parent, user_queued.clone(), "User queued", true).await,
         CommandReceiptStatus::Accepted
     );
+    // Keep the human lane strictly earlier even on a millisecond clock.
+    orch.db().lock().unwrap().connection().execute(
+        "UPDATE runs SET requested_at='2026-01-01T00:00:00.000Z' WHERE id=?1",
+        [user_queued.as_str()],
+    ).unwrap();
 
     settle_run(
         &orch,
@@ -1184,5 +1194,148 @@ async fn provider_receives_correct_sender_for_child_steer_and_fallback() {
         }
         assert_eq!(adapter.steers.lock().unwrap().len(), 1);
         worker.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn queued_siblings_share_one_wake_and_one_provider_prompt_even_on_failure() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let run = RunId::generate();
+    send_user_message(&orch, &parent, run.clone(), "Audit", false).await;
+    let first = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    let second = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &first.child_thread_id, first.child_run_id.as_ref().unwrap(), "First finding").await;
+    orch.ingest_provider_event(ProviderEvent::TurnFailed {
+        thread_id: second.child_thread_id.clone(),
+        run_id: second.child_run_id.clone().unwrap(),
+        native_turn_id: None,
+        message: "Second failure".to_owned(),
+        code: None,
+        retryable: false,
+        failed_at: IsoDateTime::now(),
+    }).await.unwrap();
+    let (one, two) = tokio::join!(
+        orch.deliver_delegated_result(&parent, &first.task_id, None),
+        orch.deliver_delegated_result(&parent, &second.task_id, None),
+    );
+    assert_eq!(one.unwrap(), DelegatedResultDeliveryOutcome::Delivered);
+    assert_eq!(two.unwrap(), DelegatedResultDeliveryOutcome::Delivered);
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 2);
+    let wake = &detail.runs[1].id;
+    let items: Vec<_> = detail.items.iter().filter_map(|item| match item {
+        TurnItem::UserMessage { run_id: Some(id), notification: Some(source),
+            text, sender_thread_id: None, .. } if id == wake => Some((source, text)),
+        _ => None,
+    }).collect();
+    assert_eq!(items.len(), 1);
+    let (source, text) = items[0];
+    let cgear_contracts::DelegatedNotification::DelegatedTask {
+        task_ids, parent_run_id, status, ..
+    } = source else { panic!("expected completion") };
+    assert_eq!(parent_run_id, &run);
+    assert_eq!(task_ids.len(), 2);
+    assert_eq!(*status, RunStatus::Failed);
+    for task in [&first, &second] {
+        assert!(task_ids.contains(&task.task_id));
+        assert_eq!(text.matches(task.task_id.as_str()).count(), 1);
+        assert_eq!(orch.get_delegated_task(&task.task_id).unwrap().unwrap()
+            .observed_by_parent_run_id.as_ref(), Some(wake));
+        assert_eq!(orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap(),
+            DelegatedResultDeliveryOutcome::Skipped);
+    }
+    assert!(text.contains("First finding") && text.contains("Second failure"));
+    settle_run(&orch, &parent, &run, "Done").await;
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(MockAdapter::new(false));
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    wait_until(Duration::from_secs(5), || !adapter.starts.lock().unwrap().is_empty()).await;
+    worker.shutdown().await;
+    let starts = adapter.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(&starts[0].run_id, wake);
+    assert_eq!(starts[0].message.sender_thread_id, None);
+    assert_eq!(&starts[0].message.text, text);
+}
+
+#[tokio::test]
+async fn issued_start_is_never_rewritten_while_waiting_for_turn_started() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let run = RunId::generate();
+    send_user_message(&orch, &parent, run.clone(), "Audit", false).await;
+    let first = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    let second = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &parent, &run, "Done").await;
+    for task in [&first, &second] {
+        settle_run(&orch, &task.child_thread_id, task.child_run_id.as_ref().unwrap(), "result").await;
+        orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap();
+    }
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 3);
+    assert_eq!(detail.thread.active_run_id.as_ref(), Some(&detail.runs[1].id));
+    for (index, task) in [first, second].iter().enumerate() {
+        assert!(detail.items.iter().any(|item| matches!(item,
+            TurnItem::UserMessage { run_id: Some(id), sender_thread_id: Some(sender), .. }
+                if id == &detail.runs[index + 1].id && sender == &task.child_thread_id)));
+    }
+}
+
+#[tokio::test]
+async fn queue_interleaves_lane_heads_after_manual_reordering() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let active = RunId::generate();
+    send_user_message(&orch, &parent, active.clone(), "Active", false).await;
+    let mut ids = Vec::new();
+    for text in ["older user", "question", "completion", "newer user"] {
+        let id = RunId::generate();
+        send_user_message(&orch, &parent, id.clone(), text, true).await;
+        ids.push(id);
+    }
+    // Fix request times independently of machine speed. Both automated heads tie.
+    let question = serde_json::json!({
+        "kind":"delegated_question", "title":"Question", "taskId":"q",
+        "requestId":"req", "requestKind":"user-input"
+    });
+    let completion = serde_json::json!({
+        "kind":"delegated_task", "title":"Finished", "taskIds":["c"],
+        "parentRunId":active, "status":"completed"
+    });
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            for (index, second) in [1, 2, 2, 3].iter().enumerate() {
+                tx.execute("UPDATE runs SET requested_at=?1 WHERE id=?2",
+                    rusqlite::params![format!("2026-12-24T00:00:0{second}.000Z"), ids[index].as_str()])?;
+            }
+            for (index, source) in [(1, question), (2, completion)] {
+                tx.execute("UPDATE runs SET created_by='agent', creation_source='server' WHERE id=?1",
+                    [ids[index].as_str()])?;
+                tx.execute("UPDATE turn_items SET payload_json=json_set(payload_json,
+                    '$.notification', json(?1), '$.createdBy', 'agent',
+                    '$.creationSource', 'server', '$.senderThreadId', 'child') WHERE run_id=?2",
+                    rusqlite::params![source.to_string(), ids[index].as_str()])?;
+            }
+            Ok(())
+        }).unwrap();
+    }
+    let receipt = orch.dispatch(OrchestrationCommand::RunReorderQueued {
+        command_id: CommandId::generate(),
+        thread_id: parent.clone(),
+        run_ids: [3, 1, 2, 0].map(|i| ids[i].clone()).to_vec(),
+    }).await.unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    let mut current = &active;
+    for index in [2, 1, 3, 0] {
+        settle_run(&orch, &parent, current, "Done").await;
+        let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        assert_eq!(detail.thread.active_run_id.as_ref(), Some(&ids[index]));
+        current = &ids[index];
     }
 }

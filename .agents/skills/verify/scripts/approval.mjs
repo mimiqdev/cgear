@@ -471,6 +471,36 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       sub.threadId === queueThread && unsub.threadId === queueThread && sub.itemId === unsub.itemId,
       "expand and collapse subscribe and release one command");
 
+    const heldRun = (await queueDetail()).thread.activeRunId;
+    await request("rpc/dispatch", {
+      type: "runInterrupt", commandId: crypto.randomUUID(), threadId: queueThread,
+      runId: heldRun, holdQueue: true,
+    });
+    const siblingIds = [crypto.randomUUID(), crypto.randomUUID()];
+    for (const id of siblingIds) {
+      await request("rpc/dispatch", {
+        type: "delegatedTaskCreate", commandId: crypto.randomUUID(), taskId: id,
+        parentThreadId: queueThread, parentRunId: heldRun, childThreadId: "thr_" + crypto.randomUUID(),
+        childRunId: crypto.randomUUID(), title: "A24 sibling", task: "Report delegated result",
+        wakePolicy: "on_complete", modelSelection: { instanceId: "pi", model: "default", options: [] },
+        runtimeMode: "approval-required", interactionMode: "default",
+      });
+      await page.getByTestId(/^timeline-delegation-summary-/)
+        .filter({ hasText: id === siblingIds[0] ? "A24 sibling" : "2 delegated tasks" }).first().waitFor();
+    }
+    const held = await queueDetail();
+    const combined = held.items.filter(item => item.notification?.parentRunId === heldRun);
+    const batch = combined[0];
+    record("delegation-cohort", held.thread.queueHeld && combined.length === 1 &&
+      siblingIds.every(id => batch.notification.taskIds.includes(id)) &&
+      held.runs.filter(run => run.status === "queued" && run.createdBy === "agent").length === 1 &&
+      !await page.getByTestId("queued-edit-" + batch.runId).count() && await edit.isVisible() &&
+      !await page.getByTestId("timeline-user-message-" + batch.id).count(),
+      "held queue has one combined wake and one editable human message");
+    await page.getByTestId("timeline-delegation-open-" + batch.id).click();
+    await page.getByTestId(/^subagent-row-thr_/).first().waitFor();
+    await page.screenshot({ path: path.join(evidenceDir, "delegated-cohort.png") });
+
     const planThread = "thr_" + crypto.randomUUID();
     await request("rpc/dispatch", {
       ...base, type: "threadCreate", commandId: crypto.randomUUID(), threadId: planThread,

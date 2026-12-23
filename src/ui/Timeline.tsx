@@ -69,7 +69,7 @@ export interface TimelineProps {
   onQuoteCitation?: (citation: AssistantCitation) => void;
   requestedItemId?: TurnItemId | null;
   onClearRequestedItem?: () => void;
-  onOpenThread?: (threadId: ThreadId) => void;
+  onOpenThread?: (threadId: ThreadId | null) => void;
   citationEditorOpen?: boolean;
   requestedCitation?: AssistantCitationJumpRequest | null;
   onClearRequestedCitation?: () => void;
@@ -831,12 +831,12 @@ export function Timeline(props: TimelineProps) {
     );
   };
 
-  const openDelegationThread = (childThreadId: ThreadId) => {
+  const openDelegationThread = (childThreadId: ThreadId | null) => {
     if (props.onOpenThread !== undefined) {
       props.onOpenThread(childThreadId);
       return;
     }
-    props.registry.selectThread(childThreadId);
+    if (childThreadId !== null) props.registry.selectThread(childThreadId);
   };
 
   const scrollItemIntoView = (
@@ -1395,13 +1395,21 @@ export function Timeline(props: TimelineProps) {
       }, 2500);
       clearRequestedScrollTimer();
       requestedScrollTimer = setTimeout(() => {
-        requestedScrollTimer = null;
         const targetRef =
           itemRefs.get(reqId) ??
           (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
         // Let the initial layout and focus restoration finish before jumping.
         stickToBottom.set(false);
         targetRef?.reveal({ vertical: "center", animated: false });
+        // The opening scroll can arrive after the first reveal. Keep bottom
+        // following disabled for two scroll ticks and correct only clipped rows.
+        requestedScrollTimer = setTimeout(() => {
+          requestedScrollTimer = null;
+          if (highlightedItemId() !== reqId || targetThreadId() !== threadId) return;
+          const row = itemRefs.get(reqId) ??
+            (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
+          row?.reveal({ vertical: "nearest", animated: false });
+        }, 120);
       }, 32);
       props.onClearRequestedItem?.();
       return;
@@ -1808,6 +1816,7 @@ export function Timeline(props: TimelineProps) {
                         activeSearchMatchId={activeSearchMatchId}
                         onToggle={toggleDelegationNotification}
                         onOpenThread={openDelegationThread}
+                        canOpenGroup={props.onOpenThread !== undefined}
                         onItemRef={(id, node) => {
                           itemRefs.set(id, node);
                         }}
@@ -1986,7 +1995,8 @@ function DelegationNotificationGroup(props: {
   searchMatchSet: Accessor<Set<TurnItemId>>;
   activeSearchMatchId: Accessor<TurnItemId | null>;
   onToggle: (itemId: TurnItemId) => void;
-  onOpenThread: (childThreadId: ThreadId) => void;
+  canOpenGroup: boolean;
+  onOpenThread: (childThreadId: ThreadId | null) => void;
   onItemRef: (itemId: TurnItemId, node: ViewRef) => void;
 }) {
   const firstId = computed(() => props.notifications()[0]?.id ?? "");
@@ -2037,6 +2047,7 @@ function DelegationNotificationGroup(props: {
               () => props.activeSearchMatchId() === notification().id,
             )}
             onToggle={() => props.onToggle(notification().id)}
+            canOpen={props.canOpenGroup || notification().childThreadId !== null}
             onOpenThread={() => props.onOpenThread(notification().childThreadId)}
             onRef={(node) => props.onItemRef(notification().id, node)}
           />
@@ -2053,6 +2064,7 @@ function DelegationNotificationRow(props: {
   searchMatch: Accessor<boolean>;
   activeSearchMatch: Accessor<boolean>;
   onToggle: () => void;
+  canOpen: boolean;
   onOpenThread: () => void;
   onRef: (node: ViewRef) => void;
 }) {
@@ -2142,13 +2154,16 @@ function DelegationNotificationRow(props: {
               class="size-3 shrink-0 tint-muted-foreground"
             />
           </View>
-          <UiIconButton
-            icon="externalLink"
-            size="xs"
-            accessibilityLabel={`Open subagent thread ${props.notification().childThreadId}`}
-            onPress={props.onOpenThread}
-            testID={`timeline-delegation-open-${id()}`}
-          />
+          <If when={props.canOpen}>
+            <UiIconButton
+              icon="externalLink"
+              size="xs"
+              accessibilityLabel={props.notification().childThreadId === null
+                ? "Open subagents" : `Open subagent thread ${props.notification().childThreadId}`}
+              onPress={props.onOpenThread}
+              testID={`timeline-delegation-open-${id()}`}
+            />
+          </If>
         </View>
       </Collapsible>
     </View>

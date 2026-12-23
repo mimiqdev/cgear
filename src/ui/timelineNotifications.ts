@@ -9,15 +9,13 @@ import type {
   TurnItemId,
 } from "../contracts";
 
-export type SubagentReturnMessage = Extract<TurnItem, { type: "user_message" }> & {
-  senderThreadId: ThreadId;
-};
+export type SubagentReturnMessage = Extract<TurnItem, { type: "user_message" }>;
 
 export interface TimelineDelegationNotification {
   readonly id: TurnItemId;
   readonly threadId: ThreadId;
   readonly runId: RunId | null;
-  readonly childThreadId: ThreadId;
+  readonly childThreadId: ThreadId | null;
   readonly createdAt: IsoDateTime;
   readonly text: string;
   readonly preview: string;
@@ -33,7 +31,7 @@ export interface TimelineDelegationNotificationGroup {
 
 /**
  * Delegated returns are persisted as server-authored agent user messages naming the
- * child thread that sent them. MCP child prompts also name a sender thread but use
+ * child thread or the set of tasks represented by a combined result. MCP child prompts also name a sender thread but use
  * `creationSource: "mcp"`, so they stay regular task messages.
  */
 export function isSubagentReturnMessage(item: TurnItem): item is SubagentReturnMessage {
@@ -41,8 +39,8 @@ export function isSubagentReturnMessage(item: TurnItem): item is SubagentReturnM
     item.type === "user_message" &&
     item.createdBy === "agent" &&
     item.creationSource === "server" &&
-    item.senderThreadId !== undefined &&
-    item.senderThreadId.trim() !== ""
+    (!!item.senderThreadId?.trim() ||
+      (item.notification?.kind === "delegated_task" && item.notification.taskIds.length > 1))
   );
 }
 
@@ -77,7 +75,8 @@ export function deriveDelegationNotification(
     id: item.id,
     threadId: item.threadId,
     runId: item.runId,
-    childThreadId: item.senderThreadId,
+    childThreadId: source?.kind === "delegated_task" && source.taskIds.length > 1
+      ? null : item.senderThreadId ?? null,
     createdAt: item.createdAt,
     text: item.text,
     preview: source ? (source.title.replace(/\s+/g, " ").trim() || "Subagent update")

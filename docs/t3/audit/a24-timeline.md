@@ -1,5 +1,7 @@
 # 阶段 1：A24 时间线委派通知与用户消息分流（第 1 批）
 
+2026-12-24 [合并回执](a24-batch1.md)以多个任务 ID 标识来源，点开进入子代理列表。单条回执仍直达对应子线程。
+
 ## 2026-12-24 主线集成与复测
 
 - `cargo check --offline --workspace --tests`、`nsh check` 通过。核心 A24、A45、A51、phase2_resilience、orchestration_v2_alignment 共 41 项通过。增加标题快照后重跑其中 A24 和 orchestration_v2_alignment 17 项通过。NSH 通知、队列、缩略导航、输入隔离、引用、提议计划、Markdown、布局及子代理面板共 47 项通过，引用测试仍有既有 reveal 布局警告。

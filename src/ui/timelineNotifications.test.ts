@@ -249,3 +249,17 @@ describe("timelineNotifications", () => {
     expect(JSON.stringify(items)).toBe(before);
   });
 });
+
+test("a mixed cohort opens the list and never masquerades as one child or a human", () => {
+  const item: UserMessage = {
+    ...makeUser("cohort", { createdBy: "agent", creationSource: "server" }),
+    notification: { kind: "delegated_task", title: "2 delegated tasks",
+      taskIds: ["one", "two"], parentRunId: "original", status: "failed" },
+  };
+  const row = deriveDelegationNotification(item);
+  expect(row?.childThreadId).toBeNull();
+  expect(row?.preview).toBe("2 delegated tasks");
+  expect(row?.badge?.tone).toBe("danger");
+  expect(deriveTimelineMinimapItems([item])).toHaveLength(0);
+  expect(deriveDelegationNotification({ ...item, createdBy: "user" })).toBeNull();
+});

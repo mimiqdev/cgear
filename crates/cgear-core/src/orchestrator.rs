@@ -2124,6 +2124,10 @@ impl Orchestrator {
                 dismiss_notification_by_id(tx, &entry.id)?;
                 return Ok(InternalWrite::default());
             };
+            if &task.parent_thread_id != parent_thread_id {
+                dismiss_notification_by_id(tx, &entry.id)?;
+                return Ok(InternalWrite::default());
+            }
             if task.work_state == DelegatedTaskWorkState::Completed {
                 ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)?;
                 return Ok(InternalWrite::default());
@@ -2169,7 +2173,20 @@ impl Orchestrator {
                 && parent_thread.status == ThreadStatus::Running
                 && steerable_session.as_ref().is_some()
                 && parent_thread.active_run_id.as_ref().is_some();
-            let observer_run_id = if can_steer
+            let observer_run_id = if let Some((run_id, item)) =
+                merge_waiting_completion(tx, &parent_thread, &task, &text)?
+            {
+                // The item keeps its ordinal and id. Promotion reads its current text.
+                if parent_thread.latest_run_id.as_ref() == Some(&run_id)
+                    && let TurnItem::UserMessage { text, .. } = &item
+                {
+                    parent_thread.latest_message_preview = Some(preview_text(text));
+                }
+                parent_thread.updated_at = now.clone();
+                events.push(thread_event(parent_thread_id, OrchestrationEvent::TurnItemUpserted { item }));
+                events.push(thread_event(parent_thread_id, OrchestrationEvent::ThreadUpdated { thread: parent_thread }));
+                run_id
+            } else if can_steer
                 && let (Some(active_run_id), Some(sid)) = (
                     parent_thread.active_run_id.clone(),
                     steerable_session.as_ref(),
@@ -7396,7 +7413,9 @@ fn build_command(
                     error: err,
                 });
             }
-            if ProjectionStore::get_run(tx, &parent_run_id)?.is_none() {
+            if ProjectionStore::get_run(tx, &parent_run_id)?
+                .is_none_or(|run| run.thread_id != parent_thread_id)
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: parent_thread_id.to_string(),
@@ -8240,13 +8259,84 @@ fn validate_queued_steer_selection(
     None
 }
 
+/// Merge only while the queue owns the message. Once StartTurn is issued it
+/// contains a snapshot of the prompt, even before the provider reports Running.
+fn merge_waiting_completion(
+    tx: &Transaction<'_>,
+    parent: &ThreadShell,
+    task: &DelegatedTaskRecord,
+    detail: &str,
+) -> Result<Option<(RunId, TurnItem)>> {
+    let payload: Option<String> = tx.query_row(
+        "SELECT i.payload_json FROM runs r
+         JOIN turn_items i ON i.run_id = r.id AND i.thread_id = r.thread_id
+         WHERE r.thread_id = ?1 AND r.status = 'queued' AND r.started_at IS NULL
+           AND r.id IS NOT ?2 AND r.created_by = 'agent' AND r.creation_source = 'server'
+           AND i.item_type = 'user_message'
+           AND json_extract(i.payload_json, '$.notification.kind') = 'delegated_task'
+           AND json_extract(i.payload_json, '$.notification.parentRunId') = ?3
+           AND NOT EXISTS (
+             SELECT 1 FROM effect_outbox e WHERE e.thread_id = r.thread_id
+               AND e.effect_type = 'startTurn' AND json_extract(e.payload_json, '$.runId') = r.id
+           )
+         ORDER BY r.ordinal DESC LIMIT 1",
+        params![parent.id.as_str(), parent.active_run_id.as_ref().map(RunId::as_str),
+                task.parent_run_id.as_str()],
+        |row| row.get(0),
+    ).optional()?;
+    let Some(payload) = payload else { return Ok(None) };
+    let mut item: TurnItem = serde_json::from_str(&payload)?;
+    let TurnItem::UserMessage {
+        run_id: Some(run_id), text, sender_thread_id,
+        notification: Some(DelegatedNotification::DelegatedTask {
+            title, task_ids, status, ..
+        }), ..
+    } = &mut item else { return Ok(None) };
+    // Split oversized cohorts rather than losing the last child's report.
+    if task_ids.contains(&task.task_id) || text.len() + 2 + detail.len() > 96_000 {
+        return Ok(None);
+    }
+    task_ids.push(task.task_id.clone());
+    *title = format!("{} delegated tasks", task_ids.len());
+    *status = match (*status, task.status) {
+        (RunStatus::Failed, _) | (_, RunStatus::Failed) => RunStatus::Failed,
+        (RunStatus::Interrupted | RunStatus::Cancelled, _)
+        | (_, RunStatus::Interrupted | RunStatus::Cancelled) => RunStatus::Cancelled,
+        _ => RunStatus::Completed,
+    };
+    // No individual child authored the combined prompt.
+    *sender_thread_id = None;
+    text.push_str("\n\n");
+    text.push_str(detail);
+    Ok(Some((run_id.clone(), item)))
+}
+
 fn find_next_queued_run(tx: &Transaction<'_>, thread_id: &ThreadId) -> Result<Option<RunRecord>> {
-    let mut queued: Vec<RunRecord> = ProjectionStore::list_runs(tx, thread_id)?
-        .into_iter()
-        .filter(|r| r.status == RunStatus::Queued)
-        .collect();
-    queued.sort_by_key(|r| (r.queue_order.unwrap_or(i64::MAX), r.ordinal));
-    Ok(queued.into_iter().next())
+    // Only the head of each lane competes by request time. A manual reorder
+    // therefore changes the message lane without dragging automatic work along.
+    let id: Option<String> = tx.query_row(
+        "WITH queued AS (
+            SELECT r.id, r.requested_at, r.ordinal, COALESCE(r.queue_order, r.ordinal) AS position,
+                   CASE (SELECT json_extract(i.payload_json, '$.notification.kind')
+                         FROM turn_items i WHERE i.run_id = r.id AND i.thread_id = r.thread_id
+                         AND i.item_type = 'user_message' ORDER BY i.ordinal LIMIT 1)
+                     WHEN 'delegated_task' THEN 0
+                     WHEN 'delegated_question' THEN 1
+                     ELSE 2 END AS lane
+            FROM runs r WHERE r.thread_id = ?1 AND r.status = 'queued'
+         ), ranked AS (
+            SELECT id, requested_at, lane,
+                   ROW_NUMBER() OVER (PARTITION BY lane ORDER BY position, ordinal) AS pos
+            FROM queued
+         )
+         SELECT id FROM ranked WHERE pos = 1 ORDER BY requested_at, lane LIMIT 1",
+        [thread_id.as_str()],
+        |row| row.get(0),
+    ).optional()?;
+    match id {
+        Some(id) => ProjectionStore::get_run(tx, &RunId::new(id)),
+        None => Ok(None),
+    }
 }
 
 fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {

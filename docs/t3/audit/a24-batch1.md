@@ -1,5 +1,16 @@
 # A24 委派回执第 1 批：原子结果投递、重启恢复、去重与队列保护（`cgear-core`）
 
+## 2026-12-24 · A24.4 排队回执合并与调度
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/orchestration-v2/Orchestrator.ts`、`QueuedRunOrder.ts` 和 `apps/web/src/components/chat/MessagesTimeline.tsx`。
+
+- 父线程和派发轮次均相同才允许原地追加。保留排队运行与消息 ID、原有顺序和每项结果正文，聚合状态优先显示失败，其次取消。合并后由任务 ID 列表标明来源，侧栏入口打开子代理列表。
+- 合并正文超过 96,000 字节时另行投递。已生成 StartTurn 的消息即使仍为 queued 也不再改写。直接引导、已启动的唤醒及不同父轮分别处理。
+- 队列位置仅在各类内部比较。完成通知、提问通知和普通消息的队首按请求时间交错，时间相同时依次优先。手动重排只改变普通消息的相对次序。
+- `cargo test --offline -p cgear-core --test a24_delegated_delivery_batch1 --test a45_queue_batch1 --test phase1_restart_receipts --test phase2_resilience --test orchestration_v2_alignment -- --test-threads=1` 通过 48 项。并发成功与失败两份结果仅启动一次模拟适配器，同一提示包含两份正文。另测已发启动指令保护和人工重排。
+- 通过 `nsh check`、42 项 NSH 定向测试（按用例去重）和 Web 打包。首次 Chromium 联验中跨线程搜索目标被部分遮挡，复跑通过。增加开线程后两次滚动采样周期内的贴底保护和一次最近边缘校正，再次打包运行 `node .agents/skills/verify/scripts/drive.mjs --approval` 通过 71 项。隔离服务和模拟 Pi 证据在 `.agents/skills/verify/.evidence/2026-12-23T16-09-34-280Z-9776a5f4-8b3e-4d23-b6df-e241567490b9/delegated-cohort.png`。
+- 完整五态投递、自动唤醒后的助手回复归入原父轮、合并后各投递阶段崩溃恢复及真实 CLI 尚待验收。
+
 ## 2026-12-23 · P0 A24.2 通知来源与缩略导航
 
 上游 `739704f19f2800bba80974f4b0fb28f8ecee43d6`，参照 `packages/provider-core/src/server/notification.ts`、`apps/server/src/orchestration-v2/Orchestrator.ts` 和 `apps/web/src/components/chat/timelineMinimapItems.ts`。
