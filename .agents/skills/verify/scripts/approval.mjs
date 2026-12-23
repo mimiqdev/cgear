@@ -746,6 +746,45 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         }
         const openScripts = client.getByTestId("header-project-scripts");
         const verifyScript = client.getByTestId("project-script-cgear:verify");
+        const scriptPath = "threads/" + threadId + "/scripts";
+        const edit = client.getByTestId("project-script-edit-settings:verify");
+        const scriptEditor = client.getByTestId("project-script-editor-dialog");
+        const scriptCommand = client.locator('[data-testid="project-script-command"] textarea, textarea[data-testid="project-script-command"]');
+        const saveEditor = client.getByTestId("project-script-save");
+        const originalManifest = fs.readFileSync(manifestPath, "utf8");
+        const imported = client.waitForResponse(res => res.url().endsWith(scriptPath) && res.request().method() === "POST");
+        await openScripts.click();
+        await client.getByTestId("project-script-import-cgear:verify").click();
+        const initial = await (await imported).json();
+        await openScripts.click();
+        await edit.click();
+        await scriptCommand.fill("exit 9");
+        const concurrent = await fetch(baseUrl + "/api/" + scriptPath, {
+          headers, method: "POST", body: JSON.stringify({
+            expectedRevision: initial.revision, scripts: [{...initial.scripts[0], command:"exit 10"}],
+          }),
+        });
+        const rejected = client.waitForResponse(res => res.url().endsWith(scriptPath) && res.status() === 409);
+        await saveEditor.click();
+        await rejected;
+        await client.getByTestId("project-script-editor-reload").click();
+        await client.getByTestId("project-script-editor-notice").waitFor();
+        const draftKept = await scriptCommand.inputValue() === "exit 9";
+        await saveEditor.click();
+        await scriptEditor.waitFor({state:"detached"});
+        const updated = await request(scriptPath);
+        record("script-editor-conflict", concurrent.ok && draftKept && updated.scripts.length === 1 &&
+          updated.scripts[0].command === "exit 9" && updated.scripts[0].id === "settings:verify",
+          "import and competing writes preserve the local draft until an explicit retry");
+        await openScripts.click();
+        await edit.click();
+        await client.getByTestId("project-script-delete").click();
+        await client.getByTestId("project-script-delete-confirm").click();
+        await scriptEditor.waitFor({state:"detached"});
+        const restored = await request(scriptPath);
+        record("script-editor-delete", restored.scripts[0].source === "cgear" && restored.scripts[0].command === "exit 7" &&
+          fs.readFileSync(manifestPath,"utf8") === originalManifest && (await request("threads/" + threadId + "/terminals")).length === 2,
+          "deleting settings restores the unmodified manifest without starting a PTY");
         await openScripts.click();
         await verifyScript.getByText("exit 7", { exact: true }).waitFor();
         fs.writeFileSync(manifestPath, "{");

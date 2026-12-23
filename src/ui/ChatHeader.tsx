@@ -708,10 +708,10 @@ export function ChatHeader(props: ChatHeaderProps) {
       activeThread() !== null,
   );
 
-  const applyScriptsSnapshot = (snapshot: ProjectScriptsSnapshot, fallbackRevision = "") => {
+  const applyScriptsSnapshot = (snapshot: ProjectScriptsSnapshot) => {
     projectScripts.set(snapshot.scripts ?? []);
     scriptWarnings.set(snapshot.warnings ?? []);
-    scriptsRevision.set(snapshot.revision || fallbackRevision);
+    scriptsRevision.set(snapshot.revision);
     scriptsLoading.set(false);
   };
 
@@ -791,7 +791,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         return;
       }
       props.onOpenTerminal?.(terminal.id);
-      await props.registry.sendTerminalInput(env, terminal.id, fresh.command + "\n");
+      await props.registry.sendTerminalInput(env, terminal.id, ` ${fresh.command.replace(/\r?\n/g, "\r")}\r`);
       if (current()) showScriptNotice(true, `Sent “${fresh.name}” to terminal.`);
     } catch (error) {
       if (current()) showScriptNotice(false, describeError(error));
@@ -883,11 +883,9 @@ export function ChatHeader(props: ChatHeaderProps) {
           };
         }
         scriptsGeneration += 1;
-        scriptsRevision.set(saved.revision || expectedRevision);
-        projectScripts.set([
-          ...repositoryProjectScripts(projectScripts()),
-          ...(saved.scripts ?? []).map((script) => ({ ...script, source: "settings" as const })),
-        ]);
+        scriptsRevision.set(saved.revision);
+        // The checkout may have changed while saving. Do not offer stale commands.
+        projectScripts.set(saved.scripts);
         scriptWarnings.set([`Could not reload project scripts: ${describeError(reloadError)}`]);
         showScriptNotice(false, "Project scripts were saved, but the updated list could not be loaded.");
         return { ok: true };
@@ -899,7 +897,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         };
       }
       scriptsGeneration += 1;
-      applyScriptsSnapshot(snapshot, saved.revision || "");
+      applyScriptsSnapshot(snapshot);
       if (successMessage !== "") showScriptNotice(true, successMessage);
       return { ok: true };
     } catch (error) {

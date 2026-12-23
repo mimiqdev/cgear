@@ -1278,7 +1278,9 @@ pub(crate) async fn get_project_scripts(
             .map_err(|err| ApiError::internal(err.to_string()))?
             .map_err(|err| map_workspace_err("fs_error", err))?;
     snapshot.revision = settings.revision;
-    snapshot.scripts.retain(|entry| !settings.scripts.iter().any(|s| s.name == entry.name));
+    let overrides: std::collections::HashSet<_> = settings.scripts.iter()
+        .map(|script| script.name.to_lowercase()).collect();
+    snapshot.scripts.retain(|entry| !overrides.contains(&entry.name.to_lowercase()));
     snapshot.scripts.splice(..0, settings.scripts);
     Ok(Json(snapshot))
 }
@@ -1300,11 +1302,11 @@ pub(crate) async fn save_project_scripts(
         let suffix = script.id.strip_prefix("settings:").unwrap_or_default();
         if script.source != "settings" || suffix.is_empty() || script.id.len() > 100
             || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || !ids.insert(&script.id) || !names.insert(&script.name)
+            || !ids.insert(&script.id) || !names.insert(script.name.to_lowercase())
             || script.name.trim().is_empty() || script.name != script.name.trim()
-            || script.name.chars().any(char::is_control) || script.name.chars().count() > 100
+            || script.name.chars().any(char::is_control) || script.name.encode_utf16().count() > 100
             || script.command.trim().is_empty() || script.command.contains('\0')
-            || script.command.chars().count() > 16_384
+            || script.command.encode_utf16().count() > 16_384
             || script.options.preview_url.as_ref().is_some_and(|url| url.len() > 2048 || url.chars().any(char::is_control))
         {
             return Err(ApiError::bad_request("Invalid or duplicate project script"));

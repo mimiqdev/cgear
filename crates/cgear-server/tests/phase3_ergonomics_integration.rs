@@ -486,7 +486,7 @@ async fn phase3_ergonomics_http_routes() {
 
     assert_eq!(scripts["revision"], "");
     let path = "/api/threads/t-p3-search/scripts";
-    let entry = json!({"id":"settings:test", "source":"settings", "name":"Test",
+    let entry = json!({"id":"settings:test", "source":"settings", "name":"TEST",
                        "command":"echo override", "icon":"test", "runOnWorktreeCreate":false});
     let change = json!({"expectedRevision":"", "scripts":[entry]});
     let reader = create_invite(
@@ -498,7 +498,11 @@ async fn phase3_ergonomics_http_routes() {
     let read_token = session["accessToken"].as_str().unwrap();
     assert_eq!(http_request(addr, "POST", path, Some(read_token), Some(&change)).await.0, 403);
 
+    let mut duplicate = entry.clone();
+    duplicate["id"] = json!("settings:other");
+    duplicate["name"] = json!("test");
     for invalid in [
+        json!({"expectedRevision":"", "scripts":[entry,duplicate]}),
         json!({"expectedRevision":"", "scripts":[entry,entry]}),
         json!({"expectedRevision":"", "scripts":[scripts["scripts"][0]]}),
         json!({"expectedRevision":"", "scripts":[entry], "projectId":new_project_id}),
@@ -514,7 +518,7 @@ async fn phase3_ergonomics_http_routes() {
     assert_eq!(status, 200);
     assert_eq!(merged["scripts"][0], entry);
     assert_ne!(merged["revision"], "");
-    assert_eq!(merged["scripts"].as_array().unwrap().iter().filter(|s| s["name"] == "Test").count(), 1);
+    assert_eq!(merged["scripts"].as_array().unwrap().iter().filter(|s| s["name"].as_str().unwrap().eq_ignore_ascii_case("Test")).count(), 1);
     let (_, same_project) = http_request(addr, "GET", "/api/threads/t-p3-wt/scripts", Some(&token), None).await;
     assert_eq!(same_project["revision"], merged["revision"]);
     assert_eq!(same_project["scripts"][0], entry);

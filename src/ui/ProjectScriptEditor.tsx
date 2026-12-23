@@ -111,6 +111,7 @@ export function validateProjectScriptDraft(draft: ProjectScriptDraft): ProjectSc
   if (rawName.includes("\0") || name.includes("\0")) {
     return fail("Name cannot contain NUL characters.");
   }
+  if (/[\x00-\x1f\x7f-\x9f]/.test(name)) return fail("Name cannot contain control characters.");
   if (name === "") return fail("Name is required.");
   if (name.length > PROJECT_SCRIPT_NAME_MAX_LENGTH) {
     return fail(`Name must be ${PROJECT_SCRIPT_NAME_MAX_LENGTH} characters or fewer.`);
@@ -124,6 +125,9 @@ export function validateProjectScriptDraft(draft: ProjectScriptDraft): ProjectSc
   }
   if (rawPreviewUrl.includes("\0") || previewUrl.includes("\0")) {
     return fail("Preview URL cannot contain NUL characters.");
+  }
+  if (/[\x00-\x1f\x7f-\x9f]/.test(previewUrl) || new TextEncoder().encode(previewUrl).length > 2048) {
+    return fail("Preview URL must fit in 2048 bytes and contain no control characters.");
   }
   return {
     ok: true,
@@ -725,11 +729,14 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
               class="w-full h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
             />
             <Text class="text-[11px] leading-snug text-muted-foreground">
-              Open this URL in the in-app preview when this script runs.
+              Choose this URL in the Preview panel to open it manually.
             </Text>
           </View>
 
           <View class="gap-2">
+            <Text class="text-[11px] leading-snug text-muted-foreground">
+              These preferences are saved for the project. Automatic start, stop and preview are not yet available.
+            </Text>
             <ScriptOptionToggle
               label="Run automatically on worktree creation"
               testID="project-script-run-on-worktree-create"

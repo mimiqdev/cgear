@@ -37,3 +37,9 @@
 - 既有生命周期选项（`runOnWorktreeCreate`、`async`/`waitForSetup`、`runOnSettle`、`stopOnSettle`）与 `previewUrl`/`autoOpenPreview` 可编辑并持久化，但本变更只负责设置编辑，不自动启动进程或打开预览；运行仍走既有菜单手动路径和新终端。
 - 图标沿用 `src/ui/icons.tsx` 的既有图标映射（test/lint 为 check、configure 为 settings、build 为 wrench、debug 为 terminal、play 为 play）；未新增图标资产文件。
 - 未运行打包 Web/Chromium 驱动或 `verify` 技能（本任务不触碰线上服务且改动范围仅 UI、辅助、测试与本记录）；窄屏验证为 390×700 headless 布局检查，未覆盖真实设备。
+
+## 2026-12-24 主线联调
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/shared/src/projectScripts.ts`、`projectScriptEditor.tsx` 与 `useProjectScriptEditing.ts`。本地保留按名称合并仓库与设置脚本的规则。服务端和编辑器统一忽略名称大小写，拒绝重复名称。生命周期和自动打开标记仅保存元数据。
+
+NSH 全量 615 项、服务端 phase3_ergonomics_integration 1 项通过。打包 Web 和隔离服务运行 drive.mjs --approval 共 131 项通过，证据目录 `2026-12-23T19-56-43-478Z-a477570f-c029-4e3e-9d97-ba3bc4c8bd28`。导入脚本后另一客户端更新版本，旧版保存返回 409，重读仍保留草稿，可显式重新保存。删除覆盖后仓库声明恢复，清单未改，编辑未创建终端。

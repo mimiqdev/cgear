@@ -16,6 +16,6 @@
 
 ### 2026-12-24 项目设置服务端
 
-GET /api/threads/{thread_id}/scripts 需要 orchestration:read。POST 同路径需要 access:write，最多 100 条，仅接受 settings 来源。项目 ID 由线程查出。每个项目在 server_settings 使用独立的 project_scripts:<project_id> 键。事务内核对 expectedRevision，冲突返回 409。清空列表仍保留新版本，删除项目时一并删除该键。合并时按名称精确覆盖当前工作树同名声明，移除覆盖后恢复仓库版本。命令在拥有读取权限的配对端可见，请勿填写密钥。保存不执行脚本。
+GET /api/threads/{thread_id}/scripts 需要 orchestration:read。POST 同路径需要 access:write，最多 100 条，仅接受 settings 来源。项目 ID 由线程查出。每个项目在 server_settings 使用独立的 project_scripts:<project_id> 键。事务内核对 expectedRevision，冲突返回 409。清空列表仍保留新版本，删除项目时一并删除该键。合并时按去首尾空白、转小写的名称覆盖（2026-12-24 [编辑器联调修正](b03-editor.md)）当前工作树同名声明，移除覆盖后恢复仓库版本。命令在拥有读取权限的配对端可见，请勿填写密钥。保存不执行脚本。
 
 隔离测试 phase3_ergonomics_integration 覆盖并发竞争仅一次成功、只读拒绝、非法来源和重复项、同项目共享、不同项目隔离、重新打开 SQLite、清空回退、项目删除后拒写。该测试和 a18_access_control_integration 共 5 项通过。cargo check --offline -p cgear-server 与 debug 构建通过。编辑界面另验。
