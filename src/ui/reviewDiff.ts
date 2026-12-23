@@ -88,6 +88,7 @@ export interface ResolvedReviewAnnotation {
   readonly rangeLabel: string;
   readonly lines: readonly ReviewAnnotationLine[];
   readonly anchorKeys: readonly string[];
+  readonly resolvedLines: readonly ReviewDiffLine[];
 }
 
 interface HunkState {
@@ -900,6 +901,7 @@ function resolveOne(
       anchorKeys: resolved
         .map((line) => line.annotationKey)
         .filter((key): key is string => key !== null),
+      resolvedLines: resolved,
     };
   }
   const rangeLabel = reviewAnnotationRangeLabel(snapshots);
@@ -917,6 +919,7 @@ function resolveOne(
     rangeLabel,
     lines: snapshots,
     anchorKeys: [],
+    resolvedLines: [],
   };
 }
 
