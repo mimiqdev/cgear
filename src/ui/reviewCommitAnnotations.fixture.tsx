@@ -9,6 +9,7 @@ import type {
 } from "../contracts";
 import { ClientRegistry } from "../runtime";
 import { ChangesTab } from "./ChangesTab";
+import { RightPanel } from "./RightPanel";
 
 const THREAD_IDS = ["t-review", "t-other"] as const;
 
@@ -114,9 +115,19 @@ function ReviewCommitAnnotationsFixture() {
   const savedEnvA = signal<string | null>(null);
   const savedEnvB = signal<string | null>(null);
   const panelOpen = signal(true);
+  const rightPanelShell = signal(false);
+  const openedFiles = signal<string[]>([]);
+  const readCalls = signal<string[]>([]);
+  const heldReads = signal(0);
+  const requestedFile = signal<{ path: string; line?: number } | null>(null);
+  const workFileContent = signal(
+    "const first = 1;\nconst changed = 2;\nconst third = 3;\nconst fourth = 4;\n",
+  );
 
   let holdNextDiff = false;
+  let holdNextRead = false;
   const held: Array<() => Promise<void>> = [];
+  const heldReadResolvers: Array<() => void> = [];
 
   const activeInfo = computed(() => {
     revision();
@@ -244,6 +255,57 @@ function ReviewCommitAnnotationsFixture() {
 
   registry.fetchCheckpointTurnDiff = async () => CHECKPOINT_RESPONSE;
 
+  registry.listFiles = async (_environmentId, _threadId, dir) => {
+    if (dir === undefined) {
+      return [
+        { path: "src", name: "src", isDir: true, sizeBytes: 0 },
+        { path: "src/work.ts", name: "work.ts", isDir: false, sizeBytes: 64 },
+      ];
+    }
+    if (dir === "src") {
+      return [
+        { path: "src/work.ts", name: "work.ts", isDir: false, sizeBytes: 64 },
+      ];
+    }
+    return [];
+  };
+
+  registry.readFile = async (_environmentId, _threadId, path, signal) => {
+    readCalls.update((list) => [...list, path]);
+    if (holdNextRead) {
+      holdNextRead = false;
+      heldReads.update((value) => value + 1);
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted === true) {
+          reject(new Error("aborted"));
+          return;
+        }
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true,
+        });
+        heldReadResolvers.push(resolve);
+      });
+    }
+    const content = path === "src/work.ts" ? workFileContent() : undefined;
+    if (content === undefined) throw new Error(`file not found: ${path}`);
+    return {
+      path,
+      content,
+      sha256: `sha:${path}:${content.length}`,
+      sizeBytes: content.length,
+      binary: false,
+      truncated: false,
+    };
+  };
+
+  const handleOpenFile = (path: string, line?: number) => {
+    openedFiles.update((list) => [
+      ...list,
+      line === undefined ? path : `${path}@${line}`,
+    ]);
+    requestedFile.set(line === undefined ? { path } : { path, line });
+  };
+
   const selectThread = (threadId: string) => {
     const env = registry.activeEnvironmentId();
     if (env === null) return;
@@ -284,6 +346,51 @@ function ReviewCommitAnnotationsFixture() {
           <Text class="text-xs">Toggle Panel</Text>
         </Button>
         <Button
+          testID="fix-shell-right"
+          onPress={() => rightPanelShell.update((value) => !value)}
+        >
+          <Text class="text-xs">Right Panel</Text>
+        </Button>
+        <Button
+          testID="fix-hold-read"
+          onPress={() => {
+            holdNextRead = true;
+          }}
+        >
+          <Text class="text-xs">Hold Read</Text>
+        </Button>
+        <Button
+          testID="fix-release-read"
+          onPress={() => {
+            const resolve = heldReadResolvers.shift();
+            if (resolve === undefined) return;
+            heldReads.update((value) => value - 1);
+            resolve();
+          }}
+        >
+          <Text class="text-xs">Release Read</Text>
+        </Button>
+        <Button
+          testID="fix-drift-work"
+          onPress={() =>
+            workFileContent.set(
+              "const first = 1;\nconst changed = 999;\nconst third = 3;\nconst fourth = 4;\n",
+            )
+          }
+        >
+          <Text class="text-xs">Drift File</Text>
+        </Button>
+        <Button
+          testID="fix-restore-work"
+          onPress={() =>
+            workFileContent.set(
+              "const first = 1;\nconst changed = 2;\nconst third = 3;\nconst fourth = 4;\n",
+            )
+          }
+        >
+          <Text class="text-xs">Restore File</Text>
+        </Button>
+        <Button
           testID="fix-hold-diff"
           onPress={() => {
             holdNextDiff = true;
@@ -308,10 +415,27 @@ function ReviewCommitAnnotationsFixture() {
       <Text testID="fix-active" class="text-xs font-mono text-muted-foreground">
         {activeInfo()}
       </Text>
+      <Text testID="fix-opened-files" class="text-xs font-mono text-muted-foreground">
+        {`opened:${openedFiles().join(",")}`}
+      </Text>
+      <Text testID="fix-read-calls" class="text-xs font-mono text-muted-foreground">
+        {`${readCalls().join(",")}:held=${heldReads()}`}
+      </Text>
 
       <View class="flex-1 min-h-0 border border-border rounded-md">
         <If when={panelOpen()}>
-          <ChangesTab registry={registry} />
+          <If when={!rightPanelShell()}>
+            <ChangesTab registry={registry} onOpenFile={handleOpenFile} />
+          </If>
+          <If when={rightPanelShell()}>
+            <RightPanel
+              registry={registry}
+              requestedFilePath={requestedFile()?.path ?? null}
+              requestedFileLine={requestedFile()?.line}
+              onClearRequestedFile={() => requestedFile.set(null)}
+              onOpenFile={handleOpenFile}
+            />
+          </If>
         </If>
         <If when={!panelOpen()}>
           <View class="flex-1 items-center justify-center">

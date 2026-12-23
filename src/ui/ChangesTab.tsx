@@ -59,10 +59,19 @@ import {
   parseReviewPatchSections,
   resolveReviewAnnotations,
   reviewLocationLabel,
+  reviewSourceJumpForResolved,
+  reviewSourceJumpForTarget,
+  reviewSourceJumpReasonMessage,
+  reviewSourceSnapshotsFromResolved,
+  reviewSourceSnapshotsFromTarget,
   selectReviewLineRange,
+  verifyReviewSourceContent,
+  type ResolvedReviewAnnotation,
   type ReviewAnnotation,
   type ReviewAnnotationContext,
   type ReviewDiffLine,
+  type ReviewSourceJump,
+  type ReviewSourceSnapshot,
 } from "./reviewDiff";
 import {
   listReviewSessionAnnotations,
@@ -79,6 +88,7 @@ import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 export interface ChangesTabProps {
   registry: ClientRegistry;
   onChangedFileCount?: (count: number) => void;
+  onOpenFile?: (path: string, line?: number) => void;
 }
 
 const SELECT_POPUP_CLASS =
@@ -429,6 +439,16 @@ function reviewLineHighlightClassList(
   };
 }
 
+function resolvedAnnotationLocation(entry: ResolvedReviewAnnotation): string {
+  return reviewLocationLabel({
+    filePath: entry.annotation.filePath,
+    lineNumber: entry.startLineNumber,
+    endLineNumber: entry.lineNumber,
+    repositoryName: entry.annotation.repositoryName,
+    repositoryRelativePath: entry.annotation.repositoryRelativePath,
+  });
+}
+
 interface VcsFileRowProps {
   row: Accessor<VcsEntryRow>;
   selectedKey: Accessor<string | null>;
@@ -541,6 +561,7 @@ interface ReviewComposerProps {
   onCancel: () => void;
   onSubmit: () => void;
   onQuote: () => void;
+  onOpenSource: () => void;
 }
 
 function ReviewComposer(props: ReviewComposerProps) {
@@ -572,13 +593,20 @@ function ReviewComposer(props: ReviewComposerProps) {
       testID="vcs-review-composer"
     >
       <View class="flex-row items-center gap-1.5">
-        <UiIcon name="quote" class="size-3 shrink-0 tint-primary" />
-        <Text
-          class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
-          testID="vcs-review-composer-target"
+        <Button
+          onPress={props.onOpenSource}
+          accessibilityLabel={`Open ${targetLabel() || "review location"} in Files`}
+          testID="vcs-review-composer-open"
+          class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
         >
-          {targetLabel()}
-        </Text>
+          <UiIcon name="quote" class="size-3 shrink-0 tint-primary" />
+          <Text
+            class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
+            testID="vcs-review-composer-target"
+          >
+            {targetLabel()}
+          </Text>
+        </Button>
       </View>
       <Input
         ref={(el) => {
@@ -734,6 +762,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const composerAutoFocus = signal(true);
   const composerFocusRequest = signal(0);
   const detachedDraft = signal<ReviewSessionDraft | null>(null);
+  const reviewOpenNotice = signal<string | null>(null);
   const reviewBusy = signal(false);
 
   const stagingKey = signal<string | null>(null);
@@ -755,6 +784,8 @@ export function ChangesTab(props: ChangesTabProps) {
   let activeCommitsController: AbortController | null = null;
   let branchBaseRefsGeneration = 0;
   let reviewGeneration = 0;
+  let sourceOpenGeneration = 0;
+  let activeSourceOpenController: AbortController | null = null;
   let rollbackGeneration = 0;
   let rollbackInFlight = false;
   let commentOriginKey: string | null = null;
@@ -1409,6 +1440,15 @@ export function ChangesTab(props: ChangesTabProps) {
     activeDraftAnchor = null;
   };
 
+  const abortSourceOpen = () => {
+    sourceOpenGeneration += 1;
+    if (activeSourceOpenController !== null) {
+      activeSourceOpenController.abort();
+      activeSourceOpenController = null;
+    }
+    reviewOpenNotice.set(null);
+  };
+
   const draftScopeKeyFor = (context: ReviewAnnotationContext) => ({
     environmentId: context.environmentId,
     threadId: context.threadId,
@@ -1548,6 +1588,7 @@ export function ChangesTab(props: ChangesTabProps) {
     diffLoadedKey.set(null);
     diffError.set(null);
     lineRefs.clear();
+    abortSourceOpen();
     resetCommentTarget();
     diffLoading.set(true);
     try {
@@ -1630,6 +1671,7 @@ export function ChangesTab(props: ChangesTabProps) {
     diffLoadedKey.set(null);
     diffError.set(null);
     lineRefs.clear();
+    abortSourceOpen();
     resetCommentTarget();
     diffLoading.set(true);
     try {
@@ -2040,6 +2082,7 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     checkpointRepositoryKey.set(next);
     lineRefs.clear();
+    abortSourceOpen();
     resetCommentTarget();
     detachedDraft.set(null);
     diffError.set(null);
@@ -2263,6 +2306,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const tid = threadId();
     clearAutoRefreshTimer();
     abortActiveDiffRequest();
+    abortSourceOpen();
     if (activeRefresh !== null) {
       activeRefresh.controller.abort();
       activeRefresh = null;
@@ -2289,6 +2333,7 @@ export function ChangesTab(props: ChangesTabProps) {
     rangeEndpointContextKey = null;
     pendingLineFocusKey = null;
     composerAutoFocus.set(true);
+    reviewOpenNotice.set(null);
     status.set(null);
     notAGitRepo.set(false);
     checkpoints.set([]);
@@ -2363,6 +2408,7 @@ export function ChangesTab(props: ChangesTabProps) {
     mounted = false;
     clearAutoRefreshTimer();
     abortActiveDiffRequest();
+    abortSourceOpen();
     if (activeCommitsController !== null) {
       activeCommitsController.abort();
       activeCommitsController = null;
@@ -2391,6 +2437,7 @@ export function ChangesTab(props: ChangesTabProps) {
     if (lastReviewContextKey === key) return;
     lastReviewContextKey = key;
     untracked(() => {
+      abortSourceOpen();
       lineRefs.clear();
       resetCommentTarget();
       detachedDraft.set(null);
@@ -3023,6 +3070,110 @@ export function ChangesTab(props: ChangesTabProps) {
 
   const focusComposerInput = () => {
     composerFocusRequest.update((value) => value + 1);
+  };
+
+  const openReviewSourceTarget = async (
+    plan: ReviewSourceJump,
+    snapshots: readonly ReviewSourceSnapshot[],
+    contextKey: string,
+  ) => {
+    const env = environmentId();
+    const tid = threadId();
+    const context = activeReviewContext();
+    if (env === null || tid === null || context === null || context.key !== contextKey) {
+      return;
+    }
+    if (plan.target === null) {
+      abortSourceOpen();
+      reviewOpenNotice.set(reviewSourceJumpReasonMessage(plan.reason));
+      return;
+    }
+    const onOpenFile = props.onOpenFile;
+    if (onOpenFile === undefined) {
+      abortSourceOpen();
+      reviewOpenNotice.set("Opening workspace files is unavailable in this view.");
+      return;
+    }
+    abortSourceOpen();
+    const target = plan.target;
+    const loadedKey = diffLoadedKey();
+    const mine = ++sourceOpenGeneration;
+    const controller = new AbortController();
+    activeSourceOpenController = controller;
+    try {
+      const file = await props.registry.readFile(
+        env,
+        tid,
+        target.path,
+        controller.signal,
+      );
+      if (
+        !mounted ||
+        mine !== sourceOpenGeneration ||
+        controller.signal.aborted ||
+        environmentId() !== env ||
+        threadId() !== tid ||
+        activeReviewContext()?.key !== contextKey ||
+        diffLoadedKey() !== loadedKey
+      ) {
+        return;
+      }
+      const drift = verifyReviewSourceContent({ target, snapshots, file });
+      if (drift !== null) {
+        reviewOpenNotice.set(reviewSourceJumpReasonMessage(drift, target));
+        return;
+      }
+      onOpenFile(target.path, target.startLine);
+    } catch {
+      if (
+        !mounted ||
+        mine !== sourceOpenGeneration ||
+        controller.signal.aborted ||
+        environmentId() !== env ||
+        threadId() !== tid ||
+        activeReviewContext()?.key !== contextKey
+      ) {
+        return;
+      }
+      reviewOpenNotice.set(
+        `Could not verify ${target.path}; the line was not opened.`,
+      );
+    } finally {
+      if (activeSourceOpenController === controller) {
+        activeSourceOpenController = null;
+      }
+    }
+  };
+
+  const openAnnotationSource = (annotationId: string) => {
+    const context = activeReviewContext();
+    if (context === null) return;
+    const entry = resolvedActiveAnnotations().find(
+      (candidate) => candidate.annotation.id === annotationId,
+    );
+    if (entry === undefined) return;
+    void openReviewSourceTarget(
+      reviewSourceJumpForResolved(context.scope, entry),
+      reviewSourceSnapshotsFromResolved(entry),
+      context.key,
+    );
+  };
+
+  const openComposerSource = () => {
+    const context = activeReviewContext();
+    const target = commentTarget();
+    if (
+      context === null ||
+      target === null ||
+      target.contextKey !== context.key
+    ) {
+      return;
+    }
+    void openReviewSourceTarget(
+      reviewSourceJumpForTarget(context.scope, target),
+      reviewSourceSnapshotsFromTarget(target),
+      context.key,
+    );
   };
 
   const moveReviewFocus = (line: ReviewDiffLine, direction: -1 | 1) => {
@@ -4224,6 +4375,7 @@ export function ChangesTab(props: ChangesTabProps) {
                                     onCancel={cancelComment}
                                     onSubmit={() => addAnnotation(false)}
                                     onQuote={() => addAnnotation(true)}
+                                    onOpenSource={openComposerSource}
                                   />
                                 </If>
                               </View>
@@ -4327,6 +4479,7 @@ export function ChangesTab(props: ChangesTabProps) {
                                     onCancel={cancelComment}
                                     onSubmit={() => addAnnotation(false)}
                                     onQuote={() => addAnnotation(true)}
+                                    onOpenSource={openComposerSource}
                                   />
                                 </If>
                               </View>
@@ -4381,6 +4534,15 @@ export function ChangesTab(props: ChangesTabProps) {
             >
               {`Context: ${activeReviewContext()?.label ?? "No diff selected"}`}
             </Text>
+            <If when={reviewOpenNotice() !== null}>
+              <Text
+                role="status"
+                class="px-0.5 text-xs text-amber-700 dark:text-amber-300"
+                testID="vcs-review-open-notice"
+              >
+                {reviewOpenNotice() ?? ""}
+              </Text>
+            </If>
             <If when={detachedDraft() !== null}>
               <View
                 class="gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5"
@@ -4423,17 +4585,17 @@ export function ChangesTab(props: ChangesTabProps) {
                       testID={`vcs-review-annotation-${entry().annotation.id}`}
                     >
                       <View class="flex-row items-center gap-1.5">
-                        <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-                          {reviewLocationLabel({
-                            filePath: entry().annotation.filePath,
-                            lineNumber: entry().startLineNumber,
-                            endLineNumber: entry().lineNumber,
-                            repositoryName: entry().annotation.repositoryName,
-                            repositoryRelativePath:
-                              entry().annotation.repositoryRelativePath,
-                          })}
-                        </Text>
+                        <Button
+                          onPress={() => openAnnotationSource(entry().annotation.id)}
+                          accessibilityLabel={`Open ${resolvedAnnotationLocation(entry())} in Files`}
+                          testID={`vcs-review-annotation-open-${entry().annotation.id}`}
+                          class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
+                        >
+                          <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                          <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
+                            {resolvedAnnotationLocation(entry())}
+                          </Text>
+                        </Button>
                         <Text class="shrink-0 text-xs text-muted-foreground/60">
                           {`${entry().annotation.side} · ${
                             entry().lines.length > 1

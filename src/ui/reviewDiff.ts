@@ -30,6 +30,7 @@ export interface ReviewDiffLine {
   readonly annotationKey: string | null;
   readonly contextBefore: readonly string[];
   readonly contextAfter: readonly string[];
+  readonly fileDeleted: boolean;
 }
 
 export interface ReviewAnnotationContext {
@@ -338,6 +339,7 @@ function parseSection(section: ReviewPatchSectionInput): ReviewDiffLine[] {
   let newPath: string | null = null;
   let filePath: string | null = fallbackPath;
   let previousPath: string | null = null;
+  let fileDeleted = false;
   const hunk: HunkState = {
     active: false,
     oldRemaining: 0,
@@ -365,7 +367,8 @@ function parseSection(section: ReviewPatchSectionInput): ReviewDiffLine[] {
   ) => {
     const effectivePath = currentFilePath();
     const effectivePrevious =
-      previousPath ?? (oldPath !== null && oldPath !== newPath ? oldPath : null);
+      previousPath ??
+      (oldPath !== null && newPath !== null && oldPath !== newPath ? oldPath : null);
     const annotatable =
       safelyLocatable &&
       effectivePath !== null &&
@@ -397,6 +400,7 @@ function parseSection(section: ReviewPatchSectionInput): ReviewDiffLine[] {
         : null,
       contextBefore: [],
       contextAfter: [],
+      fileDeleted,
     });
   };
 
@@ -498,6 +502,7 @@ function parseSection(section: ReviewPatchSectionInput): ReviewDiffLine[] {
       oldPath = parsed.oldPath;
       newPath = parsed.newPath;
       previousPath = oldPath !== null && newPath !== null && oldPath !== newPath ? oldPath : null;
+      fileDeleted = false;
       hunk.active = false;
       hunk.malformed = false;
       const combined = !text.startsWith("diff --git ");
@@ -519,6 +524,7 @@ function parseSection(section: ReviewPatchSectionInput): ReviewDiffLine[] {
 
     if (text.startsWith("+++ ")) {
       newPath = parseHeaderPath(text, "b/");
+      if (newPath === null && oldPath !== null) fileDeleted = true;
       if (oldPath !== null && newPath !== null && oldPath !== newPath) {
         previousPath = oldPath;
       } else if (newPath !== null && oldPath === null) {
@@ -565,6 +571,7 @@ function parseSection(section: ReviewPatchSectionInput): ReviewDiffLine[] {
 
     if (text === "[truncated]" || META_PREFIXES.some((prefix) => text.startsWith(prefix))) {
       hunk.active = false;
+      if (text.startsWith("deleted file mode ")) fileDeleted = true;
       pushLine(text, "meta", text, null, null, null, null, false);
       continue;
     }
@@ -988,6 +995,284 @@ export function reviewLocationLabel(input: {
     return `${repositoryName} (${relativePath}) · ${file}`;
   }
   return `${repositoryName} · ${file}`;
+}
+
+export type ReviewSourceJumpReason =
+  | "historical"
+  | "unresolved"
+  | "renamed"
+  | "deleted"
+  | "old-side"
+  | "different-repository"
+  | "unsafe-path"
+  | "invalid-line"
+  | "drifted";
+
+export interface ReviewSourceTarget {
+  readonly path: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+export interface ReviewSourceJump {
+  readonly target: ReviewSourceTarget | null;
+  readonly reason: ReviewSourceJumpReason | null;
+}
+
+export interface ReviewSourceSnapshot {
+  readonly lineNumber: number;
+  readonly lineText: string;
+}
+
+function isCurrentWorktreeDiffScope(scope: GitDiffScope): boolean {
+  return scope === "working" || scope === "unstaged" || scope === "staged";
+}
+
+/** Normalizes a workspace-relative source path and rejects unsafe or virtual paths. */
+export function normalizeReviewSourcePath(filePath: string): string | null {
+  if (typeof filePath !== "string" || filePath === "") return null;
+  if (/[\u0000-\u001f\u007f]/.test(filePath)) return null;
+  if (
+    filePath.startsWith("/") ||
+    filePath.startsWith("\\") ||
+    /^[A-Za-z]:/.test(filePath) ||
+    /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(filePath)
+  ) {
+    return null;
+  }
+  const parts = filePath.split(/[\\/]/);
+  if (parts.includes("..")) return null;
+  const segments = filePath
+    .split("/")
+    .filter((segment) => segment !== "" && segment !== ".");
+  if (segments.length === 0) return null;
+  return segments.join("/");
+}
+
+function isRootWorkspaceRepository(input: {
+  readonly repositoryKey: string | null;
+  readonly repositoryName: string | null;
+  readonly repositoryRelativePath: string | null;
+}): boolean {
+  const relative = input.repositoryRelativePath?.trim() ?? "";
+  return (
+    input.repositoryKey === null &&
+    (input.repositoryName?.trim() ?? "") === "" &&
+    (relative === "" || relative === ".")
+  );
+}
+
+function reviewSourceJumpFromLines(input: {
+  readonly scope: GitDiffScope;
+  readonly status?: "exact" | "moved" | "unresolved";
+  readonly filePath: string | null;
+  readonly previousPath: string | null;
+  readonly repositoryKey: string | null;
+  readonly repositoryName: string | null;
+  readonly repositoryRelativePath: string | null;
+  readonly side: ReviewAnchorSide | null;
+  readonly lines: readonly ReviewDiffLine[];
+}): ReviewSourceJump {
+  if (!isCurrentWorktreeDiffScope(input.scope)) {
+    return { target: null, reason: "historical" };
+  }
+  if (input.status === "unresolved" || input.lines.length === 0) {
+    return { target: null, reason: "unresolved" };
+  }
+  if (
+    input.previousPath !== null ||
+    input.lines.some((line) => line.previousPath !== null)
+  ) {
+    return { target: null, reason: "renamed" };
+  }
+  if (input.lines.some((line) => line.fileDeleted)) {
+    return { target: null, reason: "deleted" };
+  }
+  if (input.side !== "new" || input.lines.some((line) => line.side !== "new")) {
+    return { target: null, reason: "old-side" };
+  }
+  if (
+    !isRootWorkspaceRepository(input) ||
+    input.lines.some((line) => !isRootWorkspaceRepository(line))
+  ) {
+    return { target: null, reason: "different-repository" };
+  }
+  const normalizedPath =
+    input.filePath === null ? null : normalizeReviewSourcePath(input.filePath);
+  if (normalizedPath === null) {
+    return { target: null, reason: "unsafe-path" };
+  }
+  if (input.lines.some((line) => line.filePath !== input.filePath)) {
+    return { target: null, reason: "invalid-line" };
+  }
+  let previousNumber: number | null = null;
+  for (const line of input.lines) {
+    if (
+      !line.annotatable ||
+      (line.kind !== "add" && line.kind !== "context") ||
+      line.newLineNumber === null ||
+      !Number.isInteger(line.newLineNumber) ||
+      line.newLineNumber < 1 ||
+      line.lineNumber !== line.newLineNumber
+    ) {
+      return { target: null, reason: "invalid-line" };
+    }
+    if (previousNumber !== null && line.newLineNumber !== previousNumber + 1) {
+      return { target: null, reason: "invalid-line" };
+    }
+    previousNumber = line.newLineNumber;
+  }
+  const startLine = input.lines[0]!.newLineNumber!;
+  const endLine = input.lines[input.lines.length - 1]!.newLineNumber!;
+  return {
+    target: { path: normalizedPath, startLine, endLine },
+    reason: null,
+  };
+}
+
+/** Plans a source jump for a confirmed annotation using its current resolved lines. */
+export function reviewSourceJumpForResolved(
+  scope: GitDiffScope,
+  entry: ResolvedReviewAnnotation,
+): ReviewSourceJump {
+  const annotation = entry.annotation;
+  return reviewSourceJumpFromLines({
+    scope,
+    status: entry.status,
+    filePath: annotation.filePath,
+    previousPath: annotation.previousPath,
+    repositoryKey: annotation.repositoryKey,
+    repositoryName: annotation.repositoryName,
+    repositoryRelativePath: annotation.repositoryRelativePath,
+    side: annotation.side,
+    lines: entry.resolvedLines,
+  });
+}
+
+/** Plans a source jump for the active comment composer target. */
+export function reviewSourceJumpForTarget(
+  scope: GitDiffScope,
+  target: {
+    readonly line: ReviewDiffLine;
+    readonly lines: readonly ReviewDiffLine[];
+  } | null,
+): ReviewSourceJump {
+  if (target === null || target.lines.length === 0) {
+    return { target: null, reason: "unresolved" };
+  }
+  const lines = target.lines;
+  const anchor = target.line;
+  const previousPath =
+    anchor.previousPath ?? lines.find((line) => line.previousPath !== null)?.previousPath ?? null;
+  const repositoryKey =
+    anchor.repositoryKey ?? lines.find((line) => line.repositoryKey !== null)?.repositoryKey ?? null;
+  const repositoryName =
+    anchor.repositoryName ?? lines.find((line) => line.repositoryName !== null)?.repositoryName ?? null;
+  const repositoryRelativePath =
+    anchor.repositoryRelativePath ??
+    lines.find((line) => line.repositoryRelativePath !== null)?.repositoryRelativePath ??
+    null;
+  return reviewSourceJumpFromLines({
+    scope,
+    filePath: anchor.filePath,
+    previousPath,
+    repositoryKey,
+    repositoryName,
+    repositoryRelativePath,
+    side: anchor.side,
+    lines,
+  });
+}
+
+export function reviewSourceSnapshotsFromResolved(
+  entry: ResolvedReviewAnnotation,
+): readonly ReviewSourceSnapshot[] {
+  return entry.lines.map((line) => ({
+    lineNumber: line.lineNumber,
+    lineText: line.lineText,
+  }));
+}
+
+export function reviewSourceSnapshotsFromTarget(target: {
+  readonly lines: readonly ReviewDiffLine[];
+}): readonly ReviewSourceSnapshot[] {
+  return target.lines.map((line) => ({
+    lineNumber: line.newLineNumber ?? -1,
+    lineText: line.lineText,
+  }));
+}
+
+/** Rejects a jump when the current workspace file no longer contains the quoted lines. */
+export function verifyReviewSourceContent(input: {
+  readonly target: ReviewSourceTarget;
+  readonly snapshots: readonly ReviewSourceSnapshot[];
+  readonly file: {
+    readonly content: string;
+    readonly binary?: boolean;
+    readonly truncated?: boolean;
+  } | null;
+}): ReviewSourceJumpReason | null {
+  const file = input.file;
+  if (file === null || file.binary === true || typeof file.content !== "string") {
+    return "drifted";
+  }
+  const { target, snapshots } = input;
+  if (
+    snapshots.length === 0 ||
+    !Number.isInteger(target.startLine) ||
+    !Number.isInteger(target.endLine) ||
+    target.startLine < 1 ||
+    target.endLine < target.startLine ||
+    !snapshots.some((line) => line.lineNumber === target.startLine) ||
+    !snapshots.some((line) => line.lineNumber === target.endLine)
+  ) {
+    return "invalid-line";
+  }
+  const lines = file.content
+    .split("\n")
+    .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+  for (const snapshot of snapshots) {
+    if (
+      !Number.isInteger(snapshot.lineNumber) ||
+      snapshot.lineNumber < target.startLine ||
+      snapshot.lineNumber > target.endLine
+    ) {
+      return "invalid-line";
+    }
+    if (snapshot.lineNumber > lines.length) return "drifted";
+    if (lines[snapshot.lineNumber - 1] !== snapshot.lineText) return "drifted";
+  }
+  return null;
+}
+
+export function reviewSourceJumpReasonMessage(
+  reason: ReviewSourceJumpReason | null,
+  target?: ReviewSourceTarget | null,
+): string {
+  switch (reason) {
+    case "historical":
+      return "Only current working-tree lines can open in Files; historical diff versions are not the current file.";
+    case "unresolved":
+      return "This line is not in the current diff and cannot open in Files.";
+    case "renamed":
+      return "Renamed files are not opened automatically from a diff.";
+    case "deleted":
+      return "Deleted files are not in the current workspace.";
+    case "old-side":
+      return "Old-side lines are not in the current file.";
+    case "different-repository":
+      return "This line belongs to a different repository and cannot open in this workspace.";
+    case "unsafe-path":
+      return "This file path is outside the workspace.";
+    case "drifted":
+      return target !== undefined && target !== null
+        ? `Current file has drifted from this diff; refresh before opening ${target.path}:${target.startLine}.`
+        : "Current file has drifted from this diff.";
+    case "invalid-line":
+      return "This line cannot be located safely in the current file.";
+    case null:
+      return "";
+  }
 }
 
 function markdownFence(contents: string): string {
