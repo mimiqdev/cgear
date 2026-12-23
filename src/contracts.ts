@@ -238,6 +238,8 @@ export type GitStackedAction = "commit" | "commit_push" | "commit_push_pr";
 
 export interface GitStackedActionRequest {
   action: GitStackedAction;
+  expectedBranch?: string;
+  resume?: { step: "push" | "pull_request"; commit: string };
   message: string;
   stageAll: boolean;
   prTitle?: string;

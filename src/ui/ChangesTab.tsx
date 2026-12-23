@@ -13,6 +13,7 @@ import type {
   GitFilePatch,
   GitStackedAction,
   GitStackedActionResult,
+  GitStackedActionRequest,
   GitStatusSnapshot,
   ThreadShell,
   ThreadTurnDiff,
@@ -645,6 +646,8 @@ export function ChangesTab(props: ChangesTabProps) {
   const stageAll = signal(false);
   const prTitle = signal("");
   const prBase = signal("");
+  let stackedGeneration = 0;
+  const retryAction = signal<GitStackedActionRequest | null>(null);
   const stackedResult = signal<GitStackedActionResult | null>(null);
 
   const diffScope = signal<GitDiffScope>("working");
@@ -1888,6 +1891,8 @@ export function ChangesTab(props: ChangesTabProps) {
     newBranchName.set("");
     gitOpBusy.set(null);
     gitOpFeedback.set(null);
+    stackedGeneration += 1;
+    retryAction.set(null);
     commitMessage.set("");
     commitBusy.set(false);
     stackedAction.set("commit");
@@ -2212,41 +2217,63 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const runStackedAction = async () => {
+  const runStackedAction = async (retry = false) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || commitBusy()) return;
-    const message = commitMessage().trim();
-    if (message === "") {
+    const action = stackedAction();
+    const branch = currentBranch();
+    const title = prTitle().trim();
+    const base = prBase().trim();
+    const request: GitStackedActionRequest | null = retry ? retryAction() : {
+      action,
+      message: commitMessage().trim(),
+      stageAll: stageAll(),
+      ...(branch ? { expectedBranch: branch } : {}),
+      ...(action === "commit_push_pr" && title ? { prTitle: title } : {}),
+      ...(action === "commit_push_pr" && base ? { prBase: base } : {}),
+    };
+    if (!request) return;
+    if (!request.message) {
       actionError.set("Enter a commit message.");
       return;
     }
-    const action = stackedAction();
-    const title = prTitle().trim();
-    const base = prBase().trim();
+    if (request.action !== "commit" && (!branch || request.expectedBranch !== branch)) {
+      actionError.set("Check out the intended branch and refresh before pushing.");
+      return;
+    }
+    const mine = ++stackedGeneration;
+    const active = () => mounted && mine === stackedGeneration &&
+      env === environmentId() && tid === threadId();
     commitBusy.set(true);
     actionError.set(null);
-    stackedResult.set(null);
+    if (!retry) {
+      stackedResult.set(null);
+      retryAction.set(null);
+    }
     try {
-      const result = await props.registry.gitStackedAction(env, tid, {
-        action,
-        message,
-        stageAll: stageAll(),
-        ...(action === "commit_push_pr" && title !== "" ? { prTitle: title } : {}),
-        ...(action === "commit_push_pr" && base !== "" ? { prBase: base } : {}),
-      });
+      const result = await props.registry.gitStackedAction(env, tid, request);
+      if (!active()) return;
       stackedResult.set(result);
-      if (result.ok) {
-        commitMessage.set("");
-        if (action === "commit_push_pr") {
-          prTitle.set("");
-        }
-        await refresh();
+      const failed = result.steps.find(step => !step.ok)?.step;
+      if (result.ok) retryAction.set(null);
+      if (result.commit && result.branch && (failed === "push" || failed === "pull_request")) {
+        retryAction.set({
+          ...request, stageAll: false, expectedBranch: result.branch,
+          resume: { step: failed, commit: result.commit },
+        });
       }
+      if (!retry && (result.ok || result.commit) && commitMessage().trim() === request.message) {
+        commitMessage.set("");
+      }
+      if (result.ok && request.action === "commit_push_pr" && prTitle().trim() === (request.prTitle ?? "")) {
+        prTitle.set("");
+      }
+      await refresh();
     } catch (commitError) {
-      actionError.set(sanitizeGitMessage(describeError(commitError)));
+      if (active()) actionError.set(sanitizeGitMessage(describeError(commitError)));
     } finally {
-      commitBusy.set(false);
+      if (active()) commitBusy.set(false);
     }
   };
 
@@ -3705,6 +3732,19 @@ export function ChangesTab(props: ChangesTabProps) {
                   }}
                   testID="vcs-stacked-result"
                 >
+                  <If when={retryAction() !== null}>
+                    <Text class="text-xs text-foreground">
+                      {`Committed ${retryAction()?.resume?.commit.slice(0, 10)} on ${retryAction()?.expectedBranch}. Retry without committing again.`}
+                    </Text>
+                    <UiButton
+                      testID="vcs-stacked-retry"
+                      label={retryAction()?.resume?.step === "push" ? "Retry push" : "Retry PR"}
+                      size="xs"
+                      variant="secondary"
+                      disabled={commitBusy() || currentBranch() !== retryAction()?.expectedBranch}
+                      onPress={() => void runStackedAction(true)}
+                    />
+                  </If>
                   <Each of={stackedResult()?.steps ?? []} key="index">
                     {(step) => (
                       <View class="flex-row items-start gap-1.5">

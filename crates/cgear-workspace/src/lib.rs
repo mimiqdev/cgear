@@ -22,6 +22,7 @@ pub mod checkpoint;
 pub mod filesystem;
 pub mod forge;
 pub mod pty;
+pub mod stacked;
 pub mod vcs;
 pub mod worktree;
 

@@ -112,6 +112,37 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       record("changes-auto", editMs <= 2000 && commitMs <= 2000 && polls >= 2,
         "external edit " + editMs + "ms, branch and commit " + commitMs + "ms");
       const readme = path.join(projectDir, "README.md");
+      // No remote exists until after the first push fails. The retry must
+      // use the resulting commit even when new work has since been staged.
+      const gitRead = (...args) => execFileSync("git", args, { cwd: projectDir, encoding: "utf8" }).trim();
+      const localRemote = path.join(projectDir, ".git", "verify-destination");
+      git("init", "--bare", localRemote);
+      fs.appendFileSync(readme, "first change\n");
+      git("add", "README.md");
+      await client.getByTestId("vcs-refresh").click();
+      const actionSelect = client.getByTestId("vcs-stacked-action-select");
+      await actionSelect.click();
+      await client.getByText("Commit & Push", { exact: true }).last().click();
+      await client.getByTestId("vcs-commit-input").locator("input,textarea").fill("Commit once");
+      const submitted = client.waitForRequest(req => req.url().endsWith("/vcs/stacked-action"));
+      await client.getByTestId("vcs-commit-submit").click();
+      const firstRequest = (await submitted).postDataJSON();
+      const retry = client.getByTestId("vcs-stacked-retry");
+      await retry.waitFor();
+      const committed = gitRead("rev-parse", "HEAD");
+      fs.appendFileSync(readme, "next change\n");
+      git("add", "README.md");
+      git("remote", "add", "origin", localRemote);
+      const retried = client.waitForRequest(req => req.url().endsWith("/vcs/stacked-action"));
+      await retry.click();
+      const retryBody = (await retried).postDataJSON();
+      await retry.waitFor({ state: "detached" });
+      record("stacked-retry", firstRequest.expectedBranch === "external-change" &&
+        retryBody.resume?.step === "push" && retryBody.resume?.commit === committed &&
+        gitRead("rev-parse", "origin/external-change") === committed && gitRead("rev-parse", "HEAD") === committed &&
+        gitRead("diff", "--cached", "--name-only") === "README.md", "retry pushed only the original commit, later staging preserved");
+      git("remote", "remove", "origin");
+      git("restore", "--staged", "--worktree", "--", "README.md");
       const original = fs.readFileSync(readme);
       fs.appendFileSync(readme, Array.from({ length: 6000 }, (_, i) => "Review sample " + (i + 1) + "\n").join(""));
       await client.getByTestId("vcs-refresh").click();

@@ -103,7 +103,7 @@ pub(crate) fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
     matches!(run_git_output(cwd, args), Ok(output) if output.status.success())
 }
 
-fn current_branch(root: &Path) -> Option<String> {
+pub(crate) fn current_branch(root: &Path) -> Option<String> {
     let output = run_git_output(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
     if !output.status.success() {
         return None;
@@ -112,7 +112,7 @@ fn current_branch(root: &Path) -> Option<String> {
     if branch.is_empty() { None } else { Some(branch) }
 }
 
-fn current_head(root: &Path) -> Option<String> {
+pub(crate) fn current_head(root: &Path) -> Option<String> {
     let output = run_git_output(root, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?;
     if !output.status.success() {
         return None;
@@ -1841,6 +1841,9 @@ pub fn git_commit(root_path: impl AsRef<Path>, message: &str) -> Result<GitCommi
         .map(|email| !email.is_empty())
         .unwrap_or(false);
 
+    // A post-commit hook may check out a different branch before Git returns.
+    let target = run_git_stdout(root, &["symbolic-ref", "--quiet", "HEAD"])
+        .unwrap_or_else(|_| "HEAD".to_owned());
     let mut command = git_base_command(root);
     command.args(["commit", "-m", message]);
     if !has_name {
@@ -1858,8 +1861,8 @@ pub fn git_commit(root_path: impl AsRef<Path>, message: &str) -> Result<GitCommi
         return Err(command_failure(&["commit", "-m", message], &output));
     }
 
-    let commit_sha = run_git_stdout(root, &["rev-parse", "HEAD"])?;
-    let summary = run_git_stdout(root, &["show", "-s", "--format=%s", "HEAD"])
+    let commit_sha = run_git_stdout(root, &["rev-parse", "--verify", &target])?;
+    let summary = run_git_stdout(root, &["show", "-s", "--format=%s", &commit_sha])
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| message.lines().next().unwrap_or(message).to_owned());

@@ -92,7 +92,7 @@
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
 | [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [界面部分已测](a65-ui-batch1.md) | A66 | 提交与基点对比、单行批注及重定位，范围与持久化待补 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
-| [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | 有基础 | A60、A67 | 独立提交、推送、建 PR 与错误恢复 |
+| [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 分支校验和分步恢复，流式进度待补 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | 有基础 | A61 | PR 活动、评审、CI 更新与重试 |
 | [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端](a69-batch1.md)与 [Web 部分已测](a69-ui-batch1.md) | A04 | 忽略规则、正则和匹配区间 |
 | [A70 文件读取](review-workspace.md#L24) | 工作区 | [Web 部分已测](a70-batch1.md) | A69 | 大文件与二进制读取边界 |
