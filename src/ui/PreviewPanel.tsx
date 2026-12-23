@@ -38,6 +38,7 @@ import {
   PREVIEW_VIEWPORT_SELECTED_CUSTOM,
   PREVIEW_VIEWPORT_SELECTED_RESPONSIVE,
   isStackedPreviewToolbar,
+  loadPreviewViewportPreference,
   parsePreviewViewportDimension,
   previewViewportSelectedValue,
   previewViewportTriggerLabel,
@@ -49,6 +50,7 @@ import {
   resizePreviewViewportByKey,
   resizePreviewViewportFromRail,
   rotatePreviewViewport,
+  savePreviewViewportPreference,
   showPreviewToolbarDimensionsLabel,
   type FixedPreviewViewportSetting,
   type PreviewViewportLayout,
@@ -528,7 +530,6 @@ export function PreviewPanel(props: {
         {row => {
           const { env, thread, host, port } = row();
           const controller = new AbortController();
-          cleanup(() => controller.abort());
           const address = signal("");
           const error = signal("");
           const choices = signal<string[]>([]);
@@ -547,7 +548,13 @@ export function PreviewPanel(props: {
           let addressInputRef: InputRef | null = null;
           let webViewRef: WebViewRef | null = null;
           let generation = 0;
-          cleanup(() => drag.set(null));
+          let disposed = false;
+          let preferenceTouched = false;
+          cleanup(() => {
+            disposed = true;
+            controller.abort();
+            drag.set(null);
+          });
           const resolve = (raw: string) => resolvePreviewTarget(raw, host, port);
           const effectiveViewport = computed<PreviewViewportSetting>(() => {
             const activeDrag = drag();
@@ -664,6 +671,16 @@ export function PreviewPanel(props: {
             choices.set([...new Set(urls)]);
           }).catch(() => { if (!controller.signal.aborted) scriptsError.set(true); });
 
+          function persistViewportPreference(
+            setting: PreviewViewportSetting,
+            ratio: number | null,
+          ) {
+            if (disposed || controller.signal.aborted) return;
+            void savePreviewViewportPreference(env, thread, {
+              viewport: setting,
+              aspectRatio: ratio,
+            });
+          }
           function clearDraft() {
             draft.set(null);
           }
@@ -671,23 +688,46 @@ export function PreviewPanel(props: {
             next: FixedPreviewViewportSetting,
             nextAspectRatio: number | null = aspectRatio(),
           ) {
+            if (disposed || controller.signal.aborted) return;
+            preferenceTouched = true;
             viewport.set(next);
             aspectRatio.set(nextAspectRatio);
             drag.set(null);
             clearDraft();
+            persistViewportPreference(next, nextAspectRatio);
           }
           function applyFill() {
+            if (disposed || controller.signal.aborted) return;
+            preferenceTouched = true;
             viewport.set(FILL_PREVIEW_VIEWPORT);
             aspectRatio.set(null);
             drag.set(null);
             clearDraft();
+            persistViewportPreference(FILL_PREVIEW_VIEWPORT, null);
           }
+          void loadPreviewViewportPreference(env, thread)
+            .then((preference) => {
+              if (
+                disposed ||
+                controller.signal.aborted ||
+                preferenceTouched ||
+                preference === null
+              ) {
+                return;
+              }
+              viewport.set(preference.viewport);
+              aspectRatio.set(preference.aspectRatio);
+              drag.set(null);
+              clearDraft();
+            })
+            .catch(() => undefined);
           function currentFixedSize() {
             const current = effectiveViewport();
             if (current._tag === "fill") return effectiveFixedSize();
             return { width: current.width, height: current.height };
           }
           function commitDraft() {
+            if (disposed || controller.signal.aborted) return;
             const currentDraft = draft();
             if (!currentDraft) return;
             if (dirtyDraft()) {
@@ -725,6 +765,8 @@ export function PreviewPanel(props: {
             applyFixed(next, aspectRatio() === null ? null : preset.width / preset.height);
           }
           function updateCustomDimension(axis: "width" | "height", value: string) {
+            if (disposed || controller.signal.aborted) return;
+            preferenceTouched = true;
             const current = draft();
             const next = {
               width: axis === "width" ? value : (current?.width ?? String(effectiveFixedSize().width)),
@@ -755,8 +797,11 @@ export function PreviewPanel(props: {
             draft.set(next);
           }
           function toggleAspectRatio() {
+            if (disposed || controller.signal.aborted) return;
+            preferenceTouched = true;
             if (aspectRatio() !== null) {
               aspectRatio.set(null);
+              persistViewportPreference(viewport(), null);
               return;
             }
             const resolution = draftResolution();
@@ -767,11 +812,14 @@ export function PreviewPanel(props: {
             if (viewport()._tag === "fill" || (hasDraftSize && dirtyDraft())) {
               applyFixed({ _tag: "freeform", width, height }, width / height);
             } else {
-              aspectRatio.set(width / height);
+              const ratio = width / height;
+              aspectRatio.set(ratio);
               if (draft() !== null && resolution.valid && !dirtyDraft()) clearDraft();
+              persistViewportPreference(viewport(), ratio);
             }
           }
           function rotateViewport() {
+            if (disposed || controller.signal.aborted) return;
             const current = viewport();
             const resolution = draftResolution();
             let source: FixedPreviewViewportSetting;
@@ -796,8 +844,9 @@ export function PreviewPanel(props: {
             direction: PreviewViewportResizeDirection,
             event: GestureResponderEvent,
           ): boolean {
-            if (controller.signal.aborted) return false;
+            if (disposed || controller.signal.aborted) return false;
             if (event.touches.length > 1) return false;
+            preferenceTouched = true;
             commitDraft();
             const current = effectiveViewport();
             if (current._tag === "fill") return false;
@@ -843,7 +892,7 @@ export function PreviewPanel(props: {
             direction: PreviewViewportResizeDirection,
             event: GestureResponderEvent,
           ) {
-            if (controller.signal.aborted) {
+            if (disposed || controller.signal.aborted) {
               drag.set(null);
               return;
             }
@@ -874,7 +923,7 @@ export function PreviewPanel(props: {
             direction: PreviewViewportResizeDirection,
             event: KeyEvent,
           ) {
-            if (controller.signal.aborted) return;
+            if (disposed || controller.signal.aborted) return;
             if (drag() !== null) return;
             if (event.isComposing) return;
             const modifiers = event.modifiers;

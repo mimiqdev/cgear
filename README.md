@@ -29,6 +29,8 @@ Review the source and command in the thread header before running a project scri
 
 Open **+ → Preview** in the inspector with a connected session granted `preview:operate`. New default pairings include it. Existing sessions retain their original scopes. Enter `localhost:3000` or choose a script’s `previewUrl`. The client connects directly to the paired private IP on that port. A remote service listening only on loopback needs a tunnel, which is not yet available. Open only trusted sites. Browser cookies and storage may be shared. Closing the preview leaves the service running. Select a viewport preset or enter a width and height. Rotate swaps the dimensions and Fit returns to the panel size. This simulates layout dimensions only.
 
+Preview remembers the selected device, custom dimensions and aspect lock on this device for each thread and environment. **Fit** clears that preference. After reconnecting, enter an address to open a page again.
+
 Terminal A− and A+ change the local font size from 8 to 20 px. Reset returns to 13 px. Resizing changes the terminal grid.
 
 ### Attachment delivery and peer removal

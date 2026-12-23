@@ -16,7 +16,7 @@
 
 2026-12-24 [B03 项目脚本设置](audit/b03-scripts.md) 的服务端存储、并发冲突和跨工作树共享已通过隔离测试。保存不会修改仓库清单或启动终端。[编辑、导入、冲突重试与删除](audit/b03-editor.md)已通过隔离 Chromium 验证。生命周期自动执行仍待实现。
 
-2026-12-24 [A72 终端字号](audit/a72-font.md) 与 [B50 预览视口](audit/b50-viewport.md) 已在隔离 Chromium 验证。字号偏好仅保存在本机，预览旋转只改变页面布局尺寸。[断线重连](audit/b50-direct.md)后未自动加载页面。移动设备 UA、DPR 和物理触屏待测。
+2026-12-24 [A72 终端字号](audit/a72-font.md) 与 [B50 预览视口](audit/b50-viewport.md) 已在隔离 Chromium 验证。字号偏好仅保存在本机，预览旋转只改变页面布局尺寸。[视口偏好](audit/b50-restore.md) 按环境和线程保存在本机，Fit 清除。恢复尺寸及比例锁不会自动打开地址。[断线重连](audit/b50-direct.md)后未自动加载页面。移动设备 UA、DPR 和物理触屏待测。
 
 2026-12-24 [A70 可选读取](audit/a70-batch1.md) 已接入计划保存。GET files/read 仅在 allowMissing=true 时将文件缺失返回为 exists=false。普通读取、越界路径和失效链接继续报错。
 

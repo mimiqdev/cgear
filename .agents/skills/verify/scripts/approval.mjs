@@ -736,6 +736,9 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await address.fill("localhost:" + new URL(previewOrigin).port + "/disconnect");
         await client.getByTestId("preview-go").click();
         await pageFixture.waitFor();
+        await setDimension("width", 415);
+        await setDimension("height", 528);
+        await client.getByTestId("preview-viewport-lock").click();
         const disconnected = primarySocket;
         await disconnected.ws.close({ code: 1001, reason: "verify disconnect" });
         await disconnected.server.close();
@@ -745,6 +748,16 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           previewRequests[2].url() === previewOrigin + "/disconnect" &&
           await client.locator('iframe[src^="' + previewOrigin + '/"]').count() === 0,
           "disconnect destroys the frame and reconnection waits for explicit navigation");
+        await address.fill("localhost:" + new URL(previewOrigin).port + "/restored");
+        await client.getByTestId("preview-go").click();
+        await pageFixture.waitFor();
+        const restoredWidth = client.locator('input[data-testid="preview-viewport-width"], [data-testid="preview-viewport-width"] input');
+        const restoredHeight = client.locator('input[data-testid="preview-viewport-height"], [data-testid="preview-viewport-height"] input');
+        await client.getByTestId("preview-viewport-lock").filter({hasText:"Unlock"}).waitFor({timeout:5000});
+        record("preview-restore", await restoredWidth.inputValue() === "415" &&
+          await restoredHeight.inputValue() === "528" && previewRequests.length === 4 && previewRequests[3].url() === previewOrigin + "/restored",
+          "restored 415 × 528 and aspect lock on explicit navigation after reconnect");
+        await client.getByTestId("preview-viewport-fit").click();
         await client.getByTestId("inspector-tab-preview").click({ button: "middle" });
         await client.getByTestId("right-panel-add-surface").click();
         await client.getByTestId("right-panel-add-terminal").click();
@@ -964,13 +977,13 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         }));
         await verifyScript.click();
         await client.getByTestId("header-script-notice").filter({hasText:"Project scripts changed"}).waitFor();
-        record("script-preview-revalidate", (await terminalList()).length === 3 && previewRequests.length === 3,
+        record("script-preview-revalidate", (await terminalList()).length === 3 && previewRequests.length === 4,
           "changed preview settings require a new selection before terminal creation or navigation");
         await openScripts.click();
         await verifyScript.getByText(/Preview · localhost:/).waitFor();
         await verifyScript.click();
         await pageFixture.waitFor({timeout: 10000});
-        record("script-preview", (await terminalList()).length === 4 && previewRequests.length === 4 &&
+        record("script-preview", (await terminalList()).length === 4 && previewRequests.length === 5 &&
           previewRequests.at(-1).url() === previewOrigin + "/script" &&
           !previewRequests.at(-1).headers().authorization, "script opens its paired preview once after terminal input");
         await client.getByTestId("preview-close").click();

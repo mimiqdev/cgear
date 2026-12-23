@@ -1,8 +1,11 @@
 import { test, expect, open, type App } from "nsh/test";
 import {
   PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE,
+  parsePreviewViewportPreference,
+  previewViewportPreferenceStorageKey,
   resolvePreviewViewportResizeArea,
   resizePreviewViewportFromRail,
+  serializePreviewViewportPreference,
   type PreviewViewportResizeDirection,
 } from "./previewViewport";
 
@@ -650,6 +653,242 @@ test("tears down resize handles and transient drag state on disconnect, permissi
         !app.shows("id:preview-viewport-resize-badge"),
     );
     expect(app.texts().some((text) => text.includes("Loading…"))).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+
+test("restores viewport preferences per thread across reloads without reopening URLs or scripts", async () => {
+  const keyA = previewViewportPreferenceStorageKey("env", "a");
+  const keyB = previewViewportPreferenceStorageKey("env", "b");
+  const app = await openPreview({ storage: {} });
+  let savedStorage: Record<string, string>;
+  try {
+    await openPage(app);
+    await setViewportInputs(app, 1280, 720);
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[keyA] ?? null);
+      return (
+        preference?.viewport._tag === "freeform" &&
+        preference.viewport.width === 1280 &&
+        preference.viewport.height === 720 &&
+        preference.aspectRatio === null
+      );
+    });
+    await app.press("id:preview-viewport-lock");
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[keyA] ?? null);
+      return (
+        preference?.aspectRatio !== null &&
+        preference?.aspectRatio !== undefined &&
+        Math.abs(preference.aspectRatio - 1280 / 720) < 0.000001
+      );
+    });
+    await app.press("id:preview-viewport-rotate");
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[keyA] ?? null);
+      return (
+        preference?.viewport._tag === "freeform" &&
+        preference.viewport.width === 720 &&
+        preference.viewport.height === 1280 &&
+        preference.aspectRatio !== null &&
+        Math.abs(preference.aspectRatio - 720 / 1280) < 0.000001
+      );
+    });
+
+    const rawA = app.storage()[keyA] ?? "";
+    for (const forbidden of [
+      "localhost:3000",
+      "10.0.0.2",
+      "evil.example",
+      "7319",
+      "http://",
+      "preview:operate",
+    ]) {
+      expect(rawA.includes(forbidden)).toBe(false);
+    }
+
+    await app.press("id:switch");
+    await app.waitFor("id:preview-address");
+    expect(app.shows("id:preview-page")).toBe(false);
+    await openPage(app);
+    await app.waitUntil(() => app.texts().includes("Responsive"));
+    await app.press("id:preview-viewport-preset");
+    await app.waitFor("text:iPhone 12 Pro");
+    await app.press("text:iPhone 12 Pro");
+    await app.press("id:preview-viewport-lock");
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[keyB] ?? null);
+      return (
+        preference?.viewport._tag === "preset" &&
+        preference.viewport.presetId === "iphone-12-pro" &&
+        preference.viewport.width === 390 &&
+        preference.viewport.height === 844 &&
+        preference.aspectRatio !== null &&
+        Math.abs(preference.aspectRatio - 390 / 844) < 0.000001
+      );
+    });
+    savedStorage = { ...app.storage() };
+    expect(Object.keys(savedStorage).sort()).toEqual([keyA, keyB].sort());
+    for (const value of Object.values(savedStorage)) {
+      expect(value.includes("localhost")).toBe(false);
+      expect(value.includes("http://")).toBe(false);
+      expect(value.includes("evil.example")).toBe(false);
+      expect(value.includes("7319")).toBe(false);
+    }
+  } finally {
+    app.dispose();
+  }
+
+  const reopened = await openPreview({ storage: savedStorage });
+  try {
+    expect(reopened.value("id:preview-address")).toBe("");
+    expect(reopened.shows("id:preview-page")).toBe(false);
+    expect(reopened.shows("id:preview-viewport-toolbar")).toBe(false);
+    await openPage(reopened);
+    await reopened.waitUntil(
+      () =>
+        reopened.value("id:preview-viewport-width") === "720" &&
+        reopened.value("id:preview-viewport-height") === "1280",
+    );
+    expect(reopened.accessibility("id:preview-viewport-lock")?.label).toBe(
+      "Unlock viewport aspect ratio",
+    );
+
+    await reopened.press("id:switch");
+    await reopened.waitFor("id:preview-address");
+    expect(reopened.shows("id:preview-page")).toBe(false);
+    await openPage(reopened);
+    await reopened.waitUntil(
+      () =>
+        reopened.value("id:preview-viewport-width") === "390" &&
+        reopened.value("id:preview-viewport-height") === "844",
+    );
+    expect(reopened.texts()).toContain("iPhone 12 Pro");
+    expect(reopened.accessibility("id:preview-viewport-lock")?.label).toBe(
+      "Unlock viewport aspect ratio",
+    );
+
+    await reopened.press("id:preview-viewport-fit");
+    await reopened.waitUntil(() => reopened.storage()[keyB] === undefined);
+    await reopened.waitUntil(() => reopened.texts().includes("Responsive"));
+    expect(reopened.storage()[keyA]).toBeDefined();
+  } finally {
+    reopened.dispose();
+  }
+});
+
+test("persists viewport changes only on explicit input, drag release, lock, rotate and Fit", async () => {
+  const key = previewViewportPreferenceStorageKey("env", "a");
+  const app = await openPreview({ storage: {} });
+  try {
+    await openPage(app);
+    expect(app.storage()[key]).toBeUndefined();
+
+    await app.clear("id:preview-viewport-width");
+    await app.type("id:preview-viewport-width", "1024");
+    await app.waitUntil(() => app.value("id:preview-viewport-width") === "1024");
+    expect(app.storage()[key]).toBeUndefined();
+    await app.submit("id:preview-viewport-width");
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[key] ?? null);
+      return (
+        preference?.viewport._tag === "freeform" &&
+        preference.viewport.width === 1024 &&
+        preference.aspectRatio === null
+      );
+    });
+
+    await setViewportInputs(app, 800, 600);
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[key] ?? null);
+      return (
+        preference?.viewport._tag === "freeform" &&
+        preference.viewport.width === 800 &&
+        preference.viewport.height === 600 &&
+        preference.aspectRatio === null
+      );
+    });
+    await waitForFrameRatio(app, 800 / 600);
+
+    const storedAfterCommit = app.storage()[key];
+    await app.dragAndHold("id:preview-viewport-resize-east", { x: 40, y: 0 });
+    await app.waitUntil(() => app.value("id:preview-viewport-width") !== "800");
+    const draggedWidth = Number(app.value("id:preview-viewport-width"));
+    expect(app.storage()[key]).toBe(storedAfterCommit);
+    await app.drop();
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[key] ?? null);
+      return (
+        preference?.viewport._tag === "freeform" &&
+        preference.viewport.width === draggedWidth &&
+        preference.viewport.height === 600
+      );
+    });
+
+    await app.press("id:preview-viewport-lock");
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[key] ?? null);
+      return (
+        preference?.aspectRatio !== null &&
+        preference?.aspectRatio !== undefined &&
+        Math.abs(preference.aspectRatio - draggedWidth / 600) < 0.000001
+      );
+    });
+    await app.press("id:preview-viewport-rotate");
+    await app.waitUntil(() => {
+      const preference = parsePreviewViewportPreference(app.storage()[key] ?? null);
+      return (
+        preference?.viewport._tag === "freeform" &&
+        preference.viewport.width === 600 &&
+        preference.viewport.height === draggedWidth &&
+        preference.aspectRatio !== null &&
+        Math.abs(preference.aspectRatio - 600 / draggedWidth) < 0.000001
+      );
+    });
+
+    await app.press("id:preview-viewport-fit");
+    await app.waitUntil(() => app.storage()[key] === undefined);
+    await app.waitUntil(() => app.texts().includes("Responsive"));
+    expect(app.shows("id:preview-viewport-resize-east")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("falls back safely from corrupt viewport storage while preserving other threads", async () => {
+  const keyA = previewViewportPreferenceStorageKey("env", "a");
+  const keyB = previewViewportPreferenceStorageKey("env", "b");
+  const validB = serializePreviewViewportPreference({
+    viewport: { _tag: "preset", width: 375, height: 667, presetId: "iphone-se" },
+    aspectRatio: null,
+  })!;
+  const app = await openPreview({
+    storage: {
+      [keyA]: "{bad json",
+      [keyB]: validB,
+    },
+  });
+  try {
+    await openPage(app);
+    const host = await waitForLayout(app, "id:preview-viewport-host");
+    const initialFrame = await waitForLayout(app, "id:preview-viewport-frame");
+    expect(Math.abs(initialFrame.width - host.width)).toBeLessThan(1.5);
+    expect(Math.abs(initialFrame.height - host.height)).toBeLessThan(1.5);
+    expect(app.texts()).toContain("Responsive");
+    expect(app.shows("id:preview-viewport-resize-east")).toBe(false);
+
+    await app.press("id:switch");
+    await app.waitFor("id:preview-address");
+    await openPage(app);
+    await app.waitUntil(
+      () =>
+        app.value("id:preview-viewport-width") === "375" &&
+        app.value("id:preview-viewport-height") === "667",
+    );
+    expect(app.texts()).toContain("iPhone SE");
+    await waitForFrameRatio(app, 375 / 667);
   } finally {
     app.dispose();
   }
