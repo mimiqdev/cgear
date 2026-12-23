@@ -1434,7 +1434,9 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at
+                    created_at, updated_at, completed_at, notification_disposed_at,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE parent_thread_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([parent_thread_id.as_str()], map_delegated_task_row)?;
@@ -1454,7 +1456,9 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at
+                    created_at, updated_at, completed_at, notification_disposed_at,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE task_id = ?1",
             [task_id.as_str()],
             map_delegated_task_row,
@@ -1472,7 +1476,9 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at
+                    created_at, updated_at, completed_at, notification_disposed_at,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE child_thread_id = ?1 ORDER BY created_at DESC LIMIT 1",
             [child_thread_id.as_str()],
             map_delegated_task_row,
@@ -1491,7 +1497,9 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at
+                    created_at, updated_at, completed_at, notification_disposed_at,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE parent_run_id = ?1 AND client_request_id = ?2",
             params![parent_run_id.as_str(), client_request_id],
             map_delegated_task_row,
@@ -1556,6 +1564,16 @@ impl ProjectionStore {
                 task.notification_disposed_at.as_ref().map(IsoDateTime::as_str),
             ],
         )?;
+        if let Some(delivery) = &task.completion_delivery {
+            tx.execute(
+                "INSERT INTO delegated_completion_delivery(task_id, delivery_json) VALUES (?1, ?2)
+                 ON CONFLICT(task_id) DO UPDATE SET delivery_json = excluded.delivery_json",
+                params![task.task_id.as_str(), serde_json::to_string(delivery)?],
+            )?;
+        } else {
+            tx.execute("DELETE FROM delegated_completion_delivery WHERE task_id = ?1",
+                [task.task_id.as_str()])?;
+        }
         Ok(())
     }
 
@@ -2281,6 +2299,8 @@ fn map_delegated_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delegated
     let notification_disposed_at: Option<String> = row.get(21)?;
 
     Ok(DelegatedTaskRecord {
+        completion_delivery: row.get::<_, Option<String>>(22)?.as_deref()
+            .map(serde_json::from_str).transpose().map_err(|e| from_sql_err(e.into()))?,
         task_id: DelegatedTaskId::new(row.get::<_, String>(0)?),
         parent_thread_id: ThreadId::new(row.get::<_, String>(1)?),
         parent_run_id: RunId::new(row.get::<_, String>(2)?),

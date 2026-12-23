@@ -2116,7 +2116,7 @@ async fn run_lane_loop(
             let res = execute_effect(&orch_exec, &reg_exec, &sm_exec, &effect).await;
             let now = IsoDateTime::now();
             let err_msg = match &res {
-                Ok(EffectOutcome::Completed) => None,
+                Ok(EffectOutcome::Completed | EffectOutcome::CompletionAccepted(..)) => None,
                 Ok(EffectOutcome::StartSkipped) => Some("Run stopped before provider delivery".to_owned()),
                 Err(err) => Some(err.to_string()),
             };
@@ -2138,7 +2138,13 @@ async fn run_lane_loop(
                 );
             }
 
-            {
+            if let Ok(EffectOutcome::CompletionAccepted(run_id, ids)) = &res {
+                if let Err(error) = orch_exec.settle_completion_delivery(
+                    &effect.effect_id, &effect.thread_id, run_id, ids, &now,
+                ).await {
+                    warn!(%error, effect_id = %effect.effect_id, "failed to settle delegated delivery");
+                }
+            } else {
                 let mut db = orch_exec.db().lock().expect("database mutex poisoned");
                 let _ = db.transaction(|tx| -> Result<()> {
                     ProjectionStore::settle_outbox_effect(
@@ -2167,6 +2173,7 @@ async fn run_lane_loop(
 // Only a delivered StartTurn may consume a compaction summary. Skipped starts
 // settle unsuccessfully without emitting a second failure for a terminal run.
 enum EffectOutcome {
+    CompletionAccepted(RunId, Vec<DelegatedTaskId>),
     Completed,
     StartSkipped,
 }
@@ -2183,7 +2190,7 @@ async fn execute_effect(
             run_id,
             prompt,
         } => {
-            let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers, sender_thread_id) = {
+            let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers, (sender_thread_id, notification)) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
@@ -2212,7 +2219,7 @@ async fn execute_effect(
                     prior_runs,
                     custom_instructions,
                     extra_mcp_servers,
-                    ProjectionStore::run_input_origin(conn, thread_id, run_id)?.0,
+                    ProjectionStore::run_input_origin(conn, thread_id, run_id)?,
                 )
             };
 
@@ -2437,6 +2444,9 @@ async fn execute_effect(
                     attachments,
                 };
                 acquisition.adapter.start_turn(start_input).await?;
+                if let Some(cgear_contracts::DelegatedNotification::DelegatedTask { task_ids, .. }) = notification {
+                    return Ok(EffectOutcome::CompletionAccepted(run_id.clone(), task_ids));
+                }
                 Ok::<_, anyhow::Error>(EffectOutcome::Completed)
             }
             .await;
@@ -2544,6 +2554,8 @@ async fn execute_effect(
                         receipt.error.unwrap_or_else(|| "rejected".to_owned())
                     );
                 }
+            } else if let Some(cgear_contracts::DelegatedNotification::DelegatedTask { task_ids, .. }) = notification {
+                return Ok(EffectOutcome::CompletionAccepted(run_id.clone(), task_ids));
             }
             Ok(EffectOutcome::Completed)
         }

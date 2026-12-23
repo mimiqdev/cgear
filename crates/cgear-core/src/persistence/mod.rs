@@ -143,6 +143,7 @@ mod tests {
         "turn_items",
         "runtime_requests",
         "delegated_tasks",
+        "delegated_completion_delivery",
         "notification_mailbox",
         "events",
         "command_receipts",

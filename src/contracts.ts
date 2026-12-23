@@ -963,6 +963,10 @@ export interface DelegatedTaskRecord {
   hasPendingApproval: boolean;
   clientRequestId?: string;
   wakePolicy?: DelegatedWakePolicy;
+  completionDelivery?:
+    | { state: "pending" | "disposed" }
+    | { state: "claimed" | "delivered"; runId: RunId }
+    | { state: "acknowledged"; observedByRunId: RunId | null };
   observedByParentRunId?: RunId;
   notificationDisposedAt?: IsoDateTime | null;
   createdAt: IsoDateTime;

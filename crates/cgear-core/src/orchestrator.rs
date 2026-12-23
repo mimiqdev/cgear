@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ApprovalDecision, CheckpointRecord, CheckpointStatus, CommandId,
-    CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedNotification, DelegatedTaskId, DelegatedTaskRecord,
+    CommandReceipt, CommandReceiptStatus, CreationSource, CompletionDelivery, DelegatedNotification, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectShell,
@@ -2016,7 +2016,9 @@ impl Orchestrator {
             let Some(mut task) = ProjectionStore::get_delegated_task(tx, task_id)? else {
                 return Ok(InternalWrite::default());
             };
-            if !task.status.is_terminal() || task.notification_disposed_at.is_some() {
+            if !task.status.is_terminal() || task.notification_disposed_at.is_some()
+                || matches!(task.completion_delivery, Some(CompletionDelivery::Acknowledged { .. }))
+            {
                 updated_task = Some(task);
                 return Ok(InternalWrite::default());
             }
@@ -2029,6 +2031,9 @@ impl Orchestrator {
             let mut events = Vec::new();
             let withdrawn = withdraw_waiting_completion(tx, &task, &now, &mut events)?;
             let previous = task.clone();
+            task.completion_delivery = Some(CompletionDelivery::Acknowledged {
+                observed_by_run_id: observer.clone(),
+            });
             if task.work_state == DelegatedTaskWorkState::ResultAvailable {
                 task.work_state = DelegatedTaskWorkState::Completed;
             }
@@ -2048,6 +2053,32 @@ impl Orchestrator {
         })?;
 
         Ok(updated_task)
+    }
+
+    /// Commit provider acceptance and the successful outbox receipt together.
+    /// A concurrent explicit observation or disposal takes precedence.
+    pub(crate) async fn settle_completion_delivery(
+        &self, effect_id: &str, parent: &ThreadId, run_id: &RunId,
+        ids: &[DelegatedTaskId], now: &IsoDateTime,
+    ) -> Result<()> {
+        let _guard = self.command_lock.lock().await;
+        self.sink.write_internal_with(|tx| {
+            ProjectionStore::settle_outbox_effect(tx, effect_id, true, None, now)?;
+            let mut events = Vec::new();
+            for id in ids {
+                let Some(mut task) = ProjectionStore::get_delegated_task(tx, id)? else { continue };
+                if &task.parent_thread_id != parent ||
+                    !matches!(&task.completion_delivery, Some(CompletionDelivery::Claimed { run_id: owner }) if owner == run_id) {
+                    continue;
+                }
+                task.completion_delivery = Some(CompletionDelivery::Delivered { run_id: run_id.clone() });
+                task.observed_by_parent_run_id = Some(run_id.clone());
+                task.updated_at = now.clone();
+                events.push(thread_event(parent, OrchestrationEvent::DelegatedTaskUpdated { task }));
+            }
+            Ok(InternalWrite { events, ..Default::default() })
+        })?;
+        Ok(())
     }
 
     /// Atomically delivers at most one pending/claimed delegated-task completion or failure
@@ -2308,22 +2339,15 @@ impl Orchestrator {
             };
 
             ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)?;
-            let mut task_changed = false;
+            task.completion_delivery = Some(CompletionDelivery::Claimed {
+                run_id: observer_run_id.clone(),
+            });
             if task.work_state == DelegatedTaskWorkState::ResultAvailable {
                 task.work_state = DelegatedTaskWorkState::Completed;
-                task_changed = true;
             }
-            if task.observed_by_parent_run_id.is_none() {
-                task.observed_by_parent_run_id = Some(observer_run_id);
-                task_changed = true;
-            }
-            if task_changed {
-                task.updated_at = now.clone();
-                events.push(thread_event(
-                    parent_thread_id,
-                    OrchestrationEvent::DelegatedTaskUpdated { task },
-                ));
-            }
+            task.observed_by_parent_run_id = Some(observer_run_id);
+            task.updated_at = now.clone();
+            events.push(thread_event(parent_thread_id, OrchestrationEvent::DelegatedTaskUpdated { task }));
 
             outcome = DelegatedResultDeliveryOutcome::Delivered;
             Ok(InternalWrite {
@@ -3144,6 +3168,7 @@ impl Orchestrator {
                         });
                         task.status = RunStatus::Completed;
                         task.work_state = DelegatedTaskWorkState::ResultAvailable;
+                        task.completion_delivery.get_or_insert(CompletionDelivery::Pending);
                         task.summary = derived_summary;
                         task.has_pending_approval = false;
                         task.has_pending_question = false;
@@ -3294,6 +3319,7 @@ impl Orchestrator {
                     {
                         task.status = RunStatus::Failed;
                         task.work_state = DelegatedTaskWorkState::Failed;
+                        task.completion_delivery.get_or_insert(CompletionDelivery::Pending);
                         task.summary = Some(message.clone());
                         task.has_pending_approval = false;
                         task.has_pending_question = false;
@@ -5994,6 +6020,27 @@ fn build_command(
             }
 
             let mut pre_events = Vec::new();
+            // A failed inline steer transfers its claim to the fallback run.
+            // An intervening read or dismissal must not recreate the wake.
+            if let Some(DelegatedNotification::DelegatedTask { task_ids, .. }) = &notification {
+                for id in task_ids {
+                    let mut task = ProjectionStore::get_delegated_task(tx, id)?
+                        .context("missing delegated task for fallback")?;
+                    if task.parent_thread_id != thread_id ||
+                        !matches!(task.completion_delivery, Some(CompletionDelivery::Claimed { .. })) {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: "delegated completion no longer claimed".to_owned(),
+                        });
+                    }
+                    task.completion_delivery = Some(CompletionDelivery::Claimed { run_id: run_id.clone() });
+                    task.observed_by_parent_run_id = Some(run_id.clone());
+                    task.updated_at = now.clone();
+                    pre_events.push(thread_event(&thread_id, OrchestrationEvent::DelegatedTaskUpdated { task }));
+                }
+            }
             if let Some(objective) = goal_set_objective {
                 let note = make_system_note(
                     &thread_id,
@@ -7526,6 +7573,7 @@ fn build_command(
                 has_pending_approval: false,
                 client_request_id,
                 wake_policy,
+                completion_delivery: None,
                 observed_by_parent_run_id: None,
                 notification_disposed_at: None,
                 created_at: now.clone(),
@@ -7788,6 +7836,7 @@ fn build_command(
             }
             let mut changed = false;
             if task.notification_disposed_at.is_none() {
+                task.completion_delivery = Some(CompletionDelivery::Disposed);
                 task.notification_disposed_at = Some(now.clone());
                 changed = true;
             }

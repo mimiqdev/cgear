@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgear_contracts::{
-    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskRecord,
+    Actor, CompletionDelivery, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, InteractionMode,
     IsoDateTime, ModelSelection, OrchestrationCommand, OutboxEffect, ProjectId, ProviderAdapter,
     ProviderAdapterError, ProviderApprovalCapabilities, ProviderCapabilities, ProviderDriverKind,
@@ -1181,6 +1181,11 @@ async fn provider_receives_correct_sender_for_child_steer_and_fallback() {
             assert_eq!(starts[2].message, steer);
         }
         let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        let expected = detail.runs.last().unwrap().id.clone();
+        wait_until(Duration::from_secs(5), || {
+            orch.get_delegated_task(&task.task_id).unwrap().unwrap().completion_delivery ==
+                Some(CompletionDelivery::Delivered { run_id: expected.clone() })
+        }).await;
         let notifications: Vec<_> = detail.items.iter().filter_map(|item| match item {
             TurnItem::UserMessage { notification: Some(n), .. } => Some(serde_json::to_value(n).unwrap()),
             _ => None,
@@ -1252,7 +1257,16 @@ async fn queued_siblings_share_one_wake_and_one_provider_prompt_even_on_failure(
     let adapter = Arc::new(MockAdapter::new(false));
     registry.register(adapter.clone(), "Mock", true);
     let worker = EffectWorker::start(orch.clone(), registry);
-    wait_until(Duration::from_secs(5), || !adapter.starts.lock().unwrap().is_empty()).await;
+    wait_until(Duration::from_secs(5), || {
+        let snapshot = orch.get_thread_detail(&parent).unwrap().unwrap();
+        snapshot.delegated_tasks.len() == 2 && snapshot.delegated_tasks.iter().all(|task| {
+            task.completion_delivery == Some(CompletionDelivery::Delivered { run_id: wake.clone() })
+        })
+    }).await;
+    let delivered = orch.get_delegated_task(&second.task_id).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(&delivered).unwrap()["completionDelivery"],
+        serde_json::json!({"state":"delivered", "runId":wake}));
+    assert_eq!(delivered.work_state, DelegatedTaskWorkState::Failed);
     worker.shutdown().await;
     let starts = adapter.starts.lock().unwrap();
     assert_eq!(starts.len(), 1);
@@ -1418,4 +1432,60 @@ async fn failed_result_read_before_delivery_dismisses_mailbox_and_prevents_repla
     assert_eq!(notification_statuses(&orch, &parent, &task.task_id), vec!["dismissed"]);
     assert_eq!(orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap(),
         DelegatedResultDeliveryOutcome::Skipped);
+}
+
+#[tokio::test]
+async fn disk_reopen_preserves_claims_observation_disposal_and_provider_acceptance() {
+    let dir = std::env::temp_dir().join(format!("a24-{}", uuid::Uuid::new_v4()));
+    let open = || Orchestrator::new(Database::open(dir.join("test.db")).unwrap(),
+        OrchestratorConfig::default());
+    let orch = open();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let run = RunId::generate();
+    send_user_message(&orch, &parent, run.clone(), "Audit", false).await;
+    let mut ids = Vec::new();
+    for report in ["Read", "Dismiss", "Deliver"] {
+        let task = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+        settle_run(&orch, &task.child_thread_id, task.child_run_id.as_ref().unwrap(), report).await;
+        ids.push(task.task_id);
+    }
+    drop(orch);
+    let orch = open();
+    let state = |o: &Orchestrator, i: usize| o.get_delegated_task(&ids[i]).unwrap().unwrap()
+        .completion_delivery.unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(state(&orch, i), CompletionDelivery::Pending);
+        orch.deliver_delegated_result(&parent, id, None).await.unwrap();
+    }
+    let wake = orch.get_thread_detail(&parent).unwrap().unwrap().runs[1].id.clone();
+    drop(orch);
+    let orch = open();
+    for i in 0..3 {
+        assert_eq!(state(&orch, i), CompletionDelivery::Claimed { run_id: wake.clone() });
+    }
+    orch.mark_delegated_task_delivered_by(&ids[0], Some(&run)).await.unwrap();
+    orch.dispose_delegated_task_notification(parent.clone(), ids[1].clone()).await.unwrap();
+    settle_run(&orch, &parent, &run, "Done").await;
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(MockAdapter::new(false));
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    wait_until(Duration::from_secs(5), || matches!(state(&orch, 2), CompletionDelivery::Delivered { .. })).await;
+    worker.shutdown().await;
+    drop(orch);
+    let orch = open();
+    assert_eq!(state(&orch, 0), CompletionDelivery::Acknowledged { observed_by_run_id: Some(run) });
+    assert_eq!(state(&orch, 1), CompletionDelivery::Disposed);
+    assert_eq!(state(&orch, 2), CompletionDelivery::Delivered { run_id: wake });
+    for id in &ids {
+        assert_eq!(orch.deliver_delegated_result(&parent, id, None).await.unwrap(),
+            DelegatedResultDeliveryOutcome::Skipped);
+    }
+    let starts = adapter.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    let prompt = &starts[0].message.text;
+    assert!(prompt.contains(ids[2].as_str()) && !prompt.contains(ids[0].as_str()) && !prompt.contains(ids[1].as_str()));
+    drop(orch);
+    std::fs::remove_dir_all(dir).unwrap();
 }

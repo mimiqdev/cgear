@@ -159,6 +159,13 @@ CREATE TABLE IF NOT EXISTS delegated_tasks (
     completed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS delegated_completion_delivery (
+    task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    delivery_json TEXT NOT NULL CHECK (json_valid(delivery_json)
+        AND json_extract(delivery_json, '$.state') IN
+            ('pending', 'claimed', 'delivered', 'acknowledged', 'disposed'))
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_delegated_tasks_client_request
     ON delegated_tasks(parent_run_id, client_request_id)
     WHERE client_request_id IS NOT NULL;

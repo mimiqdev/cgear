@@ -1,5 +1,7 @@
 # 把工作台的编排能力交给 Agent
 
+2026-12-24 [A24 五态记录](audit/a24-batch1.md)区分邮箱处理、适配器接受和父线程读取。查看任务的 completionDelivery 判断是否仍等待投递。claimed 和 delivered 的 runId 标识实际承接轮次，acknowledged 的 observedByRunId 标识读取者。
+
 2026-12-24 [A24 本地结果确认](audit/a24-batch1.md)由父线程的 task_status 终态查询或包含对应轮次结果的 cgear_thread_read 触发。确认和处置都会撤回待启动唤醒中的对应任务，最后一项撤回时取消排队运行。已发出的启动指令不再修改。
 
 2026-12-24 [A24 排队唤醒](audit/a24-batch1.md)按父线程和派发轮次合并。只有等待启动且尚未生成启动指令的队列项可追加结果。单条保留子线程来源，合并后由 taskIds 指向每项任务。完成、提问和普通消息各自维护队列顺序，每次取三个队首中请求时间最早的一项，同毫秒按上述顺序选择。

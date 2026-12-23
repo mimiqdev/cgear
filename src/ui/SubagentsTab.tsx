@@ -453,6 +453,7 @@ function SubagentsListView(props: {
             });
             const deliveryNote = computed(() =>
               deliveryNoteForTask({
+                completionDelivery: entry().completionDelivery,
                 workState: entry().workState,
                 observedByParentRunId: entry().observedByParentRunId,
                 notificationDisposedAt: entry().notificationDisposedAt,

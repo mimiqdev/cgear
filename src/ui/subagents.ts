@@ -72,6 +72,7 @@ export interface SubagentListEntry {
   readonly taskStatus?: RunStatus;
   readonly threadStatus?: ThreadShell["status"];
   readonly wakePolicy?: DelegatedWakePolicy;
+  readonly completionDelivery?: DelegatedTaskRecord["completionDelivery"];
   readonly observedByParentRunId?: RunId;
   readonly notificationDisposedAt?: string | null;
   readonly parentThreadId?: ThreadId;
@@ -276,9 +277,17 @@ export function wakePolicyLabel(policy: DelegatedWakePolicy | undefined): string
 
 export function deliveryNoteForTask(task: {
   readonly workState?: DelegatedTaskWorkState;
+  readonly completionDelivery?: DelegatedTaskRecord["completionDelivery"];
   readonly observedByParentRunId?: RunId;
   readonly notificationDisposedAt?: string | null;
 }): string | null {
+  switch (task.completionDelivery?.state) {
+    case "pending": return "Unobserved";
+    case "claimed": return "Awaiting delivery";
+    case "delivered": return "Delivered";
+    case "acknowledged": return "Acknowledged";
+    case "disposed": return "Dismissed";
+  }
   if (task.notificationDisposedAt) {
     return task.observedByParentRunId ? "Observed · dismissed" : "Dismissed";
   }
@@ -611,6 +620,7 @@ export function summarizeSubagents(
         ...(task?.status !== undefined ? { taskStatus: task.status } : {}),
         ...(thread?.status !== undefined ? { threadStatus: thread.status } : {}),
         ...(task?.wakePolicy !== undefined ? { wakePolicy: task.wakePolicy } : {}),
+        ...(task?.completionDelivery ? { completionDelivery: task.completionDelivery } : {}),
         ...(task?.observedByParentRunId !== undefined
           ? { observedByParentRunId: task.observedByParentRunId }
           : {}),

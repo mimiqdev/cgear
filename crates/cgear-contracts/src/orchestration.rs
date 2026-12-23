@@ -469,8 +469,20 @@ pub struct RuntimeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum CompletionDelivery {
+    Pending,
+    Claimed { run_id: RunId },
+    Delivered { run_id: RunId },
+    Acknowledged { observed_by_run_id: Option<RunId> },
+    Disposed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedTaskRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_delivery: Option<CompletionDelivery>,
     pub task_id: DelegatedTaskId,
     pub parent_thread_id: ThreadId,
     pub parent_run_id: RunId,

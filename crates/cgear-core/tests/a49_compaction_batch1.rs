@@ -447,6 +447,7 @@ fn insert_pending_delegated_wake(orch: &Orchestrator, thread_id: &ThreadId, pare
             has_pending_approval: false,
             client_request_id: None,
             wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            completion_delivery: None,
             observed_by_parent_run_id: None,
             notification_disposed_at: None,
             created_at: now.clone(),

@@ -456,6 +456,12 @@ describe("summarizeSubagents", () => {
   });
 
   test("formats delivery notes accurately", () => {
+    expect(deliveryNoteForTask({ completionDelivery: { state: "pending" } })).toBe("Unobserved");
+    expect(deliveryNoteForTask({ completionDelivery: { state: "claimed", runId: "queue" },
+      observedByParentRunId: "queue", workState: "completed" })).toBe("Awaiting delivery");
+    expect(deliveryNoteForTask({ completionDelivery: { state: "delivered", runId: "run" } })).toBe("Delivered");
+    expect(deliveryNoteForTask({ completionDelivery: { state: "acknowledged", observedByRunId: "reader" } })).toBe("Acknowledged");
+    expect(deliveryNoteForTask({ completionDelivery: { state: "disposed" } })).toBe("Dismissed");
     expect(
       deliveryNoteForTask({ workState: "completed", observedByParentRunId: "p-run-2" }),
     ).toBe("Delivered");

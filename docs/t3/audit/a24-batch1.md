@@ -1,5 +1,15 @@
 # A24 委派回执第 1 批：原子结果投递、重启恢复、去重与队列保护（`cgear-core`）
 
+## 2026-12-24 · A24.3 本地完成结果五态持久化
+
+参照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 下 `apps/server/src/orchestration-v2/Orchestrator.ts` 17536–17689、18442–18482 与 `apps/web/src/components/chat/ProviderSubagentBar.tsx`。保留 C-Gear 的直接引导和出箱机制。
+
+- 任务的可选 `completionDelivery` 随事件投影到 `delegated_completion_delivery`，按 task_id 关联。完成或失败为 pending，绑定唤醒或引导时为 claimed，适配器接受后为 delivered。后二者携带 runId。父线程读取结果为 acknowledged，携带 observedByRunId。显式处置为 disposed。静默结果也可等待主动读取。
+- 邮箱 delivered 只说明已安排投递。旧有 observedByParentRunId 也可能指向尚未启动的唤醒。投递标签优先使用新状态。引导失败后将认领交给后续运行，明确读取或处置阻止重新排队。适配器成功返回后，在同一事务中结算出箱和仍由该运行认领的成员。C-Gear 以适配器接受作为投递边界，T3 在交付轮结算时还会判定取消与重试。
+- 新增落盘测试，依次重开临时数据库检查三项结果从 pending 到共享 claimed，再分别确认、处置、投递。模拟适配器只启动一次且只含剩余结果。另测直接引导、引导回退及成功和失败混合投递后的共同 runId。
+- Rust 离线串行测试 89 项。核心 a24_delegated_delivery_batch1、a45_queue_batch1、a49_compaction_batch1、orchestration_v2_alignment、phase1_restart_receipts、phase2_resilience、restart_continuation_integration 共 68 项，persistence::tests 1 项。服务端 server_integration、phase1_approval_race、a25_tool_catalog_integration 共 15 项，cli_headless 的 doctor 过滤 5 项。通过 cargo check --offline --workspace --tests 和 nsh check。NSH 的 subagents、timelineNotifications 逻辑与组件及 delegatedNotification 逻辑共 25 项通过。
+- 本批未执行浏览器、真实 CLI、线上重启或历史回填。适配器拒绝启动后的认领释放、取消重排、外部接受后写库前硬杀、远端共享结果仍需验证和补齐。
+
 ## 2026-12-24 · A24.3 本地结果确认与排队唤醒撤回
 
 核对 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 下 `apps/server/src/orchestration-v2/Orchestrator.ts` 4470–4640 和 `apps/server/src/mcp/OrchestratorMcpService.ts` 830–860、4208–4240。
