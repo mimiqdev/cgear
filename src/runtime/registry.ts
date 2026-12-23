@@ -1953,7 +1953,10 @@ export class ClientRegistry {
       branch,
       create,
     );
-    if (this.connections.get(environmentId) === connection) this.reloadBranchPr(environmentId, threadId);
+    if (this.connections.get(environmentId) === connection &&
+        this.prReads.has(JSON.stringify([environmentId, threadId]))) {
+      this.reloadBranchPr(environmentId, threadId);
+    }
     return status;
   }
 
