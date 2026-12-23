@@ -1387,10 +1387,10 @@ async fn forward_terminal(
     mut after: Option<u64>,
     limit: usize,
 ) {
-    let send = |data, sequence, replace| queue_frame(&tx, &WsServerFrame::TerminalOutput {
+    let send = |data, sequence, replace, continuation| queue_frame(&tx, &WsServerFrame::TerminalOutput {
         terminal_id: terminal_id.clone(),
         session_generation: terminal_id.to_string(),
-        data, sequence, replace,
+        data, sequence, replace, continuation,
     });
     let exit = |exit_code| queue_frame(&tx, &WsServerFrame::TerminalExit {
         terminal_id: terminal_id.clone(), exit_code,
@@ -1405,7 +1405,7 @@ async fn forward_terminal(
         };
         after = Some(snapshot.sequence);
         if (snapshot.replace || !snapshot.data.is_empty())
-            && !send(snapshot.data, snapshot.sequence, snapshot.replace) {
+            && !send(snapshot.data, snapshot.sequence, snapshot.replace, snapshot.continuation) {
             return;
         }
         if !snapshot.running {
@@ -1415,7 +1415,7 @@ async fn forward_terminal(
         loop {
             match rx.recv().await {
                 Ok(PtyEvent::Output { data, sequence }) => {
-                    if !send(data, sequence, false) { return; }
+                    if !send(data, sequence, false, None) { return; }
                     after = Some(sequence);
                 }
                 Ok(PtyEvent::Exit(code)) => { exit(code); return; }

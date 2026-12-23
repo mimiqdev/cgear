@@ -1516,6 +1516,8 @@ export interface CreateInviteResponse {
 
 export type CommandOutputKind = "replace" | "append";
 
+export type TerminalContinuation = "escape" | "intermediate" | "csi" | "osc" | "stringControl";
+
 export interface TerminalReplayOptions {
   sessionGeneration?: string;
   afterSequence?: number;
@@ -1571,7 +1573,7 @@ export type WsServerFrame =
     }
   | { type: "commandResult"; requestId: string; receipt: CommandReceipt }
   | { type: "error"; requestId?: string; error: RpcError }
-  | { type: "terminalOutput"; terminalId: TerminalId; data: string; sequence: number; sessionGeneration: string; replace: boolean }
+  | { type: "terminalOutput"; terminalId: TerminalId; data: string; sequence: number; sessionGeneration: string; replace: boolean; continuation?: TerminalContinuation }
   | { type: "terminalExit"; terminalId: TerminalId; exitCode: number | null }
   | {
       type: "peerThreadEvent";

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use cgear_contracts::{
-    IsoDateTime, TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId,
+    IsoDateTime, TerminalContinuation, TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId,
 };
 use tokio::sync::broadcast;
 
@@ -33,6 +33,7 @@ struct SessionState {
     exit_code: Option<i32>,
     cols: u16,
     rows: u16,
+    prefix: Option<TerminalContinuation>,
     ring: VecDeque<u8>,
     sequence: u64,
 }
@@ -70,17 +71,39 @@ fn lock_state(mutex: &Mutex<SessionState>) -> std::sync::MutexGuard<'_, SessionS
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn push_ring(ring: &mut VecDeque<u8>, bytes: &[u8]) {
-    if bytes.len() >= PTY_RING_BUFFER_BYTES {
-        ring.clear();
-        ring.extend(&bytes[bytes.len() - PTY_RING_BUFFER_BYTES..]);
-        return;
+// Mirror terminalHistory.ts. Only ASCII bytes introduce or terminate these
+// controls, so a ring cut inside a UTF-8 code point is safe to advance over.
+fn advance(state: Option<TerminalContinuation>, byte: u8) -> Option<TerminalContinuation> {
+    use TerminalContinuation::*;
+    match byte {
+        0x1b => return Some(Escape),
+        0x18 | 0x1a => return None,
+        _ => {}
     }
-    let overflow = (ring.len() + bytes.len()).saturating_sub(PTY_RING_BUFFER_BYTES);
-    for _ in 0..overflow {
-        ring.pop_front();
+    match state? {
+        Escape => match byte {
+            b'[' => Some(Csi),
+            b']' => Some(Osc),
+            b'P' | b'X' | b'^' | b'_' => Some(StringControl),
+            0x20..=0x2f => Some(Intermediate),
+            0x30..=0x7e => None,
+            _ => state,
+        },
+        Intermediate if (0x30..=0x7e).contains(&byte) => None,
+        Csi if (0x40..=0x7e).contains(&byte) => None,
+        Osc if byte == 7 => None,
+        _ => state,
     }
-    ring.extend(bytes);
+}
+
+fn push_ring(state: &mut SessionState, bytes: &[u8]) {
+    let overflow = (state.ring.len() + bytes.len()).saturating_sub(PTY_RING_BUFFER_BYTES);
+    let drained = overflow.min(state.ring.len());
+    let omitted = overflow - drained;
+    state.prefix = state.ring.drain(..drained)
+        .chain(bytes[..omitted].iter().copied())
+        .fold(state.prefix, advance);
+    state.ring.extend(&bytes[omitted..]);
 }
 
 fn is_executable(path: &str) -> bool {
@@ -154,6 +177,7 @@ pub struct PtySnapshot {
     pub data: String,
     pub sequence: u64,
     pub replace: bool,
+    pub continuation: Option<TerminalContinuation>,
     pub running: bool,
     pub exit_code: Option<i32>,
 }
@@ -170,6 +194,11 @@ fn snapshot(state: &SessionState, after: Option<u64>, limit: usize) -> PtySnapsh
     let bytes = state.ring.range(start..).copied().collect();
     PtySnapshot {
         data: String::from_utf8(bytes).expect("ring contains decoded UTF-8"),
+        continuation: if valid.is_none() {
+            state.ring.range(..start).copied().fold(state.prefix, advance)
+        } else {
+            None
+        },
         sequence: state.sequence, replace: valid.is_none(),
         running: state.running, exit_code: state.exit_code,
     }
@@ -194,7 +223,7 @@ fn decode_ready(pending: &mut Vec<u8>, eof: bool) -> String {
 fn publish(session: &PtySession, data: String) {
     if data.is_empty() { return; }
     let mut state = lock_state(&session.state);
-    push_ring(&mut state.ring, data.as_bytes());
+    push_ring(&mut state, data.as_bytes());
     state.sequence += data.len() as u64;
     let _ = session.tx.send(PtyEvent::Output { data, sequence: state.sequence });
 }
@@ -426,7 +455,7 @@ impl PtyManager {
                 exit_code: None,
                 cols,
                 rows,
-                ring: VecDeque::new(),
+                prefix: None, ring: VecDeque::new(),
                 sequence: 0,
             }),
             tx,
@@ -574,12 +603,32 @@ mod replay_tests {
     }
 
     #[test]
+    fn snapshot_continuation_survives_ring_eviction_and_smaller_budgets() {
+        use TerminalContinuation::*;
+        let mut state = SessionState {
+            running: true, exit_code: None, cols: 80, rows: 24,
+            prefix: None, ring: VecDeque::new(), sequence: 0,
+        };
+        push_ring(&mut state, b"\x1b]0;");
+        push_ring(&mut state, &vec![b'x'; PTY_RING_BUFFER_BYTES]);
+        assert_eq!(snapshot(&state, None, 4).continuation, Some(Osc));
+        push_ring(&mut state, b"\x07ok\x1b[31mred");
+        assert_eq!(snapshot(&state, None, 6).continuation, Some(Csi));
+        assert_eq!(snapshot(&state, None, 3).continuation, None);
+        push_ring(&mut state, b"\x1bPunfinished");
+        assert_eq!(snapshot(&state, None, 0).continuation, Some(StringControl));
+        push_ring(&mut state, b"\x1b\\ok");
+        assert_eq!(snapshot(&state, None, 2).continuation, None);
+        assert_eq!(snapshot(&state, Some(0), 1).continuation, None);
+    }
+
+    #[test]
     fn history_limit_cursor_and_utf8_boundaries() {
         let mut state = SessionState {
             running: false, exit_code: Some(7), cols: 80, rows: 24,
-            ring: VecDeque::new(), sequence: 100,
+            prefix: None, ring: VecDeque::new(), sequence: 100,
         };
-        push_ring(&mut state.ring, "abc🦀ok".as_bytes());
+        push_ring(&mut state, "abc🦀ok".as_bytes());
         let snap = snapshot(&state, None, 4);
         assert_eq!(snap.data, "ok");
         assert!(snap.replace && !snap.running);

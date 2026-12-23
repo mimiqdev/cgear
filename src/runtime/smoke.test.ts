@@ -3004,3 +3004,21 @@ test("terminal replay replaces snapshots, ignores duplicates and rejects gaps ac
   store.clearTerminalBuffer("t");
   expect(store.terminalReplayOptions("t").afterSequence).toBeUndefined();
 });
+
+test("terminal replay suppresses split control tails without changing the byte cursor", () => {
+  const store = new EnvironmentStore("env");
+  const base = { type: "terminalOutput" as const, terminalId: "t", sessionGeneration: "t" };
+  store.applyTerminalOutput({ ...base, replace: true, data: "title", sequence: 50, continuation: "osc" });
+  expect(store.getTerminalBuffer("t")?.output).toBe("");
+  expect(store.applyTerminalOutput({ ...base, replace: false, data: "more\x07ok", sequence: 57 })).toBe(true);
+  expect(store.getTerminalBuffer("t")?.output).toBe("ok");
+  expect(store.terminalReplayOptions("t").afterSequence).toBe(57);
+  const text = "\x1b[31m" + "x".repeat(262141);
+  store.applyTerminalOutput({ ...base, replace: true, data: text, sequence: text.length });
+  expect(store.getTerminalBuffer("t")?.retainedBytes).toBe(262141);
+  expect(store.getTerminalBuffer("t")?.output.startsWith("x")).toBe(true);
+  store.applyTerminalOutput({ ...base, replace: true, data: "abc\x1b\\🦀", sequence: 19, continuation: "stringControl" });
+  expect(store.getTerminalBuffer("t")?.output).toBe("🦀");
+  store.applyTerminalOutput({ ...base, replace: true, data: "31\x1b[1mnew", sequence: 19, continuation: "csi" });
+  expect(store.getTerminalBuffer("t")?.output).toBe("\x1b[1mnew");
+});

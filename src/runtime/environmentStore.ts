@@ -1,3 +1,4 @@
+import { trimTerminalChunks } from "./terminalHistory";
 import { CommandOutputStreams } from "./commandOutput";
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
@@ -13,6 +14,7 @@ import type {
   ShellStreamMessage,
   TerminalId,
   TerminalReplayOptions,
+  TerminalContinuation,
   WsServerFrame,
   ThreadDetail,
   ThreadId,
@@ -45,6 +47,7 @@ const TERMINAL_HISTORY_BYTES = 256 * 1024;
 const terminalEncoder = new TextEncoder();
 
 export interface TerminalBuffer {
+  continuation?: TerminalContinuation;
   sequence: number;
   sessionGeneration: string | null;
   retainedBytes: number;
@@ -802,21 +805,16 @@ export class EnvironmentStore {
       if (sequence - existing.sequence !== bytes) return false;
     }
     const base = replace || !existing ? emptyTerminalBuffer(terminalId) : existing;
-    let retainedBytes = base.retainedBytes + bytes;
     let chunks = [...base.chunks];
     if (data) chunks.push(data);
     // Amortize many tiny PTY writes and only re-encode the prefix being evicted.
     if (chunks.length > 512) chunks = [chunks.slice(0, 256).join(""), ...chunks.slice(256)];
-    while (retainedBytes > TERMINAL_HISTORY_BYTES && chunks.length) {
-      const first = terminalEncoder.encode(chunks[0]!);
-      let cut = Math.min(first.length, retainedBytes - TERMINAL_HISTORY_BYTES);
-      while (cut < first.length && (first[cut]! & 0xc0) === 0x80) cut++;
-      retainedBytes -= cut;
-      if (cut === first.length) chunks.shift();
-      else chunks[0] = new TextDecoder("utf-8", { ignoreBOM: true }).decode(first.subarray(cut));
-    }
+    const { retainedBytes, continuation } = trimTerminalChunks(
+      chunks, base.retainedBytes + bytes, TERMINAL_HISTORY_BYTES,
+      replace ? frame.continuation : base.continuation,
+    );
     const next: TerminalBuffer = {
-      ...base, chunks, retainedBytes, sequence, sessionGeneration,
+      ...base, chunks, retainedBytes, sequence, sessionGeneration, continuation,
       output: retainedBytes === base.retainedBytes + bytes ? base.output + data : chunks.join(""),
     };
     this.terminalBuffers.set({ ...current, [terminalId]: next });

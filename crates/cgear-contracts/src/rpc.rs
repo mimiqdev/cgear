@@ -186,6 +186,18 @@ pub enum CommandOutputKind {
     Append,
 }
 
+/// Parser state immediately before a replacement snapshot's first byte.
+/// Absent in ground state and on all deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TerminalContinuation {
+    Escape,
+    Intermediate,
+    Csi,
+    Osc,
+    StringControl,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WsServerFrame {
@@ -223,6 +235,8 @@ pub enum WsServerFrame {
         session_generation: String,
         sequence: u64,
         replace: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        continuation: Option<TerminalContinuation>,
         data: String,
     },
     #[serde(rename_all = "camelCase")]
