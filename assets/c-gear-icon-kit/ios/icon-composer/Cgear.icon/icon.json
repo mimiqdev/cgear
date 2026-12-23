@@ -1,0 +1,81 @@
+{
+  "fill": {
+    "solid": "srgb:0.11765,0.11765,0.10980,1.00000"
+  },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": {
+        "solid": "srgb:0.11765,0.11765,0.10980,1.00000"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Communication modules",
+      "layers": [
+        {
+          "image-name": "01-porcelain.svg",
+          "name": "01 Porcelain - Online",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": "automatic"
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.92157,0.92157,0.92157,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "image-name": "02-amber.svg",
+          "name": "02 Amber - Wireless",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": "automatic"
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.92157,0.92157,0.92157,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "image-name": "03-coral.svg",
+          "name": "03 Coral - IR",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": "automatic"
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.92157,0.92157,0.92157,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.15
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

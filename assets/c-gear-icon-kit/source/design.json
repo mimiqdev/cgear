@@ -1,0 +1,27 @@
+{
+  "name": "c-gear",
+  "version": "1.0.0",
+  "canvas": 1024,
+  "palette": {
+    "background": "#1E1E1C",
+    "coral": "#EA5D49",
+    "amber": "#E69B41",
+    "porcelain": "#E9E1D2",
+    "ink": "#292927",
+    "paper": "#F5F1E9"
+  },
+  "hexagon": {
+    "outerRadius": 212,
+    "innerRadius": 142,
+    "outerCornerTrim": 24,
+    "innerCornerTrim": 16
+  },
+  "modules": [
+    {"id": "porcelain", "file": "01-porcelain.svg", "name": "01 Porcelain - Online", "center": [320, 686]},
+    {"id": "amber", "file": "02-amber.svg", "name": "02 Amber - Wireless", "center": [704, 686]},
+    {"id": "coral", "file": "03-coral.svg", "name": "03 Coral - IR", "center": [512, 350]}
+  ],
+  "maskableScale": 0.84,
+  "wordmark": {"typeface": "Inter Bold", "text": "c-gear", "letterSpacingEm": -0.025},
+  "notes": "Vector production master reconstructed from the approved three-hexagon design. Flat foreground layers intentionally omit baked highlights, shadows, and gradients."
+}

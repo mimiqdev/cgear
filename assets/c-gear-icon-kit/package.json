@@ -1,0 +1,12 @@
+{
+  "name": "c-gear-icon-kit",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Reproducible c-gear iOS, web and SVG brand assets",
+  "engines": {"node": ">=20.9"},
+  "scripts": {
+    "build": "node tools/build.cjs",
+    "verify": "node tools/verify.cjs"
+  },
+  "devDependencies": {"sharp": "0.35.6"}
+}

@@ -1,0 +1,44 @@
+{
+  "generatedAt": "2026-12-23T06:38:12.543Z",
+  "checks": [
+    {
+      "check": "ios/asset-catalog/Assets.xcassets/AppIcon.appiconset",
+      "result": "pass",
+      "entries": 3
+    },
+    {
+      "check": "ios/legacy-all-sizes/Assets.xcassets/AppIcon.appiconset",
+      "result": "pass",
+      "entries": 18
+    },
+    {
+      "check": "Icon Composer JSON and layer references",
+      "result": "pass",
+      "layers": 3,
+      "nativeCompilation": "not run"
+    },
+    {
+      "check": "Brand SVGs: self-contained paths, no text or embedded raster",
+      "result": "pass"
+    },
+    {
+      "check": "Web manifest references, sizes, alpha, ICO frames",
+      "result": "pass",
+      "icoFrames": [
+        16,
+        32,
+        48
+      ]
+    },
+    {
+      "check": "Maskable foreground safe circle",
+      "result": "pass",
+      "radiusPixels": 194.711,
+      "safeRadiusPixels": 204.8
+    }
+  ],
+  "limitations": [
+    "No macOS Icon Composer, Xcode actool compilation, or physical iOS device preview was run.",
+    "The overview is a static export preview, not a native Liquid Glass rendering."
+  ]
+}
