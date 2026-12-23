@@ -359,9 +359,39 @@ impl Orchestrator {
     /// delegated children are stamped with that origin.
     pub async fn dispatch_with_origin(
         &self,
+        command: OrchestrationCommand,
+        caller_max_mode: RuntimeMode,
+        caller_link_origin: Option<LinkOrigin>,
+    ) -> Result<CommandReceipt> {
+        self.dispatch_internal(command, caller_max_mode, caller_link_origin, None).await
+    }
+
+    pub(crate) async fn resume_after_usage_limit(
+        &self,
+        thread_id: ThreadId,
+        failed_run_id: &RunId,
+    ) -> Result<CommandReceipt> {
+        let command = OrchestrationCommand::RunSendMessage {
+            command_id: crate::effect_worker::usage_limit_resume_command_id(&thread_id, failed_run_id),
+            thread_id,
+            run_id: RunId::generate(),
+            text: "Continue where you left off.".to_owned(),
+            created_by: Actor::Agent,
+            creation_source: CreationSource::Server,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        };
+        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id)).await
+    }
+
+    async fn dispatch_internal(
+        &self,
         mut command: OrchestrationCommand,
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
+        usage_limit_run: Option<&RunId>,
     ) -> Result<CommandReceipt> {
         match &mut command {
             OrchestrationCommand::RunSendMessage { attachments, .. } if !attachments.is_empty() => {
@@ -465,6 +495,20 @@ impl Orchestrator {
 
         let mut lifecycle_cleanup: Option<ThreadLifecycleCleanup> = None;
         let outcome = self.sink.commit_command_with(&command_id, |tx| {
+            // Check the failed run in the same transaction that would start its continuation.
+            if let Some(failed) = usage_limit_run {
+                let OrchestrationCommand::RunSendMessage { thread_id, .. } = &command else {
+                    anyhow::bail!("usage-limit continuation requires a message");
+                };
+                if !crate::effect_worker::is_usage_limit_retry_eligible(tx, thread_id, failed)? {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: command.command_type().to_owned(),
+                        error: "Usage-limit continuation is no longer eligible.".to_owned(),
+                    });
+                }
+            }
             build_command(
                 tx,
                 command,
@@ -1788,43 +1832,35 @@ impl Orchestrator {
                 let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                     return Ok(InternalWrite::default());
                 };
-                if thread.archived_at.is_some()
-                    || thread.status != ThreadStatus::Idle
-                    || thread.active_run_id.is_some()
-                    || thread.pending_request_count > 0
-                    || check_handoff_mutation_lock(&thread).is_some()
-                {
-                    return Ok(InternalWrite::default());
-                }
-                if !ProjectionStore::list_pending_requests(tx, &thread_id)?.is_empty() {
+                if compaction_blocker_reason(tx, &thread, CompactionTrigger::Idle)?.is_some() {
                     return Ok(InternalWrite::default());
                 }
                 let runs = ProjectionStore::list_runs(tx, &thread_id)?;
-                if runs.iter().any(|r| r.status.is_active()) {
+                // Ignore cancelled runs that never started (e.g. removed/steered queued messages),
+                // matching upstream `IdleCompaction.ts`.
+                let Some(latest_run) = runs
+                    .iter()
+                    .filter(|r| r.status != RunStatus::Cancelled || r.started_at.is_some())
+                    .max_by_key(|r| r.ordinal)
+                else {
+                    return Ok(InternalWrite::default());
+                };
+                if latest_run.status != RunStatus::Completed {
                     return Ok(InternalWrite::default());
                 }
-                if let Some(idle_secs) = min_idle_secs {
-                    let latest_completed_at = runs
-                        .iter()
-                        .filter(|r| r.status == RunStatus::Completed)
-                        .max_by_key(|r| r.ordinal)
-                        .and_then(|r| r.completed_at.as_ref());
-                    let Some(completed_at) = latest_completed_at else {
-                        return Ok(InternalWrite::default());
-                    };
-                    if completed_at
+                let Some(completed_at) = latest_run.completed_at.as_ref() else {
+                    return Ok(InternalWrite::default());
+                };
+                if let Some(idle_secs) = min_idle_secs
+                    && completed_at
                         .age_secs()
                         .is_none_or(|age| age < idle_secs)
-                    {
-                        return Ok(InternalWrite::default());
-                    }
+                {
+                    return Ok(InternalWrite::default());
                 }
-                let items = ProjectionStore::list_turn_items(tx, &thread_id)?;
-                if matches!(
-                    items.last(),
-                    Some(TurnItem::SystemNote { message, .. })
-                        if message.starts_with("Context compacted")
-                ) {
+                if latest_run.provider_instance_id != thread.provider_instance_id
+                    || latest_run.model_selection.model != thread.model_selection.model
+                {
                     return Ok(InternalWrite::default());
                 }
                 if !needs_auto_compaction(tx, &thread_id, threshold)? {
@@ -2498,18 +2534,21 @@ impl Orchestrator {
                         thread.active_run_id = None;
                         thread.status = ThreadStatus::Idle;
                     }
-                    let should_auto_compact = thread.status == ThreadStatus::Idle
-                        && thread.active_run_id.is_none()
-                        && thread.archived_at.is_none()
-                        && check_handoff_mutation_lock(&thread).is_none()
-                        && SettingsStore::get_server_settings(tx)
-                            .ok()
-                            .filter(|s| s.auto_compact_idle_minutes.unwrap_or(0) == 0)
-                            .and_then(|s| s.auto_compact_threshold_tokens)
+                    let server_settings = SettingsStore::get_server_settings(tx)?;
+                    let should_auto_compact = if server_settings
+                        .auto_compact_idle_minutes
+                        .unwrap_or(0)
+                        == 0
+                        && let Some(threshold) = server_settings
+                            .auto_compact_threshold_tokens
                             .filter(|t| *t > 0)
-                            .is_some_and(|threshold| {
-                                needs_auto_compaction(tx, &thread_id, threshold).unwrap_or(false)
-                            });
+                    {
+                        compaction_blocker_reason(tx, &thread, CompactionTrigger::Auto)?
+                            .is_none()
+                            && needs_auto_compaction(tx, &thread_id, threshold)?
+                    } else {
+                        false
+                    };
                     if should_auto_compact {
                         let (compact_events, compact_effects) =
                             apply_compaction(tx, &mut thread, None, &completed_at)?;
@@ -3142,41 +3181,144 @@ fn make_system_note(
     }
 }
 
+pub(crate) const COMPACTION_NOTE_PREFIX: &str = "Context compacted";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionTrigger {
+    Manual,
+    Auto,
+    Idle,
+}
+
+fn compaction_blocker_reason(
+    tx: &Transaction<'_>,
+    thread: &ThreadShell,
+    trigger: CompactionTrigger,
+) -> Result<Option<String>> {
+    if let Some(err) = check_thread_not_archived(thread) {
+        return Ok(Some(err));
+    }
+    if let Some(err) = check_handoff_mutation_lock(thread) {
+        return Ok(Some(err));
+    }
+    match trigger {
+        CompactionTrigger::Manual => {
+            if matches!(
+                thread.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            ) {
+                return Ok(Some(format!(
+                    "thread {} has an active turn; wait or interrupt before compacting",
+                    thread.id
+                )));
+            }
+        }
+        CompactionTrigger::Auto | CompactionTrigger::Idle => {
+            if thread.status != ThreadStatus::Idle {
+                return Ok(Some(format!("thread {} is not idle", thread.id)));
+            }
+        }
+    }
+    if thread.active_run_id.is_some() {
+        return Ok(Some(format!(
+            "thread {} already has an active run",
+            thread.id
+        )));
+    }
+    if thread.pending_request_count > 0
+        || !ProjectionStore::list_pending_requests(tx, &thread.id)?.is_empty()
+    {
+        return Ok(Some(format!(
+            "thread {} has pending requests; resolve them before compacting",
+            thread.id
+        )));
+    }
+    let runs = ProjectionStore::list_runs(tx, &thread.id)?;
+    if runs.iter().any(|r| r.status.is_active()) {
+        return Ok(Some(format!(
+            "thread {} has active or queued runs",
+            thread.id
+        )));
+    }
+    if matches!(trigger, CompactionTrigger::Auto | CompactionTrigger::Idle) {
+        if ProjectionStore::expects_delegated_wake(tx, &thread.id)? {
+            return Ok(Some(format!(
+                "thread {} has pending delegated wakes",
+                thread.id
+            )));
+        }
+        let items = ProjectionStore::list_turn_items(tx, &thread.id)?;
+        let last_compact_idx = items.iter().rposition(|item| {
+            matches!(item, TurnItem::SystemNote { message, .. } if message.starts_with(COMPACTION_NOTE_PREFIX))
+        });
+        let run_map: HashMap<&RunId, &RunRecord> = runs.iter().map(|r| (&r.id, r)).collect();
+        let start = last_compact_idx.map_or(0, |i| i + 1);
+        let has_pending_tool = items[start..].iter().any(|item| match item {
+            TurnItem::ToolCall {
+                status: ToolCallStatus::Pending | ToolCallStatus::InProgress,
+                run_id,
+                ..
+            } => match run_id.as_ref().and_then(|rid| run_map.get(rid)) {
+                None => true,
+                Some(run) => !matches!(
+                    run.status,
+                    RunStatus::Failed | RunStatus::Interrupted | RunStatus::Cancelled
+                ),
+            },
+            _ => false,
+        });
+        if has_pending_tool {
+            return Ok(Some(format!(
+                "thread {} has pending tool calls",
+                thread.id
+            )));
+        }
+    }
+    Ok(None)
+}
+
 fn needs_auto_compaction(
     tx: &Transaction<'_>,
     thread_id: &ThreadId,
     threshold_tokens: u64,
 ) -> Result<bool> {
     let items = ProjectionStore::list_turn_items(tx, thread_id)?;
+    let runs = ProjectionStore::list_runs(tx, thread_id)?;
+    let run_map: HashMap<&RunId, &RunRecord> = runs.iter().map(|r| (&r.id, r)).collect();
     let last_compact_idx = items.iter().rposition(|item| {
-        matches!(item, TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted"))
+        matches!(item, TurnItem::SystemNote { message, .. } if message.starts_with(COMPACTION_NOTE_PREFIX))
     });
-    // Never auto-compact twice in a row with no new conversation items in between.
+    // Never auto-compact twice in a row with no new completed conversation items in between.
     if let Some(idx) = last_compact_idx {
-        let has_new_turn = items[idx + 1..].iter().any(|item| {
-            matches!(
-                item,
-                TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. }
-            )
+        let has_new_turn = items[idx + 1..].iter().any(|item| match item {
+            TurnItem::AssistantMessage { .. } => true,
+            TurnItem::UserMessage { run_id: None, .. } => true,
+            TurnItem::UserMessage {
+                run_id: Some(rid), ..
+            } => run_map
+                .get(rid)
+                .is_some_and(|r| r.status == RunStatus::Completed),
+            _ => false,
         });
         if !has_new_turn {
             return Ok(false);
         }
     }
 
-    let runs = ProjectionStore::list_runs(tx, thread_id)?;
     let cutoff_ordinal: u64 = match last_compact_idx {
-        Some(idx) => {
-            let run_ordinals: HashMap<&RunId, u64> =
-                runs.iter().map(|r| (&r.id, r.ordinal)).collect();
-            items[..idx]
-                .iter()
-                .filter_map(|item| {
-                    turn_item_run_id(item).and_then(|rid| run_ordinals.get(rid).copied())
-                })
-                .max()
-                .unwrap_or(0)
-        }
+        Some(idx) => items[..idx]
+            .iter()
+            .filter_map(|item| {
+                let rid = turn_item_run_id(item)?;
+                let run = run_map.get(rid)?;
+                if run.started_at.is_some() || run.status == RunStatus::Completed {
+                    Some(run.ordinal)
+                } else {
+                    None
+                }
+            })
+            .max()
+            .unwrap_or(0),
         None => 0,
     };
 
@@ -3208,7 +3350,7 @@ fn apply_compaction(
     let mut events = Vec::new();
     let mut effects = Vec::new();
     let note_text = match summary.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => format!("Context compacted: {s}"),
+        Some(s) => format!("{COMPACTION_NOTE_PREFIX}: {s}"),
         None => {
             let items = ProjectionStore::list_turn_items(tx, &thread.id)?;
             let total = items.len();
@@ -3232,11 +3374,11 @@ fn apply_compaction(
             }
             recent.reverse();
             if total == 0 {
-                "Context compacted (no prior turns).".to_owned()
+                format!("{COMPACTION_NOTE_PREFIX} (no prior turns).")
             } else if recent.is_empty() {
-                format!("Context compacted ({total} items).")
+                format!("{COMPACTION_NOTE_PREFIX} ({total} items).")
             } else {
-                format!("Context compacted ({total} items): {}", recent.join(" | "))
+                format!("{COMPACTION_NOTE_PREFIX} ({total} items): {}", recent.join(" | "))
             }
         }
     };
@@ -3246,11 +3388,11 @@ fn apply_compaction(
         &thread.id,
         OrchestrationEvent::TurnItemUpserted { item: note },
     ));
-    if let Some(session) = ProjectionStore::get_active_provider_session(tx, &thread.id)? {
+    for session_id in list_non_stopped_provider_session_ids(tx, &thread.id)? {
         effects.push(PendingEffect::new(
             thread.id.clone(),
             OutboxEffect::CloseSession {
-                session_id: session.session_id,
+                session_id,
                 thread_id: thread.id.clone(),
             },
         ));
@@ -4462,6 +4604,16 @@ fn build_command(
                         }
                     }
                 } else if let Some(summary) = parse_compact_command(&text) {
+                    if let Some(err) =
+                        compaction_blocker_reason(tx, &thread, CompactionTrigger::Manual)?
+                    {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: err,
+                        });
+                    }
                     let (events, effects) =
                         apply_compaction(tx, &mut thread, summary.as_deref(), &now)?;
                     return Ok(CommandDecision::Commit(CommandCommit {
@@ -6261,7 +6413,9 @@ fn build_command(
                     error: err,
                 });
             }
-            if let Some(err) = check_thread_not_archived(&thread) {
+            if let Some(err) =
+                compaction_blocker_reason(tx, &thread, CompactionTrigger::Manual)?
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),

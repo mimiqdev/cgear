@@ -157,8 +157,22 @@ pub fn build_orchestration_instructions(
 }
 
 /// Classifies whether a `TurnFailed` error represents a transient usage/rate limit and
-/// returns the suggested retry delay in seconds (clamped to `5..=600`, defaulting to `30`).
+/// returns the delay in seconds. Relative hints use 5–600s (default 30s). Absolute resets take precedence.
+/// Returns `None` when the error is not a usage/rate limit or reports an already-expired
+/// reset timestamp.
 pub fn classify_usage_limit_retry_secs(message: &str, code: Option<&str>) -> Option<u64> {
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    classify_usage_limit_retry_secs_at(message, code, now_epoch_secs)
+}
+
+fn classify_usage_limit_retry_secs_at(
+    message: &str,
+    code: Option<&str>,
+    now_epoch_secs: i64,
+) -> Option<u64> {
     let combined = match code {
         Some(c) if !c.trim().is_empty() => format!("{c} {message}"),
         _ => message.to_owned(),
@@ -175,8 +189,16 @@ pub fn classify_usage_limit_retry_secs(message: &str, code: Option<&str>) -> Opt
     if !is_rate_limit {
         return None;
     }
-    let parsed = extract_retry_delay_secs(&lower).unwrap_or(30);
-    Some(parsed.clamp(5, 600))
+    // A retry-after timestamp also starts with digits. Never treat the year as seconds.
+    if let Some(reset_epoch_secs) = extract_reset_at_epoch_secs(&lower) {
+        // An already-expired reset window reported with a failure must not trigger a retry loop.
+        if reset_epoch_secs <= now_epoch_secs {
+            return None;
+        }
+        let delta = (reset_epoch_secs - now_epoch_secs) as u64;
+        return Some(delta.max(5));
+    }
+    Some(extract_retry_delay_secs(&lower).unwrap_or(30).clamp(5, 600))
 }
 
 fn contains_standalone_code(lower: &str, needle: &str) -> bool {
@@ -195,44 +217,146 @@ fn contains_standalone_code(lower: &str, needle: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+enum RetryDelayUnit {
+    Millis,
+    Seconds,
+}
+
+fn duration_unit_multiplier_secs(unit: &str) -> Option<f64> {
+    match unit {
+        "ms" | "msec" | "msecs" | "millis" | "millisecond" | "milliseconds" => Some(0.001),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1.0),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60.0),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600.0),
+        _ => None,
+    }
+}
+
+fn parse_duration_secs(raw: &str, default_unit: RetryDelayUnit) -> Option<u64> {
+    let mut rest = raw;
+    let mut total_secs = 0.0_f64;
+    let mut parsed_any = false;
+
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let num_end = trimmed
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(trimmed.len());
+        let num_str = trimmed[..num_end].trim_end_matches('.');
+        if num_str.is_empty() {
+            break;
+        }
+        let Ok(val) = num_str.parse::<f64>() else {
+            break;
+        };
+        if !val.is_finite() || val < 0.0 {
+            break;
+        }
+        let after_num = trimmed[num_end..].trim_start_matches([' ', '\t']);
+        let unit_end = after_num
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after_num.len());
+        let unit_str = &after_num[..unit_end];
+
+        let multiplier = if unit_str.is_empty() {
+            if parsed_any {
+                break;
+            }
+            match default_unit {
+                RetryDelayUnit::Millis => 0.001,
+                RetryDelayUnit::Seconds => 1.0,
+            }
+        } else if let Some(mult) = duration_unit_multiplier_secs(unit_str) {
+            mult
+        } else {
+            // Reject unrecognized unit words so strings like "retry in 30 more seconds"
+            // or "retry after 5 attempts" do not misinterpret the leading letter.
+            break;
+        };
+
+        total_secs += val * multiplier;
+        parsed_any = true;
+        rest = &after_num[unit_end..];
+        if unit_str.is_empty() {
+            break;
+        }
+    }
+
+    if !parsed_any || !total_secs.is_finite() {
+        return None;
+    }
+    Some(total_secs.ceil() as u64)
+}
+
 fn extract_retry_delay_secs(lower: &str) -> Option<u64> {
-    for marker in [
-        "retrydelay",
-        "retry_delay",
-        "retry delay",
-        "retry-after",
-        "retry_after",
-        "retry after",
-        "try again in",
-        "retry in",
-    ] {
+    const MARKERS: &[(&str, RetryDelayUnit)] = &[
+        ("retryafterms", RetryDelayUnit::Millis),
+        ("retry_after_ms", RetryDelayUnit::Millis),
+        ("retry-after-ms", RetryDelayUnit::Millis),
+        ("retrydelayms", RetryDelayUnit::Millis),
+        ("retry_delay_ms", RetryDelayUnit::Millis),
+        ("retry-delay-ms", RetryDelayUnit::Millis),
+        ("retrydelay", RetryDelayUnit::Seconds),
+        ("retry_delay", RetryDelayUnit::Seconds),
+        ("retry delay", RetryDelayUnit::Seconds),
+        ("retry-after", RetryDelayUnit::Seconds),
+        ("retry_after", RetryDelayUnit::Seconds),
+        ("retry after", RetryDelayUnit::Seconds),
+        ("try again in", RetryDelayUnit::Seconds),
+        ("resets in", RetryDelayUnit::Seconds),
+        ("reset in", RetryDelayUnit::Seconds),
+        ("retry in", RetryDelayUnit::Seconds),
+    ];
+    for &(marker, default_unit) in MARKERS {
         let mut search_from = 0;
         while let Some(pos) = lower[search_from..].find(marker) {
             let after_marker = &lower[search_from + pos + marker.len()..];
             let trimmed = after_marker.trim_start_matches([':', '=', ' ', '\t', '"', '\'']);
-            let num_end = trimmed
-                .find(|c: char| !c.is_ascii_digit() && c != '.')
-                .unwrap_or(trimmed.len());
-            let num_str = &trimmed[..num_end];
-            if !num_str.is_empty()
-                && let Ok(val) = num_str.parse::<f64>()
-                && val.is_finite()
-                && val >= 0.0
-            {
-                let unit_part = trimmed[num_end..].trim_start();
-                let secs = if unit_part.starts_with("ms") {
-                    (val / 1000.0).ceil()
-                } else if unit_part.starts_with("min") || unit_part.starts_with('m') && !unit_part.starts_with("ms") {
-                    (val * 60.0).ceil()
-                } else {
-                    val.ceil()
-                };
-                return Some(secs as u64);
+            if let Some(secs) = parse_duration_secs(trimmed, default_unit) {
+                return Some(secs);
             }
             search_from = search_from + pos + marker.len();
         }
     }
     None
+}
+
+fn extract_reset_at_epoch_secs(lower: &str) -> Option<i64> {
+    const MARKERS: &[&str] = &[
+        "resetat",
+        "reset_at",
+        "reset-at",
+        "resets_at",
+        "resets-at",
+        "resets at",
+        "reset at",
+        "try again at",
+        "retry-after",
+        "retry_after",
+        "retry after",
+    ];
+    for marker in MARKERS {
+        let mut search_from = 0;
+        while let Some(pos) = lower[search_from..].find(marker) {
+            let after_marker = &lower[search_from + pos + marker.len()..];
+            let trimmed = after_marker.trim_start_matches([':', '=', ' ', '\t', '"', '\'']);
+            if let Some(epoch_secs) = parse_rfc3339_epoch_secs_prefix(trimmed) {
+                return Some(epoch_secs);
+            }
+            search_from = search_from + pos + marker.len();
+        }
+    }
+    None
+}
+
+/// Extract the timestamp prefix from a provider message, leaving trailing text alone.
+fn parse_rfc3339_epoch_secs_prefix(lower: &str) -> Option<i64> {
+    let suffix = lower.get(19..)?;
+    let zone = 19 + suffix.find(['z', '+', '-'])?;
+    let end = zone + if lower.as_bytes()[zone] == b'z' { 1 } else { 6 };
+    let reset = chrono::DateTime::parse_from_rfc3339(lower.get(..end)?).ok()?;
+    Some(reset.timestamp() + i64::from(reset.timestamp_subsec_nanos().div_ceil(1_000_000_000)))
 }
 
 fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
@@ -314,9 +438,48 @@ fn active_session_matches_request(
         && active.cwd.as_deref() == cwd
 }
 
-fn find_pending_compaction_note(items: &[TurnItem], current_run_id: &RunId) -> Option<String> {
+fn list_succeeded_start_turn_run_ids(
+    conn: &rusqlite::Connection,
+    thread_id: &ThreadId,
+) -> Result<std::collections::HashSet<RunId>> {
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(payload_json, '$.runId')
+         FROM effect_outbox
+         WHERE thread_id = ?1
+           AND effect_type = 'startTurn'
+           AND status = 'succeeded'",
+    )?;
+    let rows = stmt.query_map([thread_id.as_str()], |row| row.get::<_, Option<String>>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for row in rows {
+        if let Some(run_id) = row?
+            && !run_id.is_empty()
+        {
+            out.insert(RunId::new(run_id));
+        }
+    }
+    Ok(out)
+}
+
+fn find_pending_compaction_note(
+    items: &[TurnItem],
+    runs: &[cgear_contracts::RunRecord],
+    completed_start_turn_run_ids: &std::collections::HashSet<RunId>,
+    current_run_id: &RunId,
+) -> Option<String> {
+    let run_map: HashMap<&RunId, &cgear_contracts::RunRecord> =
+        runs.iter().map(|r| (&r.id, r)).collect();
+    if completed_start_turn_run_ids.contains(current_run_id)
+        && run_map
+            .get(current_run_id)
+            .is_none_or(|r| r.status != RunStatus::Cancelled)
+    {
+        return None;
+    }
     let (idx, message) = items.iter().enumerate().rev().find_map(|(i, item)| match item {
-        TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted") => {
+        TurnItem::SystemNote { message, .. }
+            if message.starts_with(crate::orchestrator::COMPACTION_NOTE_PREFIX) =>
+        {
             Some((i, message))
         }
         _ => None,
@@ -325,10 +488,22 @@ fn find_pending_compaction_note(items: &[TurnItem], current_run_id: &RunId) -> O
         if turn_item_run_id(item) == Some(current_run_id) {
             return false;
         }
-        matches!(
-            item,
-            TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. }
-        )
+        match item {
+            TurnItem::AssistantMessage { .. } => true,
+            TurnItem::UserMessage { run_id: None, .. } => true,
+            TurnItem::UserMessage {
+                run_id: Some(rid), ..
+            } => match run_map.get(rid) {
+                None => true,
+                Some(run) => {
+                    run.started_at.is_some()
+                        || matches!(run.status, RunStatus::Running | RunStatus::Completed)
+                        || (completed_start_turn_run_ids.contains(rid)
+                            && run.status != RunStatus::Cancelled)
+                }
+            },
+            _ => false,
+        }
     });
     if consumed {
         None
@@ -958,7 +1133,14 @@ impl ProviderSessionManager {
                 let pending_compaction_note = match (&thread_check, turn_context.as_ref()) {
                     (Ok(_), Some(ctx)) if run_active => {
                         let items = ProjectionStore::list_turn_items(conn, thread_id)?;
-                        find_pending_compaction_note(&items, ctx.run_id)
+                        if items.iter().any(|item| matches!(item, TurnItem::SystemNote { message, .. }
+                            if message.starts_with(crate::orchestrator::COMPACTION_NOTE_PREFIX))) {
+                            let runs = ProjectionStore::list_runs(conn, thread_id)?;
+                            let completed_starts = list_succeeded_start_turn_run_ids(conn, thread_id)?;
+                            find_pending_compaction_note(&items, &runs, &completed_starts, ctx.run_id)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 };
@@ -1907,8 +2089,12 @@ async fn run_lane_loop(
         tokio::spawn(async move {
             let res = execute_effect(&orch_exec, &reg_exec, &sm_exec, &effect).await;
             let now = IsoDateTime::now();
-            let err_msg = res.as_ref().err().map(ToString::to_string);
-            if let Some(ref e) = err_msg {
+            let err_msg = match &res {
+                Ok(EffectOutcome::Completed) => None,
+                Ok(EffectOutcome::StartSkipped) => Some("Run stopped before provider delivery".to_owned()),
+                Err(err) => Some(err.to_string()),
+            };
+            if let Err(ref e) = res {
                 warn!(
                     lane = ?lane,
                     effect_id = %effect.effect_id,
@@ -1921,7 +2107,8 @@ async fn run_lane_loop(
                     lane = ?lane,
                     effect_id = %effect.effect_id,
                     thread_id = %effect.thread_id,
-                    "outbox effect succeeded"
+                    delivered = err_msg.is_none(),
+                    "outbox effect settled"
                 );
             }
 
@@ -1931,7 +2118,7 @@ async fn run_lane_loop(
                     ProjectionStore::settle_outbox_effect(
                         tx,
                         &effect.effect_id,
-                        res.is_ok(),
+                        err_msg.is_none(),
                         err_msg.as_deref(),
                         &now,
                     )
@@ -1951,12 +2138,19 @@ async fn run_lane_loop(
     }
 }
 
+// Only a delivered StartTurn may consume a compaction summary. Skipped starts
+// settle unsuccessfully without emitting a second failure for a terminal run.
+enum EffectOutcome {
+    Completed,
+    StartSkipped,
+}
+
 async fn execute_effect(
     orchestrator: &Orchestrator,
     registry: &ProviderRegistry,
     session_manager: &ProviderSessionManager,
     stored: &StoredOutboxEffect,
-) -> Result<()> {
+) -> Result<EffectOutcome> {
     match &stored.effect {
         OutboxEffect::StartTurn {
             thread_id,
@@ -1967,10 +2161,10 @@ async fn execute_effect(
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
-                    return Ok(());
+                    return Ok(EffectOutcome::StartSkipped);
                 };
                 let Some(run) = ProjectionStore::get_run(conn, run_id)? else {
-                    return Ok(());
+                    return Ok(EffectOutcome::StartSkipped);
                 };
                 let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
                 let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
@@ -1998,7 +2192,7 @@ async fn execute_effect(
             if thread.archived_at.is_some() || thread.active_run_id.as_ref() != Some(run_id)
                 || &run.thread_id != thread_id || run.status.is_terminal()
             {
-                return Ok(());
+                return Ok(EffectOutcome::StartSkipped);
             }
 
             // Capture the target registry snapshot once so decision, open_session, and
@@ -2086,7 +2280,7 @@ async fn execute_effect(
                     )
                     .await?
                 else {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 };
 
                 let is_fork_first_turn = thread.lineage.relationship_to_parent
@@ -2096,6 +2290,10 @@ async fn execute_effect(
                         .iter()
                         .any(|r| r.id != *run_id && r.status == RunStatus::Completed);
 
+                let pending_compaction_note = acquisition
+                    .pending_compaction_note
+                    .filter(|_| acquisition.resume_native_thread_id.is_none());
+
                 let effective_prompt = if acquisition.is_provider_switch || is_fork_first_turn {
                     let prior_items: Vec<TurnItem> = {
                         let db = orchestrator.db().lock().expect("database mutex poisoned");
@@ -2104,21 +2302,29 @@ async fn execute_effect(
                             .filter(|item| turn_item_run_id(item) != Some(run_id))
                             .collect()
                     };
-                    match Orchestrator::format_portable_context_digest(
+                    let digest = Orchestrator::format_portable_context_digest(
                         &prior_items,
                         PORTABLE_HANDOFF_MAX_BYTES,
-                    ) {
-                        Some(digest) if acquisition.is_provider_switch => format!(
+                    );
+                    match (digest, pending_compaction_note) {
+                        (Some(digest), Some(compaction_note)) if acquisition.is_provider_switch => format!(
+                            "[Context handoff from previous provider session]\n{digest}\n\n[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
+                        ),
+                        (Some(digest), Some(compaction_note)) => format!(
+                            "[Forked conversation history]\n{digest}\n\n[Context summary from previous compaction]\n{compaction_note}\n\n[New request]\n{prompt}"
+                        ),
+                        (Some(digest), None) if acquisition.is_provider_switch => format!(
                             "[Context handoff from previous provider session]\n{digest}\n\n[Current request]\n{prompt}"
                         ),
-                        Some(digest) => format!(
+                        (Some(digest), None) => format!(
                             "[Forked conversation history]\n{digest}\n\n[New request]\n{prompt}"
                         ),
-                        None => prompt.clone(),
+                        (None, Some(compaction_note)) => format!(
+                            "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
+                        ),
+                        (None, None) => prompt.clone(),
                     }
-                } else if acquisition.resume_native_thread_id.is_none()
-                    && let Some(compaction_note) = acquisition.pending_compaction_note
-                {
+                } else if let Some(compaction_note) = pending_compaction_note {
                     format!(
                         "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
                     )
@@ -2142,10 +2348,10 @@ async fn execute_effect(
                     let _ = session_manager
                         .close_session(thread_id, &acquisition.session_id)
                         .await;
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 }
                 if !run_active {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 }
 
                 let start_input = ProviderStartTurnInput {
@@ -2163,7 +2369,7 @@ async fn execute_effect(
                     attachments,
                 };
                 acquisition.adapter.start_turn(start_input).await?;
-                Ok::<(), anyhow::Error>(())
+                Ok::<_, anyhow::Error>(EffectOutcome::Completed)
             }
             .await;
 
@@ -2182,7 +2388,7 @@ async fn execute_effect(
                     thread_open && run_active
                 };
                 if !still_eligible {
-                    return Ok(());
+                    return Ok(EffectOutcome::StartSkipped);
                 }
                 let _ = orchestrator
                     .ingest_provider_event(ProviderEvent::TurnFailed {
@@ -2197,7 +2403,7 @@ async fn execute_effect(
                     .await;
                 return Err(err);
             }
-            Ok(())
+            start_result
         }
         OutboxEffect::SteerTurn {
             thread_id,
@@ -2258,14 +2464,14 @@ async fn execute_effect(
                     );
                 }
             }
-            Ok(())
+            Ok(EffectOutcome::Completed)
         }
         OutboxEffect::InterruptTurn {
             thread_id, run_id, ..
         } => {
             let Some((session_id, adapter)) = session_manager.get_active(thread_id).await else {
                 // Session already closed; treat as interrupted.
-                return Ok(());
+                return Ok(EffectOutcome::Completed);
             };
             let interrupt_res = tokio::time::timeout(
                 INTERRUPT_TIMEOUT,
@@ -2299,7 +2505,7 @@ async fn execute_effect(
                     let _ = session_manager.close_session(thread_id, &session_id).await;
                 }
             }
-            Ok(())
+            Ok(EffectOutcome::Completed)
         }
         OutboxEffect::RespondRuntimeRequest {
             thread_id,
@@ -2310,7 +2516,7 @@ async fn execute_effect(
             ..
         } => {
             let Some((session_id, adapter)) = session_manager.get_active(thread_id).await else {
-                return Ok(());
+                return Ok(EffectOutcome::Completed);
             };
             let native_request_id = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
@@ -2327,12 +2533,12 @@ async fn execute_effect(
                     answers: answers.clone(),
                 })
                 .await?;
-            Ok(())
+            Ok(EffectOutcome::Completed)
         }
         OutboxEffect::CloseSession {
             session_id,
             thread_id,
-        } => session_manager.close_session(thread_id, session_id).await,
+        } => session_manager.close_session(thread_id, session_id).await.map(|_| EffectOutcome::Completed),
         OutboxEffect::DeliverDelegatedResult {
             parent_thread_id,
             task_id,
@@ -2350,7 +2556,7 @@ async fn execute_effect(
                 })?
             };
             let Some(entry) = claimed else {
-                return Ok(());
+                return Ok(EffectOutcome::Completed);
             };
 
             let (parent_thread, task, already_delivered) = {
@@ -2377,7 +2583,7 @@ async fn execute_effect(
                 db.transaction(|tx| -> Result<()> {
                     ProjectionStore::mark_notification_delivered(tx, &entry.id, &IsoDateTime::now())
                 })?;
-                return Ok(());
+                return Ok(EffectOutcome::Completed);
             }
 
             let is_result_available = task
@@ -2450,7 +2656,7 @@ async fn execute_effect(
                     .mark_delegated_task_observed(task_id, obs_run)
                     .await?;
             }
-            Ok(())
+            Ok(EffectOutcome::Completed)
         }
         OutboxEffect::NotifyDelegatedQuestion {
             parent_thread_id,
@@ -2469,7 +2675,7 @@ async fn execute_effect(
                 })?
             };
             let Some(entry) = claimed else {
-                return Ok(());
+                return Ok(EffectOutcome::Completed);
             };
 
             let (request, task) = {
@@ -2508,7 +2714,7 @@ async fn execute_effect(
             db.transaction(|tx| -> Result<()> {
                 ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)
             })?;
-            Ok(())
+            Ok(EffectOutcome::Completed)
         }
         OutboxEffect::CaptureCheckpoint { thread_id, run_id } => {
             let Some(engine) = registry
@@ -2520,14 +2726,14 @@ async fn execute_effect(
                     run_id = %run_id,
                     "captureCheckpoint skipped; no CheckpointEngine registered"
                 );
-                return Ok(());
+                return Ok(EffectOutcome::Completed);
             };
 
             let (existing_cp, root_path) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
-                    return Ok(());
+                    return Ok(EffectOutcome::Completed);
                 };
                 let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
                 let existing = ProjectionStore::list_checkpoints(conn, thread_id)?
@@ -2547,7 +2753,7 @@ async fn execute_effect(
                 .as_ref()
                 .is_some_and(|cp| cp.status == CheckpointStatus::Captured)
             {
-                return Ok(());
+                return Ok(EffectOutcome::Completed);
             }
 
             let mut checkpoint = existing_cp.unwrap_or_else(|| CheckpointRecord {
@@ -2581,7 +2787,7 @@ async fn execute_effect(
                     db.transaction(|tx| -> Result<()> {
                         ProjectionStore::upsert_checkpoint(tx, &checkpoint)
                     })?;
-                    Ok(())
+                    Ok(EffectOutcome::Completed)
                 }
                 Err(err) => {
                     checkpoint.status = CheckpointStatus::Failed;
@@ -2667,6 +2873,88 @@ fn is_handoff_locked(thread: &cgear_contracts::ThreadShell) -> bool {
     })
 }
 
+pub(crate) fn usage_limit_resume_command_id(
+    thread_id: &ThreadId,
+    failed_run_id: &RunId,
+) -> cgear_contracts::CommandId {
+    cgear_contracts::CommandId::new(format!("limit-resume:{thread_id}:{failed_run_id}"))
+}
+
+pub(crate) fn is_usage_limit_retry_eligible(
+    conn: &rusqlite::Connection,
+    thread_id: &ThreadId,
+    failed_run_id: &RunId,
+) -> Result<bool> {
+    let command_id = usage_limit_resume_command_id(thread_id, failed_run_id);
+    if ProjectionStore::get_command_receipt(conn, &command_id)?.is_some() {
+        return Ok(false);
+    }
+    let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
+        return Ok(false);
+    };
+    if thread.archived_at.is_some()
+        || is_handoff_locked(&thread)
+        || thread.queue_held
+        || thread.active_run_id.is_some()
+        || thread.pending_request_count > 0
+        || thread.status != ThreadStatus::Error
+        || thread.latest_run_id.as_ref() != Some(failed_run_id)
+    {
+        return Ok(false);
+    }
+    if ProjectionStore::count_pending_requests(conn, thread_id)? > 0 {
+        return Ok(false);
+    }
+    let runs = ProjectionStore::list_runs(conn, thread_id)?;
+    let Some(failed_run) = runs.iter().find(|r| r.id == *failed_run_id) else {
+        return Ok(false);
+    };
+    if failed_run.thread_id != *thread_id
+        || failed_run.status != RunStatus::Failed
+        || thread.provider_instance_id != failed_run.provider_instance_id
+    {
+        return Ok(false);
+    }
+    // Never bypass A45: block when any other run is running, queued, or came after
+    // the failed run (including manually cancelled queued replacements).
+    let blocked_by_other_run = runs.iter().any(|r| {
+        if r.id == *failed_run_id {
+            return false;
+        }
+        matches!(r.status, RunStatus::Running | RunStatus::Queued)
+            || r.ordinal > failed_run.ordinal
+    });
+    if blocked_by_other_run {
+        return Ok(false);
+    }
+    if thread.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
+        && let Some(parent_id) = thread.lineage.parent_thread_id.as_ref()
+    {
+        let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_id)? else {
+            return Ok(false);
+        };
+        if parent.archived_at.is_some() {
+            return Ok(false);
+        }
+    }
+    let delegated_task = match failed_run.delegated_task_id.as_ref() {
+        Some(task_id) => ProjectionStore::get_delegated_task(conn, task_id)?,
+        None => ProjectionStore::find_delegated_task_by_child_thread(conn, thread_id)?,
+    };
+    if let Some(task) = delegated_task
+        && (matches!(task.status, RunStatus::Cancelled | RunStatus::Completed)
+            || matches!(
+                task.work_state,
+                DelegatedTaskWorkState::Cancelled
+                    | DelegatedTaskWorkState::Completed
+                    | DelegatedTaskWorkState::ResultAvailable
+            ))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn maybe_schedule_usage_limit_retry(
     orchestrator: Orchestrator,
     thread_id: ThreadId,
@@ -2679,18 +2967,24 @@ fn maybe_schedule_usage_limit_retry(
     };
 
     let recorded = orchestrator.event_sink().write_internal_with(|tx| {
+        if !is_usage_limit_retry_eligible(tx, &thread_id, &failed_run_id)? {
+            return Ok(InternalWrite::default());
+        }
         let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
             return Ok(InternalWrite::default());
         };
-        if thread.archived_at.is_some()
-            || is_handoff_locked(&thread)
-            || thread.active_run_id.is_some()
-            || thread.status != ThreadStatus::Error
-            || thread.latest_run_id.as_ref() != Some(&failed_run_id)
-        {
+        let items = ProjectionStore::list_turn_items(tx, &thread_id)?;
+        let already_scheduled_for_run = items.iter().any(|item| {
+            matches!(
+                item,
+                TurnItem::SystemNote { run_id, message, .. }
+                    if run_id.as_ref() == Some(&failed_run_id)
+                        && message.starts_with(USAGE_LIMIT_RETRY_NOTE_PREFIX)
+            )
+        });
+        if already_scheduled_for_run {
             return Ok(InternalWrite::default());
         }
-        let items = ProjectionStore::list_turn_items(tx, &thread_id)?;
         let retry_count = items
             .iter()
             .filter(|item| {
@@ -2737,37 +3031,28 @@ fn maybe_schedule_usage_limit_retry(
         Ok(events) if !events.is_empty() => {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(retry_secs)).await;
-                let still_eligible = {
-                    let db = orchestrator.db().lock().expect("database mutex poisoned");
-                    let conn = db.connection();
-                    match ProjectionStore::get_thread_shell(conn, &thread_id) {
-                        Ok(Some(thread)) => {
-                            thread.archived_at.is_none()
-                                && !is_handoff_locked(&thread)
-                                && thread.active_run_id.is_none()
-                                && thread.status == ThreadStatus::Error
-                                && thread.latest_run_id.as_ref() == Some(&failed_run_id)
-                        }
-                        _ => false,
+                match orchestrator
+                    .resume_after_usage_limit(thread_id.clone(), &failed_run_id)
+                    .await
+                {
+                    Ok(receipt) if receipt.status == CommandReceiptStatus::Rejected => {
+                        debug!(
+                            thread_id = %thread_id,
+                            run_id = %failed_run_id,
+                            error = receipt.error.as_deref().unwrap_or("rejected"),
+                            "skipped usage-limit automatic continuation"
+                        );
                     }
-                };
-                if !still_eligible {
-                    return;
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            thread_id = %thread_id,
+                            run_id = %failed_run_id,
+                            error = %err,
+                            "failed to dispatch usage-limit automatic continuation"
+                        );
+                    }
                 }
-                let _ = orchestrator
-                    .dispatch(OrchestrationCommand::RunSendMessage {
-                        command_id: cgear_contracts::CommandId::generate(),
-                        thread_id,
-                        run_id: RunId::generate(),
-                        text: "Continue where you left off.".to_owned(),
-                        created_by: Actor::Agent,
-                        creation_source: CreationSource::Server,
-                        sender_thread_id: None,
-                        model_selection: None,
-                        queue_if_running: false,
-                        attachments: Vec::new(),
-                    })
-                    .await;
             });
         }
         Ok(_) => {}

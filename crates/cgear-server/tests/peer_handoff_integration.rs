@@ -955,6 +955,36 @@ async fn phase3_peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
         ))
         .await?;
 
+    // The remote server reports a missing thread. Its error must stay scoped to
+    // the link, with a subsequent host ping still working on this same socket.
+    let missing = ThreadId::generate();
+    relay_ws.send(WsMessage::Text(serde_json::to_string(
+        &WsClientFrame::SubscribePeerThread {
+            link_id: cgear_contracts::PeerLinkId::new(link_id_a_to_b.clone()),
+            remote_thread_id: missing.clone(),
+            after_seq: None,
+        },
+    )?.into())).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let next = tokio::time::timeout_at(deadline, relay_ws.next()).await?;
+        let Some(Ok(WsMessage::Text(text))) = next else { panic!("expected relay error") };
+        if let WsServerFrame::Error { error, .. } = serde_json::from_str(&text)? {
+            assert_eq!(error.code, "peer_relay_error");
+            let details = error.details.unwrap();
+            assert_eq!(details["linkId"], link_id_a_to_b);
+            assert_eq!(details["remoteThreadId"], missing.as_str());
+            assert_eq!(details["remoteCode"], "thread_not_found");
+            break;
+        }
+    }
+    relay_ws.send(WsMessage::Text(serde_json::to_string(
+        &WsClientFrame::Ping { ts: 2101 },
+    )?.into())).await?;
+    let next = tokio::time::timeout_at(deadline, relay_ws.next()).await?;
+    let Some(Ok(WsMessage::Text(text))) = next else { panic!("expected host pong") };
+    assert!(matches!(serde_json::from_str(&text)?, WsServerFrame::Pong { ts: 2101 }));
+
     // Check task_status and task_cancel for remote delegation.
     let status_res = mcp_call(
         &client,

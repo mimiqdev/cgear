@@ -213,6 +213,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "cgear-contracts",
+ "chrono",
  "rusqlite",
  "serde",
  "serde_json",

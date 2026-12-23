@@ -2,6 +2,8 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import { narrowRuntimeMode } from "../contracts";
 import type {
+  Actor,
+  ApprovalDecision,
   AuthorizedSessionInfo,
   ChatAttachment,
   CheckpointRecord,
@@ -48,6 +50,7 @@ import type {
   ProviderModelInfo,
   PullRequestCreateRequest,
   PullRequestInfo,
+  RequestId,
   RunId,
   RuntimeMode,
   ScheduledTaskRecord,
@@ -233,6 +236,70 @@ export interface NavigationEntry {
   environmentId: EnvironmentId;
   projectId: ProjectId | null;
   threadId: ThreadId | null;
+}
+
+export interface RemoteThreadTarget {
+  /** Local paired environment holding the peer link used to observe the remote thread. */
+  readonly viaEnvironmentId: EnvironmentId;
+  /** Peer link id on `viaEnvironmentId`. */
+  readonly linkId: PeerLinkId;
+  /** Thread id on the execution host. */
+  readonly remoteThreadId: ThreadId;
+  /** Expected execution host environmentId when already known. */
+  readonly remoteEnvironmentId?: EnvironmentId;
+}
+
+export type RemoteThreadOpenMode = "direct" | "linked" | "unavailable";
+
+export type RemoteThreadRouteReason =
+  | "same_environment"
+  | "direct_connected"
+  | "direct_offline"
+  | "linked_only"
+  | "link_missing"
+  | "link_revoked"
+  | "environment_mismatch"
+  | "via_environment_missing";
+
+export interface RemoteThreadRouteResolution {
+  readonly mode: RemoteThreadOpenMode;
+  readonly executionEnvironmentId: EnvironmentId | null;
+  readonly viaEnvironmentId: EnvironmentId;
+  readonly linkId: PeerLinkId;
+  readonly remoteThreadId: ThreadId;
+  readonly link: PeerLinkRecord | null;
+  readonly reason: RemoteThreadRouteReason;
+}
+
+export type RemoteThreadRoutingErrorCode =
+  | RemoteThreadRouteReason
+  | "execution_host_not_paired"
+  | "request_thread_mismatch"
+  | "request_not_pending";
+
+export class RemoteThreadRoutingError extends Error {
+  readonly code: RemoteThreadRoutingErrorCode;
+  readonly route: RemoteThreadRouteResolution | null;
+
+  constructor(
+    code: RemoteThreadRoutingErrorCode,
+    message: string,
+    route: RemoteThreadRouteResolution | null = null,
+  ) {
+    super(message);
+    this.name = "RemoteThreadRoutingError";
+    this.code = code;
+    this.route = route;
+  }
+}
+
+export interface RemoteRuntimeRequestResponse {
+  readonly requestId: RequestId;
+  readonly decision?: ApprovalDecision;
+  readonly feedback?: string;
+  readonly answers?: unknown;
+  readonly answeredBy: Actor;
+  readonly commandId?: CommandId;
 }
 
 const MAX_NAVIGATION_HISTORY = 50;
@@ -1673,13 +1740,20 @@ export class ClientRegistry {
     signal?: AbortSignal,
   ): Promise<PeerLinkRecord[]> {
     const connection = this.requireConnection(environmentId);
+    const startEpoch = connection.store.getPeerLinksEpoch();
     const links = await fetchPeerLinksHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       signal,
     );
-    if (this.connections.get(environmentId) === connection) {
-      connection.store.setPeerLinks(links);
+    if (
+      this.connections.get(environmentId) === connection &&
+      connection.store.getPeerLinksEpoch() === startEpoch
+    ) {
+      const removedLinkIds = connection.store.setPeerLinks(links);
+      for (const linkId of removedLinkIds) {
+        connection.supervisor.unsubscribePeerLink(linkId);
+      }
     }
     return links;
   }
@@ -1696,6 +1770,9 @@ export class ClientRegistry {
     );
     if (this.connections.get(environmentId) === connection) {
       connection.store.upsertPeerLink(record);
+      if (record.revokedAt !== undefined && record.revokedAt !== null) {
+        connection.supervisor.unsubscribePeerLink(record.id);
+      }
     }
     return record;
   }
@@ -1709,6 +1786,7 @@ export class ClientRegistry {
     );
     if (this.connections.get(environmentId) === connection) {
       connection.store.removePeerLink(linkId);
+      connection.supervisor.unsubscribePeerLink(linkId);
     }
     return result;
   }
@@ -1728,8 +1806,238 @@ export class ClientRegistry {
     linkId: PeerLinkId,
     remoteThreadId: ThreadId,
   ): Promise<void> {
-    const connection = this.requireConnection(environmentId);
+    const connection = this.connections.get(environmentId);
+    if (connection === undefined) return;
     connection.supervisor.unsubscribePeerThread(linkId, remoteThreadId);
+  }
+
+  /**
+   * Resolves whether a remote thread should open directly against its execution
+   * host or through the peer-link relay, matching upstream `resolveLinkedThreadOpen`.
+   * Rejects revoked links and mismatched execution host identities.
+   */
+  resolveRemoteThreadRoute(target: RemoteThreadTarget): RemoteThreadRouteResolution {
+    const viaConnection = this.connections.get(target.viaEnvironmentId);
+    const base = {
+      viaEnvironmentId: target.viaEnvironmentId,
+      linkId: target.linkId,
+      remoteThreadId: target.remoteThreadId,
+    };
+    if (viaConnection === undefined) {
+      return {
+        ...base,
+        mode: "unavailable",
+        executionEnvironmentId: null,
+        link: null,
+        reason: "via_environment_missing",
+      };
+    }
+
+    const link = viaConnection.store.getPeerLink(target.linkId);
+    if (viaConnection.store.isPeerLinkRevoked(target.linkId)) {
+      return {
+        ...base,
+        mode: "unavailable",
+        executionEnvironmentId: null,
+        link,
+        reason: "link_revoked",
+      };
+    }
+
+    if (
+      link !== null &&
+      target.remoteEnvironmentId !== undefined &&
+      link.peerEnvironmentId !== target.remoteEnvironmentId
+    ) {
+      return {
+        ...base,
+        mode: "unavailable",
+        executionEnvironmentId: null,
+        link,
+        reason: "environment_mismatch",
+      };
+    }
+
+    if (
+      target.remoteEnvironmentId !== undefined &&
+      target.remoteEnvironmentId === target.viaEnvironmentId
+    ) {
+      return {
+        ...base,
+        mode: "direct",
+        executionEnvironmentId: target.viaEnvironmentId,
+        link: null,
+        reason: "same_environment",
+      };
+    }
+
+    const executionEnvironmentId = link?.peerEnvironmentId ?? target.remoteEnvironmentId ?? null;
+    if (executionEnvironmentId === null) {
+      return {
+        ...base,
+        mode: "unavailable",
+        executionEnvironmentId: null,
+        link: null,
+        reason: "link_missing",
+      };
+    }
+
+    const directConnection = this.connections.get(executionEnvironmentId);
+    if (directConnection !== undefined) {
+      const descriptor = directConnection.store.descriptor();
+      if (descriptor !== null && descriptor.environmentId !== executionEnvironmentId) {
+        return {
+          ...base,
+          mode: "unavailable",
+          executionEnvironmentId: null,
+          link,
+          reason: "environment_mismatch",
+        };
+      }
+    }
+
+    const directConnected =
+      directConnection !== undefined &&
+      directConnection.store.connectionState() === "connected" &&
+      !directConnection.supervisor.isProtocolBlocked;
+    if (directConnected) {
+      return {
+        ...base,
+        mode: "direct",
+        executionEnvironmentId,
+        link,
+        reason: "direct_connected",
+      };
+    }
+    if (link !== null) {
+      return {
+        ...base,
+        mode: "linked",
+        executionEnvironmentId,
+        link,
+        reason: "linked_only",
+      };
+    }
+    if (directConnection !== undefined) {
+      return {
+        ...base,
+        mode: "direct",
+        executionEnvironmentId,
+        link: null,
+        reason: "direct_offline",
+      };
+    }
+    return {
+      ...base,
+      mode: "unavailable",
+      executionEnvironmentId: null,
+      link: null,
+      reason: "link_missing",
+    };
+  }
+
+  /**
+   * Switches to a remote thread using the execution host directly when paired
+   * and connected, or subscribes through the peer-link relay otherwise.
+   */
+  openRemoteThread(target: RemoteThreadTarget): RemoteThreadRouteResolution {
+    const route = this.resolveRemoteThreadRoute(target);
+    if (route.mode === "direct" && route.executionEnvironmentId !== null) {
+      const directConnection = this.connections.get(route.executionEnvironmentId);
+      const thread = directConnection?.store
+        .threads()
+        .find((entry) => entry.id === target.remoteThreadId);
+      this.selectEnvironmentProjectThread(
+        route.executionEnvironmentId,
+        thread?.projectId ?? null,
+        target.remoteThreadId,
+      );
+      return route;
+    }
+    if (route.mode === "linked") {
+      const viaConnection = this.connections.get(target.viaEnvironmentId);
+      viaConnection?.supervisor.subscribePeerThread(target.linkId, target.remoteThreadId);
+    }
+    return route;
+  }
+
+  /**
+   * Routes an approval or user-input response for a remote thread strictly to
+   * its execution host. Never falls back to `viaEnvironmentId` or the active
+   * environment when the execution host is not directly paired, because C-Gear
+   * has no peer-link request-response relay protocol.
+   */
+  async respondToRemoteRuntimeRequest(
+    target: RemoteThreadTarget,
+    input: RemoteRuntimeRequestResponse,
+  ): Promise<CommandReceipt> {
+    const route = this.resolveRemoteThreadRoute(target);
+    if (route.executionEnvironmentId === null) {
+      throw new RemoteThreadRoutingError(
+        route.reason,
+        `Cannot route request response for remote thread "${target.remoteThreadId}" (${route.reason}).`,
+        route,
+      );
+    }
+
+    const executionConnection = this.connections.get(route.executionEnvironmentId);
+    if (executionConnection === undefined) {
+      throw new RemoteThreadRoutingError(
+        "execution_host_not_paired",
+        `Cannot respond to remote thread "${target.remoteThreadId}" because execution host "${route.executionEnvironmentId}" is not directly paired and peer-link approval relay is unavailable.`,
+        route,
+      );
+    }
+
+    const descriptor = executionConnection.store.descriptor();
+    if (
+      executionConnection.saved.environmentId !== route.executionEnvironmentId ||
+      (descriptor !== null && descriptor.environmentId !== route.executionEnvironmentId)
+    ) {
+      throw new RemoteThreadRoutingError(
+        "environment_mismatch",
+        `Direct connection for "${route.executionEnvironmentId}" reported a mismatched environmentId.`,
+        route,
+      );
+    }
+
+    const viaConnection = this.connections.get(target.viaEnvironmentId);
+    const directDetail = executionConnection.store.getThreadDetail(target.remoteThreadId);
+    const peerDetail = viaConnection?.store.getPeerThreadDetail(
+      target.linkId,
+      target.remoteThreadId,
+    );
+    const cachedRequest =
+      directDetail?.pendingRequests.find((req) => req.id === input.requestId) ??
+      peerDetail?.pendingRequests.find((req) => req.id === input.requestId);
+    if (cachedRequest !== undefined) {
+      if (cachedRequest.threadId !== target.remoteThreadId) {
+        throw new RemoteThreadRoutingError(
+          "request_thread_mismatch",
+          `Request "${input.requestId}" belongs to thread "${cachedRequest.threadId}", not "${target.remoteThreadId}".`,
+          route,
+        );
+      }
+      if (cachedRequest.status !== "pending") {
+        throw new RemoteThreadRoutingError(
+          "request_not_pending",
+          `Request "${input.requestId}" is already "${cachedRequest.status}".`,
+          route,
+        );
+      }
+    }
+
+    const command: OrchestrationCommandInput = {
+      type: "runtimeRequestRespond",
+      threadId: target.remoteThreadId,
+      requestId: input.requestId,
+      answeredBy: input.answeredBy,
+    };
+    if (input.commandId !== undefined) command.commandId = input.commandId;
+    if (input.decision !== undefined) command.decision = input.decision;
+    if (input.feedback !== undefined) command.feedback = input.feedback;
+    if (input.answers !== undefined) command.answers = input.answers;
+    return this.dispatchCommand(route.executionEnvironmentId, command);
   }
 
   /**

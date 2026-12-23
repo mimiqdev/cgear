@@ -796,26 +796,6 @@ fn send_ws_frame(out_tx: &mpsc::UnboundedSender<axum::extract::ws::Message>, fra
     }
 }
 
-fn send_relay_error(
-    out_tx: &mpsc::UnboundedSender<axum::extract::ws::Message>,
-    code: &str,
-    message: String,
-    retryable: bool,
-) {
-    let _ = send_ws_frame(
-        out_tx,
-        &WsServerFrame::Error {
-            request_id: None,
-            error: RpcError {
-                code: code.to_owned(),
-                message,
-                retryable,
-                details: None,
-            },
-        },
-    );
-}
-
 /// Spawns an outbound WebSocket relay subscribing to `remote_thread_id` on a linked peer
 /// and forwarding every `ThreadEvent` back to the client as `PeerThreadEvent`.
 pub fn spawn_peer_thread_relay(
@@ -827,34 +807,44 @@ pub fn spawn_peer_thread_relay(
     out_tx: mpsc::UnboundedSender<axum::extract::ws::Message>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // Remote errors must never use the local connection's authentication codes.
+        let send_relay_error = |code: &str, message: String, retryable: bool, remote_code: Option<&str>| {
+            send_ws_frame(&out_tx, &WsServerFrame::Error {
+                request_id: None,
+                error: RpcError {
+                    code: code.to_owned(),
+                    message,
+                    retryable,
+                    details: Some(serde_json::json!({
+                        "linkId": link_id,
+                        "remoteThreadId": remote_thread_id,
+                        "remoteCode": remote_code,
+                    })),
+                },
+            })
+        };
         let ws_url = match peer_ws_url(&peer_base_url) {
             Ok(url) => url,
             Err(err) => {
-                send_relay_error(&out_tx, "peer_relay_error", err.to_string(), false);
+                send_relay_error("peer_relay_error", err.to_string(), false, None);
                 return;
             }
         };
         let mut request = match ws_url.into_client_request() {
             Ok(req) => req,
             Err(err) => {
-                send_relay_error(
-                    &out_tx,
-                    "peer_relay_error",
+                send_relay_error("peer_relay_error",
                     format!("invalid peer WebSocket URL: {err}"),
-                    false,
-                );
+                    false, None);
                 return;
             }
         };
         let auth_value = match format!("Bearer {peer_access_token}").parse() {
             Ok(val) => val,
             Err(err) => {
-                send_relay_error(
-                    &out_tx,
-                    "peer_relay_error",
+                send_relay_error("peer_relay_error",
                     format!("invalid peer authorization header: {err}"),
-                    false,
-                );
+                    false, None);
                 return;
             }
         };
@@ -863,12 +853,9 @@ pub fn spawn_peer_thread_relay(
         let (ws_stream, _) = match connect_async(request).await {
             Ok(pair) => pair,
             Err(err) => {
-                send_relay_error(
-                    &out_tx,
-                    "peer_unreachable",
+                send_relay_error("peer_unreachable",
                     format!("failed to connect to peer WebSocket {peer_base_url}: {err}"),
-                    true,
-                );
+                    true, None);
                 return;
             }
         };
@@ -881,17 +868,14 @@ pub fn spawn_peer_thread_relay(
         let subscribe_text = match serde_json::to_string(&subscribe) {
             Ok(text) => text,
             Err(err) => {
-                send_relay_error(&out_tx, "peer_relay_error", err.to_string(), false);
+                send_relay_error("peer_relay_error", err.to_string(), false, None);
                 return;
             }
         };
         if let Err(err) = write.send(TungsteniteMessage::Text(subscribe_text.into())).await {
-            send_relay_error(
-                &out_tx,
-                "peer_unreachable",
+            send_relay_error("peer_unreachable",
                 format!("failed to subscribe to peer thread {remote_thread_id}: {err}"),
-                true,
-            );
+                true, None);
             return;
         }
 
@@ -900,7 +884,7 @@ pub fn spawn_peer_thread_relay(
                 Ok(TungsteniteMessage::Text(text)) => {
                     let parsed: Result<WsServerFrame, _> = serde_json::from_str(text.as_str());
                     match parsed {
-                        Ok(WsServerFrame::ThreadEvent { message, .. }) => {
+                        Ok(WsServerFrame::ThreadEvent { thread_id, message }) if thread_id == remote_thread_id => {
                             let frame = WsServerFrame::PeerThreadEvent {
                                 link_id: link_id.clone(),
                                 remote_thread_id: remote_thread_id.clone(),
@@ -911,13 +895,13 @@ pub fn spawn_peer_thread_relay(
                             }
                         }
                         Ok(WsServerFrame::Error { error, .. }) => {
-                            let frame = WsServerFrame::Error {
-                                request_id: None,
-                                error,
-                            };
-                            if !send_ws_frame(&out_tx, &frame) {
-                                break;
-                            }
+                            send_relay_error(
+                                "peer_relay_error",
+                                format!("Remote thread {remote_thread_id}: {}", error.message),
+                                error.retryable,
+                                Some(&error.code),
+                            );
+                            break;
                         }
                         Ok(WsServerFrame::Pong { .. }) | Ok(_) => {}
                         Err(err) => {
@@ -931,12 +915,9 @@ pub fn spawn_peer_thread_relay(
                 Ok(TungsteniteMessage::Close(_)) => break,
                 Ok(_) => {}
                 Err(err) => {
-                    send_relay_error(
-                        &out_tx,
-                        "peer_disconnected",
+                    send_relay_error("peer_disconnected",
                         format!("peer thread relay disconnected: {err}"),
-                        true,
-                    );
+                        true, None);
                     break;
                 }
             }

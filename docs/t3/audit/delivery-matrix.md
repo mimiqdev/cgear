@@ -18,7 +18,7 @@
 | [A42 线程状态同步](review-runtime.md#L27) | 运行 | [部分已测](a42-batch1.md) | - | 快照与增量序号去重 |
 | [A17 连接恢复](review-runtime.md#L17) | 连接 | [部分已测](a17-batch1.md) | A16、A42 | 重连补漏，离线不阻塞其他环境 |
 | [A20 机器互联](review-runtime.md#L20) | 服务 | [部分已测](a20-batch1.md) | A17、A18 | 成对机器绑定与双向撤销 |
-| [A21 远端线程](review-runtime.md#L21) | 连接 | 有基础 | A20 | 远端订阅和审批保留执行主机 |
+| [A21 远端线程](review-runtime.md#L21) | 连接 | [部分已测](a21-batch1.md) | A20 | 远端订阅和审批保留执行主机 |
 | [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与幂等重试 |
 | [A43 线程生命周期](review-runtime.md#L28) | 运行 | [部分已测](a43-batch1.md) | A42 | 归档、恢复和并发删除一致 |
 | [A46 历史读取](review-runtime.md#L31) | 运行 | [部分已测](a46-batch1.md) | A42 | 分页保留完整轮次与定位 |
@@ -28,8 +28,8 @@
 | [A45 消息调度](review-runtime.md#L30) | 运行 | [部分已测](a45-batch1.md) | A50、A42 | 显式与跟随选择、转引导和重启队列 |
 | [A24 委派回执](review-runtime.md#L24) | 运行 | 部分已测 | A42、A18 | 父轮切换、观察确认、合并与处置 |
 | [A56 文档附件](review-runtime.md#L41) | 适配 | [部分已测](a56-batch1.md) | A52 | 上传文件、正文提取与适配器实际可读性 |
-| [A49 上下文压缩](review-runtime.md#L34) | 运行 | 有基础 | A46、A50 | 压缩摘要只消费一次 |
-| [A51 额度恢复](review-runtime.md#L36) | 运行 | 有基础 | A45 | 额度恢复只启动合格队列项 |
+| [A49 上下文压缩](review-runtime.md#L34) | 运行 | [部分已测](a49-batch1.md) | A46、A50 | 压缩摘要只消费一次 |
+| [A51 额度恢复](review-runtime.md#L36) | 运行 | [部分已测](a51-batch1.md) | A45 | 额度恢复只启动合格队列项 |
 
 ## 2 · 22 项
 

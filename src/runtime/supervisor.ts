@@ -72,6 +72,26 @@ export function retryDelayMs(failureCount: number, random: number): number {
   return Math.round(ceiling / 2 + (ceiling / 2) * random);
 }
 
+const PEER_RELAY_ERROR_CODES: ReadonlySet<string> = new Set([
+  "peer_link_revoked",
+  "peer_relay_error",
+  "peer_unreachable",
+  "peer_disconnected",
+]);
+
+function isPeerRelayErrorCode(code: string | null | undefined): boolean {
+  if (code === null || code === undefined) return false;
+  return PEER_RELAY_ERROR_CODES.has(code.toLowerCase());
+}
+
+function isPeerLinkMissingError(error: RpcError): boolean {
+  const code = error.code.toLowerCase();
+  return (
+    code === "peer_link_revoked" ||
+    (code === "not_found" && error.message.startsWith("Peer link "))
+  );
+}
+
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
@@ -167,6 +187,7 @@ export class EnvironmentSupervisor {
   private retryTimer: number | undefined;
   private sleepResolve: ((reason: "timeout" | "retry" | "stopped") => void) | null = null;
   private connectGeneration = 0;
+  private peerLinksFetchSeq = 0;
   private readonly pendingCommands = new Map<string, PendingCommand>();
 
   constructor(options: EnvironmentSupervisorOptions) {
@@ -190,6 +211,7 @@ export class EnvironmentSupervisor {
         if (count > 0) this.sideThreadSubscriptions.set(threadId, count);
       }
       for (const [key, subscription] of options.initialSubscriptions.peerThreadSubscriptions) {
+        if (this.store.isPeerLinkRevoked(subscription.linkId)) continue;
         this.peerThreadSubscriptions.set(key, {
           linkId: subscription.linkId,
           remoteThreadId: subscription.remoteThreadId,
@@ -361,7 +383,11 @@ export class EnvironmentSupervisor {
         return await this.dispatchOverSocket(socket, requestId, command);
       } catch (error) {
         if (error instanceof CommandRejectedError) {
-          if (error.rpcError !== null && isAuthRpcError(error.rpcError)) {
+          if (
+            error.rpcError !== null &&
+            !isPeerRelayErrorCode(error.rpcError.code) &&
+            isAuthRpcError(error.rpcError)
+          ) {
             this.enterAuthError(error.message);
           }
           throw error;
@@ -440,25 +466,50 @@ export class EnvironmentSupervisor {
 
   /** Subscribes to a remote thread stream relayed through a peer link. */
   subscribePeerThread(linkId: PeerLinkId, remoteThreadId: ThreadId, afterSeq?: number): void {
+    if (this.stopped || linkId.trim() === "" || remoteThreadId.trim() === "") return;
+    if (this.store.isPeerLinkRevoked(linkId)) return;
     this.peerThreadSubscriptions.set(peerThreadKey(linkId, remoteThreadId), {
       linkId,
       remoteThreadId,
     });
     const socket = this.socket;
+    const socketGeneration = this.connectGeneration;
     if (socket === null || !socket.isOpen) return;
     const seq = afterSeq ?? this.store.getPeerThreadSeq(linkId, remoteThreadId);
     void socket
       .subscribePeerThread(linkId, remoteThreadId, seq > 0 ? seq : undefined)
       .catch((error) => {
-        if (!this.stopped) this.store.lastError.set(messageOf(error));
+        if (this.isSocketCurrent(socket, socketGeneration)) {
+          this.store.lastError.set(messageOf(error));
+        }
       });
   }
 
   unsubscribePeerThread(linkId: PeerLinkId, remoteThreadId: ThreadId): void {
     this.peerThreadSubscriptions.delete(peerThreadKey(linkId, remoteThreadId));
+    if (this.stopped) return;
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     void socket.unsubscribePeerThread(linkId, remoteThreadId).catch(() => undefined);
+  }
+
+  /** Cancels all remote thread subscriptions belonging to one peer link. */
+  unsubscribePeerLink(linkId: PeerLinkId): number {
+    const removed: PeerThreadSubscription[] = [];
+    for (const [key, subscription] of [...this.peerThreadSubscriptions.entries()]) {
+      if (subscription.linkId !== linkId) continue;
+      this.peerThreadSubscriptions.delete(key);
+      removed.push(subscription);
+    }
+    if (!this.stopped && this.socket !== null && this.socket.isOpen) {
+      const socket = this.socket;
+      for (const subscription of removed) {
+        void socket
+          .unsubscribePeerThread(subscription.linkId, subscription.remoteThreadId)
+          .catch(() => undefined);
+      }
+    }
+    return removed.length;
   }
 
   /**
@@ -871,7 +922,11 @@ export class EnvironmentSupervisor {
         await socket.subscribeThread(sideThreadId, sideSeq > 0 ? sideSeq : undefined);
       }
 
-      for (const subscription of this.peerThreadSubscriptions.values()) {
+      for (const [key, subscription] of [...this.peerThreadSubscriptions.entries()]) {
+        if (this.store.isPeerLinkRevoked(subscription.linkId)) {
+          this.peerThreadSubscriptions.delete(key);
+          continue;
+        }
         if (!this.isSocketCurrent(socket, socketGeneration)) return;
         const seq = this.store.getPeerThreadSeq(
           subscription.linkId,
@@ -912,7 +967,9 @@ export class EnvironmentSupervisor {
         if (isCurrent()) this.store.applyTerminalExit(terminalId, exitCode);
       },
       onPeerThreadEvent: (linkId, remoteThreadId, message) => {
-        if (isCurrent()) this.store.applyPeerThreadMessage(linkId, remoteThreadId, message);
+        if (isCurrent() && this.peerThreadSubscriptions.has(peerThreadKey(linkId, remoteThreadId))) {
+          this.store.applyPeerThreadMessage(linkId, remoteThreadId, message);
+        }
       },
       onPong: (ts) => {
         if (isCurrent()) this.handlePong(socketGeneration, ts);
@@ -1036,22 +1093,51 @@ export class EnvironmentSupervisor {
   }
 
   private handleServerError(error: RpcError, requestId?: string): void {
+    const isPeerRelayError = isPeerRelayErrorCode(error.code);
+    const shouldRefreshLinks = isPeerLinkMissingError(error);
     if (requestId !== undefined) {
       const pending = this.pendingCommands.get(requestId);
       if (pending !== undefined) {
         this.pendingCommands.delete(requestId);
         clearTimeout(pending.timer);
-        if (!this.stopped && isAuthRpcError(error)) this.enterAuthError(error.message);
+        if (!this.stopped && !isPeerRelayError && isAuthRpcError(error)) {
+          this.enterAuthError(error.message);
+        } else if (!this.stopped && shouldRefreshLinks) {
+          void this.refreshPeerLinks(this.connectGeneration);
+        }
         pending.reject(new CommandRejectedError(error));
         return;
       }
     }
     if (this.stopped) return;
+    if (isPeerRelayError) {
+      // Peer relay failures (including remote 401/revoked messages) must not
+      // tear down the local host's valid authenticated session.
+      const details = error.details;
+      if (typeof details === "object" && details !== null &&
+          "linkId" in details && "remoteThreadId" in details &&
+          typeof details.linkId === "string" && typeof details.remoteThreadId === "string") {
+        const { linkId, remoteThreadId } = details;
+        if (!this.peerThreadSubscriptions.has(peerThreadKey(linkId, remoteThreadId))) return;
+        if ("remoteCode" in details && details.remoteCode === "thread_not_found") {
+          this.unsubscribePeerThread(linkId, remoteThreadId);
+          this.store.clearPeerThreadCache(linkId, remoteThreadId);
+        }
+      }
+      this.store.lastError.set(error.message);
+      if (shouldRefreshLinks) {
+        void this.refreshPeerLinks(this.connectGeneration);
+      }
+      return;
+    }
     if (isAuthRpcError(error)) {
       this.enterAuthError(error.message);
       return;
     }
     this.store.lastError.set(error.message);
+    if (shouldRefreshLinks) {
+      void this.refreshPeerLinks(this.connectGeneration);
+    }
   }
 
   private rejectPendingCommands(error: Error): void {
@@ -1110,16 +1196,7 @@ export class EnvironmentSupervisor {
         return;
       }
       this.store.setProviders(providers);
-      const peerLinks = await fetchPeerLinks(this.baseUrl, this.token);
-      if (
-        this.stopped ||
-        this.authFailed ||
-        this.protocolBlockedError !== null ||
-        generation !== this.connectGeneration
-      ) {
-        return;
-      }
-      this.store.setPeerLinks(peerLinks);
+      await this.refreshPeerLinks(generation);
     } catch (error) {
       if (
         this.stopped ||
@@ -1144,6 +1221,49 @@ export class EnvironmentSupervisor {
         return;
       }
       // Metadata refresh is best-effort; the live stream stays open.
+    }
+  }
+
+  private async refreshPeerLinks(generation: number): Promise<void> {
+    if (
+      this.stopped ||
+      this.authFailed ||
+      this.protocolBlockedError !== null ||
+      generation !== this.connectGeneration
+    ) {
+      return;
+    }
+    const fetchSeq = ++this.peerLinksFetchSeq;
+    const startEpoch = this.store.getPeerLinksEpoch();
+    try {
+      const peerLinks = await fetchPeerLinks(this.baseUrl, this.token);
+      if (
+        this.stopped ||
+        this.authFailed ||
+        this.protocolBlockedError !== null ||
+        generation !== this.connectGeneration ||
+        fetchSeq !== this.peerLinksFetchSeq ||
+        this.store.getPeerLinksEpoch() !== startEpoch
+      ) {
+        return;
+      }
+      const removedLinkIds = this.store.setPeerLinks(peerLinks);
+      for (const linkId of removedLinkIds) {
+        this.unsubscribePeerLink(linkId);
+      }
+    } catch (error) {
+      if (
+        this.stopped ||
+        this.authFailed ||
+        this.protocolBlockedError !== null ||
+        generation !== this.connectGeneration
+      ) {
+        return;
+      }
+      if (isAuthHttpError(error)) {
+        this.enterAuthError(messageOf(error));
+      }
+      // Peer link refresh is best-effort; the live stream stays open.
     }
   }
 

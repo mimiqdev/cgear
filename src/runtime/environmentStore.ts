@@ -27,7 +27,15 @@ export type ConnectionState =
   | "auth_error";
 
 export function peerThreadKey(linkId: PeerLinkId, remoteThreadId: ThreadId): string {
-  return `${linkId}:${remoteThreadId}`;
+  return `${encodeURIComponent(linkId)}:${encodeURIComponent(remoteThreadId)}`;
+}
+
+function peerLinkKeyPrefix(linkId: PeerLinkId): string {
+  return `${encodeURIComponent(linkId)}:`;
+}
+
+function isPeerLinkActive(link: PeerLinkRecord): boolean {
+  return link.revokedAt === undefined || link.revokedAt === null;
 }
 
 export interface TerminalBuffer {
@@ -124,6 +132,8 @@ export class EnvironmentStore {
   private hasShellSnapshot = false;
   private readonly threadSnapshotIds = new Set<ThreadId>();
   private readonly peerThreadSnapshotKeys = new Set<string>();
+  private readonly revokedPeerLinkIds = new Set<PeerLinkId>();
+  private peerLinksEpoch = 0;
   private readonly removedThreadShellSeq = new Map<ThreadId, number>();
   private readonly reconciledThreadShells = new Map<ThreadId, ThreadShell>();
 
@@ -470,6 +480,8 @@ export class EnvironmentStore {
     remoteThreadId: ThreadId,
     msg: ThreadStreamMessage,
   ): void {
+    if (linkId.trim() === "" || remoteThreadId.trim() === "") return;
+    if (this.isPeerLinkRevoked(linkId)) return;
     const inferred = inferThreadId(msg);
     if (inferred !== null && inferred !== remoteThreadId) return;
     const key = peerThreadKey(linkId, remoteThreadId);
@@ -638,15 +650,69 @@ export class EnvironmentStore {
 
   // --- peer links and remote thread cache ---------------------------------
 
-  setPeerLinks(links: readonly PeerLinkRecord[]): void {
-    this.peerLinks.set([...links]);
+  getPeerLinksEpoch(): number {
+    return this.peerLinksEpoch;
+  }
+
+  isPeerLinkRevoked(linkId: PeerLinkId): boolean {
+    if (this.revokedPeerLinkIds.has(linkId)) return true;
+    const link = this.getPeerLink(linkId);
+    return link !== null && !isPeerLinkActive(link);
+  }
+
+  /**
+   * Replaces the peer link list, invalidating remote thread caches for any
+   * previously known active link that was removed or marked revoked.
+   * Returns the removed/revoked link IDs so callers can cancel relay streams.
+   */
+  setPeerLinks(links: readonly PeerLinkRecord[]): PeerLinkId[] {
+    const previous = this.peerLinks();
+    const nextIds = new Set<PeerLinkId>();
+    const invalidated = new Set<PeerLinkId>();
+    const activeLinks: PeerLinkRecord[] = [];
+
+    for (const link of links) {
+      nextIds.add(link.id);
+      if (isPeerLinkActive(link)) {
+        this.revokedPeerLinkIds.delete(link.id);
+        activeLinks.push(link);
+      } else {
+        this.revokedPeerLinkIds.add(link.id);
+        invalidated.add(link.id);
+      }
+    }
+
+    for (const prev of previous) {
+      if (isPeerLinkActive(prev) && !nextIds.has(prev.id)) {
+        this.revokedPeerLinkIds.add(prev.id);
+        invalidated.add(prev.id);
+      }
+    }
+
+    this.peerLinksEpoch += 1;
+    this.peerLinks.set(activeLinks);
+    const removedIds = [...invalidated];
+    for (const linkId of removedIds) {
+      this.clearPeerThreadCache(linkId);
+    }
+    return removedIds;
   }
 
   upsertPeerLink(record: PeerLinkRecord): void {
+    this.peerLinksEpoch += 1;
+    if (!isPeerLinkActive(record)) {
+      this.revokedPeerLinkIds.add(record.id);
+      this.peerLinks.update((links) => links.filter((link) => link.id !== record.id));
+      this.clearPeerThreadCache(record.id);
+      return;
+    }
+    this.revokedPeerLinkIds.delete(record.id);
     this.peerLinks.update((links) => upsertById(links, record, (link) => link.id));
   }
 
   removePeerLink(linkId: PeerLinkId): void {
+    this.peerLinksEpoch += 1;
+    this.revokedPeerLinkIds.add(linkId);
     this.peerLinks.update((links) => links.filter((link) => link.id !== linkId));
     this.clearPeerThreadCache(linkId);
   }
@@ -678,7 +744,7 @@ export class EnvironmentStore {
       return;
     }
     if (linkId !== undefined) {
-      const prefix = `${linkId}:`;
+      const prefix = peerLinkKeyPrefix(linkId);
       for (const key of [...this.peerThreadSeqMap.keys()]) {
         if (key.startsWith(prefix)) this.peerThreadSeqMap.delete(key);
       }
@@ -818,6 +884,8 @@ export class EnvironmentStore {
     this.threadSnapshotIds.clear();
     this.peerThreadSeqMap.clear();
     this.peerThreadSnapshotKeys.clear();
+    this.revokedPeerLinkIds.clear();
+    this.peerLinksEpoch += 1;
     this.removedThreadShellSeq.clear();
     this.reconciledThreadShells.clear();
   }
