@@ -376,6 +376,9 @@ export function ImagePreviewDialog(props: ImagePreviewDialogProps) {
                   minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
                   maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
                   zoomScale={zoom()}
+                  onScroll={({ zoomScale }) => {
+                    if (props.open && Number.isFinite(zoomScale)) zoom.set(clampPreviewZoom(zoomScale));
+                  }}
                   zoomable
                   centerContent
                   style={{ width: viewportSize().width, height: viewportSize().height }}

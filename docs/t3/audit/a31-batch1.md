@@ -112,3 +112,7 @@
 对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/web/src/components/chat/ExpandedImageDialog.tsx` 150–160 行。NSH 0.10.1 的 ButtonProps 继承 ComponentHostProps 的 ref。Web 宿主 `~/.nsh/runtime/web/nsh.js` 9762 行会自行恢复仍连接的打开元素。此前关于 Web 无法恢复焦点的结论有误。Chromium focusin 记录显示关闭后缩略图先得到焦点，随即被应用的 composerInput.focus() 覆盖。
 
 移除强制聚焦及空回调。浏览器驱动用键盘从上传失败图片的缩略图打开预览，缩放、重置、Escape 后断言 document.activeElement 严格等于打开按钮。隔离 drive.mjs --composer 25 项通过。nsh check、composerImagePreview 2 项和 composerQueue 8 项通过。无头点击不会模拟浏览器键盘聚焦，原生窗口的焦点恢复仍待实测。
+
+## 2026-12-24 Ctrl+滚轮缩放
+
+对照 T3 Code `739704f1` 的 `apps/web/src/components/chat/ZoomableImage.tsx` 172–187 行。通过 NSH Scroll 的 onScroll.zoomScale 跟踪手势。使用 0.10.1 和独立安装的 0.11.0（02c8f4f）分别打包并运行 drive.mjs --composer。两次均通过 image-wheel，Ctrl+滚轮放大至 125%，点击复位后百分比回到 100% 且复位按钮禁用。物理设备捏合待验。

@@ -86,7 +86,8 @@
 
 **DELAY · NSH 0.10.1 b799cb0 · T3 739704f1**
 
-- A31 对照 ExpandedImageDialog.tsx、ImageAnnotationOverlay.tsx。Ctrl+滚轮缩放时 Web 宿主处理手势，Scroll 无缩放变更回调，百分比只能跟随按钮操作。见 src/.nsh/types/nsh/types.d.ts、base.d.ts 与 ~/.nsh/runtime/web/nsh.js。建议框架提供缩放回调，再测手势与复位后的百分比。
+**A31 Web 手势缩放 DELAY 已解除（2026-12-24）**　对照 T3 `739704f1` 的 ZoomableImage.tsx。此前只检查独立缩放回调，遗漏了 Scroll 的 onScroll.zoomScale。0.10.1 和 0.11.0 的 Chromium 均通过 Ctrl+滚轮、百分比与复位按钮联测。物理触摸板捏合待验。
+
 - A31 无头测试调用 OffscreenCanvas.convertToBlob 报 ERR_FEATURE_UNAVAILABLE_ON_PLATFORM，test.d.ts 的剪贴板查询不返回图片字节。建议补齐测试宿主导出和图片读取后复测标注像素与复制内容。应用层标注仍待实现。
 - A38 对照 HtmlRenderDialog.tsx、BrowserDocumentFrame.tsx。将带样式和脚本的 HTML 围栏切到预览只显示清洗后的静态内容。当前 nsh.json 未启用 WebView，跨平台宿主缺少可验证的独立来源沙箱。建议框架提供隔离文档、禁用脚本和限制网络与本地资源的策略，再跨端验证样式、资源隔离及焦点。Mermaid 渲染单独待开发。
 

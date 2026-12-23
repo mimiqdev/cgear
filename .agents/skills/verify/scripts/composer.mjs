@@ -226,6 +226,19 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     await zoom.filter({ hasText: "150%" }).waitFor();
     await page.getByTestId("image-preview-zoom-reset").click();
     await zoom.filter({ hasText: "100%" }).waitFor();
+    const viewport = await page.getByTestId("image-preview-scroll").boundingBox();
+    await page.mouse.move(viewport.x + viewport.width / 2, viewport.y + viewport.height / 2);
+    await page.keyboard.down("Control");
+    try {
+      await page.mouse.wheel(0, -100);
+    } finally {
+      await page.keyboard.up("Control");
+    }
+    await zoom.filter({ hasText: "125%" }).waitFor({ timeout: 3000 });
+    await page.getByTestId("image-preview-zoom-reset").click();
+    await zoom.filter({ hasText: "100%" }).waitFor();
+    record("image-wheel", await page.getByTestId("image-preview-zoom-reset").isDisabled(),
+      "Ctrl+wheel updates the percentage and reset restores 100%");
     await page.keyboard.press("Escape");
     await page.waitForFunction(el => document.activeElement === el, await opener.elementHandle());
     record("image-preview", await input.inputValue() === draft && dispatches === 0 && sentMessages === 0,
