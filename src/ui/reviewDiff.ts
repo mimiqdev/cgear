@@ -45,6 +45,16 @@ export interface ReviewAnnotationContext {
   readonly repositoryRelativePath: string | null;
 }
 
+export interface ReviewAnnotationLine {
+  readonly kind: ReviewLineKind;
+  readonly lineText: string;
+  readonly lineNumber: number;
+  readonly oldLineNumber: number | null;
+  readonly newLineNumber: number | null;
+  readonly contextBefore: readonly string[];
+  readonly contextAfter: readonly string[];
+}
+
 export interface ReviewAnnotation {
   readonly id: string;
   readonly contextKey: string;
@@ -62,6 +72,9 @@ export interface ReviewAnnotation {
   readonly contextBefore: readonly string[];
   readonly contextAfter: readonly string[];
   readonly comment: string;
+  readonly startLineNumber: number;
+  readonly rangeLabel: string;
+  readonly lines: readonly ReviewAnnotationLine[];
 }
 
 export interface ResolvedReviewAnnotation {
@@ -71,6 +84,10 @@ export interface ResolvedReviewAnnotation {
   readonly anchorKey: string | null;
   readonly lineNumber: number;
   readonly statusLabel: string | null;
+  readonly startLineNumber: number;
+  readonly rangeLabel: string;
+  readonly lines: readonly ReviewAnnotationLine[];
+  readonly anchorKeys: readonly string[];
 }
 
 interface HunkState {
@@ -585,42 +602,172 @@ function reviewLineFromTarget(line: ReviewDiffLine): ReviewDiffLine {
   };
 }
 
-export function createReviewAnnotation(input: {
-  readonly id: string;
-  readonly context: ReviewAnnotationContext;
-  readonly line: ReviewDiffLine;
-  readonly comment: string;
-}): ReviewAnnotation | null {
-  const line = input.line;
-  const comment = input.comment.trim();
+function reviewLineNumberOnSide(
+  line: ReviewDiffLine,
+  side: ReviewAnchorSide,
+): number | null {
+  return side === "old" ? line.oldLineNumber : line.newLineNumber;
+}
+
+function isLineSelectableOnSide(
+  line: ReviewDiffLine,
+  side: ReviewAnchorSide,
+): boolean {
   if (
-    comment === "" ||
     !line.annotatable ||
-    line.filePath === null ||
-    line.side === null ||
-    line.lineNumber === null ||
+    (line.kind !== "add" && line.kind !== "del" && line.kind !== "context")
+  ) {
+    return false;
+  }
+  if (side === "old" ? line.kind === "add" : line.kind === "del") return false;
+  return reviewLineNumberOnSide(line, side) !== null;
+}
+
+function annotationLineFromDiffLine(
+  line: ReviewDiffLine,
+  side: ReviewAnchorSide,
+): ReviewAnnotationLine | null {
+  const lineNumber = reviewLineNumberOnSide(line, side);
+  if (
+    lineNumber === null ||
+    !line.annotatable ||
     (line.kind !== "add" && line.kind !== "del" && line.kind !== "context")
   ) {
     return null;
   }
-  const copied = reviewLineFromTarget(line);
+  return {
+    kind: line.kind as ReviewLineKind,
+    lineText: line.lineText,
+    lineNumber,
+    oldLineNumber: line.oldLineNumber,
+    newLineNumber: line.newLineNumber,
+    contextBefore: [...line.contextBefore],
+    contextAfter: [...line.contextAfter],
+  };
+}
+
+/**
+ * Returns the contiguous same-file, same-side selection between two diff rows.
+ * Context rows stay selectable on either side; opposite-side rows are skipped.
+ */
+export function selectReviewLineRange(
+  lines: readonly ReviewDiffLine[],
+  anchor: ReviewDiffLine,
+  target: ReviewDiffLine,
+): ReviewDiffLine[] | null {
+  if (
+    !anchor.annotatable ||
+    !target.annotatable ||
+    anchor.annotationKey === null ||
+    target.annotationKey === null ||
+    anchor.filePath === null ||
+    target.filePath === null ||
+    anchor.repositoryKey !== target.repositoryKey ||
+    anchor.filePath !== target.filePath ||
+    anchor.side === null ||
+    target.side === null ||
+    anchor.side !== target.side
+  ) {
+    return null;
+  }
+  const side = anchor.side;
+  const selectable = lines.filter(
+    (line) =>
+      line.repositoryKey === anchor.repositoryKey &&
+      line.filePath === anchor.filePath &&
+      isLineSelectableOnSide(line, side),
+  );
+  const anchorIndex = selectable.findIndex(
+    (line) => line.annotationKey === anchor.annotationKey,
+  );
+  const targetIndex = selectable.findIndex(
+    (line) => line.annotationKey === target.annotationKey,
+  );
+  if (anchorIndex < 0 || targetIndex < 0) return null;
+  const start = Math.min(anchorIndex, targetIndex);
+  const end = Math.max(anchorIndex, targetIndex);
+  return selectable.slice(start, end + 1);
+}
+
+export function reviewAnnotationRangeLabel(
+  lines: readonly Pick<ReviewAnnotationLine, "kind" | "lineNumber">[],
+): string {
+  const first = lines[0];
+  const last = lines[lines.length - 1];
+  if (first === undefined || last === undefined) return "";
+  const sameKind = lines.every((line) => line.kind === first.kind);
+  const marker =
+    sameKind && first.kind === "add" ? "+" : sameKind && first.kind === "del" ? "-" : "";
+  if (first.lineNumber === last.lineNumber) {
+    return `${marker}${first.lineNumber}`;
+  }
+  return `${marker}${first.lineNumber} to ${marker}${last.lineNumber}`;
+}
+
+export function createReviewAnnotation(input: {
+  readonly id: string;
+  readonly context: ReviewAnnotationContext;
+  readonly line: ReviewDiffLine;
+  readonly selection?: readonly ReviewDiffLine[];
+  readonly comment: string;
+  readonly allowEmptyComment?: boolean;
+}): ReviewAnnotation | null {
+  const anchor = input.line;
+  const comment = input.comment.trim();
+  if (
+    (comment === "" && input.allowEmptyComment !== true) ||
+    !anchor.annotatable ||
+    anchor.filePath === null ||
+    anchor.side === null ||
+    anchor.lineNumber === null ||
+    (anchor.kind !== "add" && anchor.kind !== "del" && anchor.kind !== "context")
+  ) {
+    return null;
+  }
+  const side = anchor.side;
+  const selection = input.selection ?? [anchor];
+  if (selection.length === 0) return null;
+  const copiedSelection: ReviewDiffLine[] = [];
+  const annotationLines: ReviewAnnotationLine[] = [];
+  for (const candidate of selection) {
+    if (
+      !candidate.annotatable ||
+      candidate.repositoryKey !== anchor.repositoryKey ||
+      candidate.filePath !== anchor.filePath ||
+      candidate.filePath === null ||
+      !isLineSelectableOnSide(candidate, side)
+    ) {
+      return null;
+    }
+    const annotationLine = annotationLineFromDiffLine(candidate, side);
+    if (annotationLine === null) return null;
+    copiedSelection.push(reviewLineFromTarget(candidate));
+    annotationLines.push(annotationLine);
+  }
+  const lastIndex = copiedSelection.length - 1;
+  const lastLine = copiedSelection[lastIndex]!;
+  if (lastLine.annotationKey !== anchor.annotationKey) return null;
+  const lastAnnotationLine = annotationLines[lastIndex]!;
   return {
     id: input.id,
     contextKey: input.context.key,
     contextLabel: input.context.label,
     context: input.context,
-    repositoryKey: copied.repositoryKey,
-    repositoryName: copied.repositoryName,
-    repositoryRelativePath: copied.repositoryRelativePath,
-    filePath: copied.filePath!,
-    previousPath: copied.previousPath,
-    side: copied.side!,
-    lineNumber: copied.lineNumber!,
-    lineKind: copied.kind as ReviewLineKind,
-    lineText: copied.lineText,
-    contextBefore: copied.contextBefore,
-    contextAfter: copied.contextAfter,
+    repositoryKey: lastLine.repositoryKey,
+    repositoryName: lastLine.repositoryName,
+    repositoryRelativePath: lastLine.repositoryRelativePath,
+    filePath: lastLine.filePath!,
+    previousPath: lastLine.previousPath,
+    side,
+    lineNumber: lastAnnotationLine.lineNumber,
+    lineKind: lastAnnotationLine.kind,
+    lineText: lastAnnotationLine.lineText,
+    contextBefore: [...lastLine.contextBefore],
+    contextAfter: [...lastLine.contextAfter],
     comment,
+    startLineNumber: annotationLines[0]!.lineNumber,
+    rangeLabel: reviewAnnotationRangeLabel(annotationLines),
+    lines: annotationLines,
   };
 }
 
@@ -631,64 +778,145 @@ function sameContextLines(
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
+function effectiveAnnotationLines(
+  annotation: ReviewAnnotation,
+): readonly ReviewAnnotationLine[] {
+  const existing = annotation.lines;
+  if (Array.isArray(existing) && existing.length > 1) return existing;
+  return [
+    {
+      kind: annotation.lineKind,
+      lineText: annotation.lineText,
+      lineNumber: annotation.lineNumber,
+      oldLineNumber: null,
+      newLineNumber: null,
+      contextBefore: annotation.contextBefore,
+      contextAfter: annotation.contextAfter,
+    },
+  ];
+}
+
+function resolvedSnapshot(
+  line: ReviewDiffLine,
+  side: ReviewAnchorSide,
+): ReviewAnnotationLine {
+  const lineNumber = reviewLineNumberOnSide(line, side) ?? 0;
+  return {
+    kind: line.kind as ReviewLineKind,
+    lineText: line.lineText,
+    lineNumber,
+    oldLineNumber: line.oldLineNumber,
+    newLineNumber: line.newLineNumber,
+    contextBefore: [...line.contextBefore],
+    contextAfter: [...line.contextAfter],
+  };
+}
+
 function resolveOne(
   annotation: ReviewAnnotation,
   lines: readonly ReviewDiffLine[],
 ): ResolvedReviewAnnotation {
+  const side = annotation.side;
+  const snapshots = effectiveAnnotationLines(annotation);
   const candidates = lines.filter(
     (line) =>
-      line.annotatable &&
       line.repositoryKey === annotation.repositoryKey &&
-      line.filePath === annotation.filePath,
+      line.filePath === annotation.filePath &&
+      isLineSelectableOnSide(line, side),
   );
-  const matchingText = candidates.filter(
-    (line) =>
-      line.side === annotation.side &&
-      line.kind === annotation.lineKind &&
-      line.lineText === annotation.lineText,
-  );
-  let relocated: ReviewDiffLine | null = null;
-  if (matchingText.length === 1) {
-    relocated = matchingText[0]!;
-  } else if (matchingText.length > 1) {
-    const withContext = matchingText.filter(
-      (line) =>
-        sameContextLines(line.contextBefore, annotation.contextBefore) &&
-        sameContextLines(line.contextAfter, annotation.contextAfter),
-    );
-    if (withContext.length === 1) relocated = withContext[0]!;
-  }
-  if (relocated !== null) {
-    const exactAnchor =
-      relocated.side === annotation.side &&
-      relocated.lineNumber === annotation.lineNumber &&
-      relocated.kind === annotation.lineKind;
-    if (exactAnchor) {
-      return {
-        annotation,
-        status: "exact",
-        line: relocated,
-        anchorKey: relocated.annotationKey,
-        lineNumber: annotation.lineNumber,
-        statusLabel: null,
-      };
+  const matchesAt = (start: number, requireLineNumbers: boolean) => {
+    if (start < 0 || start + snapshots.length > candidates.length) return false;
+    return snapshots.every((snapshot, offset) => {
+      const candidate = candidates[start + offset]!;
+      if (
+        candidate.kind !== snapshot.kind ||
+        candidate.lineText !== snapshot.lineText
+      ) {
+        return false;
+      }
+      return (
+        !requireLineNumbers ||
+        reviewLineNumberOnSide(candidate, side) === snapshot.lineNumber
+      );
+    });
+  };
+  let exactStart = -1;
+  for (let start = 0; start + snapshots.length <= candidates.length; start += 1) {
+    if (matchesAt(start, true)) {
+      exactStart = start;
+      break;
     }
+  }
+  const matchingStarts: number[] = [];
+  if (exactStart < 0) {
+    for (let start = 0; start + snapshots.length <= candidates.length; start += 1) {
+      if (matchesAt(start, false)) matchingStarts.push(start);
+    }
+  }
+  let chosenStart = exactStart;
+  if (chosenStart < 0 && matchingStarts.length === 1) {
+    chosenStart = matchingStarts[0]!;
+  } else if (chosenStart < 0 && matchingStarts.length > 1) {
+    const firstSnapshot = snapshots[0]!;
+    const lastSnapshot = snapshots[snapshots.length - 1]!;
+    const withContext = matchingStarts.filter((start) => {
+      const first = candidates[start]!;
+      const last = candidates[start + snapshots.length - 1]!;
+      return (
+        sameContextLines(first.contextBefore, firstSnapshot.contextBefore) &&
+        sameContextLines(last.contextAfter, lastSnapshot.contextAfter)
+      );
+    });
+    if (withContext.length === 1) chosenStart = withContext[0]!;
+  }
+  if (chosenStart >= 0) {
+    const resolved = candidates.slice(
+      chosenStart,
+      chosenStart + snapshots.length,
+    );
+    const resolvedLines = resolved.map((line) => resolvedSnapshot(line, side));
+    const endLine = resolved[resolved.length - 1]!;
+    const endSnapshot = resolvedLines[resolvedLines.length - 1]!;
+    const startSnapshot = resolvedLines[0]!;
+    const rangeLabel = reviewAnnotationRangeLabel(resolvedLines);
+    const exact = exactStart >= 0;
+    const statusLabel = exact
+      ? null
+      : snapshots.length === 1
+        ? `Moved to L${endSnapshot.lineNumber}`
+        : startSnapshot.lineNumber === endSnapshot.lineNumber
+          ? `Moved to L${endSnapshot.lineNumber}`
+          : `Moved to L${startSnapshot.lineNumber}-L${endSnapshot.lineNumber}`;
     return {
       annotation,
-      status: "moved",
-      line: relocated,
-      anchorKey: relocated.annotationKey,
-      lineNumber: relocated.lineNumber ?? annotation.lineNumber,
-      statusLabel: `Moved to L${relocated.lineNumber ?? annotation.lineNumber}`,
+      status: exact ? "exact" : "moved",
+      line: endLine,
+      anchorKey: endLine.annotationKey,
+      lineNumber: endSnapshot.lineNumber,
+      statusLabel,
+      startLineNumber: startSnapshot.lineNumber,
+      rangeLabel,
+      lines: resolvedLines,
+      anchorKeys: resolved
+        .map((line) => line.annotationKey)
+        .filter((key): key is string => key !== null),
     };
   }
+  const rangeLabel = reviewAnnotationRangeLabel(snapshots);
   return {
     annotation,
     status: "unresolved",
     line: null,
     anchorKey: null,
-    lineNumber: annotation.lineNumber,
-    statusLabel: "Line not found in current diff",
+    lineNumber: snapshots[snapshots.length - 1]!.lineNumber,
+    statusLabel:
+      snapshots.length === 1
+        ? "Line not found in current diff"
+        : "Lines not found in current diff",
+    startLineNumber: snapshots[0]!.lineNumber,
+    rangeLabel,
+    lines: snapshots,
+    anchorKeys: [],
   };
 }
 
@@ -703,11 +931,18 @@ export function resolveReviewAnnotations(
 export function reviewLocationLabel(input: {
   readonly filePath: string;
   readonly lineNumber: number | null;
+  readonly endLineNumber?: number | null;
   readonly repositoryName?: string | null;
   readonly repositoryRelativePath?: string | null;
 }): string {
-  const file =
-    input.lineNumber === null ? input.filePath : `${input.filePath}:${input.lineNumber}`;
+  const endLineNumber = input.endLineNumber ?? input.lineNumber;
+  const range =
+    input.lineNumber === null
+      ? null
+      : endLineNumber !== null && endLineNumber !== input.lineNumber
+        ? `${input.lineNumber}-${endLineNumber}`
+        : `${input.lineNumber}`;
+  const file = range === null ? input.filePath : `${input.filePath}:${range}`;
   const repositoryName = input.repositoryName?.trim() ?? "";
   if (repositoryName === "") return file;
   const relativePath = input.repositoryRelativePath?.trim() ?? "";
@@ -729,6 +964,10 @@ function reviewKindLabel(kind: ReviewLineKind): string {
   return kind === "add" ? "added" : kind === "del" ? "deleted" : "context";
 }
 
+function reviewLineMarker(kind: ReviewLineKind): string {
+  return kind === "add" ? "+" : kind === "del" ? "-" : " ";
+}
+
 /** Formats active-context annotations with their context, real path and side. */
 export function formatReviewMessage(
   resolved: readonly ResolvedReviewAnnotation[],
@@ -739,19 +978,33 @@ export function formatReviewMessage(
     const annotation = entry.annotation;
     const location = reviewLocationLabel({
       filePath: annotation.filePath,
-      lineNumber: entry.lineNumber,
+      lineNumber: entry.startLineNumber,
+      endLineNumber: entry.lineNumber,
       repositoryName: annotation.repositoryName,
       repositoryRelativePath: annotation.repositoryRelativePath,
     });
-    const fence = markdownFence(annotation.lineText);
-    const snippet = annotation.lineText === "" ? " " : annotation.lineText;
+    const isRange = entry.lines.length > 1;
+    const fenceContents = isRange
+      ? entry.lines
+          .map((line) => `${reviewLineMarker(line.kind)}${line.lineText}`)
+          .join("\n")
+      : annotation.lineText;
+    const fence = markdownFence(fenceContents);
+    const snippet = fenceContents === "" ? " " : fenceContents;
+    const heading = isRange
+      ? `### \`${location}\` · ${entry.rangeLabel} · ${annotation.side} side`
+      : `### \`${location}\` · ${reviewKindLabel(annotation.lineKind)} · ${annotation.side} side`;
     const parts = [
-      `### \`${location}\` · ${reviewKindLabel(annotation.lineKind)} · ${annotation.side} side`,
-      `${fence}\n${snippet}\n${fence}`,
-      annotation.comment,
+      heading,
+      `${isRange ? `${fence}diff` : fence}\n${snippet}\n${fence}`,
     ];
+    if (annotation.comment !== "") parts.push(annotation.comment);
     if (entry.status === "unresolved") {
-      parts.push("_Line not found in current diff; anchored to the original quoted line._");
+      parts.push(
+        isRange
+          ? "_Lines not found in current diff; anchored to the original quoted lines._"
+          : "_Line not found in current diff; anchored to the original quoted line._",
+      );
     }
     return parts.join("\n\n");
   });

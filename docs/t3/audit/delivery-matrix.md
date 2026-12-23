@@ -90,7 +90,7 @@
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | 待建 | A63 | 多仓绑定、任务目录和清理 |
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
-| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [界面部分已测](a65-ui-batch1.md) | A66 | 提交与基点对比、单行批注及重定位，范围与持久化待补 |
+| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围已测](a65-ui-batch2.md) | A66 | 提交与基点对比、范围批注及重定位，持久化待补 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 分支校验和分步恢复，流式进度待补 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离已测](a68-branch.md) | A61 | PR 活动、评审、CI 更新与重试 |

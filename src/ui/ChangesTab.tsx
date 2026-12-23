@@ -1,4 +1,4 @@
-import type { Accessor } from "nsh";
+import type { Accessor, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
 import type { ViewRef } from "nsh";
 import { Button, Dialog, Input, Select, Switch } from "nsh/base";
@@ -57,6 +57,7 @@ import {
   parseReviewPatchSections,
   resolveReviewAnnotations,
   reviewLocationLabel,
+  selectReviewLineRange,
   type ReviewAnnotation,
   type ReviewAnnotationContext,
   type ReviewDiffLine,
@@ -259,6 +260,7 @@ type SplitDiffRow =
 
 interface ReviewCommentTarget {
   readonly line: ReviewDiffLine;
+  readonly lines: readonly ReviewDiffLine[];
   readonly contextKey: string;
 }
 
@@ -524,6 +526,7 @@ interface ReviewComposerProps {
   onDraftChange: (value: string) => void;
   onCancel: () => void;
   onSubmit: () => void;
+  onQuote: () => void;
 }
 
 function ReviewComposer(props: ReviewComposerProps) {
@@ -532,7 +535,8 @@ function ReviewComposer(props: ReviewComposerProps) {
     if (target === null) return "";
     return reviewLocationLabel({
       filePath: target.line.filePath ?? "",
-      lineNumber: target.line.lineNumber,
+      lineNumber: target.lines[0]?.lineNumber ?? target.line.lineNumber,
+      endLineNumber: target.line.lineNumber,
       repositoryName: target.line.repositoryName,
       repositoryRelativePath: target.line.repositoryRelativePath,
     });
@@ -576,6 +580,13 @@ function ReviewComposer(props: ReviewComposerProps) {
           label="Cancel"
           onPress={props.onCancel}
           testID="vcs-review-comment-cancel"
+        />
+        <UiButton
+          size="xs"
+          variant="ghost"
+          label="Quote"
+          onPress={props.onQuote}
+          testID="vcs-review-comment-quote"
         />
         <UiButton
           size="xs"
@@ -701,6 +712,8 @@ export function ChangesTab(props: ChangesTabProps) {
   let rollbackGeneration = 0;
   let rollbackInFlight = false;
   let commentOriginKey: string | null = null;
+  let rangeAnchorLine: ReviewDiffLine | null = null;
+  let rangeAnchorContextKey: string | null = null;
   let reviewContextInitialized = false;
   let lastReviewContextKey: string | null = null;
   const lineRefs = new Map<string, ViewRef>();
@@ -1080,7 +1093,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const annotationKeys = computed(() => {
     const keys = new Set<string>();
     for (const entry of resolvedActiveAnnotations()) {
-      if (entry.anchorKey !== null) keys.add(entry.anchorKey);
+      for (const key of entry.anchorKeys) keys.add(key);
     }
     return keys;
   });
@@ -1107,6 +1120,8 @@ export function ChangesTab(props: ChangesTabProps) {
     commentTarget.set(null);
     commentDraft.set("");
     commentOriginKey = null;
+    rangeAnchorLine = null;
+    rangeAnchorContextKey = null;
   };
 
   const clearSelectedDiff = () => {
@@ -2423,7 +2438,13 @@ export function ChangesTab(props: ChangesTabProps) {
     return `Add review comment on ${kindLabel} line ${line.lineNumber ?? "?"} in ${location}`;
   };
 
-  const openCommentComposer = (line: ReviewDiffLine) => {
+  const copyReviewLine = (line: ReviewDiffLine): ReviewDiffLine => ({
+    ...line,
+    contextBefore: [...line.contextBefore],
+    contextAfter: [...line.contextAfter],
+  });
+
+  const openCommentComposer = (line: ReviewDiffLine, event?: PressEvent) => {
     const context = activeReviewContext();
     if (
       context === null ||
@@ -2437,20 +2458,43 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     const current = commentTarget();
     if (
+      event?.modifiers.shift === true &&
+      rangeAnchorLine !== null &&
+      rangeAnchorContextKey === context.key
+    ) {
+      const selection = selectReviewLineRange(
+        reviewDiffLines(),
+        rangeAnchorLine,
+        line,
+      );
+      if (selection !== null && selection.length > 0) {
+        const targetLine = selection[selection.length - 1]!;
+        const hadOpenTarget = current !== null && current.contextKey === context.key;
+        commentOriginKey = line.annotationKey;
+        commentTarget.set({
+          contextKey: context.key,
+          line: copyReviewLine(targetLine),
+          lines: selection.map(copyReviewLine),
+        });
+        if (!hadOpenTarget) commentDraft.set("");
+        return;
+      }
+    }
+    rangeAnchorLine = copyReviewLine(line);
+    rangeAnchorContextKey = context.key;
+    if (
       current !== null &&
       current.contextKey === context.key &&
-      current.line.annotationKey === line.annotationKey
+      current.line.annotationKey === line.annotationKey &&
+      current.lines.length === 1
     ) {
       return;
     }
     commentOriginKey = line.annotationKey;
     commentTarget.set({
       contextKey: context.key,
-      line: {
-        ...line,
-        contextBefore: [...line.contextBefore],
-        contextAfter: [...line.contextAfter],
-      },
+      line: copyReviewLine(line),
+      lines: [copyReviewLine(line)],
     });
     commentDraft.set("");
   };
@@ -2461,7 +2505,7 @@ export function ChangesTab(props: ChangesTabProps) {
     focusLineKey(origin);
   };
 
-  const addAnnotation = () => {
+  const addAnnotation = (allowEmpty: boolean) => {
     const target = commentTarget();
     const context = activeReviewContext();
     const comment = commentDraft().trim();
@@ -2469,7 +2513,7 @@ export function ChangesTab(props: ChangesTabProps) {
       target === null ||
       context === null ||
       target.contextKey !== context.key ||
-      comment === ""
+      (!allowEmpty && comment === "")
     ) {
       return;
     }
@@ -2477,7 +2521,9 @@ export function ChangesTab(props: ChangesTabProps) {
       id: crypto.randomUUID(),
       context,
       line: target.line,
+      selection: target.lines,
       comment,
+      allowEmptyComment: allowEmpty,
     });
     if (annotation === null) return;
     const origin = commentOriginKey;
@@ -2584,7 +2630,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const commenting =
       target !== null &&
       line.annotationKey !== null &&
-      target.line.annotationKey === line.annotationKey;
+      target.lines.some((entry) => entry.annotationKey === line.annotationKey);
     const highlighted = annotated || commenting;
     const colorClasses = {
       ...diffLineClassList(line.kind, highlighted),
@@ -2594,9 +2640,10 @@ export function ChangesTab(props: ChangesTabProps) {
 
     if (clickable) {
       return (
-        <Button
+        <View
           ref={(node) => registerLineRef(line.annotationKey, node)}
-          onPress={() => openCommentComposer(line)}
+          role="button"
+          onPress={(event) => openCommentComposer(line, event)}
           accessibilityLabel={reviewLineAccessibilityLabel(line)}
           class="flex-1 min-w-0 min-h-5 flex-row items-start gap-1 px-1.5 active:opacity-80"
           classList={colorClasses}
@@ -2613,7 +2660,7 @@ export function ChangesTab(props: ChangesTabProps) {
           >
             {display}
           </Text>
-        </Button>
+        </View>
       );
     }
 
@@ -3359,10 +3406,20 @@ export function ChangesTab(props: ChangesTabProps) {
                             });
                             const commenting = computed(() => {
                               const target = commentTarget();
+                              const key = line().annotationKey;
                               return (
                                 target !== null &&
-                                line().annotationKey !== null &&
-                                target.line.annotationKey === line().annotationKey
+                                key !== null &&
+                                target.lines.some((entry) => entry.annotationKey === key)
+                              );
+                            });
+                            const composerOpen = computed(() => {
+                              const target = commentTarget();
+                              const key = line().annotationKey;
+                              return (
+                                target !== null &&
+                                key !== null &&
+                                target.line.annotationKey === key
                               );
                             });
                             const highlighted = () => annotated() || commenting();
@@ -3373,11 +3430,12 @@ export function ChangesTab(props: ChangesTabProps) {
                             return (
                               <View class="flex-col">
                                 <If when={clickable()}>
-                                  <Button
+                                  <View
                                     ref={(node) =>
                                       registerLineRef(line().annotationKey, node)
                                     }
-                                    onPress={() => openCommentComposer(line())}
+                                    role="button"
+                                    onPress={(event) => openCommentComposer(line(), event)}
                                     accessibilityLabel={reviewLineAccessibilityLabel(line())}
                                     testID={
                                       line().lineNumber === null
@@ -3401,7 +3459,7 @@ export function ChangesTab(props: ChangesTabProps) {
                                     >
                                       {line().text === "" ? " " : line().text}
                                     </Text>
-                                  </Button>
+                                  </View>
                                 </If>
                                 <If when={!clickable()}>
                                   <View class="px-2" classList={diffLineClassList(line().kind)}>
@@ -3416,13 +3474,14 @@ export function ChangesTab(props: ChangesTabProps) {
                                     </Text>
                                   </View>
                                 </If>
-                                <If when={commenting()}>
+                                <If when={composerOpen()}>
                                   <ReviewComposer
                                     target={commentTarget}
                                     draft={commentDraft}
                                     onDraftChange={(value) => commentDraft.set(value)}
                                     onCancel={cancelComment}
-                                    onSubmit={addAnnotation}
+                                    onSubmit={() => addAnnotation(false)}
+                                    onQuote={() => addAnnotation(true)}
                                   />
                                 </If>
                               </View>
@@ -3521,7 +3580,8 @@ export function ChangesTab(props: ChangesTabProps) {
                                     draft={commentDraft}
                                     onDraftChange={(value) => commentDraft.set(value)}
                                     onCancel={cancelComment}
-                                    onSubmit={addAnnotation}
+                                    onSubmit={() => addAnnotation(false)}
+                                    onQuote={() => addAnnotation(true)}
                                   />
                                 </If>
                               </View>
@@ -3578,7 +3638,7 @@ export function ChangesTab(props: ChangesTabProps) {
             </Text>
             <If when={activeReviewAnnotations().length === 0}>
               <Text class="px-0.5 text-xs text-muted-foreground/70">
-                Click a line in a working tree, branch, commit, or checkpoint diff to add a review comment.
+                Click a line (Shift-click to extend within the same file and side) in a working tree, branch, commit, or checkpoint diff to add a review comment or quote.
               </Text>
             </If>
             <If when={activeReviewAnnotations().length > 0}>
@@ -3594,7 +3654,8 @@ export function ChangesTab(props: ChangesTabProps) {
                         <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
                           {reviewLocationLabel({
                             filePath: entry().annotation.filePath,
-                            lineNumber: entry().lineNumber,
+                            lineNumber: entry().startLineNumber,
+                            endLineNumber: entry().lineNumber,
                             repositoryName: entry().annotation.repositoryName,
                             repositoryRelativePath:
                               entry().annotation.repositoryRelativePath,
@@ -3602,11 +3663,13 @@ export function ChangesTab(props: ChangesTabProps) {
                         </Text>
                         <Text class="shrink-0 text-xs text-muted-foreground/60">
                           {`${entry().annotation.side} · ${
-                            entry().annotation.lineKind === "add"
-                              ? "added"
-                              : entry().annotation.lineKind === "del"
-                                ? "deleted"
-                                : "context"
+                            entry().lines.length > 1
+                              ? entry().rangeLabel
+                              : entry().annotation.lineKind === "add"
+                                ? "added"
+                                : entry().annotation.lineKind === "del"
+                                  ? "deleted"
+                                  : "context"
                           }`}
                         </Text>
                         <UiIconButton
@@ -3615,7 +3678,8 @@ export function ChangesTab(props: ChangesTabProps) {
                           tone="danger"
                           accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
                             filePath: entry().annotation.filePath,
-                            lineNumber: entry().lineNumber,
+                            lineNumber: entry().startLineNumber,
+                            endLineNumber: entry().lineNumber,
                             repositoryName: entry().annotation.repositoryName,
                             repositoryRelativePath:
                               entry().annotation.repositoryRelativePath,
@@ -3632,14 +3696,29 @@ export function ChangesTab(props: ChangesTabProps) {
                           {entry().statusLabel ?? ""}
                         </Text>
                       </If>
-                      <Text class="truncate text-xs font-mono text-muted-foreground">
-                        {entry().annotation.lineText === ""
-                          ? " "
-                          : entry().annotation.lineText}
-                      </Text>
-                      <Text class="text-xs text-foreground select-text">
-                        {entry().annotation.comment}
-                      </Text>
+                      <If when={entry().lines.length > 1}>
+                        <View class="gap-0.5">
+                          <Each of={entry().lines} key="index">
+                            {(line) => (
+                              <Text class="text-xs font-mono text-muted-foreground select-text">
+                                {`${line().kind === "add" ? "+" : line().kind === "del" ? "-" : " "}${line().lineText}`}
+                              </Text>
+                            )}
+                          </Each>
+                        </View>
+                      </If>
+                      <If when={entry().lines.length <= 1}>
+                        <Text class="truncate text-xs font-mono text-muted-foreground">
+                          {entry().annotation.lineText === ""
+                            ? " "
+                            : entry().annotation.lineText}
+                        </Text>
+                      </If>
+                      <If when={entry().annotation.comment !== ""}>
+                        <Text class="text-xs text-foreground select-text">
+                          {entry().annotation.comment}
+                        </Text>
+                      </If>
                     </View>
                   )}
                 </Each>

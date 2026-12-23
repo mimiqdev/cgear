@@ -626,6 +626,64 @@ test("late commit diffs and thread switches cannot leak annotations or overwrite
   }
 });
 
+test("same-side range comments and quotes re-anchor when the diff refreshes", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Branch vs Base");
+    await app.waitFor("id:vcs-base-ref-select");
+    await app.press("id:vcs-base-ref-select");
+    await app.waitFor("text:release");
+    await app.press("text:release");
+    await app.waitFor("text:+const newFeature = 2;");
+
+    await app.press("label:Add review comment on added line 2 in src/feature.ts:2");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.down("shift");
+    await app.press("label:Add review comment on added line 3 in src/feature.ts:3");
+    await app.keyboard.up("shift");
+    await app.waitFor("text:src/feature.ts:2-3");
+    await app.press("id:vcs-review-comment-quote");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    expect(app.texts()).toContain("new · +2 to +3");
+
+    await app.press("label:Add review comment on added line 2 in src/feature.ts:2");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.down("shift");
+    await app.press("label:Add review comment on added line 3 in src/feature.ts:3");
+    await app.keyboard.up("shift");
+    await app.waitFor("text:src/feature.ts:2-3");
+    await app.type("id:vcs-review-comment-input", "Range comment");
+    await app.press("id:vcs-review-comment-submit");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    expect(app.texts().some((text) => text.includes("Review annotations (2)"))).toBe(true);
+
+    // Adding an inserted line above moves the range on refresh; both annotations follow it.
+    net.net.branchReleasePatch = BRANCH_RELEASE_MOVED_PATCH;
+    const callsBeforeRefresh = activeText(app);
+    await app.press("id:vcs-refresh");
+    await app.waitUntil(() => activeText(app) !== callsBeforeRefresh);
+    await app.waitFor("text:Moved to L3-L4");
+    await app.waitFor("text:src/feature.ts:3-4");
+    expect(app.texts()).toContain("new · +3 to +4");
+    expect(app.texts().some((text) => text.includes("Review annotations (2)"))).toBe(true);
+
+    await app.press("id:vcs-send-review");
+    await app.waitUntil(() => net.sent.length === 1);
+    const sent = net.sent[0]!;
+    expect(sent.type).toBe("runSendMessage");
+    expect(sent.text).toContain("Context: Branch vs Base · release");
+    expect(sent.text).toContain("### `src/feature.ts:3-4` · +3 to +4 · new side");
+    expect(sent.text).toContain("```diff\n+const newFeature = 2;\n+const extraFeature = 3;\n```");
+    expect(sent.text).toContain("Range comment");
+    expect(sent.text).not.toContain("Lines not found");
+    expect(sent.text).not.toContain("src/feature.ts:2-3");
+  } finally {
+    app.dispose();
+  }
+});
+
 test("commit lists cap at 100 rows and mark truncation", async () => {
   const net = makeNetwork();
   net.net.commits = [
