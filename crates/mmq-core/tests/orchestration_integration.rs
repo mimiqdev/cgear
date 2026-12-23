@@ -194,7 +194,7 @@ impl ProviderAdapter for MockProviderAdapter {
                 item_id: item_id.clone(),
                 delta: "Hello ".to_owned(),
             });
-            if emit_tool {
+            let second_item_id = if emit_tool {
                 let tool_id = TurnItemId::generate();
                 let _ = tx.send(ProviderEvent::ToolCallStarted {
                     thread_id: input.thread_id.clone(),
@@ -214,11 +214,14 @@ impl ProviderAdapter for MockProviderAdapter {
                     status: ToolCallStatus::Completed,
                     completed_at: IsoDateTime::now(),
                 });
-            }
+                TurnItemId::generate()
+            } else {
+                item_id
+            };
             let _ = tx.send(ProviderEvent::TextDelta {
                 thread_id: input.thread_id.clone(),
                 run_id: input.run_id.clone(),
-                item_id,
+                item_id: second_item_id,
                 delta: "world!".to_owned(),
             });
             let _ = tx.send(ProviderEvent::TurnSettled {
@@ -436,12 +439,16 @@ async fn end_to_end_turn_streams_snapshots_deltas_and_mcp_env() {
     assert_eq!(project_upserts, 2);
     assert!(saw_thread_upsert);
 
-    // Verify accumulated assistant text flushed cleanly and tool item recorded.
+    // Verify assistant text blocks closed cleanly around the tool boundary and tool item recorded.
     let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
     assert_eq!(detail.thread.status, ThreadStatus::Idle);
     assert!(detail.items.iter().any(|i| matches!(
         i,
-        TurnItem::AssistantMessage { text, streaming: false, .. } if text == "Hello world!"
+        TurnItem::AssistantMessage { text, streaming: false, .. } if text == "Hello "
+    )));
+    assert!(detail.items.iter().any(|i| matches!(
+        i,
+        TurnItem::AssistantMessage { text, streaming: false, .. } if text == "world!"
     )));
     assert!(detail.items.iter().any(|i| matches!(
         i,
@@ -720,7 +727,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
             .unwrap()
             .runs;
         task.status == RunStatus::Completed
-            && task.work_state == DelegatedTaskWorkState::ResultAvailable
+            && task.work_state == DelegatedTaskWorkState::Completed
             && parent_runs.len() >= 2
             && parent_runs[1].status == RunStatus::Completed
     })
@@ -781,12 +788,15 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
             if text.contains("Note: mmq-server restarted")
     )));
 
-    // Old unsettled effects were settled; only the continuation's StartTurn remains queued.
+    // Old process-bound effects were settled; only the continuation's StartTurn remains queued.
     let (unsettled, unsettled_type, unsettled_thread): (i64, String, String) = {
         let db = orch.db().lock().unwrap();
         db.connection()
             .query_row(
-                "SELECT COUNT(*), MIN(effect_type), MIN(thread_id) FROM effect_outbox WHERE status IN ('pending', 'running')",
+                "SELECT COUNT(*), MIN(effect_type), MIN(thread_id)
+                 FROM effect_outbox
+                 WHERE status IN ('pending', 'running')
+                   AND effect_type IN ('startTurn', 'steerTurn', 'interruptTurn', 'respondRuntimeRequest', 'closeSession')",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )

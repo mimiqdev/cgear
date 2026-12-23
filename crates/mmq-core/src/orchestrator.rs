@@ -1391,8 +1391,8 @@ impl Orchestrator {
                 item_id,
                 delta,
             } => {
-                self.record_delta(&thread_id, run_id, item_id, delta, false);
-                Ok(())
+                self.ingest_delta(thread_id, run_id, item_id, delta, false)
+                    .await
             }
             ProviderEvent::ReasoningDelta {
                 thread_id,
@@ -1400,8 +1400,8 @@ impl Orchestrator {
                 item_id,
                 delta,
             } => {
-                self.record_delta(&thread_id, run_id, item_id, delta, true);
-                Ok(())
+                self.ingest_delta(thread_id, run_id, item_id, delta, true)
+                    .await
             }
             ProviderEvent::TurnStarted {
                 thread_id,
@@ -1473,7 +1473,7 @@ impl Orchestrator {
                 started_at,
             } => {
                 let _guard = self.command_lock.lock().await;
-                let flushed = self.flush_buffered_items(&thread_id, true, &started_at);
+                let flushed = self.flush_buffered_items(&thread_id, false, &started_at);
                 self.sink.write_internal_with(|tx| {
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                     else {
@@ -1658,7 +1658,7 @@ impl Orchestrator {
                 created_at,
             } => {
                 let _guard = self.command_lock.lock().await;
-                let flushed = self.flush_buffered_items(&thread_id, true, &created_at);
+                let flushed = self.flush_buffered_items(&thread_id, false, &created_at);
                 self.sink.write_internal_with(|tx| {
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                     else {
@@ -1872,9 +1872,16 @@ impl Orchestrator {
                     } else if let Some(ref s) = summary {
                         thread.latest_message_preview = Some(preview_text(s));
                     }
+                    // Dismiss any stale pending runtime_requests so approval cards never linger
+                    // after a turn settles.
+                    cancel_pending_requests_for_thread(
+                        tx,
+                        &thread_id,
+                        &completed_at,
+                        &mut events,
+                    )?;
                     thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
-                    thread.pending_request_count =
-                        ProjectionStore::count_pending_requests(tx, &thread_id)?;
+                    thread.pending_request_count = 0;
                     thread.last_error = None;
                     thread.updated_at = completed_at.clone();
 
@@ -2110,12 +2117,19 @@ impl Orchestrator {
                     if let Some(native) = native_turn_id {
                         thread.active_provider_thread_id = Some(native);
                     }
+                    // Dismiss any stale pending runtime_requests so approval cards never linger
+                    // after a turn fails.
+                    cancel_pending_requests_for_thread(
+                        tx,
+                        &thread_id,
+                        &failed_at,
+                        &mut events,
+                    )?;
                     thread.active_run_id = None;
                     thread.status = ThreadStatus::Error;
                     thread.last_error = Some(message.clone());
                     thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
-                    thread.pending_request_count =
-                        ProjectionStore::count_pending_requests(tx, &thread_id)?;
+                    thread.pending_request_count = 0;
                     thread.updated_at = failed_at.clone();
                     events.push(thread_event(
                         &thread_id,
@@ -2203,6 +2217,69 @@ impl Orchestrator {
         }
     }
 
+    async fn ingest_delta(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        item_id: TurnItemId,
+        delta: String,
+        is_reasoning: bool,
+    ) -> Result<()> {
+        let now = IsoDateTime::now();
+        let flushed_opposite = self.take_opposite_kind_buffers(&thread_id, is_reasoning, &now);
+        if !flushed_opposite.is_empty() {
+            let _guard = self.command_lock.lock().await;
+            self.sink.write_internal_with(|tx| {
+                let mut events = Vec::new();
+                for item in flushed_opposite {
+                    ProjectionStore::upsert_turn_item(tx, &item)?;
+                    events.push(thread_event(
+                        &thread_id,
+                        OrchestrationEvent::TurnItemUpserted { item },
+                    ));
+                }
+                if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? {
+                    thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+                    thread.updated_at = now.clone();
+                    events.push(thread_event(
+                        &thread_id,
+                        OrchestrationEvent::ThreadUpdated { thread },
+                    ));
+                }
+                Ok(InternalWrite {
+                    events,
+                    ..Default::default()
+                })
+            })?;
+        }
+        self.record_delta(&thread_id, run_id, item_id, delta, is_reasoning);
+        Ok(())
+    }
+
+    fn take_opposite_kind_buffers(
+        &self,
+        thread_id: &ThreadId,
+        incoming_is_reasoning: bool,
+        now: &IsoDateTime,
+    ) -> Vec<TurnItem> {
+        let mut buffers = self
+            .streaming_buffers
+            .lock()
+            .expect("streaming_buffers mutex poisoned");
+        let keys: Vec<(ThreadId, TurnItemId)> = buffers
+            .iter()
+            .filter(|((tid, _), b)| tid == thread_id && b.is_reasoning != incoming_is_reasoning)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut items = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(b) = buffers.remove(&key) {
+                items.push(build_buffered_turn_item(key.0, key.1, b, false, now));
+            }
+        }
+        items
+    }
+
     fn record_delta(
         &self,
         thread_id: &ThreadId,
@@ -2249,41 +2326,160 @@ impl Orchestrator {
             .collect();
         let mut items = Vec::with_capacity(keys.len());
         for key in keys {
-            let snapshot = if streaming {
-                buffers
-                    .get(&key)
-                    .map(|b| (b.text.clone(), b.is_reasoning, b.run_id.clone(), b.created_at.clone()))
+            let buffer = if streaming {
+                buffers.get(&key).map(|b| StreamingBuffer {
+                    text: b.text.clone(),
+                    is_reasoning: b.is_reasoning,
+                    run_id: b.run_id.clone(),
+                    created_at: b.created_at.clone(),
+                })
             } else {
-                buffers
-                    .remove(&key)
-                    .map(|b| (b.text, b.is_reasoning, b.run_id, b.created_at))
+                buffers.remove(&key)
             };
-            if let Some((text, is_reasoning, run_id, created_at)) = snapshot {
-                let item = if is_reasoning {
-                    TurnItem::Reasoning {
-                        id: key.1,
-                        thread_id: key.0,
-                        run_id,
-                        text,
-                        streaming,
-                        created_at,
-                        updated_at: now.clone(),
-                    }
-                } else {
-                    TurnItem::AssistantMessage {
-                        id: key.1,
-                        thread_id: key.0,
-                        run_id,
-                        text,
-                        streaming,
-                        created_at,
-                        updated_at: now.clone(),
-                    }
-                };
-                items.push(item);
+            if let Some(b) = buffer {
+                items.push(build_buffered_turn_item(key.0, key.1, b, streaming, now));
             }
         }
         items
+    }
+}
+
+fn build_buffered_turn_item(
+    thread_id: ThreadId,
+    item_id: TurnItemId,
+    buffer: StreamingBuffer,
+    streaming: bool,
+    now: &IsoDateTime,
+) -> TurnItem {
+    if buffer.is_reasoning {
+        TurnItem::Reasoning {
+            id: item_id,
+            thread_id,
+            run_id: buffer.run_id,
+            text: buffer.text,
+            streaming,
+            created_at: buffer.created_at,
+            updated_at: now.clone(),
+        }
+    } else {
+        TurnItem::AssistantMessage {
+            id: item_id,
+            thread_id,
+            run_id: buffer.run_id,
+            text: buffer.text,
+            streaming,
+            created_at: buffer.created_at,
+            updated_at: now.clone(),
+        }
+    }
+}
+
+fn cancel_pending_requests_for_thread(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    resolved_at: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+) -> Result<()> {
+    let pending_reqs = ProjectionStore::list_pending_requests(tx, thread_id)?;
+    for mut req in pending_reqs {
+        req.status = RequestStatus::Cancelled;
+        req.resolved_at = Some(resolved_at.clone());
+        ProjectionStore::upsert_runtime_request(tx, &req)?;
+        if let Some(ref item_id) = req.turn_item_id
+            && let Some(TurnItem::RuntimeRequest {
+                id,
+                thread_id: tid,
+                run_id,
+                request_id: rid,
+                kind,
+                prompt,
+                reason,
+                questions,
+                decision,
+                answers,
+                created_at,
+                ..
+            }) = ProjectionStore::get_turn_item(tx, item_id)?
+        {
+            let updated_item = TurnItem::RuntimeRequest {
+                id,
+                thread_id: tid,
+                run_id,
+                request_id: rid,
+                kind,
+                status: RequestStatus::Cancelled,
+                prompt,
+                reason,
+                questions,
+                decision,
+                answers,
+                created_at,
+                resolved_at: Some(resolved_at.clone()),
+            };
+            ProjectionStore::upsert_turn_item(tx, &updated_item)?;
+            events.push(thread_event(
+                thread_id,
+                OrchestrationEvent::TurnItemUpserted { item: updated_item },
+            ));
+        }
+        events.push(thread_event(
+            thread_id,
+            OrchestrationEvent::RuntimeRequestUpdated { request: req },
+        ));
+    }
+    Ok(())
+}
+
+pub const DELEGATED_RESULT_INLINE_BYTES: usize = 16_000;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+pub fn format_delegated_completion_wake(task: &DelegatedTaskRecord) -> String {
+    let status_label = match task.status {
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Interrupted => "interrupted",
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::Running => "running",
+        RunStatus::Queued => "queued",
+    };
+    let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let header = if title.is_empty() {
+        format!(
+            "Delegated task [{status_label}] (taskId: {}, childThreadId: {})",
+            task.task_id, task.child_thread_id
+        )
+    } else {
+        format!(
+            "Delegated task \"{title}\" [{status_label}] (taskId: {}, childThreadId: {})",
+            task.task_id, task.child_thread_id
+        )
+    };
+    match task.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(summary) => {
+            let (snippet, truncated) = truncate_utf8(summary, DELEGATED_RESULT_INLINE_BYTES);
+            if truncated {
+                format!(
+                    "{header}:\n{snippet}\n\n[Summary truncated at {DELEGATED_RESULT_INLINE_BYTES} bytes. Read full details with task_status {{\"taskId\":\"{}\"}} or mmq_thread_read {{\"threadId\":\"{}\"}}.]",
+                    task.task_id, task.child_thread_id
+                )
+            } else {
+                format!("{header}:\n{summary}")
+            }
+        }
+        None => format!(
+            "{header}. Read details with task_status {{\"taskId\":\"{}\"}} or mmq_thread_read {{\"threadId\":\"{}\"}}.",
+            task.task_id, task.child_thread_id
+        ),
     }
 }
 
@@ -3583,21 +3779,6 @@ fn build_command(
                 OrchestrationEvent::ThreadUpdated { thread },
             ));
             ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
-
-            // Stop active child delegations spawned by this parent thread.
-            let children = ProjectionStore::list_delegated_tasks(tx, &thread_id)?;
-            for mut task in children {
-                if task.status.is_active() {
-                    stop_delegated_task(
-                        tx,
-                        &mut task,
-                        reason.as_deref(),
-                        &now,
-                        &mut events,
-                        &mut effects,
-                    )?;
-                }
-            }
 
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,

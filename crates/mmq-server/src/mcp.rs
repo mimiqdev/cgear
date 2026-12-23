@@ -14,12 +14,12 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use mmq_contracts::{
-    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
+    Actor, ApprovalDecision, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
     DelegatedTaskWorkState, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, ProjectId, ProviderOptionSelection, ProviderOptionValue,
-    RemoteDelegationRecord, RunId, RunStatus, RuntimeMode, ScheduledTaskRecord, ThreadId, ThreadShell,
-    ThreadStatus,
-    TurnItem, WorkspaceMode, narrow_runtime_mode,
+    RemoteDelegationRecord, RequestId, RunId, RunStatus, RuntimeMode, RuntimeRequest,
+    ScheduledTaskRecord, ThreadId, ThreadShell, ThreadStatus, TurnItem, WorkspaceMode,
+    narrow_runtime_mode,
 };
 use mmq_core::projection::ProjectionStore;
 use mmq_core::{
@@ -57,6 +57,8 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "mmq_thread_read",
     "mmq_thread_send",
     "mmq_thread_interrupt",
+    "mmq_pending_request_list",
+    "mmq_pending_request_respond",
     "schedule_task",
     "pull_request_create",
     "ci_logs",
@@ -76,6 +78,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "mmq_thread_read",
     "mmq_thread_send",
     "mmq_thread_interrupt",
+    "mmq_pending_request_list",
+    "mmq_pending_request_respond",
     "schedule_task",
     "pull_request_create",
     "ci_logs",
@@ -302,6 +306,8 @@ impl OrchestratorMcpService {
             "mmq_thread_read" => self.thread_read(args),
             "mmq_thread_send" => self.thread_send(args).await,
             "mmq_thread_interrupt" => self.thread_interrupt(args).await,
+            "mmq_pending_request_list" => self.pending_request_list(args),
+            "mmq_pending_request_respond" => self.pending_request_respond(args).await,
             "schedule_task" => self.schedule_task(args).await,
             "pull_request_create" => self.pull_request_create(args).await,
             "ci_logs" => self.ci_logs(args).await,
@@ -1336,6 +1342,133 @@ impl OrchestratorMcpService {
         }))
     }
 
+    fn pending_request_list(&self, args: &Value) -> Result<Value, McpToolError> {
+        let requested_thread = optional_str(args, &["threadId", "thread_id"])?.map(ThreadId::new);
+        let db = self
+            .orchestrator
+            .db()
+            .lock()
+            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+        let conn = db.connection();
+
+        let requests: Vec<RuntimeRequest> = if let Some(child_thread_id) = requested_thread {
+            if !is_descendant_thread_of(conn, &self.scope.parent_thread_id, &child_thread_id)? {
+                return Err(McpToolError::forbidden(format!(
+                    "Thread {child_thread_id} is not a child thread of {}.",
+                    self.scope.parent_thread_id
+                )));
+            }
+            ProjectionStore::list_pending_requests(conn, &child_thread_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+        } else {
+            let mut child_ids = std::collections::BTreeSet::new();
+            for task in ProjectionStore::list_delegated_tasks(conn, &self.scope.parent_thread_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+            {
+                child_ids.insert(task.child_thread_id);
+            }
+            for thread in ProjectionStore::list_threads(conn, true)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+            {
+                if thread.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id) {
+                    child_ids.insert(thread.id);
+                }
+            }
+            let mut all = Vec::new();
+            for child_id in child_ids {
+                all.extend(
+                    ProjectionStore::list_pending_requests(conn, &child_id)
+                        .map_err(|e| McpToolError::internal(e.to_string()))?,
+                );
+            }
+            all
+        };
+
+        Ok(json!({ "requests": requests }))
+    }
+
+    async fn pending_request_respond(&self, args: &Value) -> Result<Value, McpToolError> {
+        let request_id = RequestId::new(required_str(args, &["requestId", "request_id"])?);
+        let requested_thread = optional_str(args, &["threadId", "thread_id"])?.map(ThreadId::new);
+        let decision = match optional_str(args, &["decision"])? {
+            Some(raw) => Some(parse_approval_decision_arg(&raw)?),
+            None => None,
+        };
+        let feedback = optional_str(args, &["feedback"])?;
+        let answers = arg_value(args, &["answers"]).cloned();
+        if decision.is_none() && answers.is_none() {
+            return Err(McpToolError::invalid(
+                "mmq_pending_request_respond requires `decision` or `answers`.",
+            ));
+        }
+
+        let target_thread_id = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let conn = db.connection();
+            let req = ProjectionStore::get_runtime_request(conn, &request_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .ok_or_else(|| {
+                    McpToolError::not_found(format!("Runtime request {request_id} not found."))
+                })?;
+            let tid = requested_thread.unwrap_or_else(|| req.thread_id.clone());
+            if req.thread_id != tid {
+                return Err(McpToolError::invalid(format!(
+                    "Runtime request {request_id} does not belong to thread {tid}."
+                )));
+            }
+            if !is_descendant_thread_of(conn, &self.scope.parent_thread_id, &tid)? {
+                return Err(McpToolError::forbidden(format!(
+                    "Thread {tid} is not a child thread of {}.",
+                    self.scope.parent_thread_id
+                )));
+            }
+            tid
+        };
+
+        let receipt = self
+            .orchestrator
+            .dispatch(OrchestrationCommand::RuntimeRequestRespond {
+                command_id: CommandId::generate(),
+                thread_id: target_thread_id.clone(),
+                request_id: request_id.clone(),
+                decision,
+                feedback,
+                answers,
+                answered_by: Actor::Agent,
+            })
+            .await
+            .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;
+        if receipt.status == CommandReceiptStatus::Rejected {
+            return Err(McpToolError::new(
+                "orchestration_error",
+                receipt
+                    .error
+                    .unwrap_or_else(|| "pending request response rejected".to_owned()),
+            ));
+        }
+
+        let updated = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            ProjectionStore::get_runtime_request(db.connection(), &request_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        Ok(json!({
+            "requestId": request_id,
+            "threadId": target_thread_id,
+            "commandId": receipt.command_id,
+            "status": receipt.status,
+            "request": updated,
+        }))
+    }
+
     async fn schedule_task(&self, args: &Value) -> Result<Value, McpToolError> {
         let prompt = required_str(args, &["prompt"])?;
         let name = optional_str(args, &["name", "title"])?
@@ -1787,6 +1920,52 @@ fn remote_delegation_json(record: &RemoteDelegationRecord) -> Value {
     })
 }
 
+fn is_descendant_thread_of(
+    conn: &rusqlite::Connection,
+    parent_thread_id: &ThreadId,
+    candidate_thread_id: &ThreadId,
+) -> Result<bool, McpToolError> {
+    if candidate_thread_id == parent_thread_id {
+        return Ok(false);
+    }
+    if let Some(task) =
+        ProjectionStore::find_delegated_task_by_child_thread(conn, candidate_thread_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+        && &task.parent_thread_id == parent_thread_id
+    {
+        return Ok(true);
+    }
+    let mut cursor = candidate_thread_id.clone();
+    for _ in 0..16 {
+        let Some(shell) = ProjectionStore::get_thread_shell(conn, &cursor)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+        else {
+            return Ok(false);
+        };
+        let Some(next_parent) = shell.lineage.parent_thread_id else {
+            return Ok(false);
+        };
+        if &next_parent == parent_thread_id {
+            return Ok(true);
+        }
+        cursor = next_parent;
+    }
+    Ok(false)
+}
+
+fn parse_approval_decision_arg(raw: &str) -> Result<ApprovalDecision, McpToolError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "accept" | "approve" | "allow" => Ok(ApprovalDecision::Accept),
+        "acceptforsession" | "accept_for_session" => Ok(ApprovalDecision::AcceptForSession),
+        "acceptalways" | "accept_always" => Ok(ApprovalDecision::AcceptAlways),
+        "decline" | "deny" | "reject" => Ok(ApprovalDecision::Decline),
+        "cancel" => Ok(ApprovalDecision::Cancel),
+        other => Err(McpToolError::invalid(format!(
+            "Invalid decision `{other}`; expected accept, acceptForSession, acceptAlways, decline, or cancel."
+        ))),
+    }
+}
+
 fn parse_isolation_arg(raw: &str) -> Result<WorkspaceMode, McpToolError> {
     match raw {
         "shared" => Ok(WorkspaceMode::Shared),
@@ -2059,6 +2238,43 @@ pub fn all_tool_definitions() -> Vec<Value> {
             },
             "annotations": {
                 "title": "Interrupt a thread",
+                "destructiveHint": true
+            }
+        }),
+        json!({
+            "name": "mmq_pending_request_list",
+            "description": "List pending runtime requests (questions or approvals) on a child thread or across all child threads of the current parent thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string", "description": "Optional child thread ID. Omit to list pending requests across all child threads." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "List child pending requests",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "mmq_pending_request_respond",
+            "description": "Answer a pending runtime request (question or approval) on a child thread using decision, answers, and optional feedback.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "requestId": { "type": "string", "description": "Pending runtime request ID." },
+                    "threadId": { "type": "string", "description": "Optional child thread ID (inferred from requestId if omitted)." },
+                    "decision": { "type": "string", "enum": ["accept", "acceptForSession", "acceptAlways", "decline", "cancel"] },
+                    "answers": { "type": "object", "description": "Structured answers keyed by question ID for user-input questions." },
+                    "feedback": { "type": "string", "description": "Optional explanation or feedback accompanying the response." }
+                },
+                "required": ["requestId"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Respond to child pending request",
                 "destructiveHint": true
             }
         }),

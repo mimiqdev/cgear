@@ -6,12 +6,13 @@ use anyhow::Result;
 use async_trait::async_trait;
 use mmq_contracts::{
     Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CommandReceiptStatus, CreationSource,
-    DelegatedTaskId, DelegatedTaskWorkState, EffectLane, IsoDateTime, OrchestrationCommand,
-    OrchestrationEvent, OutboxEffect, ProviderAdapter, ProviderEvent, ProviderInstanceDescriptor,
-    ProviderInstanceId, ProviderInterruptTurnInput, ProviderOpenSessionInput,
-    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput, ProviderStatus,
-    ProviderSteerTurnInput, ProviderTurnMessage, RequestStatus, RunId, RunStatus, SessionId,
-    ThreadGoalStatus, ThreadHandoffStatus, ThreadId, ThreadStatus, WorkspaceBackend,
+    DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState, EffectLane, IsoDateTime,
+    OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProviderAdapter, ProviderEvent,
+    ProviderInstanceDescriptor, ProviderInstanceId, ProviderInterruptTurnInput,
+    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
+    ProviderStartTurnInput, ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage,
+    RequestStatus, RunId, RunStatus, RuntimeRequest, SessionId, ThreadGoalStatus,
+    ThreadHandoffStatus, ThreadId, ThreadStatus, WorkspaceBackend,
 };
 use rusqlite::params;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -20,7 +21,9 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::event_sink::{InternalWrite, PendingEvent};
-use crate::orchestrator::{Orchestrator, delegated_completion_text};
+use crate::orchestrator::{
+    Orchestrator, delegated_completion_text, format_delegated_completion_wake,
+};
 use crate::projection::{ProjectionStore, ProviderSessionRecord, StoredOutboxEffect};
 use crate::settings_store::SettingsStore;
 use crate::workspace_hooks::CheckpointEngine;
@@ -462,9 +465,22 @@ fn reconcile_interrupted_state(
     orchestrator.event_sink().write_internal_with(|tx| {
         let mut events = Vec::new();
 
-        // 1. Mark any queued/running runs as interrupted and record restart context.
+        // 1. Mark running runs and unstarted thread-active runs as interrupted, while preserving
+        //    queued follow-up user runs so waiting messages survive server restarts.
+        let thread_active_runs: HashMap<ThreadId, Option<RunId>> =
+            ProjectionStore::list_threads(tx, true)?
+                .into_iter()
+                .map(|t| (t.id, t.active_run_id))
+                .collect();
         let active_runs = ProjectionStore::list_active_runs(tx)?;
         for mut run in active_runs {
+            let is_thread_active_run = thread_active_runs
+                .get(&run.thread_id)
+                .and_then(Option::as_ref)
+                .is_some_and(|active_id| active_id == &run.id);
+            if run.status == RunStatus::Queued && !is_thread_active_run {
+                continue;
+            }
             run.status = RunStatus::Interrupted;
             run.completed_at = Some(now.clone());
             run.error = Some(reason.clone());
@@ -550,12 +566,21 @@ fn reconcile_interrupted_state(
             }
         }
 
-        // 3. Settle unsettled outbox rows as failed (schema CHECK allows pending/running/succeeded/failed).
+        // 3. Settle unsettled process-bound outbox rows as failed; preserve durable effects
+        //    (resetting any in-flight 'running' durable effect back to 'pending' so it retries).
         let affected_effects = tx.execute(
             "UPDATE effect_outbox
              SET status = 'failed', completed_at = ?1, updated_at = ?1, last_error = ?2
-             WHERE status IN ('pending', 'running')",
+             WHERE status IN ('pending', 'running')
+               AND effect_type IN ('startTurn', 'steerTurn', 'interruptTurn', 'respondRuntimeRequest', 'closeSession')",
             params![now.as_str(), reason],
+        )?;
+        tx.execute(
+            "UPDATE effect_outbox
+             SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?1
+             WHERE status = 'running'
+               AND effect_type IN ('deliverDelegatedResult', 'notifyDelegatedQuestion', 'captureCheckpoint')",
+            params![now.as_str()],
         )?;
         summary.settled_effects = affected_effects;
 
@@ -996,22 +1021,59 @@ async fn execute_effect(
             text,
             ..
         } => {
-            let Some((session_id, adapter)) = session_manager.get_active(thread_id).await else {
-                anyhow::bail!("no active session for thread {thread_id}");
+            let steer_result = match session_manager.get_active(thread_id).await {
+                None => Err(anyhow::anyhow!("no active session for thread {thread_id}")),
+                Some((session_id, adapter)) => {
+                    if !adapter.capabilities().turns.supports_active_steering {
+                        Err(anyhow::anyhow!(
+                            "provider adapter for thread {thread_id} does not support active steering"
+                        ))
+                    } else {
+                        adapter
+                            .steer_turn(ProviderSteerTurnInput {
+                                session_id,
+                                thread_id: thread_id.clone(),
+                                run_id: run_id.clone(),
+                                message: ProviderTurnMessage {
+                                    text: text.clone(),
+                                    sender_thread_id: None,
+                                    created_by: Actor::User,
+                                    creation_source: CreationSource::Client,
+                                },
+                            })
+                            .await
+                            .map_err(Into::into)
+                    }
+                }
             };
-            adapter
-                .steer_turn(ProviderSteerTurnInput {
-                    session_id,
-                    thread_id: thread_id.clone(),
-                    run_id: run_id.clone(),
-                    message: ProviderTurnMessage {
+            if let Err(err) = steer_result {
+                warn!(
+                    thread_id = %thread_id,
+                    run_id = %run_id,
+                    error = %err,
+                    "steer failed or unsupported; falling back to queued follow-up turn"
+                );
+                let receipt = orchestrator
+                    .dispatch(OrchestrationCommand::RunSendMessage {
+                        command_id: mmq_contracts::CommandId::generate(),
+                        thread_id: thread_id.clone(),
+                        run_id: RunId::generate(),
                         text: text.clone(),
-                        sender_thread_id: None,
                         created_by: Actor::User,
-                        creation_source: CreationSource::Client,
-                    },
-                })
-                .await?;
+                        creation_source: CreationSource::Server,
+                        sender_thread_id: None,
+                        model_selection: None,
+                        queue_if_running: true,
+                        attachments: Vec::new(),
+                    })
+                    .await?;
+                if receipt.status == CommandReceiptStatus::Rejected {
+                    anyhow::bail!(
+                        "steer fallback enqueue failed: {}",
+                        receipt.error.unwrap_or_else(|| "rejected".to_owned())
+                    );
+                }
+            }
             Ok(())
         }
         OutboxEffect::InterruptTurn {
@@ -1082,7 +1144,7 @@ async fn execute_effect(
                 return Ok(());
             };
 
-            let (parent_thread, child_thread_id, already_delivered) = {
+            let (parent_thread, task, already_delivered) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let parent = ProjectionStore::get_thread_shell(conn, parent_thread_id)?;
@@ -1098,7 +1160,7 @@ async fn execute_effect(
                             | mmq_contracts::DelegatedTaskWorkState::Cancelled
                     )
                 });
-                (parent, task.map(|t| t.child_thread_id), delivered)
+                (parent, task, delivered)
             };
 
             if already_delivered {
@@ -1109,7 +1171,14 @@ async fn execute_effect(
                 return Ok(());
             }
 
-            let text = delegated_completion_text(task_id);
+            let is_result_available = task
+                .as_ref()
+                .is_some_and(|t| t.work_state == DelegatedTaskWorkState::ResultAvailable);
+            let child_thread_id = task.as_ref().map(|t| t.child_thread_id.clone());
+            let text = task
+                .as_ref()
+                .map(format_delegated_completion_wake)
+                .unwrap_or_else(|| delegated_completion_text(task_id));
             let mut steered = false;
 
             if let Some(parent) = parent_thread
@@ -1151,29 +1220,73 @@ async fn execute_effect(
             }
 
             let now = IsoDateTime::now();
-            let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-            db.transaction(|tx| -> Result<()> {
-                ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)
-            })?;
+            {
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<()> {
+                    ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)
+                })?;
+            }
+
+            if is_result_available {
+                orchestrator.mark_delegated_task_delivered(task_id).await?;
+            }
             Ok(())
         }
         OutboxEffect::NotifyDelegatedQuestion {
             parent_thread_id,
+            task_id,
             request_id,
-            ..
         } => {
+            let claimed = {
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<_> {
+                    ProjectionStore::claim_notification_for_source(
+                        tx,
+                        parent_thread_id,
+                        "delegated_question",
+                        request_id.as_str(),
+                    )
+                })?
+            };
+            let Some(entry) = claimed else {
+                return Ok(());
+            };
+
+            let (request, task) = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                let conn = db.connection();
+                (
+                    ProjectionStore::get_runtime_request(conn, request_id)?,
+                    ProjectionStore::get_delegated_task(conn, task_id)?,
+                )
+            };
+
+            if let Some(req) = request.filter(|r| r.status == RequestStatus::Pending) {
+                let wake_text = format_delegated_question_wake(&req, task.as_ref(), task_id);
+                let sender_thread_id = task
+                    .as_ref()
+                    .map(|t| t.child_thread_id.clone())
+                    .or_else(|| Some(req.thread_id.clone()));
+                orchestrator
+                    .dispatch(OrchestrationCommand::RunSendMessage {
+                        command_id: mmq_contracts::CommandId::generate(),
+                        thread_id: parent_thread_id.clone(),
+                        run_id: RunId::generate(),
+                        text: wake_text,
+                        created_by: Actor::Agent,
+                        creation_source: CreationSource::Server,
+                        sender_thread_id,
+                        model_selection: None,
+                        queue_if_running: true,
+                        attachments: Vec::new(),
+                    })
+                    .await?;
+            }
+
             let now = IsoDateTime::now();
             let mut db = orchestrator.db().lock().expect("database mutex poisoned");
             db.transaction(|tx| -> Result<()> {
-                if let Some(entry) = ProjectionStore::claim_notification_for_source(
-                    tx,
-                    parent_thread_id,
-                    "delegated_question",
-                    request_id.as_str(),
-                )? {
-                    ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)?;
-                }
-                Ok(())
+                ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)
             })?;
             Ok(())
         }
@@ -1262,4 +1375,63 @@ async fn execute_effect(
             }
         }
     }
+}
+
+fn format_delegated_question_wake(
+    req: &RuntimeRequest,
+    task: Option<&DelegatedTaskRecord>,
+    task_id: &DelegatedTaskId,
+) -> String {
+    let title = task
+        .map(|t| t.title.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+    let child_thread_id = task
+        .map(|t| t.child_thread_id.as_str())
+        .unwrap_or_else(|| req.thread_id.as_str());
+    let kind_label = match req.kind {
+        mmq_contracts::RuntimeRequestKind::UserInput => "question",
+        mmq_contracts::RuntimeRequestKind::Command => "command approval",
+        mmq_contracts::RuntimeRequestKind::FileRead => "file read approval",
+        mmq_contracts::RuntimeRequestKind::FileChange => "file change approval",
+        mmq_contracts::RuntimeRequestKind::McpElicitation => "MCP elicitation",
+        mmq_contracts::RuntimeRequestKind::Permission => "permission approval",
+    };
+    let header = match title {
+        Some(t) => format!(
+            "Delegated task \"{t}\" (taskId: {task_id}, childThreadId: {child_thread_id}) has a pending {kind_label} (requestId: {}).",
+            req.id
+        ),
+        None => format!(
+            "Delegated task {task_id} (childThreadId: {child_thread_id}) has a pending {kind_label} (requestId: {}).",
+            req.id
+        ),
+    };
+    let mut details = Vec::new();
+    if let Some(prompt) = req.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+        details.push(format!("Prompt: {prompt}"));
+    }
+    if let Some(reason) = req.reason.as_deref().filter(|s| !s.trim().is_empty()) {
+        details.push(format!("Reason: {reason}"));
+    }
+    if let Some(tool_name) = req.tool_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        details.push(format!("Tool: {tool_name}"));
+    }
+    if !req.questions.is_empty() {
+        let qs = req
+            .questions
+            .iter()
+            .map(|q| format!("- [{}] {}: {}", q.id, q.header, q.question))
+            .collect::<Vec<_>>()
+            .join("\n");
+        details.push(format!("Questions:\n{qs}"));
+    }
+    let body = if details.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", details.join("\n"))
+    };
+    format!(
+        "{header}{body}\nInspect with mmq_pending_request_list {{\"threadId\":\"{child_thread_id}\"}} and answer with mmq_pending_request_respond {{\"threadId\":\"{child_thread_id}\",\"requestId\":\"{}\",\"decision\":\"accept\"}} (or provide `answers` / `feedback`). If it is no longer pending, it was already answered or cancelled.",
+        req.id
+    )
 }

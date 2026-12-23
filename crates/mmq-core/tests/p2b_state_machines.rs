@@ -919,7 +919,7 @@ async fn thread_handoff_state_machine_and_handback() {
             .is_err()
     );
 
-    // Open a pending request and settle run -> still blocked by pending request.
+    // Open a pending request -> offer_handoff is blocked while pending.
     let req_id = RequestId::generate();
     source
         .ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
@@ -937,31 +937,23 @@ async fn thread_handoff_state_machine_and_handback() {
         })
         .await
         .unwrap();
-    source
-        .ingest_provider_event(ProviderEvent::TurnSettled {
-            thread_id: thread_id.clone(),
-            run_id: run_id.clone(),
-            native_turn_id: None,
-            summary: Some("answer".to_owned()),
-            usage: None,
-            completed_at: IsoDateTime::now(),
-        })
+    let pending_err = source
+        .offer_handoff(
+            &thread_id,
+            ThreadHandoffMode::WithWorkspace,
+            target_env.clone(),
+            Some(dst_project.clone()),
+            None,
+        )
         .await
-        .unwrap();
+        .expect_err("offer_handoff must fail while a runtime request is pending");
     assert!(
-        source
-            .offer_handoff(
-                &thread_id,
-                ThreadHandoffMode::WithWorkspace,
-                target_env.clone(),
-                Some(dst_project.clone()),
-                None,
-            )
-            .await
-            .is_err()
+        pending_err.to_string().contains("pending") || pending_err.to_string().contains("request")
+            || pending_err.to_string().contains("active"),
+        "unexpected error: {pending_err}"
     );
 
-    // Resolve pending request -> offer_handoff succeeds and locks thread.
+    // Resolve pending request, then settle the run -> offer_handoff succeeds and locks thread.
     source
         .dispatch(OrchestrationCommand::RuntimeRequestRespond {
             command_id: CommandId::generate(),
@@ -971,6 +963,17 @@ async fn thread_handoff_state_machine_and_handback() {
             feedback: None,
             answers: None,
             answered_by: Actor::User,
+        })
+        .await
+        .unwrap();
+    source
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            native_turn_id: None,
+            summary: Some("answer".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
         })
         .await
         .unwrap();

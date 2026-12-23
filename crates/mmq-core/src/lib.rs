@@ -20,7 +20,8 @@ pub use event_sink::{
     PendingEvent, StreamHub,
 };
 pub use orchestrator::{
-    CreateDelegatedTaskInput, Orchestrator, OrchestratorConfig, delegated_completion_text,
+    CreateDelegatedTaskInput, DELEGATED_RESULT_INLINE_BYTES, Orchestrator, OrchestratorConfig,
+    delegated_completion_text, format_delegated_completion_wake,
 };
 pub use peer_store::PeerStore;
 pub use persistence::Database;

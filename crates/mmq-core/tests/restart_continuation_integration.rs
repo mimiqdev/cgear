@@ -517,7 +517,7 @@ async fn delegated_child_restart_continuation_restores_task_and_wakes_parent() {
             .unwrap()
             .runs;
         task.status == RunStatus::Completed
-            && task.work_state == DelegatedTaskWorkState::ResultAvailable
+            && task.work_state == DelegatedTaskWorkState::Completed
             && parent_runs.len() >= 2
             && parent_runs[1].status == RunStatus::Completed
     })

@@ -805,6 +805,8 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         vec![
             "ci_logs",
             "ci_rerun",
+            "mmq_pending_request_list",
+            "mmq_pending_request_respond",
             "mmq_thread_interrupt",
             "mmq_thread_list",
             "mmq_thread_read",
@@ -1165,6 +1167,154 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     .await;
     assert_eq!(interrupt["isError"], false, "{interrupt}");
     assert_eq!(interrupt["structuredContent"]["status"], "accepted");
+
+    // mmq_pending_request_list & mmq_pending_request_respond are discoverable via tool_search
+    // and callable via tool_call to inspect/answer a child thread's pending request.
+    let pending_search = mcp_call_tool(
+        addr,
+        &mcp_token,
+        29,
+        "tool_search",
+        json!({ "query": "pending request" }),
+    )
+    .await;
+    assert_eq!(pending_search["isError"], false, "{pending_search}");
+    let pending_tool_names: Vec<&str> = pending_search["structuredContent"]["tools"]
+        .as_array()
+        .expect("pending search tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        pending_tool_names.contains(&"mmq_pending_request_list"),
+        "missing mmq_pending_request_list: {pending_tool_names:?}"
+    );
+    assert!(
+        pending_tool_names.contains(&"mmq_pending_request_respond"),
+        "missing mmq_pending_request_respond: {pending_tool_names:?}"
+    );
+
+    let child_req_id = mmq_contracts::RequestId::generate();
+    let child_run_for_req = mmq_contracts::RunId::new(sent["structuredContent"]["runId"].as_str().unwrap());
+    orchestrator
+        .ingest_provider_event(mmq_contracts::ProviderEvent::RuntimeRequestOpened {
+            thread_id: mmq_contracts::ThreadId::new(child_thread_id.clone()),
+            run_id: child_run_for_req,
+            request_id: child_req_id.clone(),
+            native_request_id: Some("native-req-mcp-1".to_owned()),
+            kind: mmq_contracts::RuntimeRequestKind::UserInput,
+            prompt: Some("Which output format should I use?".to_owned()),
+            reason: None,
+            tool_name: None,
+            input: None,
+            questions: vec![mmq_contracts::UserInputQuestion {
+                id: "fmt".to_owned(),
+                header: "Format".to_owned(),
+                question: "JSON or YAML?".to_owned(),
+                options: Vec::new(),
+                allow_custom_answer: Some(true),
+                multi_select: false,
+            }],
+            created_at: mmq_contracts::IsoDateTime::now(),
+        })
+        .await
+        .expect("open child runtime request");
+
+    let listed_all_pending = mcp_call_tool(
+        addr,
+        &mcp_token,
+        30,
+        "tool_call",
+        json!({ "name": "mmq_pending_request_list", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(listed_all_pending["isError"], false, "{listed_all_pending}");
+    let listed_requests = listed_all_pending["structuredContent"]["requests"]
+        .as_array()
+        .expect("requests array");
+    assert!(
+        listed_requests
+            .iter()
+            .any(|r| r["id"] == child_req_id.as_str()),
+        "expected child request in list: {listed_all_pending}"
+    );
+
+    let listed_one_child = mcp_call_tool(
+        addr,
+        &mcp_token,
+        31,
+        "tool_call",
+        json!({
+            "name": "mmq_pending_request_list",
+            "arguments": { "threadId": child_thread_id }
+        }),
+    )
+    .await;
+    assert_eq!(listed_one_child["isError"], false, "{listed_one_child}");
+    assert_eq!(
+        listed_one_child["structuredContent"]["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Parent cannot inspect its own thread as a child via mmq_pending_request_list.
+    let self_list = mcp_call_tool(
+        addr,
+        &mcp_token,
+        32,
+        "tool_call",
+        json!({
+            "name": "mmq_pending_request_list",
+            "arguments": { "threadId": mcp_thread_id }
+        }),
+    )
+    .await;
+    assert_eq!(self_list["isError"], true, "{self_list}");
+
+    let responded = mcp_call_tool(
+        addr,
+        &mcp_token,
+        33,
+        "tool_call",
+        json!({
+            "name": "mmq_pending_request_respond",
+            "arguments": {
+                "threadId": child_thread_id,
+                "requestId": child_req_id,
+                "answers": { "fmt": "JSON" },
+                "feedback": "Parent answered based on task spec"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(responded["isError"], false, "{responded}");
+    assert_eq!(responded["structuredContent"]["status"], "accepted");
+    assert_eq!(responded["structuredContent"]["request"]["status"], "answered");
+    assert_eq!(
+        responded["structuredContent"]["request"]["answers"]["fmt"],
+        "JSON"
+    );
+
+    let listed_after_respond = mcp_call_tool(
+        addr,
+        &mcp_token,
+        34,
+        "tool_call",
+        json!({
+            "name": "mmq_pending_request_list",
+            "arguments": { "threadId": child_thread_id }
+        }),
+    )
+    .await;
+    assert_eq!(listed_after_respond["isError"], false, "{listed_after_respond}");
+    assert!(
+        listed_after_respond["structuredContent"]["requests"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // --- 4. WS ticket + session revocation closes live WS and rejects HTTP ---
     let (status, body) = http_request(addr, "POST", "/api/ws-ticket", Some(&token), None).await;
