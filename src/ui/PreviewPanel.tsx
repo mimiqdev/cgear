@@ -9,6 +9,7 @@ import {
   computed,
   effect,
   keymap,
+  untracked,
   signal,
   Text,
   View,
@@ -22,7 +23,7 @@ import { Input, Select } from "nsh/base";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { UiButton } from "./primitives";
-import { resolvePreviewTarget, type PreviewTarget } from "./previewTarget";
+import { resolvePreviewTarget, type PreviewTarget, type ScriptPreviewRequest } from "./previewTarget";
 import {
   FILL_PREVIEW_VIEWPORT,
   PREVIEW_VIEWPORT_MAX_DIMENSION,
@@ -271,7 +272,11 @@ function PreviewViewportToolbar(props: {
   );
 }
 
-export function PreviewPanel(props: { registry: ClientRegistry }) {
+export function PreviewPanel(props: {
+  registry: ClientRegistry;
+  requestedPreview?: ScriptPreviewRequest | null;
+  onPreviewOpened?: () => void;
+}) {
   const context = computed(() => {
     const registry = props.registry;
     const env = registry.activeEnvironmentId();
@@ -544,6 +549,14 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
             history.set(entries.slice(-50));
             navigate(history().length - 1);
           }
+          effect(() => {
+            const request = props.requestedPreview;
+            if (!request || controller.signal.aborted || request.key !== row().key) return;
+            untracked(() => {
+              props.onPreviewOpened?.();
+              open(request.raw);
+            });
+          });
           function close() {
             generation++;
             frames.set([]);

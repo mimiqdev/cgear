@@ -1,3 +1,4 @@
+import type { ScriptPreviewRequest } from "./previewTarget";
 import type { ClosedPanelView, createClosedPanelViews } from "./closedPanelViews";
 import {
   cleanup,
@@ -67,6 +68,8 @@ export interface RightPanelProps {
   closedViews?: ReturnType<typeof createClosedPanelViews>;
   requestedView?: ClosedPanelView | null;
   onViewRestored?: () => void;
+  requestedPreview?: ScriptPreviewRequest | null;
+  onPreviewOpened?: () => void;
   requestedTerminalId?: string | null;
   onTerminalOpened?: () => void;
   requestedFilePath?: string | null;
@@ -686,6 +689,10 @@ export function RightPanel(props: RightPanelProps) {
   });
 
   effect(() => {
+    if (props.requestedPreview) openOrActivateSurface({ id: "preview", kind: "preview" });
+  });
+
+  effect(() => {
     if (props.requestedTerminalId) openOrActivateSurface({ id: "terminal", kind: "terminal" });
   });
 
@@ -1157,7 +1164,8 @@ export function RightPanel(props: RightPanelProps) {
             />
           </If>
           <If when={activeSurface().kind === "preview"}>
-            <PreviewPanel registry={props.registry} />
+            <PreviewPanel registry={props.registry} requestedPreview={props.requestedPreview}
+              onPreviewOpened={props.onPreviewOpened} />
           </If>
           <If when={activeSurface().kind === "terminal"}>
             <TerminalTab registry={props.registry} requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened} />

@@ -1,3 +1,4 @@
+import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import type { PressEvent } from "nsh";
@@ -56,6 +57,7 @@ export interface ChatHeaderProps {
   onToggleInspector?: () => void;
   onOpenHandoff?: () => void;
   onOpenCommandPalette?: () => void;
+  onOpenScriptPreview?: (request: ScriptPreviewRequest) => void;
   onOpenTerminal?: (id: string) => void;
 }
 
@@ -772,6 +774,8 @@ export function ChatHeader(props: ChatHeaderProps) {
     const tid = props.registry.activeThreadId();
     if (env === null || tid === null || scriptsBusy() || scriptsSaving() ||
         !projectScripts().includes(script)) return;
+    const preview = script.autoOpenPreview && script.previewUrl
+      ? scriptPreviewRequest(props.registry, script.previewUrl) : null;
     const generation = scriptsGeneration;
     const current = () => generation === scriptsGeneration &&
       env === props.registry.activeEnvironmentId() && tid === props.registry.activeThreadId();
@@ -781,7 +785,9 @@ export function ChatHeader(props: ChatHeaderProps) {
       if (!current()) return;
       applyScriptsSnapshot(snapshot);
       const fresh = snapshot.scripts.find(entry => entry.id === script.id);
-      if (!fresh || fresh.name !== script.name || fresh.command !== script.command) {
+      if (!fresh || fresh.name !== script.name || fresh.command !== script.command ||
+          fresh.source !== script.source || fresh.autoOpenPreview !== script.autoOpenPreview ||
+          fresh.previewUrl !== script.previewUrl) {
         showScriptNotice(false, "Project scripts changed. Review the updated menu before running.");
         return;
       }
@@ -792,7 +798,16 @@ export function ChatHeader(props: ChatHeaderProps) {
       }
       props.onOpenTerminal?.(terminal.id);
       await props.registry.sendTerminalInput(env, terminal.id, ` ${fresh.command.replace(/\r?\n/g, "\r")}\r`);
-      if (current()) showScriptNotice(true, `Sent “${fresh.name}” to terminal.`);
+      if (!current()) return;
+      if (fresh.autoOpenPreview && fresh.previewUrl) {
+        if (!preview || !props.onOpenScriptPreview ||
+            scriptPreviewRequest(props.registry, fresh.previewUrl)?.key !== preview.key) {
+          showScriptNotice(false, "Script sent. Preview unavailable. Check the address, connection and preview permission.");
+          return;
+        }
+        props.onOpenScriptPreview(preview);
+      }
+      showScriptNotice(true, `Sent “${fresh.name}” to terminal.`);
     } catch (error) {
       if (current()) showScriptNotice(false, describeError(error));
     } finally {
@@ -1523,6 +1538,9 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <View class="flex-1 min-w-0">
                       <Text class="text-sm truncate text-foreground">{script().name}</Text>
                       <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
+                      <If when={!!script().autoOpenPreview && !!script().previewUrl}>
+                        <Text class="text-xs truncate text-muted-foreground">{`Preview · ${script().previewUrl}`}</Text>
+                      </If>
                     </View>
                     <Text class="text-xs text-muted-foreground">{script().source}</Text>
                   </MenuItem>

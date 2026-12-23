@@ -1,3 +1,4 @@
+import type { ClientRegistry } from "../runtime";
 export interface PreviewTarget {
   url: string;
   origin: string;
@@ -29,4 +30,22 @@ export function resolvePreviewTarget(raw: string, host: string, serverPort: numb
   } catch {
     return null;
   }
+}
+
+export interface ScriptPreviewRequest {
+  key: string;
+  raw: string;
+}
+
+export function scriptPreviewRequest(
+  registry: ClientRegistry,
+  raw: string,
+): ScriptPreviewRequest | null {
+  const env = registry.activeEnvironmentId();
+  const thread = registry.activeThreadId();
+  if (!env || !thread || registry.getStore(env)?.connectionState() !== "connected" ||
+      !registry.hasSessionScope(env, "preview:operate")) return null;
+  const profile = registry.environments().find(p => p.environmentId === env);
+  if (!profile || !resolvePreviewTarget(raw, profile.host, profile.port)) return null;
+  return { key: JSON.stringify([env, thread, profile.host, profile.port, profile.sessionId]), raw };
 }

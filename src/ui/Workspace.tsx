@@ -1,3 +1,4 @@
+import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
 import { createClosedPanelViews, type ClosedPanelView } from "./closedPanelViews";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import { createNotificationSettings } from "./threadNotifications";
@@ -371,6 +372,11 @@ export function Workspace(props: WorkspaceProps) {
   const settingsInitialProjectId = signal<ProjectId | null>(null);
   const openAddProjectCounter = signal(0);
   const requestedFile = signal<{ path: string; line?: number } | null>(null);
+  const requestedPreview = signal<ScriptPreviewRequest | null>(null);
+  effect(() => {
+    const req = requestedPreview();
+    if (req && scriptPreviewRequest(registry, req.raw)?.key !== req.key) requestedPreview.set(null);
+  });
   const requestedTerminal = signal<string | null>(null);
   const requestedSubagent = signal<{ threadId: ThreadId | null } | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
@@ -1104,7 +1110,8 @@ export function Workspace(props: WorkspaceProps) {
               onToggleInspector={toggleInspector}
               onOpenHandoff={openHandoffDialog}
               onOpenCommandPalette={openCommandPaletteDialog}
-              onOpenTerminal={id => { requestedTerminal.set(id); openInspector(); }}
+              onOpenTerminal={id => { requestedPreview.set(null); requestedTerminal.set(id); openInspector(); }}
+              onOpenScriptPreview={req => { requestedTerminal.set(null); requestedPreview.set(req); openInspector(); }}
             />
 
             <If when={skippedNavBanner()}>
@@ -1247,6 +1254,8 @@ export function Workspace(props: WorkspaceProps) {
                 requestedFilePath={requestedFile()?.path}
                 requestedFileLine={requestedFile()?.line}
                 onClearRequestedFile={() => requestedFile.set(null)}
+                requestedPreview={requestedPreview()}
+                onPreviewOpened={() => requestedPreview.set(null)}
                 requestedTerminalId={requestedTerminal()}
                 onTerminalOpened={() => requestedTerminal.set(null)}
                 requestedSubagent={requestedSubagent()}
@@ -1355,6 +1364,8 @@ export function Workspace(props: WorkspaceProps) {
               requestedFilePath={requestedFile()?.path}
               requestedFileLine={requestedFile()?.line}
               onClearRequestedFile={() => requestedFile.set(null)}
+              requestedPreview={requestedPreview()}
+              onPreviewOpened={() => requestedPreview.set(null)}
               requestedTerminalId={requestedTerminal()}
               onTerminalOpened={() => requestedTerminal.set(null)}
               requestedSubagent={requestedSubagent()}

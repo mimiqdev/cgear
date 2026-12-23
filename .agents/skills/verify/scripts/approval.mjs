@@ -834,6 +834,25 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await verifyScript.click();
         await client.getByText("Process exited (code 8).", { exact: true }).waitFor();
         record("script-panel", (await terminalList()).length === 3, "confirmed action focuses the newly created PTY");
+        // Changing only the preview metadata must invalidate an already open menu.
+        await openScripts.click();
+        await verifyScript.waitFor();
+        fs.writeFileSync(manifestPath, JSON.stringify({
+          scripts: [{name: "Verify", command: "exit 8", icon: "test", autoOpenPreview: true,
+            previewUrl: "localhost:" + new URL(previewOrigin).port + "/script"}],
+        }));
+        await verifyScript.click();
+        await client.getByTestId("header-script-notice").filter({hasText:"Project scripts changed"}).waitFor();
+        record("script-preview-revalidate", (await terminalList()).length === 3 && previewRequests.length === 3,
+          "changed preview settings require a new selection before terminal creation or navigation");
+        await openScripts.click();
+        await verifyScript.getByText(/Preview · localhost:/).waitFor();
+        await verifyScript.click();
+        await pageFixture.waitFor({timeout: 10000});
+        record("script-preview", (await terminalList()).length === 4 && previewRequests.length === 4 &&
+          previewRequests.at(-1).url() === previewOrigin + "/script" &&
+          !previewRequests.at(-1).headers().authorization, "script opens its paired preview once after terminal input");
+        await client.getByTestId("preview-close").click();
         fs.unlinkSync(manifestPath);
         await changes.click();
         await branch.waitFor();
