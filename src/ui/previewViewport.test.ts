@@ -15,7 +15,10 @@ import {
   resolvePreviewViewport,
   resolvePreviewViewportDraft,
   resolvePreviewViewportLayout,
+  resolvePreviewViewportResizeArea,
   resizePreviewFreeformViewport,
+  resizePreviewViewportByKey,
+  resizePreviewViewportFromRail,
   rotatePreviewViewport,
   showPreviewToolbarDimensionsLabel,
   type PreviewViewportPresetId,
@@ -214,19 +217,218 @@ test("validates dimensions, locks aspect ratios and preserves typed input until 
       locked,
     ),
   ).toEqual({ width: 3840, height: 2160 });
+  expect(
+    resizePreviewFreeformViewport({ width: 1280, height: 720 }, { x: 120, y: 0 }, "east", undefined, 2),
+  ).toEqual({ width: 1340, height: 720 });
 });
 
-test("fits fixed viewports inside the panel without upscaling and stacks narrow toolbars", () => {
+test("resizes from every rail direction with centered boundaries, zoom coordinates and validation", () => {
+  const available = { width: 1120, height: 818 };
+  expect(
+    resizePreviewViewportFromRail(
+      { width: 1120, height: 818 },
+      { x: -100, y: -50 },
+      available,
+      1,
+      "southeast",
+    ),
+  ).toEqual({ width: 920, height: 718 });
+  expect(
+    resizePreviewViewportFromRail(
+      { width: 800, height: 600 },
+      { x: 300, y: 0 },
+      { width: 1200, height: 800 },
+      1,
+      "east",
+    ),
+  ).toEqual({ width: 1300, height: 600 });
+  expect(
+    resizePreviewViewportFromRail(
+      { width: 560, height: 409 },
+      { x: -100, y: 0 },
+      available,
+      2,
+      "east",
+    ),
+  ).toEqual({ width: 460, height: 409 });
+
+  const scaledStart = { width: 1920, height: 1080 };
+  const scaledAvailable = { width: 1000, height: 700 };
+  const zoom = 0.5;
+  expect(
+    resizePreviewViewportFromRail(
+      scaledStart,
+      { x: 10, y: 0 },
+      scaledAvailable,
+      zoom,
+      "east",
+    ),
+  ).toEqual({ width: 1960, height: 1080 });
+  expect(
+    resizePreviewViewportFromRail(
+      scaledStart,
+      { x: -10, y: 0 },
+      scaledAvailable,
+      zoom,
+      "west",
+    ),
+  ).toEqual({ width: 1960, height: 1080 });
+  expect(
+    resizePreviewViewportFromRail(
+      scaledStart,
+      { x: 0, y: 10 },
+      scaledAvailable,
+      zoom,
+      "south",
+    ),
+  ).toEqual({ width: 1920, height: 1120 });
+  expect(
+    resizePreviewViewportFromRail(
+      scaledStart,
+      { x: 0, y: -10 },
+      scaledAvailable,
+      zoom,
+      "north",
+    ),
+  ).toEqual({ width: 1920, height: 1120 });
+  for (const direction of [
+    "northeast",
+    "southeast",
+    "southwest",
+    "northwest",
+  ] as const) {
+    expect(
+      resizePreviewViewportFromRail(
+        scaledStart,
+        {
+          x: direction.includes("east") ? 10 : -10,
+          y: direction.includes("south") ? 10 : -10,
+        },
+        scaledAvailable,
+        zoom,
+        direction,
+      ),
+    ).toEqual({ width: 1960, height: 1120 });
+  }
+
+  expect(
+    resizePreviewViewportFromRail(
+      { width: 800, height: 400 },
+      { x: 100, y: 0 },
+      { width: 2000, height: 1000 },
+      1,
+      "east",
+      2,
+    ),
+  ).toEqual({ width: 1000, height: 500 });
+  expect(
+    resizePreviewViewportFromRail(
+      { width: 240, height: 240 },
+      { x: -500, y: -500 },
+      { width: 800, height: 800 },
+      1,
+      "east",
+    ),
+  ).toEqual({ width: 240, height: 240 });
+  expect(
+    resizePreviewViewportFromRail(
+      { width: 3840, height: 2160 },
+      { x: 500, y: 0 },
+      { width: 4000, height: 2200 },
+      1,
+      "east",
+    ),
+  ).toEqual({ width: 3840, height: 2160 });
+});
+
+test("resizes viewports with keyboard arrows, shift steps, aspect lock and zoom", () => {
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "east", "ArrowRight")).toEqual({
+    width: 810,
+    height: 600,
+  });
+  expect(
+    resizePreviewViewportByKey({ width: 800, height: 600 }, "east", "ArrowRight", true),
+  ).toEqual({ width: 850, height: 600 });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "east", "ArrowLeft")).toEqual({
+    width: 790,
+    height: 600,
+  });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "west", "ArrowLeft")).toEqual({
+    width: 810,
+    height: 600,
+  });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "west", "ArrowRight")).toEqual({
+    width: 790,
+    height: 600,
+  });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "north", "ArrowUp")).toEqual({
+    width: 800,
+    height: 610,
+  });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "north", "ArrowDown")).toEqual({
+    width: 800,
+    height: 590,
+  });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "south", "ArrowDown")).toEqual({
+    width: 800,
+    height: 610,
+  });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "south", "ArrowUp")).toEqual({
+    width: 800,
+    height: 590,
+  });
+  expect(
+    resizePreviewViewportByKey({ width: 800, height: 600 }, "southeast", "ArrowRight"),
+  ).toEqual({ width: 810, height: 600 });
+  expect(
+    resizePreviewViewportByKey({ width: 800, height: 600 }, "southeast", "ArrowUp"),
+  ).toEqual({ width: 800, height: 590 });
+  expect(
+    resizePreviewViewportByKey({ width: 800, height: 600 }, "northwest", "ArrowLeft"),
+  ).toEqual({ width: 810, height: 600 });
+  expect(
+    resizePreviewViewportByKey({ width: 800, height: 600 }, "northwest", "ArrowUp"),
+  ).toEqual({ width: 800, height: 610 });
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "east", "ArrowUp")).toBeNull();
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "south", "ArrowLeft")).toBeNull();
+  expect(resizePreviewViewportByKey({ width: 800, height: 600 }, "east", "Enter")).toBeNull();
+  expect(
+    resizePreviewViewportByKey({ width: 800, height: 400 }, "east", "ArrowRight", false, 2),
+  ).toEqual({ width: 810, height: 405 });
+  expect(
+    resizePreviewViewportByKey({ width: 800, height: 400 }, "north", "ArrowUp", true, 2),
+  ).toEqual({ width: 900, height: 450 });
+  expect(
+    resizePreviewViewportByKey(
+      { width: 800, height: 600 },
+      "east",
+      "ArrowRight",
+      false,
+      undefined,
+      2,
+    ),
+  ).toEqual({ width: 810, height: 600 });
+});
+
+test("fits fixed viewports inside the panel without upscaling, reserving rails and stacking narrow toolbars", () => {
   expect(
     resolvePreviewViewportLayout({ width: 800, height: 600 }, FILL_PREVIEW_VIEWPORT),
   ).toEqual({ fillsPanel: true, width: 800, height: 600, scale: 1 });
+  expect(resolvePreviewViewportResizeArea({ width: 320, height: 600 })).toEqual({
+    width: 300,
+    height: 580,
+  });
+  expect(resolvePreviewViewportResizeArea({ width: 0, height: 0 })).toEqual({
+    width: 1,
+    height: 1,
+  });
 
   const iphone = resolvePreviewViewport({ mode: "preset", preset: "iphone-12-pro" });
   const narrow = resolvePreviewViewportLayout({ width: 320, height: 600 }, iphone);
   expect(narrow.fillsPanel).toBe(false);
-  expect(Math.abs(narrow.height - 600)).toBeLessThan(0.001);
-  expect(Math.abs(narrow.width - (390 * 600) / 844)).toBeLessThan(0.001);
-  expect(Math.abs(narrow.scale - 600 / 844)).toBeLessThan(0.001);
+  expect(Math.abs(narrow.height - 580)).toBeLessThan(0.001);
+  expect(Math.abs(narrow.width - (390 * 580) / 844)).toBeLessThan(0.001);
+  expect(Math.abs(narrow.scale - 580 / 844)).toBeLessThan(0.001);
 
   const wide = resolvePreviewViewportLayout({ width: 1000, height: 1200 }, iphone);
   expect(wide).toEqual({ fillsPanel: false, width: 390, height: 844, scale: 1 });

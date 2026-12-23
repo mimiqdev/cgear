@@ -8,6 +8,7 @@
 export const PREVIEW_VIEWPORT_MIN_DIMENSION = 240;
 export const PREVIEW_VIEWPORT_MAX_DIMENSION = 3840;
 export const PREVIEW_VIEWPORT_MAX_AREA = 3840 * 2160;
+export const PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE = 10;
 
 export const PREVIEW_TOOLBAR_STACK_BREAKPOINT = 520;
 export const PREVIEW_TOOLBAR_DIMENSIONS_LABEL_BREAKPOINT = 640;
@@ -405,12 +406,17 @@ function resizeAtAspectRatio(
   return { width, height };
 }
 
+const normalizeZoomFactor = (zoomFactor: number): number =>
+  Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
+
 export function resizePreviewFreeformViewport(
   start: PreviewViewportSize,
   delta: { readonly x: number; readonly y: number },
   direction: PreviewViewportResizeDirection = "southeast",
   aspectRatio?: number,
+  zoomFactor = 1,
 ): PreviewViewportSize {
+  const normalizedZoomFactor = normalizeZoomFactor(zoomFactor);
   const horizontalDelta = direction.includes("east")
     ? delta.x
     : direction.includes("west")
@@ -421,8 +427,8 @@ export function resizePreviewFreeformViewport(
     : direction.includes("north")
       ? -delta.y
       : 0;
-  const desiredWidth = start.width + horizontalDelta;
-  const desiredHeight = start.height + verticalDelta;
+  const desiredWidth = start.width + horizontalDelta / normalizedZoomFactor;
+  const desiredHeight = start.height + verticalDelta / normalizedZoomFactor;
   if (validAspectRatio(aspectRatio)) {
     const controlsWidth = horizontalDelta !== 0 || direction === "east" || direction === "west";
     const controlsHeight = verticalDelta !== 0 || direction === "north" || direction === "south";
@@ -458,6 +464,84 @@ export function resizePreviewFreeformViewport(
   return { width, height };
 }
 
+export function resizePreviewViewportByKey(
+  start: PreviewViewportSize,
+  direction: PreviewViewportResizeDirection,
+  key: string,
+  shiftKey = false,
+  aspectRatio?: number,
+  zoomFactor = 1,
+): PreviewViewportSize | null {
+  const normalizedZoomFactor = normalizeZoomFactor(zoomFactor);
+  const controlsWidth = direction.includes("east") || direction.includes("west");
+  const controlsHeight = direction.includes("north") || direction.includes("south");
+  const step = (shiftKey ? 50 : 10) * normalizedZoomFactor;
+  const delta =
+    key === "ArrowLeft" && controlsWidth
+      ? { x: -step, y: 0 }
+      : key === "ArrowRight" && controlsWidth
+        ? { x: step, y: 0 }
+        : key === "ArrowUp" && controlsHeight
+          ? { x: 0, y: -step }
+          : key === "ArrowDown" && controlsHeight
+            ? { x: 0, y: step }
+            : null;
+  if (!delta) return null;
+  return resizePreviewFreeformViewport(start, delta, direction, aspectRatio, normalizedZoomFactor);
+}
+
+const resizeFromEndRail = (start: number, pointerDelta: number, available: number): number => {
+  const startEdge = start < available ? (available + start) / 2 : start;
+  const targetEdge = startEdge + pointerDelta;
+  return targetEdge <= available ? targetEdge * 2 - available : targetEdge;
+};
+
+const resizeFromStartRail = (start: number, pointerDelta: number, available: number): number => {
+  if (start > available) {
+    const distanceToFit = start - available;
+    return pointerDelta <= distanceToFit
+      ? start - pointerDelta
+      : available - (pointerDelta - distanceToFit) * 2;
+  }
+  const targetEdge = (available - start) / 2 + pointerDelta;
+  return targetEdge >= 0 ? available - targetEdge * 2 : available - targetEdge;
+};
+
+export function resizePreviewViewportFromRail(
+  start: PreviewViewportSize,
+  pointerDelta: { readonly x: number; readonly y: number },
+  available: PreviewViewportSize,
+  zoomFactor = 1,
+  direction: PreviewViewportResizeDirection = "southeast",
+  aspectRatio?: number,
+): PreviewViewportSize {
+  const normalizedZoomFactor = normalizeZoomFactor(zoomFactor);
+  const startWidth = start.width * normalizedZoomFactor;
+  const startHeight = start.height * normalizedZoomFactor;
+  const desiredWidth = direction.includes("east")
+    ? resizeFromEndRail(startWidth, pointerDelta.x, available.width)
+    : direction.includes("west")
+      ? resizeFromStartRail(startWidth, pointerDelta.x, available.width)
+      : startWidth;
+  const desiredHeight = direction.includes("south")
+    ? resizeFromEndRail(startHeight, pointerDelta.y, available.height)
+    : direction.includes("north")
+      ? resizeFromStartRail(startHeight, pointerDelta.y, available.height)
+      : startHeight;
+  const widthDelta = desiredWidth - startWidth;
+  const heightDelta = desiredHeight - startHeight;
+  return resizePreviewFreeformViewport(
+    start,
+    {
+      x: direction.includes("west") ? -widthDelta : widthDelta,
+      y: direction.includes("north") ? -heightDelta : heightDelta,
+    },
+    direction,
+    aspectRatio,
+    normalizedZoomFactor,
+  );
+}
+
 export interface PreviewViewportLayout {
   readonly fillsPanel: boolean;
   readonly width: number;
@@ -465,30 +549,48 @@ export interface PreviewViewportLayout {
   readonly scale: number;
 }
 
+export function resolvePreviewViewportResizeArea(container: PreviewViewportSize): PreviewViewportSize {
+  const containerWidth =
+    Number.isFinite(container.width) && container.width > 0 ? Math.round(container.width) : 0;
+  const containerHeight =
+    Number.isFinite(container.height) && container.height > 0 ? Math.round(container.height) : 0;
+  return {
+    width: Math.max(1, containerWidth - PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE * 2),
+    height: Math.max(1, containerHeight - PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE * 2),
+  };
+}
+
 /**
  * Direct previews have no remote browser guest to resize, so a fixed logical viewport is laid
- * out at its device CSS size and scaled down to fit the panel without upscaling.
+ * out at its device CSS size and scaled down to fit the panel without upscaling. Fixed
+ * viewports reserve the resize rails around the fitted viewport.
  */
 export function resolvePreviewViewportLayout(
   container: PreviewViewportSize,
   setting: PreviewViewportSetting,
 ): PreviewViewportLayout {
   const containerWidth =
-    Number.isFinite(container.width) && container.width > 0 ? container.width : 0;
+    Number.isFinite(container.width) && container.width > 0 ? Math.round(container.width) : 0;
   const containerHeight =
-    Number.isFinite(container.height) && container.height > 0 ? container.height : 0;
+    Number.isFinite(container.height) && container.height > 0 ? Math.round(container.height) : 0;
   if (setting._tag === "fill") {
     return {
       fillsPanel: true,
-      width: Math.max(1, Math.round(containerWidth)),
-      height: Math.max(1, Math.round(containerHeight)),
+      width: Math.max(1, containerWidth),
+      height: Math.max(1, containerHeight),
       scale: 1,
     };
   }
-  const scale =
-    containerWidth > 0 && containerHeight > 0
-      ? Math.min(1, containerWidth / setting.width, containerHeight / setting.height)
-      : 1;
+  if (containerWidth <= 0 || containerHeight <= 0) {
+    return {
+      fillsPanel: false,
+      width: setting.width,
+      height: setting.height,
+      scale: 1,
+    };
+  }
+  const available = resolvePreviewViewportResizeArea({ width: containerWidth, height: containerHeight });
+  const scale = Math.min(1, available.width / setting.width, available.height / setting.height);
   return {
     fillsPanel: false,
     width: setting.width * scale,

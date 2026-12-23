@@ -1,4 +1,10 @@
 import { test, expect, open, type App } from "nsh/test";
+import {
+  PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE,
+  resolvePreviewViewportResizeArea,
+  resizePreviewViewportFromRail,
+  type PreviewViewportResizeDirection,
+} from "./previewViewport";
 
 async function openPreview(options?: Parameters<typeof open>[1]): Promise<App> {
   const app = await open("./previewPanel.fixture.tsx", {
@@ -34,6 +40,66 @@ async function waitForFrameRatio(app: App, expected: number, tolerance = 0.01) {
     return Math.abs(layout.width / layout.height - expected) < tolerance;
   });
   return app.layout("id:preview-viewport-frame")!;
+}
+
+const RESIZE_HANDLE_DIRECTIONS: readonly PreviewViewportResizeDirection[] = [
+  "north",
+  "northeast",
+  "east",
+  "southeast",
+  "south",
+  "southwest",
+  "west",
+  "northwest",
+];
+
+const RESIZE_HANDLE_LABELS: Record<PreviewViewportResizeDirection, string> = {
+  north: "Resize browser viewport from top edge",
+  northeast: "Resize browser viewport from top-right corner",
+  east: "Resize browser viewport from right edge",
+  southeast: "Resize browser viewport from bottom-right corner",
+  south: "Resize browser viewport from bottom edge",
+  southwest: "Resize browser viewport from bottom-left corner",
+  west: "Resize browser viewport from left edge",
+  northwest: "Resize browser viewport from top-left corner",
+};
+
+const RESIZE_HANDLE_GROW_DRAGS: Record<PreviewViewportResizeDirection, { x: number; y: number }> = {
+  north: { x: 0, y: -20 },
+  northeast: { x: 20, y: -20 },
+  east: { x: 20, y: 0 },
+  southeast: { x: 20, y: 20 },
+  south: { x: 0, y: 20 },
+  southwest: { x: -20, y: 20 },
+  west: { x: -20, y: 0 },
+  northwest: { x: -20, y: -20 },
+};
+
+async function setViewportInputs(app: App, width: number, height: number): Promise<void> {
+  await app.clear("id:preview-viewport-width");
+  await app.type("id:preview-viewport-width", String(width));
+  await app.submit("id:preview-viewport-width");
+  await app.clear("id:preview-viewport-height");
+  await app.type("id:preview-viewport-height", String(height));
+  await app.submit("id:preview-viewport-height");
+  await app.waitUntil(
+    () =>
+      app.value("id:preview-viewport-width") === String(width) &&
+      app.value("id:preview-viewport-height") === String(height),
+  );
+}
+
+async function expectHandlesInside(app: App, host: NonNullable<ReturnType<App["layout"]>>) {
+  for (const direction of RESIZE_HANDLE_DIRECTIONS) {
+    const handle = `id:preview-viewport-resize-${direction}`;
+    const box = await waitForLayout(app, handle);
+    expect(box.hidden).toBe(false);
+    expect(box.clipped).toBe(false);
+    expect(box.x).toBeGreaterThanOrEqual(host.x - 0.5);
+    expect(box.x + box.width).toBeLessThanOrEqual(host.x + host.width + 0.5);
+    expect(box.y).toBeGreaterThanOrEqual(host.y - 0.5);
+    expect(box.y + box.height).toBeLessThanOrEqual(host.y + host.height + 0.5);
+  }
 }
 
 test("thread change, disconnect and scope revocation dispose the preview without automatic reopening", async () => {
@@ -273,6 +339,317 @@ test("keeps URL and script filtering, scoped address focus and focus restoration
     expect(app.shows("id:preview-viewport-toolbar")).toBe(false);
     await app.keyboard.press("a");
     await app.waitUntil(() => app.value("id:preview-address") === "a");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("renders eight resize handles and drags every rail without reopening the page", async () => {
+  const app = await openPreview();
+  try {
+    await openPage(app);
+    for (const direction of RESIZE_HANDLE_DIRECTIONS) {
+      expect(app.shows(`id:preview-viewport-resize-${direction}`)).toBe(false);
+    }
+
+    await setViewportInputs(app, 800, 600);
+    await waitForFrameRatio(app, 800 / 600);
+    const host = await waitForLayout(app, "id:preview-viewport-host");
+    const frame = await waitForLayout(app, "id:preview-viewport-frame");
+    expect(Math.abs(frame.width - 800)).toBeLessThan(1.5);
+    expect(Math.abs(frame.height - 600)).toBeLessThan(1.5);
+    await expectHandlesInside(app, host);
+
+    const rail = PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE;
+    const boxes = Object.fromEntries(
+      RESIZE_HANDLE_DIRECTIONS.map((direction) => [
+        direction,
+        app.layout(`id:preview-viewport-resize-${direction}`)!,
+      ]),
+    );
+    expect(Math.abs(boxes.north.y - (frame.y - rail))).toBeLessThan(0.5);
+    expect(Math.abs(boxes.east.x - (frame.x + frame.width))).toBeLessThan(0.5);
+    expect(Math.abs(boxes.south.y - (frame.y + frame.height))).toBeLessThan(0.5);
+    expect(Math.abs(boxes.west.x - (frame.x - rail))).toBeLessThan(0.5);
+    for (const direction of RESIZE_HANDLE_DIRECTIONS) {
+      const handle = `id:preview-viewport-resize-${direction}`;
+      const node = app.accessibility(handle);
+      expect(node?.role).toBe("button");
+      expect(node?.label).toBe(`${RESIZE_HANDLE_LABELS[direction]}. Use arrow keys to resize.`);
+    }
+
+    for (const direction of RESIZE_HANDLE_DIRECTIONS) {
+      await setViewportInputs(app, 800, 600);
+      const beforeHost = app.layout("id:preview-viewport-host")!;
+      const beforeFrame = app.layout("id:preview-viewport-frame")!;
+      const available = resolvePreviewViewportResizeArea({
+        width: beforeHost.width,
+        height: beforeHost.height,
+      });
+      const scale = beforeFrame.width / 800;
+      const pointer = RESIZE_HANDLE_GROW_DRAGS[direction];
+      const expected = resizePreviewViewportFromRail(
+        { width: 800, height: 600 },
+        pointer,
+        available,
+        scale,
+        direction,
+      );
+      const address = app.value("id:preview-address");
+      await app.drag(`id:preview-viewport-resize-${direction}`, pointer);
+      await app.waitUntil(
+        () =>
+          app.value("id:preview-viewport-width") === String(expected.width) &&
+          app.value("id:preview-viewport-height") === String(expected.height),
+      );
+      await waitForFrameRatio(app, expected.width / expected.height);
+      expect(app.value("id:preview-address")).toBe(address);
+      expect(app.shows("id:preview-page")).toBe(true);
+      const updatedHost = app.layout("id:preview-viewport-host")!;
+      await expectHandlesInside(app, updatedHost);
+    }
+
+    await app.press("id:preview-viewport-fit");
+    await app.waitUntil(() => !app.shows("id:preview-viewport-resize-east"));
+
+    await app.press("id:preview-viewport-preset");
+    await app.waitFor("text:iPhone 12 Pro");
+    await app.press("text:iPhone 12 Pro");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "390" && app.value("id:preview-viewport-height") === "844",
+    );
+    await app.dragAndHold("id:preview-viewport-resize-east", { x: 30, y: 0 });
+    await app.waitUntil(() => app.value("id:preview-viewport-width") !== "390");
+    const liveWidth = app.value("id:preview-viewport-width")!;
+    expect(app.shows("id:preview-viewport-resize-badge")).toBe(true);
+    expect(app.texts("id:preview-viewport-resize-badge")[0]).toBe(`${liveWidth} × 844`);
+    expect(app.shows("id:preview-page")).toBe(true);
+    await app.drop();
+    await app.waitUntil(() => app.texts().includes("Custom"));
+    expect(app.value("id:preview-viewport-height")).toBe("844");
+    expect(app.shows("id:preview-viewport-resize-badge")).toBe(false);
+
+    await setViewportInputs(app, 800, 400);
+    await app.press("id:preview-viewport-lock");
+    await app.waitUntil(
+      () => app.accessibility("id:preview-viewport-lock")?.label === "Unlock viewport aspect ratio",
+    );
+    const lockedHost = app.layout("id:preview-viewport-host")!;
+    const lockedFrame = app.layout("id:preview-viewport-frame")!;
+    const lockedScale = lockedFrame.width / 800;
+    const lockedExpected = resizePreviewViewportFromRail(
+      { width: 800, height: 400 },
+      { x: 20, y: 0 },
+      resolvePreviewViewportResizeArea({ width: lockedHost.width, height: lockedHost.height }),
+      lockedScale,
+      "east",
+      2,
+    );
+    expect(lockedExpected.width).toBe(840);
+    expect(lockedExpected.height).toBe(420);
+    await app.drag("id:preview-viewport-resize-east", { x: 20, y: 0 });
+    await app.waitUntil(
+      () =>
+        app.value("id:preview-viewport-width") === "840" &&
+        app.value("id:preview-viewport-height") === "420",
+    );
+    await waitForFrameRatio(app, 2);
+
+    await app.press("id:preview-viewport-lock");
+    await app.waitUntil(
+      () => app.accessibility("id:preview-viewport-lock")?.label === "Lock viewport aspect ratio",
+    );
+    await setViewportInputs(app, 800, 400);
+    await app.drag("id:preview-viewport-resize-east", { x: -1000, y: 0 });
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "240" && app.value("id:preview-viewport-height") === "400",
+    );
+    expect(app.shows("id:preview-viewport-resize-east")).toBe(true);
+    await expectHandlesInside(app, app.layout("id:preview-viewport-host")!);
+    expect(app.shows("id:preview-page")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("resizes the viewport from focused handles with arrow keys and aspect lock", async () => {
+  const app = await openPreview();
+  try {
+    await openPage(app);
+    await setViewportInputs(app, 800, 400);
+    for (let index = 0; index < 4; index++) await app.keyboard.press("Tab");
+
+    await app.keyboard.press("ArrowUp");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "800" && app.value("id:preview-viewport-height") === "410",
+    );
+    await app.keyboard.press("Shift+ArrowDown");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "800" && app.value("id:preview-viewport-height") === "360",
+    );
+    await app.keyboard.press("ArrowLeft");
+    await app.keyboard.press("alt+ArrowUp");
+    await app.keyboard.press("Enter");
+    expect(app.value("id:preview-viewport-width")).toBe("800");
+    expect(app.value("id:preview-viewport-height")).toBe("360");
+
+    await app.keyboard.press("Tab");
+    await app.keyboard.press("ArrowRight");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "810" && app.value("id:preview-viewport-height") === "360",
+    );
+
+    await setViewportInputs(app, 800, 400);
+    await app.press("id:preview-viewport-lock");
+    await app.waitUntil(
+      () => app.accessibility("id:preview-viewport-lock")?.label === "Unlock viewport aspect ratio",
+    );
+    await app.type("id:preview-viewport-height", "0");
+    await app.keyboard.press("Backspace");
+    for (let index = 0; index < 4; index++) await app.keyboard.press("Tab");
+
+    await app.keyboard.press("ArrowUp");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "820" && app.value("id:preview-viewport-height") === "410",
+    );
+    await app.keyboard.press("Shift+ArrowUp");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "920" && app.value("id:preview-viewport-height") === "460",
+    );
+    await app.keyboard.press("ArrowDown");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "900" && app.value("id:preview-viewport-height") === "450",
+    );
+    await waitForFrameRatio(app, 2);
+    expect(app.shows("id:preview-page")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keeps handles inside a narrow fitted viewport and maps drags through the layout scale", async () => {
+  const app = await openPreview({ width: 390, height: 844 });
+  try {
+    await openPage(app);
+    await app.press("id:preview-viewport-preset");
+    await app.waitFor("text:iPhone SE");
+    await app.press("text:iPhone SE");
+    await app.waitUntil(
+      () => app.value("id:preview-viewport-width") === "375" && app.value("id:preview-viewport-height") === "667",
+    );
+    const host = await waitForLayout(app, "id:preview-viewport-host");
+    const frame = await waitForFrameRatio(app, 375 / 667);
+    expect(frame.width).toBeLessThan(375);
+    await expectHandlesInside(app, host);
+    const toolbar = await waitForLayout(app, "id:preview-viewport-toolbar");
+    expect(toolbar.clipped).toBe(false);
+    for (const direction of RESIZE_HANDLE_DIRECTIONS) {
+      const box = await waitForLayout(app, `id:preview-viewport-resize-${direction}`);
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(390.5);
+    }
+
+    const scale = frame.width / 375;
+    const available = resolvePreviewViewportResizeArea({ width: host.width, height: host.height });
+    const pointer = { x: 15, y: 15 };
+    const expected = resizePreviewViewportFromRail(
+      { width: 375, height: 667 },
+      pointer,
+      available,
+      scale,
+      "southeast",
+    );
+    await app.drag("id:preview-viewport-resize-southeast", pointer);
+    await app.waitUntil(
+      () =>
+        app.value("id:preview-viewport-width") === String(expected.width) &&
+        app.value("id:preview-viewport-height") === String(expected.height),
+    );
+    await waitForFrameRatio(app, expected.width / expected.height);
+    await expectHandlesInside(app, app.layout("id:preview-viewport-host")!);
+
+    await app.press("id:preview-viewport-rotate");
+    await app.waitUntil(
+      () =>
+        app.value("id:preview-viewport-width") === String(expected.height) &&
+        app.value("id:preview-viewport-height") === String(expected.width),
+    );
+    const rotated = await waitForFrameRatio(app, expected.height / expected.width);
+    expect(rotated.width).toBeLessThanOrEqual(390);
+    await expectHandlesInside(app, app.layout("id:preview-viewport-host")!);
+
+    await app.setViewport(960, 900);
+    await app.waitUntil(() => {
+      const widePreset = app.layout("id:preview-viewport-preset");
+      const wideInput = app.layout("id:preview-viewport-width");
+      return (
+        widePreset !== null &&
+        wideInput !== null &&
+        Math.abs(wideInput.y - widePreset.y) < 1
+      );
+    });
+    await expectHandlesInside(app, await waitForLayout(app, "id:preview-viewport-host"));
+  } finally {
+    app.dispose();
+  }
+});
+
+test("tears down resize handles and transient drag state on disconnect, permission loss and thread switch", async () => {
+  const app = await openPreview();
+  try {
+    await openPage(app);
+    await setViewportInputs(app, 800, 600);
+    await app.waitFor("id:preview-viewport-resize-east");
+    await app.dragAndHold("id:preview-viewport-resize-east", { x: 30, y: 0 });
+    await app.waitUntil(() => app.value("id:preview-viewport-width") === "860");
+    expect(app.shows("id:preview-viewport-resize-badge")).toBe(true);
+
+    await app.press("id:network");
+    await app.waitUntil(
+      () =>
+        !app.shows("id:preview-page") &&
+        !app.shows("id:preview-viewport-resize-east") &&
+        !app.shows("id:preview-viewport-resize-badge"),
+    );
+    expect(app.texts().some((text) => text.includes("Preview disconnected"))).toBe(true);
+    await app.drop();
+
+    await app.press("id:network");
+    await app.waitFor("id:preview-address");
+    expect(app.shows("id:preview-page")).toBe(false);
+    expect(app.shows("id:preview-viewport-resize-east")).toBe(false);
+    await app.type("id:preview-address", "localhost:3000");
+    await app.press("id:preview-go");
+    await app.waitFor("id:preview-page");
+    await setViewportInputs(app, 800, 600);
+    await app.waitFor("id:preview-viewport-resize-east");
+
+    await app.press("id:grant");
+    await app.waitUntil(
+      () =>
+        !app.shows("id:preview-page") &&
+        !app.shows("id:preview-viewport-resize-east") &&
+        !app.shows("id:preview-viewport-resize-badge"),
+    );
+    expect(app.texts().some((text) => text.includes("preview:operate"))).toBe(true);
+    await app.press("id:grant");
+    await app.waitFor("id:preview-address");
+    expect(app.shows("id:preview-page")).toBe(false);
+    expect(app.shows("id:preview-viewport-resize-east")).toBe(false);
+
+    await app.type("id:preview-address", "localhost:3000");
+    await app.press("id:preview-go");
+    await app.waitFor("id:preview-page");
+    await setViewportInputs(app, 800, 600);
+    await app.waitFor("id:preview-viewport-resize-east");
+    await app.press("id:switch");
+    await app.waitUntil(
+      () =>
+        !app.shows("id:preview-page") &&
+        !app.shows("id:preview-viewport-resize-east") &&
+        !app.shows("id:preview-viewport-resize-badge"),
+    );
+    expect(app.texts().some((text) => text.includes("Loading…"))).toBe(false);
   } finally {
     app.dispose();
   }
