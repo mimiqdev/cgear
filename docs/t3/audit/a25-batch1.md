@@ -73,3 +73,5 @@
 4. **无状态 HTTP 不推送 `notifications/tools/list_changed`**：`/mcp` 仍为无状态 `POST` JSON-RPC，`initialize` 维持 `capabilities.tools.listChanged = false`；客户端在实例刷新后重新请求 `tools/list` / `tool_search` / `orchestrator_capabilities` 即可立即看到一致结果。
 5. **缺失的工具组与元数据工具**：工作树状态/交接、线程元数据更新、项目/环境/附件/预览/Issue/设备/工作流等工具组及 `resolveAgentTools`（外部 MCP 服务器与技能覆盖）仍待后续批次与对应跨组接口。
 6. **未验证 `tool_search` 空查询字节预算**：为兼容现有 `server_integration.rs` 要求空查询返回全部 14 个完整 schema，字节预算目前仅作用于非空查询；后续若将空查询也纳入 8_000 字节上限，需同步调整测试与 Pi 扩展提示。
+
+2026-12-24 [B41](b41-import.md) 新增 cgear_thread_import。完整目录现为 5 个直接工具和 15 个延迟工具，子代理隐藏导入和 PR 监控，保留 13 个延迟工具。

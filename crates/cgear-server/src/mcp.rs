@@ -147,6 +147,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &[],
     },
     ToolSpec {
+        name: "cgear_thread_import",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &[],
+    },
+    ToolSpec {
         name: "cgear_thread_send",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -313,6 +321,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_task_dispose",
     "cgear_thread_list",
     "cgear_thread_read",
+    "cgear_thread_import",
     "cgear_thread_send",
     "cgear_thread_interrupt",
     "cgear_pending_request_list",
@@ -336,6 +345,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_task_dispose",
     "cgear_thread_list",
     "cgear_thread_read",
+    "cgear_thread_import",
     "cgear_thread_send",
     "cgear_thread_interrupt",
     "cgear_pending_request_list",
@@ -698,6 +708,7 @@ impl OrchestratorMcpService {
             )),
             "cgear_thread_list" => self.thread_list(args),
             "cgear_thread_read" => self.thread_read(args).await,
+            "cgear_thread_import" => self.thread_import(args).await,
             "cgear_thread_send" => self.thread_send(args).await,
             "cgear_thread_interrupt" => self.thread_interrupt(args).await,
             "cgear_pending_request_list" => self.pending_request_list(args),
@@ -2858,6 +2869,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "idempotentHint": true
             }
         }),
+        thread_import::definition(),
         json!({
             "name": "cgear_thread_send",
             "description": "Send a message to another thread. mode auto queues when the target is running; queue always queues; steer steers an active run; restart interrupts then sends.",
@@ -3447,3 +3459,6 @@ mod tests {
         assert!(bytes > 0 && bytes < 32_768, "unexpected deferred size: {bytes}");
     }
 }
+
+#[path = "thread_import.rs"]
+mod thread_import;

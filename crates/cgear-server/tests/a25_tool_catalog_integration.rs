@@ -416,9 +416,9 @@ async fn instance_capability_gating_and_refresh_consistency() {
             .as_array()
             .unwrap()
             .len(),
-        18
+        19
     );
-    for blocked in ["tool_search", "tool_call", "delegate_task", "cgear_thread_list"] {
+    for blocked in ["tool_search", "tool_call", "delegate_task", "cgear_thread_list", "cgear_thread_import"] {
         let res = mcp_call(h.addr, &tok_codex, blocked, json!({})).await;
         assert_eq!(res["isError"], true, "{blocked} should be blocked: {res}");
         assert_eq!(res["structuredContent"]["error"]["code"], "tool_unavailable");
@@ -545,7 +545,7 @@ async fn subagent_scope_hides_and_blocks_watch_tool_while_preserving_delegation(
         .expect("prepare child run");
     let child_tok = child_env.env[CGEAR_MCP_BEARER_TOKEN_ENV].clone();
 
-    // Child keeps all 5 eager tools (delegation preserved), but watch_pull_request is hidden & blocked.
+    // Child keeps all 5 eager tools (delegation preserved), but watch_pull_request and cgear_thread_import are hidden and blocked.
     assert_eq!(mcp_list(h.addr, &child_tok).await.len(), 5);
     let child_all = mcp_call(h.addr, &child_tok, "tool_search", json!({})).await;
     let child_deferred: Vec<&str> = child_all["structuredContent"]["tools"]
@@ -556,6 +556,9 @@ async fn subagent_scope_hides_and_blocks_watch_tool_while_preserving_delegation(
         .collect();
     assert_eq!(child_deferred.len(), 13, "{child_deferred:?}");
     assert!(!child_deferred.contains(&"watch_pull_request"));
+    assert!(!child_deferred.contains(&"cgear_thread_import"));
+    let blocked = mcp_call(h.addr, &child_tok, "cgear_thread_import", json!({})).await;
+    assert_eq!(blocked["isError"], true, "{blocked}");
 
     let child_watch_search =
         mcp_call(h.addr, &child_tok, "tool_search", json!({ "query": "watch" })).await;

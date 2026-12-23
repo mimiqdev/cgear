@@ -71,6 +71,8 @@ In Settings, search for “theme”. Select an Auto, Light or Dark tile to previ
 
 Search Settings for “keyboard shortcuts” to record shortcuts for the palette, settings, sidebar and history navigation. Escape cancels recording. Use Outside inputs to protect editing, and reset either conflicting shortcut to restore its default.
 
+Use the deferred MCP tool `cgear_thread_import` to [import conversation history](docs/t3/audit/b41-import.md) into the current local project. A continuation is optional and runs only on initial creation.
+
 Search Settings for “Add MCP server” to edit stdio commands or HTTP endpoints on the selected server. Verify the target server before saving. Some sensitive fields are masked in the editor. The current API can return environment variables and headers in plain text.
 
 Search Settings for “inherit model” and open Sources to inspect or reset a project override. New threads use the project override first, then the last model used for that project on this device, then the provider default. Resetting the override leaves existing threads unchanged.

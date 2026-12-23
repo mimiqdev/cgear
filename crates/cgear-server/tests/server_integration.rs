@@ -807,6 +807,7 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
             "cgear_pending_request_respond",
             "cgear_task_dispose",
             "cgear_task_wake_policy",
+            "cgear_thread_import",
             "cgear_thread_interrupt",
             "cgear_thread_list",
             "cgear_thread_read",
@@ -1172,6 +1173,66 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     assert_eq!(cancelled["structuredContent"]["cancelled"], true);
     assert_eq!(cancelled["structuredContent"]["status"], "cancelled");
     assert_eq!(cancelled["structuredContent"]["workState"], "cancelled");
+
+    let import = json!({
+        "source":{"environmentId":"remote","threadId":"source","handoffId":"transfer1"},
+        "projectId":project_id,"title":"History",
+        "modelSelection":{"instanceId":"pi","model":"default"},
+        "messages":[{"role":"user","text":"old","createdAt":"2026-01-01T00:00:00Z"},
+            {"role":"assistant","text":"answer","createdAt":"2026-01-01T00:00:01Z"}]
+    });
+    let (a,b) = tokio::join!(
+        mcp_call_tool(addr,&mcp_token,301,"cgear_thread_import",import.clone()),
+        mcp_call_tool(addr,&mcp_token,302,"cgear_thread_import",import.clone())
+    );
+    for result in [&a,&b] {
+        assert_eq!(result["isError"],false,"{result}");
+        assert!(result["structuredContent"]["runId"].is_null());
+    }
+    let imported = &a["structuredContent"]["threadId"];
+    assert_eq!(imported,&b["structuredContent"]["threadId"]);
+    assert_ne!(a["structuredContent"]["created"],b["structuredContent"]["created"]);
+    let read = mcp_call_tool(
+        addr, &mcp_token, 306, "cgear_thread_read", json!({"threadId": imported}),
+    ).await;
+    let detail = &read["structuredContent"];
+    assert_eq!(detail["runs"], json!([]), "{read}");
+    assert_eq!(detail["thread"]["itemCount"], 2);
+    assert_eq!(detail["items"][0]["text"], "old");
+    assert_eq!(detail["items"][1]["text"], "answer");
+    assert!(detail["items"].as_array().unwrap().iter().all(|v| v["runId"].is_null()));
+    for (field, invalid) in [
+        ("role", json!("system")),
+        ("createdAt", json!("not a date")),
+        ("runId", json!("remote")),
+    ] {
+        let mut malformed = import.clone();
+        malformed["messages"][0][field] = invalid;
+        let bad = mcp_call_tool(addr, &mcp_token, 307, "cgear_thread_import", malformed).await;
+        assert_eq!(bad["isError"], true, "{bad}");
+    }
+    let mut changed = import.clone();
+    changed["projectId"] = json!("other");
+    let rejected = mcp_call_tool(addr,&mcp_token,303,"cgear_thread_import",changed).await;
+    assert_eq!(rejected["isError"],true,"{rejected}");
+    let mut continued = import.clone();
+    continued["source"]["handoffId"] = json!("transfer2");
+    continued["runtimeMode"] = json!("full-access");
+    continued["continuationPrompt"] = json!("continue");
+    let first = mcp_call_tool(addr,&mcp_token,304,"cgear_thread_import",continued.clone()).await;
+    let replay = mcp_call_tool(addr,&mcp_token,305,"cgear_thread_import",continued).await;
+    assert!(first["structuredContent"]["runId"].is_string(),"{first}");
+    assert_ne!(first["structuredContent"]["threadId"],*imported);
+    assert_eq!(first["structuredContent"]["runId"],replay["structuredContent"]["runId"]);
+
+    let state = mcp_call_tool(
+        addr, &mcp_token, 308, "cgear_thread_read",
+        json!({"threadId":first["structuredContent"]["threadId"]}),
+    ).await;
+    let continued_thread = &state["structuredContent"];
+    assert_eq!(continued_thread["runs"].as_array().unwrap().len(), 1);
+    assert_ne!(continued_thread["thread"]["runtimeMode"], "full-access");
+    assert_eq!(continued_thread["items"][2]["text"], "continue");
 
     // cgear_thread_send + cgear_thread_interrupt drive another thread over MCP.
     let sent = mcp_call_tool(

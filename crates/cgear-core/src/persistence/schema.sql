@@ -440,3 +440,13 @@ CREATE TABLE IF NOT EXISTS checkpoint_recovery (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     files_pending INTEGER NOT NULL CHECK(files_pending IN (0, 1))
 );
+
+-- An external transcript is independent of a peer's live handoff.
+CREATE TABLE IF NOT EXISTS thread_imports (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    source_environment TEXT NOT NULL,
+    source_thread TEXT NOT NULL,
+    handoff_id TEXT NOT NULL,
+    continuation_run_id TEXT,
+    UNIQUE(source_environment, source_thread, handoff_id)
+);
