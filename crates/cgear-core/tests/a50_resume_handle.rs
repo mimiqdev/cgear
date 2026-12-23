@@ -20,6 +20,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Default)]
 struct FakeState {
+    rewinds: Vec<cgear_contracts::ProviderCheckpointRewind>,
+    refuse_rewind: bool,
     opened: Vec<(ProviderOpenSessionInput, String)>,
     started: Vec<ProviderStartTurnInput>,
     closed: Vec<SessionId>,
@@ -220,6 +222,21 @@ impl ProviderAdapter for FakeResumeAdapter {
         &self,
         _input: ProviderRespondRequestInput,
     ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    fn supports_checkpoint_rewind(&self) -> bool {
+        self.driver == ProviderDriverKind::Codex
+    }
+
+    async fn rewind_checkpoint(
+        &self, input: cgear_contracts::ProviderCheckpointRewind,
+    ) -> Result<(), cgear_contracts::ProviderRewindFailure> {
+        let mut state = self.state.lock().unwrap();
+        state.rewinds.push(input);
+        if state.refuse_rewind {
+            return Err(cgear_contracts::ProviderRewindFailure::Refused("diverged".into()));
+        }
         Ok(())
     }
 
@@ -735,4 +752,100 @@ async fn start_turn_does_not_fall_back_on_late_close_or_blank_latest_native_id()
         );
         worker2.shutdown().await;
     }
+}
+
+#[derive(Default)]
+struct RewindEngine {
+    restores: Mutex<usize>,
+    fail_restore: Mutex<bool>,
+}
+
+#[async_trait]
+impl cgear_core::CheckpointEngine for RewindEngine {
+    async fn capture(&self, _: &str, _: &ThreadId, run: &RunId) -> anyhow::Result<(String, String)> {
+        Ok((format!("refs/test/{run}"), "tree".into()))
+    }
+
+    async fn check_rollback_safety(
+        &self, _: &str, _: &str,
+    ) -> anyhow::Result<cgear_contracts::CheckpointRollbackSafety> {
+        Ok(cgear_contracts::CheckpointRollbackSafety {
+            safe: true, reason: None, dirty_files: vec![],
+        })
+    }
+
+    async fn rollback(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        *self.restores.lock().unwrap() += 1;
+        anyhow::ensure!(!*self.fail_restore.lock().unwrap(), "locked");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_rewind_uses_real_turn_bindings_and_retries_only_the_failed_stage() {
+    let orch = make_orchestrator();
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(FakeResumeAdapter::new("codex", ProviderDriverKind::Codex, "native"));
+    let engine = Arc::new(RewindEngine::default());
+    registry.register(adapter.clone(), "Codex", true);
+    registry.set_checkpoint_engine(engine.clone());
+    orch.set_checkpoint_engine(engine.clone());
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let project = create_project(&orch, "codex").await;
+    let thread = create_thread(&orch, &project, "codex", RuntimeMode::Auto).await;
+    let mut runs = Vec::new();
+    for text in ["keep", "discard"] {
+        let id = send_message(&orch, &thread, text, None, None).await;
+        wait_for_run_status(&orch, &thread, &id, RunStatus::Completed).await;
+        wait_until("checkpoint", || orch.get_thread_detail(&thread).unwrap().unwrap()
+            .checkpoints.iter().any(|cp| cp.run_id == id && cp.status == cgear_contracts::CheckpointStatus::Captured)).await;
+        runs.push(id);
+    }
+    // Simulate a queue reorder. The first delivered run was enqueued last.
+    orch.db().lock().unwrap().connection().execute(
+        "UPDATE runs SET ordinal = 3 WHERE id = ?1", [runs[0].as_str()]
+    ).unwrap();
+    let rollback = || OrchestrationCommand::CheckpointRollback {
+        command_id: CommandId::generate(),
+        thread_id: thread.clone(), run_id: runs[0].clone(),
+    };
+    adapter.state.lock().unwrap().refuse_rewind = true;
+    let receipt = orch.dispatch(rollback()).await.unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+    assert!(receipt.error.as_deref().unwrap().contains("diverged"), "{receipt:?}");
+    assert_eq!(*engine.restores.lock().unwrap(), 0);
+    adapter.state.lock().unwrap().refuse_rewind = false;
+    *engine.fail_restore.lock().unwrap() = true;
+    let failed = orch.dispatch(rollback()).await.unwrap();
+    assert!(failed.error.unwrap().contains("after native rewind"));
+    assert_eq!(*engine.restores.lock().unwrap(), 1);
+    let blocked = orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(), thread_id: thread.clone(), run_id: RunId::generate(),
+        text: "blocked".into(), created_by: Actor::User, creation_source: CreationSource::Client,
+        sender_thread_id: None, model_selection: None, queue_if_running: false, attachments: vec![],
+    }).await.unwrap();
+    assert_eq!(blocked.status, CommandReceiptStatus::Rejected);
+    *engine.fail_restore.lock().unwrap() = false;
+    let cmd = rollback();
+    let (a, b) = tokio::join!(orch.dispatch(cmd.clone()), orch.dispatch(cmd));
+    let accepted = a.unwrap();
+    assert_eq!(accepted.status, CommandReceiptStatus::Accepted, "{accepted:?}");
+    assert_eq!(accepted, b.unwrap());
+    assert_eq!(*engine.restores.lock().unwrap(), 2);
+    {
+        let state = adapter.state.lock().unwrap();
+        assert_eq!(state.rewinds.len(), 2);
+        assert_eq!(state.rewinds[1].native_thread_id, "native-1");
+        assert_eq!(state.rewinds[1].turns, vec![
+            (runs[0].clone(), "turn-settle-codex-1".into()),
+            (runs[1].clone(), "turn-settle-codex-2".into()),
+        ]);
+    }
+    assert!(orch.execute_checkpoint_rollback(&thread, &runs[1]).await.is_err());
+    let detail = orch.get_thread_detail(&thread).unwrap().unwrap();
+    assert_eq!(detail.thread.latest_run_id.as_ref(), Some(&runs[0]));
+    assert_eq!(detail.runs.len(), 2);
+    let context = ProjectionStore::list_context_items(orch.db().lock().unwrap().connection(), &thread).unwrap();
+    assert!(!context.iter().any(|item| matches!(item, cgear_contracts::TurnItem::UserMessage { text, .. } if text == "discard")));
+    worker.shutdown().await;
 }

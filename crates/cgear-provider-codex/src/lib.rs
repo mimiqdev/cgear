@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod elicitation;
 pub mod models;
+pub mod revert;
 pub mod rpc;
 pub mod status;
 
@@ -15,6 +16,13 @@ pub use elicitation::{
 pub use models::{
     CODEX_DEFAULT_MODEL, build_catalog, codex_capabilities, default_model_entry,
     parse_model_list_response,
+};
+pub use revert::{
+    CodexKnownTurn, CodexKnownTurnStatus, CodexRevertError, CodexRevertResult,
+    CodexRevertStrategy, CodexRollbackPlan, CodexRollbackTarget, CodexRollbackThreadInput,
+    CodexRollbackThreadOutput, CodexThreadHistoryMetadata, CodexThreadHistoryMode,
+    MissingKnownTurnsPolicy, read_thread_history_metadata, resolve_codex_rollback_plan,
+    revert_codex_thread, revert_codex_thread_after_turn, revert_codex_thread_from_known_turns,
 };
 pub use rpc::{
     CODEX_CLIENT_NAME, CODEX_CLIENT_VERSION, CodexRpcConnection, CodexRpcError, CodexRpcIncoming,

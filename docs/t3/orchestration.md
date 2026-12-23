@@ -1,5 +1,7 @@
 # 把工作台的编排能力交给 Agent
 
+2026-12-23 [检查点回退](audit/a54-batch1.md)保留目标轮与可查时间线。服务端核对实际派发顺序和 Codex 原生历史，跨轮回退需要在线会话。文件恢复失败时请重试同一检查点。原生结果未知且会话丢失时无法自动恢复。
+
 2026-12-23 [Pi 续接](audit/a53-batch1.md)以 get_state 返回的 sessionFile 为准。[Codex MCP 表单](audit/a55-batch1.md)通过 permission 和 user-input 投递。未支持的表单直接取消，审批由用户确认。
 
 2026-12-23 [工具目录](audit/a25-batch1.md)按运行所属实例和线程过滤。未注册、已禁用及不支持 MCP 的实例只保留 orchestrator_capabilities。委派子线程不能使用 watch_pull_request。

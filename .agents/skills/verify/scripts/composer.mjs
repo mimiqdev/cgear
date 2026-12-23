@@ -164,6 +164,21 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
       "retried CSV reads back with matching bytes and MIME");
     for (const name of ["notes.csv", "pixel.png"]) await page.getByLabel("Remove " + name).click();
     await page.getByTestId("composer-attachments").waitFor({ state: "hidden" });
+    for (const [prefix, key, expected] of [
+      ["/g", "Enter", "/goal "],
+      ["/", "Tab", "/compact "],
+      ["/g", "Escape", "/g"],
+    ]) {
+      await input.fill(prefix);
+      const goal = page.getByTestId("composer-command-goal");
+      await goal.waitFor();
+      if (key === "Tab") await input.press("ArrowDown");
+      await input.press(key);
+      await goal.waitFor({ state: "hidden" });
+      record("composer-slash-" + key, await input.inputValue() === expected
+        && await input.evaluate(el => el === document.activeElement)
+        && sentMessages === 0 && dispatches === 0, key + " keeps focus without sending");
+    }
     const dismiss = page.getByLabel("Dismiss mention suggestions");
     for (const [key, accept, expected] of [
       ["ArrowUp", "Tab", "@probe7.txt "],

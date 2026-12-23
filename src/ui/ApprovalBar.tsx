@@ -1,5 +1,16 @@
-import type { Accessor, Signal } from "nsh";
-import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import type { Accessor, InputRef, ScrollRef, Signal, ViewRef } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+} from "nsh";
 import { Button, Input, Menu, MenuItem, MenuSeparator } from "nsh/base";
 
 import type {
@@ -69,6 +80,14 @@ interface QuestionDraft {
   readonly custom: string;
 }
 
+interface QuestionDraftState {
+  readonly answers: Record<string, QuestionDraft>;
+  readonly step: number;
+  readonly collapsedQuestionId: string | null;
+}
+
+const AUTO_ADVANCE_DELAY_MS = 200;
+
 type PendingAttempt =
   | {
       readonly kind: "approval";
@@ -96,7 +115,9 @@ interface RequestAttemptState {
 
 interface ApprovalTracker {
   readonly revision: Signal<number>;
+  readonly focusedCardKey: Signal<string | null>;
   readonly entries: Map<string, RequestAttemptState>;
+  readonly questionDrafts: Map<string, QuestionDraftState>;
 }
 
 const approvalTrackers = new WeakMap<ClientRegistry, ApprovalTracker>();
@@ -106,7 +127,9 @@ function getApprovalTracker(registry: ClientRegistry): ApprovalTracker {
   if (tracker === undefined) {
     tracker = {
       revision: signal(0),
+      focusedCardKey: signal(null),
       entries: new Map(),
+      questionDrafts: new Map(),
     };
     approvalTrackers.set(registry, tracker);
   }
@@ -118,7 +141,80 @@ function requestTargetKey(
   threadId: ThreadId,
   requestId: string,
 ): string {
-  return `${environmentId}\0${threadId}\0${requestId}`;
+  return JSON.stringify([environmentId, threadId, requestId]);
+}
+
+function parseRequestTargetKey(
+  key: string,
+): { environmentId: EnvironmentId; threadId: ThreadId; requestId: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string" &&
+      typeof parsed[2] === "string"
+    ) {
+      return {
+        environmentId: parsed[0],
+        threadId: parsed[1],
+        requestId: parsed[2],
+      };
+    }
+  } catch {
+    // Ignore malformed key.
+  }
+  return null;
+}
+
+function emptyQuestionDraftState(): QuestionDraftState {
+  return {
+    answers: {},
+    step: 0,
+    collapsedQuestionId: null,
+  };
+}
+
+function updateQuestionDraftState(
+  tracker: ApprovalTracker,
+  key: string,
+  mutate: (state: QuestionDraftState) => QuestionDraftState,
+): QuestionDraftState {
+  const prev = tracker.questionDrafts.get(key) ?? emptyQuestionDraftState();
+  const next = mutate(prev);
+  tracker.questionDrafts.set(key, next);
+  tracker.revision.update((value) => value + 1);
+  return next;
+}
+
+function deleteQuestionDraftState(tracker: ApprovalTracker, key: string): void {
+  if (tracker.questionDrafts.delete(key)) {
+    tracker.revision.update((value) => value + 1);
+  }
+}
+
+function isBlockedByOverlay(): boolean {
+  const doc = (
+    globalThis as unknown as {
+      document?: {
+        activeElement?: { closest?: (selector: string) => unknown } | null;
+        querySelector?: (selector: string) => unknown;
+      };
+    }
+  ).document;
+  if (doc === undefined) return false;
+  if (
+    doc.activeElement?.closest?.(
+      '[role="dialog"], [aria-modal="true"], [role="menu"], [role="combobox"], [data-slot$="popup"]',
+    )
+  ) {
+    return true;
+  }
+  if (doc.querySelector?.('[role="dialog"], [aria-modal="true"], [role="menu"]')) {
+    return true;
+  }
+  return false;
 }
 
 function emptyAttemptState(): RequestAttemptState {
@@ -297,6 +393,7 @@ interface RequestErrorRowProps {
 function RequestErrorRow(props: RequestErrorRowProps) {
   return (
     <View
+      role="alert"
       testID={props.testID}
       class="flex-row items-start gap-2 rounded-lg border px-2.5 py-2"
       classList={{
@@ -430,8 +527,8 @@ export function ApprovalBar(props: ApprovalBarProps) {
     };
   });
 
-  // Prune resolved non-in-flight attempt state for the currently viewed thread/children
-  // so a request reopened later by a server delivery failure starts cleanly.
+  // Prune resolved non-in-flight attempt and question-draft state for loaded threads
+  // so resolved requests discard drafts while other threads/environments retain theirs.
   effect(() => {
     const envId = activeEnvId();
     const currentDetail = detail();
@@ -457,22 +554,68 @@ export function ApprovalBar(props: ApprovalBarProps) {
     }
 
     untracked(() => {
-      const prefix = `${envId}\0`;
-      const keysToDelete: string[] = [];
-      for (const [key, state] of tracker.entries) {
-        if (state.inFlight || !key.startsWith(prefix)) continue;
-        const rest = key.slice(prefix.length);
-        const sep = rest.indexOf("\0");
-        if (sep === -1) continue;
-        const threadId = rest.slice(0, sep);
-        if (trackedThreads.has(threadId) && !activePendingKeys.has(key)) {
-          keysToDelete.push(key);
+      const shouldPrune = (key: string): boolean => {
+        const parsed = parseRequestTargetKey(key);
+        if (parsed === null || parsed.environmentId !== envId) return false;
+        if (tracker.entries.get(key)?.inFlight) return false;
+        if (trackedThreads.has(parsed.threadId)) {
+          return !activePendingKeys.has(key);
         }
+        const loaded = environmentStore.getThreadDetail(parsed.threadId);
+        if (loaded === null) return false;
+        const live = loaded.pendingRequests.find((entry) => entry.id === parsed.requestId);
+        return live === undefined || live.status !== "pending";
+      };
+
+      const attemptKeysToDelete: string[] = [];
+      for (const key of tracker.entries.keys()) {
+        if (shouldPrune(key)) attemptKeysToDelete.push(key);
       }
-      for (const key of keysToDelete) {
+      for (const key of attemptKeysToDelete) {
         deleteAttemptState(tracker, key);
       }
+
+      const draftKeysToDelete: string[] = [];
+      for (const key of tracker.questionDrafts.keys()) {
+        if (shouldPrune(key)) draftKeysToDelete.push(key);
+      }
+      for (const key of draftKeysToDelete) {
+        deleteQuestionDraftState(tracker, key);
+      }
+
+      const focusedKey = tracker.focusedCardKey();
+      if (focusedKey !== null && shouldPrune(focusedKey)) {
+        tracker.focusedCardKey.set(null);
+      }
     });
+  });
+
+  const activeShortcutCardKey = computed<string | null>(() => {
+    const candidates: string[] = [];
+    for (const entry of currentEntries()) {
+      if (
+        isQuestionRequest(entry.request) &&
+        entry.request.status === "pending" &&
+        (entry.request.questions?.length ?? 0) > 0
+      ) {
+        candidates.push(entry.key);
+      }
+    }
+    for (const entry of childEntries()) {
+      if (
+        isQuestionRequest(entry.request) &&
+        entry.request.status === "pending" &&
+        (entry.request.questions?.length ?? 0) > 0
+      ) {
+        candidates.push(
+          requestTargetKey(entry.environmentId, entry.threadId, entry.request.id),
+        );
+      }
+    }
+    if (candidates.length === 0) return null;
+    const focused = tracker.focusedCardKey();
+    if (focused !== null && candidates.includes(focused)) return focused;
+    return candidates[0] ?? null;
   });
 
   const isMainTargetValid = (environmentId: EnvironmentId, threadId: ThreadId): boolean => {
@@ -510,6 +653,14 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   isTargetValid={() =>
                     isMainTargetValid(entry().environmentId, entry().threadId)
                   }
+                  isShortcutOwner={() =>
+                    activeShortcutCardKey() ===
+                    requestTargetKey(
+                      entry().environmentId,
+                      entry().threadId,
+                      entry().request.id,
+                    )
+                  }
                 />
               )}
             </Each>
@@ -530,6 +681,14 @@ export function ApprovalBar(props: ApprovalBarProps) {
                       entry().environmentId,
                       entry().taskId ?? "",
                       entry().threadId,
+                    )
+                  }
+                  isShortcutOwner={() =>
+                    activeShortcutCardKey() ===
+                    requestTargetKey(
+                      entry().environmentId,
+                      entry().threadId,
+                      entry().request.id,
                     )
                   }
                   onJump={() => {
@@ -588,6 +747,7 @@ interface RequestCardProps {
   request: Accessor<RuntimeRequest>;
   threadName: Accessor<string>;
   isTargetValid: () => boolean;
+  isShortcutOwner: Accessor<boolean>;
   isChild?: boolean;
   onJump?: () => void;
 }
@@ -599,22 +759,55 @@ function RequestCard(props: RequestCardProps) {
   const targetThreadId = props.threadId;
   const targetRequestId = props.requestId;
   const targetKey = requestTargetKey(targetEnvironmentId, targetThreadId, targetRequestId);
+  const macPlatform = platform.os === "macos";
 
   let disposed = false;
+  let autoAdvanceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingFocusQuestionId: string | null = null;
+  let activeOptionRefs: Array<ViewRef | undefined> = [];
+  let activeCustomInputRef: InputRef | undefined;
+  let activeRenderedQuestionId: string | null = null;
+  let questionScrollRef: ScrollRef | undefined;
+  let focusedOptionIndex = 0;
+
+  const clearAutoAdvance = () => {
+    if (autoAdvanceTimer !== null) {
+      clearTimeout(autoAdvanceTimer);
+      autoAdvanceTimer = null;
+    }
+  };
+
   cleanup(() => {
     disposed = true;
+    clearAutoAdvance();
+    if (untracked(() => props.tracker.focusedCardKey()) === targetKey) {
+      props.tracker.focusedCardKey.set(null);
+    }
   });
 
-  const drafts = signal<Record<string, QuestionDraft>>({});
-  const questionStep = signal(0);
   const feedbackOpen = signal(false);
   const feedbackText = signal("");
   const localError = signal<string | null>(null);
+  const optionsFocusWithin = signal(false);
+  const customInputFocused = signal(false);
+  const optimisticSingleSelect = signal<{
+    questionId: string;
+    optionValue: string;
+  } | null>(null);
 
   const attemptState = computed<RequestAttemptState | null>(() => {
     props.tracker.revision();
     return props.tracker.entries.get(targetKey) ?? null;
   });
+
+  const questionDraftState = computed<QuestionDraftState>(() => {
+    props.tracker.revision();
+    return props.tracker.questionDrafts.get(targetKey) ?? emptyQuestionDraftState();
+  });
+
+  const drafts = computed(() => questionDraftState().answers);
+  const questionStep = computed(() => questionDraftState().step);
+  const collapsedQuestionId = computed(() => questionDraftState().collapsedQuestionId);
 
   const targetDetail = computed(() =>
     props.registry.getStore(targetEnvironmentId)?.getThreadDetail(targetThreadId) ?? null,
@@ -692,23 +885,149 @@ function RequestCard(props: RequestCardProps) {
     if (list.length === 0) return null;
     return list[safeStep()] ?? null;
   });
+  const activeQuestionList = computed<UserInputQuestion[]>(() => {
+    const current = activeQuestion();
+    return current === null ? [] : [current];
+  });
+  const isCollapsed = computed(() => {
+    const collapsedId = collapsedQuestionId();
+    const active = activeQuestion();
+    return collapsedId !== null && active !== null && collapsedId === active.id;
+  });
   const isLastStep = computed(() => {
     const total = totalQuestions();
     return total <= 1 || safeStep() >= total - 1;
   });
   const status = computed(() => requestStatusMeta(props.request().status));
+  const shortcutOptionCount = computed(() => {
+    if (!props.isShortcutOwner() || !questionMode() || actionsDisabled() || isCollapsed()) {
+      return 0;
+    }
+    const active = activeQuestion();
+    if (active === null) return 0;
+    return Math.min(active.options.length, 9);
+  });
+  const shortcutBadgePrefix = computed(() => {
+    if (shortcutOptionCount() <= 0 || !customInputFocused()) return "";
+    return macPlatform ? "⌥" : "Alt+";
+  });
 
   effect(() => {
     const total = totalQuestions();
-    if (total === 0 && questionStep() !== 0) questionStep.set(0);
-    else if (total > 0 && questionStep() >= total) questionStep.set(total - 1);
+    const rawStep = questionStep();
+    if (total === 0 && rawStep !== 0) {
+      updateQuestionDraftState(props.tracker, targetKey, (state) => ({ ...state, step: 0 }));
+    } else if (total > 0 && rawStep >= total) {
+      updateQuestionDraftState(props.tracker, targetKey, (state) => ({
+        ...state,
+        step: total - 1,
+      }));
+    }
+  });
+
+  // Clear pending auto-advance when the active question changes, actions become
+  // disabled, or the card collapses.
+  effect(() => {
+    const activeId = activeQuestion()?.id ?? null;
+    const disabled = actionsDisabled();
+    const collapsed = isCollapsed();
+    if (disabled || collapsed || activeId === null) {
+      clearAutoAdvance();
+      optimisticSingleSelect.set(null);
+      return;
+    }
+    return () => {
+      clearAutoAdvance();
+    };
   });
 
   const draftFor = (questionId: string): QuestionDraft =>
     drafts()[questionId] ?? { selected: [], custom: "" };
 
   const updateDraft = (questionId: string, next: QuestionDraft) => {
-    drafts.update((current) => ({ ...current, [questionId]: next }));
+    updateQuestionDraftState(props.tracker, targetKey, (state) => ({
+      ...state,
+      answers: { ...state.answers, [questionId]: next },
+    }));
+  };
+
+  // Clear optimistic single-select state once the draft reflects it or the question changes.
+  effect(() => {
+    const pending = optimisticSingleSelect();
+    const active = activeQuestion();
+    if (pending === null) return;
+    if (active === null || active.multiSelect || active.id !== pending.questionId) {
+      optimisticSingleSelect.set(null);
+      return;
+    }
+    const current = draftFor(active.id);
+    if (current.custom.trim() === "" && current.selected.includes(pending.optionValue)) {
+      optimisticSingleSelect.set(null);
+    }
+  });
+
+  const targetFocusIndexFor = (question: UserInputQuestion): number => {
+    const current = draftFor(question.id);
+    if (question.allowCustomAnswer === false || current.custom.trim() === "") {
+      for (let idx = 0; idx < question.options.length; idx += 1) {
+        const val = question.options[idx]?.value ?? question.options[idx]?.label ?? "";
+        if (current.selected.includes(val)) return idx;
+      }
+    }
+    return 0;
+  };
+
+  const focusActiveQuestionTarget = (question: UserInputQuestion) => {
+    if (disposed || actionsDisabled() || isCollapsed()) return;
+    if (activeRenderedQuestionId !== question.id) return;
+    if (question.options.length > 0) {
+      const targetIdx = targetFocusIndexFor(question);
+      focusedOptionIndex = targetIdx;
+      const target = activeOptionRefs[targetIdx] ?? activeOptionRefs[0];
+      target?.focus();
+    } else if (question.allowCustomAnswer !== false) {
+      activeCustomInputRef?.focus();
+    }
+  };
+
+  const setQuestionStep = (nextStep: number, focusTarget = false) => {
+    const total = totalQuestions();
+    if (total === 0) return;
+    const clamped = Math.min(Math.max(0, nextStep), total - 1);
+    clearAutoAdvance();
+    optimisticSingleSelect.set(null);
+    localError.set(null);
+    const nextQuestion = questions()[clamped] ?? null;
+    if (focusTarget && nextQuestion !== null) {
+      if (activeRenderedQuestionId === nextQuestion.id) {
+        pendingFocusQuestionId = null;
+        queueMicrotask(() => {
+          if (disposed) return;
+          focusActiveQuestionTarget(nextQuestion);
+        });
+      } else {
+        pendingFocusQuestionId = nextQuestion.id;
+      }
+    }
+    updateQuestionDraftState(props.tracker, targetKey, (state) => ({
+      ...state,
+      step: clamped,
+    }));
+    questionScrollRef?.scrollTo({ y: 0, animated: false });
+  };
+
+  const toggleCollapsed = () => {
+    const active = activeQuestion();
+    if (active === null) return;
+    const willCollapse = !isCollapsed();
+    if (willCollapse) {
+      clearAutoAdvance();
+      optimisticSingleSelect.set(null);
+    }
+    updateQuestionDraftState(props.tracker, targetKey, (state) => ({
+      ...state,
+      collapsedQuestionId: willCollapse ? active.id : null,
+    }));
   };
 
   const hasAnswerFor = (question: UserInputQuestion): boolean => {
@@ -721,21 +1040,43 @@ function RequestCard(props: RequestCardProps) {
     if (actionsDisabled()) return;
     const current = draftFor(question.id);
     if (question.multiSelect) {
-      const selected = current.selected.includes(value)
-        ? current.selected.filter((entry) => entry !== value)
-        : [...current.selected, value];
-      updateDraft(question.id, { selected, custom: current.custom });
-    } else {
-      updateDraft(question.id, { selected: [value], custom: "" });
+      const wasCustomActive =
+        question.allowCustomAnswer !== false && current.custom.trim() !== "";
+      const baseSelected = wasCustomActive ? [] : current.selected;
+      const selected = baseSelected.includes(value)
+        ? baseSelected.filter((entry) => entry !== value)
+        : [...baseSelected, value];
+      updateDraft(question.id, { selected, custom: "" });
       localError.set(null);
-      if (safeStep() < totalQuestions() - 1) {
-        questionStep.update((idx) => Math.min(idx + 1, totalQuestions() - 1));
-      }
+      return;
     }
+
+    const originStep = safeStep();
+    const originQuestionId = question.id;
+    const shouldAutoAdvance = originStep < totalQuestions() - 1;
+    const hadQuestionFocus = optionsFocusWithin() || customInputFocused();
+    updateDraft(question.id, { selected: [value], custom: "" });
+    localError.set(null);
+    clearAutoAdvance();
+    if (!shouldAutoAdvance) {
+      optimisticSingleSelect.set(null);
+      return;
+    }
+    optimisticSingleSelect.set({ questionId: originQuestionId, optionValue: value });
+    autoAdvanceTimer = setTimeout(() => {
+      autoAdvanceTimer = null;
+      if (disposed || actionsDisabled() || isCollapsed()) return;
+      if (activeQuestion()?.id !== originQuestionId || safeStep() !== originStep) return;
+      setQuestionStep(originStep + 1, hadQuestionFocus);
+    }, AUTO_ADVANCE_DELAY_MS);
   };
 
   const updateCustom = (questionId: string, text: string) => {
     const current = draftFor(questionId);
+    if (text.trim() !== "") {
+      clearAutoAdvance();
+      optimisticSingleSelect.set(null);
+    }
     updateDraft(questionId, {
       selected: text.trim() !== "" ? [] : current.selected,
       custom: text,
@@ -743,6 +1084,15 @@ function RequestCard(props: RequestCardProps) {
   };
 
   const isOptionSelected = (question: UserInputQuestion, value: string): boolean => {
+    const optimistic = optimisticSingleSelect();
+    if (
+      !question.multiSelect &&
+      optimistic !== null &&
+      optimistic.questionId === question.id &&
+      optimistic.optionValue === value
+    ) {
+      return true;
+    }
     const current = draftFor(question.id);
     if (question.allowCustomAnswer !== false && current.custom.trim() !== "") return false;
     return current.selected.includes(value);
@@ -752,6 +1102,124 @@ function RequestCard(props: RequestCardProps) {
     const option = question.options[optionIndex];
     return option?.value ?? option?.label ?? "";
   };
+
+  const selectOptionByIndex = (optionIndex: number) => {
+    if (actionsDisabled() || isCollapsed()) return;
+    const active = activeQuestion();
+    if (active === null) return;
+    if (optionIndex < 0 || optionIndex >= active.options.length) return;
+    toggleOption(active, optionValue(active, optionIndex));
+  };
+
+  // Bind arrow navigation only while focus is inside this question's options group
+  // (never inside text inputs or outside the card), moving focus without selecting.
+  effect(() => {
+    const withinOptions = optionsFocusWithin();
+    const inCustom = customInputFocused();
+    const active = activeQuestion();
+    if (!withinOptions || inCustom || active === null || actionsDisabled() || isCollapsed()) {
+      return;
+    }
+
+    const unbinders = [
+      keymap.bind(
+        "down",
+        () => {
+          if (isBlockedByOverlay()) return;
+          const current = activeQuestion();
+          if (current === null || current.options.length === 0) return;
+          const nextIdx = (focusedOptionIndex + 1) % current.options.length;
+          focusedOptionIndex = nextIdx;
+          activeOptionRefs[nextIdx]?.focus();
+        },
+        { when: "notEditing" },
+      ),
+      keymap.bind(
+        "up",
+        () => {
+          if (isBlockedByOverlay()) return;
+          const current = activeQuestion();
+          if (current === null || current.options.length === 0) return;
+          const count = current.options.length;
+          const nextIdx = (focusedOptionIndex - 1 + count) % count;
+          focusedOptionIndex = nextIdx;
+          activeOptionRefs[nextIdx]?.focus();
+        },
+        { when: "notEditing" },
+      ),
+      keymap.bind(
+        "right",
+        () => {
+          if (isBlockedByOverlay()) return;
+          if (safeStep() < totalQuestions() - 1) {
+            setQuestionStep(safeStep() + 1, true);
+          }
+        },
+        { when: "notEditing" },
+      ),
+      keymap.bind(
+        "left",
+        () => {
+          if (isBlockedByOverlay()) return;
+          if (safeStep() > 0) {
+            setQuestionStep(safeStep() - 1, true);
+          }
+        },
+        { when: "notEditing" },
+      ),
+    ];
+
+    return () => {
+      for (const unbind of unbinders) {
+        unbind();
+      }
+    };
+  });
+
+  // Bind 1-9 (or Alt+1-9 / Ctrl+1-9 while typing in the custom answer box) for
+  // the single active shortcut-owning question card.
+  effect(() => {
+    const count = shortcutOptionCount();
+    const inCustom = customInputFocused();
+    if (count <= 0) return;
+
+    const unbinders: Array<() => void> = [];
+    if (inCustom) {
+      for (let i = 1; i <= count; i += 1) {
+        const digit = i;
+        const onShortcut = () => {
+          if (isBlockedByOverlay()) return;
+          selectOptionByIndex(digit - 1);
+        };
+        unbinders.push(keymap.bind(`alt+${digit}`, onShortcut, { when: "always", repeat: false }));
+        if (macPlatform) {
+          unbinders.push(
+            keymap.bind(`ctrl+${digit}`, onShortcut, { when: "always", repeat: false }),
+          );
+        }
+      }
+    } else {
+      for (let i = 1; i <= count; i += 1) {
+        const digit = i;
+        unbinders.push(
+          keymap.bind(
+            String(digit),
+            () => {
+              if (isBlockedByOverlay()) return;
+              selectOptionByIndex(digit - 1);
+            },
+            { when: "notEditing", repeat: false },
+          ),
+        );
+      }
+    }
+
+    return () => {
+      for (const unbind of unbinders) {
+        unbind();
+      }
+    };
+  });
 
   const canDispatchNow = (): boolean => {
     if (disposed) return false;
@@ -911,13 +1379,13 @@ function RequestCard(props: RequestCardProps) {
         const field = form()?.fields.get(question.id);
         if (answer === null && field?.required === false) continue;
         if (field && Array.isArray(answer) && (answer.length < field.min || answer.length > field.max)) {
-          questionStep.set(idx);
+          setQuestionStep(idx, true);
           localError.set(answer.length < field.min
             ? `Choose at least ${field.min} options.` : `Choose at most ${field.max} options.`);
           return;
         }
         if (answer === null) {
-          questionStep.set(idx);
+          setQuestionStep(idx, true);
           localError.set(`Answer "${question.header || question.question}" before submitting.`);
           return;
         }
@@ -940,6 +1408,9 @@ function RequestCard(props: RequestCardProps) {
   return (
     <View
       testID={`approval-card-${targetRequestId}`}
+      onFocusIn={() => {
+        props.tracker.focusedCardKey.set(targetKey);
+      }}
       class="gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5"
     >
       <View class="flex-row items-center gap-2">
@@ -968,6 +1439,24 @@ function RequestCard(props: RequestCardProps) {
           >
             {`${safeStep() + 1} / ${totalQuestions()}`}
           </Text>
+        </If>
+        <If when={questionMode() && totalQuestions() > 0}>
+          <Button
+            expanded={!isCollapsed()}
+            accessibilityLabel={
+              isCollapsed()
+                ? "Show the question and its options"
+                : "Hide the question and its options"
+            }
+            onPress={toggleCollapsed}
+            testID={`question-toggle-${targetRequestId}`}
+            class="size-6 items-center justify-center rounded-md transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <UiIcon
+              name={isCollapsed() ? "chevronDown" : "chevronUp"}
+              class="size-3.5 shrink-0 tint-muted-foreground"
+            />
+          </Button>
         </If>
         <If when={awaitingSync() && isPending()}>
           <UiBadge
@@ -1038,107 +1527,199 @@ function RequestCard(props: RequestCardProps) {
             </View>
           </If>
 
-          <If when={activeQuestion()}>
-            {(question) => (
-              <View class="gap-2">
-                <View class="gap-0.5">
-                  <If when={question().header !== ""}>
-                    <Text class="text-xs font-medium text-muted-foreground">
-                      {question().header}{form()?.fields.get(question().id)?.required === false ? " (optional)" : ""}
-                    </Text>
-                  </If>
-                  <View selectable>
-                    <Text class="text-sm text-foreground">{question().question}</Text>
-                  </View>
-                </View>
+          <Each of={activeQuestionList()} key={(q) => q.id}>
+            {(question) => {
+              const rowQuestion = untracked(() => question());
+              const rowQuestionId = rowQuestion.id;
+              const rowOptionRefs: Array<ViewRef | undefined> = [];
+              let rowCustomRef: InputRef | undefined;
+              let rowDisposed = false;
 
-                <If when={question().options.length > 0}>
-                  <View class="flex-row flex-wrap gap-1.5">
-                    <Each
-                      of={question().options}
-                      key={(option) => `${question().id}:${option.value ?? option.label}`}
+              activeRenderedQuestionId = rowQuestionId;
+              activeOptionRefs = rowOptionRefs;
+              activeCustomInputRef = rowCustomRef;
+              focusedOptionIndex = Math.min(
+                focusedOptionIndex,
+                Math.max(0, rowQuestion.options.length - 1),
+              );
+
+              if (pendingFocusQuestionId === rowQuestionId) {
+                pendingFocusQuestionId = null;
+                queueMicrotask(() => {
+                  if (rowDisposed || disposed) return;
+                  focusActiveQuestionTarget(question());
+                });
+              }
+
+              cleanup(() => {
+                rowDisposed = true;
+                if (activeRenderedQuestionId === rowQuestionId) {
+                  activeRenderedQuestionId = null;
+                  activeOptionRefs = [];
+                  activeCustomInputRef = undefined;
+                  optionsFocusWithin.set(false);
+                  customInputFocused.set(false);
+                }
+              });
+
+              return (
+                <View class="gap-2">
+                  <View class="gap-0.5">
+                    <If when={question().header !== ""}>
+                      <Text class="text-xs font-medium text-muted-foreground">
+                        {question().header}{form()?.fields.get(question().id)?.required === false ? " (optional)" : ""}
+                      </Text>
+                    </If>
+                    <View selectable>
+                      <Text
+                        class={
+                          isCollapsed()
+                            ? "truncate text-xs text-muted-foreground"
+                            : "text-sm text-foreground"
+                        }
+                      >
+                        {question().question}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <If when={!isCollapsed()}>
+                    <Scroll
+                      ref={(el) => {
+                        questionScrollRef = el;
+                      }}
+                      style={{ maxHeight: 200 }}
+                      contentClass="gap-2"
                     >
-                      {(option, index) => (
-                        <Button
-                          disabled={actionsDisabled()}
-                          onPress={() =>
-                            toggleOption(
-                              question(),
-                              optionValue(question(), index()),
-                            )
-                          }
-                          selected={isOptionSelected(
-                            question(),
-                            optionValue(question(), index()),
-                          )}
-                          accessibilityState={{
-                            selected: isOptionSelected(
-                              question(),
-                              optionValue(question(), index()),
-                            ),
-                          }}
-                          class="flex-row items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition active:opacity-80 disabled:opacity-40"
-                          classList={{
-                            "border-primary bg-primary/15 text-foreground": isOptionSelected(
-                              question(),
-                              optionValue(question(), index()),
-                            ),
-                            "border-border/80 bg-background/80 text-foreground hover:bg-accent/70":
-                              !isOptionSelected(
-                                question(),
-                                optionValue(question(), index()),
-                              ),
-                          }}
+                      <If when={question().options.length > 0}>
+                        <View
+                          role="group"
+                          onFocusIn={() => optionsFocusWithin.set(true)}
+                          onFocusOut={() => optionsFocusWithin.set(false)}
+                          class="flex-row flex-wrap gap-1.5"
                         >
-                          <View
-                            class="size-3 shrink-0 border"
-                            classList={{
-                              "rounded-full": !question().multiSelect,
-                              "rounded-sm": question().multiSelect,
-                              "border-primary bg-primary": isOptionSelected(
-                                question(),
-                                optionValue(question(), index()),
-                              ),
-                              "border-muted-foreground": !isOptionSelected(
-                                question(),
-                                optionValue(question(), index()),
-                              ),
-                            }}
-                          />
-                          <View class="min-w-0 gap-0.5">
-                            <Text class="text-xs font-medium text-foreground">
-                              {option().label}
-                            </Text>
-                            <If
-                              when={
-                                option().description !== "" &&
-                                option().description !== option().label
-                              }
-                            >
-                              <Text class="text-xs text-muted-foreground">
-                                {option().description}
-                              </Text>
-                            </If>
-                          </View>
-                        </Button>
-                      )}
-                    </Each>
-                  </View>
-                </If>
+                          <Each
+                            of={question().options}
+                            key={(option) => `${question().id}:${option.value ?? option.label}`}
+                          >
+                            {(option, index) => (
+                              <Button
+                                ref={(el) => {
+                                  rowOptionRefs[index()] = el;
+                                }}
+                                testID={`answer-option-${targetRequestId}-${question().id}-${index()}`}
+                                disabled={actionsDisabled()}
+                                onFocusIn={() => {
+                                  focusedOptionIndex = index();
+                                }}
+                                onPress={() =>
+                                  toggleOption(
+                                    question(),
+                                    optionValue(question(), index()),
+                                  )
+                                }
+                                selected={isOptionSelected(
+                                  question(),
+                                  optionValue(question(), index()),
+                                )}
+                                accessibilityState={{
+                                  selected: isOptionSelected(
+                                    question(),
+                                    optionValue(question(), index()),
+                                  ),
+                                }}
+                                class="flex-row items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                                classList={{
+                                  "border-primary bg-primary/15 text-foreground": isOptionSelected(
+                                    question(),
+                                    optionValue(question(), index()),
+                                  ),
+                                  "border-border/80 bg-background/80 text-foreground hover:bg-accent/70":
+                                    !isOptionSelected(
+                                      question(),
+                                      optionValue(question(), index()),
+                                    ),
+                                }}
+                              >
+                                <View
+                                  class="size-3 shrink-0 border"
+                                  classList={{
+                                    "rounded-full": !question().multiSelect,
+                                    "rounded-sm": question().multiSelect,
+                                    "border-primary bg-primary": isOptionSelected(
+                                      question(),
+                                      optionValue(question(), index()),
+                                    ),
+                                    "border-muted-foreground": !isOptionSelected(
+                                      question(),
+                                      optionValue(question(), index()),
+                                    ),
+                                  }}
+                                />
+                                <View class="min-w-0 gap-0.5">
+                                  <Text class="text-xs font-medium text-foreground">
+                                    {option().label}
+                                  </Text>
+                                  <If
+                                    when={
+                                      option().description !== "" &&
+                                      option().description !== option().label
+                                    }
+                                  >
+                                    <Text class="text-xs text-muted-foreground">
+                                      {option().description}
+                                    </Text>
+                                  </If>
+                                </View>
+                                <If when={shortcutOptionCount() > 0 && index() < 9}>
+                                  <Text
+                                    testID={`answer-shortcut-${targetRequestId}-${question().id}-${index()}`}
+                                    class="shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 text-[10px] font-mono leading-none text-muted-foreground"
+                                  >
+                                    {`${shortcutBadgePrefix()}${index() + 1}`}
+                                  </Text>
+                                </If>
+                              </Button>
+                            )}
+                          </Each>
+                        </View>
+                      </If>
 
-                <If when={question().allowCustomAnswer !== false}>
-                  <Input
-                    value={draftFor(question().id).custom}
-                    onChange={({ value }) => updateCustom(question().id, value)}
-                    placeholder="Or type a custom answer…"
-                    disabled={actionsDisabled()}
-                    testID={`answer-custom-${targetRequestId}-${question().id}`}
-                    class="w-full rounded-md border border-input bg-background/90 px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
-                  />
-                </If>
-              </View>
-            )}
-          </If>
+                      <If when={question().allowCustomAnswer !== false}>
+                        <Input
+                          ref={(el) => {
+                            rowCustomRef = el;
+                            if (activeRenderedQuestionId === rowQuestionId) {
+                              activeCustomInputRef = el;
+                            }
+                          }}
+                          value={draftFor(question().id).custom}
+                          onFocus={() => customInputFocused.set(true)}
+                          onBlur={() => {
+                            if (activeRenderedQuestionId === rowQuestionId) {
+                              customInputFocused.set(false);
+                            }
+                          }}
+                          onChange={({ value }) => updateCustom(question().id, value)}
+                          onSubmit={() => {
+                            if (!isLastStep() && hasAnswerFor(question())) {
+                              setQuestionStep(safeStep() + 1, true);
+                            } else if (isLastStep()) {
+                              void submitAnswers();
+                            }
+                          }}
+                          placeholder="Or type a custom answer…"
+                          disabled={actionsDisabled()}
+                          testID={`answer-custom-${targetRequestId}-${question().id}`}
+                          class="w-full rounded-md border border-input bg-background/90 px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                        />
+                      </If>
+                    </Scroll>
+                  </If>
+                </View>
+              );
+            }}
+          </Each>
 
           <If when={displayError() !== null}>
             <RequestErrorRow
@@ -1159,10 +1740,7 @@ function RequestCard(props: RequestCardProps) {
                 size="xs"
                 label="Previous"
                 disabled={safeStep() <= 0 || busy() || awaitingSync()}
-                onPress={() => {
-                  localError.set(null);
-                  questionStep.update((idx) => Math.max(0, idx - 1));
-                }}
+                onPress={() => setQuestionStep(safeStep() - 1, true)}
                 testID={`question-prev-${targetRequestId}`}
               />
               <If when={!isLastStep()}>
@@ -1171,27 +1749,31 @@ function RequestCard(props: RequestCardProps) {
                   size="xs"
                   label="Next"
                   disabled={busy() || awaitingSync()}
-                  onPress={() => {
-                    localError.set(null);
-                    questionStep.update((idx) =>
-                      Math.min(totalQuestions() - 1, idx + 1),
-                    );
-                  }}
+                  onPress={() => setQuestionStep(safeStep() + 1, true)}
                   testID={`question-next-${targetRequestId}`}
                 />
               </If>
               <View class="flex-row items-center gap-1 px-1">
                 <Each of={questions()} key={(q) => `dot:${q.id}`}>
                   {(q, idx) => (
-                    <View
-                      class="size-1.5 rounded-full"
-                      classList={{
-                        "bg-primary": idx() === safeStep(),
-                        "bg-amber-600/70": idx() !== safeStep() && hasAnswerFor(q()),
-                        "bg-muted-foreground/30":
-                          idx() !== safeStep() && !hasAnswerFor(q()),
-                      }}
-                    />
+                    <Button
+                      testID={`question-dot-${targetRequestId}-${idx()}`}
+                      accessibilityLabel={`Question ${idx() + 1}`}
+                      selected={idx() === safeStep()}
+                      disabled={busy() || awaitingSync()}
+                      onPress={() => setQuestionStep(idx(), true)}
+                      class="size-2.5 items-center justify-center rounded-full focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+                    >
+                      <View
+                        class="size-1.5 rounded-full"
+                        classList={{
+                          "bg-primary": idx() === safeStep(),
+                          "bg-amber-600/70": idx() !== safeStep() && hasAnswerFor(q()),
+                          "bg-muted-foreground/30":
+                            idx() !== safeStep() && !hasAnswerFor(q()),
+                        }}
+                      />
+                    </Button>
                   )}
                 </Each>
               </View>

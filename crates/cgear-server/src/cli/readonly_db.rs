@@ -31,6 +31,8 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "command_receipts",
     "effect_outbox",
     "provider_sessions",
+    "provider_turn_bindings",
+    "checkpoint_recovery",
     "pairing_links",
     "auth_sessions",
     "checkpoints",

@@ -406,3 +406,20 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- The provider session used to dispatch each run is distinct from the turn ID.
+CREATE TABLE IF NOT EXISTS provider_turn_bindings (
+    dispatch_order INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES provider_sessions(session_id) ON DELETE CASCADE,
+    native_turn_id TEXT,
+    rewound_to TEXT
+);
+
+-- A provider rewind and a Git restore cannot share a transaction. Persist the
+-- requested boundary so a failed restore can be retried without a second rewind.
+CREATE TABLE IF NOT EXISTS checkpoint_recovery (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    files_pending INTEGER NOT NULL CHECK(files_pending IN (0, 1))
+);

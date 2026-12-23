@@ -454,3 +454,351 @@ test("Codex form honors offered scopes, optional fields and explicit cancellatio
     app.dispose();
   }
 });
+
+test("multi-question keyboard digits, Alt+digit in custom input, collapse guard, and single shortcut owner", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const app = await open("./approvalBar.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 1100,
+    network: makeNetwork({
+      onDispatchA: (body) => {
+        calls.push(body);
+        return acceptedReceipt(body);
+      },
+    }),
+  });
+
+  try {
+    await app.waitFor("id:setup-mq-two");
+    await app.press("id:setup-mq-two");
+    await app.waitFor("id:approval-card-mq-1");
+    await app.waitFor("id:approval-card-mq-2");
+
+    // Only mq-1 owns digit shortcuts initially; mq-2 does not show shortcut badges.
+    expect(app.shows("id:answer-shortcut-mq-1-mode-0")).toBe(true);
+    expect(app.shows("id:answer-shortcut-mq-2-mode-0")).toBe(false);
+    expect(app.texts().some((t) => t === "1")).toBe(true);
+
+    // Focus custom input: bare "1" must type into the input (not select/advance),
+    // and shortcut badge switches to Alt+1.
+    await app.type("id:answer-custom-mq-1-mode", "1");
+    expect(app.value("id:answer-custom-mq-1-mode")).toBe("1");
+    await app.waitUntil(() => app.texts().includes("Alt+1"));
+    expect(app.texts().includes("1 / 3")).toBe(true);
+
+    // Collapsing mq-1 hides options/badges and prevents digit shortcuts from toggling.
+    await app.press("id:question-toggle-mq-1");
+    await app.waitFor("id:answer-option-mq-1-mode-0", { state: "gone" });
+    await app.keyboard.press("2");
+    await app.wait(260);
+    // Still on step 1/3 because collapsed card ignores digit shortcut.
+    expect(app.texts().includes("1 / 3")).toBe(true);
+
+    // Expand mq-1 again and test Alt+1 from inside custom input selects option 1 and advances once.
+    await app.press("id:question-toggle-mq-1");
+    await app.waitFor("id:answer-custom-mq-1-mode");
+    await app.type("id:answer-custom-mq-1-mode", "x");
+    await app.keyboard.press("alt+1");
+    // Optimistically advances to step 2/3 after 200ms without stealing custom input into Q2.
+    await app.waitUntil(() => app.texts().includes("2 / 3"));
+    expect(app.shows("id:answer-option-mq-1-checks-0")).toBe(true);
+
+    // mq-2 is still at step 1/3 (only shortcut owner mq-1 reacted).
+    await app.waitFor("id:answer-option-mq-2-mode-0");
+
+    // Multi-select question: typing custom text then pressing digit "1" clears custom text
+    // and selects Unit without auto-advancing.
+    await app.type("id:answer-custom-mq-1-checks", "custom check");
+    await app.press("id:question-prev-mq-1");
+    await app.waitFor("id:answer-option-mq-1-mode-0");
+    await app.press("id:question-next-mq-1");
+    await app.waitFor("id:answer-option-mq-1-checks-0");
+    // Press bare "1" via keyboard (focus is on Next button, not in Input).
+    await app.keyboard.press("1");
+    await app.wait(260);
+    expect(app.texts().includes("2 / 3")).toBe(true);
+    expect(app.value("id:answer-custom-mq-1-checks")).toBe("");
+
+    // Also press "2" to multi-select E2E, then advance to step 3 and submit.
+    await app.keyboard.press("2");
+    await app.press("id:question-next-mq-1");
+    await app.waitFor("id:answer-option-mq-1-confirm-0");
+    // Last question single-select must NOT auto-submit.
+    await app.keyboard.press("1");
+    await app.wait(260);
+    expect(calls.length).toBe(0);
+    await app.press("id:submit-answer-mq-1");
+    await app.waitUntil(() => calls.length === 1);
+    expect(calls[0]?.answers).toEqual({
+      mode: "canary",
+      checks: ["unit", "e2e"],
+      confirm: "ship",
+    });
+
+    // After mq-1 resolves, mq-2 becomes the shortcut owner.
+    await app.press("id:resolve-mq-1");
+    await app.waitFor("id:approval-card-mq-1", { state: "gone" });
+    await app.waitFor("id:answer-shortcut-mq-2-mode-0");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("single-select auto-advance coalesces rapid changes and ArrowUp/ArrowDown move focus without selecting", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const app = await open("./approvalBar.fixture.tsx", {
+    platform: "web",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onDispatchA: (body) => {
+        calls.push(body);
+        return acceptedReceipt(body);
+      },
+    }),
+  });
+
+  try {
+    await app.waitFor("id:setup-mq");
+    await app.press("id:setup-mq");
+    await app.waitFor("id:answer-option-mq-1-mode-0");
+
+    // Rapid switch from option 0 to option 1 within the 200ms auto-advance window:
+    // must advance ONCE (to 2/3, NOT 3/3) and keep option 1 ("full").
+    await app.press("id:answer-option-mq-1-mode-0");
+    await app.wait(60);
+    await app.press("id:answer-option-mq-1-mode-1");
+    await app.wait(320);
+    expect(app.shows("id:answer-option-mq-1-checks-0")).toBe(true);
+    expect(app.shows("id:answer-option-mq-1-confirm-0")).toBe(false);
+
+    // Go back to Q1, cancel pending auto-advance by pressing Next manually after clicking option 0.
+    await app.press("id:question-prev-mq-1");
+    await app.waitFor("id:answer-option-mq-1-mode-0");
+    await app.press("id:answer-option-mq-1-mode-1");
+    await app.press("id:question-next-mq-1");
+    await app.wait(300);
+    expect(app.shows("id:answer-option-mq-1-checks-0")).toBe(true);
+
+    // Advance to Q3 (last question, single-select) and test ArrowDown/ArrowUp + Enter.
+    await app.press("id:answer-option-mq-1-checks-0");
+    await app.press("id:question-next-mq-1");
+    await app.waitFor("id:answer-option-mq-1-confirm-0");
+
+    // Verify ArrowDown moves focus from option 0 ("Ship") to option 1 ("Hold")
+    // without selecting or submitting, then ArrowUp moves back to 0, then ArrowDown
+    // moves to 1, and Enter selects "hold".
+    await app.keyboard.press("down");
+    await app.wait(20);
+    await app.keyboard.press("up");
+    await app.wait(20);
+    await app.keyboard.press("down");
+    await app.keyboard.press("enter");
+    await app.wait(100);
+    expect(calls.length).toBe(0);
+    await app.press("id:submit-answer-mq-1");
+    await app.waitUntil(() => calls.length === 1);
+    expect(calls[0]?.answers).toEqual({
+      mode: "full",
+      checks: ["unit"],
+      confirm: "hold",
+    });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("auto-advance keeps focus on options when answering in options and leaves external focus alone", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const app = await open("./approvalBar.fixture.tsx", {
+    platform: "web",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onDispatchA: (body) => {
+        calls.push(body);
+        return acceptedReceipt(body);
+      },
+    }),
+  });
+
+  try {
+    await app.waitFor("id:setup-mq");
+    await app.press("id:setup-mq");
+    await app.waitFor("id:answer-option-mq-1-mode-0");
+
+    // Trigger digit "1" while focus is on Elsewhere (outside the options group):
+    // must advance to Q2 WITHOUT stealing focus from Elsewhere.
+    await app.press("id:elsewhere-btn");
+    await app.waitUntil(() => app.texts().includes("focused:elsewhere-pressed"));
+    await app.keyboard.press("1");
+    await app.waitFor("id:answer-option-mq-1-checks-0");
+    // Enter must press Elsewhere (NOT the option button in Q2) since focus was not stolen.
+    await app.keyboard.press("enter");
+    // Give Q2 option a chance to not steal focus, and verify we stayed on Q2 without submitting.
+    await app.wait(60);
+    expect(app.shows("id:answer-option-mq-1-checks-0")).toBe(true);
+    expect(calls.length).toBe(0);
+
+    // Move back to Q1 via Previous (focus moves into Q1 options), press Enter to select "canary",
+    // wait for auto-advance to Q2, press Enter to toggle "unit" (proving focus stayed on Q2's
+    // option 0!), press Right arrow (bound only when optionsFocusWithin!) to jump to Q3, press
+    // Enter to select "ship", and submit.
+    await app.press("id:question-prev-mq-1");
+    await app.waitFor("id:answer-option-mq-1-mode-0");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:answer-option-mq-1-checks-0");
+    await app.keyboard.press("enter");
+    await app.keyboard.press("right");
+    await app.waitFor("id:answer-option-mq-1-confirm-0");
+    await app.keyboard.press("enter");
+    await app.press("id:submit-answer-mq-1");
+    await app.waitUntil(() => calls.length === 1);
+    expect(calls[0]?.answers).toEqual({
+      mode: "canary",
+      checks: ["unit"],
+      confirm: "ship",
+    });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("multi-question drafts and step isolate across threads/envs and survive snapshot reload while resolved drops only its own", async () => {
+  const calls: DispatchedRecord[] = [];
+  const app = await open("./approvalBar.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onDispatchA: (body) => {
+        calls.push({ env: "env-a", body });
+        return acceptedReceipt(body);
+      },
+      onDispatchB: (body) => {
+        calls.push({ env: "env-b", body });
+        return acceptedReceipt(body);
+      },
+    }),
+  });
+
+  try {
+    await app.waitFor("id:setup-mq-iso");
+    await app.press("id:setup-mq-iso");
+    await app.waitFor("id:approval-card-shared-mq");
+
+    // Answer Q1 on env-a / thread-a, move to Q2 and type custom text.
+    await app.press("id:answer-option-shared-mq-mode-0");
+    await app.waitFor("id:answer-custom-shared-mq-checks");
+    await app.type("id:answer-custom-shared-mq-checks", "alpha-checks");
+
+    // Switch to env-a / thread-a2 (same requestId): must start cleanly at step 1/3.
+    await app.press("id:select-thread-a2");
+    await app.waitFor("id:answer-option-shared-mq-mode-0");
+    expect(app.texts().includes("1 / 3")).toBe(true);
+    await app.press("id:answer-option-shared-mq-mode-1");
+    await app.waitFor("id:answer-custom-shared-mq-checks");
+    await app.type("id:answer-custom-shared-mq-checks", "a2-checks");
+
+    // Switch to env-b / thread-b (same requestId): must also start cleanly at step 1/3.
+    await app.press("id:select-env-b");
+    await app.waitFor("id:answer-option-shared-mq-mode-0");
+    expect(app.texts().includes("1 / 3")).toBe(true);
+    await app.type("id:answer-custom-shared-mq-mode", "env-b-mode");
+
+    // Return to env-a / thread-a: draft and step 2/3 must be preserved, even across snapshot reload!
+    await app.press("id:select-thread-a");
+    await app.waitFor("id:answer-custom-shared-mq-checks");
+    expect(app.texts().includes("2 / 3")).toBe(true);
+    expect(app.value("id:answer-custom-shared-mq-checks")).toBe("alpha-checks");
+    await app.press("id:reload-mq-a");
+    await app.wait(30);
+    expect(app.texts().includes("2 / 3")).toBe(true);
+    expect(app.value("id:answer-custom-shared-mq-checks")).toBe("alpha-checks");
+
+    // Resolve env-a / thread-a -> discards thread-a only.
+    await app.press("id:resolve-shared-mq-a");
+    await app.waitFor("id:approval-card-shared-mq", { state: "gone" });
+
+    // Switch to env-a / thread-a2: its step 2/3 and custom answer are intact!
+    await app.press("id:select-thread-a2");
+    await app.waitFor("id:answer-custom-shared-mq-checks");
+    expect(app.texts().includes("2 / 3")).toBe(true);
+    expect(app.value("id:answer-custom-shared-mq-checks")).toBe("a2-checks");
+
+    // Switch to env-b / thread-b: its custom answer is intact!
+    await app.press("id:select-env-b");
+    await app.waitFor("id:answer-custom-shared-mq-mode");
+    expect(app.value("id:answer-custom-shared-mq-mode")).toBe("env-b-mode");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("multi-question prevents duplicate submit while in-flight and preserves MCP min/max constraint navigation", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const app = await open("./approvalBar.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onDispatchA: (body) => {
+        calls.push(body);
+        return acceptedReceipt(body);
+      },
+    }),
+  });
+
+  try {
+    // 1) Duplicate submit prevention across in-flight lock and thread switch.
+    await app.waitFor("id:setup-mq-dedup");
+    await app.press("id:setup-mq-dedup");
+    await app.waitFor("id:answer-option-mq-1-mode-0");
+    await app.press("id:answer-option-mq-1-mode-0");
+    await app.waitFor("id:answer-option-mq-1-checks-0");
+    await app.press("id:answer-option-mq-1-checks-0");
+    await app.press("id:question-next-mq-1");
+    await app.waitFor("id:answer-option-mq-1-confirm-0");
+    await app.press("id:answer-option-mq-1-confirm-0");
+
+    await app.press("id:submit-answer-mq-1");
+    await app.waitUntil(() => app.texts().includes("dedupCalls:1"));
+    await expect(app.press("id:submit-answer-mq-1")).rejects.toThrow(/disabled/i);
+    await expect(app.press("id:answer-option-mq-1-confirm-1")).rejects.toThrow(/disabled/i);
+    await expect(app.press("id:question-prev-mq-1")).rejects.toThrow(/disabled/i);
+
+    await app.press("id:release-dedup");
+    await app.waitFor("id:approval-status-mq-1");
+    expect(calls.length).toBe(1);
+    expect(calls[0]?.answers).toEqual({
+      mode: "canary",
+      checks: ["unit"],
+      confirm: "ship",
+    });
+
+    // 2) MCP minItems/maxItems validation jumps back to offending step and shows error;
+    // optional field may stay empty.
+    await app.waitFor("id:setup-mq-mcp");
+    await app.press("id:setup-mq-mcp");
+    await app.waitFor("id:answer-option-mcp-mq-tags-0");
+    await app.press("id:answer-option-mcp-mq-tags-0");
+    await app.press("id:question-next-mcp-mq");
+    await app.waitFor("id:submit-answer-mcp-mq");
+    expect(app.texts().some((t) => t.includes("(optional)"))).toBe(true);
+
+    await app.press("id:submit-answer-mcp-mq");
+    await app.waitFor("id:approval-error-mcp-mq");
+    expect(app.texts().some((t) => t.includes("Choose at least 2 options."))).toBe(true);
+    // Jumped back to step 1 (tags).
+    await app.waitFor("id:answer-option-mcp-mq-tags-1");
+    await app.press("id:answer-option-mcp-mq-tags-1");
+    await app.press("id:question-next-mcp-mq");
+    await app.waitFor("id:submit-answer-mcp-mq");
+    await app.press("id:submit-answer-mcp-mq");
+    await app.waitUntil(() => calls.length === 2);
+    expect(calls[1]?.answers).toEqual({ tags: ["alpha", "beta"] });
+  } finally {
+    app.dispose();
+  }
+});

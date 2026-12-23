@@ -128,6 +128,97 @@ function makeQuestionRequest(id: string, threadId: string): RuntimeRequest {
   };
 }
 
+function makeMultiQuestionRequest(id: string, threadId: string): RuntimeRequest {
+  return {
+    id,
+    threadId,
+    runId: `run-${threadId}`,
+    kind: "user-input",
+    status: "pending",
+    prompt: "Configure rollout",
+    questions: [
+      {
+        id: "mode",
+        header: "Mode",
+        question: "How should rollout proceed?",
+        options: [
+          { label: "Canary", description: "Gradual rollout", value: "canary" },
+          { label: "Full", description: "All traffic", value: "full" },
+        ],
+        allowCustomAnswer: true,
+        multiSelect: false,
+      },
+      {
+        id: "checks",
+        header: "Checks",
+        question: "Which checks should run?",
+        options: [
+          { label: "Unit", description: "Fast unit tests", value: "unit" },
+          { label: "E2E", description: "End-to-end tests", value: "e2e" },
+        ],
+        allowCustomAnswer: true,
+        multiSelect: true,
+      },
+      {
+        id: "confirm",
+        header: "Confirm",
+        question: "Proceed with release?",
+        options: [
+          { label: "Ship", description: "Deploy now", value: "ship" },
+          { label: "Hold", description: "Wait for review", value: "hold" },
+        ],
+        allowCustomAnswer: false,
+        multiSelect: false,
+      },
+    ],
+    createdAt: "2026-12-23T00:01:00Z",
+    resolvedAt: null,
+  };
+}
+
+function makeMcpMultiConstraintRequest(id: string, threadId: string): RuntimeRequest {
+  return {
+    id,
+    threadId,
+    runId: `run-${threadId}`,
+    kind: "user-input",
+    status: "pending",
+    prompt: "Select tags",
+    input: {
+      mode: "form",
+      serverName: "test",
+      fields: [
+        { key: "tags", required: true, minItems: 2, maxItems: 2 },
+        { key: "note", required: false },
+      ],
+    },
+    questions: [
+      {
+        id: "tags",
+        header: "Tags",
+        question: "Pick exactly two tags",
+        options: [
+          { label: "Alpha", description: "", value: "alpha" },
+          { label: "Beta", description: "", value: "beta" },
+          { label: "Gamma", description: "", value: "gamma" },
+        ],
+        allowCustomAnswer: false,
+        multiSelect: true,
+      },
+      {
+        id: "note",
+        header: "Note",
+        question: "Optional release note",
+        options: [],
+        allowCustomAnswer: true,
+        multiSelect: false,
+      },
+    ],
+    createdAt: "2026-12-23T00:01:00Z",
+    resolvedAt: null,
+  };
+}
+
 function makeDetail(
   thread: ThreadShell,
   pendingRequests: RuntimeRequest[],
@@ -402,6 +493,110 @@ function ApprovalBarFixture() {
     status.set("ready:question");
   };
 
+  const setupMultiQuestion = async (options?: {
+    withSecondCard?: boolean;
+    withMcpConstraint?: boolean;
+    deferDispatch?: boolean;
+  }) => {
+    await Storage.clear();
+    releaseDedup = null;
+    dedupDispatchCount.set(0);
+    if (options?.deferDispatch) {
+      registry.dispatchCommand = async (envId, command) => {
+        if (command.type === "runtimeRequestRespond" && command.requestId === "mq-1") {
+          dedupDispatchCount.update((n) => (n ?? 0) + 1);
+          await new Promise<void>((resolve) => {
+            releaseDedup = resolve;
+          });
+        }
+        return origDispatch(envId, command);
+      };
+    } else {
+      registry.dispatchCommand = origDispatch;
+    }
+    const envA = await pairEnv(7341, "full", envADescriptor);
+    const store = registry.getStore(envA.environmentId)!;
+    const project = makeProject("proj-a");
+    const threadId = options?.withMcpConstraint ? "thread-mcp-mq" : "thread-mq";
+    const tQ = makeThread(threadId, project.id, "full-access");
+    const reqs: RuntimeRequest[] = options?.withMcpConstraint
+      ? [makeMcpMultiConstraintRequest("mcp-mq", tQ.id)]
+      : [makeMultiQuestionRequest("mq-1", tQ.id)];
+    if (options?.withSecondCard) {
+      reqs.push(makeMultiQuestionRequest("mq-2", tQ.id));
+    }
+    const seq = nextSeq(envASeq, tQ.id);
+    store.applyShellMessage({ type: "snapshot", seq, projects: [project], threads: [tQ] });
+    store.applyThreadMessage(tQ.id, {
+      type: "snapshot",
+      seq,
+      detail: makeDetail(tQ, reqs),
+    });
+    registry.selectEnvironmentProjectThread(envA.environmentId, project.id, tQ.id);
+    status.set("ready:multi-question");
+  };
+
+  const setupMultiQuestionIsolation = async () => {
+    await Storage.clear();
+    registry.dispatchCommand = origDispatch;
+    const envA = await pairEnv(7341, "full", envADescriptor);
+    const envB = await pairEnv(7342, "full", envBDescriptor);
+    const storeA = registry.getStore(envA.environmentId)!;
+    const storeB = registry.getStore(envB.environmentId)!;
+    const projA = makeProject("proj-a");
+    const projB = makeProject("proj-b");
+    const tA = makeThread("thread-a", projA.id, "full-access");
+    const tA2 = makeThread("thread-a2", projA.id, "full-access");
+    const tB = makeThread("thread-b", projB.id, "full-access");
+    storeA.applyShellMessage({
+      type: "snapshot",
+      seq: 2,
+      projects: [projA],
+      threads: [tA, tA2],
+    });
+    storeA.applyThreadMessage(tA.id, {
+      type: "snapshot",
+      seq: 2,
+      detail: makeDetail(tA, [makeMultiQuestionRequest("shared-mq", tA.id)]),
+    });
+    storeA.applyThreadMessage(tA2.id, {
+      type: "snapshot",
+      seq: 2,
+      detail: makeDetail(tA2, [makeMultiQuestionRequest("shared-mq", tA2.id)]),
+    });
+    storeB.applyShellMessage({
+      type: "snapshot",
+      seq: 2,
+      projects: [projB],
+      threads: [tB],
+    });
+    storeB.applyThreadMessage(tB.id, {
+      type: "snapshot",
+      seq: 2,
+      detail: makeDetail(tB, [makeMultiQuestionRequest("shared-mq", tB.id)]),
+    });
+    registry.selectEnvironmentProjectThread(envA.environmentId, projA.id, tA.id);
+    status.set("ready:multi-isolation");
+  };
+
+  const reloadThreadDetail = (envId: string, threadId: string, requestId: string) => {
+    const store = registry.getStore(envId);
+    if (store === null) return;
+    const seqMap = envId === "env-b" ? envBSeq : envASeq;
+    const existing = store.getThreadDetail(threadId);
+    if (existing === null) return;
+    const req = existing.pendingRequests.find((entry) => entry.id === requestId);
+    store.applyThreadMessage(threadId, {
+      type: "snapshot",
+      seq: nextSeq(seqMap, threadId),
+      detail: {
+        ...existing,
+        seq: (envId === "env-b" ? envBSeq : envASeq).get(threadId) ?? 3,
+        pendingRequests: req ? [req] : existing.pendingRequests,
+      },
+    });
+  };
+
   const resolveRequest = (envId: string, threadId: string, requestId: string, reqStatus: "approved" | "answered") => {
     const store = registry.getStore(envId);
     if (store === null) return;
@@ -441,6 +636,7 @@ function ApprovalBarFixture() {
     });
   };
 
+  const lastFocused = signal("none");
   return (
     <View class="flex-1 bg-background p-4 gap-3">
       <View class="flex-row flex-wrap gap-1.5">
@@ -453,6 +649,18 @@ function ApprovalBarFixture() {
         <Button testID="setup-perm-full" onPress={() => void setupPermissions("full")}><Text>PermFull</Text></Button>
         <Button testID="setup-mcp" onPress={() => void setupQuestion(true)}><Text>MCP</Text></Button>
         <Button testID="setup-question" onPress={() => void setupQuestion()}><Text>Question</Text></Button>
+        <Button testID="setup-mq" onPress={() => void setupMultiQuestion()}><Text>MQ</Text></Button>
+        <Button testID="setup-mq-two" onPress={() => void setupMultiQuestion({ withSecondCard: true })}><Text>MQ2</Text></Button>
+        <Button testID="setup-mq-mcp" onPress={() => void setupMultiQuestion({ withMcpConstraint: true })}><Text>MQMcp</Text></Button>
+        <Button testID="setup-mq-dedup" onPress={() => void setupMultiQuestion({ deferDispatch: true })}><Text>MQDedup</Text></Button>
+        <Button testID="setup-mq-iso" onPress={() => void setupMultiQuestionIsolation()}><Text>MQIso</Text></Button>
+        <Button
+          testID="elsewhere-btn"
+          onFocusIn={() => lastFocused.set("elsewhere")}
+          onPress={() => lastFocused.set("elsewhere-pressed")}
+        >
+          <Text>Elsewhere</Text>
+        </Button>
 
         <Button
           testID="select-thread-a"
@@ -484,6 +692,18 @@ function ApprovalBarFixture() {
         >
           <Text>SelFull</Text>
         </Button>
+        <Button
+          testID="select-thread-mq"
+          onPress={() => registry.selectEnvironmentProjectThread("env-a", "proj-a", "thread-mq")}
+        >
+          <Text>SelMQ</Text>
+        </Button>
+        <Button
+          testID="reload-mq-a"
+          onPress={() => reloadThreadDetail("env-a", "thread-a", "shared-mq")}
+        >
+          <Text>ReloadMQA</Text>
+        </Button>
 
         <Button
           testID="resolve-req-1"
@@ -510,6 +730,18 @@ function ApprovalBarFixture() {
           <Text>ResQ</Text>
         </Button>
         <Button
+          testID="resolve-mq-1"
+          onPress={() => resolveRequest("env-a", "thread-mq", "mq-1", "answered")}
+        >
+          <Text>ResMQ1</Text>
+        </Button>
+        <Button
+          testID="resolve-shared-mq-a"
+          onPress={() => resolveRequest("env-a", "thread-a", "shared-mq", "answered")}
+        >
+          <Text>ResSharedMQA</Text>
+        </Button>
+        <Button
           testID="release-dedup"
           onPress={() => {
             const release = releaseDedup;
@@ -529,6 +761,7 @@ function ApprovalBarFixture() {
 
       <Text testID="fixture-status">{status()}</Text>
       <Text testID="dedup-dispatch-count">{`dedupCalls:${dedupDispatchCount()}`}</Text>
+      <Text testID="last-focused">{`focused:${lastFocused()}`}</Text>
       <ApprovalBar registry={registry} />
     </View>
   );

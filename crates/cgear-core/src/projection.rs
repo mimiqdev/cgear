@@ -841,6 +841,17 @@ impl ProjectionStore {
         Ok(())
     }
 
+    /// Keep the transcript readable while excluding rewound runs from future prompts.
+    pub fn list_context_items(conn: &Connection, thread_id: &ThreadId) -> Result<Vec<TurnItem>> {
+        let mut stmt = conn.prepare(
+            "SELECT i.payload_json FROM turn_items i
+             LEFT JOIN provider_turn_bindings b ON b.run_id=i.run_id
+             WHERE i.thread_id=?1 AND b.rewound_to IS NULL ORDER BY i.ordinal ASC",
+        )?;
+        let rows = stmt.query_map([thread_id.as_str()], |row| row.get::<_, String>(0))?;
+        rows.map(|payload| Ok(serde_json::from_str(&payload?)?)).collect()
+    }
+
     pub fn list_turn_items(conn: &Connection, thread_id: &ThreadId) -> Result<Vec<TurnItem>> {
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM turn_items WHERE thread_id = ?1 ORDER BY ordinal ASC",

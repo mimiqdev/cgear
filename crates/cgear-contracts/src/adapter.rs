@@ -246,6 +246,23 @@ impl fmt::Display for ProviderAdapterError {
 
 impl std::error::Error for ProviderAdapterError {}
 
+#[derive(Debug)]
+pub enum ProviderRewindFailure {
+    Refused(String),
+    Unconfirmed(String),
+}
+
+/// Internal adapter boundary. Entries start at the retained turn, oldest first.
+#[derive(Clone, Debug)]
+pub struct ProviderCheckpointRewind {
+    /// A previous attempt may have changed the native thread before losing its reply.
+    pub retry_unconfirmed: bool,
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub native_thread_id: String,
+    pub turns: Vec<(RunId, String)>,
+}
+
 #[async_trait]
 pub trait ProviderAdapter: Send + Sync {
     fn instance_id(&self) -> &ProviderInstanceId;
@@ -275,6 +292,17 @@ pub trait ProviderAdapter: Send + Sync {
         &self,
         input: ProviderRespondRequestInput,
     ) -> Result<(), ProviderAdapterError>;
+
+    fn supports_checkpoint_rewind(&self) -> bool {
+        false
+    }
+
+    async fn rewind_checkpoint(
+        &self,
+        _input: ProviderCheckpointRewind,
+    ) -> Result<(), ProviderRewindFailure> {
+        Err(ProviderRewindFailure::Refused("provider does not support checkpoint rewind".into()))
+    }
 
     async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError>;
 }

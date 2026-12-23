@@ -50,6 +50,17 @@ import {
   validatePickedFile,
 } from "./composerAttachments";
 import {
+  type ComposerSlashCommandItem,
+  applyComposerCompletion,
+  completionSearchKey,
+  computeCompletionScrollOffset,
+  detectComposerCompletionTrigger,
+  dismissedCompletionToken,
+  getAvailableSlashCommands,
+  inferCursorAfterTextChange,
+  resolveCompletionActiveIndex,
+} from "./composerCompletion";
+import {
   MAX_SENT_HISTORY,
   type SelectionRange,
   appendSentHistory,
@@ -85,14 +96,9 @@ interface MentionSuggestion {
   source: "file" | "dir" | "match";
 }
 
-function detectMention(text: string): { query: string; startIndex: number } | null {
-  const match = /(?:^|\s)@([^\s@]*)$/.exec(text);
-  if (match === null) return null;
-  const query = match[1] ?? "";
-  const atIndex = text.lastIndexOf(`@${query}`);
-  if (atIndex === -1) return null;
-  return { query, startIndex: atIndex };
-}
+type CompletionEntry =
+  | { id: string; kind: "slash-command"; item: ComposerSlashCommandItem }
+  | { id: string; kind: "path"; item: MentionSuggestion };
 
 function parseImageAttachmentInput(
   raw: string,
@@ -316,12 +322,15 @@ export function ChatComposer(props: ChatComposerProps) {
   const editingQueuedText = signal("");
   const busyQueuedRunId = signal<string | null>(null);
 
-  // @ file mention autocomplete state
+  // @ file mention and / command completion state
   let mentionScroll: ScrollRef | undefined;
-  const mentionIndex = signal(0);
+  let mentionScrollOffset = 0;
+  const composerSelection = signal<SelectionRange | null>(null);
+  const highlightedCompletionId = signal<string | null>(null);
+  const highlightedCompletionSearchKey = signal<string | null>(null);
   const mentionSuggestions = signal<MentionSuggestion[]>([]);
   const mentionLoading = signal(false);
-  const dismissedMentionDraft = signal<string | null>(null);
+  const dismissedCompletionKey = signal<string | null>(null);
   const cachedDirEntries = new Map<string, MentionSuggestion[]>();
   let mentionGeneration = 0;
   let lastMentionContext: string | null = null;
@@ -329,6 +338,7 @@ export function ChatComposer(props: ChatComposerProps) {
   let composerInput: InputRef | undefined;
   let activeRowKey: string | null = null;
   let activeRowSyncSelection: ((range: SelectionRange | null) => void) | null = null;
+  let activeRowSetDraft: ((value: string) => void) | null = null;
   const webHost = globalThis as unknown as WebHostGlobals;
   let filePickerInput: WebFileInputLike | null = null;
 
@@ -421,10 +431,13 @@ export function ChatComposer(props: ChatComposerProps) {
       hydrationGeneration += 1;
       const myHydration = hydrationGeneration;
       cachedDirEntries.clear();
-      mentionIndex.set(0);
+      mentionScrollOffset = 0;
+      composerSelection.set(null);
+      highlightedCompletionId.set(null);
+      highlightedCompletionSearchKey.set(null);
       mentionSuggestions.set([]);
       mentionLoading.set(false);
-      dismissedMentionDraft.set(null);
+      dismissedCompletionKey.set(null);
       attachmentContextGeneration += 1;
       pendingImages.set(0);
       pendingUploadSources.clear();
@@ -509,17 +522,36 @@ export function ChatComposer(props: ChatComposerProps) {
     if (untracked(() => draftKey()) !== key || stored !== untracked(() => draft())) {
       draft.set(stored);
       draftKey.set(key);
+      composerSelection.set(null);
     }
   });
 
-  const activeMention = computed(() => {
+  const activeCursor = computed(() => {
     const currentDraft = draft();
-    if (dismissedMentionDraft() === currentDraft) return null;
-    return detectMention(currentDraft);
+    const sel = composerSelection();
+    if (sel === null) return currentDraft.length;
+    return clampSelectionRange(sel, currentDraft.length).start;
+  });
+
+  const activeTrigger = computed(() => {
+    const currentDraft = draft();
+    const sel = composerSelection();
+    const cursor = sel !== null ? clampSelectionRange(sel, currentDraft.length).start : currentDraft.length;
+    const trigger = detectComposerCompletionTrigger(currentDraft, cursor, sel);
+    if (trigger === null) return null;
+    if (dismissedCompletionKey() === dismissedCompletionToken(currentDraft, cursor, trigger)) {
+      return null;
+    }
+    return trigger;
+  });
+
+  const activePathMention = computed(() => {
+    const trigger = activeTrigger();
+    return trigger !== null && trigger.kind === "path" ? trigger : null;
   });
 
   effect(() => {
-    const mention = activeMention();
+    const mention = activePathMention();
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
     if (mention === null || environmentId === null || threadId === null) {
@@ -529,7 +561,7 @@ export function ChatComposer(props: ChatComposerProps) {
       return;
     }
 
-    mentionIndex.set(0);
+    mentionScrollOffset = 0;
     mentionScroll?.scrollTo({ y: 0 });
     mentionSuggestions.set([]);
     const mine = ++mentionGeneration;
@@ -729,9 +761,67 @@ export function ChatComposer(props: ChatComposerProps) {
       editingQueuedText.set("");
     }
   });
-  const mentionMenuOpen = computed(
-    () => activeMention() !== null && (mentionSuggestions().length > 0 || mentionLoading()),
+  const slashCommandSuggestions = computed<ComposerSlashCommandItem[]>(() => {
+    const trigger = activeTrigger();
+    if (trigger === null || trigger.kind !== "slash-command") return [];
+    const pendingQuote = props.pendingQuote ?? null;
+    return getAvailableSlashCommands(
+      {
+        thread: activeThread(),
+        runs: detail()?.runs ?? [],
+        attachmentCount: attachments().length,
+        hasPendingQuote: pendingQuote !== null && pendingQuote.text.trim() !== "",
+        effectiveRunningMode: effectiveRunningMode(),
+      },
+      trigger,
+    );
+  });
+
+  const completionItems = computed<CompletionEntry[]>(() => {
+    const trigger = activeTrigger();
+    if (trigger === null) return [];
+    if (trigger.kind === "slash-command") {
+      return slashCommandSuggestions().map((item) => ({
+        id: `slash:${item.id}`,
+        kind: "slash-command",
+        item,
+      }));
+    }
+    return mentionSuggestions().map((item) => ({
+      id: `path:${item.source}:${item.path}`,
+      kind: "path",
+      item,
+    }));
+  });
+
+  const currentCompletionSearchKey = computed(() => completionSearchKey(activeTrigger()));
+
+  const activeCompletionIndex = computed(() =>
+    resolveCompletionActiveIndex({
+      items: completionItems(),
+      highlightedId: highlightedCompletionId(),
+      currentSearchKey: currentCompletionSearchKey(),
+      highlightedSearchKey: highlightedCompletionSearchKey(),
+    }),
   );
+
+  const mentionMenuOpen = computed(() => {
+    const trigger = activeTrigger();
+    if (trigger === null) return false;
+    if (trigger.kind === "slash-command") {
+      return slashCommandSuggestions().length > 0;
+    }
+    return mentionSuggestions().length > 0 || mentionLoading();
+  });
+
+  effect(() => {
+    const key = currentCompletionSearchKey();
+    if (key === null) return;
+    if (untracked(() => activeTrigger()?.kind) === "slash-command") {
+      mentionScrollOffset = 0;
+      mentionScroll?.scrollTo({ y: 0 });
+    }
+  });
 
   const changeDraft = (value: string) => {
     const environmentId = props.registry.activeEnvironmentId();
@@ -843,6 +933,8 @@ export function ChatComposer(props: ChatComposerProps) {
     stashedDrafts.set(next);
     persistStashedDrafts(key, next);
     changeDraft("");
+    composerSelection.set({ start: 0, end: 0 });
+    dismissedCompletionKey.set(null);
     persistComposerSelection(props.registry, key, { start: 0, end: 0 });
     composerInput?.commitComposition();
   };
@@ -862,6 +954,8 @@ export function ChatComposer(props: ChatComposerProps) {
     const merged = current ? `${current}\n\n${text}` : text;
     changeDraft(merged);
     const endPos = merged.length;
+    composerSelection.set({ start: endPos, end: endPos });
+    dismissedCompletionKey.set(null);
     persistComposerSelection(props.registry, key, { start: endPos, end: endPos });
     composerInput?.setSelection(endPos, endPos);
   };
@@ -922,54 +1016,95 @@ export function ChatComposer(props: ChatComposerProps) {
     cleanup(unbind);
   });
 
-  const applyMention = (suggestion: MentionSuggestion) => {
-    const mention = activeMention();
-    if (mention === null) return;
-    const prefix = draft().slice(0, mention.startIndex);
-    const replacement = suggestion.source === "dir" ? `@${suggestion.path}/` : `@${suggestion.path} `;
-    changeDraft(`${prefix}${replacement}`);
-    if (suggestion.source !== "dir") {
-      mentionSuggestions.set([]);
+  const dismissCompletion = () => {
+    const trigger = activeTrigger();
+    if (trigger === null) return;
+    dismissedCompletionKey.set(dismissedCompletionToken(draft(), activeCursor(), trigger));
+  };
+
+  const applyCompletion = (entry: CompletionEntry) => {
+    const trigger = activeTrigger();
+    if (trigger === null) return;
+    const currentDraft = draft();
+    const insertText =
+      entry.kind === "slash-command"
+        ? entry.item.insertText
+        : entry.item.source === "dir"
+          ? `@${entry.item.path}/`
+          : `@${entry.item.path} `;
+    const result = applyComposerCompletion(currentDraft, trigger, insertText);
+    const isDirDrilldown = entry.kind === "path" && entry.item.source === "dir";
+
+    activeRowSetDraft?.(result.text);
+    composerSelection.set({ start: result.cursor, end: result.cursor });
+    highlightedCompletionId.set(null);
+    highlightedCompletionSearchKey.set(null);
+    if (isDirDrilldown) {
+      dismissedCompletionKey.set(null);
+    } else {
+      const nextTrigger = detectComposerCompletionTrigger(result.text, result.cursor, {
+        start: result.cursor,
+        end: result.cursor,
+      });
+      dismissedCompletionKey.set(
+        dismissedCompletionToken(result.text, result.cursor, nextTrigger),
+      );
+      if (entry.kind === "path") {
+        mentionSuggestions.set([]);
+      }
     }
+    changeDraft(result.text);
+    const key = currentComposerKey();
+    if (key !== null) {
+      persistComposerSelection(props.registry, key, {
+        start: result.cursor,
+        end: result.cursor,
+      });
+    }
+    const targetRowKey = activeRowKey;
+    queueMicrotask(() => {
+      if (activeRowKey !== targetRowKey) return;
+      composerInput?.setSelection(result.cursor, result.cursor);
+      if (!untracked(() => composerFocusWithin())) {
+        composerInput?.focus();
+      }
+    });
   };
 
   const acceptMention = () => {
-    const item = mentionSuggestions()[mentionIndex()];
-    if (item) applyMention(item);
+    const items = completionItems();
+    const index = activeCompletionIndex();
+    const item = index >= 0 ? items[index] : undefined;
+    if (item !== undefined) applyCompletion(item);
   };
 
   const moveMention = (delta: number) => {
-    const count = mentionSuggestions().length;
-    if (!count) return;
-    const next = (mentionIndex() + delta + count) % count;
-    mentionIndex.set(next);
-    // Rows are 28px with a 2px gap. Keep the selected row within the 176px menu.
-    mentionScroll?.scrollTo({ y: Math.max(0, next * 30 + 28 - 176) });
+    const items = completionItems();
+    const count = items.length;
+    if (count === 0) return;
+    const current = activeCompletionIndex();
+    const base = current >= 0 ? current : 0;
+    const next = (base + delta + count) % count;
+    const nextItem = items[next];
+    if (nextItem === undefined) return;
+    highlightedCompletionId.set(nextItem.id);
+    highlightedCompletionSearchKey.set(currentCompletionSearchKey());
+    mentionScrollOffset = computeCompletionScrollOffset({
+      index: next,
+      currentOffset: mentionScrollOffset,
+    });
+    mentionScroll?.scrollTo({ y: mentionScrollOffset });
   };
 
   effect(() => {
-    if (!composerFocusWithin() || !mentionMenuOpen()) return;
+    // Unbind during IME composition so arrow/Tab/Enter/Escape reach the IME candidate window.
+    if (!composerFocusWithin() || !mentionMenuOpen() || imeComposing()) return;
     cleanup(keymap.bind({
-      up: () => {
-        if (imeComposing()) return;
-        moveMention(-1);
-      },
-      down: () => {
-        if (imeComposing()) return;
-        moveMention(1);
-      },
-      tab: () => {
-        if (imeComposing()) return;
-        acceptMention();
-      },
-      enter: () => {
-        if (imeComposing()) return;
-        acceptMention();
-      },
-      escape: () => {
-        if (imeComposing()) return;
-        dismissedMentionDraft.set(draft());
-      },
+      up: () => moveMention(-1),
+      down: () => moveMention(1),
+      tab: () => acceptMention(),
+      enter: () => acceptMention(),
+      escape: () => dismissCompletion(),
     }, { when: "always", overFocused: true }));
   });
 
@@ -1538,6 +1673,8 @@ export function ChatComposer(props: ChatComposerProps) {
     if (isCurrent) {
       if (shouldClearDraftText) {
         draft.set("");
+        composerSelection.set({ start: 0, end: 0 });
+        dismissedCompletionKey.set(null);
         resetHistoryNavigation();
         if (contextKey !== null) {
           persistComposerSelection(props.registry, contextKey, { start: 0, end: 0 });
@@ -2041,39 +2178,90 @@ export function ChatComposer(props: ChatComposerProps) {
         class="w-full self-center gap-1.5"
         style={props.embedded === true ? undefined : { maxWidth: 736 }}
       >
-        <If when={activeMention() !== null && (mentionSuggestions().length > 0 || mentionLoading())}>
+        <If when={mentionMenuOpen()}>
           <View
             testID="composer-mention-list"
             class="gap-0.5 rounded-xl border border-border/80 bg-popover p-1 shadow-md"
           >
             <View class="flex-row items-center gap-2 px-2 py-1">
               <Text class="text-xs font-medium text-muted-foreground">
-                {mentionLoading() ? "Searching files…" : "Mention file"}
+                {activeTrigger()?.kind === "slash-command"
+                  ? "Commands"
+                  : mentionLoading()
+                    ? "Searching files…"
+                    : "Mention file"}
               </Text>
               <View class="flex-1" />
               <UiIconButton
                 icon="x"
                 size="xs"
                 accessibilityLabel="Dismiss mention suggestions"
-                onPress={() => dismissedMentionDraft.set(draft())}
+                onPress={dismissCompletion}
               />
             </View>
             <Scroll ref={mentionScroll} style={{ maxHeight: 176 }} contentClass="gap-0.5">
-              <Each of={mentionSuggestions()} key={(item) => `${item.source}:${item.path}`}>
-                {(item, index) => (
+              <Each of={completionItems()} key={(entry) => entry.id}>
+                {(entry, index) => (
                   <View
                     role="button"
-                    accessibilityLabel={item().path}
-                    onPress={() => applyMention(item())}
-                    class={`h-7 flex-row items-center gap-2 rounded-lg px-2 hover:bg-accent/70 active:opacity-80 ${mentionIndex() === index() ? "bg-accent" : ""}`}
+                    accessibilityLabel={(() => {
+                      const current = entry();
+                      return current.kind === "path" ? current.item.path : current.item.label;
+                    })()}
+                    accessibilityState={{ selected: activeCompletionIndex() === index() }}
+                    testID={(() => {
+                      const current = entry();
+                      return current.kind === "slash-command"
+                        ? `composer-command-${current.item.id}`
+                        : undefined;
+                    })()}
+                    onPress={() => applyCompletion(entry())}
+                    class={`h-7 flex-row items-center gap-2 rounded-lg px-2 hover:bg-accent/70 active:opacity-80 ${activeCompletionIndex() === index() ? "bg-accent" : ""}`}
                   >
-                    <UiIcon
-                      name={item().source === "dir" ? "folder" : "fileCode"}
-                      class="size-3.5 shrink-0 tint-muted-foreground"
-                    />
-                    <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                      {item().path}
-                    </Text>
+                    <If when={entry().kind === "slash-command"}>
+                      {() => {
+                        const cmd = entry();
+                        if (cmd.kind !== "slash-command") return null;
+                        return (
+                          <>
+                            <UiIcon
+                              name={cmd.item.icon}
+                              class="size-3.5 shrink-0 tint-muted-foreground"
+                            />
+                            <Text class="shrink-0 text-xs font-mono font-medium text-foreground">
+                              {cmd.item.label}
+                            </Text>
+                            <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
+                              {cmd.item.description}
+                            </Text>
+                            <If when={cmd.item.scopeHint !== undefined}>
+                              <View class="shrink-0 rounded bg-muted px-1.5 py-0.5">
+                                <Text class="text-[10px] font-medium text-muted-foreground">
+                                  {cmd.item.scopeHint ?? ""}
+                                </Text>
+                              </View>
+                            </If>
+                          </>
+                        );
+                      }}
+                    </If>
+                    <If when={entry().kind === "path"}>
+                      {() => {
+                        const file = entry();
+                        if (file.kind !== "path") return null;
+                        return (
+                          <>
+                            <UiIcon
+                              name={file.item.source === "dir" ? "folder" : "fileCode"}
+                              class="size-3.5 shrink-0 tint-muted-foreground"
+                            />
+                            <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                              {file.item.path}
+                            </Text>
+                          </>
+                        );
+                      }}
+                    </If>
                   </View>
                 )}
               </Each>
@@ -2658,10 +2846,16 @@ export function ChatComposer(props: ChatComposerProps) {
                 const currentText =
                   currentComposerKey() === rowKey ? untracked(() => draft()) : latestRowDraft;
                 const clamped = clampSelectionRange(range, currentText.length);
+                if (currentComposerKey() === rowKey) {
+                  composerSelection.set(clamped);
+                }
                 rowInput.setSelection(clamped.start, clamped.end);
               };
               activeRowKey = rowKey;
               activeRowSyncSelection = applyRowSelection;
+              activeRowSetDraft = (value: string) => {
+                latestRowDraft = value;
+              };
               queueMicrotask(() => {
                 if (disposed) return;
                 if (rowSnapshot !== null) {
@@ -2684,6 +2878,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 if (activeRowKey === rowKey) {
                   activeRowKey = null;
                   activeRowSyncSelection = null;
+                  activeRowSetDraft = null;
                   imeComposing.set(false);
                   composerFocusWithin.set(false);
                 }
@@ -2717,6 +2912,9 @@ export function ChatComposer(props: ChatComposerProps) {
                     ) {
                       return;
                     }
+                    if (currentComposerKey() === rowKey) {
+                      composerSelection.set({ start, end });
+                    }
                     persistComposerSelection(props.registry, rowKey, { start, end });
                   }}
                   value={
@@ -2728,12 +2926,20 @@ export function ChatComposer(props: ChatComposerProps) {
                   }
                   onChange={({ value }) => {
                     if (disposed || rowEnvId === null || rowThreadId === null) return;
+                    const inferredCursor = inferCursorAfterTextChange(
+                      latestRowDraft,
+                      value,
+                      currentComposerKey() === rowKey
+                        ? untracked(() => composerSelection())
+                        : null,
+                    );
                     latestRowDraft = value;
                     if (currentComposerKey() === rowKey) {
-                      dismissedMentionDraft.set(null);
+                      dismissedCompletionKey.set(null);
                       if (historyIndex() !== -1) {
                         resetHistoryNavigation();
                       }
+                      composerSelection.set({ start: inferredCursor, end: inferredCursor });
                       draft.set(value);
                       draftKey.set(rowKey);
                     }

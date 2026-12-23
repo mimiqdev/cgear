@@ -40,16 +40,16 @@
 | [A25 工具目录](review-runtime.md#L25) | 适配 | [部分已测](a25-batch1.md) | A52 | 工具目录按实例刷新 |
 | [A26 模型目录](review-runtime.md#L26) | 适配 | [部分已测](a26-batch1.md) | A52 | 模型能力与可选参数同步 |
 | [A53 Pi 原生会话](review-runtime.md#L38) | 适配 | [部分已测](a53-batch1.md) | A50 | Pi 会话原生续接与结束事件 |
-| [A54 Codex 回退](review-runtime.md#L39) | 适配 | 有基础 | A50 | Codex 原生回退与失败一致性 |
+| [A54 Codex 回退](review-runtime.md#L39) | 适配 | [部分已测](a54-batch1.md) | A50 | Codex 原生回退与失败一致性 |
 | [A55 Codex MCP 交互](review-runtime.md#L40) | 适配 | [部分已测](a55-batch1.md) | A25 | Codex 工具请求和确认回送 |
 | [A27 输入编辑](review-ui.md#L39) | 对话 | [部分已测](a27-batch1.md) | A42 | 输入法、光标与线程草稿隔离 |
-| [A28 补全](review-ui.md#L40) | 对话 | Web 部分已测 | A27、A25、A26 | 文件与技能补全、命令和键盘选择 |
+| [A28 补全](review-ui.md#L40) | 对话 | [部分已测](a28-batch1.md) | A27、A25、A26 | 文件与技能补全、命令和键盘选择 |
 | [A30 暂存](review-ui.md#L42) | 对话 | Web 部分已测 | A27、A56 | 多条暂存、混合附件与恢复焦点 |
 | [A31 图片](review-ui.md#L43) | 对话 | 有基础 | A56 | 粘贴、上传失败保留与预览 |
 | [A32 运行队列](review-ui.md#L44) | 对话 | 有基础 | A45、A27 | 队列编辑撤销、重排与引导 |
 | [A33 发送提示](review-ui.md#L45) | 对话 | 有基础 | A32 | 发送方式与快捷键提示一致 |
 | [A34 模型选项](review-ui.md#L46) | 对话 | 有基础 | A26、A50 | 模型选项按能力显示并持久化 |
-| [A35 问答](review-ui.md#L47) | 对话 | 有基础 | A42 | 结构化多问题、重复回复与恢复 |
+| [A35 问答](review-ui.md#L47) | 对话 | [部分已测](a35-batch1.md) | A42 | 结构化多问题、重复回复与恢复 |
 | [A36 审批](review-ui.md#L48) | 对话 | [Web 部分已测](a36-batch1.md) | A18、A42 | 审批拒绝、断线重试与单次执行 |
 | [A37 时间线缩略导航](review-ui.md#L49) | 对话 | 有基础 | A46 | 长历史定位与滚动锚点 |
 | [A38 Markdown 扩展](review-ui.md#L50) | 对话 | 有基础 | A46 | 流式富文本与代码渲染 |

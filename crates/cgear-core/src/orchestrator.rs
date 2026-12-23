@@ -417,6 +417,7 @@ impl Orchestrator {
             }
             _ => {}
         }
+        let _guard = self.command_lock.lock().await;
         let expected_receipt = CommandReceiptExpectation::from_command(&command);
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
@@ -461,27 +462,11 @@ impl Orchestrator {
                     return Ok(outcome.receipt);
                 }
             }
-            match self.execute_checkpoint_rollback(&thread_id, &run_id).await {
+            match self.rollback_locked(&thread_id, &run_id, Some(&command_id)).await {
                 Ok(()) => {
-                    let commit_cmd_id = command_id.clone();
-                    let outcome = self.sink.commit_command_checked(
-                        &command_id,
-                        |tx, existing| {
-                            verify_existing_command_receipt(tx, &expected_receipt, existing)
-                        },
-                        move |_| {
-                            Ok(CommandDecision::Commit(CommandCommit {
-                                command_id: commit_cmd_id,
-                                aggregate_kind: AggregateKind::Thread,
-                                aggregate_id: thread_id.to_string(),
-                                command_type: "checkpointRollback".to_owned(),
-                                events: Vec::new(),
-                                effects: Vec::new(),
-                                notifications: Vec::new(),
-                            }))
-                        },
-                    )?;
-                    return Ok(outcome.receipt);
+                    let db = self.db.lock().expect("database mutex poisoned");
+                    return ProjectionStore::get_command_receipt(db.connection(), &command_id)?
+                        .context("missing checkpoint rollback receipt");
                 }
                 Err(err) => {
                     let outcome = self.sink.commit_command_checked(
@@ -503,7 +488,6 @@ impl Orchestrator {
             }
         }
 
-        let _guard = self.command_lock.lock().await;
         let max_mode = narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
         let command_id = command.command_id().clone();
         let fencing_origin = caller_link_origin.as_ref().filter(|o| o.fenced);
@@ -752,26 +736,43 @@ impl Orchestrator {
         run_id: &RunId,
     ) -> Result<()> {
         let _guard = self.command_lock.lock().await;
+        self.rollback_locked(thread_id, run_id, None).await
+    }
+
+    async fn rollback_locked(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        command_id: Option<&CommandId>,
+    ) -> Result<()> {
         let engine = self
             .checkpoint_engine()
             .context("no CheckpointEngine registered")?;
 
-        let (root_path, checkpoint) = {
+        let (root_path, checkpoint, rewind, pending) = {
             let db = self.db.lock().expect("database mutex poisoned");
             let conn = db.connection();
             let thread = ProjectionStore::get_thread_shell(conn, thread_id)?
                 .with_context(|| format!("thread {thread_id} not found"))?;
-            let has_active = thread.active_run_id.is_some()
-                || ProjectionStore::list_runs(conn, thread_id)?
-                    .iter()
-                    .any(|r| r.status.is_active());
-            if has_active {
+            if let Some(reason) = check_handoff_mutation_lock(&thread) {
+                anyhow::bail!("checkpoint rollback refused: {reason}");
+            }
+            anyhow::ensure!(thread.archived_at.is_none(), "checkpoint rollback refused: archived thread");
+            anyhow::ensure!(ProjectionStore::count_pending_requests(conn, thread_id)? == 0,
+                "checkpoint rollback refused: pending requests");
+            let runs = ProjectionStore::list_runs(conn, thread_id)?;
+            if thread.active_run_id.is_some() || runs.iter().any(|r| r.status.is_active()) {
                 anyhow::bail!("thread {thread_id} has an active run; cannot roll back checkpoint");
             }
-            if ProjectionStore::get_run(conn, run_id)?.is_none() {
-                anyhow::bail!("run {run_id} not found");
+            let target = runs.iter().find(|r| &r.id == run_id).context("checkpoint run not found in thread")?;
+            let pending = checkpoint_recovery(conn, thread_id)?;
+            if let Some((id, _)) = &pending {
+                anyhow::ensure!(id == run_id.as_str(), "checkpoint rollback refused: finish restoring run {id} first");
             }
-            let cp = ProjectionStore::list_checkpoints(conn, thread_id)?
+            let checkpoints = ProjectionStore::list_checkpoints(conn, thread_id)?;
+            anyhow::ensure!(!checkpoints.iter().any(|c| c.status == CheckpointStatus::Pending),
+                "checkpoint rollback refused: checkpoint capture still pending");
+            let cp = checkpoints
                 .into_iter()
                 .rev()
                 .find(|cp| cp.run_id == *run_id)
@@ -796,7 +797,8 @@ impl Orchestrator {
                 .filter(|p| !p.trim().is_empty())
                 .or_else(|| project.map(|p| p.workspace_root))
                 .with_context(|| format!("no workspace root path for thread {thread_id}"))?;
-            (root_path, cp)
+            let rewind = plan_checkpoint_rewind(conn, &thread, target, &runs, pending.is_some())?;
+            (root_path, cp, rewind, pending)
         };
 
         let safety = engine
@@ -815,17 +817,59 @@ impl Orchestrator {
             );
         }
 
-        engine.rollback(&root_path, &checkpoint.git_ref).await?;
+        if let Some(input) = &rewind && !matches!(pending, Some((_, true))) {
+            let closer = self.session_closer().context("checkpoint rollback refused: no session manager")?;
+            let adapter = closer.rewind_adapter(input).await?;
+            {
+                let db = self.db.lock().expect("database mutex poisoned");
+                db.connection().execute(
+                    "INSERT OR IGNORE INTO checkpoint_recovery(thread_id,run_id,files_pending) VALUES (?1,?2,0)",
+                    params![thread_id.as_str(),run_id.as_str()])?;
+            }
+            match adapter.rewind_checkpoint(input.clone()).await {
+                Ok(()) => {}
+                Err(cgear_contracts::ProviderRewindFailure::Refused(reason)) => {
+                    if pending.is_none() {
+                        let db = self.db.lock().expect("database mutex poisoned");
+                        db.connection().execute("DELETE FROM checkpoint_recovery WHERE thread_id=?1", [thread_id.as_str()])?;
+                    }
+                    anyhow::bail!("native checkpoint rollback refused: {reason}. Files untouched.");
+                }
+                Err(cgear_contracts::ProviderRewindFailure::Unconfirmed(reason)) => {
+                    anyhow::bail!("native checkpoint rollback failed: {reason}. Files untouched. Retry the same checkpoint.");
+                }
+            }
+            let db = self.db.lock().expect("database mutex poisoned");
+            db.connection().execute("UPDATE checkpoint_recovery SET files_pending=1 WHERE thread_id=?1",
+                [thread_id.as_str()])?;
+        }
+        engine.rollback(&root_path, &checkpoint.git_ref).await.map_err(|e| {
+            if rewind.is_some() {
+                anyhow::anyhow!("workspace restore failed after native rewind: {e}. Retry the same checkpoint to finish.")
+            } else { e }
+        })?;
 
         let now = IsoDateTime::now();
         let note_message = format!(
-            "Rolled back workspace to checkpoint for run {run_id} ({})",
-            checkpoint.git_ref
+            "Rolled back workspace to checkpoint for run {run_id} ({}).{}",
+            checkpoint.git_ref,
+            if rewind.is_some() { " Provider history was rewound. Later messages remain visible for review." } else { "" }
         );
-        self.sink.write_internal_with(|tx| {
+        let receipt = command_id.map(|_| (AggregateKind::Thread, thread_id.as_str(), "checkpointRollback"));
+        self.sink.write_internal_and_record(receipt, |tx| {
+            if let Some(input) = &rewind {
+                for (removed, _) in input.turns.iter().skip(1) {
+                    tx.execute("UPDATE provider_turn_bindings SET rewound_to=?1 WHERE run_id=?2",
+                        params![run_id.as_str(),removed.as_str()])?;
+                }
+                tx.execute("DELETE FROM checkpoint_recovery WHERE thread_id=?1", [thread_id.as_str()])?;
+            }
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
                 return Ok(InternalWrite::default());
             };
+            if rewind.is_some() {
+                thread.latest_run_id = Some(run_id.clone());
+            }
             let note = TurnItem::SystemNote {
                 id: TurnItemId::generate(),
                 thread_id: thread_id.clone(),
@@ -838,6 +882,7 @@ impl Orchestrator {
             thread.item_count = ProjectionStore::count_turn_items(tx, thread_id)?;
             thread.updated_at = now;
             Ok(InternalWrite {
+                command_id: command_id.cloned(),
                 events: vec![
                     thread_event(thread_id, OrchestrationEvent::TurnItemUpserted { item: note }),
                     thread_event(thread_id, OrchestrationEvent::ThreadUpdated { thread }),
@@ -909,6 +954,7 @@ impl Orchestrator {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
                 anyhow::bail!("thread {thread_id} not found");
             };
+            anyhow::ensure!(checkpoint_recovery(tx, thread_id)?.is_none(), "finish checkpoint recovery before handoff");
             if thread.link_origin.as_ref().is_some_and(|o| o.fenced) {
                 anyhow::bail!("{HANDOFF_STILL_FENCED}");
             }
@@ -1596,7 +1642,7 @@ impl Orchestrator {
             if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
                 anyhow::bail!("thread {thread_id} not found");
             }
-            ProjectionStore::list_turn_items(conn, thread_id)?
+            ProjectionStore::list_context_items(conn, thread_id)?
         };
 
         let bounded = bound_portable_items(&items, MAX_PORTABLE_BYTES);
@@ -2304,7 +2350,8 @@ impl Orchestrator {
                 let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                     return Ok(InternalWrite::default());
                 };
-                if compaction_blocker_reason(tx, &thread, CompactionTrigger::Idle)?.is_some() {
+                if checkpoint_recovery(tx, &thread_id)?.is_some()
+                    || compaction_blocker_reason(tx, &thread, CompactionTrigger::Idle)?.is_some() {
                     return Ok(InternalWrite::default());
                 }
                 let runs = ProjectionStore::list_runs(tx, &thread_id)?;
@@ -2379,7 +2426,7 @@ impl Orchestrator {
             ProviderEvent::TurnStarted {
                 thread_id,
                 run_id,
-                native_turn_id: _,
+                native_turn_id,
                 started_at,
             } => {
                 let _guard = self.command_lock.lock().await;
@@ -2395,6 +2442,13 @@ impl Orchestrator {
                         return Ok(InternalWrite::default());
                     }
 
+                    if run.thread_id != thread_id {
+                        anyhow::bail!("provider event does not belong to this thread");
+                    }
+                    if let Some(id) = native_turn_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                        tx.execute("UPDATE provider_turn_bindings SET native_turn_id=?1 WHERE run_id=?2",
+                            params![id,run_id.as_str()])?;
+                    }
                     let mut events = Vec::new();
                     run.status = RunStatus::Running;
                     run.started_at.get_or_insert_with(|| started_at.clone());
@@ -2768,7 +2822,7 @@ impl Orchestrator {
             ProviderEvent::TurnSettled {
                 thread_id,
                 run_id,
-                native_turn_id: _,
+                native_turn_id,
                 summary,
                 usage,
                 completed_at,
@@ -2787,6 +2841,13 @@ impl Orchestrator {
                         return Ok(InternalWrite::default());
                     }
 
+                    if run.thread_id != thread_id {
+                        anyhow::bail!("provider event does not belong to this thread");
+                    }
+                    if let Some(id) = native_turn_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                        tx.execute("UPDATE provider_turn_bindings SET native_turn_id=?1 WHERE run_id=?2",
+                            params![id,run_id.as_str()])?;
+                    }
                     let mut events = Vec::new();
                     let mut effects = Vec::new();
                     let mut notifications = Vec::new();
@@ -3109,7 +3170,7 @@ impl Orchestrator {
             ProviderEvent::TurnFailed {
                 thread_id,
                 run_id,
-                native_turn_id: _,
+                native_turn_id,
                 message,
                 code,
                 retryable,
@@ -3129,6 +3190,13 @@ impl Orchestrator {
                         return Ok(InternalWrite::default());
                     }
 
+                    if run.thread_id != thread_id {
+                        anyhow::bail!("provider event does not belong to this thread");
+                    }
+                    if let Some(id) = native_turn_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                        tx.execute("UPDATE provider_turn_bindings SET native_turn_id=?1 WHERE run_id=?2",
+                            params![id,run_id.as_str()])?;
+                    }
                     let mut events = Vec::new();
                     let mut effects = Vec::new();
                     let mut notifications = Vec::new();
@@ -3747,7 +3815,7 @@ fn compaction_blocker_reason(
                 thread.id
             )));
         }
-        let items = ProjectionStore::list_turn_items(tx, &thread.id)?;
+        let items = ProjectionStore::list_context_items(tx, &thread.id)?;
         let last_compact_idx = items.iter().rposition(|item| {
             matches!(item, TurnItem::SystemNote { message, .. } if message.starts_with(COMPACTION_NOTE_PREFIX))
         });
@@ -3782,7 +3850,7 @@ fn needs_auto_compaction(
     thread_id: &ThreadId,
     threshold_tokens: u64,
 ) -> Result<bool> {
-    let items = ProjectionStore::list_turn_items(tx, thread_id)?;
+    let items = ProjectionStore::list_context_items(tx, thread_id)?;
     let runs = ProjectionStore::list_runs(tx, thread_id)?;
     let run_map: HashMap<&RunId, &RunRecord> = runs.iter().map(|r| (&r.id, r)).collect();
     let last_compact_idx = items.iter().rposition(|item| {
@@ -3852,7 +3920,7 @@ fn apply_compaction(
     let note_text = match summary.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => format!("{COMPACTION_NOTE_PREFIX}: {s}"),
         None => {
-            let items = ProjectionStore::list_turn_items(tx, &thread.id)?;
+            let items = ProjectionStore::list_context_items(tx, &thread.id)?;
             let total = items.len();
             let mut recent: Vec<String> = Vec::new();
             for item in items.iter().rev() {
@@ -4239,6 +4307,19 @@ fn build_command(
     let now = IsoDateTime::now();
     let command_type = command.command_type().to_owned();
     let fencing_origin = caller_link_origin.filter(|o| o.fenced);
+
+    if let ExpectedAggregate::Exact { kind: AggregateKind::Thread, id } =
+        CommandReceiptExpectation::from_command(&command).aggregate
+        && !matches!(&command, OrchestrationCommand::ThreadDelete { .. })
+        && let Some((target, _)) = checkpoint_recovery(tx, &ThreadId::new(id.clone()))?
+    {
+        return Ok(CommandDecision::Reject {
+            aggregate_kind: AggregateKind::Thread,
+            aggregate_id: id,
+            command_type,
+            error: format!("Checkpoint restoration incomplete. Retry checkpoint {target} before continuing."),
+        });
+    }
 
     match command {
         OrchestrationCommand::ProjectCreate {
@@ -4638,7 +4719,7 @@ fn build_command(
             }
 
             let source_runs = ProjectionStore::list_runs(tx, &source_thread_id)?;
-            let source_items = ProjectionStore::list_turn_items(tx, &source_thread_id)?;
+            let source_items = ProjectionStore::list_context_items(tx, &source_thread_id)?;
             let copied_items = if let Some(run_id) = up_to_run_id.as_ref() {
                 let Some(target_run) = source_runs.iter().find(|run| &run.id == run_id) else {
                     return Ok(CommandDecision::Reject {
@@ -4830,7 +4911,7 @@ fn build_command(
                 });
             }
 
-            let fork_items = ProjectionStore::list_turn_items(tx, &fork_thread_id)?;
+            let fork_items = ProjectionStore::list_context_items(tx, &fork_thread_id)?;
             let sliced_items: Vec<TurnItem> = if source_item_id.is_some() || source_run_id.is_some()
             {
                 let mut target_run_filter: Option<(HashMap<RunId, u64>, u64)> = None;
@@ -6387,7 +6468,7 @@ fn build_command(
             if let Some(new_attachments) = attachments {
                 run.attachments = new_attachments;
             }
-            let items = ProjectionStore::list_turn_items(tx, &thread_id)?;
+            let items = ProjectionStore::list_context_items(tx, &thread_id)?;
             let Some(mut user_item) = items.into_iter().find(|item| {
                 matches!(
                     item,
@@ -7698,7 +7779,7 @@ fn latest_user_prompt_for_run(
     thread_id: &ThreadId,
     run_id: &RunId,
 ) -> Result<Option<String>> {
-    let items = ProjectionStore::list_turn_items(tx, thread_id)?;
+    let items = ProjectionStore::list_context_items(tx, thread_id)?;
     Ok(items.into_iter().find_map(|item| match item {
         TurnItem::UserMessage {
             run_id: rid, text, ..
@@ -7846,6 +7927,79 @@ fn check_link_origin_for_thread(
             origin.source_environment_id, origin.link_id
         ))
     }
+}
+
+fn checkpoint_recovery(conn: &Connection, thread: &ThreadId) -> Result<Option<(String, bool)>> {
+    Ok(conn.query_row(
+        "SELECT run_id,files_pending FROM checkpoint_recovery WHERE thread_id=?1",
+        [thread.as_str()], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?)
+}
+
+fn plan_checkpoint_rewind(
+    conn: &Connection,
+    thread: &ThreadShell,
+    target: &RunRecord,
+    runs: &[RunRecord],
+    retry_unconfirmed: bool,
+) -> Result<Option<cgear_contracts::ProviderCheckpointRewind>> {
+    // Queue reordering changes delivery order without changing runs.ordinal.
+    // Compare the durable dispatch positions before deciding a restore is file-only.
+    let mut query = conn.prepare(
+        "SELECT b.run_id,b.native_turn_id,b.rewound_to,s.native_thread_id,s.driver,
+                s.provider_instance_id,b.dispatch_order
+         FROM provider_turn_bindings b JOIN provider_sessions s ON s.session_id=b.session_id
+         JOIN runs r ON r.id=b.run_id WHERE r.thread_id=?1 AND s.thread_id=?1")?;
+    let bindings = query.query_map([thread.id.as_str()], |row| {
+        Ok((row.get::<_,String>(0)?, (
+            row.get::<_,Option<String>>(1)?, row.get::<_,Option<String>>(2)?,
+            row.get::<_,Option<String>>(3)?, row.get::<_,String>(4)?, row.get::<_,String>(5)?,
+            row.get::<_,i64>(6)?)))
+    })?.collect::<rusqlite::Result<HashMap<_,_>>>()?;
+    let boundary = bindings.get(target.id.as_str()).map(|b| b.5);
+    let mut affected = Vec::new();
+    for run in runs {
+        let binding = bindings.get(run.id.as_str());
+        if binding.is_some_and(|b| b.1.is_some()) {
+            anyhow::ensure!(run.id != target.id, "checkpoint rollback refused: target already rewound");
+            continue;
+        }
+        if run.status == RunStatus::Cancelled && run.started_at.is_none() && binding.is_none() {
+            continue;
+        }
+        match (boundary, binding) {
+            (Some(order), Some(b)) if b.5 < order => continue,
+            (Some(_), Some(_)) => {}
+            (None, Some(_)) => anyhow::bail!("checkpoint rollback refused: missing checkpoint binding"),
+            (_, None) if run.ordinal < target.ordinal => continue,
+            _ => {}
+        }
+        affected.push(run);
+    }
+    affected.sort_by_key(|r| bindings.get(r.id.as_str()).map(|b| b.5));
+    // Restoring the latest snapshot changes files only; no provider turns are removed.
+    if affected.len() <= 1 {
+        return Ok(None);
+    }
+    let latest = ProjectionStore::get_latest_provider_session(conn, &thread.id)?
+        .context("checkpoint rollback refused: no provider session")?;
+    let native = latest.native_thread_id.context("checkpoint rollback refused: missing native thread")?;
+    anyhow::ensure!(latest.driver == cgear_contracts::ProviderDriverKind::Codex
+        && latest.provider_instance_id == thread.provider_instance_id,
+        "checkpoint rollback refused: unsupported or changed provider");
+    let mut turns = Vec::new();
+    for run in affected {
+        let (turn_id, _, native_id, driver, instance, _) = bindings.get(run.id.as_str())
+            .context("checkpoint rollback refused: missing provider turn binding")?;
+        anyhow::ensure!(native_id.as_ref() == Some(&native) && driver == "codex"
+            && instance == latest.provider_instance_id.as_str()
+            && run.provider_instance_id == latest.provider_instance_id,
+            "checkpoint rollback refused: provider thread changed");
+        turns.push((run.id.clone(), turn_id.clone().context("checkpoint rollback refused: unknown native turn")?));
+    }
+    Ok(Some(cgear_contracts::ProviderCheckpointRewind {
+        retry_unconfirmed, session_id: latest.session_id, thread_id: thread.id.clone(), native_thread_id: native, turns,
+    }))
 }
 
 fn check_handoff_mutation_lock(thread: &ThreadShell) -> Option<String> {

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use cgear_contracts::{
     Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CommandReceiptStatus, CreationSource,
@@ -923,6 +923,21 @@ pub(crate) struct ThreadSessionCloser {
 }
 
 impl ThreadSessionCloser {
+    pub(crate) async fn rewind_adapter(
+        &self,
+        input: &cgear_contracts::ProviderCheckpointRewind,
+    ) -> Result<Arc<dyn ProviderAdapter>> {
+        let sessions = self.sessions.upgrade().context("checkpoint rollback refused: worker stopped")?;
+        let map = sessions.lock().await;
+        let live = map.get(&input.thread_id)
+            .filter(|s| s.session_id == input.session_id
+                && s.native_thread_id.as_deref() == Some(input.native_thread_id.as_str()))
+            .context("checkpoint rollback refused: missing or changed live provider session")?;
+        anyhow::ensure!(live.adapter.supports_checkpoint_rewind(),
+            "checkpoint rollback refused: provider does not support native rewind");
+        Ok(Arc::clone(&live.adapter))
+    }
+
     pub(crate) async fn interrupt_and_close_thread(
         &self,
         thread_id: &ThreadId,
@@ -1130,7 +1145,7 @@ impl ProviderSessionManager {
                 };
                 let pending_compaction_note = match (&thread_check, turn_context.as_ref()) {
                     (Ok(_), Some(ctx)) if run_active => {
-                        let items = ProjectionStore::list_turn_items(conn, thread_id)?;
+                        let items = ProjectionStore::list_context_items(conn, thread_id)?;
                         if items.iter().any(|item| matches!(item, TurnItem::SystemNote { message, .. }
                             if message.starts_with(crate::orchestrator::COMPACTION_NOTE_PREFIX))) {
                             let runs = ProjectionStore::list_runs(conn, thread_id)?;
@@ -2340,7 +2355,7 @@ async fn execute_effect(
                 let effective_prompt = if acquisition.is_provider_switch || is_fork_first_turn {
                     let prior_items: Vec<TurnItem> = {
                         let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        ProjectionStore::list_turn_items(db.connection(), thread_id)?
+                        ProjectionStore::list_context_items(db.connection(), thread_id)?
                             .into_iter()
                             .filter(|item| turn_item_run_id(item) != Some(run_id))
                             .collect()
@@ -2385,6 +2400,13 @@ async fn execute_effect(
                     let run_active = thread.and_then(|t| t.active_run_id).as_ref() == Some(run_id)
                         && ProjectionStore::get_run(conn, run_id)?
                             .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active());
+                    if thread_open && run_active {
+                        conn.execute(
+                            "INSERT INTO provider_turn_bindings(run_id, session_id) VALUES (?1, ?2)
+                             ON CONFLICT(run_id) DO NOTHING",
+                            params![run_id.as_str(), acquisition.session_id.as_str()],
+                        )?;
+                    }
                     (thread_open, run_active)
                 };
                 if !thread_open {
@@ -2990,7 +3012,7 @@ fn maybe_schedule_usage_limit_retry(
         let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
             return Ok(InternalWrite::default());
         };
-        let items = ProjectionStore::list_turn_items(tx, &thread_id)?;
+        let items = ProjectionStore::list_context_items(tx, &thread_id)?;
         let already_scheduled_for_run = items.iter().any(|item| {
             matches!(
                 item,

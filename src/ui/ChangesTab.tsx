@@ -1,6 +1,6 @@
 import type { Accessor } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Input, Select, Switch } from "nsh/base";
+import { Button, Dialog, Input, Select, Switch } from "nsh/base";
 
 import type {
   CheckpointRecord,
@@ -13,10 +13,11 @@ import type {
   GitStackedAction,
   GitStackedActionResult,
   GitStatusSnapshot,
+  ThreadShell,
   ThreadTurnDiff,
   VcsDiffSnapshot,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import { RpcHttpError, type ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   checkpointStatusMeta,
@@ -261,6 +262,105 @@ interface GitOpFeedback {
   readonly tone: "success" | "warning" | "error" | "info";
   readonly message: string;
   readonly action?: "push_set_upstream";
+}
+
+interface PendingCheckpointRollback {
+  readonly checkpoint: CheckpointRecord;
+  readonly environmentId: string;
+  readonly threadId: string;
+}
+
+interface RollbackThreadGate {
+  readonly badge: string;
+  readonly reason: string;
+}
+
+function threadRollbackGate(
+  thread: ThreadShell | null,
+  hasActiveRun: boolean,
+): RollbackThreadGate | null {
+  if (thread === null) {
+    return {
+      badge: "No thread",
+      reason: "Select a thread before rolling back a checkpoint.",
+    };
+  }
+  if (thread.archivedAt !== null) {
+    return {
+      badge: "Archived",
+      reason: "Unarchive this thread before rolling back a checkpoint.",
+    };
+  }
+  const handoff = thread.handoff;
+  if (handoff !== undefined) {
+    if (handoff.status === "released") {
+      return {
+        badge: "Read-only",
+        reason: `Rollback is disabled because this thread was handed off to ${handoff.targetEnvironmentId} and is read-only here.`,
+      };
+    }
+    if (handoff.status === "offered") {
+      return {
+        badge: "Handoff pending",
+        reason: `Rollback is disabled while a handoff to ${handoff.targetEnvironmentId} is pending. Cancel the handoff first.`,
+      };
+    }
+    if (handoff.status === "transferring") {
+      return {
+        badge: "Handoff active",
+        reason: `Rollback is disabled while this thread is being handed off to ${handoff.targetEnvironmentId}.`,
+      };
+    }
+  }
+  if (
+    thread.status === "running" ||
+    thread.status === "waiting_approval" ||
+    thread.activeRunId !== null ||
+    hasActiveRun
+  ) {
+    return {
+      badge: "Turn running",
+      reason: "Wait for the current or queued turn to settle before rolling back.",
+    };
+  }
+  return null;
+}
+
+function checkpointRollbackBlockReason(
+  checkpoint: CheckpointRecord,
+  threadReason: string | null,
+  rollingBackCheckpointId: string | null,
+): string | null {
+  if (checkpoint.status === "pending") {
+    return "Rollback is disabled while this checkpoint is still pending.";
+  }
+  if (checkpoint.status === "failed") {
+    return "Rollback is disabled because this checkpoint failed.";
+  }
+  if (
+    rollingBackCheckpointId !== null &&
+    rollingBackCheckpointId !== checkpoint.id
+  ) {
+    return "Wait for the active checkpoint rollback to finish.";
+  }
+  return threadReason;
+}
+
+function describeRollbackError(error: unknown): string {
+  if (error instanceof RpcHttpError) {
+    const detail = sanitizeGitMessage(error.message) || error.code || "Request rejected.";
+    if (error.status === 403) {
+      return `Rollback rejected (${error.status}): ${detail}. Operate permission is required.`;
+    }
+    if (error.status === 409) {
+      return `Rollback blocked (${error.status}): ${detail}`;
+    }
+    if (error.status === 404) {
+      return `Rollback target not found (${error.status}): ${detail}`;
+    }
+    return `Rollback failed (${error.status}): ${detail}`;
+  }
+  return sanitizeGitMessage(describeError(error)) || "Checkpoint rollback failed.";
 }
 
 function isReviewLineKind(kind: DiffDisplayLine["kind"]): kind is ReviewLineKind {
@@ -638,6 +738,18 @@ export function ChangesTab(props: ChangesTabProps) {
       thread.activeRunId !== null
     );
   });
+  const threadHasActiveRun = computed(() => {
+    const id = threadId();
+    const currentStore = store();
+    if (id === null || currentStore === null) return false;
+    const detail = currentStore.activeThreadDetail();
+    if (detail === null || detail.thread.id !== id) return false;
+    return detail.runs.some((run) => run.status === "queued" || run.status === "running");
+  });
+  const rollbackGate = computed(() =>
+    threadRollbackGate(activeThread(), threadHasActiveRun()),
+  );
+  const rollbackThreadReason = computed(() => rollbackGate()?.reason ?? null);
 
   const status = signal<GitStatusSnapshot | null>(null);
   const notAGitRepo = signal(false);
@@ -693,12 +805,17 @@ export function ChangesTab(props: ChangesTabProps) {
   const stagingKey = signal<string | null>(null);
   const discardingKey = signal<string | null>(null);
   const confirmDiscardKey = signal<string | null>(null);
+  const pendingRollback = signal<PendingCheckpointRollback | null>(null);
   const rollingBackId = signal<string | null>(null);
+  const rollbackError = signal<string | null>(null);
+  const rollbackSuccess = signal<string | null>(null);
 
   let generation = 0;
   let diffGeneration = 0;
   let commitsGeneration = 0;
   let reviewGeneration = 0;
+  let rollbackGeneration = 0;
+  let rollbackInFlight = false;
 
   const rows = computed(() => vcsEntryRows(status()));
   const unstagedRows = computed(() => rows().filter((row) => !row.staged));
@@ -1343,6 +1460,8 @@ export function ChangesTab(props: ChangesTabProps) {
     diffGeneration += 1;
     commitsGeneration += 1;
     reviewGeneration += 1;
+    rollbackGeneration += 1;
+    rollbackInFlight = false;
     status.set(null);
     notAGitRepo.set(false);
     checkpoints.set([]);
@@ -1386,7 +1505,10 @@ export function ChangesTab(props: ChangesTabProps) {
     stagingKey.set(null);
     discardingKey.set(null);
     confirmDiscardKey.set(null);
+    pendingRollback.set(null);
     rollingBackId.set(null);
+    rollbackError.set(null);
+    rollbackSuccess.set(null);
     if (env !== null && tid !== null) {
       void refresh();
     }
@@ -1648,22 +1770,117 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const rollback = async (checkpoint: CheckpointRecord) => {
+  const pendingRollbackLiveCheckpoint = computed(() => {
+    const pending = pendingRollback();
+    if (pending === null) return null;
+    if (pending.environmentId !== environmentId() || pending.threadId !== threadId()) {
+      return null;
+    }
+    return (
+      checkpoints().find((entry) => entry.id === pending.checkpoint.id) ??
+      pending.checkpoint
+    );
+  });
+  const pendingRollbackBusy = computed(() => {
+    const pending = pendingRollback();
+    return pending !== null && rollingBackId() === pending.checkpoint.id;
+  });
+  const pendingRollbackBlockReason = computed(() => {
+    const pending = pendingRollback();
+    if (pending === null) return null;
+    if (pending.environmentId !== environmentId() || pending.threadId !== threadId()) {
+      return "The active thread or environment changed. Close this dialog and retry.";
+    }
+    const live = checkpoints().find((entry) => entry.id === pending.checkpoint.id);
+    if (live === undefined) {
+      return "This checkpoint is no longer listed for the current thread.";
+    }
+    return checkpointRollbackBlockReason(live, rollbackThreadReason(), rollingBackId());
+  });
+
+  const requestRollback = (checkpoint: CheckpointRecord) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
-    if (checkpoint.status !== "captured" || threadBusy() || rollingBackId() !== null) {
+    if (rollbackInFlight || rollingBackId() !== null || pendingRollback() !== null) return;
+    const reason = checkpointRollbackBlockReason(
+      checkpoint,
+      rollbackThreadReason(),
+      rollingBackId(),
+    );
+    if (reason !== null) return;
+    rollbackError.set(null);
+    rollbackSuccess.set(null);
+    pendingRollback.set({
+      checkpoint,
+      environmentId: env,
+      threadId: tid,
+    });
+  };
+
+  const cancelRollback = () => {
+    if (rollbackInFlight || rollingBackId() !== null) return;
+    pendingRollback.set(null);
+    rollbackError.set(null);
+  };
+
+  const confirmRollback = async () => {
+    const pending = pendingRollback();
+    if (pending === null || rollbackInFlight || rollingBackId() !== null) return;
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || pending.environmentId !== env || pending.threadId !== tid) {
+      pendingRollback.set(null);
+      rollbackError.set(null);
       return;
     }
-    rollingBackId.set(checkpoint.id);
+    const live = checkpoints().find((entry) => entry.id === pending.checkpoint.id);
+    const reason =
+      live === undefined
+        ? "This checkpoint is no longer listed for the current thread."
+        : checkpointRollbackBlockReason(live, rollbackThreadReason(), rollingBackId());
+    if (reason !== null) {
+      rollbackError.set(reason);
+      return;
+    }
+    rollbackInFlight = true;
+    const mine = ++rollbackGeneration;
+    rollingBackId.set(pending.checkpoint.id);
+    rollbackError.set(null);
+    rollbackSuccess.set(null);
     actionError.set(null);
     try {
-      await props.registry.rollbackCheckpoint(env, tid, checkpoint.runId);
+      await props.registry.rollbackCheckpoint(
+        pending.environmentId,
+        pending.threadId,
+        pending.checkpoint.runId,
+      );
+      if (
+        mine !== rollbackGeneration ||
+        environmentId() !== pending.environmentId ||
+        threadId() !== pending.threadId
+      ) {
+        return;
+      }
+      pendingRollback.set(null);
+      rollbackSuccess.set(
+        `Rolled back to ${pending.checkpoint.gitRef}. Local timeline history was preserved.`,
+      );
       await refresh();
-    } catch (rollbackError) {
-      actionError.set(describeError(rollbackError));
+    } catch (err) {
+      if (
+        mine !== rollbackGeneration ||
+        environmentId() !== pending.environmentId ||
+        threadId() !== pending.threadId
+      ) {
+        return;
+      }
+      rollbackError.set(describeRollbackError(err));
     } finally {
-      rollingBackId.set(null);
+      if (mine === rollbackGeneration) {
+        rollbackInFlight = false;
+        rollingBackId.set(null);
+      }
     }
   };
 
@@ -2817,10 +3034,20 @@ export function ChangesTab(props: ChangesTabProps) {
               <Text class="flex-1 text-xs font-medium text-muted-foreground">
                 {`Checkpoints (${checkpoints().length})`}
               </Text>
-              <If when={threadBusy()}>
-                <Text class="text-xs text-amber-700 dark:text-amber-300">Turn running</Text>
+              <If when={rollbackGate() !== null}>
+                <Text
+                  class="text-xs text-amber-700 dark:text-amber-300"
+                  testID="checkpoints-status-badge"
+                >
+                  {rollbackGate()?.badge ?? ""}
+                </Text>
               </If>
             </View>
+            <If when={rollbackSuccess() !== null}>
+              <View class="px-1 pt-0.5" testID="checkpoint-rollback-success">
+                <UiErrorBanner tone="success" message={rollbackSuccess()} />
+              </View>
+            </If>
             <If when={checkpoints().length === 0}>
               <Text class="px-1 text-xs text-muted-foreground/70">
                 No checkpoints captured yet.
@@ -2830,12 +3057,18 @@ export function ChangesTab(props: ChangesTabProps) {
               {(checkpoint) => {
                 const meta = computed(() => checkpointStatusMeta(checkpoint().status));
                 const busy = computed(() => rollingBackId() === checkpoint().id);
-                const rollbackDisabled = computed(
-                  () =>
-                    checkpoint().status !== "captured" ||
-                    threadBusy() ||
-                    rollingBackId() !== null,
+                const blockReason = computed(() =>
+                  checkpointRollbackBlockReason(
+                    checkpoint(),
+                    rollbackThreadReason(),
+                    rollingBackId(),
+                  ),
                 );
+                const rollbackDisabled = computed(() => busy() || blockReason() !== null);
+                const helperReason = computed(() => {
+                  if (busy()) return null;
+                  return blockReason();
+                });
                 return (
                   <View class="gap-0.5 rounded-md px-1 py-1 hover:bg-accent/40">
                     <View class="flex-row items-center gap-2">
@@ -2856,9 +3089,13 @@ export function ChangesTab(props: ChangesTabProps) {
                       <UiIconButton
                         icon="rotateCcw"
                         size="xs"
-                        accessibilityLabel={`Rollback checkpoint ${checkpoint().gitRef}`}
+                        accessibilityLabel={
+                          blockReason() !== null
+                            ? `Rollback checkpoint ${checkpoint().gitRef} disabled: ${blockReason()}`
+                            : `Rollback checkpoint ${checkpoint().gitRef}`
+                        }
                         disabled={rollbackDisabled()}
-                        onPress={() => void rollback(checkpoint())}
+                        onPress={() => requestRollback(checkpoint())}
                         testID={`checkpoint-rollback-${checkpoint().id}`}
                       />
                     </View>
@@ -2873,18 +3110,12 @@ export function ChangesTab(props: ChangesTabProps) {
                     <If when={busy()}>
                       <Text class="pl-3.5 text-xs text-muted-foreground/70">Rolling back…</Text>
                     </If>
-                    <If when={checkpoint().status === "pending"}>
-                      <Text class="pl-3.5 text-xs text-muted-foreground/60">
-                        Rollback is disabled while this checkpoint is still pending.
-                      </Text>
-                    </If>
-                    <If
-                      when={
-                        checkpoint().status === "captured" && threadBusy() && !busy()
-                      }
-                    >
-                      <Text class="pl-3.5 text-xs text-muted-foreground/60">
-                        Wait for the current turn to settle before rolling back.
+                    <If when={helperReason() !== null}>
+                      <Text
+                        class="pl-3.5 text-xs text-muted-foreground/60"
+                        testID={`checkpoint-rollback-reason-${checkpoint().id}`}
+                      >
+                        {helperReason() ?? ""}
                       </Text>
                     </If>
                   </View>
@@ -2894,6 +3125,87 @@ export function ChangesTab(props: ChangesTabProps) {
           </View>
         </Scroll>
       </If>
+
+      <Dialog
+        open={pendingRollback() !== null}
+        animation="fade"
+        role="dialog"
+        testID="checkpoint-rollback-dialog"
+        accessibilityLabel="Confirm checkpoint rollback"
+        onOpenChange={({ open }) => {
+          if (!open) cancelRollback();
+        }}
+        backdropClass="bg-black/40"
+        class="m-auto w-full max-w-md rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+      >
+        <View class="gap-3 p-5">
+          <View class="flex-row items-start justify-between gap-2">
+            <View class="flex-1 min-w-0 gap-0.5">
+              <Text class="text-base font-semibold text-foreground">
+                Roll back to checkpoint?
+              </Text>
+              <Text class="truncate text-xs font-mono text-muted-foreground">
+                {`${pendingRollback()?.checkpoint.gitRef ?? ""} · Run ${pendingRollback()?.checkpoint.runId ?? ""}`}
+              </Text>
+            </View>
+            <UiIconButton
+              icon="x"
+              size="sm"
+              accessibilityLabel="Cancel checkpoint rollback"
+              disabled={pendingRollbackBusy()}
+              onPress={cancelRollback}
+            />
+          </View>
+
+          <View class="gap-1.5" testID="checkpoint-rollback-warning">
+            <Text class="text-xs leading-relaxed text-foreground">
+              {`Workspace files will be restored to this checkpoint, which may undo changes made after Run ${pendingRollback()?.checkpoint.runId ?? ""}.`}
+            </Text>
+            <Text class="text-xs leading-relaxed text-muted-foreground">
+              Native session history after this target may also be rolled back if supported by the active provider session. Local timeline history records are preserved.
+            </Text>
+          </View>
+
+          <If when={!pendingRollbackBusy() && pendingRollbackBlockReason() !== null}>
+            <View testID="checkpoint-rollback-blocked-reason">
+              <UiErrorBanner
+                tone="warning"
+                message={pendingRollbackBlockReason()}
+              />
+            </View>
+          </If>
+
+          <If when={rollbackError() !== null}>
+            <View testID="checkpoint-rollback-error">
+              <UiErrorBanner message={rollbackError()} />
+            </View>
+          </If>
+
+          <View class="flex-row items-center justify-end gap-2 pt-1">
+            <UiButton
+              size="sm"
+              variant="ghost"
+              label="Cancel"
+              disabled={pendingRollbackBusy()}
+              onPress={cancelRollback}
+              testID="checkpoint-rollback-cancel"
+            />
+            <UiButton
+              size="sm"
+              variant="danger"
+              label={pendingRollbackBusy() ? "Rolling back…" : "Confirm rollback"}
+              busy={pendingRollbackBusy()}
+              disabled={
+                pendingRollbackBusy() ||
+                pendingRollbackLiveCheckpoint() === null ||
+                pendingRollbackBlockReason() !== null
+              }
+              onPress={() => void confirmRollback()}
+              testID="checkpoint-rollback-confirm"
+            />
+          </View>
+        </View>
+      </Dialog>
     </View>
   );
 }

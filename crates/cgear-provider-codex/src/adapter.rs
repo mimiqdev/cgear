@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,6 +30,12 @@ use crate::elicitation::{PendingMcpElicitation, prepare_mcp_elicitation};
 use crate::models::{
     CODEX_DEFAULT_MODEL, build_catalog, codex_capabilities, default_model_entry,
     parse_model_list_response,
+};
+use crate::revert::{
+    CodexRevertError, CodexRevertStrategy, CodexRollbackThreadInput, CodexRollbackThreadOutput,
+    CodexThreadHistoryMode, read_thread_history_metadata, resolve_codex_rollback_plan,
+    resume_thread_for_revert,
+    revert_codex_thread_from_known_turns,
 };
 use crate::rpc::{
     CodexRpcConnection, CodexRpcIncoming, CodexRpcSpawnOptions, DEFAULT_INITIALIZE_TIMEOUT,
@@ -349,7 +356,16 @@ struct SessionState {
     native_thread_id: String,
     active_turn: Option<ActiveTurnState>,
     pending_requests: HashMap<RequestId, PendingServerRequest>,
+    rollback_in_flight: Arc<AtomicBool>,
     closed_emitted: bool,
+}
+
+struct RollbackInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for RollbackInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 struct CodexSessionHandle {
@@ -491,6 +507,223 @@ impl CodexProviderAdapter {
 
     pub async fn probe_status(&self) -> ProviderStatus {
         probe_status(&self.config.binary_path, &self.config.env).await
+    }
+
+    /// Executes a typed native Codex thread rollback (`thread/read`, optional `thread/resume`,
+    /// `thread/turns/list`, and `thread/revert`) with identity checks and busy guards.
+    ///
+    /// Does not modify shared `ProviderAdapter` traits or fall back to `thread/start`.
+    pub async fn rollback_native_thread(
+        &self,
+        input: CodexRollbackThreadInput,
+    ) -> Result<CodexRollbackThreadOutput, CodexRevertError> {
+        self.rollback_checked(input, None).await
+    }
+
+    async fn rollback_checked(
+        &self,
+        input: CodexRollbackThreadInput,
+        expected_newest_first: Option<(&[String], bool)>,
+    ) -> Result<CodexRollbackThreadOutput, CodexRevertError> {
+        let plan = resolve_codex_rollback_plan(&input)?;
+        let handle = self
+            .sessions
+            .lock()
+            .await
+            .get(&input.session_id)
+            .cloned()
+            .ok_or_else(|| {
+                CodexRevertError::SessionClosed(format!(
+                    "no active Codex session for {}",
+                    input.session_id
+                ))
+            })?;
+
+        let _rollback_guard = {
+            let st = handle.state.lock().await;
+            if st.closed_emitted {
+                return Err(CodexRevertError::SessionClosed(format!(
+                    "Codex session {} is closed",
+                    input.session_id
+                )));
+            }
+            if st.thread_id != input.thread_id {
+                return Err(CodexRevertError::ThreadIdMismatch {
+                    context: "session app thread_id".to_owned(),
+                    expected: input.thread_id.to_string(),
+                    actual: st.thread_id.to_string(),
+                });
+            }
+            if st.native_thread_id != input.expected_native_thread_id {
+                return Err(CodexRevertError::ThreadIdMismatch {
+                    context: "session native_thread_id".to_owned(),
+                    expected: input.expected_native_thread_id.clone(),
+                    actual: st.native_thread_id.clone(),
+                });
+            }
+            if st.active_turn.is_some() {
+                return Err(CodexRevertError::ThreadBusy(
+                    "session has an active Codex turn".to_owned(),
+                ));
+            }
+            if !st.pending_requests.is_empty() {
+                return Err(CodexRevertError::ThreadBusy(format!(
+                    "session has {} pending Codex server request(s)",
+                    st.pending_requests.len()
+                )));
+            }
+            if st
+                .rollback_in_flight
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(CodexRevertError::ThreadBusy(
+                    "another Codex rollback is already in flight on this session".to_owned(),
+                ));
+            }
+            RollbackInFlightGuard(Arc::clone(&st.rollback_in_flight))
+        };
+
+        let meta = read_thread_history_metadata(
+            &handle.conn,
+            &input.expected_native_thread_id,
+            self.config.request_timeout,
+        )
+        .await?;
+        if meta.is_active() {
+            return Err(CodexRevertError::ThreadBusy(format!(
+                "Codex thread {} reports active status",
+                input.expected_native_thread_id
+            )));
+        }
+
+        if matches!(plan.strategy, CodexRevertStrategy::NoOp) {
+            return Ok(CodexRollbackThreadOutput {
+                session_id: input.session_id,
+                thread_id: input.thread_id,
+                native_thread_id: meta.thread_id,
+                kept_native_turn_id: plan.kept_native_turn_id,
+                before_turn_id: None,
+                resolved_rollback_turn_count: 0,
+                reverted_turn_count: 0,
+                matched_known_turn_ids: Vec::new(),
+                missing_known_turn_ids: Vec::new(),
+                reverted: false,
+                resumed_before_revert: false,
+                updated_at: meta.updated_at,
+                turns_backwards_cursor: None,
+                items_backwards_cursor: None,
+                thread: meta.thread,
+            });
+        }
+
+        if meta.history_mode != Some(CodexThreadHistoryMode::Paginated) {
+            return Err(CodexRevertError::UnsupportedHistoryMode {
+                thread_id: input.expected_native_thread_id,
+                mode: meta.history_mode.map(|m| m.as_str().to_owned()),
+            });
+        }
+
+        let mut resumed_before_revert = false;
+        if !meta.loaded {
+            if !input.resume_if_not_loaded {
+                return Err(CodexRevertError::ThreadNotLoaded {
+                    thread_id: input.expected_native_thread_id,
+                });
+            }
+            let (approval_policy, sandbox) = match input.resume_runtime_mode {
+                Some(mode) => {
+                    let (ap, sb, _) = runtime_mode_to_codex_policy(mode);
+                    (Some(ap), Some(sb))
+                }
+                None => (None, None),
+            };
+            let resume_cwd = input.resume_cwd.as_deref().or(meta.cwd.as_deref());
+            let resume_model = input
+                .resume_model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty() && *m != CODEX_DEFAULT_MODEL);
+            let resumed = resume_thread_for_revert(
+                &handle.conn,
+                &input.expected_native_thread_id,
+                resume_cwd,
+                resume_model,
+                approval_policy,
+                sandbox,
+                input.resume_developer_instructions.as_deref(),
+                self.config.request_timeout,
+            )
+            .await?;
+            if resumed.is_active() {
+                return Err(CodexRevertError::ThreadBusy(format!(
+                    "Codex thread {} reports active status after resume",
+                    input.expected_native_thread_id
+                )));
+            }
+            if !resumed.loaded {
+                return Err(CodexRevertError::ThreadNotLoaded {
+                    thread_id: input.expected_native_thread_id,
+                });
+            }
+            if let Some(mode) = resumed.history_mode
+                && mode != CodexThreadHistoryMode::Paginated
+            {
+                return Err(CodexRevertError::UnsupportedHistoryMode {
+                    thread_id: input.expected_native_thread_id,
+                    mode: Some(mode.as_str().to_owned()),
+                });
+            }
+            resumed_before_revert = true;
+        }
+
+        let result = match plan.strategy {
+            CodexRevertStrategy::NoOp => unreachable!("handled above"),
+            CodexRevertStrategy::AfterTurn {
+                kept_native_turn_id,
+                expected_reverted_turns,
+            } => {
+                crate::revert::revert_checked_suffix(
+                    &handle.conn,
+                    &input.expected_native_thread_id,
+                    &kept_native_turn_id,
+                    expected_reverted_turns,
+                    self.config.request_timeout,
+                    expected_newest_first,
+                )
+                .await?
+            }
+            CodexRevertStrategy::FromKnownTurns {
+                native_turn_ids,
+                missing_policy,
+            } => {
+                revert_codex_thread_from_known_turns(
+                    &handle.conn,
+                    &input.expected_native_thread_id,
+                    &native_turn_ids,
+                    missing_policy,
+                    self.config.request_timeout,
+                )
+                .await?
+            }
+        };
+
+        Ok(CodexRollbackThreadOutput {
+            session_id: input.session_id,
+            thread_id: input.thread_id,
+            native_thread_id: result.native_thread_id,
+            kept_native_turn_id: plan.kept_native_turn_id,
+            before_turn_id: result.before_turn_id,
+            resolved_rollback_turn_count: plan.resolved_rollback_turn_count,
+            reverted_turn_count: result.reverted_turn_count,
+            matched_known_turn_ids: result.matched_known_turn_ids,
+            missing_known_turn_ids: result.missing_known_turn_ids,
+            reverted: result.reverted,
+            resumed_before_revert,
+            updated_at: result.updated_at,
+            turns_backwards_cursor: result.turns_backwards_cursor,
+            items_backwards_cursor: result.items_backwards_cursor,
+            thread: result.thread,
+        })
     }
 
     async fn get_session(
@@ -723,6 +956,7 @@ impl ProviderAdapter for CodexProviderAdapter {
             native_thread_id: native_thread_id.clone(),
             active_turn: None,
             pending_requests: HashMap::new(),
+            rollback_in_flight: Arc::new(AtomicBool::new(false)),
             closed_emitted: false,
         }));
 
@@ -767,6 +1001,11 @@ impl ProviderAdapter for CodexProviderAdapter {
 
         let native_thread_id = {
             let mut st = handle.state.lock().await;
+            if st.rollback_in_flight.load(Ordering::SeqCst) {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "a Codex rollback is already in flight on this session".to_owned(),
+                ));
+            }
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(
                     "a Codex turn is already active on this session".to_owned(),
@@ -1014,6 +1253,46 @@ impl ProviderAdapter for CodexProviderAdapter {
             .respond(&rpc_id, result)
             .await
             .map_err(|err| ProviderAdapterError::RequestResponseFailed(err.to_string()))
+    }
+
+    fn supports_checkpoint_rewind(&self) -> bool {
+        true
+    }
+
+    async fn rewind_checkpoint(
+        &self,
+        input: cgear_contracts::ProviderCheckpointRewind,
+    ) -> Result<(), cgear_contracts::ProviderRewindFailure> {
+        use crate::revert::{CodexKnownTurn, CodexKnownTurnStatus, CodexRollbackTarget};
+        let Some((run, kept)) = input.turns.first() else {
+            return Err(cgear_contracts::ProviderRewindFailure::Refused("missing checkpoint target".into()));
+        };
+        let target = CodexRollbackTarget::AfterTurn {
+            run_id: run.clone(),
+            expected_native_turn_id: Some(kept.clone()),
+        };
+        let suffix: Vec<_> = input.turns.iter().skip(1).rev().map(|(_, id)| id.clone()).collect();
+        let known_turns = input.turns.into_iter().enumerate().map(|(i, (run_id, id))| {
+            CodexKnownTurn {
+                thread_id: input.thread_id.clone(), run_id, ordinal: i as u64 + 1,
+                status: CodexKnownTurnStatus::Completed, native_turn_id: Some(id),
+            }
+        }).collect();
+        let request = CodexRollbackThreadInput {
+            session_id: input.session_id,
+            thread_id: input.thread_id,
+            expected_native_thread_id: input.native_thread_id,
+            target, known_turns,
+            missing_known_turns_policy: Default::default(),
+            resume_if_not_loaded: false, resume_cwd: None, resume_model: None,
+            resume_runtime_mode: None, resume_developer_instructions: None,
+        };
+        self.rollback_checked(request, Some((&suffix, input.retry_unconfirmed))).await
+            .map_err(|e| match e {
+                CodexRevertError::Unconfirmed(msg) => cgear_contracts::ProviderRewindFailure::Unconfirmed(msg),
+                other => cgear_contracts::ProviderRewindFailure::Refused(other.to_string()),
+            })?;
+        Ok(())
     }
 
     async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {

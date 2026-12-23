@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+2026-12-23 阶段 2 第三批集成。[A28 补全](audit/a28-batch1.md)、[A35 多题问答](audit/a35-batch1.md)、[A54 原生回退](audit/a54-batch1.md)及[确认界面](audit/a54-confirm-batch1.md)部分已测。Rust 工作区通过 262 项，按配置跳过 1 项真实 Codex 探测。NSH 通过 125 项。隔离 API 18 步、Chromium 输入框 21 步、审批 6 步、交接 6 步、重新配对 7 步通过。回退使用模拟适配器和模拟 CLI 分层验证，真实 Codex 和会话丢失后的恢复仍待验收。
+
 2026-12-23 阶段 2 第二批集成。[A27 输入与草稿](audit/a27-batch1.md)、[A53 Pi 原生会话](audit/a53-batch1.md)、[A55 Codex MCP 表单](audit/a55-batch1.md)局部实测通过。Rust 工作区 253 项通过，真实 Codex 探测 1 项按配置跳过。NSH 108 项通过。隔离 API 18 步、Chromium 输入框 18 步、交接 6 步、并发审批 6 步、重配 7 步均通过。重配首次因关闭动画残留输入框导致定位不唯一，驱动改为等待输入框从 DOM 移除，复测 3 次通过。旧格式草稿和暂存不迁移。
 
 **DELAY A27 · 原生输入法验收（2026-12-23）**　对照 T3 739704f1 的 ComposerPromptEditorTiptap.tsx 和 chat/ChatComposer.tsx。NSH 0.10.1 无头测试只能输入最终文本，无法依次生成组合开始、候选 Enter、组合结束。Web 宿主 keydown 未同时检查内部 _composing，应用层已拦截，Chromium 已用 CDP 复测。建议 NSH 增加测试组合事件及宿主提交保护，发布后复测中文候选确认、切线与重开。详见 [A27](audit/a27-batch1.md)。
@@ -105,7 +107,7 @@ verify 运行编号为 `2026-12-23T11-17-08-357Z` 的 API（961ac904）、输入
 | C 文件 | filesystem、projects.searchContents、review | 原型 [文件读写](../../workspace.ts) 待移至执行主机 | 远端浏览、全文检索、跳行、未保存缓冲和磁盘冲突均指向原主机 |
 | C 终端 | terminal.attach、terminal-ghostty | 原型 [PTY](../../crates/mmq/src/bin/cgear-pty.rs)、[面板](../../PtyPanel.tsx) | 远端命令、缩放、重连、退出、Unicode、全屏程序可用，切线程不换进程目录 |
 | C 变更 | vcs、review、diffs | 局部 [ChangesPanel](../../ChangesPanel.tsx) 已接入[服务端审查](../../crates/mmq/src/checkout/review.rs)，尚缺逐轮关联和行评论 | 暂存与未暂存分开展示，单文件操作只改目标，行评论能放入下一轮 |
-| C 回退 | CheckpointCaptureService、CheckpointRollbackService | 缺口 | 两轮修改后回退一轮，恢复文件与可续接上下文，遇到外部修改、待完成快照或不支持时阻止部分恢复 |
+| C 回退 | CheckpointCaptureService、CheckpointRollbackService | [部分已测](audit/a54-batch1.md) | 两轮修改后回退一轮，恢复文件与可续接上下文，遇到外部修改、待完成快照或不支持时阻止部分恢复 |
 | C 协作 | pullRequests、sourceControl、issues、triage | 缺口 托管平台未接入 | 专用仓库完成推送、建 PR、检查、评审、更新、合并与跟踪，Issue 可开线程并回链。再覆盖堆叠 PR 与其他平台 |
 | C 主机交接 | peer/handoff、threadHandoff | 局部 [状态机](../../handoffModel.ts)、[双服务测试](../../scripts/test-handoff.mjs) 仅文本和检出预览 | 真双机验证断线续交、取消与单一执行权。未推送提交、脏文件、空白项目分开测，目标冲突不覆盖 |
 | C 代理跨机 | PeerThreadRelay、linkOrigin | 缺口 配对与 Agent 授权需区分 | 受限来源仅能管理自己的后代，断线不转本地，远端子任务可观察、可撤销 |
