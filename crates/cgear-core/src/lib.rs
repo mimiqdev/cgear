@@ -7,6 +7,7 @@ pub mod persistence;
 pub mod projection;
 pub mod settings_store;
 pub mod streams;
+mod thread_search;
 mod thread_title;
 pub mod workspace_hooks;
 

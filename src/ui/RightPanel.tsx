@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { untracked, cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 
@@ -16,29 +16,35 @@ import {
   type SubagentListEntry,
 } from "./SubagentsTab";
 import { TerminalTab } from "./TerminalTab";
+import {
+  createRightPanelSessionCache,
+  DEFAULT_BUILT_IN_SURFACE,
+  MAX_CLOSED_SURFACES,
+  type AnyRightPanelSurface,
+  type WebStorageLike,
+} from "./workspaceLayout";
 
-export type RightPanelSurface =
-  | { id: "changes"; kind: "changes" }
-  | { id: "files"; kind: "files" }
-  | { id: "subagents"; kind: "subagents" }
-  | { id: "terminal"; kind: "terminal" }
-  | { id: "peers"; kind: "peers" }
-  | { id: `thread:${ThreadId}`; kind: "thread"; threadId: ThreadId };
+export type RightPanelSurface = AnyRightPanelSurface;
 
 export interface RightPanelProps {
   registry: ClientRegistry;
   onClose?: () => void;
   maximized?: boolean;
   onToggleMaximize?: () => void;
+  panelMode?: "inline" | "overlay";
+  onResetWidth?: () => void;
   requestedFilePath?: string | null;
   onClearRequestedFile?: () => void;
   requestedSubagentId?: ThreadId | null;
   onClearRequestedSubagent?: () => void;
   onOpenFile?: (path: string) => void;
+  autoFocusOnMount?: boolean;
+  storage?: WebStorageLike;
+  sessionCache?: ReturnType<typeof createRightPanelSessionCache>;
 }
 
-const DEFAULT_SURFACE: RightPanelSurface = { id: "changes", kind: "changes" };
-const MAX_CLOSED_SURFACES = 10;
+const DEFAULT_SURFACE: RightPanelSurface = DEFAULT_BUILT_IN_SURFACE;
+
 
 function threadSurface(threadId: ThreadId): Extract<RightPanelSurface, { kind: "thread" }> {
   return {
@@ -78,10 +84,82 @@ function surfaceTestId(surface: RightPanelSurface): string {
 }
 
 export function RightPanel(props: RightPanelProps) {
-  const surfaces = signal<RightPanelSurface[]>([DEFAULT_SURFACE]);
-  const activeSurfaceId = signal<string>(DEFAULT_SURFACE.id);
-  const closedSurfaces = signal<RightPanelSurface[]>([]);
+  const sessionCache = props.sessionCache ?? createRightPanelSessionCache(props.storage);
+  const environmentId = computed(() => props.registry.activeEnvironmentId());
+  const store = computed(() => props.registry.activeStore());
+  const threadId = computed(() => props.registry.activeThreadId());
+  const ready = computed(
+    () => environmentId() !== null && store() !== null && threadId() !== null,
+  );
+  const contextKey = () => {
+    const env = environmentId();
+    const parent = threadId();
+    return env && parent ? JSON.stringify([env, parent]) : null;
+  };
+  const loadState = (key: string | null) => {
+    const state = sessionCache.load(key);
+    const parent = threadId();
+    const current = store();
+    const children = new Set(summarizeSubagents(current, parent).entries.map(entry => entry.id));
+    const valid = (surface: RightPanelSurface) =>
+      surface.kind !== "thread" || (parent !== null && (
+        children.has(surface.threadId) ||
+        current?.threads().some(t => t.id === surface.threadId && t.lineage.parentThreadId === parent)
+      ));
+    const tabs = state.surfaces.filter(valid);
+    if (!tabs.length) tabs.push(DEFAULT_SURFACE);
+    return {
+      surfaces: tabs,
+      activeSurfaceId: tabs.some(tab => tab.id === state.activeSurfaceId)
+        ? state.activeSurfaceId : tabs[0]!.id,
+      closedSurfaces: state.closedSurfaces.filter(valid),
+    };
+  };
+  let loadedKey = contextKey();
+  const initial = loadState(loadedKey);
+  const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
+  const activeSurfaceId = signal<string>(initial.activeSurfaceId);
+  const closedSurfaces = signal<RightPanelSurface[]>(initial.closedSurfaces);
   const hoveredTabId = signal<string | null>(null);
+  const focusedTabId = signal<string | null>(null);
+  const tabRefs = new Map<string, { focus: () => void }>();
+
+  const changedFileCount = signal(0);
+  effect(() => {
+    const key = contextKey();
+    if (key !== loadedKey) {
+      const next = untracked(() => loadState(key));
+      loadedKey = key;
+      changedFileCount.set(0);
+      hoveredTabId.set(null);
+      focusedTabId.set(null);
+      surfaces.set(next.surfaces);
+      activeSurfaceId.set(next.activeSurfaceId);
+      closedSurfaces.set(next.closedSurfaces);
+    }
+    sessionCache.save(key, {
+      surfaces: surfaces(),
+      activeSurfaceId: activeSurfaceId(),
+      closedSurfaces: closedSurfaces(),
+    });
+  });
+
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
+
+  if (props.autoFocusOnMount) {
+    queueMicrotask(() => {
+      if (disposed) return;
+      const target = tabRefs.get(activeSurfaceId()) ?? tabRefs.get(surfaces()[0]?.id ?? "");
+      try {
+        target?.focus();
+      } catch {
+        // Ignore focus failures on non-interactive hosts.
+      }
+    });
+  }
 
   const openOrActivateSurface = (surface: RightPanelSurface) => {
     const current = surfaces();
@@ -97,6 +175,7 @@ export function RightPanel(props: RightPanelProps) {
     const index = current.findIndex((entry) => entry.id === surfaceId);
     if (index === -1) return;
     const closing = current[index]!;
+    const wasActive = activeSurfaceId() === surfaceId;
     const next = current.filter((entry) => entry.id !== surfaceId);
     if (next.length === 0) {
       if (closing.id !== DEFAULT_SURFACE.id) {
@@ -117,17 +196,19 @@ export function RightPanel(props: RightPanelProps) {
       ),
     );
     surfaces.set(next);
-    if (activeSurfaceId() === surfaceId) {
-      activeSurfaceId.set(next[Math.min(index, next.length - 1)]!.id);
+    if (wasActive) {
+      const nextActiveId = next[Math.min(index, next.length - 1)]!.id;
+      activeSurfaceId.set(nextActiveId);
+      queueMicrotask(() => {
+        try {
+          tabRefs.get(nextActiveId)?.focus();
+        } catch {
+          // Ignore focus failures on non-interactive hosts.
+        }
+      });
     }
   };
 
-  const environmentId = computed(() => props.registry.activeEnvironmentId());
-  const store = computed(() => props.registry.activeStore());
-  const threadId = computed(() => props.registry.activeThreadId());
-  const ready = computed(
-    () => environmentId() !== null && store() !== null && threadId() !== null,
-  );
   const subagentSummary = computed(() => summarizeSubagents(store(), threadId()));
   const subagentById = computed(() => {
     const map = new Map<ThreadId, SubagentListEntry>();
@@ -189,44 +270,6 @@ export function RightPanel(props: RightPanelProps) {
     if (requested !== null) {
       openOrActivateSurface(threadSurface(requested));
       props.onClearRequestedSubagent?.();
-    }
-  });
-
-  const changedFileCount = signal(0);
-  let lastCountContext = "";
-  let lastParentThreadId: ThreadId | null = null;
-  effect(() => {
-    const envId = environmentId();
-    const activeParentId = threadId();
-    const contextKey = `${envId ?? ""}:${activeParentId ?? ""}`;
-    if (contextKey !== lastCountContext) {
-      lastCountContext = contextKey;
-      changedFileCount.set(0);
-    }
-    if (activeParentId !== lastParentThreadId) {
-      const hadPrevious = lastParentThreadId !== null;
-      lastParentThreadId = activeParentId;
-      if (hadPrevious) {
-        const currentStore = store();
-        const validChildIds = new Set<ThreadId>(
-          summarizeSubagents(currentStore, activeParentId).entries.map((entry) => entry.id),
-        );
-        const current = surfaces();
-        const pruned = current.filter((surface) => {
-          if (surface.kind !== "thread") return true;
-          if (activeParentId === null) return false;
-          if (validChildIds.has(surface.threadId)) return true;
-          const shell = currentStore?.threads().find((t) => t.id === surface.threadId);
-          return shell?.lineage.parentThreadId === activeParentId;
-        });
-        const next = pruned.length > 0 ? pruned : [DEFAULT_SURFACE];
-        if (next.length !== current.length) {
-          surfaces.set(next);
-          if (!next.some((entry) => entry.id === activeSurfaceId())) {
-            activeSurfaceId.set(next[0]!.id);
-          }
-        }
-      }
     }
   });
 
@@ -314,6 +357,14 @@ export function RightPanel(props: RightPanelProps) {
         onSelect: reopenClosedTab,
       });
     }
+    if (props.onResetWidth !== undefined) {
+      items.push({ type: "separator" });
+      items.push({
+        label: "Reset panel width",
+        icon: ICONS.rotateCcw,
+        onSelect: () => props.onResetWidth?.(),
+      });
+    }
     try {
       void Menu.popup(items).catch(() => undefined);
     } catch {
@@ -322,7 +373,12 @@ export function RightPanel(props: RightPanelProps) {
   };
 
   return (
-    <View class="h-full min-h-0 flex-col overflow-hidden border-l border-border/60 bg-background text-foreground">
+    <View
+      class="h-full min-h-0 flex-col overflow-hidden bg-background text-foreground"
+      classList={{
+        "border-l border-border/60": !props.maximized && props.panelMode !== "overlay",
+      }}
+    >
       <View class="h-[52px] shrink-0 border-b border-border/60 bg-background px-2 flex-row items-center justify-between gap-1">
         <Scroll
           horizontal
@@ -339,6 +395,7 @@ export function RightPanel(props: RightPanelProps) {
               {(surface) => {
                 const isActive = computed(() => activeSurface().id === surface().id);
                 const isHovered = computed(() => hoveredTabId() === surface().id);
+                const isFocused = computed(() => focusedTabId() === surface().id);
                 const label = computed(() => surfaceTitle(surface()));
                 const threadRunning = computed(() => {
                   const s = surface();
@@ -354,6 +411,10 @@ export function RightPanel(props: RightPanelProps) {
                     onMouseLeave={() => {
                       if (hoveredTabId() === surface().id) hoveredTabId.set(null);
                     }}
+                    onFocusIn={() => focusedTabId.set(surface().id)}
+                    onFocusOut={() => {
+                      if (focusedTabId() === surface().id) focusedTabId.set(null);
+                    }}
                     class="h-7 shrink-0 flex-row items-center rounded-md transition"
                     classList={{
                       "bg-accent text-foreground": isActive(),
@@ -362,6 +423,11 @@ export function RightPanel(props: RightPanelProps) {
                     }}
                   >
                     <Tab
+                      ref={(el) => {
+                        const id = surface().id;
+                        if (el !== null) tabRefs.set(id, el);
+                        else tabRefs.delete(id);
+                      }}
                       selected={isActive()}
                       onPress={() => activeSurfaceId.set(surface().id)}
                       testID={surfaceTestId(surface())}
@@ -429,8 +495,8 @@ export function RightPanel(props: RightPanelProps) {
                       testID={`inspector-tab-close-${surface().id}`}
                       class="mr-0.5 size-4 shrink-0 items-center justify-center rounded-sm transition hover:bg-background/80 active:opacity-70"
                       classList={{
-                        "opacity-75 hover:opacity-100": isActive() || isHovered(),
-                        "opacity-0": !isActive() && !isHovered(),
+                        "opacity-75 hover:opacity-100": isActive() || isHovered() || isFocused(),
+                        "opacity-0": !isActive() && !isHovered() && !isFocused(),
                       }}
                     >
                       <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />

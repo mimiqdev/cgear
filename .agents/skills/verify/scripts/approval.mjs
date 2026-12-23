@@ -12,6 +12,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     let attempts = 0;
     let cancellations = 0;
     const outputSubscriptions = [];
+    const creations = [];
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       pages.push(page);
@@ -27,6 +28,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
           if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
             outputSubscriptions.push(frame);
           }
+          if (frame.command?.type === "threadCreate") creations.push(frame.command);
           if (frame.command?.type === "delegatedTaskCancel") cancellations++;
           if (frame.type !== "dispatchCommand" || frame.command.type !== "runtimeRequestRespond") {
             server.send(message);
@@ -115,9 +117,9 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
       }
       if (i === 2) await rail.waitFor();
     }
-    const box = await rail.boundingBox();
+    await page.getByTestId("timeline-minimap-mark-17").waitFor();
     const meta = page.getByTestId("timeline-minimap-preview-meta");
-    await page.mouse.move(box.x + 12, box.y + box.height * 0.36);
+    await page.getByTestId("timeline-minimap-mark-6").hover();
     await meta.filter({ hasText: "Turn 7 of 18" }).waitFor();
     await page.screenshot({ path: path.join(evidenceDir, "timeline-preview.png") });
     record("timeline-hover", (await page.getByTestId("timeline-minimap-preview").innerText()).includes("Timeline sample 7"),
@@ -265,6 +267,51 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     await page.getByTestId(/^proposed-plan-.*-save-cancel$/).click();
     record("plan-save", before.content.includes("Check delivery") && (await readPlan()).sha256 === before.sha256,
       "created plan and cancelled overwrite with contents unchanged");
+    await planPath.waitFor({ state: "detached" });
+
+    const query = '"Timeline sample 7"';
+    const results = await request("threads/search?q=" + encodeURIComponent(query) + "&projectId=" + projectId);
+    const hit = results.hits.find(h => h.threadId === threadId);
+    await page.getByTestId("header-command-palette").click();
+    await page.getByTestId("command-palette-input").locator("input, textarea").fill(query);
+    await page.getByTestId("command-palette-message-" + threadId).click();
+    await waitInView(page.getByTestId("timeline-scroll").getByText("Timeline sample 7", { exact: true }).first());
+    await page.getByTestId("command-palette").waitFor({state:"detached"});
+    record("search-jump", hit?.snippet === "Timeline sample 7" &&
+      await page.getByTestId("quote-user-" + hit.itemId).count() === 1,
+      "project search and palette land on the same message");
+
+    await page.setViewportSize({ width: 390, height: 760 });
+    await page.getByTestId("workspace-show-sidebar").click();
+    await page.getByTestId("mobile-sidebar-overlay").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("mobile-sidebar-overlay").waitFor({ state: "hidden" });
+    await page.getByTestId("toggle-inspector").click();
+    await page.getByTestId("inspector-overlay").waitFor();
+    await page.getByTestId("inspector-close").click();
+    await page.getByTestId("inspector-overlay").waitFor({ state: "hidden" });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const addProject = page.getByTestId("sidebar-add-project");
+    await addProject.waitFor();
+    record("workspace-drawers", await page.getByTestId("workspace-chat-panel").getByTestId("composer-input").isVisible(),
+      "mobile drawers dismiss and desktop controls return");
+
+    const [original] = await request("projects");
+    await addProject.click();
+    await page.getByTestId("add-project-tab-scratch").click();
+    await page.getByTestId("add-project-scratch-name").locator("input, textarea").fill(original.title);
+    const scratchResponse = page.waitForResponse("**/api/projects/scratch");
+    await page.getByTestId("add-project-scratch-submit").click();
+    const { project } = await (await scratchResponse).json();
+    const dialog = page.getByTestId("add-project-dialog");
+    await dialog.waitFor({ state: "detached" });
+    await page.getByTestId("sidebar-new-thread").click();
+    for (let n = 0; n < 100 && !creations.length; n++) await new Promise(resolve => setTimeout(resolve, 20));
+    const created = creations.at(-1);
+    await page.getByTestId("thread-" + created.threadId).waitFor();
+    const createdDetail = await request("threads/" + created.threadId);
+    record("scratch-owner", project.id !== projectId && project.title === original.title &&
+      createdDetail.thread.projectId === project.id, "new thread belongs to the selected same-name scratch project");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

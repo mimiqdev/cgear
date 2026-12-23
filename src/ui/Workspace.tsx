@@ -1,5 +1,5 @@
-import { type InputRef, cleanup, computed, effect, signal, Text, View, windowSize } from "nsh";
-import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { type Accessor, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
+import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
 import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
@@ -30,150 +30,70 @@ import { Timeline, type QuotedSnippet } from "./Timeline";
 import { UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
 
+import {
+  captureDomActiveElement,
+  clampRightPanelWidth,
+  clampSidebarWidth,
+  clearRightPanelWidth,
+  clearSidebarWidth,
+  computeWorkspaceLayout,
+  createRightPanelSessionCache,
+  observePrefersReducedMotion,
+  readInitialPanelAnimationDurationMs,
+  readInitialRightPanelOpen,
+  readInitialRightPanelWidth,
+  readInitialSidebarOpen,
+  readInitialSidebarWidth,
+  readPrefersReducedMotion,
+  readWindowInnerWidth,
+  resolveEffectiveViewportWidth,
+  resolveEscapeOverlayAction,
+  resolvePanelAnimation,
+  restoreWorkspaceFocus,
+  RIGHT_PANEL_DEFAULT_WIDTH,
+  RIGHT_PANEL_MIN_WIDTH,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  writeRightPanelOpen,
+  writeRightPanelWidth,
+  writeSidebarOpen,
+  writeSidebarWidth,
+  type FocusableElementLike,
+  type WebStorageLike,
+} from "./workspaceLayout";
+
 export interface WorkspaceProps {
   registry?: ClientRegistry;
+  /** Optional storage override (used by isolated tests). */
+  storage?: WebStorageLike;
+  /** Optional reactive viewport width override (used by headless resize tests). */
+  viewportWidthOverride?: Accessor<number | null>;
 }
 
-const RIGHT_PANEL_WIDTH_STORAGE_KEY = "cgear.ui.rightPanelWidth";
-const RIGHT_PANEL_DEFAULT_WIDTH = 540;
-const RIGHT_PANEL_MIN_WIDTH = 360;
-const RIGHT_PANEL_MAX_WIDTH_FRACTION = 0.7;
-/** Below this, the sibling chat column's composer overflows. */
-const SIBLING_COLUMN_MIN_WIDTH = 360;
-const RIGHT_PANEL_FALLBACK_MAX_WIDTH = 1008;
-const SIDEBAR_WIDTH_STORAGE_KEY = "cgear.ui.sidebarWidth";
-const SIDEBAR_DEFAULT_WIDTH = 280;
-const SIDEBAR_MIN_WIDTH = 220;
-const SIDEBAR_MAX_WIDTH = 420;
 
-interface WebStorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
-}
-
-function resolveWebStorage(): WebStorageLike | undefined {
-  try {
-    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
-    if (
-      storage !== undefined &&
-      storage !== null &&
-      typeof storage.getItem === "function" &&
-      typeof storage.setItem === "function"
-    ) {
-      return storage;
-    }
-  } catch {
-    // Storage may be unavailable or blocked in restricted contexts.
-  }
-  return undefined;
-}
-
-function clampSidebarWidth(width: number): number {
-  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
-  return Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width)));
-}
-
-function readInitialSidebarWidth(): number {
-  const storage = resolveWebStorage();
-  if (storage === undefined) return SIDEBAR_DEFAULT_WIDTH;
-  try {
-    const raw = storage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
-    if (raw === null) return SIDEBAR_DEFAULT_WIDTH;
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? clampSidebarWidth(parsed) : SIDEBAR_DEFAULT_WIDTH;
-  } catch {
-    return SIDEBAR_DEFAULT_WIDTH;
-  }
-}
-
-function writeSidebarWidth(width: number): void {
-  const storage = resolveWebStorage();
-  if (storage === undefined) return;
-  try {
-    storage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clampSidebarWidth(width)));
-  } catch {
-    // Ignore storage quota or privacy errors.
-  }
-}
-
-function clearSidebarWidth(): void {
-  const storage = resolveWebStorage();
-  if (storage === undefined || typeof storage.removeItem !== "function") return;
-  try {
-    storage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
-  } catch {
-    // Ignore storage errors.
-  }
-}
-
-function clampRightPanelWidth(width: number): number {
-  if (!Number.isFinite(width)) return RIGHT_PANEL_DEFAULT_WIDTH;
-  return Math.max(RIGHT_PANEL_MIN_WIDTH, Math.round(width));
-}
-
-function readInitialRightPanelWidth(): number {
-  const storage = resolveWebStorage();
-  if (storage === undefined) return RIGHT_PANEL_DEFAULT_WIDTH;
-  try {
-    const raw = storage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY);
-    if (raw === null) return RIGHT_PANEL_DEFAULT_WIDTH;
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? clampRightPanelWidth(parsed) : RIGHT_PANEL_DEFAULT_WIDTH;
-  } catch {
-    return RIGHT_PANEL_DEFAULT_WIDTH;
-  }
-}
-
-function writeRightPanelWidth(width: number): void {
-  const storage = resolveWebStorage();
-  if (storage === undefined) return;
-  try {
-    storage.setItem(RIGHT_PANEL_WIDTH_STORAGE_KEY, String(clampRightPanelWidth(width)));
-  } catch {
-    // Ignore storage quota or privacy errors.
-  }
-}
-
-function readWindowInnerWidth(): number | null {
-  const maybeWindow = (globalThis as { window?: { innerWidth?: unknown } }).window;
-  if (
-    maybeWindow !== undefined &&
-    typeof maybeWindow.innerWidth === "number" &&
-    Number.isFinite(maybeWindow.innerWidth) &&
-    maybeWindow.innerWidth > 0
-  ) {
-    return maybeWindow.innerWidth;
-  }
-  return null;
-}
-
-const INSPECTOR_NARROW_BREAKPOINT = 1000;
-const SIDEBAR_NARROW_BREAKPOINT = 768;
 
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
-  const sidebarWidth = signal(readInitialSidebarWidth());
-  const desktopSidebarOpen = signal(true);
+  const storage = props.storage;
+  const panelSessionCache = createRightPanelSessionCache(storage);
+
+  const sidebarWidth = signal(readInitialSidebarWidth(storage));
+  const desktopSidebarOpen = signal(readInitialSidebarOpen(storage));
   const mobileSidebarOpen = signal(false);
-  const compact = computed(() => windowSize().width < SIDEBAR_NARROW_BREAKPOINT);
-  const sidebarOpen = computed(() => compact() ? mobileSidebarOpen() : desktopSidebarOpen());
-  const setSidebarOpen = (open: boolean) => {
-    if (compact()) mobileSidebarOpen.set(open);
-    else desktopSidebarOpen.set(open);
-  };
-  const resetSidebarWidth = () => {
-    clearSidebarWidth();
-    sidebarWidth.set(SIDEBAR_DEFAULT_WIDTH);
-  };
-  const inspectorWidth = signal(readInitialRightPanelWidth());
-  const inspectorFits = () => windowSize().width >= Math.max(
-    INSPECTOR_NARROW_BREAKPOINT,
-    (sidebarOpen() ? sidebarWidth() : 0) + inspectorWidth() + SIBLING_COLUMN_MIN_WIDTH,
-  );
-  const inspectorOpen = signal(inspectorFits());
+
+  const inspectorWidth = signal(readInitialRightPanelWidth(storage));
+  const desktopInspectorOpen = signal(readInitialRightPanelOpen(storage));
+  const overlayInspectorOpen = signal(false);
   const inspectorMaximized = signal(false);
-  const viewportWidth = signal<number | null>(readWindowInnerWidth());
+
+  const panelAnimationDurationMs = signal(readInitialPanelAnimationDurationMs(storage));
+  const prefersReducedMotion = signal(readPrefersReducedMotion());
+  const panelAnimation = computed(() =>
+    resolvePanelAnimation(panelAnimationDurationMs(), prefersReducedMotion()),
+  );
+
+  const browserViewportWidth = signal<number | null>(readWindowInnerWidth());
   const browserWindow = (
     globalThis as {
       window?: {
@@ -189,23 +109,161 @@ export function Workspace(props: WorkspaceProps) {
     typeof browserWindow.removeEventListener === "function"
   ) {
     const onResize = () => {
-      viewportWidth.set(readWindowInnerWidth());
+      browserViewportWidth.set(readWindowInnerWidth());
     };
     browserWindow.addEventListener("resize", onResize);
     cleanup(() => browserWindow.removeEventListener?.("resize", onResize));
   }
-  const rightPanelMaxWidth = computed(() => {
-    const vw = viewportWidth();
-    if (vw === null) return RIGHT_PANEL_FALLBACK_MAX_WIDTH;
-    const occupiedSidebar = sidebarOpen() ? sidebarWidth() : 0;
-    return Math.max(
-      RIGHT_PANEL_MIN_WIDTH,
-      Math.min(
-        Math.floor(vw * RIGHT_PANEL_MAX_WIDTH_FRACTION),
-        vw - occupiedSidebar - SIBLING_COLUMN_MIN_WIDTH,
-      ),
-    );
+  const stopReducedMotion = observePrefersReducedMotion((matches) => {
+    prefersReducedMotion.set(matches);
   });
+  cleanup(stopReducedMotion);
+
+  const effectiveViewportWidth = computed(() => {
+    const override = props.viewportWidthOverride?.() ?? null;
+    if (override !== null && Number.isFinite(override) && override > 0) return override;
+    return resolveEffectiveViewportWidth(windowSize().width, browserViewportWidth());
+  });
+
+  const layout = computed(() =>
+    computeWorkspaceLayout({
+      viewportWidth: effectiveViewportWidth(),
+      sidebarWidth: sidebarWidth(),
+      desktopSidebarOpen: desktopSidebarOpen(),
+      mobileSidebarOpen: mobileSidebarOpen(),
+      inspectorWidth: inspectorWidth(),
+      desktopInspectorOpen: desktopInspectorOpen(),
+      overlayInspectorOpen: overlayInspectorOpen(),
+      inspectorMaximized: inspectorMaximized(),
+    }),
+  );
+
+  const compact = computed(() => layout().compact);
+  const sidebarOpen = computed(() =>
+    compact() ? layout().mobileSidebarVisible : layout().inlineSidebarVisible,
+  );
+  const inspectorOpen = computed(() => layout().inspectorVisible);
+
+  const resetSidebarWidth = () => {
+    clearSidebarWidth(storage);
+    sidebarWidth.set(SIDEBAR_DEFAULT_WIDTH);
+  };
+  const resetRightPanelWidth = () => {
+    clearRightPanelWidth(storage);
+    inspectorWidth.set(RIGHT_PANEL_DEFAULT_WIDTH);
+  };
+
+  let sidebarFocusOrigin: FocusableElementLike | null = null;
+  let inspectorFocusOrigin: FocusableElementLike | null = null;
+  let sidebarContainer: FocusableElementLike | null = null;
+  let inspectorContainer: FocusableElementLike | null = null;
+  let sidebarFocusWithin = false;
+  let inspectorFocusWithin = false;
+  let focusedEditor: InputRef | null = null;
+
+  const restoreFromSidebar = (forceRestore = false) => {
+    const shouldRestore = forceRestore || sidebarFocusWithin;
+    const origin = sidebarFocusOrigin;
+    sidebarFocusOrigin = null;
+    if (!shouldRestore) return;
+    queueMicrotask(() => {
+      restoreWorkspaceFocus({
+        origin,
+        container: sidebarContainer,
+        fallbackTestId: "workspace-show-sidebar",
+        editor: focusedEditor,
+      });
+    });
+  };
+
+  const restoreFromInspector = (forceRestore = false) => {
+    const shouldRestore = forceRestore || inspectorFocusWithin;
+    const origin = inspectorFocusOrigin;
+    inspectorFocusOrigin = null;
+    if (!shouldRestore) return;
+    queueMicrotask(() => {
+      restoreWorkspaceFocus({
+        origin,
+        container: inspectorContainer,
+        fallbackTestId: "toggle-inspector",
+        editor: focusedEditor,
+      });
+    });
+  };
+
+  const closeMobileSidebar = (restoreFocus = true) => {
+    if (!mobileSidebarOpen()) return;
+    mobileSidebarOpen.set(false);
+    restoreFromSidebar(restoreFocus);
+  };
+
+  const closeInspectorOverlay = (restoreFocus = true) => {
+    if (!overlayInspectorOpen()) return;
+    overlayInspectorOpen.set(false);
+    inspectorMaximized.set(false);
+    restoreFromInspector(restoreFocus);
+  };
+
+  const setSidebarOpen = (open: boolean) => {
+    if (compact()) {
+      if (open) {
+        if (overlayInspectorOpen()) overlayInspectorOpen.set(false);
+        sidebarFocusOrigin = captureDomActiveElement();
+        mobileSidebarOpen.set(true);
+      } else {
+        closeMobileSidebar(true);
+      }
+      return;
+    }
+    if (open) {
+      sidebarFocusOrigin = captureDomActiveElement();
+      desktopSidebarOpen.set(true);
+      writeSidebarOpen(true, storage);
+    } else {
+      const hadFocus = sidebarFocusWithin;
+      desktopSidebarOpen.set(false);
+      writeSidebarOpen(false, storage);
+      if (hadFocus) restoreFromSidebar(true);
+    }
+  };
+
+  const openInspector = () => {
+    if (layout().inspectorMode === "overlay") {
+      if (mobileSidebarOpen()) mobileSidebarOpen.set(false);
+      if (!overlayInspectorOpen()) {
+        inspectorFocusOrigin = captureDomActiveElement();
+        overlayInspectorOpen.set(true);
+      }
+      return;
+    }
+    if (!desktopInspectorOpen()) {
+      inspectorFocusOrigin = captureDomActiveElement();
+      desktopInspectorOpen.set(true);
+      writeRightPanelOpen(true, storage);
+    }
+  };
+
+  const closeInspector = (restoreFocus = true) => {
+    if (layout().inspectorMode === "overlay") {
+      closeInspectorOverlay(restoreFocus);
+      return;
+    }
+    if (!desktopInspectorOpen()) return;
+    const hadFocus = inspectorFocusWithin;
+    desktopInspectorOpen.set(false);
+    writeRightPanelOpen(false, storage);
+    inspectorMaximized.set(false);
+    if (hadFocus || restoreFocus) restoreFromInspector(hadFocus || restoreFocus);
+  };
+
+  const toggleInspector = () => {
+    if (inspectorOpen()) {
+      closeInspector(true);
+    } else {
+      openInspector();
+    }
+  };
+
   effect(() => {
     if (!inspectorOpen() && inspectorMaximized()) {
       inspectorMaximized.set(false);
@@ -221,7 +279,6 @@ export function Workspace(props: WorkspaceProps) {
   const requestedFilePath = signal<string | null>(null);
   const requestedSubagentId = signal<ThreadId | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
-  let focusedEditor: InputRef | null = null;
   let citationActivationCounter = 0;
   const citationsByContext = signal<Record<string, AssistantCitation>>({});
   const plainQuote = signal<QuotedSnippet | null>(null);
@@ -368,25 +425,49 @@ export function Workspace(props: WorkspaceProps) {
 
   const openFileInInspector = (path: string) => {
     requestedFilePath.set(path);
-    inspectorOpen.set(true);
+    openInspector();
   };
 
   const openSubagentInInspector = (childThreadId: ThreadId) => {
     requestedSubagentId.set(childThreadId);
-    inspectorOpen.set(true);
+    openInspector();
   };
 
+  let lastCompact = layout().compact;
+  let lastMobileThreadId = registry.activeThreadId();
   effect(() => {
-    registry.activeThreadId();
-    compact();
-    mobileSidebarOpen.set(false);
+    const activeId = registry.activeThreadId();
+    const isCompact = compact();
+    if (activeId !== lastMobileThreadId || isCompact !== lastCompact) {
+      const compactChanged = isCompact !== lastCompact;
+      lastMobileThreadId = activeId;
+      lastCompact = isCompact;
+      if (untracked(() => mobileSidebarOpen())) {
+        closeMobileSidebar(compactChanged);
+      }
+    }
   });
 
-  let lastNarrow = !inspectorFits();
+  let lastInspectorMode = layout().inspectorMode;
   effect(() => {
-    const narrow = !inspectorFits();
-    if (narrow && !lastNarrow) inspectorOpen.set(false);
-    lastNarrow = narrow;
+    const mode = layout().inspectorMode;
+    if (mode !== lastInspectorMode) {
+      if (mode === "overlay") {
+        const hadFocus = inspectorFocusWithin;
+        if (untracked(() => overlayInspectorOpen())) {
+          overlayInspectorOpen.set(false);
+        }
+        inspectorMaximized.set(false);
+        if (hadFocus) restoreFromInspector(true);
+      } else {
+        if (untracked(() => overlayInspectorOpen())) {
+          overlayInspectorOpen.set(false);
+          desktopInspectorOpen.set(true);
+          writeRightPanelOpen(true, storage);
+        }
+      }
+      lastInspectorMode = mode;
+    }
   });
 
   const environments = computed(() => registry.environments());
@@ -405,6 +486,22 @@ export function Workspace(props: WorkspaceProps) {
     void registry.init().catch((error) => initError.set(describeError(error)));
   });
 
+  // NSH can consume Escape before the browser's window listener runs.
+  effect(() => {
+    const action = resolveEscapeOverlayAction({
+      mobileSidebarVisible: layout().mobileSidebarVisible,
+      overlayInspectorVisible: layout().overlayInspectorVisible,
+      dialogOpen: commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen(),
+      citationEditorOpen: citationEditorOpen(),
+    });
+    if (action === "close-mobile-sidebar" || action === "close-inspector-overlay") {
+      return keymap.bind("escape", () => {
+        if (action === "close-mobile-sidebar") closeMobileSidebar(true);
+        else closeInspectorOverlay(true);
+      }, { when: "notEditing" });
+    }
+  });
+
   // Global keyboard shortcuts when running in web/browser hosts.
   const win = globalThis as unknown as {
     addEventListener?: (type: string, fn: (event: unknown) => void) => void;
@@ -416,6 +513,7 @@ export function Workspace(props: WorkspaceProps) {
         key?: string;
         metaKey?: boolean;
         ctrlKey?: boolean;
+        defaultPrevented?: boolean;
         preventDefault?: () => void;
       };
       const mod = Boolean(event.metaKey || event.ctrlKey);
@@ -435,30 +533,42 @@ export function Workspace(props: WorkspaceProps) {
         setSidebarOpen(!sidebarOpen());
         return;
       }
-      if (
-        key === "escape" &&
-        !commandPaletteOpen() &&
-        !settingsOpen() &&
-        !pairingOpen() &&
-        !handoffOpen() &&
-        !citationEditorOpen()
-      ) {
-        const envId = registry.activeEnvironmentId();
-        const thread = activeThread();
-        if (
-          envId !== null &&
-          thread !== null &&
-          thread.activeRunId !== null &&
-          (thread.status === "running" || thread.status === "waiting_approval")
-        ) {
-          void registry
-            .dispatchCommand(envId, {
-              type: "runInterrupt",
-              threadId: thread.id,
-              runId: thread.activeRunId,
-              reason: "Stopped via Esc shortcut.",
-            })
-            .catch(() => undefined);
+      if (key === "escape") {
+        if (event.defaultPrevented) return;
+        const action = resolveEscapeOverlayAction({
+          mobileSidebarVisible: layout().mobileSidebarVisible,
+          overlayInspectorVisible: layout().overlayInspectorVisible,
+          dialogOpen: commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen(),
+          citationEditorOpen: citationEditorOpen(),
+        });
+        if (action === "close-mobile-sidebar") {
+          event.preventDefault?.();
+          closeMobileSidebar(true);
+          return;
+        }
+        if (action === "close-inspector-overlay") {
+          event.preventDefault?.();
+          closeInspectorOverlay(true);
+          return;
+        }
+        if (action === "interrupt-candidate") {
+          const envId = registry.activeEnvironmentId();
+          const thread = activeThread();
+          if (
+            envId !== null &&
+            thread !== null &&
+            thread.activeRunId !== null &&
+            (thread.status === "running" || thread.status === "waiting_approval")
+          ) {
+            void registry
+              .dispatchCommand(envId, {
+                type: "runInterrupt",
+                threadId: thread.id,
+                runId: thread.activeRunId,
+                reason: "Stopped via Esc shortcut.",
+              })
+              .catch(() => undefined);
+          }
         }
       }
     };
@@ -499,7 +609,10 @@ export function Workspace(props: WorkspaceProps) {
   });
 
   return (
-    <View class="flex-1 flex-col bg-background text-foreground">
+    <View
+      class="relative flex-1 flex-col bg-background text-foreground"
+      testID="workspace-root"
+    >
       <If when={initError()}>
         {(error) => (
           <View class="shrink-0 border-b border-red-500/30 bg-red-500/10 px-4 py-2">
@@ -521,30 +634,51 @@ export function Workspace(props: WorkspaceProps) {
           minSize={SIDEBAR_MIN_WIDTH}
           maxSize={SIDEBAR_MAX_WIDTH}
           fixed
-          visible={sidebarOpen()}
+          visible={layout().inlineSidebarVisible}
           onResize={({ size }) => {
+            if (!layout().inlineSidebarVisible) return;
             const clamped = clampSidebarWidth(size);
-            writeSidebarWidth(clamped);
+            sidebarWidth.set(clamped);
+            writeSidebarWidth(clamped, storage);
           }}
           class="h-full"
         >
-          <Sidebar
-            registry={registry}
-            onOpenPairing={() => pairingOpen.set(true)}
-            onOpenCommandPalette={() => commandPaletteOpen.set(true)}
-            onOpenSettings={openGeneralSettings}
-            onOpenProjectSettings={openProjectSettings}
-            openAddProjectSignal={openAddProjectCounter}
-            onCollapseSidebar={() => setSidebarOpen(false)}
-            onResetSidebarWidth={resetSidebarWidth}
-          />
+          <View
+            ref={(el) => {
+              sidebarContainer = el as FocusableElementLike | null;
+            }}
+            onFocusIn={() => {
+              sidebarFocusWithin = true;
+            }}
+            onFocusOut={() => {
+              sidebarFocusWithin = false;
+            }}
+            class="h-full w-full"
+            testID="workspace-sidebar-panel"
+          >
+            <If when={!compact()}>
+              <Sidebar
+                registry={registry}
+                onOpenPairing={() => pairingOpen.set(true)}
+                onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+                onOpenSettings={openGeneralSettings}
+                onOpenProjectSettings={openProjectSettings}
+                openAddProjectSignal={openAddProjectCounter}
+                onCollapseSidebar={() => setSidebarOpen(false)}
+                onResetSidebarWidth={resetSidebarWidth}
+              />
+            </If>
+          </View>
         </ResizablePanel>
 
         <ResizablePanel
           class="h-full min-w-0"
-          visible={!(inspectorOpen() && inspectorMaximized())}
+          visible={!layout().chatColumnMaximizedAway}
         >
-          <View class="relative h-full flex-1 flex-col min-w-0 bg-background">
+          <View
+            class="relative h-full flex-1 flex-col min-w-0 bg-background"
+            testID="workspace-chat-panel"
+          >
             <If when={!sidebarOpen()}>
               <View class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90">
                 <UiIconButton
@@ -560,10 +694,10 @@ export function Workspace(props: WorkspaceProps) {
             <ChatHeader
               registry={registry}
               inspectorOpen={inspectorOpen()}
-              onToggleInspector={() => inspectorOpen.update((open) => !open)}
+              onToggleInspector={toggleInspector}
               onOpenHandoff={() => handoffOpen.set(true)}
               onOpenCommandPalette={() => commandPaletteOpen.set(true)}
-              onOpenTerminal={() => inspectorOpen.set(true)}
+              onOpenTerminal={openInspector}
             />
 
             <If when={!registry.initialized()}>
@@ -635,40 +769,153 @@ export function Workspace(props: WorkspaceProps) {
 
         <ResizablePanel
           size={
-            inspectorOpen() && inspectorMaximized()
+            layout().effectiveInspectorMaximized
               ? undefined
-              : Math.min(inspectorWidth(), rightPanelMaxWidth())
+              : layout().displayedInspectorWidth
           }
           minSize={RIGHT_PANEL_MIN_WIDTH}
-          maxSize={inspectorOpen() && inspectorMaximized() ? undefined : rightPanelMaxWidth()}
-          fixed={!(inspectorOpen() && inspectorMaximized())}
-          visible={inspectorOpen()}
+          maxSize={
+            layout().effectiveInspectorMaximized ? undefined : layout().rightPanelMaxWidth
+          }
+          fixed={!layout().effectiveInspectorMaximized}
+          visible={layout().inlineInspectorVisible}
           onResize={({ size }) => {
-            if (inspectorMaximized()) return;
+            if (!layout().inlineInspectorVisible || layout().effectiveInspectorMaximized) return;
+            const maxW = layout().rightPanelMaxWidth;
             const clamped = Math.max(
               RIGHT_PANEL_MIN_WIDTH,
-              Math.min(rightPanelMaxWidth(), Math.round(size)),
+              Math.min(maxW, Math.round(size)),
             );
+            // Do not permanently clobber a wider desktop preference during a narrow window clamp.
+            if (clamped === maxW && inspectorWidth() > maxW) return;
             inspectorWidth.set(clamped);
-            writeRightPanelWidth(clamped);
+            writeRightPanelWidth(clamped, storage);
           }}
           class="h-full min-w-0"
         >
-          <If when={inspectorOpen()}>
+          <View
+            ref={(el) => {
+              inspectorContainer = el as FocusableElementLike | null;
+            }}
+            onFocusIn={() => {
+              inspectorFocusWithin = true;
+            }}
+            onFocusOut={() => {
+              inspectorFocusWithin = false;
+            }}
+            class="h-full w-full"
+            testID="workspace-inspector-panel"
+          >
+            <If when={layout().inlineInspectorVisible}>
+              <RightPanel
+                registry={registry}
+                panelMode="inline"
+                onClose={() => closeInspector(true)}
+                maximized={layout().effectiveInspectorMaximized}
+                onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
+                onResetWidth={resetRightPanelWidth}
+                requestedFilePath={requestedFilePath()}
+                onClearRequestedFile={() => requestedFilePath.set(null)}
+                requestedSubagentId={requestedSubagentId()}
+                onClearRequestedSubagent={() => requestedSubagentId.set(null)}
+                onOpenFile={openFileInInspector}
+                storage={storage}
+                sessionCache={panelSessionCache}
+              />
+            </If>
+          </View>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+
+      <If when={layout().mobileSidebarVisible}>
+        <View class="absolute inset-0 z-30 flex-row" testID="mobile-sidebar-overlay">
+          <View
+            ref={(el) => {
+              sidebarContainer = el as FocusableElementLike | null;
+            }}
+            onFocusIn={() => {
+              sidebarFocusWithin = true;
+            }}
+            onFocusOut={() => {
+              sidebarFocusWithin = false;
+            }}
+            style={{
+              width: layout().overlaySidebarWidth,
+              ...(panelAnimation().active
+                ? { transitionDuration: `${panelAnimation().durationMs}ms` }
+                : {}),
+            }}
+            class="h-full shrink-0 border-r border-sidebar-border bg-sidebar shadow-lg"
+            testID="mobile-sidebar-drawer"
+          >
+            <Sidebar
+              registry={registry}
+              onOpenPairing={() => pairingOpen.set(true)}
+              onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+              onOpenSettings={openGeneralSettings}
+              onOpenProjectSettings={openProjectSettings}
+              openAddProjectSignal={openAddProjectCounter}
+              onCollapseSidebar={() => closeMobileSidebar(true)}
+              onResetSidebarWidth={resetSidebarWidth}
+            />
+          </View>
+          <Button
+            onPress={() => closeMobileSidebar(true)}
+            accessibilityLabel="Dismiss sidebar"
+            class="flex-1 bg-black/35"
+            testID="mobile-sidebar-backdrop"
+          />
+        </View>
+      </If>
+
+      <If when={layout().overlayInspectorVisible}>
+        <View class="absolute inset-0 z-30 flex-row" testID="inspector-overlay">
+          <If when={layout().overlayInspectorWidth < (effectiveViewportWidth() ?? Infinity)}>
+            <Button
+              onPress={() => closeInspectorOverlay(true)}
+              accessibilityLabel="Dismiss inspector"
+              class="flex-1 bg-black/35"
+              testID="inspector-overlay-backdrop"
+            />
+          </If>
+          <View
+            ref={(el) => {
+              inspectorContainer = el as FocusableElementLike | null;
+            }}
+            onFocusIn={() => {
+              inspectorFocusWithin = true;
+            }}
+            onFocusOut={() => {
+              inspectorFocusWithin = false;
+            }}
+            style={{
+              width: layout().overlayInspectorWidth,
+              ...(panelAnimation().active
+                ? { transitionDuration: `${panelAnimation().durationMs}ms` }
+                : {}),
+            }}
+            class="h-full shrink-0 border-l border-border bg-background shadow-lg"
+            testID="inspector-overlay-drawer"
+          >
             <RightPanel
               registry={registry}
-              onClose={() => inspectorOpen.set(false)}
-              maximized={inspectorMaximized()}
+              panelMode="overlay"
+              autoFocusOnMount
+              onClose={() => closeInspectorOverlay(true)}
+              maximized={layout().effectiveInspectorMaximized}
               onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
+              onResetWidth={resetRightPanelWidth}
               requestedFilePath={requestedFilePath()}
               onClearRequestedFile={() => requestedFilePath.set(null)}
               requestedSubagentId={requestedSubagentId()}
               onClearRequestedSubagent={() => requestedSubagentId.set(null)}
               onOpenFile={openFileInInspector}
+              storage={storage}
+              sessionCache={panelSessionCache}
             />
-          </If>
-        </ResizablePanel>
-      </ResizablePanelGroup>
+          </View>
+        </View>
+      </If>
 
       <PairingDialog
         registry={registry}
@@ -685,7 +932,7 @@ export function Workspace(props: WorkspaceProps) {
         open={commandPaletteOpen()}
         onOpenChange={(open) => commandPaletteOpen.set(open)}
         onOpenPairing={() => pairingOpen.set(true)}
-        onToggleInspector={() => inspectorOpen.update((open) => !open)}
+        onToggleInspector={toggleInspector}
         onOpenSettings={openGeneralSettings}
         onOpenAddProject={openAddProject}
         onCreateScratchProject={createScratchProject}

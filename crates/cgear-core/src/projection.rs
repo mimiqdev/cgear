@@ -6,12 +6,14 @@ use cgear_contracts::{
     IsoDateTime, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
     ProjectShell, ProviderDriverKind, ProviderInstanceId, RequestId, RunId, RunRecord, RunStatus,
     RuntimeMode, RuntimeRequest, SessionId, ThreadHandoffRecord, ThreadId, ThreadItemsPage,
-    ThreadLineage, ThreadRelationship, ThreadSearchHit, ThreadSearchResult, ThreadShell,
+    ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
     ThreadStatus, TurnItem, TurnItemId, WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::thread_search;
 
 pub const DEFAULT_EVENT_RETENTION: i64 = 2_000;
 pub const DEFAULT_INITIAL_THREAD_ITEMS_LIMIT: usize = 150;
@@ -1296,150 +1298,16 @@ impl ProjectionStore {
         Ok(count.max(0) as u32)
     }
 
-    /// Searches non-archived threads (title and user/assistant message text) case-insensitively.
-    /// Deduplicates per thread (preferring the latest matching message snippet over title),
-    /// sorts by `updated_at DESC`, and caps at `limit` (default 30).
+    /// Searches non-archived threads in non-archived projects (title and user/assistant message
+    /// text) with Unicode-aware matching, quality/frequency/recency ranking, grapheme-safe
+    /// snippets, and bounded SQLite scans. Caps results at `limit` (default 30, max 100).
     pub fn search_threads(
         conn: &Connection,
         query: &str,
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<ThreadSearchResult> {
-        let trimmed = query.trim();
-        let cap = if limit == 0 { 30 } else { limit.min(100) };
-        if trimmed.is_empty() {
-            return Ok(ThreadSearchResult {
-                query: query.to_owned(),
-                hits: Vec::new(),
-            });
-        }
-        let needle_lower = trimmed.to_lowercase();
-        let project_filter = project_id.map(str::trim).filter(|s| !s.is_empty());
-
-        let mut best_by_thread: std::collections::HashMap<String, ThreadSearchHit> =
-            std::collections::HashMap::new();
-
-        // 1. Scan user/assistant messages newest-first so the first match per thread is latest.
-        let mut msg_sql = String::from(
-            "SELECT t.id, t.project_id, t.title, t.updated_at, ti.id, ti.payload_json
-             FROM turn_items ti
-             INNER JOIN threads t ON t.id = ti.thread_id
-             WHERE t.archived_at IS NULL
-               AND ti.item_type IN ('user_message', 'assistant_message')",
-        );
-        if project_filter.is_some() {
-            msg_sql.push_str(" AND t.project_id = ?1");
-        }
-        msg_sql.push_str(" ORDER BY t.updated_at DESC, ti.ordinal DESC");
-
-        let mut msg_stmt = conn.prepare(&msg_sql)?;
-        let handle_msg_row = |row: &rusqlite::Row<'_>| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        };
-        let msg_rows: Vec<_> = if let Some(pid) = project_filter {
-            msg_stmt
-                .query_map([pid], handle_msg_row)?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            msg_stmt
-                .query_map([], handle_msg_row)?
-                .collect::<rusqlite::Result<_>>()?
-        };
-
-        for (thread_id, proj_id, thread_title, updated_at, item_id, payload_json) in msg_rows {
-            if best_by_thread.contains_key(&thread_id) {
-                continue;
-            }
-            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
-                continue;
-            };
-            let Some(text) = payload.get("text").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            if let Some(snippet) = extract_match_snippet(text, &needle_lower, 140) {
-                best_by_thread.insert(
-                    thread_id.clone(),
-                    ThreadSearchHit {
-                        thread_id: ThreadId::new(thread_id),
-                        project_id: ProjectId::new(proj_id),
-                        thread_title,
-                        item_id: Some(TurnItemId::new(item_id)),
-                        snippet,
-                        updated_at,
-                    },
-                );
-            }
-        }
-
-        // 2. Check thread titles for threads without a message match.
-        let mut title_sql = String::from(
-            "SELECT id, project_id, title, updated_at
-             FROM threads
-             WHERE archived_at IS NULL",
-        );
-        if project_filter.is_some() {
-            title_sql.push_str(" AND project_id = ?1");
-        }
-        title_sql.push_str(" ORDER BY updated_at DESC");
-
-        let mut title_stmt = conn.prepare(&title_sql)?;
-        let handle_title_row = |row: &rusqlite::Row<'_>| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        };
-        let title_rows: Vec<_> = if let Some(pid) = project_filter {
-            title_stmt
-                .query_map([pid], handle_title_row)?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            title_stmt
-                .query_map([], handle_title_row)?
-                .collect::<rusqlite::Result<_>>()?
-        };
-
-        for (thread_id, proj_id, thread_title, updated_at) in title_rows {
-            if best_by_thread.contains_key(&thread_id) {
-                continue;
-            }
-            if let Some(snippet) = extract_match_snippet(&thread_title, &needle_lower, 140) {
-                best_by_thread.insert(
-                    thread_id.clone(),
-                    ThreadSearchHit {
-                        thread_id: ThreadId::new(thread_id),
-                        project_id: ProjectId::new(proj_id),
-                        thread_title,
-                        item_id: None,
-                        snippet,
-                        updated_at,
-                    },
-                );
-            }
-        }
-
-        let mut hits: Vec<ThreadSearchHit> = best_by_thread.into_values().collect();
-        hits.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| left.thread_id.as_str().cmp(right.thread_id.as_str()))
-        });
-        hits.truncate(cap);
-
-        Ok(ThreadSearchResult {
-            query: query.to_owned(),
-            hits,
-        })
+        thread_search::search_threads(conn, query, project_id, limit)
     }
 
     pub fn list_pending_requests(
@@ -2973,81 +2841,4 @@ pub fn thread_message_from_event(
         | OrchestrationEvent::ProjectDeleted { .. }
         | OrchestrationEvent::ThreadDeleted { .. } => None,
     }
-}
-
-fn collapse_whitespace(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev_space = true;
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-fn extract_match_snippet(text: &str, needle_lower: &str, max_chars: usize) -> Option<String> {
-    if needle_lower.is_empty() {
-        return None;
-    }
-    let normalized = collapse_whitespace(text);
-    if normalized.is_empty() {
-        return None;
-    }
-    let needle_chars: Vec<char> = needle_lower.chars().collect();
-    let mut orig_chars: Vec<char> = Vec::new();
-    let mut folded_chars: Vec<char> = Vec::new();
-    let mut folded_to_orig: Vec<usize> = Vec::new();
-
-    for ch in normalized.chars() {
-        let orig_idx = orig_chars.len();
-        orig_chars.push(ch);
-        for lower_ch in ch.to_lowercase() {
-            folded_chars.push(lower_ch);
-            folded_to_orig.push(orig_idx);
-        }
-    }
-
-    if needle_chars.len() > folded_chars.len() {
-        return None;
-    }
-    let match_pos = (0..=(folded_chars.len() - needle_chars.len()))
-        .find(|&start| folded_chars[start..start + needle_chars.len()] == needle_chars[..])?;
-
-    let orig_start = folded_to_orig[match_pos];
-    let orig_end = folded_to_orig[match_pos + needle_chars.len() - 1] + 1;
-    let total = orig_chars.len();
-    if total <= max_chars {
-        return Some(normalized);
-    }
-
-    let match_len = orig_end.saturating_sub(orig_start);
-    let budget = max_chars.saturating_sub(match_len);
-    let left_pad = budget / 2;
-    let mut win_start = orig_start.saturating_sub(left_pad);
-    let win_end = (win_start + max_chars).min(total);
-    if win_end - win_start < max_chars && win_start > 0 {
-        win_start = win_end.saturating_sub(max_chars);
-    }
-
-    let mut snippet = String::new();
-    if win_start > 0 {
-        snippet.push('…');
-    }
-    for &ch in &orig_chars[win_start..win_end] {
-        snippet.push(ch);
-    }
-    if win_end < total {
-        snippet.push('…');
-    }
-    Some(snippet)
 }

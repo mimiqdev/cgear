@@ -1,11 +1,10 @@
-import type { Accessor, ContextMenuEvent } from "nsh";
+import type { Accessor, ViewRef, ContextMenuEvent } from "nsh";
 import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
 import { Button, Dialog, Input, Popover } from "nsh/base";
 
 import type {
   EnvironmentId,
-  FsBrowseResult,
   ProjectId,
   ProjectShell,
   ThreadShell,
@@ -19,6 +18,11 @@ import {
   saveCollapsedProjects,
   saveNotificationsEnabled,
 } from "../runtime";
+import {
+  AddProjectDialog,
+  buildSameTitleProjectMap,
+  type AddProjectEntryMode,
+} from "./AddProjectDialog";
 import { CGearMark, UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
@@ -304,6 +308,10 @@ export function Sidebar(props: SidebarProps) {
   const projectScopeQuery = signal("");
   const scopedProjectTarget = signal<{ environmentId: EnvironmentId; projectId: ProjectId } | null>(null);
   const addProjectEnvId = signal<EnvironmentId | null>(null);
+  const addProjectInitialMode = signal<AddProjectEntryMode>("path");
+  let lastAddProjectTrigger: ViewRef | null = null;
+  let headerAddProjectRef: ViewRef | null = null;
+  let scopeTriggerRef: ViewRef | null = null;
   const deleteProjectTarget = signal<{ environmentId: EnvironmentId; project: ProjectShell; threadCount: number } | null>(null);
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
@@ -315,13 +323,30 @@ export function Sidebar(props: SidebarProps) {
     () => props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null,
   );
   const allScopeProjects = computed(() => {
-    const list: Array<{ environmentId: EnvironmentId; environmentName: string; project: ProjectShell }> = [];
+    const list: Array<{
+      environmentId: EnvironmentId;
+      environmentName: string;
+      project: ProjectShell;
+      pathHint: string | null;
+      sameTitleCount: number;
+    }> = [];
+    const titleCounts = new Map<string, number>();
     for (const entry of entries()) {
       for (const project of entry.store.projects()) {
+        const key = project.title.trim().toLowerCase();
+        titleCounts.set(key, (titleCounts.get(key) ?? 0) + 1);
+      }
+    }
+    for (const entry of entries()) {
+      const sameTitleMap = buildSameTitleProjectMap(entry.store.projects());
+      for (const project of entry.store.projects()) {
+        const key = project.title.trim().toLowerCase();
         list.push({
           environmentId: entry.environmentId,
           environmentName: entry.saved.displayName,
           project,
+          pathHint: sameTitleMap.get(project.id) ?? null,
+          sameTitleCount: titleCounts.get(key) ?? 1,
         });
       }
     }
@@ -377,6 +402,10 @@ export function Sidebar(props: SidebarProps) {
           return { environmentId: activeEnvId, projectId: activeProjId };
         }
       }
+      const scoped = effectiveScopedProject();
+      if (scoped !== null) {
+        return { environmentId: scoped.environmentId, projectId: scoped.project.id };
+      }
       if (activeEnvId !== null) {
         const activeEntry = currentEntries.find((e) => e.environmentId === activeEnvId);
         const first = activeEntry?.store.projects()[0];
@@ -403,8 +432,10 @@ export function Sidebar(props: SidebarProps) {
     const value = props.openAddProjectSignal?.();
     if (value === undefined || value === lastOpenAddProjectSignal) return;
     lastOpenAddProjectSignal = value;
-    const targetEnvId = defaultEnvId();
+    const targetEnvId = effectiveScopedProject()?.environmentId ?? defaultEnvId();
     if (targetEnvId !== null) {
+      lastAddProjectTrigger = headerAddProjectRef;
+      addProjectInitialMode.set("path");
       addProjectEnvId.set(targetEnvId);
     }
   });
@@ -507,6 +538,19 @@ export function Sidebar(props: SidebarProps) {
     });
   };
 
+  const clearIncompatibleScope = (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ) => {
+    const scoped = scopedProjectTarget();
+    if (
+      scoped !== null &&
+      (scoped.environmentId !== environmentId || scoped.projectId !== projectId)
+    ) {
+      scopedProjectTarget.set(null);
+    }
+  };
+
   const createThread = async (
     environmentId: EnvironmentId,
     projectId: ProjectId,
@@ -515,6 +559,10 @@ export function Sidebar(props: SidebarProps) {
     const store = props.registry.getStore(environmentId);
     if (store === null) {
       sidebarError.set("Pair and connect a server before creating a thread.");
+      return;
+    }
+    if (!store.projects().some((p) => p.id === projectId)) {
+      sidebarError.set("Selected project no longer exists on this server.");
       return;
     }
     sidebarError.set(null);
@@ -535,6 +583,7 @@ export function Sidebar(props: SidebarProps) {
         creationSource: "client",
         workspaceMode: mode,
       });
+      clearIncompatibleScope(environmentId, projectId);
       props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
     } catch (error) {
       sidebarError.set(describeError(error));
@@ -559,6 +608,7 @@ export function Sidebar(props: SidebarProps) {
     sidebarError.set(null);
     try {
       const response = await props.registry.ensureScratchProject(environmentId);
+      clearIncompatibleScope(environmentId, response.project.id);
       props.registry.selectEnvironmentProjectThread(
         environmentId,
         response.project.id,
@@ -569,12 +619,18 @@ export function Sidebar(props: SidebarProps) {
     }
   };
 
-  const openAddProjectDialog = (envId?: EnvironmentId | null) => {
-    const targetEnvId = envId ?? defaultEnvId();
+  const openAddProjectDialog = (
+    envId?: EnvironmentId | null,
+    initialMode: AddProjectEntryMode = "path",
+    triggerRef?: ViewRef | null,
+  ) => {
+    const targetEnvId = envId ?? effectiveScopedProject()?.environmentId ?? defaultEnvId();
     if (targetEnvId === null) {
       sidebarError.set("Pair and connect a server before adding a project.");
       return;
     }
+    lastAddProjectTrigger = triggerRef ?? headerAddProjectRef;
+    addProjectInitialMode.set(initialMode);
     scopeMenuOpen.set(false);
     addProjectEnvId.set(targetEnvId);
   };
@@ -643,13 +699,17 @@ export function Sidebar(props: SidebarProps) {
         </View>
         <View class="shrink-0 flex-row items-center gap-0.5">
           <If when={defaultEnvId() !== null}>
-            <UiIconButton
-              icon="plus"
-              size="sm"
+            <Button
+              ref={(el) => {
+                headerAddProjectRef = el;
+              }}
               accessibilityLabel="Add project"
-              onPress={() => openAddProjectDialog()}
+              onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
               testID="sidebar-add-project"
-            />
+              class="size-7 items-center justify-center rounded-md bg-transparent transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <UiIcon name="plus" class="size-3.5 shrink-0 tint-muted-foreground" />
+            </Button>
           </If>
           <If when={props.onCollapseSidebar !== undefined}>
             <UiIconButton
@@ -698,6 +758,9 @@ export function Sidebar(props: SidebarProps) {
           popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
           trigger={
             <Button
+              ref={(el) => {
+                scopeTriggerRef = el;
+              }}
               accessibilityLabel={
                 effectiveScopedProject() !== null
                   ? `Project scope: ${effectiveScopedProject()!.project.title}`
@@ -784,7 +847,11 @@ export function Sidebar(props: SidebarProps) {
                   );
                   return (
                     <Button
-                      accessibilityLabel={`Scope sidebar to ${item().project.title}`}
+                      accessibilityLabel={
+                        item().sameTitleCount > 1
+                          ? `Scope sidebar to ${item().project.title} on ${item().environmentName} (${item().project.workspaceRoot})`
+                          : `Scope sidebar to ${item().project.title}`
+                      }
                       onPress={() => {
                         scopedProjectTarget.set({
                           environmentId: item().environmentId,
@@ -805,9 +872,19 @@ export function Sidebar(props: SidebarProps) {
                       }}
                     >
                       <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
-                      <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                        {item().project.title}
-                      </Text>
+                      <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                        <Text class="min-w-0 shrink truncate text-xs text-foreground">
+                          {item().project.title}
+                        </Text>
+                        <If when={item().pathHint !== null}>
+                          <Text
+                            class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                            style={{ maxWidth: 96 }}
+                          >
+                            {item().pathHint!}
+                          </Text>
+                        </If>
+                      </View>
                       <If when={entries().length > 1}>
                         <Text
                           class="shrink-0 truncate text-[10px] text-muted-foreground/70"
@@ -866,7 +943,7 @@ export function Sidebar(props: SidebarProps) {
               <Button
                 accessibilityLabel="Add project"
                 disabled={defaultEnvId() === null}
-                onPress={() => openAddProjectDialog()}
+                onPress={() => openAddProjectDialog(undefined, "path", scopeTriggerRef)}
                 testID="sidebar-scope-add-project"
                 class="h-8 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/80 active:opacity-80 disabled:opacity-40"
               >
@@ -879,7 +956,7 @@ export function Sidebar(props: SidebarProps) {
                 accessibilityLabel="New scratch project"
                 disabled={defaultEnvId() === null}
                 onPress={() => {
-                  const targetEnvId = defaultEnvId();
+                  const targetEnvId = effectiveScopedProject()?.environmentId ?? defaultEnvId();
                   scopeMenuOpen.set(false);
                   if (targetEnvId !== null) void createScratchProject(targetEnvId);
                 }}
@@ -964,11 +1041,15 @@ export function Sidebar(props: SidebarProps) {
                   : null
               }
               addProjectOpen={addProjectEnvId() === entry().environmentId}
-              onToggleAddProject={() =>
-                addProjectEnvId.update((current) =>
-                  current === entry().environmentId ? null : entry().environmentId,
-                )
-              }
+              onToggleAddProject={(triggerRef) => {
+                if (addProjectEnvId() === entry().environmentId) {
+                  addProjectEnvId.set(null);
+                  return;
+                }
+                lastAddProjectTrigger = triggerRef ?? headerAddProjectRef;
+                addProjectInitialMode.set("path");
+                addProjectEnvId.set(entry().environmentId);
+              }}
               onCloseAddProject={() => addProjectEnvId.set(null)}
               onCreateThread={(environmentId, projectId, mode) =>
                 void createThread(environmentId, projectId, mode)
@@ -1029,7 +1110,10 @@ export function Sidebar(props: SidebarProps) {
       <AddProjectDialog
         registry={props.registry}
         environmentId={addProjectEnvId()}
+        initialMode={addProjectInitialMode()}
         onClose={() => addProjectEnvId.set(null)}
+        onProjectSelected={clearIncompatibleScope}
+        onRestoreFocus={() => lastAddProjectTrigger?.focus()}
       />
       <DeleteProjectDialog
         registry={props.registry}
@@ -1062,7 +1146,7 @@ interface EnvironmentSectionProps {
   threadFilter: SidebarThreadFilter;
   scopedProjectId: ProjectId | null;
   addProjectOpen: boolean;
-  onToggleAddProject: () => void;
+  onToggleAddProject: (triggerRef?: ViewRef | null) => void;
   onCloseAddProject: () => void;
   onCreateThread: (
     environmentId: EnvironmentId,
@@ -1080,6 +1164,8 @@ interface EnvironmentSectionProps {
 }
 
 function EnvironmentSection(props: EnvironmentSectionProps) {
+  let envAddProjectRef: ViewRef | null = null;
+  let emptyAddProjectRef: ViewRef | null = null;
   const entry = computed(
     () =>
       props.registry
@@ -1089,6 +1175,7 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
   const store = computed(() => entry()?.store ?? null);
   const saved = computed(() => entry()?.saved ?? null);
   const projects = computed(() => store()?.projects() ?? []);
+  const sameTitleHints = computed(() => buildSameTitleProjectMap(projects()));
   const connectionState = computed(() => store()?.connectionState() ?? "disconnected");
   const displayName = computed(() => saved()?.displayName ?? props.environmentId);
   const host = computed(() => {
@@ -1147,18 +1234,32 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
               {host()}
             </Text>
           </View>
-          <UiIconButton
-            icon="plus"
-            size="xs"
-            active={props.addProjectOpen}
+          <Button
+            ref={(el) => {
+              envAddProjectRef = el;
+            }}
             accessibilityLabel={`Add project on ${displayName()}`}
-            onPress={props.onToggleAddProject}
+            onPress={() => props.onToggleAddProject(envAddProjectRef)}
             testID={
               isActiveEnvironment()
                 ? "toggle-add-project"
                 : `add-project-${props.environmentId}`
             }
-          />
+            class="size-6 items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            classList={{
+              "bg-accent text-foreground": props.addProjectOpen,
+              "bg-transparent hover:bg-accent/80": !props.addProjectOpen,
+            }}
+          >
+            <UiIcon
+              name="plus"
+              class={
+                props.addProjectOpen
+                  ? "size-3 shrink-0 tint-foreground"
+                  : "size-3 shrink-0 tint-muted-foreground"
+              }
+            />
+          </Button>
         </View>
       </If>
 
@@ -1174,13 +1275,16 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
           </Text>
           <If when={props.isSingleEnvironment && connectionState() === "connected"}>
             <View class="pt-1 flex-row">
-              <UiButton
-                size="xs"
-                variant="secondary"
-                label="Add project"
-                onPress={props.onToggleAddProject}
+              <Button
+                ref={(el) => {
+                  emptyAddProjectRef = el;
+                }}
+                onPress={() => props.onToggleAddProject(emptyAddProjectRef)}
                 testID="empty-add-project"
-              />
+                class="h-6 flex-row items-center justify-center gap-1.5 rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 hover:text-accent-foreground active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                <Text class="truncate text-xs font-medium">Add project</Text>
+              </Button>
             </View>
           </If>
         </View>
@@ -1198,6 +1302,7 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 registry={props.registry}
                 environmentId={props.environmentId}
                 project={project}
+                pathHint={sameTitleHints().get(project().id) ?? null}
                 searchQuery={props.searchQuery}
                 threadFilter={props.threadFilter}
                 onCreateThread={(projectId, mode) =>
@@ -1226,6 +1331,7 @@ interface ProjectSectionProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
   project: Accessor<ProjectShell>;
+  pathHint: string | null;
   searchQuery: string;
   threadFilter: SidebarThreadFilter;
   onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
@@ -1341,9 +1447,13 @@ function ProjectSection(props: ProjectSectionProps) {
         <Button
           onPress={props.onToggleCollapsed}
           accessibilityLabel={
-            collapsed()
-              ? `Expand project ${props.project().title}`
-              : `Collapse project ${props.project().title}`
+            props.pathHint !== null
+              ? collapsed()
+                ? `Expand project ${props.project().title} (${props.pathHint})`
+                : `Collapse project ${props.project().title} (${props.pathHint})`
+              : collapsed()
+                ? `Expand project ${props.project().title}`
+                : `Collapse project ${props.project().title}`
           }
           testID={`project-${props.project().id}`}
           class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-lg px-2.5 active:opacity-80"
@@ -1352,12 +1462,22 @@ function ProjectSection(props: ProjectSectionProps) {
             name={collapsed() ? "folder" : "folderOpen"}
             class="size-4 shrink-0 tint-muted-foreground"
           />
-          <Text
-            class="flex-1 min-w-0 truncate text-sm font-medium text-sidebar-foreground/90"
+          <View
+            class="flex-1 min-w-0 flex-row items-center gap-1.5"
             classList={{ "pr-14": hovered() }}
           >
-            {props.project().title}
-          </Text>
+            <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
+              {props.project().title}
+            </Text>
+            <If when={props.pathHint !== null}>
+              <Text
+                class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                style={{ maxWidth: 92 }}
+              >
+                {props.pathHint!}
+              </Text>
+            </If>
+          </View>
           <If when={showCollapsedCount()}>
             <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
               {String(rows().length)}
@@ -1716,292 +1836,6 @@ function ThreadRow(props: ThreadRowProps) {
       </View>
       <UiErrorBanner message={rowError()} />
     </View>
-  );
-}
-
-interface AddProjectDialogProps {
-  registry: ClientRegistry;
-  environmentId: EnvironmentId | null;
-  onClose: () => void;
-}
-
-function basenameFromPath(rawPath: string): string {
-  const cleaned = rawPath.trim().replace(/[\\/]+$/, "");
-  if (cleaned === "") return "";
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? "";
-}
-
-function AddProjectDialog(props: AddProjectDialogProps) {
-  const title = signal("");
-  const workspaceRoot = signal("");
-  const busy = signal(false);
-  const scratchBusy = signal(false);
-  const error = signal<string | null>(null);
-  const browserOpen = signal(false);
-  const browseResult = signal<FsBrowseResult | null>(null);
-  const browseLoading = signal(false);
-  const browseError = signal<string | null>(null);
-  let browseGeneration = 0;
-
-  const browseDirs = computed(() =>
-    (browseResult()?.entries ?? []).filter((entry) => entry.isDir),
-  );
-
-  effect(() => {
-    browseGeneration += 1;
-    error.set(null);
-    browseError.set(null);
-    browseLoading.set(false);
-    if (props.environmentId === null) {
-      browserOpen.set(false);
-      browseResult.set(null);
-    }
-  });
-
-  const loadDirectory = async (targetPath?: string) => {
-    const envId = props.environmentId;
-    if (envId === null) return;
-    const mine = ++browseGeneration;
-    browseLoading.set(true);
-    browseError.set(null);
-    try {
-      const result = await props.registry.browseFilesystem(envId, targetPath);
-      if (mine !== browseGeneration) return;
-      browseResult.set(result);
-    } catch (err) {
-      if (mine !== browseGeneration) return;
-      browseError.set(describeError(err));
-    } finally {
-      if (mine === browseGeneration) browseLoading.set(false);
-    }
-  };
-
-  const toggleBrowser = () => {
-    const next = !browserOpen();
-    browserOpen.set(next);
-    if (next) {
-      const trimmed = workspaceRoot().trim();
-      void loadDirectory(trimmed !== "" ? trimmed : undefined);
-    } else {
-      browseGeneration += 1;
-      browseLoading.set(false);
-      browseError.set(null);
-    }
-  };
-
-  const useCurrentFolder = () => {
-    const current = browseResult()?.path;
-    if (current === undefined || current === "") return;
-    workspaceRoot.set(current);
-    browserOpen.set(false);
-  };
-
-  const createScratch = async () => {
-    const envId = props.environmentId;
-    if (busy() || scratchBusy() || envId === null) return;
-    scratchBusy.set(true);
-    error.set(null);
-    try {
-      const response = await props.registry.ensureScratchProject(envId);
-      props.registry.selectEnvironmentProjectThread(envId, response.project.id, null);
-      title.set("");
-      workspaceRoot.set("");
-      browserOpen.set(false);
-      browseResult.set(null);
-      props.onClose();
-    } catch (createError) {
-      error.set(describeError(createError));
-    } finally {
-      scratchBusy.set(false);
-    }
-  };
-
-  const submit = async () => {
-    const envId = props.environmentId;
-    if (busy() || scratchBusy() || envId === null) return;
-    const pathValue = workspaceRoot().trim();
-    if (pathValue === "") {
-      error.set("Enter a workspace directory path.");
-      return;
-    }
-    const titleValue = title().trim() || basenameFromPath(pathValue) || "Project";
-    busy.set(true);
-    error.set(null);
-    try {
-      const projectId = crypto.randomUUID();
-      await dispatchChecked(props.registry, envId, {
-        type: "projectCreate",
-        projectId,
-        title: titleValue,
-        workspaceRoot: pathValue,
-      });
-      props.registry.selectEnvironmentProjectThread(envId, projectId, null);
-      title.set("");
-      workspaceRoot.set("");
-      browserOpen.set(false);
-      browseResult.set(null);
-      props.onClose();
-    } catch (createError) {
-      error.set(describeError(createError));
-    } finally {
-      busy.set(false);
-    }
-  };
-
-  return (
-    <Dialog
-      open={props.environmentId !== null}
-      onClose={props.onClose}
-      accessibilityLabel="Add project"
-      backdropClass="bg-black/40"
-      class="w-full max-w-md overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
-    >
-      <View class="flex-col gap-3" style={{ height: 460 }}>
-        <View class="shrink-0 flex-row items-center justify-between gap-2">
-          <View class="gap-0.5">
-            <Text class="text-sm font-semibold text-foreground">Add project</Text>
-            <Text class="text-xs text-muted-foreground">
-              Connect a local repository or folder on this machine.
-            </Text>
-          </View>
-          <UiIconButton
-            icon="x"
-            size="sm"
-            accessibilityLabel="Close add project dialog"
-            onPress={props.onClose}
-          />
-        </View>
-        <View class="shrink-0 flex-row items-end gap-2">
-          <UiField
-            label="Workspace path"
-            value={workspaceRoot()}
-            onChange={workspaceRoot.set}
-            placeholder="/home/me/code/project"
-            mono
-            testID="add-project-path"
-            onSubmit={() => void submit()}
-          />
-          <UiButton
-            size="sm"
-            variant="secondary"
-            label={browserOpen() ? "Hide" : "Browse…"}
-            onPress={toggleBrowser}
-            testID="add-project-browse"
-          />
-        </View>
-        <If when={browserOpen()}>
-          <View class="flex-1 min-h-0 flex-col overflow-hidden rounded-lg border border-border/70 bg-background/60">
-            <View class="shrink-0 border-b border-border/60 px-2.5 py-1.5 flex-row items-center justify-between gap-2">
-              <Text class="flex-1 min-w-0 truncate font-mono text-xs text-muted-foreground">
-                {browseResult()?.path ?? (browseLoading() ? "Loading…" : "Select a directory")}
-              </Text>
-              <UiButton
-                size="xs"
-                variant="secondary"
-                label="Use current folder"
-                disabled={browseLoading() || browseResult() === null}
-                onPress={useCurrentFolder}
-                testID="add-project-use-dir"
-              />
-            </View>
-            <If when={browseError() !== null}>
-              <View class="shrink-0 p-2">
-                <UiErrorBanner message={browseError()} />
-              </View>
-            </If>
-            <Scroll class="flex-1 min-h-0" contentClass="p-1 gap-0.5">
-              <If when={browseLoading() && browseResult() === null}>
-                <Text class="px-2 py-2 text-xs text-muted-foreground">Loading folders…</Text>
-              </If>
-              <If when={browseResult()?.parentPath}>
-                {(parentPath) => (
-                  <Button
-                    accessibilityLabel="Open parent directory"
-                    onPress={() => void loadDirectory(parentPath())}
-                    class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/70 active:opacity-80"
-                  >
-                    <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
-                    <Text class="flex-1 min-w-0 truncate font-mono text-xs text-foreground">
-                      ..
-                    </Text>
-                  </Button>
-                )}
-              </If>
-              <Each of={browseDirs()} key={(entry) => entry.path}>
-                {(entry) => (
-                  <Button
-                    accessibilityLabel={`Open folder ${entry().name}`}
-                    onPress={() => void loadDirectory(entry().path)}
-                    class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/70 active:opacity-80"
-                  >
-                    <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
-                    <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                      {entry().name}
-                    </Text>
-                    <If when={entry().isGitRepo}>
-                      <View class="shrink-0 rounded-sm bg-muted px-1.5 py-0.5">
-                        <Text class="text-[10px] font-mono leading-none text-muted-foreground">
-                          git
-                        </Text>
-                      </View>
-                    </If>
-                  </Button>
-                )}
-              </Each>
-              <If
-                when={
-                  !browseLoading() &&
-                  browseResult() !== null &&
-                  browseDirs().length === 0
-                }
-              >
-                <Text class="px-2 py-2 text-xs text-muted-foreground">
-                  No subdirectories in this folder.
-                </Text>
-              </If>
-            </Scroll>
-          </View>
-        </If>
-        <View class="shrink-0">
-          <UiField
-            label="Title (optional)"
-            value={title()}
-            onChange={title.set}
-            placeholder={basenameFromPath(workspaceRoot()) || "Auto-filled from folder name"}
-            testID="add-project-title"
-            onSubmit={() => void submit()}
-          />
-        </View>
-        <UiErrorBanner message={error()} />
-        <If when={!browserOpen()}>
-          <View class="flex-1" />
-        </If>
-        <View class="shrink-0 flex-row items-center justify-between gap-2 pt-1">
-          <UiButton
-            size="sm"
-            variant="secondary"
-            label={scratchBusy() ? "Creating…" : "Create scratch project"}
-            busy={scratchBusy()}
-            disabled={busy() || scratchBusy()}
-            onPress={() => void createScratch()}
-            testID="add-project-scratch"
-          />
-          <View class="flex-row items-center gap-2">
-            <UiButton size="sm" variant="ghost" label="Cancel" onPress={props.onClose} />
-            <UiButton
-              size="sm"
-              variant="primary"
-              label={busy() ? "Adding…" : "Add project"}
-              busy={busy()}
-              disabled={busy() || scratchBusy() || workspaceRoot().trim() === ""}
-              onPress={() => void submit()}
-              testID="add-project-submit"
-            />
-          </View>
-        </View>
-      </View>
-    </Dialog>
   );
 }
 
