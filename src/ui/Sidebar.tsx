@@ -1,5 +1,5 @@
-import type { Accessor, ViewRef, ContextMenuEvent } from "nsh";
-import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import type { Accessor, ViewRef, ContextMenuEvent, PressEvent } from "nsh";
+import { computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
 import { Button, Dialog, Input, Popover } from "nsh/base";
 
@@ -56,6 +56,32 @@ import {
   type SidebarThreadFilter,
   type WebStorageLike,
 } from "./sidebarOrganization";
+import {
+  buildOrderedVisibleThreadEntries,
+  createBulkCancelToken,
+  createRowMoveGuard,
+  EMPTY_THREAD_SELECTION,
+  executeBulkThreadAction,
+  formatBulkOperationFeedback,
+  formatHiddenDeselectedNotice,
+  formatThreadIdsForClipboard,
+  getThreadKeysToDeselectAfterDelete,
+  isSelectionModPress,
+  rangeSelectThread,
+  reconcileSelectionWithVisible,
+  removeFromSelection,
+  resolveVisibleBulkTargets,
+  selectAllVisibleThreads,
+  summarizeBulkSelection,
+  toggleThreadSelection,
+  type BulkCancelToken,
+  type BulkFeedbackBanner,
+  type BulkOperationProgress,
+  type BulkThreadAction,
+  type PressModifiersLike,
+  type SidebarVisibleThreadEntry,
+  type ThreadSelectionState,
+} from "./sidebarSelection";
 
 export interface SidebarProps {
   registry: ClientRegistry;
@@ -279,6 +305,14 @@ export function Sidebar(props: SidebarProps) {
   let headerAddProjectRef: ViewRef | null = null;
   let scopeTriggerRef: ViewRef | null = null;
   const deleteProjectTarget = signal<{ environmentId: EnvironmentId; project: ProjectShell; threadCount: number } | null>(null);
+  const deleteThreadsTarget = signal<SidebarVisibleThreadEntry[] | null>(null);
+  const selectionState = signal<ThreadSelectionState>(EMPTY_THREAD_SELECTION);
+  const selectionMode = signal(false);
+  const rangeMode = signal(false);
+  const bulkProgress = signal<BulkOperationProgress | null>(null);
+  const bulkFeedback = signal<BulkFeedbackBanner | null>(null);
+  let activeBulkCancelToken: BulkCancelToken | null = null;
+  const rowMoveGuard = createRowMoveGuard();
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
   const notificationsEnabled = signal(false);
@@ -533,6 +567,7 @@ export function Sidebar(props: SidebarProps) {
   });
 
   const toggleProjectCollapsed = (environmentId: EnvironmentId, projectId: ProjectId) => {
+    rowMoveGuard.recordUserInput();
     const key = `${environmentId}:${projectId}`;
     const next = {
       ...collapsedProjects(),
@@ -545,6 +580,7 @@ export function Sidebar(props: SidebarProps) {
   };
 
   const toggleGroupCollapsed = (groupKey: string) => {
+    rowMoveGuard.recordUserInput();
     updateOrgPrefs((current) => {
       const nextCollapsed = { ...current.collapsedGroups };
       if (nextCollapsed[groupKey] === true) {
@@ -557,10 +593,12 @@ export function Sidebar(props: SidebarProps) {
   };
 
   const setGroupingMode = (mode: SidebarProjectGroupingMode) => {
+    rowMoveGuard.recordUserInput();
     updateOrgPrefs((current) => ({ ...current, projectGroupingMode: mode }));
   };
 
   const setProjectSortOrder = (sortOrder: SidebarProjectSortOrder) => {
+    rowMoveGuard.recordUserInput();
     updateOrgPrefs((current) => {
       if (sortOrder !== "manual") {
         return { ...current, projectSortOrder: sortOrder };
@@ -767,8 +805,570 @@ export function Sidebar(props: SidebarProps) {
     return entries().filter((entry) => entry.environmentId === scoped.environmentId);
   });
 
+  const orderedVisibleThreads = computed<SidebarVisibleThreadEntry[]>(() =>
+    buildOrderedVisibleThreadEntries({
+      environments: entries().map((entry) => ({
+        environmentId: entry.environmentId,
+        environmentName: entry.saved.displayName,
+        connectionState: entry.store.connectionState(),
+        projects: entry.store.projects(),
+      })),
+      threadsByEnv: threadsByEnv(),
+      orgPrefs: orgPrefs(),
+      searchQuery: searchQuery(),
+      threadFilter: threadFilter(),
+      scopedProject: effectiveScopedProject()
+        ? {
+            environmentId: effectiveScopedProject()!.environmentId,
+            projectId: effectiveScopedProject()!.project.id,
+          }
+        : null,
+      collapsedProjects: collapsedProjects(),
+      activeEnvironmentId: props.registry.activeEnvironmentId(),
+      groupedProjects: groupedProjects(),
+    }),
+  );
+  const orderedVisibleKeys = computed<string[]>(() =>
+    orderedVisibleThreads().map((item) => item.key),
+  );
+  const visibleThreadByKey = computed<Map<string, SidebarVisibleThreadEntry>>(() => {
+    const map = new Map<string, SidebarVisibleThreadEntry>();
+    for (const item of orderedVisibleThreads()) map.set(item.key, item);
+    return map;
+  });
+  const selectedVisibleTargets = computed<SidebarVisibleThreadEntry[]>(() =>
+    resolveVisibleBulkTargets(selectionState().selectedKeys, orderedVisibleThreads()).targets,
+  );
+  const bulkSummary = computed(() => summarizeBulkSelection(selectedVisibleTargets()));
+  const selectedCount = computed(() => selectedVisibleTargets().length);
+  const hasSelectionAnchor = computed(() => {
+    const anchor = selectionState().anchorKey;
+    return anchor !== null && visibleThreadByKey().has(anchor);
+  });
+  const selectionBarVisible = computed(
+    () => selectionMode() || selectedCount() > 0 || bulkProgress() !== null,
+  );
+
+  effect(() => {
+    const keys = orderedVisibleKeys();
+    rowMoveGuard.updateOrder(keys);
+    const visibleSet = new Set(keys);
+    const current = selectionState();
+    const reconciled = reconcileSelectionWithVisible(current, visibleSet);
+    if (reconciled.removedKeys.length > 0 || reconciled.anchorCleared) {
+      selectionState.set(reconciled.state);
+      if (reconciled.anchorCleared || reconciled.state.anchorKey === null) {
+        rangeMode.set(false);
+      }
+      if (reconciled.removedKeys.length > 0 && bulkProgress() === null) {
+        bulkFeedback.set({
+          tone: "warning",
+          message: formatHiddenDeselectedNotice(reconciled.removedKeys.length),
+        });
+      }
+    }
+  });
+
+  const visibleOpenThreadKey = (): string | null => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null) return null;
+    const key = threadIdentityKey(envId, threadId);
+    return visibleThreadByKey().has(key) ? key : null;
+  };
+
+  const clearSelection = (exitMode = true) => {
+    selectionState.set(EMPTY_THREAD_SELECTION);
+    rangeMode.set(false);
+    if (exitMode) selectionMode.set(false);
+  };
+
+  const enterSelectionMode = (initialKey?: string) => {
+    rowMoveGuard.recordUserInput();
+    selectionMode.set(true);
+    rangeMode.set(false);
+    if (initialKey !== undefined && visibleThreadByKey().has(initialKey)) {
+      const current = selectionState();
+      if (!current.selectedKeys.has(initialKey)) {
+        selectionState.set(
+          toggleThreadSelection(current, initialKey, { seedOpenThread: false }),
+        );
+      } else {
+        selectionState.set({
+          selectedKeys: current.selectedKeys,
+          anchorKey: initialKey,
+        });
+      }
+    }
+  };
+
+  const handleThreadPress = (
+    entry: SidebarVisibleThreadEntry,
+    event?: PressEvent | { modifiers?: PressModifiersLike },
+  ) => {
+    if (rowMoveGuard.shouldIgnorePress(entry.key)) return;
+    rowMoveGuard.recordUserInput();
+
+    const modifiers = event?.modifiers;
+    if (isSelectionModPress(modifiers)) {
+      const next = toggleThreadSelection(selectionState(), entry.key, {
+        openThreadKey: visibleOpenThreadKey(),
+        seedOpenThread: true,
+      });
+      selectionState.set(next);
+      selectionMode.set(next.selectedKeys.size > 0);
+      rangeMode.set(false);
+      return;
+    }
+
+    if (modifiers?.shift === true) {
+      const next = rangeSelectThread(
+        selectionState(),
+        entry.key,
+        orderedVisibleKeys(),
+        {
+          openThreadKey: visibleOpenThreadKey(),
+          seedOpenThread: true,
+        },
+      );
+      selectionState.set(next);
+      selectionMode.set(next.selectedKeys.size > 0);
+      rangeMode.set(false);
+      return;
+    }
+
+    if (selectionMode()) {
+      if (rangeMode() && hasSelectionAnchor()) {
+        const next = rangeSelectThread(
+          selectionState(),
+          entry.key,
+          orderedVisibleKeys(),
+          { seedOpenThread: false },
+        );
+        selectionState.set(next);
+        rangeMode.set(false);
+      } else {
+        selectionState.set(
+          toggleThreadSelection(selectionState(), entry.key, { seedOpenThread: false }),
+        );
+      }
+      return;
+    }
+
+    if (selectionState().selectedKeys.size > 0) {
+      clearSelection(true);
+    }
+    props.registry.selectEnvironmentProjectThread(
+      entry.environmentId,
+      entry.projectId,
+      entry.thread.id,
+    );
+  };
+
+  const handleThreadToggleSelect = (entry: SidebarVisibleThreadEntry) => {
+    rowMoveGuard.recordUserInput();
+    if (rangeMode() && hasSelectionAnchor()) {
+      const next = rangeSelectThread(
+        selectionState(),
+        entry.key,
+        orderedVisibleKeys(),
+        { seedOpenThread: false },
+      );
+      selectionState.set(next);
+      rangeMode.set(false);
+      return;
+    }
+    selectionMode.set(true);
+    selectionState.set(
+      toggleThreadSelection(selectionState(), entry.key, { seedOpenThread: false }),
+    );
+  };
+
+  const handleThreadLongPressSelect = (entry: SidebarVisibleThreadEntry) => {
+    if (rowMoveGuard.shouldIgnorePress(entry.key)) return;
+    enterSelectionMode(entry.key);
+  };
+
+  const selectAllVisible = () => {
+    rowMoveGuard.recordUserInput();
+    const keys = orderedVisibleKeys();
+    if (keys.length === 0) return;
+    selectionState.set(selectAllVisibleThreads(keys));
+    selectionMode.set(true);
+    rangeMode.set(false);
+  };
+
+  const toggleRangeMode = () => {
+    rowMoveGuard.recordUserInput();
+    if (rangeMode()) {
+      rangeMode.set(false);
+      return;
+    }
+    if (!hasSelectionAnchor()) {
+      const fallbackAnchor = selectedVisibleTargets()[0]?.key ?? null;
+      if (fallbackAnchor === null) {
+        rangeMode.set(false);
+        return;
+      }
+      selectionState.set({
+        selectedKeys: selectionState().selectedKeys,
+        anchorKey: fallbackAnchor,
+      });
+    }
+    rangeMode.set(true);
+  };
+
+  const cancelBulkOperation = () => {
+    rowMoveGuard.recordUserInput();
+    if (activeBulkCancelToken === null) return;
+    activeBulkCancelToken.cancel();
+    const current = bulkProgress();
+    if (current !== null) {
+      bulkProgress.set({ ...current, cancelRequested: true });
+    }
+  };
+
+  const copyBulkThreadIds = async (explicitKeys?: readonly string[]) => {
+    const keys = explicitKeys ?? Array.from(selectionState().selectedKeys);
+    const { targets, skippedKeys } = resolveVisibleBulkTargets(
+      new Set(keys),
+      orderedVisibleThreads(),
+    );
+    if (targets.length === 0) {
+      bulkFeedback.set({
+        tone: "warning",
+        message:
+          skippedKeys.length > 0
+            ? `Skipped ${skippedKeys.length} hidden or missing ${skippedKeys.length === 1 ? "thread" : "threads"}. Nothing copied.`
+            : "No visible threads selected to copy.",
+      });
+      return;
+    }
+    const text = formatThreadIdsForClipboard(targets);
+    const pending = copyTextToClipboard(text);
+    if (pending === null) {
+      bulkFeedback.set({
+        tone: "error",
+        message: "Clipboard is unavailable in this environment.",
+      });
+      return;
+    }
+    try {
+      await pending;
+      const summary = summarizeBulkSelection(targets);
+      const dupNote = summary.hasDuplicateRawIds
+        ? " Prefixed with environment ID to avoid duplicate IDs."
+        : "";
+      const skipNote =
+        skippedKeys.length > 0
+          ? ` Skipped ${skippedKeys.length} hidden or missing ${skippedKeys.length === 1 ? "thread" : "threads"}.`
+          : "";
+      bulkFeedback.set({
+        tone: skippedKeys.length > 0 ? "warning" : "success",
+        message: `Copied ${targets.length} thread ${targets.length === 1 ? "ID" : "IDs"}.${dupNote}${skipNote}`,
+      });
+    } catch (error) {
+      bulkFeedback.set({
+        tone: "error",
+        message: `Failed to copy thread IDs: ${describeError(error)}`,
+      });
+    }
+  };
+
+  const executeBulkAction = async (
+    action: BulkThreadAction,
+    explicitKeys?: readonly string[],
+  ) => {
+    rowMoveGuard.recordUserInput();
+    if (action === "copyIds") {
+      await copyBulkThreadIds(explicitKeys);
+      return;
+    }
+    if (bulkProgress() !== null) return;
+
+    const candidateKeys = explicitKeys ?? Array.from(selectionState().selectedKeys);
+    const token = createBulkCancelToken();
+    activeBulkCancelToken = token;
+    bulkFeedback.set(null);
+
+    try {
+      const result = await executeBulkThreadAction({
+        action,
+        candidateKeys,
+        getVisibleByKey: () => visibleThreadByKey(),
+        cancelToken: token,
+        describeError,
+        onProgress: (progress) => bulkProgress.set(progress),
+        executeOne: async (entry) => {
+          switch (action) {
+            case "pin": {
+              const receipt = await props.registry.togglePinThread(
+                entry.environmentId,
+                entry.thread.id,
+                true,
+              );
+              if (receipt.status !== "accepted") {
+                throw new Error(receipt.error ?? "The server rejected the pin update.");
+              }
+              return;
+            }
+            case "unpin": {
+              const receipt = await props.registry.togglePinThread(
+                entry.environmentId,
+                entry.thread.id,
+                false,
+              );
+              if (receipt.status !== "accepted") {
+                throw new Error(receipt.error ?? "The server rejected the unpin update.");
+              }
+              return;
+            }
+            case "archive": {
+              await dispatchChecked(props.registry, entry.environmentId, {
+                type: "threadArchive",
+                threadId: entry.thread.id,
+              });
+              return;
+            }
+            case "unarchive": {
+              await dispatchChecked(props.registry, entry.environmentId, {
+                type: "threadUnarchive",
+                threadId: entry.thread.id,
+              });
+              return;
+            }
+            case "fork": {
+              await dispatchChecked(props.registry, entry.environmentId, {
+                type: "threadFork",
+                sourceThreadId: entry.thread.id,
+                newThreadId: crypto.randomUUID(),
+              });
+              return;
+            }
+            case "delete": {
+              await dispatchChecked(props.registry, entry.environmentId, {
+                type: "threadDelete",
+                threadId: entry.thread.id,
+              });
+              return;
+            }
+          }
+        },
+      });
+
+      const hasProblems =
+        result.failedItems.length > 0 ||
+        result.cancelledKeys.length > 0 ||
+        result.skippedKeys.length > 0;
+
+      if (action === "delete") {
+        const deletedSet = new Set(result.succeededKeys);
+        const currentKeys = Array.from(selectionState().selectedKeys);
+        const toRemove = getThreadKeysToDeselectAfterDelete(
+          currentKeys,
+          deletedSet,
+          (key) => visibleThreadByKey().has(key),
+        );
+        const nextSelection = removeFromSelection(selectionState(), toRemove);
+        selectionState.set(nextSelection);
+        if (!hasProblems && nextSelection.selectedKeys.size === 0) {
+          selectionMode.set(false);
+        } else if (nextSelection.selectedKeys.size > 0) {
+          selectionMode.set(true);
+        }
+      } else if (!hasProblems) {
+        clearSelection(true);
+      } else {
+        const nextSelection = removeFromSelection(selectionState(), [
+          ...result.succeededKeys,
+          ...result.skippedKeys,
+        ]);
+        selectionState.set(nextSelection);
+        if (nextSelection.selectedKeys.size === 0) {
+          selectionMode.set(false);
+        } else {
+          selectionMode.set(true);
+        }
+      }
+
+      bulkFeedback.set(formatBulkOperationFeedback(result));
+    } finally {
+      activeBulkCancelToken = null;
+      bulkProgress.set(null);
+    }
+  };
+
+  const requestBulkDelete = (explicitKeys?: readonly string[]) => {
+    rowMoveGuard.recordUserInput();
+    if (bulkProgress() !== null) return;
+    const keys = explicitKeys ?? Array.from(selectionState().selectedKeys);
+    const { targets, skippedKeys } = resolveVisibleBulkTargets(
+      new Set(keys),
+      orderedVisibleThreads(),
+    );
+    if (targets.length === 0) {
+      bulkFeedback.set({
+        tone: "warning",
+        message:
+          skippedKeys.length > 0
+            ? `Skipped ${skippedKeys.length} hidden or missing ${skippedKeys.length === 1 ? "thread" : "threads"}. Nothing to delete.`
+            : "No visible threads selected to delete.",
+      });
+      return;
+    }
+    if (skippedKeys.length > 0) {
+      bulkFeedback.set({
+        tone: "warning",
+        message: `Excluded ${skippedKeys.length} hidden or missing ${skippedKeys.length === 1 ? "thread" : "threads"} from deletion.`,
+      });
+    }
+    deleteThreadsTarget.set(targets);
+  };
+
+  const openBulkMenu = (event?: ContextMenuEvent) => {
+    rowMoveGuard.recordUserInput();
+    const { targets } = resolveVisibleBulkTargets(
+      selectionState().selectedKeys,
+      orderedVisibleThreads(),
+    );
+    if (targets.length === 0) return;
+    const summary = summarizeBulkSelection(targets);
+    const visibleTotal = orderedVisibleKeys().length;
+    const items: Array<
+      | { label: string; disabled?: boolean; onSelect: () => void }
+      | { type: "separator" }
+    > = [];
+    if (summary.unpinnedCount > 0) {
+      items.push({
+        label: `Pin (${summary.unpinnedCount})`,
+        disabled: bulkProgress() !== null,
+        onSelect: () => void executeBulkAction("pin"),
+      });
+    }
+    if (summary.pinnedCount > 0) {
+      items.push({
+        label: `Unpin (${summary.pinnedCount})`,
+        disabled: bulkProgress() !== null,
+        onSelect: () => void executeBulkAction("unpin"),
+      });
+    }
+    items.push({
+      label: `Fork (${summary.forkableCount})`,
+      disabled: bulkProgress() !== null,
+      onSelect: () => void executeBulkAction("fork"),
+    });
+    if (summary.archivableCount > 0) {
+      items.push({
+        label: `Archive (${summary.archivableCount})`,
+        disabled: bulkProgress() !== null,
+        onSelect: () => void executeBulkAction("archive"),
+      });
+    }
+    if (summary.restorableCount > 0) {
+      items.push({
+        label: `Restore (${summary.restorableCount})`,
+        disabled: bulkProgress() !== null,
+        onSelect: () => void executeBulkAction("unarchive"),
+      });
+    }
+    items.push({
+      label: `Copy Thread IDs (${summary.total})`,
+      onSelect: () => void executeBulkAction("copyIds"),
+    });
+    items.push({ type: "separator" });
+    items.push({
+      label: `Delete (${summary.deletableCount})…`,
+      disabled: bulkProgress() !== null,
+      onSelect: () => requestBulkDelete(),
+    });
+    items.push({ type: "separator" });
+    items.push({
+      label: `Select all visible (${visibleTotal})`,
+      disabled: visibleTotal === 0 || bulkProgress() !== null,
+      onSelect: selectAllVisible,
+    });
+    items.push({
+      label: "Clear selection",
+      disabled: bulkProgress() !== null,
+      onSelect: () => clearSelection(true),
+    });
+    try {
+      void Menu.popup(items, event?.pagePosition).catch(() => undefined);
+    } catch {
+      // Ignore popup failures on non-menu hosts.
+    }
+  };
+
+  const selectionContext = {
+    selectionMode,
+    rangeMode,
+    selectionState,
+    bulkBusy: computed(() => bulkProgress() !== null),
+    onThreadPress: handleThreadPress,
+    onToggleSelect: handleThreadToggleSelect,
+    onLongPressSelect: handleThreadLongPressSelect,
+    onEnterSelectionMode: enterSelectionMode,
+    onOpenBulkMenu: openBulkMenu,
+  };
+
+  const handleSidebarEscape = (): boolean => {
+    if (
+      scopeMenuOpen() ||
+      deleteProjectTarget() !== null ||
+      deleteThreadsTarget() !== null ||
+      addProjectEnvId() !== null
+    ) {
+      return false;
+    }
+    if (rangeMode()) {
+      rowMoveGuard.recordUserInput();
+      rangeMode.set(false);
+      return true;
+    }
+    if (bulkProgress() !== null) {
+      cancelBulkOperation();
+      return true;
+    }
+    if (selectionMode() || selectionState().selectedKeys.size > 0) {
+      rowMoveGuard.recordUserInput();
+      clearSelection(true);
+      return true;
+    }
+    return false;
+  };
+
+  const escapeHandlesSelection = computed(
+    () =>
+      !scopeMenuOpen() &&
+      deleteProjectTarget() === null &&
+      deleteThreadsTarget() === null &&
+      addProjectEnvId() === null &&
+      (rangeMode() ||
+        bulkProgress() !== null ||
+        selectionMode() ||
+        selectionState().selectedKeys.size > 0),
+  );
+
+  effect(() => {
+    if (!escapeHandlesSelection()) return;
+    const unbind = keymap.bind(
+      "escape",
+      () => {
+        handleSidebarEscape();
+      },
+      { when: "notEditing", repeat: false },
+    );
+    return () => unbind();
+  });
+
   return (
-    <View class="h-full flex-1 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
+    <View
+      class="h-full flex-1 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground"
+      onKeyDown={(event) => {
+        if (event.isComposing) return;
+        rowMoveGuard.recordUserInput();
+      }}
+    >
       <View
         class="h-[52px] shrink-0 px-3 flex-row items-center justify-between gap-2"
         onContextMenu={(event) => {
@@ -849,7 +1449,10 @@ export function Sidebar(props: SidebarProps) {
             testID="sidebar-search"
             accessibilityLabel="Search threads"
             value={searchQuery()}
-            onChange={({ value }) => searchQuery.set(value)}
+            onChange={({ value }) => {
+              rowMoveGuard.recordUserInput();
+              searchQuery.set(value);
+            }}
             placeholder="Search"
             autoCapitalize="none"
             autoCorrect={false}
@@ -1040,7 +1643,10 @@ export function Sidebar(props: SidebarProps) {
                   {(option) => (
                     <Button
                       accessibilityLabel={`Filter threads: ${option().label}`}
-                      onPress={() => threadFilter.set(option().id)}
+                      onPress={() => {
+                        rowMoveGuard.recordUserInput();
+                        threadFilter.set(option().id);
+                      }}
                       accessibilityState={{ selected: threadFilter() === option().id }}
                       testID={`sidebar-scope-filter-${option().id}`}
                       class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
@@ -1136,6 +1742,38 @@ export function Sidebar(props: SidebarProps) {
             <View class="h-px bg-border/60" />
 
             <View class="gap-0.5">
+              <Button
+                accessibilityLabel={
+                  selectionMode() ? "Exit thread selection mode" : "Select multiple threads"
+                }
+                disabled={orderedVisibleKeys().length === 0 && !selectionMode()}
+                onPress={() => {
+                  rowMoveGuard.recordUserInput();
+                  scopeMenuOpen.set(false);
+                  if (selectionMode()) {
+                    clearSelection(true);
+                  } else {
+                    enterSelectionMode();
+                  }
+                }}
+                testID="sidebar-scope-select-mode"
+                class="h-8 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/80 active:opacity-80 disabled:opacity-40"
+                classList={{
+                  "bg-accent text-accent-foreground": selectionMode(),
+                }}
+              >
+                <UiIcon
+                  name="check"
+                  class={
+                    selectionMode()
+                      ? "size-3.5 shrink-0 tint-foreground"
+                      : "size-3.5 shrink-0 tint-muted-foreground"
+                  }
+                />
+                <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                  {selectionMode() ? "Done selecting" : "Select threads"}
+                </Text>
+              </Button>
               <Button
                 accessibilityLabel="Add project"
                 disabled={defaultEnvId() === null}
@@ -1243,6 +1881,159 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </If>
 
+      <If when={selectionBarVisible()}>
+        <View
+          testID="sidebar-bulk-bar"
+          class="shrink-0 mx-2.5 mb-1.5 gap-1.5 rounded-lg border border-border/80 bg-sidebar-accent/70 p-2"
+        >
+          <View class="flex-row items-center justify-between gap-1.5">
+            <Text
+              testID="sidebar-bulk-count"
+              class="flex-1 min-w-0 truncate text-xs font-semibold text-sidebar-foreground tabular-nums"
+            >
+              {bulkProgress() !== null
+                ? bulkProgress()!.cancelRequested
+                  ? "Cancelling…"
+                  : bulkProgress()!.label
+                : selectedCount() > 0
+                  ? `${selectedCount()} selected`
+                  : "Select threads"}
+            </Text>
+            <If when={bulkProgress() === null}>
+              <View class="shrink-0 flex-row items-center gap-1">
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label="All"
+                  accessibilityLabel={`Select all ${orderedVisibleKeys().length} visible threads`}
+                  disabled={orderedVisibleKeys().length === 0}
+                  onPress={selectAllVisible}
+                  testID="sidebar-bulk-select-all"
+                />
+                <UiButton
+                  size="xs"
+                  variant={rangeMode() ? "primary" : "ghost"}
+                  label="Range"
+                  selected={rangeMode()}
+                  accessibilityLabel="Select range from anchor thread"
+                  disabled={selectedCount() === 0}
+                  onPress={toggleRangeMode}
+                  testID="sidebar-bulk-range-toggle"
+                />
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label={selectedCount() > 0 ? "Clear" : "Done"}
+                  accessibilityLabel={
+                    selectedCount() > 0 ? "Clear thread selection" : "Exit selection mode"
+                  }
+                  onPress={() => clearSelection(true)}
+                  testID="sidebar-bulk-clear"
+                />
+              </View>
+            </If>
+            <If when={bulkProgress() !== null}>
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label={bulkProgress()!.cancelRequested ? "Stopping…" : "Cancel"}
+                disabled={bulkProgress()!.cancelRequested}
+                onPress={cancelBulkOperation}
+                testID="sidebar-bulk-cancel"
+              />
+            </If>
+          </View>
+
+          <If when={rangeMode() && bulkProgress() === null}>
+            <Text testID="sidebar-bulk-range-hint" class="text-[11px] text-muted-foreground">
+              Tap another thread to select the visible range.
+            </Text>
+          </If>
+
+          <If when={bulkProgress() === null && selectedCount() > 0}>
+            <View class="flex-row flex-wrap items-center gap-1">
+              <If when={bulkSummary().unpinnedCount > 0}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label={`Pin (${bulkSummary().unpinnedCount})`}
+                  accessibilityLabel={`Pin ${bulkSummary().unpinnedCount} selected threads`}
+                  onPress={() => void executeBulkAction("pin")}
+                  testID="sidebar-bulk-pin"
+                />
+              </If>
+              <If when={bulkSummary().pinnedCount > 0}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label={`Unpin (${bulkSummary().pinnedCount})`}
+                  accessibilityLabel={`Unpin ${bulkSummary().pinnedCount} selected threads`}
+                  onPress={() => void executeBulkAction("unpin")}
+                  testID="sidebar-bulk-unpin"
+                />
+              </If>
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label={`Fork (${bulkSummary().forkableCount})`}
+                accessibilityLabel={`Fork ${bulkSummary().forkableCount} selected threads`}
+                onPress={() => void executeBulkAction("fork")}
+                testID="sidebar-bulk-fork"
+              />
+              <If when={bulkSummary().archivableCount > 0}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label={`Archive (${bulkSummary().archivableCount})`}
+                  accessibilityLabel={`Archive ${bulkSummary().archivableCount} selected threads`}
+                  onPress={() => void executeBulkAction("archive")}
+                  testID="sidebar-bulk-archive"
+                />
+              </If>
+              <If when={bulkSummary().restorableCount > 0}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label={`Restore (${bulkSummary().restorableCount})`}
+                  accessibilityLabel={`Restore ${bulkSummary().restorableCount} selected threads`}
+                  onPress={() => void executeBulkAction("unarchive")}
+                  testID="sidebar-bulk-unarchive"
+                />
+              </If>
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label="Copy IDs"
+                accessibilityLabel={`Copy ${bulkSummary().total} selected thread IDs`}
+                onPress={() => void executeBulkAction("copyIds")}
+                testID="sidebar-bulk-copy-ids"
+              />
+              <UiButton
+                size="xs"
+                variant="danger"
+                label={`Delete (${bulkSummary().deletableCount})`}
+                accessibilityLabel={`Delete ${bulkSummary().deletableCount} selected threads`}
+                onPress={() => requestBulkDelete()}
+                testID="sidebar-bulk-delete"
+              />
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <If when={bulkFeedback()}>
+        {(feedback) => (
+          <View testID="sidebar-bulk-feedback" class="shrink-0 px-2.5 pb-1.5">
+            <UiErrorBanner
+              tone={feedback().tone}
+              message={feedback().message}
+              actionLabel="Dismiss"
+              onAction={() => bulkFeedback.set(null)}
+            />
+          </View>
+        )}
+      </If>
+
       <Scroll class="flex-1 min-h-0" contentClass="px-2 py-1 gap-2">
         <UiErrorBanner message={sidebarError()} />
 
@@ -1293,6 +2084,7 @@ export function Sidebar(props: SidebarProps) {
                 onToggleProjectCollapsed={toggleProjectCollapsed}
                 onMoveProject={moveProjectRows}
                 onSetProjectGroupingOverride={setProjectGroupingOverride}
+                selection={selectionContext}
               />
             )}
           </Each>
@@ -1349,6 +2141,7 @@ export function Sidebar(props: SidebarProps) {
                       moveProjectRows(visibleGroupKeyRows(), index(), direction)
                     }
                     onSetGroupingOverride={setProjectGroupingOverride}
+                    selection={selectionContext}
                   />
                 )}
               </Each>
@@ -1426,8 +2219,35 @@ export function Sidebar(props: SidebarProps) {
           }
         }}
       />
+      <DeleteThreadsDialog
+        targets={deleteThreadsTarget()}
+        busy={bulkProgress() !== null}
+        onClose={() => deleteThreadsTarget.set(null)}
+        onConfirm={(snapshot) => {
+          deleteThreadsTarget.set(null);
+          void executeBulkAction(
+            "delete",
+            snapshot.map((item) => item.key),
+          );
+        }}
+      />
     </View>
   );
+}
+
+interface SidebarSelectionContext {
+  readonly selectionMode: Accessor<boolean>;
+  readonly rangeMode: Accessor<boolean>;
+  readonly selectionState: Accessor<ThreadSelectionState>;
+  readonly bulkBusy: Accessor<boolean>;
+  readonly onThreadPress: (
+    entry: SidebarVisibleThreadEntry,
+    event?: PressEvent | { modifiers?: PressModifiersLike },
+  ) => void;
+  readonly onToggleSelect: (entry: SidebarVisibleThreadEntry) => void;
+  readonly onLongPressSelect: (entry: SidebarVisibleThreadEntry) => void;
+  readonly onEnterSelectionMode: (initialKey?: string) => void;
+  readonly onOpenBulkMenu: (event?: ContextMenuEvent) => void;
 }
 
 interface EnvironmentSectionProps {
@@ -1464,6 +2284,7 @@ interface EnvironmentSectionProps {
     overrideKey: string,
     selection: SidebarProjectGroupingMode | "inherit",
   ) => void;
+  selection: SidebarSelectionContext;
 }
 
 function EnvironmentSection(props: EnvironmentSectionProps) {
@@ -1660,6 +2481,7 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                     selection,
                   )
                 }
+                selection={props.selection}
               />
             )}
           </Each>
@@ -1687,6 +2509,7 @@ interface ProjectSectionProps {
   onToggleCollapsed: () => void;
   onMove: (direction: "up" | "down") => void;
   onSetGroupingOverride: (selection: SidebarProjectGroupingMode | "inherit") => void;
+  selection: SidebarSelectionContext;
 }
 
 function ProjectSection(props: ProjectSectionProps) {
@@ -1926,14 +2749,24 @@ function ProjectSection(props: ProjectSectionProps) {
       <If when={!collapsed() && rows().length > 0}>
         <View class="gap-0.5">
           <Each of={rows()} key={(row) => row.thread.id}>
-            {(row) => (
-              <ThreadRow
-                registry={props.registry}
-                environmentId={props.environmentId}
-                row={row}
-                runningSubagentCount={runningSubagentsByParent().get(row().thread.id) ?? 0}
-              />
-            )}
+            {(row) => {
+              const envEntry = computed(() =>
+                props.registry
+                  .allEnvironmentEntries()
+                  .find((e) => e.environmentId === props.environmentId),
+              );
+              return (
+                <ThreadRow
+                  registry={props.registry}
+                  environmentId={props.environmentId}
+                  environmentName={envEntry()?.saved.displayName ?? props.environmentId}
+                  scopeKey={projectIdentityKey(props.environmentId, props.project().id)}
+                  row={row}
+                  runningSubagentCount={runningSubagentsByParent().get(row().thread.id) ?? 0}
+                  selection={props.selection}
+                />
+              );
+            }}
           </Each>
         </View>
       </If>
@@ -1969,6 +2802,7 @@ interface GroupedProjectSectionProps {
     overrideKey: string,
     selection: SidebarProjectGroupingMode | "inherit",
   ) => void;
+  selection: SidebarSelectionContext;
 }
 
 function GroupedProjectSection(props: GroupedProjectSectionProps) {
@@ -2306,13 +3140,16 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
               <ThreadRow
                 registry={props.registry}
                 environmentId={row().environmentId}
+                environmentName={row().environmentName}
                 environmentLabel={
                   props.group().spansEnvironments ? row().environmentName : undefined
                 }
+                scopeKey={props.group().groupKey}
                 row={row}
                 runningSubagentCount={
                   runningSubagentsByThreadKey().get(row().threadKey) ?? 0
                 }
+                selection={props.selection}
               />
             )}
           </Each>
@@ -2325,9 +3162,12 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
 interface ThreadRowProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
+  environmentName: string;
   environmentLabel?: string;
+  scopeKey: string;
   row: Accessor<ThreadTreeRow>;
   runningSubagentCount: number;
+  selection: SidebarSelectionContext;
 }
 
 function ThreadRow(props: ThreadRowProps) {
@@ -2336,6 +3176,21 @@ function ThreadRow(props: ThreadRowProps) {
   const rowError = signal<string | null>(null);
   const thread = computed(() => props.row().thread);
   const depth = computed(() => props.row().depth);
+  const threadKey = computed(() => threadIdentityKey(props.environmentId, thread().id));
+  const threadDomId = computed(() => safeDomToken(threadKey()));
+  const selectionEntry = computed<SidebarVisibleThreadEntry>(() => ({
+    key: threadKey(),
+    domId: threadDomId(),
+    environmentId: props.environmentId,
+    environmentName: props.environmentName,
+    projectId: thread().projectId,
+    scopeKey: props.scopeKey,
+    thread: thread(),
+  }));
+  const inSelectionMode = computed(() => props.selection.selectionMode());
+  const selected = computed(() => props.selection.selectionState().selectedKeys.has(threadKey()));
+  const isAnchor = computed(() => props.selection.selectionState().anchorKey === threadKey());
+  const rowBusy = computed(() => busy() || props.selection.bulkBusy());
   const active = computed(
     () =>
       props.registry.activeEnvironmentId() === props.environmentId &&
@@ -2353,12 +3208,8 @@ function ThreadRow(props: ThreadRowProps) {
   const statusBadge = computed(() => threadStatusBadge(thread().status));
   const branchLabel = computed(() => visibleBranchLabel(thread()));
 
-  const openThread = () => {
-    props.registry.selectEnvironmentProjectThread(
-      props.environmentId,
-      thread().projectId,
-      thread().id,
-    );
+  const onRowPress = (event?: PressEvent) => {
+    props.selection.onThreadPress(selectionEntry(), event);
   };
 
   const togglePin = async () => {
@@ -2427,7 +3278,17 @@ function ThreadRow(props: ThreadRowProps) {
   };
 
   const openThreadMenu = (event?: ContextMenuEvent) => {
+    const state = props.selection.selectionState();
+    if (state.selectedKeys.size > 0 && state.selectedKeys.has(threadKey())) {
+      props.selection.onOpenBulkMenu(event);
+      return;
+    }
     const items = [
+      {
+        label: "Select",
+        onSelect: () => props.selection.onEnterSelectionMode(threadKey()),
+      },
+      { type: "separator" as const },
       {
         label: pinned() ? "Unpin" : "Pin",
         onSelect: () => void togglePin(),
@@ -2457,10 +3318,15 @@ function ThreadRow(props: ThreadRowProps) {
       <View
         class="relative h-9 rounded-lg flex-row items-center gap-1.5 transition"
         classList={{
-          "pl-11 pr-2.5": depth() > 0,
-          "pl-8 pr-2.5": depth() === 0,
-          "bg-sidebar-accent text-sidebar-accent-foreground": active(),
-          "hover:bg-sidebar-accent/60": !active(),
+          "pl-2 pr-2.5": inSelectionMode(),
+          "pl-11 pr-2.5": !inSelectionMode() && depth() > 0,
+          "pl-8 pr-2.5": !inSelectionMode() && depth() === 0,
+          "bg-primary/12 ring-1 ring-inset ring-primary/50 text-sidebar-accent-foreground":
+            selected(),
+          "ring-2 ring-primary":
+            selected() && isAnchor() && props.selection.rangeMode(),
+          "bg-sidebar-accent text-sidebar-accent-foreground": !selected() && active(),
+          "hover:bg-sidebar-accent/60": !selected() && !active(),
         }}
         onMouseEnter={() => hovered.set(true)}
         onMouseLeave={() => hovered.set(false)}
@@ -2468,7 +3334,34 @@ function ThreadRow(props: ThreadRowProps) {
         onFocusOut={() => hovered.set(false)}
         onContextMenu={openThreadMenu}
       >
-        <If when={unread()}>
+        <If when={inSelectionMode()}>
+          <Button
+            testID={`thread-select-${threadDomId()}`}
+            accessibilityLabel={
+              selected()
+                ? `Deselect thread ${thread().title}`
+                : `Select thread ${thread().title}`
+            }
+            accessibilityState={{ checked: selected() }}
+            disabled={props.selection.bulkBusy()}
+            onPress={() => props.selection.onToggleSelect(selectionEntry())}
+            class="size-6 shrink-0 items-center justify-center rounded-md active:opacity-80"
+          >
+            <View
+              class="size-4 items-center justify-center rounded border"
+              classList={{
+                "border-primary bg-primary": selected(),
+                "border-muted-foreground/50 bg-background/60": !selected(),
+              }}
+            >
+              <If when={selected()}>
+                <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
+              </If>
+            </View>
+          </Button>
+        </If>
+
+        <If when={!inSelectionMode() && unread()}>
           <View
             testID={`thread-unread-${thread().id}`}
             accessibilityLabel="Unread thread"
@@ -2477,13 +3370,24 @@ function ThreadRow(props: ThreadRowProps) {
           />
         </If>
 
-        <Button
-          onPress={openThread}
-          accessibilityLabel={`Open thread ${thread().title}`}
+        <View
+          role="button"
+          onLongPress={() => props.selection.onLongPressSelect(selectionEntry())}
+          onPress={onRowPress}
+          accessibilityLabel={
+            inSelectionMode()
+              ? selected()
+                ? `Deselect thread ${thread().title}`
+                : `Select thread ${thread().title}`
+              : `Open thread ${thread().title}`
+          }
+          accessibilityState={{ selected: active() || selected() }}
           testID={`thread-${thread().id}`}
-          class="flex-1 min-w-0 h-9 flex-row items-center gap-1.5 rounded-lg active:opacity-80"
+          class="flex-1 min-w-0 h-9 flex-row items-center gap-1.5 rounded-lg active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <View class="flex-1 min-w-0 flex-col justify-center">
+          <View
+            class="flex-1 min-w-0 flex-col justify-center"
+          >
             <View class="flex-row items-center gap-1.5 min-w-0">
               <Text
                 class="flex-1 min-w-0 truncate text-[13px]"
@@ -2560,7 +3464,7 @@ function ThreadRow(props: ThreadRowProps) {
               </View>
             </If>
           </View>
-        </Button>
+        </View>
 
         <View
           class="relative shrink-0 h-7 flex-row items-center justify-end"
@@ -2569,8 +3473,8 @@ function ThreadRow(props: ThreadRowProps) {
           <View
             class="flex-row items-center justify-end transition-opacity"
             classList={{
-              "opacity-0": hovered(),
-              "opacity-100": !hovered(),
+              "opacity-0": hovered() && !inSelectionMode(),
+              "opacity-100": !hovered() || inSelectionMode(),
             }}
           >
             <If when={statusBadge()}>
@@ -2587,54 +3491,151 @@ function ThreadRow(props: ThreadRowProps) {
             </If>
           </View>
 
-          <View
-            class="absolute inset-y-0 right-0 flex-row items-center gap-0.5 rounded-md pl-1 transition-opacity"
-            classList={{
-              "opacity-100": hovered(),
-              "opacity-0": !hovered(),
-              "bg-sidebar-accent": active(),
-              "bg-sidebar-accent/95": !active() && hovered(),
-            }}
-            style={{ pointerEvents: hovered() ? "auto" : "none" }}
-          >
-            <UiIconButton
-              icon="pin"
-              size="xs"
-              active={pinned()}
-              accessibilityLabel={
-                pinned()
-                  ? `Unpin thread ${thread().title}`
-                  : `Pin thread ${thread().title}`
-              }
-              disabled={busy()}
-              onPress={() => void togglePin()}
-              testID={`pin-thread-${thread().id}`}
-            />
-            <UiIconButton
-              icon="gitFork"
-              size="xs"
-              accessibilityLabel={`Fork thread ${thread().title}`}
-              disabled={busy()}
-              onPress={() => void forkThread()}
-              testID={`fork-thread-${thread().id}`}
-            />
-            <UiIconButton
-              icon="archive"
-              size="xs"
-              accessibilityLabel={
-                archived()
-                  ? `Restore thread ${thread().title}`
-                  : `Archive thread ${thread().title}`
-              }
-              disabled={busy()}
-              onPress={() => void toggleArchive()}
-              testID={`archive-thread-${thread().id}`}
-            />
-          </View>
+          <If when={!inSelectionMode()}>
+            <View
+              class="absolute inset-y-0 right-0 flex-row items-center gap-0.5 rounded-md pl-1 transition-opacity"
+              classList={{
+                "opacity-100": hovered(),
+                "opacity-0": !hovered(),
+                "bg-sidebar-accent": active(),
+                "bg-sidebar-accent/95": !active() && hovered(),
+              }}
+              style={{ pointerEvents: hovered() ? "auto" : "none" }}
+            >
+              <UiIconButton
+                icon="pin"
+                size="xs"
+                active={pinned()}
+                accessibilityLabel={
+                  pinned()
+                    ? `Unpin thread ${thread().title}`
+                    : `Pin thread ${thread().title}`
+                }
+                disabled={rowBusy()}
+                onPress={() => void togglePin()}
+                testID={`pin-thread-${thread().id}`}
+              />
+              <UiIconButton
+                icon="gitFork"
+                size="xs"
+                accessibilityLabel={`Fork thread ${thread().title}`}
+                disabled={rowBusy()}
+                onPress={() => void forkThread()}
+                testID={`fork-thread-${thread().id}`}
+              />
+              <UiIconButton
+                icon="archive"
+                size="xs"
+                accessibilityLabel={
+                  archived()
+                    ? `Restore thread ${thread().title}`
+                    : `Archive thread ${thread().title}`
+                }
+                disabled={rowBusy()}
+                onPress={() => void toggleArchive()}
+                testID={`archive-thread-${thread().id}`}
+              />
+            </View>
+          </If>
         </View>
       </View>
       <UiErrorBanner message={rowError()} />
     </View>
+  );
+}
+
+interface DeleteThreadsDialogProps {
+  targets: SidebarVisibleThreadEntry[] | null;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: (targets: SidebarVisibleThreadEntry[]) => void;
+}
+
+function DeleteThreadsDialog(props: DeleteThreadsDialogProps) {
+  const count = computed(() => props.targets?.length ?? 0);
+  const envCount = computed(() =>
+    props.targets !== null ? summarizeBulkSelection(props.targets).environmentCount : 0,
+  );
+  const preview = computed(() => (props.targets ?? []).slice(0, 5));
+  const extraCount = computed(() => Math.max(0, count() - preview().length));
+
+  return (
+    <Dialog
+      open={props.targets !== null}
+      onClose={props.onClose}
+      accessibilityLabel="Delete selected threads"
+      backdropClass="bg-black/40"
+      class="w-full max-w-md overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
+    >
+      <View class="gap-3" testID="delete-threads-dialog">
+        <View class="flex-row items-start justify-between gap-2">
+          <View class="gap-1 flex-1 min-w-0">
+            <Text class="text-sm font-semibold text-foreground">
+              {`Delete ${count()} ${count() === 1 ? "thread" : "threads"}`}
+            </Text>
+            <Text class="text-xs text-muted-foreground">
+              {envCount() > 1
+                ? `Permanently remove these ${count()} threads across ${envCount()} environments? Files on disk will not be deleted.`
+                : `Permanently remove ${count() === 1 ? "this thread" : `these ${count()} threads`} from this server? Files on disk will not be deleted.`}
+            </Text>
+          </View>
+          <UiIconButton
+            icon="x"
+            size="sm"
+            accessibilityLabel="Close delete threads dialog"
+            onPress={props.onClose}
+          />
+        </View>
+        <If when={preview().length > 0}>
+          <View class="gap-1 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-2">
+            <Each of={preview()} key={(item) => item.key}>
+              {(item) => (
+                <View class="flex-row items-center justify-between gap-2 min-w-0">
+                  <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                    {item().thread.title}
+                  </Text>
+                  <If when={envCount() > 1}>
+                    <Text class="shrink-0 text-[10px] text-muted-foreground">
+                      {item().environmentName}
+                    </Text>
+                  </If>
+                </View>
+              )}
+            </Each>
+            <If when={extraCount() > 0}>
+              <Text class="text-[11px] text-muted-foreground">
+                {`…and ${extraCount()} more`}
+              </Text>
+            </If>
+          </View>
+        </If>
+        <View class="flex-row items-center justify-end gap-2 pt-1">
+          <UiButton
+            size="sm"
+            variant="ghost"
+            label="Cancel"
+            disabled={props.busy}
+            onPress={props.onClose}
+            testID="delete-threads-cancel"
+          />
+          <UiButton
+            size="sm"
+            variant="danger"
+            label={
+              props.busy
+                ? "Deleting…"
+                : `Delete ${count()} ${count() === 1 ? "thread" : "threads"}`
+            }
+            busy={props.busy}
+            disabled={props.busy || count() === 0}
+            onPress={() => {
+              if (props.targets !== null) props.onConfirm(props.targets);
+            }}
+            testID="delete-threads-confirm"
+          />
+        </View>
+      </View>
+    </Dialog>
   );
 }
 

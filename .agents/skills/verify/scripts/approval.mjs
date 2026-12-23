@@ -11,6 +11,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     const submissions = new Map();
     let attempts = 0;
     let cancellations = 0;
+    let threadDeletes = 0;
     const outputSubscriptions = [];
     const creations = [];
     for (const code of codes) {
@@ -28,6 +29,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
           if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
             outputSubscriptions.push(frame);
           }
+          if (frame.command?.type === "threadDelete") threadDeletes++;
           if (frame.command?.type === "threadCreate") creations.push(frame.command);
           if (frame.command?.type === "delegatedTaskCancel") cancellations++;
           if (frame.type !== "dispatchCommand" || frame.command.type !== "runtimeRequestRespond") {
@@ -460,6 +462,27 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     await page.getByTestId("thread-" + created.threadId).waitFor();
     record("diagnostics-cancel", await page.getByTestId("open-settings").isVisible(),
       "cancelling credential removal preserves the paired workspace after reload");
+
+    const firstRow = page.getByTestId("thread-" + created.threadId);
+    const secondRow = page.getByTestId("thread-" + seeded.threadId);
+    const pairSelected = page.getByTestId("sidebar-bulk-count").filter({ hasText: "2 selected" });
+    await firstRow.click();
+    await secondRow.click({ modifiers: ["ControlOrMeta"] });
+    await pairSelected.waitFor();
+    const beforeDelete = threadDeletes;
+    await page.getByTestId("sidebar-bulk-delete").click();
+    await page.getByTestId("delete-threads-cancel").click();
+    await pairSelected.waitFor();
+    record("sidebar-delete-cancel", beforeDelete === threadDeletes && await firstRow.isVisible() &&
+      await secondRow.isVisible(), "modifier selection survives cancelled deletion without a delete command");
+    await page.getByTestId("sidebar-bulk-clear").click();
+    await secondRow.click({ modifiers: ["Shift"] });
+    await pairSelected.waitFor();
+    await page.getByTestId("sidebar-bulk-pin").click();
+    for (const id of [created.threadId, seeded.threadId]) await page.getByTestId("thread-pinned-" + id).waitFor();
+    record("sidebar-range-pin", (await request("threads/" + created.threadId)).thread.pinnedAt != null &&
+      (await request("threads/" + seeded.threadId)).thread.pinnedAt != null,
+      "Shift selects both rows and both pins persist on the isolated server");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

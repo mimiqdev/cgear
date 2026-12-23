@@ -28,6 +28,8 @@ Expand a command in the work log to follow its output. The panel retains up to 6
 
 Use Add project to browse a folder, select an existing project by its environment and path, or create a scratch project. In the command palette, enclose a phrase in double quotes to find matching messages in active projects. Select a message to jump to it. The sidebar filter menu groups projects by environment or folder path. Choose Manual and use the arrow buttons to reorder projects. Web saves this preference in browser storage. On narrow screens the sidebar and inspector open over the chat. Use Ctrl+[ and Ctrl+] (Cmd on macOS) to move through visited threads. History is kept for the current app session. In Settings → Projects, check the server and folder before renaming a project or changing its default model.
 
+Ctrl-click a thread (Cmd-click on macOS) to select it together with the open thread. Shift-click to select a range of visible rows. On touchscreens, choose Select threads in the sidebar menu and use Range. Batch actions run one thread at a time. Cancel stops remaining actions and keeps completed changes. Delete requires confirmation.
+
 Search Settings for “inherit model” and open Sources to inspect or reset a project override. New threads use the project override first, then the last model used for that project on this device, then the provider default. Resetting the override leaves existing threads unchanged.
 
 Search for “protocol version” to reach connection diagnostics. Check session queries the selected server. Copy uses the NSH clipboard capability to write a report with credentials redacted. Review server addresses, session IDs and labels before sharing. Clear credential removes the local credential and requires pairing again.
