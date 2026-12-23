@@ -9,6 +9,11 @@ if (process.argv.includes("--version")) {
 const model = { provider: "verify", id: "default", name: "Default", contextWindow: 200000 };
 readline.createInterface({ input: process.stdin }).on("line", line => {
   const { id, type, message } = JSON.parse(line);
+  if (type === "extension_ui_response") {
+    fs.appendFileSync(process.env.VERIFY_PROMPTS, "answer:" + id + "\n");
+    console.log(JSON.stringify({ type: "agent_end" }));
+    return;
+  }
   let data = {};
   if (type === "get_state") data = { model, sessionId: "verify-" + process.pid };
   if (type === "get_available_models") data = { models: [model] };
@@ -18,5 +23,11 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     fs.appendFileSync(process.env.VERIFY_PROMPTS, message.includes("ordinary restart probe") ? "ordinary\n" : "goal\n");
     console.log(JSON.stringify({ type: "agent_start" }));
     console.log(JSON.stringify({ type: "turn_start" }));
+    if (message.includes("verify shared approval")) {
+      console.log(JSON.stringify({
+        type: "extension_ui_request", method: "confirm", id: "shared-check",
+        title: "Approve test operation?", message: "Isolated approval check",
+      }));
+    }
   }
 });

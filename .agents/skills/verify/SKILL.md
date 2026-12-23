@@ -95,3 +95,7 @@ Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same brows
 - [scripts/doctor.mjs](scripts/doctor.mjs) — read-only instance health & header/provider check.
 - [scripts/drive.mjs](scripts/drive.mjs) — isolated end-to-end user-journey driver + evidence recorder.
 - [features/README.md](features/README.md) — maintained user-facing feature map.
+
+### Concurrent approval
+
+Run `node .agents/skills/verify/scripts/drive.mjs --approval` with the Chromium setup above. Two independent browser sessions submit the same approval through WebSockets. The driver holds the first answer until both submit, then checks for one accepted receipt and one rejection, both cards closing, an idle thread and a single synthetic Pi answer. Screenshots are saved with the isolated run.

@@ -172,7 +172,13 @@ try {
     { encoding: "utf8" },
   ));
   const invite = mintInvite();
-  if (process.argv.includes("--re-pair")) {
+  if (process.argv.includes("--approval")) {
+    const { checkApproval } = await import("./approval.mjs");
+    await checkApproval({ baseUrl, codes: [invite.code, mintInvite().code], evidenceDir, record });
+    const responses = fs.readFileSync(promptLog, "utf8").split("\n").filter(line => line.startsWith("answer:"));
+    record("approval-provider-once", responses.length === 1 && responses[0] === "answer:shared-check",
+      "provider responses=" + responses.length);
+  } else if (process.argv.includes("--re-pair")) {
     const { checkRePair } = await import("./re-pair.mjs");
     await checkRePair({ baseUrl, code: invite.code, mintCode: () => mintInvite().code, record });
   } else if (process.argv.includes("--composer") || process.argv.includes("--handoff")) {

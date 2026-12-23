@@ -2,7 +2,7 @@
 
 2026-12-23 [工具目录](audit/a25-batch1.md)按运行所属实例和线程过滤。未注册、已禁用及不支持 MCP 的实例只保留 orchestrator_capabilities。委派子线程不能使用 watch_pull_request。
 
-2026-12-23 [审批联调](audit/phase1-approval-batch1.md)已覆盖双客户端同时答复。命令回执表示服务端已接受决定。投递失败时以请求最新状态为准，仍为 pending 时可用新命令 ID 重试。会话已丢失则不自动重发。重复命令 ID 的归属冲突返回 command_id_conflict。
+2026-12-23 [审批联调](audit/phase1-approval-batch1.md)已覆盖双客户端同时答复。命令回执表示服务端已接受决定。投递失败时以请求最新状态为准，仍为 pending 时可用新命令 ID 重试。会话已丢失则不自动重发。重复命令 ID 的归属冲突返回 command_id_conflict。[审批栏](audit/a36-batch1.md)按环境、线程和请求绑定目标，网络错误重试沿用同一命令 ID，已确认投递失败且重新待答时改用新 ID。
 
 [设计总览](architecture.md) · [全部工具名](inventory.md) · [上游工具声明](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/toolkits/orchestrator/tools.ts) · [业务处理](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/OrchestratorMcpService.ts#L3323)
 

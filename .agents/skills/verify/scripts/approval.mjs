@@ -1,0 +1,101 @@
+import { createRequire } from "node:module";
+import path from "node:path";
+
+export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
+  const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || "playwright-core");
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  const pages = [];
+  try {
+    const sessions = [];
+    const replies = [];
+    const submissions = new Map();
+    let attempts = 0;
+    for (const code of codes) {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      pages.push(page);
+      page.setDefaultTimeout(10000);
+      await page.route("**/*", route =>
+        route.request().url().startsWith(baseUrl + "/") ? route.continue() : route.abort());
+      // Release both answers only after both clients have actually submitted.
+      await page.routeWebSocket(url => url.host === new URL(baseUrl).host, ws => {
+        const server = ws.connectToServer();
+        const approvalRequests = new Set();
+        ws.onMessage(message => {
+          const frame = JSON.parse(message.toString());
+          if (frame.type !== "dispatchCommand" || frame.command.type !== "runtimeRequestRespond") {
+            server.send(message);
+            return;
+          }
+          attempts++;
+          if (submissions.has(page)) return;
+          approvalRequests.add(frame.requestId);
+          submissions.set(page, () => server.send(message));
+          if (submissions.size === 2) {
+            for (const submit of submissions.values()) submit();
+          }
+        });
+        server.onMessage(message => {
+          const frame = JSON.parse(message.toString());
+          if (frame.type === "commandResult" && approvalRequests.has(frame.requestId)) {
+            replies.push(frame.receipt.status);
+          }
+          ws.send(message);
+        });
+      });
+      await page.goto(baseUrl);
+      await page.getByPlaceholder("127.0.0.1").fill("127.0.0.1");
+      await page.getByPlaceholder("7319").fill(new URL(baseUrl).port);
+      await page.locator("input[type=password]").fill(code);
+      const paired = page.waitForResponse("**/api/pairing/exchange");
+      await page.getByText("Pair and connect", { exact: true }).click();
+      sessions.push(await (await paired).json());
+      await page.getByText("Paired environments", { exact: true }).waitFor({ state: "hidden" });
+    }
+    const headers = { authorization: "Bearer " + sessions[0].accessToken, "content-type": "application/json" };
+    const request = async (endpoint, command) => {
+      const res = await fetch(baseUrl + "/api/" + endpoint, {
+        headers, method: command ? "POST" : "GET", body: JSON.stringify(command),
+      });
+      const body = await res.json();
+      if (!res.ok || (command && body.status !== "accepted")) throw new Error("Failed " + endpoint);
+      return body;
+    };
+    const [{ id: projectId }] = await request("projects");
+    const threadId = "thr_" + crypto.randomUUID();
+    const command = { threadId, createdBy: "user", creationSource: "client" };
+    await request("rpc/dispatch", {
+      ...command, type: "threadCreate", commandId: crypto.randomUUID(), projectId, title: "Approval test",
+      modelSelection: { instanceId: "pi", model: "default", options: [] },
+      runtimeMode: "approval-required", interactionMode: "default",
+    });
+    await Promise.all(pages.map(page => page.getByTestId("thread-" + threadId).click()));
+    await request("rpc/dispatch", {
+      ...command, type: "runSendMessage", commandId: crypto.randomUUID(), runId: crypto.randomUUID(),
+      text: "verify shared approval", queueIfRunning: false,
+    });
+    const controls = pages.map(page => page.getByTestId(/^approve-/));
+    await Promise.all(controls.map(control => control.waitFor()));
+    record("approval-two-sessions", sessions[0].sessionId !== sessions[1].sessionId, "both controls visible");
+    await pages[0].screenshot({ path: path.join(evidenceDir, "approval-pending.png") });
+    // Trigger together without Playwright retrying a click on a card already removed by its peer.
+    await Promise.all(controls.map(control => control.evaluate(button => button.click())));
+    await Promise.all(controls.map(control => control.waitFor({ state: "hidden" })));
+    const detail = () => request("threads/" + threadId);
+    let final = await detail();
+    for (let n = 0; n < 100 && final.thread.status !== "idle"; n++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      final = await detail();
+    }
+    for (let n = 0; n < 100 && replies.length < 2; n++) {
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    record("approval-receipts", attempts === 2 && replies.sort().join(",") === "accepted,rejected", replies.join(","));
+    record("approval-convergence", final.thread.status === "idle" && final.pendingRequests.length === 0,
+      "both cards dismissed, thread=" + final.thread.status);
+  } finally {
+    for (const [index, page] of pages.entries()) {
+      await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });
+    }
+    await browser.close();
+  }
+}
