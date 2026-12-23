@@ -40,13 +40,13 @@ export function UiButton(props: UiButtonProps) {
         "h-6 px-2 text-xs": props.size === "xs",
         "h-7 px-2.5 text-xs": props.size === "sm",
         "h-8 px-3 text-sm": props.size === "md" || props.size === undefined,
-        "border-transparent bg-primary text-primary-foreground shadow-sm hover:bg-primary/90":
+        "border-transparent bg-primary text-primary-foreground hover:bg-primary/90":
           props.variant === "primary",
-        "border-red-600/20 bg-red-600 text-white shadow-sm hover:bg-red-700 dark:border-red-400/30 dark:bg-red-500 dark:hover:bg-red-400":
+        "border-red-600/20 bg-red-600 text-white hover:bg-red-700 dark:border-red-400/30 dark:bg-red-500 dark:hover:bg-red-400":
           props.variant === "danger",
-        "border-transparent bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground":
+        "border-transparent bg-transparent text-muted-foreground hover:bg-accent/80 hover:text-foreground":
           props.variant === "ghost",
-        "border-border/80 bg-card text-foreground shadow-sm hover:border-border hover:bg-accent hover:text-accent-foreground":
+        "border-border/70 bg-background text-foreground hover:bg-accent/80 hover:text-accent-foreground":
           props.variant === "secondary" || props.variant === undefined,
       }}
     >
@@ -187,8 +187,8 @@ export interface SelectTriggerProps {
 export function SelectTrigger(props: SelectTriggerProps) {
   return (
     <View
-      class="h-7 flex-row items-center justify-between gap-1.5 rounded-md border border-border/80 bg-card px-2.5 text-xs text-foreground shadow-sm transition hover:border-border hover:bg-accent"
-      style={{ minWidth: props.minWidth ?? 104, maxWidth: props.maxWidth ?? 220 }}
+      class="h-7 flex-row items-center justify-between gap-1 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent/80 hover:text-foreground"
+      style={{ minWidth: props.minWidth ?? 80, maxWidth: props.maxWidth ?? 220 }}
     >
       <Text
         class="flex-1 min-w-0 truncate text-xs font-medium"
@@ -196,7 +196,7 @@ export function SelectTrigger(props: SelectTriggerProps) {
       >
         {props.label}
       </Text>
-      <Image src={CHEVRON_DOWN_ICON} class="size-3.5 shrink-0 tint-muted-foreground" />
+      <Image src={CHEVRON_DOWN_ICON} class="size-3 shrink-0 tint-muted-foreground" />
     </View>
   );
 }
