@@ -40,6 +40,19 @@ const peerLinkB = {
   createdAt: "2026-01-01T00:00:00Z",
 };
 
+const peerLinkADuplicate = {
+  ...peerLinkA,
+  id: "link-a-duplicate",
+  peerName: "Peer Alpha Duplicate",
+};
+
+const peerLinkARevoked = {
+  ...peerLinkA,
+  id: "link-a-revoked",
+  peerName: "Peer Alpha Revoked",
+  revokedAt: "2026-01-02T00:00:00Z",
+};
+
 interface Outcome {
   status: number;
   body: unknown;
@@ -51,6 +64,7 @@ interface NetworkOptions {
   onCancel?: (url: string, body: unknown, index: number) => Outcome;
   onAdopt?: (url: string, body: unknown, index: number) => Outcome;
   onPeerLinks?: (url: string, index: number) => Outcome;
+  onThreadDetail?: (url: string, index: number) => Outcome;
 }
 
 function parseStubBody(body: string | null | undefined): unknown {
@@ -170,6 +184,74 @@ function adoptedShell(
   };
 }
 
+function releasedRecord(
+  threadId: string,
+  id: string,
+  sourceEnvironmentId: string,
+  targetEnvironmentId: string,
+  targetProjectId: string,
+  updatedAt: string,
+  mode: "conversation-only" | "with-workspace" = "conversation-only",
+  error?: string,
+) {
+  return {
+    id,
+    threadId,
+    mode,
+    status: "released",
+    sourceEnvironmentId,
+    targetEnvironmentId,
+    targetProjectId,
+    ...(error !== undefined ? { error } : {}),
+    createdAt: "2026-01-01T00:00:30Z",
+    updatedAt,
+  };
+}
+
+function threadShellFor(
+  threadId: string,
+  projectId: string,
+  title: string,
+  handoff?: unknown,
+) {
+  return {
+    id: threadId,
+    projectId,
+    title,
+    createdBy: "user",
+    creationSource: "client",
+    providerInstanceId: "pi",
+    modelSelection: { instanceId: "pi", model: "default" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+    status: "idle",
+    activeRunId: null,
+    latestRunId: null,
+    activeProviderThreadId: null,
+    pendingRequestCount: 0,
+    itemCount: 1,
+    lastError: null,
+    latestMessagePreview: "fixture",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:08:00Z",
+    archivedAt: null,
+    ...(handoff !== undefined ? { handoff } : {}),
+  };
+}
+
+function threadDetailFor(thread: unknown) {
+  return {
+    thread,
+    runs: [],
+    items: [],
+    pendingRequests: [],
+    delegatedTasks: [],
+    checkpoints: [],
+    seq: 3,
+  };
+}
+
 function errorOutcome(status: number, message: string): Outcome {
   return {
     status,
@@ -183,6 +265,7 @@ function makeNetwork(options: NetworkOptions) {
   let cancelIndex = 0;
   let adoptIndex = 0;
   let linksIndex = 0;
+  let threadDetailIndex = 0;
 
   const exchange = (
     descriptor: typeof envADescriptor,
@@ -285,6 +368,14 @@ function makeNetwork(options: NetworkOptions) {
     };
   };
 
+  const handleThreadDetail = (req: { url: string }): Outcome => {
+    threadDetailIndex += 1;
+    if (options.onThreadDetail !== undefined) {
+      return options.onThreadDetail(req.url, threadDetailIndex);
+    }
+    return errorOutcome(404, "thread detail not found");
+  };
+
   return {
     "POST http://127.0.0.1:7331/api/pairing/exchange": (req: { body?: string | null }) =>
       exchange(envADescriptor, "sess-a", "tok-a", req),
@@ -300,6 +391,8 @@ function makeNetwork(options: NetworkOptions) {
     }),
     "GET http://127.0.0.1:7331/api/peer-links": handleLinks,
     "GET http://127.0.0.1:7332/api/peer-links": handleLinks,
+    "GET http://127.0.0.1:7331/api/threads/*": handleThreadDetail,
+    "GET http://127.0.0.1:7332/api/threads/*": handleThreadDetail,
     "POST http://127.0.0.1:7331/api/threads/*/handoff/preview": handlePreview,
     "POST http://127.0.0.1:7332/api/threads/*/handoff/preview": handlePreview,
     "POST http://127.0.0.1:7331/api/threads/*/handoff/start": handleStart,
@@ -1054,6 +1147,417 @@ test("link refresh and preview close/reopen late errors preserve busy state acro
     await app.waitFor("id:handoff-preview-summary");
     expect(hasText(app.texts(), "/tmp/proj-reopen")).toBe(true);
     expect(hasText(app.texts(), "/tmp/proj-close")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+
+test("released unknown result retries the same target after duplicate clicks and clears the old error", async () => {
+  const startRequests: Array<{
+    url: string;
+    body: { linkId?: string; targetProjectId?: string; mode?: string };
+  }> = [];
+  const app = await open("./handoffDialog.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onPeerLinks: () => ({
+        status: 200,
+        body: [peerLinkB, peerLinkA, peerLinkARevoked],
+      }),
+      onStart: (url, body, index) => {
+        const parsed = (body ?? {}) as {
+          linkId?: string;
+          targetProjectId?: string;
+          mode?: string;
+        };
+        startRequests.push({ url, body: parsed });
+        if (index === 1) return errorOutcome(502, "retry still unreachable");
+        return {
+          status: 200,
+          body: releasedRecord(
+            "t-released",
+            "ho-released-a",
+            "env-a",
+            "env-peer-a",
+            "proj-one",
+            "2026-01-01T00:09:00Z",
+            "with-workspace",
+          ),
+        };
+      },
+    }),
+  });
+
+  try {
+    await setupFull(app);
+    await app.keyboard.press("mod+alt+r");
+    await app.waitUntil(
+      () => activeState(app.texts()) === "env-a:t-released:normal:ho-released-a",
+    );
+    await app.keyboard.press("mod+alt+s");
+    await app.waitUntil(() => stateCount(app.texts(), "hold", "s") === 1);
+    await app.press("id:fixture-open-handoff");
+    await app.waitFor("id:handoff-readonly-banner");
+    await app.waitFor("id:handoff-unknown-result");
+    await app.waitFor("id:handoff-retry");
+    expect(hasText(app.texts(), "peer connection lost after release")).toBe(true);
+    expect(hasText(app.texts(), "could not confirm")).toBe(true);
+    expect(hasText(app.texts(), "cancelling cannot unlock it")).toBe(true);
+    expect(app.shows("id:handoff-cancel")).toBe(false);
+    expect(app.shows("id:handoff-start")).toBe(false);
+
+    await app.press("id:handoff-retry");
+    await app.waitUntil(() => stateCount(app.texts(), "pending", "s") === 1);
+    await expect(app.press("id:handoff-retry")).rejects.toThrow(/disabled/i);
+    expect(hasText(app.texts(), "Retrying…")).toBe(true);
+    expect(startRequests.length).toBe(0);
+
+    await app.keyboard.press("mod+alt+9");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 1);
+    await app.waitUntil(() => hasText(app.texts(), "retry still unreachable"));
+    expect(startRequests.length).toBe(1);
+    expect(hasText(app.texts(), "peer connection lost after release")).toBe(true);
+    expect(hasText(app.texts(), "Retry handoff")).toBe(true);
+
+    await app.press("id:handoff-retry");
+    await app.waitUntil(() => stateCount(app.texts(), "pending", "s") === 1);
+    expect(startRequests.length).toBe(1);
+    await expect(app.press("id:handoff-retry")).rejects.toThrow(/disabled/i);
+    await app.keyboard.press("mod+alt+9");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 2);
+    await app.waitUntil(() => !app.shows("id:handoff-retry"));
+    expect(startRequests.length).toBe(2);
+
+    expect(hasText(app.texts(), "peer connection lost after release")).toBe(false);
+    expect(hasText(app.texts(), "retry still unreachable")).toBe(false);
+    expect(hasText(app.texts(), "Retrying…")).toBe(false);
+    expect(app.shows("id:handoff-readonly-banner")).toBe(true);
+    expect(hasText(app.texts(), "This thread has been released to env-peer-a")).toBe(true);
+    expect(startRequests.map((request) => request.body)).toEqual([
+      { linkId: "link-a", targetProjectId: "proj-one", mode: "with-workspace" },
+      { linkId: "link-a", targetProjectId: "proj-one", mode: "with-workspace" },
+    ]);
+    expect(
+      startRequests.every((request) =>
+        request.url.includes("127.0.0.1:7331/api/threads/t-released/handoff/start"),
+      ),
+    ).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("released handoff without error stays read-only and cannot be retried", async () => {
+  const app = await open("./handoffDialog.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({}),
+  });
+
+  try {
+    await setupFull(app);
+    await app.keyboard.press("mod+alt+t");
+    await app.waitUntil(
+      () => activeState(app.texts()) === "env-a:t-released-clean:normal:ho-released-clean",
+    );
+    await app.press("id:fixture-open-handoff");
+    await app.waitFor("id:handoff-readonly-banner");
+    expect(hasText(app.texts(), "The workspace and files stay on the origin host.")).toBe(true);
+    expect(app.shows("id:handoff-unknown-result")).toBe(false);
+    expect(app.shows("id:handoff-retry")).toBe(false);
+    expect(app.shows("id:handoff-retry-blocker")).toBe(false);
+    expect(app.shows("id:handoff-cancel")).toBe(false);
+    expect(app.shows("id:handoff-start")).toBe(false);
+    expect(stateCount(app.texts(), "calls", "s")).toBe(0);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("retry blocks when target link is missing or ambiguous instead of guessing", async () => {
+  let linkMode: "multiple" | "missing" = "multiple";
+  const startRequests: string[] = [];
+  const app = await open("./handoffDialog.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onPeerLinks: () => ({
+        status: 200,
+        body: linkMode === "multiple" ? [peerLinkA, peerLinkADuplicate] : [peerLinkB],
+      }),
+      onStart: (url) => {
+        startRequests.push(url);
+        return errorOutcome(500, "retry should not be sent");
+      },
+    }),
+  });
+
+  try {
+    await setupFull(app);
+    await app.keyboard.press("mod+alt+r");
+    await app.waitUntil(
+      () => activeState(app.texts()) === "env-a:t-released:normal:ho-released-a",
+    );
+    await app.press("id:fixture-open-handoff");
+    await app.waitFor("id:handoff-unknown-result");
+    await app.waitUntil(() => hasText(app.texts(), "Multiple active peer links target env-peer-a"));
+    await app.waitFor("id:handoff-retry-blocker");
+    await expect(app.press("id:handoff-retry")).rejects.toThrow(/disabled/i);
+    expect(startRequests.length).toBe(0);
+
+    await app.press("id:handoff-close");
+    await app.waitFor("id:handoff-dialog", { state: "gone" });
+    linkMode = "missing";
+    await app.press("id:fixture-open-handoff");
+    await app.waitFor("id:handoff-unknown-result");
+    await app.waitUntil(() => hasText(app.texts(), "No active peer link targets env-peer-a"));
+    await app.waitFor("id:handoff-retry-blocker");
+    await expect(app.press("id:handoff-retry")).rejects.toThrow(/disabled/i);
+    expect(startRequests.length).toBe(0);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("first start 502 refreshes thread detail and enables manual retry without duplicate error", async () => {
+  const startRequests: Array<{
+    url: string;
+    body: { linkId?: string; targetProjectId?: string; mode?: string };
+  }> = [];
+  const detailRequests: string[] = [];
+  const app = await open("./handoffDialog.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onStart: (url, body, index) => {
+        const parsed = (body ?? {}) as {
+          linkId?: string;
+          targetProjectId?: string;
+          mode?: string;
+        };
+        startRequests.push({ url, body: parsed });
+        if (index === 1) return errorOutcome(502, "failed to reach peer");
+        return {
+          status: 200,
+          body: releasedRecord(
+            "t-shared",
+            "ho-released-a",
+            "env-a",
+            "env-peer-a",
+            "proj-one",
+            "2026-01-01T00:09:00Z",
+          ),
+        };
+      },
+      onThreadDetail: (url, index) => {
+        detailRequests.push(url);
+        if (index === 1) {
+          return {
+            status: 200,
+            body: threadDetailFor(
+              threadShellFor(
+                "t-shared",
+                "proj-a",
+                "Shared Title",
+                releasedRecord(
+                  "t-shared",
+                  "ho-released-a",
+                  "env-a",
+                  "env-peer-a",
+                  "proj-one",
+                  "2026-01-01T00:08:00Z",
+                  "conversation-only",
+                  "failed to reach peer",
+                ),
+              ),
+            ),
+          };
+        }
+        return errorOutcome(500, "unexpected detail request");
+      },
+    }),
+  });
+
+  try {
+    await setupFull(app);
+    await app.press("id:fixture-open-handoff");
+    await app.waitFor("id:handoff-link-link-a");
+    await app.type("id:handoff-target-project", "proj-one");
+    await app.press("id:handoff-preview-btn");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "p") === 1);
+    await app.waitFor("id:handoff-preview-summary");
+
+    await app.press("id:handoff-start");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 1);
+    await app.waitFor("id:handoff-unknown-result");
+    await app.waitFor("id:handoff-retry");
+
+    expect(detailRequests.length).toBe(1);
+    expect(detailRequests[0]).toBe("http://127.0.0.1:7331/api/threads/t-shared");
+    expect(hasText(app.texts(), "failed to reach peer")).toBe(true);
+    expect(hasText(app.texts(), "could not confirm")).toBe(true);
+    expect(app.shows("id:handoff-start")).toBe(false);
+    expect(app.shows("id:handoff-cancel")).toBe(false);
+
+    await app.press("id:handoff-retry");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 2);
+    await app.waitUntil(() => !app.shows("id:handoff-retry"));
+    expect(hasText(app.texts(), "failed to reach peer")).toBe(false);
+    expect(hasText(app.texts(), "Retrying…")).toBe(false);
+    expect(startRequests.map((request) => request.body)).toEqual([
+      { linkId: "link-a", targetProjectId: "proj-one", mode: "conversation-only" },
+      { linkId: "link-a", targetProjectId: "proj-one", mode: "conversation-only" },
+    ]);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("retry ignores late results across same-id environments and dialog reopen while preserving busy", async () => {
+  const startRequests: Array<{
+    url: string;
+    body: { linkId?: string; targetProjectId?: string; mode?: string };
+  }> = [];
+  const app = await open("./handoffDialog.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 900,
+    network: makeNetwork({
+      onStart: (url, body, index) => {
+        const parsed = (body ?? {}) as {
+          linkId?: string;
+          targetProjectId?: string;
+          mode?: string;
+        };
+        startRequests.push({ url, body: parsed });
+        if (index === 1) {
+          return {
+            status: 200,
+            body: releasedRecord(
+              "t-released",
+              "ho-released-a",
+              "env-a",
+              "env-peer-a",
+              "proj-one",
+              "2026-01-01T00:09:00Z",
+              "with-workspace",
+            ),
+          };
+        }
+        if (index === 2) return errorOutcome(502, "B retry failed");
+        if (index === 3) return errorOutcome(500, "late old retry failure");
+        return {
+          status: 200,
+          body: releasedRecord(
+            "t-released",
+            "ho-released-b",
+            "env-b",
+            "env-peer-b",
+            "proj-two",
+            "2026-01-01T00:11:00Z",
+            "with-workspace",
+          ),
+        };
+      },
+    }),
+  });
+
+  try {
+    await setupFull(app);
+    await app.keyboard.press("mod+alt+r");
+    await app.waitUntil(
+      () => activeState(app.texts()) === "env-a:t-released:normal:ho-released-a",
+    );
+    await app.keyboard.press("mod+alt+s");
+    await app.waitUntil(() => stateCount(app.texts(), "hold", "s") === 1);
+    await app.press("id:fixture-open-handoff");
+    await app.waitFor("id:handoff-retry");
+
+    await app.press("id:handoff-retry");
+    await app.waitUntil(() => stateCount(app.texts(), "pending", "s") === 1);
+    await expect(app.press("id:handoff-retry")).rejects.toThrow(/disabled/i);
+    expect(hasText(app.texts(), "Retrying…")).toBe(true);
+    expect(startRequests.length).toBe(0);
+
+    await app.keyboard.press("mod+alt+g");
+    await app.waitUntil(
+      () => activeState(app.texts()) === "env-b:t-released:normal:ho-released-b",
+    );
+    await app.waitFor("id:handoff-retry");
+    expect(hasText(app.texts(), "env-b source connection reset")).toBe(true);
+    await app.press("id:handoff-retry");
+    await app.waitUntil(() => stateCount(app.texts(), "pending", "s") === 2);
+    expect(startRequests.length).toBe(0);
+
+    await app.keyboard.press("mod+alt+9");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 1);
+    expect(startRequests.length).toBe(1);
+    expect(activeState(app.texts())).toBe("env-b:t-released:normal:ho-released-b");
+    expect(hasText(app.texts(), "env-b source connection reset")).toBe(true);
+    expect(hasText(app.texts(), "peer connection lost after release")).toBe(false);
+    expect(hasText(app.texts(), "Retrying…")).toBe(true);
+    expect(app.shows("id:handoff-retry")).toBe(true);
+
+    await app.keyboard.press("mod+alt+9");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 2);
+    await app.waitUntil(() => hasText(app.texts(), "B retry failed"));
+    expect(startRequests.length).toBe(2);
+    expect(activeState(app.texts())).toBe("env-b:t-released:normal:ho-released-b");
+    expect(hasText(app.texts(), "env-b source connection reset")).toBe(true);
+    expect(hasText(app.texts(), "Retrying…")).toBe(false);
+    expect(hasText(app.texts(), "Retry handoff")).toBe(true);
+
+    await app.press("id:handoff-retry");
+    await app.waitUntil(() => stateCount(app.texts(), "pending", "s") === 1);
+    expect(startRequests.length).toBe(2);
+    await app.press("id:handoff-close");
+    await app.waitFor("id:handoff-dialog", { state: "gone" });
+
+    await app.press("id:fixture-open-handoff");
+    await app.waitFor("id:handoff-retry");
+    expect(hasText(app.texts(), "Retrying…")).toBe(false);
+    expect(hasText(app.texts(), "B retry failed")).toBe(false);
+    expect(hasText(app.texts(), "env-b source connection reset")).toBe(true);
+    await app.press("id:handoff-retry");
+    await app.waitUntil(() => stateCount(app.texts(), "pending", "s") === 2);
+    expect(startRequests.length).toBe(2);
+
+    await app.keyboard.press("mod+alt+9");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 3);
+    expect(startRequests.length).toBe(3);
+    expect(hasText(app.texts(), "late old retry failure")).toBe(false);
+    expect(hasText(app.texts(), "Retrying…")).toBe(true);
+    expect(activeState(app.texts())).toBe("env-b:t-released:normal:ho-released-b");
+
+    await app.keyboard.press("mod+alt+9");
+    await app.waitUntil(() => stateCount(app.texts(), "settled", "s") === 4);
+    await app.waitUntil(() => !app.shows("id:handoff-retry"));
+    expect(startRequests.length).toBe(4);
+    expect(hasText(app.texts(), "env-b source connection reset")).toBe(false);
+    expect(hasText(app.texts(), "B retry failed")).toBe(false);
+    expect(hasText(app.texts(), "late old retry failure")).toBe(false);
+    expect(hasText(app.texts(), "Retrying…")).toBe(false);
+    expect(app.shows("id:handoff-readonly-banner")).toBe(true);
+    expect(startRequests.map((request) => request.body)).toEqual([
+      { linkId: "link-a", targetProjectId: "proj-one", mode: "with-workspace" },
+      { linkId: "link-b", targetProjectId: "proj-two", mode: "with-workspace" },
+      { linkId: "link-b", targetProjectId: "proj-two", mode: "with-workspace" },
+      { linkId: "link-b", targetProjectId: "proj-two", mode: "with-workspace" },
+    ]);
+    expect(startRequests[0]?.url).toContain(
+      "127.0.0.1:7331/api/threads/t-released/handoff/start",
+    );
+    expect(
+      startRequests.slice(1).every((request) =>
+        request.url.includes("127.0.0.1:7332/api/threads/t-released/handoff/start"),
+      ),
+    ).toBe(true);
   } finally {
     app.dispose();
   }
