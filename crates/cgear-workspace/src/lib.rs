@@ -22,6 +22,7 @@ pub mod checkpoint;
 pub mod filesystem;
 pub mod folders;
 pub mod forge;
+mod git_progress;
 pub mod pty;
 pub mod stacked;
 pub mod vcs;

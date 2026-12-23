@@ -530,19 +530,25 @@ test("Git progress is isolated by action, thread and environment and clears on c
   const store = new EnvironmentStore("a");
   const other = new EnvironmentStore("b");
   const phases: string[] = [];
-  const watch = () => store.watchGitAction("t", "id", phase => phases.push(phase));
+  const watch = () => store.watchGitAction("t", "id", (phase, hook) =>
+    phases.push(hook?.kind === "hook_output" ? hook.text : phase));
   const stop = watch();
   const frame = { type: "gitActionProgress" as const, threadId: "t", actionId: "id", phase: "commit" };
   other.applyGitProgress(frame);
   store.applyGitProgress({ ...frame, threadId: "other" });
   store.applyGitProgress({ ...frame, actionId: "other" });
   store.applyGitProgress(frame);
+  const output = { ...frame, hook: { kind: "hook_output" as const, hookName: "pre-commit",
+    stream: "stderr" as const, text: "checking" } };
+  store.applyGitProgress({ ...output, actionId: "stale" });
+  store.applyGitProgress(output);
   stop();
+  store.applyGitProgress(output);
   store.applyGitProgress(frame);
   watch();
   stop();
   store.applyGitProgress({ ...frame, phase: "push" });
   store.reset();
   store.applyGitProgress(frame);
-  expect(phases).toEqual(["commit", "push"]);
+  expect(phases).toEqual(["commit", "checking", "push"]);
 });

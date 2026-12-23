@@ -2,7 +2,7 @@
 use crate::{forge, vcs};
 use anyhow::{Result, bail, ensure};
 use cgear_contracts::{
-    GitActionErrorKind, GitResumeStep, GitStackedAction, GitStackedActionRequest,
+    GitActionErrorKind, GitHookProgress, GitResumeStep, GitStackedAction, GitStackedActionRequest,
     GitStackedActionResult, GitStackedStepResult, PullRequestCreateRequest, PullRequestState,
 };
 use std::path::Path;
@@ -35,15 +35,15 @@ fn success(result: &mut GitStackedActionResult, step: &str, summary: String) {
 }
 
 pub fn run(root: &Path, req: GitStackedActionRequest) -> GitStackedActionResult {
-    run_with_progress(root, req, |_| {})
+    run_with_progress(root, req, |_, _| {})
 }
 
 pub fn run_with_progress(
     root: &Path,
     req: GitStackedActionRequest,
-    mut report: impl FnMut(&'static str),
+    mut report: impl FnMut(&'static str, Option<GitHookProgress>),
 ) -> GitStackedActionResult {
-    report("prepare");
+    report("prepare", None);
     let branch = vcs::current_branch(root);
     let mut result = GitStackedActionResult {
         branch: branch.clone(),
@@ -80,14 +80,18 @@ pub fn run_with_progress(
             ensure!(!req.message.trim().is_empty(), "Enter a commit message.");
             if req.stage_all {
                 phase = "stage";
-                report(phase);
+                report(phase, None);
                 vcs::git_stage_all(root)?;
                 success(&mut result, phase, "Staged all changes.".into());
             }
             phase = "commit";
-            report(phase);
+            report(phase, None);
             guard(root, expected, None)?;
-            let committed = vcs::git_commit(root, &req.message)?;
+            let committed = if req.action_id.is_some() {
+                vcs::git_commit_observed(root, &req.message, |event| report("commit", Some(event)))?
+            } else {
+                vcs::git_commit(root, &req.message)?
+            };
             success(
                 &mut result,
                 phase,
@@ -103,7 +107,7 @@ pub fn run_with_progress(
             Some(GitResumeStep::PullRequest)
         ) {
             phase = "push";
-            report(phase);
+            report(phase, None);
             guard(root, expected, result.commit.as_deref())?;
             let mut pushed = vcs::git_push(root, false)?;
             if !pushed.ok && pushed.error_kind == Some(GitActionErrorKind::NoUpstream) {
@@ -127,7 +131,7 @@ pub fn run_with_progress(
             return Ok(());
         }
         phase = "pull_request";
-        report(phase);
+        report(phase, None);
         guard(root, expected, result.commit.as_deref())?;
         if req.resume.is_some() {
             let snapshot = forge::get_branch_pull_request(root, expected);

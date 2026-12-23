@@ -475,9 +475,12 @@ pub(crate) async fn post_vcs_stacked_action(
     }
     let progress = state.git_progress.clone();
     let result = tokio::task::spawn_blocking(move || {
-        cgear_workspace::stacked::run_with_progress(std::path::Path::new(&root), req, |phase| {
+        cgear_workspace::stacked::run_with_progress(std::path::Path::new(&root), req, |phase, hook| {
             if let Some(id) = &action_id {
-                let _ = progress.send((session.session_id.clone(), tid.clone(), id.clone(), phase.into()));
+                let frame = cgear_contracts::WsServerFrame::GitActionProgress {
+                    thread_id: tid.clone(), action_id: id.clone(), phase: phase.into(), hook,
+                };
+                let _ = progress.send((session.session_id.clone(), frame));
             }
         })
     })

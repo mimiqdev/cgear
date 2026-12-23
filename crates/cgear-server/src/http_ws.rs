@@ -54,7 +54,7 @@ pub struct AppState {
     pub worktrees_root: PathBuf,
     pub attachment_store: Arc<AttachmentStore>,
     pub pr_watcher: PrWatcher,
-    pub(crate) git_progress: tokio::sync::broadcast::Sender<(SessionId, ThreadId, String, String)>,
+    pub(crate) git_progress: tokio::sync::broadcast::Sender<(SessionId, WsServerFrame)>,
     vcs_streams: crate::vcs_stream::Streams,
     pub web_dir: Option<PathBuf>,
     pub http_client: crate::peer_http::PeerHttpClient,
@@ -1019,11 +1019,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                 }
             }
             // Progress is advisory. Lost phases must never replay a Git mutation.
-            Ok((owner, thread_id, action_id, phase)) = progress.recv() => {
+            Ok((owner, frame)) = progress.recv() => {
                 if owner == session.session_id {
-                    queue_frame(&out_tx, &WsServerFrame::GitActionProgress {
-                        thread_id, action_id, phase,
-                    });
+                    queue_frame(&out_tx, &frame);
                 }
             }
             maybe_out = out_rx.recv() => {

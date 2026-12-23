@@ -18,3 +18,11 @@
 核对同一上游版本 GitActionsControl.tsx 第 1262–1304 行及 GitActionsControl.logic.test.ts。Changes 以状态中的 isDefaultRef 判定，推送、设置上游重试及包含推送的组合操作确认后才发出，单独提交保持原流程。确认绑定环境、线程、分支及原组合请求。直接推送也传 expectedBranch，服务端发现已切换时返回 400。该检查无法阻止其他进程在检查之后切换分支。尚未加入一键新建特性分支。独立新建 PR 的确认见 [A68](a68-branch.md)。
 
 隔离 Chromium `2026-12-23T18-56-42-705Z-d8e787cc-5b03-4e12-8cd0-9b4ab73cee86` 验证取消推送、Esc 关闭组合确认、零写请求及消息草稿保留。NSH 用延迟切线程覆盖弹窗存续期间的目标切换。phase3_ergonomics_integration 验证推送目标过期时拒绝。
+
+## 2026-12-24 提交钩子实时反馈
+
+核对 T3 Code 739704f19f2800bba80974f4b0fb28f8ecee43d6 的 apps/server/src/vcs/GitVcsDriverCore.ts、apps/server/src/git/GitManager.ts、packages/contracts/src/git.ts、packages/client-runtime/src/state/vcsAction.ts。此次扩展了上面记录的纯阶段事件。
+
+带 actionId 的组合提交沿用原提交校验与结果处理。Git Trace2 通过临时私有目录下的 Unix 数据报套接字发送，按 sid 和 child_id 匹配开始、退出码与耗时。原始事件不转发。输出独立读取 stdout 和 stderr，常规进度每 75 ms 取各流最新行，钩子结束前冲刷剩余内容。单行读取至多 8192 字节，清理常见终端控制序列后显示至多 500 个 Unicode 标量，失败详情保留最后 64 KiB stderr。输出可能含敏感文本，避免钩子打印密钥。仅向发起会话转发，界面在阶段切换后清除输出。Git 不支持 Trace2 或套接字不可用时仍执行原提交，钩子名可能缺失。多个快速或嵌套钩子的输出与 Trace2 属独立通道，行归属可能有偏差。未提供完整历史、推送钩子或断线重放。
+
+隔离 Chromium 128 项通过，证据 2026-12-23T19-47-56-680Z-8a8c7d14-5db5-4145-b505-a7a6059f28da 的 stacked-hook、stacked-progress、stacked-retry 覆盖慢钩子、双会话隔离、推送重试。随后加强短钩子结束前冲刷，cgear-workspace 99 项通过，追加即时无换行用例后重跑 a61_stacked 7 项通过。NSH 全量 602 项通过。

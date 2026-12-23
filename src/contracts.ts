@@ -262,6 +262,11 @@ export interface GitOperationResult {
 
 export type GitStackedAction = "commit" | "commit_push" | "commit_push_pr";
 
+export type GitHookProgress =
+  | { kind: "hook_started"; hookName: string }
+  | { kind: "hook_output"; hookName: string | null; stream: "stderr" | "stdout"; text: string }
+  | { kind: "hook_finished"; hookName: string; durationMs: number; exitCode: number | null };
+
 export interface GitStackedActionRequest {
   actionId?: string;
   action: GitStackedAction;
@@ -1628,7 +1633,7 @@ export type WsClientFrame =
   | { type: "ping"; ts: number };
 
 export type WsServerFrame =
-  | { type: "gitActionProgress"; threadId: ThreadId; actionId: string; phase: string }
+  | { type: "gitActionProgress"; threadId: ThreadId; actionId: string; phase: string; hook?: GitHookProgress }
   | { type: "vcsStatus"; threadId: ThreadId; subscriptionId: string; snapshot: VcsStatusSnapshot | null }
   | { type: "pullRequestStatus"; threadId: ThreadId; subscriptionId: string; snapshot: ThreadPullRequestSnapshot }
   | { type: "shellEvent"; message: ShellStreamMessage }

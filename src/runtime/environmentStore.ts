@@ -7,6 +7,7 @@ import type {
   AuthScope,
   EnvironmentDescriptor,
   EnvironmentId,
+  GitHookProgress,
   PeerLinkId,
   PeerLinkRecord,
   ProviderInstanceDescriptor,
@@ -103,9 +104,9 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
  * selection can never overwrite the newly selected thread.
  */
 export class EnvironmentStore {
-  private readonly gitActions = new Map<string, { threadId: ThreadId; report: (phase: string) => void }>();
+  private readonly gitActions = new Map<string, { threadId: ThreadId; report: (phase: string, hook?: GitHookProgress) => void }>();
 
-  watchGitAction(threadId: ThreadId, id: string, report: (phase: string) => void) {
+  watchGitAction(threadId: ThreadId, id: string, report: (phase: string, hook?: GitHookProgress) => void) {
     const target = { threadId, report };
     this.gitActions.set(id, target);
     return () => {
@@ -115,7 +116,7 @@ export class EnvironmentStore {
 
   applyGitProgress(frame: Extract<WsServerFrame, { type: "gitActionProgress" }>) {
     const target = this.gitActions.get(frame.actionId);
-    if (target && target.threadId === frame.threadId) target.report(frame.phase);
+    if (target && target.threadId === frame.threadId) target.report(frame.phase, frame.hook);
   }
 
   readonly vcsStatusStreams = new VcsStatusStreams();

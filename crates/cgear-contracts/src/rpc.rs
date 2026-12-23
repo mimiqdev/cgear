@@ -219,6 +219,15 @@ pub enum CommandOutputKind {
     Append,
 }
 
+/// Transient Git progress delivered only to the initiating session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum GitHookProgress {
+    HookStarted { hook_name: String },
+    HookOutput { hook_name: Option<String>, stream: String, text: String },
+    HookFinished { hook_name: String, exit_code: Option<i32>, duration_ms: u64 },
+}
+
 /// Parser state immediately before a replacement snapshot's first byte.
 /// Absent in ground state and on all deltas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +261,8 @@ pub enum WsServerFrame {
         thread_id: ThreadId,
         action_id: String,
         phase: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hook: Option<GitHookProgress>,
     },
     #[serde(rename_all = "camelCase")]
     PullRequestStatus {

@@ -1953,7 +1953,22 @@ pub fn git_checkout_branch(
 
 /// Commit currently staged changes and return the new commit SHA and subject summary.
 pub fn git_commit(root_path: impl AsRef<Path>, message: &str) -> Result<GitCommitResult> {
-    let root = root_path.as_ref();
+    commit_with(root_path.as_ref(), message, |command| Ok(command.output()?))
+}
+
+pub(crate) fn git_commit_observed(
+    root: &Path,
+    message: &str,
+    report: impl FnMut(cgear_contracts::GitHookProgress),
+) -> Result<GitCommitResult> {
+    commit_with(root, message, |command| crate::git_progress::run(command, report))
+}
+
+fn commit_with(
+    root: &Path,
+    message: &str,
+    execute: impl FnOnce(&mut Command) -> Result<Output>,
+) -> Result<GitCommitResult> {
     let message = message.trim();
     if message.is_empty() {
         bail!("commit message must not be empty");
@@ -1997,7 +2012,7 @@ pub fn git_commit(root_path: impl AsRef<Path>, message: &str) -> Result<GitCommi
             .env("GIT_AUTHOR_EMAIL", "mmq@localhost")
             .env("GIT_COMMITTER_EMAIL", "mmq@localhost");
     }
-    let output = command.output().context("failed to run git commit")?;
+    let output = execute(&mut command).context("failed to run git commit")?;
     if !output.status.success() {
         return Err(command_failure(&["commit", "-m", message], &output));
     }

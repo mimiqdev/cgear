@@ -30,7 +30,7 @@ DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDr
 
 2026-12-24 [A65 键盘扩选](audit/a65-keyboard.md) 已在 6,000 行统一和并排视图中验证取消后回焦及 Shift+↓ 扩选。Changes 对默认分支推送或包含推送的组合操作先确认，单独本地提交不受影响。
 
-2026-12-24 [A61 组合操作](audit/a61-branch-retry.md) 通过 gitActionProgress 推送阶段。HTTP 返回最终结果，WS 只向同一会话发当前步骤。已验证耗时、重试和跨会话隔离，钩子输出仍待补。
+2026-12-24 [A61 组合操作](audit/a61-branch-retry.md) 通过 gitActionProgress 推送阶段。HTTP 返回最终结果，WS 向发起会话推送当前步骤、提交钩子状态和最新输出行。已验证耗时、重试和跨会话隔离。
 
 2026-12-24 [A68 状态订阅](audit/a68-branch.md) 与 [A71 文件冲突比较](audit/a71-conflict.md) 通过隔离 Chromium 验证。前台线程按检出目录共享 PR 查询，CI 更新保留评论分页。标题菜单可通过键盘打开，独立创建 PR 会固定来源分支并确认默认分支。重新加载磁盘版本前可比较并取消，取消后保留草稿。真实托管平台和多版本保存仍待验。
 

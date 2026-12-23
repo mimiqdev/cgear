@@ -202,13 +202,14 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       // Hold a real commit open so the in-flight label can be inspected before HTTP completes.
       const hooks = path.join(projectDir, ".git", "verify-hooks");
       fs.mkdirSync(hooks);
-      fs.writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\nsleep 2\n", {mode: 0o755});
+      fs.writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\necho Checking staged files >&2\nsleep 2\n", {mode: 0o755});
       git("config", "core.hooksPath", hooks);
       const submitted = client.waitForRequest(req => req.url().endsWith("/vcs/stacked-action"));
       await client.getByTestId("vcs-commit-submit").click();
       const firstRequest = (await submitted).postDataJSON();
       const progress = client.getByTestId("vcs-stacked-progress");
-      await progress.filter({hasText: "Committing…"}).waitFor();
+      await progress.filter({hasText: "Running pre-commit…"}).waitFor();
+      await client.getByTestId("vcs-hook-output").filter({hasText: "Checking staged files"}).waitFor();
       await progress.filter({hasText: "1s"}).waitFor();
       const retry = client.getByTestId("vcs-stacked-retry");
       await retry.waitFor();
@@ -221,13 +222,20 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await retry.click();
       const retryBody = (await retried).postDataJSON();
       await retry.waitFor({ state: "detached" });
-      const phases = id => progressFrames.filter(x => x.frame.actionId === id).map(x => x.frame.phase).join("/");
+      const phases = id => progressFrames.filter(x => x.frame.actionId === id && !x.frame.hook).map(x => x.frame.phase).join("/");
       // The retry control can disappear before HTTP settles, and WebSocket
       // delivery is independent of both the response and the DOM update.
       await progress.waitFor({state: "detached"});
       for (let n = 0; n < 100 && !phases(retryBody.actionId).endsWith("push"); n++) {
         await new Promise(resolve => setTimeout(resolve, 20));
       }
+      const hookEvents = progressFrames.filter(x => x.frame.actionId === firstRequest.actionId)
+        .map(x => x.frame.hook).filter(hook => hook?.hookName === "pre-commit");
+      record("stacked-hook", hookEvents[0]?.kind === "hook_started" &&
+        hookEvents.some(h => h.kind === "hook_output" && h.text === "Checking staged files") &&
+        hookEvents.some(h => h.kind === "hook_finished" && h.exitCode === 0 && h.durationMs >= 1500) &&
+        await client.getByTestId("vcs-hook-output").count() === 0,
+        "real pre-commit progress and output clear after the hook finishes");
       record("stacked-progress", firstRequest.actionId !== retryBody.actionId &&
         phases(firstRequest.actionId) === "prepare/commit/push" && phases(retryBody.actionId) === "prepare/push" &&
         progressFrames.every(x => x.page === client && x.frame.threadId === threadId) && await progress.count() === 0,

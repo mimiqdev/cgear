@@ -133,7 +133,7 @@ fn progress_follows_execution_and_retry_skips_mutations() {
     let run = |input| {
         let mut phases = Vec::new();
         let request = serde_json::from_value(input).unwrap();
-        let result = stacked::run_with_progress(&repo.0, request, |phase| phases.push(phase));
+        let result = stacked::run_with_progress(&repo.0, request, |phase, _| phases.push(phase));
         (result, phases)
     };
     let (failed, phases) = run(json!({"action":"commit_push","message":"initial","stageAll":true}));
@@ -144,4 +144,61 @@ fn progress_follows_execution_and_retry_skips_mutations() {
     assert_eq!(retry, ["prepare", "push"]);
     let (_, invalid) = run(json!({"action":"commit","message":" "}));
     assert_eq!(invalid, ["prepare"]);
+}
+
+#[test]
+fn observes_failing_hook_without_replaying_commit_or_publishing_trace() {
+    use cgear_contracts::GitHookProgress::*;
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let hook = repo.0.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, r#"#!/bin/sh
+echo once >> runs
+printf '\033[31mChecking files\033[0m\n' >&2
+sleep 0.2
+echo failed >&2
+exit 7
+"#).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut events = vec![];
+    let req = serde_json::from_value(json!({
+        "action":"commit", "actionId":"a", "message":"private message", "stageAll":true
+    })).unwrap();
+    let result = stacked::run_with_progress(&repo.0, req, |phase, event| {
+        if let Some(event) = event {
+            assert_eq!(phase, "commit");
+            events.push(event);
+        }
+    });
+    assert!(!result.ok);
+    assert_eq!(fs::read_to_string(repo.0.join("runs")).unwrap(), "once\n");
+    assert!(matches!(events.first(), Some(HookStarted{hook_name}) if hook_name == "pre-commit"), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, HookOutput{hook_name: Some(name),stream,text}
+        if name == "pre-commit" && stream == "stderr" && text == "Checking files")), "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, HookFinished{hook_name,exit_code: Some(7),duration_ms}
+        if hook_name == "pre-commit" && *duration_ms >= 100)), "{events:?}");
+    assert!(!format!("{events:?}").contains("private message"));
+}
+
+#[test]
+fn immediate_hook_flushes_final_line_before_completion() {
+    use cgear_contracts::GitHookProgress::*;
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let hook = repo.0.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nprintf 'last line' >&2\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let req = serde_json::from_value(json!({
+        "action":"commit", "actionId":"quick", "message":"fast", "stageAll":true
+    })).unwrap();
+    let mut events = vec![];
+    let result = stacked::run_with_progress(&repo.0, req, |_, event| events.extend(event));
+    assert!(result.ok, "{result:?}");
+    let output = events.iter().position(|e| matches!(e, HookOutput{hook_name: Some(n), text,..}
+        if n == "pre-commit" && text == "last line")).unwrap();
+    let end = events.iter().position(|e| matches!(e, HookFinished{hook_name,..}
+        if hook_name == "pre-commit")).unwrap();
+    assert!(output < end, "{events:?}");
 }

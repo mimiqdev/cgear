@@ -710,6 +710,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const commitMessage = signal("");
   const commitBusy = signal(false);
   const gitProgress = signal("");
+  const hookLine = signal("");
   const elapsedSeconds = signal(0);
   effect(() => {
     if (!commitBusy()) return;
@@ -2875,6 +2876,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const mine = ++stackedGeneration;
     const active = () => mounted && mine === stackedGeneration &&
       env === environmentId() && tid === threadId();
+    hookLine.set("");
     gitProgress.set("Working…");
     commitBusy.set(true);
     actionError.set(null);
@@ -2883,8 +2885,17 @@ export function ChangesTab(props: ChangesTabProps) {
       retryAction.set(null);
     }
     try {
-      const result = await props.registry.gitStackedAction(env, tid, request, phase => {
+      const result = await props.registry.gitStackedAction(env, tid, request, (phase, hook) => {
         if (!active()) return;
+        if (hook?.kind === "hook_output") {
+          hookLine.set(hook.text);
+          return;
+        }
+        hookLine.set("");
+        if (hook?.kind === "hook_started") {
+          gitProgress.set(`Running ${hook.hookName}…`);
+          return;
+        }
         switch (phase) {
           case "prepare": gitProgress.set("Checking branch…"); break;
           case "stage": gitProgress.set("Staging changes…"); break;
@@ -2894,6 +2905,7 @@ export function ChangesTab(props: ChangesTabProps) {
         }
       });
       if (!active()) return;
+      hookLine.set("");
       gitProgress.set("Refreshing…");
       stackedResult.set(result);
       const failed = result.steps.find(step => !step.ok)?.step;
@@ -4742,6 +4754,11 @@ export function ChangesTab(props: ChangesTabProps) {
                   <Text class="text-xs text-muted-foreground" role="status">{gitProgress()}</Text>
                   <Text class="text-xs text-muted-foreground">{`${elapsedSeconds()}s`}</Text>
                 </View>
+                <If when={hookLine() !== ""}>
+                  <Text testID="vcs-hook-output" class="text-xs text-muted-foreground font-mono truncate">
+                    {hookLine()}
+                  </Text>
+                </If>
               </If>
               <If when={stackedResult() !== null}>
                 <View

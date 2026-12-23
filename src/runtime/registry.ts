@@ -19,6 +19,7 @@ import type {
   EnsureScratchProjectRequest,
   EnsureScratchProjectResponse,
   EnvironmentId,
+  GitHookProgress,
   FileContent,
   FileContentSearchResult,
   FileEntry,
@@ -1905,7 +1906,7 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     request: GitStackedActionRequest,
-    onProgress?: (phase: string) => void,
+    onProgress?: (phase: string, hook?: GitHookProgress) => void,
   ): Promise<GitStackedActionResult> {
     const connection = this.requireConnection(environmentId);
     const actionId = crypto.randomUUID();
