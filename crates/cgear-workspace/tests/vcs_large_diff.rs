@@ -103,7 +103,8 @@ fn large_workspace_single_file_diffs_are_not_lost_to_global_truncation() {
 
     let all = git_diff_scoped(&repo, GitDiffScope::Unstaged, None, None, None, false)
         .expect("whole working diff");
-    let preview = git_diff_metadata(&repo, GitDiffScope::Unstaged, None, None, false).unwrap();
+    let preview =
+        git_diff_metadata(&repo, GitDiffScope::Unstaged, None, None, false, false).unwrap();
     assert!(preview.patch.is_empty() && preview.patches_deferred && !preview.truncated);
     let files = preview.files.unwrap();
     assert_eq!(files.len(), names.len());
@@ -523,7 +524,8 @@ fn deferred_metadata_handles_root_commit_renames_binary_and_nested_scopes() {
         ],
         "initial",
     );
-    let root = git_diff_metadata(&repo, GitDiffScope::Commit, Some(&base), None, false).unwrap();
+    let root =
+        git_diff_metadata(&repo, GitDiffScope::Commit, Some(&base), None, false, false).unwrap();
     assert!(
         root.files
             .unwrap()
@@ -537,7 +539,7 @@ fn deferred_metadata_handles_root_commit_renames_binary_and_nested_scopes() {
     write_file(&sub, "binary", [0, 1, 2, 3]);
     write_file(&repo, "outer", "ignored outside\n");
     git(&repo, &["add", "-A"]);
-    let staged = git_diff_metadata(&sub, GitDiffScope::Staged, None, None, false).unwrap();
+    let staged = git_diff_metadata(&sub, GitDiffScope::Staged, None, None, false, false).unwrap();
     let files = staged.files.as_ref().unwrap();
     assert_eq!(files.len(), 3);
     let renamed = files.iter().find(|f| f.path == name).unwrap();
@@ -559,19 +561,19 @@ fn deferred_metadata_handles_root_commit_renames_binary_and_nested_scopes() {
         (GitDiffScope::BranchBase, None, Some(base.as_str())),
         (GitDiffScope::Checkpoint, Some("HEAD"), Some(base.as_str())),
     ] {
-        let m = git_diff_metadata(&sub, scope, target, from, false).unwrap();
+        let m = git_diff_metadata(&sub, scope, target, from, false, false).unwrap();
         assert_eq!(m.files, staged.files);
     }
     write_file(&sub, name, "alpha  \nbeta\n");
     assert!(
-        git_diff_metadata(&sub, GitDiffScope::Working, None, None, true)
+        git_diff_metadata(&sub, GitDiffScope::Working, None, None, true, false)
             .unwrap()
             .files
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        git_diff_metadata(&sub, GitDiffScope::Working, None, None, false)
+        git_diff_metadata(&sub, GitDiffScope::Working, None, None, false, false)
             .unwrap()
             .files
             .unwrap()
@@ -608,6 +610,7 @@ fn group_returns_complete_sections_only_and_rejects_invalid_selectors() {
         previous_path: None,
     };
     let mut request = ReviewDiffGroupRequest {
+        include_file_fingerprints: false,
         scope: GitDiffScope::Staged,
         target_ref: None,
         base_ref: None,
@@ -656,14 +659,22 @@ fn grouped_branch_pages_stay_on_the_original_head_after_a_commit() {
     init_repo(&repo);
     let base = write_and_commit(&repo, &[("file", "base\n")], "base");
     let head = write_and_commit(&repo, &[("file", "page one\n")], "review");
-    let preview =
-        git_diff_metadata(&repo, GitDiffScope::BranchBase, None, Some(&base), false).unwrap();
+    let preview = git_diff_metadata(
+        &repo,
+        GitDiffScope::BranchBase,
+        None,
+        Some(&base),
+        false,
+        false,
+    )
+    .unwrap();
     assert_eq!(preview.head_ref.as_ref(), Some(&head));
     assert_eq!(preview.merge_base.as_ref(), Some(&base));
     write_and_commit(&repo, &[("file", "newer\n")], "later");
     let group = git_diff_group(
         &repo,
         &ReviewDiffGroupRequest {
+            include_file_fingerprints: false,
             scope: preview.scope,
             target_ref: preview.head_ref,
             base_ref: preview.merge_base,
@@ -677,4 +688,81 @@ fn grouped_branch_pages_stay_on_the_original_head_after_a_commit() {
     .unwrap();
     assert!(group.patches[0].patch.contains("+page one"));
     assert!(!group.patches[0].patch.contains("newer"));
+}
+
+#[test]
+fn review_fingerprints_confirm_blobs_modes_and_effective_git_attributes() {
+    use cgear_contracts::{ReviewDiffFileInput, ReviewDiffGroupRequest};
+    use cgear_workspace::vcs::git_diff_group;
+    let temp = TestDir::new("fingerprints");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    let base = write_and_commit(
+        &repo,
+        &[("old", "before\n"), ("a", "foo\n"), ("b", "foo\n")],
+        "base",
+    );
+    git(&repo, &["mv", "old", "renamed"]);
+    let head = write_and_commit(&repo, &[("a", "bar\n"), ("b", "bar\n")], "changes");
+    let list = |enabled: bool| {
+        git_diff_metadata(
+            &repo,
+            GitDiffScope::BranchBase,
+            None,
+            Some(&base),
+            false,
+            enabled,
+        )
+        .unwrap()
+        .files
+        .unwrap()
+    };
+    assert!(list(false).iter().all(|f| f.fingerprint.is_none()));
+    let first = list(true);
+    assert_eq!(first.len(), 3);
+    let request = ReviewDiffGroupRequest {
+        include_file_fingerprints: true,
+        scope: GitDiffScope::BranchBase,
+        target_ref: Some(head),
+        base_ref: Some(base.clone()),
+        ignore_whitespace: false,
+        files: first
+            .iter()
+            .map(|f| ReviewDiffFileInput {
+                path: f.path.clone(),
+                previous_path: f.previous_path.clone(),
+            })
+            .collect(),
+    };
+    let group = git_diff_group(&repo, &request).unwrap();
+    assert_eq!(group.patches.len(), 3);
+    for file in &first {
+        assert!(file.fingerprint.is_some());
+        assert_eq!(
+            group.fingerprints.get(&file.path),
+            file.fingerprint.as_ref()
+        );
+    }
+    assert_ne!(first[0].fingerprint, first[1].fingerprint);
+    write_file(&repo, ".gitattributes", "a -diff\n");
+    let binary = list(true);
+    assert!(binary[0].binary);
+    assert_ne!(binary[0].fingerprint, first[0].fingerprint);
+    assert_eq!(binary[1].fingerprint, first[1].fingerprint);
+    let changed = git_diff_group(&repo, &request).unwrap();
+    assert_eq!(
+        changed.fingerprints.get("a"),
+        binary[0].fingerprint.as_ref()
+    );
+    git(&repo, &["config", "diff.algorithm", "histogram"]);
+    assert_ne!(list(true)[1].fingerprint, binary[1].fingerprint);
+    let changed = list(true);
+    write_and_commit(&repo, &[("a", "new\n")], "move head");
+    let moved = list(true);
+    let by_path = |path: &str| moved.iter().find(|f| f.path == path).unwrap().fingerprint.clone();
+    assert_eq!(by_path("b"), changed[1].fingerprint);
+    assert_ne!(by_path("a"), changed[0].fingerprint);
+    write_file(&repo, "b", "dirty\n");
+    let dirty = git_diff_metadata(&repo, GitDiffScope::Working, None, None, false, true).unwrap();
+    assert!(dirty.files.unwrap().iter().all(|f| f.fingerprint.is_none()));
 }

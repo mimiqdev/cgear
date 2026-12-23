@@ -1791,9 +1791,11 @@ pub fn git_diff_scoped(
         base_ref,
         path,
         ignore_whitespace,
-        false,
+        ReviewMode::Patch,
     )
 }
+
+enum ReviewMode { Patch, Metadata { fingerprints: bool } }
 
 mod metadata;
 pub use metadata::git_diff_group;
@@ -1805,6 +1807,7 @@ pub fn git_diff_metadata(
     target_ref: Option<&str>,
     base_ref: Option<&str>,
     ignore_whitespace: bool,
+    include_file_fingerprints: bool,
 ) -> Result<VcsDiffSnapshot> {
     review_diff(
         root.as_ref(),
@@ -1813,7 +1816,7 @@ pub fn git_diff_metadata(
         base_ref,
         None,
         ignore_whitespace,
-        true,
+        ReviewMode::Metadata { fingerprints: include_file_fingerprints },
     )
 }
 
@@ -1824,7 +1827,7 @@ fn review_diff(
     base_ref: Option<&str>,
     path: Option<&str>,
     ignore_whitespace: bool,
-    metadata_only: bool,
+    mode: ReviewMode,
 ) -> Result<VcsDiffSnapshot> {
     let normalized_path = match path {
         Some(raw) if !raw.is_empty() => Some(normalized_slash_path(raw)?),
@@ -1840,7 +1843,8 @@ fn review_diff(
     } = resolve_comparison(root, scope, target_ref, base_ref)?;
     let pathspecs: Vec<String> = normalized_path.iter().cloned().collect();
     let args = build_review_diff_args(subcommand, ignore_whitespace, &compare_args, &pathspecs);
-    if metadata_only {
+    if let ReviewMode::Metadata { fingerprints } = mode {
+        let cacheable = fingerprints && head_ref.is_some();
         return Ok(VcsDiffSnapshot {
             merge_base,
             head_ref,
@@ -1853,7 +1857,7 @@ fn review_diff(
             patch: String::new(),
             truncated: false,
             binary: false,
-            files: Some(metadata::read(root, args)?),
+            files: Some(metadata::read(root, args, cacheable)?),
             patches_deferred: true,
         });
     }

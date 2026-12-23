@@ -1,9 +1,16 @@
 use super::{DIFF_METADATA_MAX_BYTES, command_failure_from_parts, run_git_bounded};
 use anyhow::{Context, Result, ensure};
 use cgear_contracts::{ReviewDiffChangeType as Change, ReviewDiffFileStat};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
-pub(super) fn read(root: &Path, mut args: Vec<String>) -> Result<Vec<ReviewDiffFileStat>> {
+pub(super) fn read(
+    root: &Path,
+    mut args: Vec<String>,
+    fingerprints: bool,
+) -> Result<Vec<ReviewDiffFileStat>> {
     // One Git invocation keeps the change types and numstat rows on the same
     // comparison, even for a changing index. NUL separators preserve tabs and LF.
     let subcommand = args
@@ -12,7 +19,7 @@ pub(super) fn read(root: &Path, mut args: Vec<String>) -> Result<Vec<ReviewDiffF
         .context("missing Git diff command")?;
     args.splice(
         subcommand + 1..subcommand + 1,
-        ["--relative", "--raw", "--numstat", "-z"].map(String::from),
+        ["--relative", "--raw", "--no-abbrev", "--numstat", "-z"].map(String::from),
     );
     args.push("--".into());
     let refs: Vec<_> = args.iter().map(String::as_str).collect();
@@ -28,28 +35,124 @@ pub(super) fn read(root: &Path, mut args: Vec<String>) -> Result<Vec<ReviewDiffF
             &output.stderr,
         ));
     }
-    parse(std::str::from_utf8(&output.stdout).context("Git file names must be UTF-8")?)
+    let raw = std::str::from_utf8(&output.stdout).context("Git file names must be UTF-8")?;
+    parse(root, raw, fingerprints, args.iter().any(|arg| arg == "-w"))
 }
 
-fn parse(raw: &str) -> Result<Vec<ReviewDiffFileStat>> {
-    let mut fields = raw.split_terminator('\0');
-    let mut types = HashMap::new();
+fn raw_rows<'a>(
+    fields: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> Result<HashMap<&'a str, &'a str>> {
+    let mut rows = HashMap::new();
+    while fields.peek().is_some_and(|s| s.starts_with(':')) {
+        let field = fields.next().context("missing raw row")?;
+        let kind = field
+            .split_ascii_whitespace()
+            .next_back()
+            .context("missing Git status")?;
+        let first = fields.next().context("missing raw path")?;
+        let path = if kind.starts_with(['R', 'C']) {
+            fields.next().context("missing rename target")?
+        } else {
+            first
+        };
+        rows.insert(path, field);
+    }
+    Ok(rows)
+}
+
+// Attributes come from the checkout even for fixed trees. A missing, oversized
+// or unreadable config/attribute response must prevent reuse, never block review.
+#[derive(Default)]
+struct DiffEnvironment {
+    config: String,
+    attrs: HashMap<String, Vec<(String, String)>>,
+}
+
+impl DiffEnvironment {
+    fn read(root: &Path, paths: &[&str]) -> Option<Self> {
+        let config = run_git_bounded(
+            root,
+            &["config", "-z", "--get-regexp", r"^(core|diff|filter)\."],
+            256 * 1024,
+        )
+        .ok()?;
+        if config.truncated || !config.status.success() {
+            return None;
+        }
+        let mut env = Self {
+            config: super::sha256_hex(&config.stdout),
+            ..Self::default()
+        };
+        // Limit argv size and the number of attribute reads on very large reviews.
+        let mut budget = DIFF_METADATA_MAX_BYTES;
+        for chunk in paths.chunks(512).take(32) {
+            let mut args = vec!["check-attr", "--all", "-z", "--"];
+            args.extend_from_slice(chunk);
+            let result = run_git_bounded(root, &args, budget).ok()?;
+            if !result.status.success() || result.truncated {
+                return None;
+            }
+            budget -= result.stdout.len();
+            for path in chunk {
+                env.attrs.entry((*path).to_owned()).or_default();
+            }
+            let mut fields = std::str::from_utf8(&result.stdout)
+                .ok()?
+                .split_terminator('\0');
+            while let Some(path) = fields.next() {
+                env.attrs
+                    .get_mut(path)?
+                    .push((fields.next()?.into(), fields.next()?.into()));
+            }
+        }
+        Some(env)
+    }
+
+    fn fingerprint(
+        &self,
+        raw: &str,
+        path: &str,
+        previous: Option<&str>,
+        ignore: bool,
+    ) -> Option<String> {
+        let (old, new) = blob_ids(raw)?;
+        if old.len() != new.len() || !matches!(old.len(), 40 | 64) {
+            return None;
+        }
+        let payload = serde_json::to_vec(&(
+            raw,
+            path,
+            previous,
+            ignore,
+            &self.config,
+            self.attrs.get(path)?,
+            self.attrs.get(previous.unwrap_or(path))?,
+        ))
+        .ok()?;
+        Some(super::sha256_hex(&payload))
+    }
+}
+
+fn blob_ids(raw: &str) -> Option<(&str, &str)> {
+    let mut fields = raw.trim_start_matches(':').split_ascii_whitespace();
+    let old_mode = fields.next()?;
+    let new_mode = fields.next()?;
+    if old_mode == "160000" || new_mode == "160000" {
+        return None;
+    }
+    Some((fields.next()?, fields.next()?))
+}
+
+fn parse(
+    root: &Path,
+    raw: &str,
+    fingerprints: bool,
+    ignore: bool,
+) -> Result<Vec<ReviewDiffFileStat>> {
+    let mut fields = raw.split_terminator('\0').peekable();
+    let types = raw_rows(&mut fields)?;
     let mut files = Vec::new();
     while let Some(field) = fields.next() {
-        if field.starts_with(':') {
-            let kind = field
-                .split_ascii_whitespace()
-                .next_back()
-                .context("missing Git status")?;
-            let first = fields.next().context("missing raw path")?;
-            let path = if kind.starts_with(['R', 'C']) {
-                fields.next().context("missing rename target")?
-            } else {
-                first
-            };
-            types.insert(path, kind);
-            continue;
-        }
         let mut stat = field.splitn(3, '\t');
         let added = stat.next().context("missing additions")?;
         let deleted = stat.next().context("missing deletions")?;
@@ -59,7 +162,10 @@ fn parse(raw: &str) -> Result<Vec<ReviewDiffFileStat>> {
             previous_path = Some(fields.next().context("missing original path")?.to_owned());
             path = fields.next().context("missing updated path")?;
         }
-        let change_type = match types.get(path).copied() {
+        let change_type = match types
+            .get(path)
+            .and_then(|s| s.split_ascii_whitespace().next_back())
+        {
             Some("A") => Change::New,
             Some("D") => Change::Deleted,
             Some("R100") => Change::RenamePure,
@@ -68,6 +174,7 @@ fn parse(raw: &str) -> Result<Vec<ReviewDiffFileStat>> {
         };
         let binary = added == "-" && deleted == "-";
         files.push(ReviewDiffFileStat {
+            fingerprint: None,
             path: path.to_owned(),
             previous_path,
             change_type,
@@ -75,6 +182,21 @@ fn parse(raw: &str) -> Result<Vec<ReviewDiffFileStat>> {
             additions: if binary { 0 } else { added.parse()? },
             deletions: if binary { 0 } else { deleted.parse()? },
         });
+    }
+    if fingerprints && !files.is_empty() {
+        let paths: Vec<_> = files
+            .iter()
+            .flat_map(|f| [Some(f.path.as_str()), f.previous_path.as_deref()])
+            .flatten()
+            .take(16384)
+            .collect();
+        if let Some(env) = DiffEnvironment::read(root, &paths) {
+            for file in &mut files {
+                file.fingerprint = types.get(file.path.as_str()).and_then(|raw| {
+                    env.fingerprint(raw, &file.path, file.previous_path.as_deref(), ignore)
+                });
+            }
+        }
     }
     Ok(files)
 }
@@ -135,8 +257,26 @@ pub fn git_diff_group(root: &Path, request: &ReviewDiffGroupRequest) -> Result<R
         .position(|a| a == "show" || a == "diff")
         .unwrap();
     args.insert(cmd + 1, "--relative".into());
+    let attr_paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    let before = if request.include_file_fingerprints && comparison.head_ref.is_some() {
+        DiffEnvironment::read(root, &attr_paths)
+    } else {
+        None
+    };
+    if before.is_some() {
+        args.splice(
+            cmd + 1..cmd + 1,
+            ["--raw", "--no-abbrev", "--full-index", "-z", "--patch"].map(String::from),
+        );
+    }
     let refs: Vec<_> = args.iter().map(String::as_str).collect();
-    let output = run_git_bounded(root, &refs, 120_000)?;
+    const LIMIT: usize = 120_000;
+    let overhead = if before.is_some() {
+        paths.iter().map(|p| p.len() + 256).sum()
+    } else {
+        0
+    };
+    let output = run_git_bounded(root, &refs, LIMIT + overhead)?;
     if !output.truncated && !output.status.success() {
         return Err(command_failure_from_parts(
             &refs,
@@ -144,12 +284,31 @@ pub fn git_diff_group(root: &Path, request: &ReviewDiffGroupRequest) -> Result<R
             &output.stderr,
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let mut rows = HashMap::new();
+    let mut fingerprints = BTreeMap::new();
+    let mut body = output.stdout.as_slice();
+    let after = if before.is_some() && !body.is_empty() {
+        let Some(end) = body.windows(2).position(|b| b == b"\0\0") else {
+            return Ok(ReviewDiffGroup {
+                patches: Vec::new(),
+                fingerprints,
+                truncated: true,
+            });
+        };
+        let raw = std::str::from_utf8(&body[..end])?;
+        rows = raw_rows(&mut raw.split_terminator('\0').peekable())?;
+        body = &body[end + 2..];
+        DiffEnvironment::read(root, &attr_paths)
+    } else {
+        None
+    };
+    let truncated = output.truncated || body.len() > LIMIT;
+    let text = String::from_utf8_lossy(&body[..body.len().min(LIMIT)]);
     let mut offsets = text
         .match_indices("diff --git ")
         .filter_map(|(i, _)| (i == 0 || text.as_bytes()[i - 1] == b'\n').then_some(i))
         .collect::<Vec<_>>();
-    if !output.truncated {
+    if !truncated {
         offsets.push(text.len());
     }
     let mut patches = Vec::new();
@@ -158,6 +317,33 @@ pub fn git_diff_group(root: &Path, request: &ReviewDiffGroupRequest) -> Result<R
         let Some(path) = section.lines().next().and_then(|line| wanted.remove(line)) else {
             continue;
         };
+        if let (Some(before), Some(after), Some(&raw)) = (&before, &after, rows.get(path.as_str()))
+            && let Some((old, new)) = blob_ids(raw)
+            && (old == new
+                || section
+                    .lines()
+                    .take_while(|line| !line.starts_with("@@"))
+                    .any(|line| {
+                        line.strip_prefix("index ")
+                            .and_then(|s| s.split_whitespace().next())
+                            .and_then(|s| s.split_once(".."))
+                            == Some((old, new))
+                    }))
+        {
+            let prev = request
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .and_then(|f| f.previous_path.as_deref());
+            if let Some(fp) = before.fingerprint(raw, &path, prev, request.ignore_whitespace)
+                && after
+                    .fingerprint(raw, &path, prev, request.ignore_whitespace)
+                    .as_ref()
+                    == Some(&fp)
+            {
+                fingerprints.insert(path.clone(), fp);
+            }
+        }
         patches.push(GitFilePatch {
             path,
             staged: request.scope == GitDiffScope::Staged,
@@ -168,6 +354,7 @@ pub fn git_diff_group(root: &Path, request: &ReviewDiffGroupRequest) -> Result<R
     }
     Ok(ReviewDiffGroup {
         patches,
-        truncated: output.truncated,
+        fingerprints,
+        truncated,
     })
 }

@@ -455,6 +455,8 @@ pub struct ReviewDiffFileInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewDiffGroupRequest {
+    #[serde(default)]
+    pub include_file_fingerprints: bool,
     pub scope: GitDiffScope,
     pub target_ref: Option<String>,
     pub base_ref: Option<String>,
@@ -465,6 +467,8 @@ pub struct ReviewDiffGroupRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewDiffGroup {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fingerprints: std::collections::BTreeMap<String, String>,
     /// Only complete, unambiguously matched sections. Retry omitted files individually.
     pub patches: Vec<GitFilePatch>,
     pub truncated: bool,
@@ -473,6 +477,8 @@ pub struct ReviewDiffGroup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewDiffFileStat {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
     pub path: String,
     pub previous_path: Option<String>,
     pub change_type: ReviewDiffChangeType,

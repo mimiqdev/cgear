@@ -278,6 +278,8 @@ pub struct DiffQuery {
     #[serde(default)]
     pub metadata_only: bool,
     #[serde(default)]
+    pub include_file_fingerprints: bool,
+    #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub staged: Option<bool>,
@@ -489,6 +491,7 @@ pub(crate) async fn get_vcs_diff(
         if query.metadata_only {
             return vcs::git_diff_metadata(
                 root, scope, target_ref.as_deref(), base_ref.as_deref(), ignore_whitespace,
+                query.include_file_fingerprints,
             );
         }
         vcs::git_diff_scoped(

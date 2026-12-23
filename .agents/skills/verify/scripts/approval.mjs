@@ -348,9 +348,28 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await client.getByTestId("vcs-review-window").filter({hasText:"Files 1–32 of 33"}).waitFor({timeout:6000});
       await client.getByTestId("vcs-review-next").click();
       await client.getByText("+review-32.txt added", {exact:true}).first().waitFor({timeout:5000});
-      client.off("request", trackReview);
+
       record("review-file-window", reviewRequests.includes("true") && reviewRequests.includes(32) &&
         reviewRequests.at(-1) === 1 && !reviewRequests.includes(null), JSON.stringify(reviewRequests));
+      const beforeBack = reviewRequests.length;
+      await client.getByTestId("vcs-review-prev").click();
+      await client.getByText("+review-00.txt added", {exact:true}).first().waitFor({timeout:5000});
+      const reused = reviewRequests.length === beforeBack;
+      const attrs = path.join(projectDir, ".git", "info", "attributes");
+      const savedAttrs = fs.existsSync(attrs) ? fs.readFileSync(attrs) : null;
+      try {
+        fs.appendFileSync(attrs, "\nreview-00.txt -diff\n");
+        const changed = client.waitForRequest(req => req.method() === "POST" &&
+          req.url().endsWith("/threads/" + threadId + "/vcs/diff"), { timeout: 6000 });
+        await client.getByTestId("vcs-refresh").click();
+        const requested = (await changed).postDataJSON().files;
+        record("review-cache", reused && requested.length === 1 && requested[0].path === "review-00.txt",
+          "back reuses 32 patches, changed attribute rereads " + JSON.stringify(requested));
+      } finally {
+        client.off("request", trackReview);
+        if (savedAttrs === null) fs.unlinkSync(attrs);
+        else fs.writeFileSync(attrs, savedAttrs);
+      }
       await chooseReviewScope("Working Tree");
       git("switch", "external-change");
       git("branch", "-D", "verify-review-groups");

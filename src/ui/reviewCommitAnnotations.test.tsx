@@ -329,7 +329,7 @@ function makeNetwork() {
   for (const tid of ["t-review", "t-other"]) {
     const prefix = BASE + "/api/threads/" + tid + "/vcs/diff";
     for (const [sha, patch] of [[SHA_A, COMMIT_A_PATCH], [SHA_B, COMMIT_B_PATCH], [SHA_K, KEYBOARD_REVIEW_PATCH]] as const) {
-      routes[`GET ${prefix}?metadataOnly=true&scope=commit&targetRef=${sha}&ignoreWhitespace=false`] = () => ({
+      routes[`GET ${prefix}?metadataOnly=true&includeFileFingerprints=true&scope=commit&targetRef=${sha}&ignoreWhitespace=false`] = () => ({
         status: 200,
         body: diffBody("commit", "", {
           targetRef: sha, patchesDeferred: true,
@@ -341,7 +341,7 @@ function makeNetwork() {
     }
     for (const base of ["main", "release"]) {
       for (const ignore of [true, false]) {
-        routes[`GET ${prefix}?metadataOnly=true&scope=branch_base${base === "main" ? "" : "&baseRef=release"}&ignoreWhitespace=${ignore}`] = () => ({
+        routes[`GET ${prefix}?metadataOnly=true&includeFileFingerprints=true&scope=branch_base${base === "main" ? "" : "&baseRef=release"}&ignoreWhitespace=${ignore}`] = () => ({
           status: 200,
           body: diffBody("branch_base", "", {
             baseRef: base, ignoreWhitespace: ignore, patchesDeferred: true,
@@ -1417,7 +1417,7 @@ test("deferred commit review pages at 32 files, retries an omitted file alone, a
     path: `file-${i}.txt`, previousPath: null, additions: 1, deletions: 0, changeType: "new", binary: false,
   }));
   const counts: number[] = [];
-  routes[`GET ${url}?metadataOnly=true&scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`] = () => ({
+  routes[`GET ${url}?metadataOnly=true&includeFileFingerprints=true&scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`] = () => ({
     status: 200, body: { scope: "commit", targetRef: SHA_A, ignoreWhitespace: false, patchesDeferred: true, files, patch: "", binary: false, staged: false, truncated: false },
   });
   const section = (path: string) => ({

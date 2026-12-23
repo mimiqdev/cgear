@@ -21,7 +21,7 @@ import type {
   VcsStatusSnapshot,
 } from "../contracts";
 import { RpcHttpError, type ClientRegistry } from "../runtime";
-import { readReviewWindow, type ReviewFileWindow } from "./reviewFileWindow";
+import { readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   canStartBackgroundChangesRefresh,
@@ -764,6 +764,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const checkpointRepositoryKey = signal<string | null>(null);
 
   const selectedKey = signal<string | null>(null);
+  const patchCache = new ReviewPatchCache();
   const reviewWindow = signal<ReviewFileWindow | null>(null);
   const diff = signal<GitFilePatch | VcsDiffSnapshot | null>(null);
   const diffLoadedKey = signal<string | null>(null);
@@ -1639,6 +1640,7 @@ export function ChangesTab(props: ChangesTabProps) {
         {
           scope,
           metadataOnly: deferred,
+          includeFileFingerprints: deferred,
           ...(options?.targetRef !== undefined ? { targetRef: options.targetRef } : {}),
           ...(options?.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
           ignoreWhitespace: ignoreWhitespace(),
@@ -1659,7 +1661,7 @@ export function ChangesTab(props: ChangesTabProps) {
         const metadata = patch;
         const priorPath = prior?.key === requestKey ? prior.metadata.files?.[prior.start]?.path : undefined;
         const start = page?.start ?? (priorPath ? Math.max(0, metadata.files?.findIndex(f => f.path === priorPath) ?? 0) : 0);
-        const result = await readReviewWindow(props.registry, env, tid, metadata, start, controller.signal);
+        const result = await readReviewWindow(props.registry, env, tid, metadata, start, controller.signal, patchCache);
         if (mine !== diffGeneration || controller.signal.aborted || !mounted ||
             environmentId() !== env || threadId() !== tid || expectedDiffKey() !== requestKey) return;
         patch = result.snapshot;
@@ -2444,6 +2446,7 @@ export function ChangesTab(props: ChangesTabProps) {
     checkpointTurnDiff.set(null);
     checkpointRepositoryKey.set(null);
     filesOpen.set(true);
+    patchCache.clear();
     selectedKey.set(null);
     reviewWindow.set(null);
     diff.set(null);

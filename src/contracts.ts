@@ -331,6 +331,7 @@ export interface ReviewDiffFileInput {
 }
 
 export interface ReviewDiffGroupRequest {
+  includeFileFingerprints?: boolean;
   scope: GitDiffScope;
   targetRef?: string;
   baseRef?: string;
@@ -339,11 +340,13 @@ export interface ReviewDiffGroupRequest {
 }
 
 export interface ReviewDiffGroup {
+  fingerprints?: Record<string, string>;
   patches: GitFilePatch[];
   truncated: boolean;
 }
 
 export interface ReviewDiffFileStat extends ReviewDiffFileInput {
+  fingerprint?: string;
   changeType: "change" | "rename-pure" | "rename-changed" | "new" | "deleted";
   additions: number;
   deletions: number;

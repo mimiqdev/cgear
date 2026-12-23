@@ -776,6 +776,7 @@ export async function fetchThreadPullRequest(
 
 export interface VcsDiffOptions {
   metadataOnly?: boolean;
+  includeFileFingerprints?: boolean;
   scope?: GitDiffScope;
   targetRef?: string;
   baseRef?: string;
@@ -870,6 +871,7 @@ export async function fetchVcsDiff(
     ["path", path !== "" || options?.scope === undefined ? path : undefined],
     ["staged", options?.scope === undefined ? (staged ? "true" : "false") : undefined],
     ["metadataOnly", options?.metadataOnly ? "true" : undefined],
+    ["includeFileFingerprints", options?.includeFileFingerprints ? "true" : undefined],
     ["scope", options?.scope],
     ["targetRef", options?.targetRef],
     ["baseRef", options?.baseRef],
