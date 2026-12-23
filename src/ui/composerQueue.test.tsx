@@ -1,5 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
+import { queuedEditsStorageKey } from "./composerQueue";
+
 const envDescriptor = {
   environmentId: "env-a32",
   name: "A32 Host",
@@ -383,5 +385,215 @@ test("background queued edit failure and success isolate across thread switches"
     expect(app.shows("id:composer-queue-error")).toBe(false);
   } finally {
     app.dispose();
+  }
+});
+
+test("mixed automatic and manual queue isolates automatic deliveries from editing, undo, history, recovery and shortcut promotion", async () => {
+  const dispatches: Array<Record<string, unknown>> = [];
+  const app = await open("./composerQueue.fixture.tsx", {
+    platform: "linux",
+    width: 1100,
+    height: 760,
+    network: makeNetwork({
+      onDispatch: (body) => {
+        dispatches.push(body);
+        return {
+          status: 200,
+          body: {
+            commandId: String(body.commandId ?? "cmd-mixed"),
+            status: "accepted",
+            seq: 20 + dispatches.length,
+          },
+        };
+      },
+    }),
+  });
+
+  try {
+    await app.waitFor("id:a32-init-mixed");
+    await app.press("id:a32-init-mixed");
+    await app.waitFor("id:queued-edit-q-1");
+
+    // Only the two user runs appear in the manual queue; automatic runs have no controls.
+    expect(app.shows("id:queued-edit-q-2")).toBe(true);
+    expect(app.texts().some((t) => t.includes("Queued (2)"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("Queued (4)"))).toBe(false);
+    expect(app.texts().some((t) => t.includes("Automatic delivery"))).toBe(false);
+    for (const automaticId of ["a-1", "a-2"]) {
+      expect(app.shows(`id:queued-edit-${automaticId}`)).toBe(false);
+      expect(app.shows(`id:queued-up-${automaticId}`)).toBe(false);
+      expect(app.shows(`id:queued-down-${automaticId}`)).toBe(false);
+      expect(app.shows(`id:queued-steer-${automaticId}`)).toBe(false);
+      expect(app.shows(`id:queued-start-${automaticId}`)).toBe(false);
+      expect(app.shows(`id:composer-cancel-queued-${automaticId}`)).toBe(false);
+    }
+
+    // Reorder keeps the full run-id list contract with automatic slots fixed.
+    await app.press("id:queued-down-q-1");
+    await app.waitUntil(() => dispatches.some((d) => d.type === "runReorderQueued"));
+    const reorder = dispatches.find((d) => d.type === "runReorderQueued")!;
+    expect(reorder.runIds).toEqual(["a-1", "q-2", "a-2", "q-1"]);
+
+    // Shortcut promotion picks the first manual run, not the leading automatic delivery.
+    await app.type("id:composer-input", "Follow-up");
+    await app.keyboard.press("mod+shift+enter");
+    await app.waitUntil(() => dispatches.some((d) => d.type === "runPromoteQueuedToSteer"));
+    const promote = dispatches.find((d) => d.type === "runPromoteQueuedToSteer")!;
+    expect(promote.runId).toBe("q-1");
+    expect(dispatches.some((d) => d.type === "runEditQueued")).toBe(false);
+
+    // Automatic queue text never becomes composer prompt history.
+    await app.clear("id:composer-input");
+    await app.keyboard.press("ArrowUp");
+    await app.wait(30);
+    expect(app.value("id:composer-input")).toBe("");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("automatic-only queue never renders a fake manual queue, blocks promotion, and preserves held resume", async () => {
+  const dispatches: Array<Record<string, unknown>> = [];
+  const app = await open("./composerQueue.fixture.tsx", {
+    platform: "linux",
+    width: 1100,
+    height: 760,
+    network: makeNetwork({
+      onDispatch: (body) => {
+        dispatches.push(body);
+        return {
+          status: 200,
+          body: {
+            commandId: String(body.commandId ?? "cmd-auto"),
+            status: "accepted",
+            seq: 30 + dispatches.length,
+          },
+        };
+      },
+    }),
+  });
+
+  try {
+    await app.waitFor("id:a32-init-auto-only");
+    await app.press("id:a32-init-auto-only");
+    await app.waitFor("id:composer-send-hint");
+    expect(app.shows("id:composer-queued-strip")).toBe(false);
+    expect(app.texts().some((t) => t.includes("Queued ("))).toBe(false);
+    expect(app.texts().some((t) => t.includes("Automatic delivery"))).toBe(false);
+    expect(app.texts().some((t) => t.includes("promotes next queued"))).toBe(false);
+
+    await app.type("id:composer-input", "Follow-up");
+    await app.keyboard.press("mod+shift+enter");
+    await app.wait(40);
+    expect(dispatches.some((d) => d.type === "runPromoteQueuedToSteer")).toBe(false);
+    expect(dispatches.some((d) => d.type === "runStartQueued")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+
+  const heldDispatches: Array<Record<string, unknown>> = [];
+  const held = await open("./composerQueue.fixture.tsx", {
+    platform: "linux",
+    width: 1100,
+    height: 760,
+    network: makeNetwork({
+      onDispatch: (body) => {
+        heldDispatches.push(body);
+        return {
+          status: 200,
+          body: {
+            commandId: String(body.commandId ?? "cmd-held"),
+            status: "accepted",
+            seq: 40 + heldDispatches.length,
+          },
+        };
+      },
+    }),
+  });
+
+  try {
+    await held.waitFor("id:a32-init-auto-only-held");
+    await held.press("id:a32-init-auto-only-held");
+    await held.waitFor("id:composer-queue-paused-banner");
+    expect(held.shows("id:composer-queued-strip")).toBe(true);
+    expect(held.texts().some((t) => t.includes("Queued ("))).toBe(false);
+    expect(held.texts().some((t) => t.includes("Automatic delivery"))).toBe(false);
+    expect(held.shows("id:queued-edit-a-1")).toBe(false);
+
+    await held.press("id:queued-resume-all");
+    await held.waitUntil(() => heldDispatches.some((d) => d.type === "queueResume"));
+    expect(heldDispatches.find((d) => d.type === "queueResume")?.type).toBe("queueResume");
+  } finally {
+    held.dispose();
+  }
+});
+
+test("persisted edit drafts for automatic runs are discarded without history or recovery while manual drafts remain", async () => {
+  const initial = await open("./composerQueue.fixture.tsx", {
+    platform: "linux",
+    width: 1100,
+    height: 760,
+    network: makeNetwork({}),
+  });
+
+  let savedStorage: Record<string, string>;
+  try {
+    await initial.waitFor("id:a32-init-mixed");
+    await initial.press("id:a32-init-mixed");
+    await initial.waitFor("id:queued-edit-q-1");
+    savedStorage = { ...(await initial.storage()) };
+  } finally {
+    initial.dispose();
+  }
+
+  const storageKey = queuedEditsStorageKey(JSON.stringify(["env-a32", "t-q-1"]));
+  savedStorage[storageKey] = JSON.stringify({
+    "a-1": {
+      runId: "a-1",
+      originalText: "Automatic delivery one",
+      text: "Tampered automatic edit",
+      updatedAt: "2026-12-23T00:00:00Z",
+    },
+    "q-1": {
+      runId: "q-1",
+      originalText: "Original queued message",
+      text: "Edited user message",
+      updatedAt: "2026-12-23T00:00:00Z",
+    },
+  });
+
+  const reloaded = await open("./composerQueue.fixture.tsx", {
+    platform: "linux",
+    width: 1100,
+    height: 760,
+    storage: savedStorage,
+    network: makeNetwork({}),
+  });
+
+  try {
+    await reloaded.waitFor("id:a32-init-mixed-keep-storage");
+    await reloaded.press("id:a32-init-mixed-keep-storage");
+    await reloaded.waitFor("id:queued-saved-draft-q-1");
+    expect(reloaded.shows("id:queued-saved-draft-a-1")).toBe(false);
+    expect(reloaded.texts().some((t) => t.includes("Tampered automatic edit"))).toBe(false);
+    expect(reloaded.value("id:composer-input")).toBe("");
+    expect(reloaded.shows("id:queued-recovery-notice")).toBe(false);
+
+    await reloaded.wait(50);
+    const persisted = JSON.parse((await reloaded.storage())[storageKey] ?? "{}") as Record<
+      string,
+      { text?: string }
+    >;
+    expect(persisted["a-1"]).toBeUndefined();
+    expect(persisted["q-1"]?.text).toBe("Edited user message");
+
+    // Automatic text is not composer prompt history either.
+    await reloaded.type("id:composer-input", "x");
+    await reloaded.clear("id:composer-input");
+    await reloaded.keyboard.press("ArrowUp");
+    await reloaded.wait(30);
+    expect(reloaded.value("id:composer-input")).toBe("");
+  } finally {
+    reloaded.dispose();
   }
 });

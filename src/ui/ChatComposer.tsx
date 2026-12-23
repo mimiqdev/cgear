@@ -60,9 +60,12 @@ import {
   computeVisibleQueuedRows,
   getPromptLengthValidation,
   getQueuedContextState,
+  getUserQueuedEntries,
   hydrateQueuedEditDrafts,
+  isAutomaticQueuedRun,
   persistQueuedEditDrafts,
   queuedEditChanged,
+  reorderQueuedRunIdsForMove,
   resolveComposerSendHint,
   resolveQueuedEditDeparture,
 } from "./composerQueue";
@@ -497,6 +500,10 @@ export function ChatComposer(props: ChatComposerProps) {
     }
     return threads().find((thread) => thread.id === threadId) ?? null;
   });
+  const isAutomaticRunId = (runId: string): boolean => {
+    const run = untracked(() => detail())?.runs.find((candidate) => candidate.id === runId);
+    return run !== undefined && isAutomaticQueuedRun(run);
+  };
   const environments = computed(() => props.registry.environments());
   const savedEnvironment = computed(() =>
     environmentById(environments(), props.registry.activeEnvironmentId()),
@@ -919,7 +926,7 @@ export function ChatComposer(props: ChatComposerProps) {
     );
   });
   const queueHeld = computed(() => activeThread()?.queueHeld === true);
-  const queuedEntries = computed(() => {
+  const allQueuedEntries = computed(() => {
     const currentDetail = detail();
     if (currentDetail === null) return [];
     const activeRunId = activeThread()?.activeRunId ?? null;
@@ -953,6 +960,7 @@ export function ChatComposer(props: ChatComposerProps) {
         return { run, rawText, preview, attachments };
       });
   });
+  const queuedEntries = computed(() => getUserQueuedEntries(allQueuedEntries()));
 
   const queuedVisible = computed(() =>
     computeVisibleQueuedRows(queuedEntries(), {
@@ -1019,6 +1027,9 @@ export function ChatComposer(props: ChatComposerProps) {
     if (key === null || currentDetail === null) return;
     const entries = queuedEntries();
     const queuedIds = new Set(entries.map((entry) => entry.run.id));
+    const automaticRunIds = new Set(
+      currentDetail.runs.filter(isAutomaticQueuedRun).map((run) => run.id),
+    );
 
     // Drop stale undo offers once their queued run starts or is cancelled.
     const undo = untracked(() => queueUndoOffer());
@@ -1032,16 +1043,20 @@ export function ChatComposer(props: ChatComposerProps) {
       const originalText = untracked(() => editingQueuedOriginalText());
       const editedText = untracked(() => editingQueuedText());
       const composerDraft = untracked(() => draft());
-      const outcome = resolveQueuedEditDeparture({
-        originalText,
-        editedText,
-        composerDraft,
-      });
+      const automatic = automaticRunIds.has(editingId);
+      const outcome = automatic
+        ? null
+        : resolveQueuedEditDeparture({
+            originalText,
+            editedText,
+            composerDraft,
+          });
       syncSavedQueuedEditDraft(key, editingId, null);
       editingQueuedRunId.set(null);
       editingQueuedOriginalText.set("");
       editingQueuedText.set("");
       queuedEditIme.reset();
+      if (outcome === null) return;
       if (outcome === "moved-to-composer") {
         changeDraft(editedText);
         setQueueRecoveryNotice(key, {
@@ -1070,6 +1085,13 @@ export function ChatComposer(props: ChatComposerProps) {
     const saved = untracked(() => queueSavedEditDrafts());
     for (const [runId, savedDraft] of Object.entries(saved)) {
       if (queuedIds.has(runId) || runId === editingId) continue;
+      if (automaticRunIds.has(runId)) {
+        syncSavedQueuedEditDraft(key, runId, null);
+        if (untracked(() => queueRecoveryNotice())?.runId === runId) {
+          setQueueRecoveryNotice(key, null);
+        }
+        continue;
+      }
       const composerDraft = untracked(() => draft());
       const outcome = resolveQueuedEditDeparture({
         originalText: savedDraft.originalText,
@@ -2789,7 +2811,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const cancelQueuedRun = async (runId: string) => {
-    if (busyQueuedRunId() !== null) return;
+    if (busyQueuedRunId() !== null || isAutomaticRunId(runId)) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
@@ -2845,7 +2867,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const startQueuedNow = async (runId: string) => {
-    if (busyQueuedRunId() !== null) return;
+    if (busyQueuedRunId() !== null || isAutomaticRunId(runId)) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
@@ -2882,7 +2904,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const steerQueuedNow = async (runId: string) => {
-    if (busyQueuedRunId() !== null) return;
+    if (busyQueuedRunId() !== null || isAutomaticRunId(runId)) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
@@ -2920,6 +2942,12 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const startEditQueuedRun = (runId: string, rawText: string) => {
     if (busyQueuedRunId() !== null) return;
+    if (
+      isAutomaticRunId(runId) ||
+      !untracked(() => queuedEntries()).some((entry) => entry.run.id === runId)
+    ) {
+      return;
+    }
     const originKey = currentComposerKey();
     if (originKey === null) return;
     setQueueError(originKey, null);
@@ -2943,6 +2971,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const updateEditingQueuedText = (runId: string, value: string) => {
+    if (isAutomaticRunId(runId)) return;
     editingQueuedText.set(value);
     const originKey = currentComposerKey();
     if (originKey === null) return;
@@ -3003,7 +3032,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const saveEditQueuedRun = async (runId: string) => {
-    if (busyQueuedRunId() !== null) return;
+    if (busyQueuedRunId() !== null || isAutomaticRunId(runId)) return;
     if (queuedEditIme.isComposing()) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
@@ -3110,6 +3139,11 @@ export function ChatComposer(props: ChatComposerProps) {
     const offer = untracked(() => queueUndoOffer());
     if (offer === null) return;
 
+    if (isAutomaticRunId(offer.runId)) {
+      setQueueUndoOffer(originKey, null);
+      return;
+    }
+
     if (!untracked(() => queuedEntries()).some((entry) => entry.run.id === offer.runId)) {
       setQueueUndoOffer(originKey, null);
       setQueueRecoveryNotice(originKey, {
@@ -3153,15 +3187,12 @@ export function ChatComposer(props: ChatComposerProps) {
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
     const originKey = composerContextKey(environmentId, thread.id);
-    const ids = queuedEntries().map((entry) => entry.run.id);
-    const fromIndex = ids.indexOf(runId);
-    if (fromIndex === -1) return;
-    const toIndex = fromIndex + delta;
-    if (toIndex < 0 || toIndex >= ids.length) return;
-    const nextIds = ids.slice();
-    const moved = nextIds[fromIndex]!;
-    nextIds[fromIndex] = nextIds[toIndex]!;
-    nextIds[toIndex] = moved;
+    const nextIds = reorderQueuedRunIdsForMove(
+      untracked(() => allQueuedEntries()),
+      runId,
+      delta,
+    );
+    if (nextIds === null) return;
     setQueueError(originKey, null);
     setQueueBusy(originKey, runId);
     try {
@@ -3184,7 +3215,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const promoteHeadQueuedFromKeyboard = () => {
     const head = untracked(() => headQueuedEntry());
-    if (head === null || busyQueuedRunId() !== null) return;
+    if (head === null || busyQueuedRunId() !== null || isAutomaticQueuedRun(head.run)) return;
     if (untracked(() => activeRunningRunId()) === null) {
       void startQueuedNow(head.run.id);
     } else if (
@@ -3522,6 +3553,7 @@ export function ChatComposer(props: ChatComposerProps) {
         <If
           when={
             queuedEntries().length > 0 ||
+            (queueHeld() && allQueuedEntries().length > 0) ||
             queueUndoOffer() !== null ||
             queueRecoveryNotice() !== null ||
             queueError() !== null

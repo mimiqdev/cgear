@@ -2749,6 +2749,7 @@ async fn execute_effect(
                     .map(|t| t.child_thread_id.clone())
                     .or_else(|| Some(req.thread_id.clone()));
                 let notification = Some(cgear_contracts::DelegatedNotification::DelegatedQuestion {
+                    title: task.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
                     task_id: task_id.clone(),
                     request_id: request_id.clone(),
                     request_kind: req.kind,

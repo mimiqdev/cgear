@@ -32,6 +32,11 @@ import {
   estimateTimelineVisibleRange,
   resolveTimelineMinimapCurrentIndex,
 } from "./timelineMinimap";
+import {
+  deriveDelegationNotification,
+  isSubagentReturnMessage,
+  type TimelineDelegationNotification,
+} from "./timelineNotifications";
 import { TimelineMinimap } from "./TimelineMinimap";
 import { isSafeMarkdownLinkUrl, type HtmlPreviewRequest } from "./markdownExtensions";
 import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
@@ -64,6 +69,7 @@ export interface TimelineProps {
   onQuoteCitation?: (citation: AssistantCitation) => void;
   requestedItemId?: TurnItemId | null;
   onClearRequestedItem?: () => void;
+  onOpenThread?: (threadId: ThreadId) => void;
   citationEditorOpen?: boolean;
   requestedCitation?: AssistantCitationJumpRequest | null;
   onClearRequestedCitation?: () => void;
@@ -102,6 +108,12 @@ type TimelineSegment =
       groupedWithPrevious: boolean;
       groupedWithNext: boolean;
       isLatestAssistant: boolean;
+      spacingClass: string;
+    }
+  | {
+      kind: "delegation_notifications";
+      key: string;
+      notifications: readonly TimelineDelegationNotification[];
       spacingClass: string;
     };
 
@@ -496,6 +508,7 @@ export function Timeline(props: TimelineProps) {
   const selectionQuote = signal<SelectionQuoteState | null>(null);
   const citationNotice = signal<{ tone: "warning" | "info"; message: string } | null>(null);
   const expandedWorkGroups = signal<Record<string, boolean>>({});
+  const expandedDelegationNotifications = signal<Record<TurnItemId, boolean>>({});
   const highlightedItemId = signal<TurnItemId | null>(null);
   const minimapVisibleStart = signal<number | null>(null);
   const minimapVisibleEnd = signal<number | null>(null);
@@ -689,6 +702,7 @@ export function Timeline(props: TimelineProps) {
 
     const raw: Array<
       | { kind: "work_group"; items: WorkLogItem[] }
+      | { kind: "delegation_notifications"; notifications: TimelineDelegationNotification[] }
       | { kind: "item"; item: NonWorkLogItem }
     > = [];
 
@@ -700,9 +714,19 @@ export function Timeline(props: TimelineProps) {
         } else {
           raw.push({ kind: "work_group", items: [item] });
         }
-      } else {
-        raw.push({ kind: "item", item });
+        continue;
       }
+      const notification = deriveDelegationNotification(item);
+      if (notification !== null) {
+        const prev = raw[raw.length - 1];
+        if (prev !== undefined && prev.kind === "delegation_notifications") {
+          prev.notifications.push(notification);
+        } else {
+          raw.push({ kind: "delegation_notifications", notifications: [notification] });
+        }
+        continue;
+      }
+      raw.push({ kind: "item", item });
     }
 
     return raw.map((entry, index): TimelineSegment => {
@@ -735,11 +759,35 @@ export function Timeline(props: TimelineProps) {
         };
       }
 
-      const isUser = entry.item.type === "user_message";
+      if (entry.kind === "delegation_notifications") {
+        const first = entry.notifications[0]!;
+        const spacingClass = isLast
+          ? "mb-0"
+          : next?.kind === "item" && next.item.type === "assistant_message"
+            ? "mb-2"
+            : "mb-4";
+        return {
+          kind: "delegation_notifications",
+          key: `dg:${first.id}`,
+          notifications: entry.notifications,
+          spacingClass,
+        };
+      }
+
+      const isUser =
+        entry.item.type === "user_message" && !isSubagentReturnMessage(entry.item);
       const groupedWithPrevious =
-        isUser && prev !== undefined && prev.kind === "item" && prev.item.type === "user_message";
+        isUser &&
+        prev !== undefined &&
+        prev.kind === "item" &&
+        prev.item.type === "user_message" &&
+        !isSubagentReturnMessage(prev.item);
       const groupedWithNext =
-        isUser && next !== undefined && next.kind === "item" && next.item.type === "user_message";
+        isUser &&
+        next !== undefined &&
+        next.kind === "item" &&
+        next.item.type === "user_message" &&
+        !isSubagentReturnMessage(next.item);
       const spacingClass = isLast ? "mb-0" : groupedWithNext ? "mb-1" : "mb-4";
 
       return {
@@ -768,10 +816,34 @@ export function Timeline(props: TimelineProps) {
     }));
   };
 
+  const toggleDelegationNotification = (itemId: TurnItemId) => {
+    expandedDelegationNotifications.update((prev) => ({
+      ...prev,
+      [itemId]: prev[itemId] !== true,
+    }));
+  };
+
+  const expandDelegationNotification = (itemId: TurnItemId) => {
+    const item = items().find((entry) => entry.id === itemId);
+    if (item === undefined || !isSubagentReturnMessage(item)) return;
+    expandedDelegationNotifications.update((prev) =>
+      prev[itemId] === true ? prev : { ...prev, [itemId]: true },
+    );
+  };
+
+  const openDelegationThread = (childThreadId: ThreadId) => {
+    if (props.onOpenThread !== undefined) {
+      props.onOpenThread(childThreadId);
+      return;
+    }
+    props.registry.selectThread(childThreadId);
+  };
+
   const scrollItemIntoView = (
     itemId: TurnItemId,
     options: { vertical: "start" | "center" | "end"; animated: boolean; highlight?: boolean },
   ) => {
+    expandDelegationNotification(itemId);
     const owningGroup = segments().find(
       (seg): seg is Extract<TimelineSegment, { kind: "work_group" }> =>
         seg.kind === "work_group" && seg.items.some((it) => it.id === itemId),
@@ -1105,6 +1177,7 @@ export function Timeline(props: TimelineProps) {
       selectionQuote.set(null);
       citationNotice.set(null);
       expandedWorkGroups.set({});
+      expandedDelegationNotifications.set({});
       highlightedItemId.set(null);
       minimapVisibleStart.set(null);
       minimapVisibleEnd.set(null);
@@ -1212,7 +1285,8 @@ export function Timeline(props: TimelineProps) {
   const handleScroll = (event: ScrollEvent) => {
     const distanceFromBottom =
       event.contentSize.height - (event.offset.y + event.size.height);
-    stickToBottom.set(distanceFromBottom <= 32);
+    // Opening a thread can emit a bottom scroll before the requested row is laid out.
+    if (requestedScrollTimer === null) stickToBottom.set(distanceFromBottom <= 32);
     minimapAtEnd.set(distanceFromBottom <= 1);
     if (event.size.height > 0) {
       minimapContainerHeight.set(event.size.height);
@@ -1303,6 +1377,7 @@ export function Timeline(props: TimelineProps) {
     const matched = list.find((entry) => entry.id === reqId);
     if (matched !== undefined) {
       stickToBottom.set(false);
+      expandDelegationNotification(reqId);
       const owningGroup = segments().find(
         (seg): seg is Extract<TimelineSegment, { kind: "work_group" }> =>
           seg.kind === "work_group" && seg.items.some((it) => it.id === reqId),
@@ -1324,8 +1399,10 @@ export function Timeline(props: TimelineProps) {
         const targetRef =
           itemRefs.get(reqId) ??
           (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
-        targetRef?.reveal({ vertical: "center", animated: true });
-      }, 0);
+        // Let the initial layout and focus restoration finish before jumping.
+        stickToBottom.set(false);
+        targetRef?.reveal({ vertical: "center", animated: false });
+      }, 32);
       props.onClearRequestedItem?.();
       return;
     }
@@ -1716,6 +1793,28 @@ export function Timeline(props: TimelineProps) {
                     );
                   }}
                 </If>
+                <If when={seg().kind === "delegation_notifications"}>
+                  {() => {
+                    const group = computed(
+                      () =>
+                        seg() as Extract<TimelineSegment, { kind: "delegation_notifications" }>,
+                    );
+                    return (
+                      <DelegationNotificationGroup
+                        notifications={computed(() => group().notifications)}
+                        expandedIds={expandedDelegationNotifications}
+                        highlightedItemId={highlightedItemId}
+                        searchMatchSet={searchMatchSet}
+                        activeSearchMatchId={activeSearchMatchId}
+                        onToggle={toggleDelegationNotification}
+                        onOpenThread={openDelegationThread}
+                        onItemRef={(id, node) => {
+                          itemRefs.set(id, node);
+                        }}
+                      />
+                    );
+                  }}
+                </If>
                 <If when={seg().kind === "item"}>
                   {() => {
                     const entry = computed(
@@ -1876,6 +1975,182 @@ export function Timeline(props: TimelineProps) {
         onClose={() => htmlPreview.set(null)}
         onCopyText={writeTextToBrowserClipboard}
       />
+    </View>
+  );
+}
+
+function DelegationNotificationGroup(props: {
+  notifications: Accessor<readonly TimelineDelegationNotification[]>;
+  expandedIds: Accessor<Record<TurnItemId, boolean>>;
+  highlightedItemId: Accessor<TurnItemId | null>;
+  searchMatchSet: Accessor<Set<TurnItemId>>;
+  activeSearchMatchId: Accessor<TurnItemId | null>;
+  onToggle: (itemId: TurnItemId) => void;
+  onOpenThread: (childThreadId: ThreadId) => void;
+  onItemRef: (itemId: TurnItemId, node: ViewRef) => void;
+}) {
+  const firstId = computed(() => props.notifications()[0]?.id ?? "");
+  const compact = computed(() => {
+    const rows = props.notifications();
+    const parent = rows[0]?.completedParentRunId;
+    return rows.length > 1 && !!parent && rows.every(row => row.completedParentRunId === parent);
+  });
+  const showRows = signal(false);
+  effect(() => {
+    const target = props.activeSearchMatchId() ?? props.highlightedItemId();
+    if (target && props.notifications().some(row => row.id === target)) showRows.set(true);
+  });
+  const visibleRows = computed(() => !compact() || showRows() ? props.notifications() : []);
+  return (
+    <View
+      testID={`timeline-delegation-group-${firstId()}`}
+      class="gap-0.5 rounded-lg border border-border/50 bg-muted/15 p-1"
+    >
+      <If when={props.notifications().length > 1}>
+        <View class="flex-row items-center gap-1.5 px-1">
+          <UiIcon name="bot" class="size-3 shrink-0 tint-muted-foreground" />
+          <Text
+            testID={`timeline-delegation-group-count-${firstId()}`}
+            class="text-[11px] font-medium text-muted-foreground"
+          >
+            {`${props.notifications().length} agent updates`}
+          </Text>
+          <If when={compact()}>
+            <UiButton
+              variant="ghost"
+              size="xs"
+              testID={`timeline-delegation-group-toggle-${firstId()}`}
+              label={showRows() ? "Collapse" : "Show results"}
+              onPress={() => showRows.update(value => !value)}
+            />
+          </If>
+        </View>
+      </If>
+      <Each of={visibleRows()} key={(notification) => notification.id}>
+        {(notification) => (
+          <DelegationNotificationRow
+            notification={notification}
+            expanded={computed(() => props.expandedIds()[notification().id] === true)}
+            highlighted={computed(() => props.highlightedItemId() === notification().id)}
+            searchMatch={computed(() => props.searchMatchSet().has(notification().id))}
+            activeSearchMatch={computed(
+              () => props.activeSearchMatchId() === notification().id,
+            )}
+            onToggle={() => props.onToggle(notification().id)}
+            onOpenThread={() => props.onOpenThread(notification().childThreadId)}
+            onRef={(node) => props.onItemRef(notification().id, node)}
+          />
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function DelegationNotificationRow(props: {
+  notification: Accessor<TimelineDelegationNotification>;
+  expanded: Accessor<boolean>;
+  highlighted: Accessor<boolean>;
+  searchMatch: Accessor<boolean>;
+  activeSearchMatch: Accessor<boolean>;
+  onToggle: () => void;
+  onOpenThread: () => void;
+  onRef: (node: ViewRef) => void;
+}) {
+  const id = computed(() => props.notification().id);
+  const lines = computed(() => props.notification().text.split(/\r?\n/));
+  return (
+    <View
+      ref={props.onRef}
+      testID={`timeline-delegation-notification-${id()}`}
+      class="rounded-lg"
+      classList={{
+        "ring-1 ring-amber-500/50 bg-amber-500/5":
+          !props.highlighted() && props.searchMatch() && !props.activeSearchMatch(),
+        "ring-2 ring-primary/60 bg-amber-500/5":
+          !props.highlighted() && props.activeSearchMatch(),
+        "ring-2 ring-primary/60 bg-primary/5": props.highlighted(),
+      }}
+    >
+      <Collapsible
+        open={props.expanded()}
+        reveal
+        content={
+          <View
+            testID={`timeline-delegation-body-${id()}`}
+            class="ml-5 mb-1 mt-0.5 gap-1.5 rounded-lg border border-border/50 bg-background/70 px-3 py-2"
+          >
+            <View
+              testID={`timeline-delegation-full-${id()}`}
+              class="gap-0.5"
+            >
+              <Each of={lines()} key={(line, index) => `${index}`}>
+                {(line) => (
+                  <Text class="text-xs leading-relaxed text-foreground select-text">
+                    {line()}
+                  </Text>
+                )}
+              </Each>
+            </View>
+            <If when={props.notification().attachments.length > 0}>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Each
+                  of={props.notification().attachments}
+                  key={(attachment) => attachment.id}
+                >
+                  {(attachment) => (
+                    <View class="flex-row items-center gap-1 rounded-full bg-muted/60 px-2 py-0.5">
+                      <UiIcon
+                        name="paperclip"
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                      <Text class="max-w-48 truncate text-xs font-mono text-foreground">
+                        {attachment().name}
+                      </Text>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
+          </View>
+        }
+      >
+        <View class="min-h-6 flex-row items-center gap-1 px-1 py-0.5">
+          <View
+            role="button"
+            accessibilityLabel={`${props.expanded() ? "Collapse" : "Expand"} agent update`}
+            accessibilityState={{ expanded: props.expanded() }}
+            onPress={props.onToggle}
+            testID={`timeline-delegation-toggle-${id()}`}
+            class="flex-1 min-w-0 flex-row items-center gap-2 rounded-md py-0.5 hover:bg-accent/35 active:opacity-70"
+          >
+            <UiIcon name="bot" class="size-3.5 shrink-0 tint-muted-foreground" />
+            <If when={props.notification().badge !== undefined}>
+              <UiBadge
+                label={props.notification().badge?.label ?? ""}
+                tone={props.notification().badge?.tone ?? "neutral"}
+                testID={`timeline-delegation-status-${id()}`}
+              />
+            </If>
+            <Text
+              testID={`timeline-delegation-summary-${id()}`}
+              class="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+            >
+              {props.notification().preview}
+            </Text>
+            <UiIcon
+              name={props.expanded() ? "chevronDown" : "chevronRight"}
+              class="size-3 shrink-0 tint-muted-foreground"
+            />
+          </View>
+          <UiIconButton
+            icon="externalLink"
+            size="xs"
+            accessibilityLabel={`Open subagent thread ${props.notification().childThreadId}`}
+            onPress={props.onOpenThread}
+            testID={`timeline-delegation-open-${id()}`}
+          />
+        </View>
+      </Collapsible>
     </View>
   );
 }
@@ -2081,6 +2356,7 @@ function UserMessageRow(props: {
 
   return (
     <View
+      testID={`timeline-user-message-${props.item().id}`}
       class="gap-1"
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}

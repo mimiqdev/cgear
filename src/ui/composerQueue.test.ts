@@ -12,11 +12,14 @@ import {
   computeVisibleQueuedRows,
   getPromptLengthValidation,
   getQueuedContextState,
+  getUserQueuedEntries,
   hydrateQueuedEditDrafts,
+  isAutomaticQueuedRun,
   parseQueuedEditDrafts,
   persistQueuedEditDrafts,
   queuedEditChanged,
   queuedEditsStorageKey,
+  reorderQueuedRunIdsForMove,
   resolveComposerSendHint,
   resolveQueuedEditDeparture,
 } from "./composerQueue";
@@ -144,6 +147,55 @@ test("persistQueuedEditDrafts and hydrateQueuedEditDrafts isolate per registry a
   // Emptying removes the storage key cleanly.
   await persistQueuedEditDrafts(regB, ctxKey, {});
   expect(await Storage.getItem(queuedEditsStorageKey(ctxKey))).toBeNull();
+});
+
+test("automatic queued runs stay out of the user queue and keep fixed reorder slots", () => {
+  expect(isAutomaticQueuedRun({ createdBy: "agent", creationSource: "server" })).toBe(true);
+  expect(isAutomaticQueuedRun({ createdBy: "agent", creationSource: "mcp" })).toBe(false);
+  expect(isAutomaticQueuedRun({ createdBy: "agent", creationSource: "client" })).toBe(false);
+  expect(isAutomaticQueuedRun({ createdBy: "user", creationSource: "server" })).toBe(false);
+  expect(isAutomaticQueuedRun({ createdBy: "system", creationSource: "server" })).toBe(false);
+
+  const entries = [
+    { run: { id: "a1", createdBy: "agent", creationSource: "server" } },
+    { run: { id: "u1", createdBy: "user", creationSource: "client" } },
+    { run: { id: "a2", createdBy: "agent", creationSource: "server" } },
+    { run: { id: "u2", createdBy: "user", creationSource: "client" } },
+    { run: { id: "a3", createdBy: "agent", creationSource: "server" } },
+  ];
+  expect(getUserQueuedEntries(entries).map((entry) => entry.run.id)).toEqual(["u1", "u2"]);
+
+  // Full run-id list is preserved; automatic slots stay at indices 0, 2 and 4.
+  expect(reorderQueuedRunIdsForMove(entries, "u1", 1)).toEqual([
+    "a1",
+    "u2",
+    "a2",
+    "u1",
+    "a3",
+  ]);
+  expect(reorderQueuedRunIdsForMove(entries, "u2", -1)).toEqual([
+    "a1",
+    "u2",
+    "a2",
+    "u1",
+    "a3",
+  ]);
+  expect(reorderQueuedRunIdsForMove(entries, "a1", 1)).toBeNull();
+  expect(reorderQueuedRunIdsForMove(entries, "u1", -1)).toBeNull();
+  expect(reorderQueuedRunIdsForMove(entries, "u2", 1)).toBeNull();
+
+  const interleaved = [
+    { run: { id: "u1", createdBy: "user", creationSource: "client" } },
+    { run: { id: "a1", createdBy: "agent", creationSource: "server" } },
+    { run: { id: "u2", createdBy: "user", creationSource: "client" } },
+    { run: { id: "a2", createdBy: "agent", creationSource: "server" } },
+  ];
+  expect(reorderQueuedRunIdsForMove(interleaved, "u2", -1)).toEqual([
+    "u2",
+    "a1",
+    "u1",
+    "a2",
+  ]);
 });
 
 test("buildQueuedImagePreviewItems filters to supported raster images and preserves unavailable items", () => {

@@ -2153,6 +2153,7 @@ impl Orchestrator {
 
             let text = format_delegated_completion_wake(&task);
             let notification = Some(DelegatedNotification::DelegatedTask {
+                title: task.title.clone(),
                 task_ids: vec![task.task_id.clone()],
                 parent_run_id: task.parent_run_id.clone(),
                 status: task.status,
@@ -4566,6 +4567,22 @@ fn build_command(
             aggregate_id: id,
             command_type,
             error: format!("Checkpoint restoration incomplete. Retry checkpoint {target} before continuing."),
+        });
+    }
+
+    // A delegated input is owned by the delivery worker. The queue may be
+    // paused/resumed as a whole, but manual actions must not consume its wake.
+    if let OrchestrationCommand::RunStartQueued { thread_id, run_id, .. }
+        | OrchestrationCommand::RunCancelQueued { thread_id, run_id, .. }
+        | OrchestrationCommand::RunEditQueued { thread_id, run_id, .. }
+        | OrchestrationCommand::RunPromoteQueuedToSteer { thread_id, run_id, .. } = &command
+        && ProjectionStore::run_input_origin(tx, thread_id, run_id)?.1.is_some()
+    {
+        return Ok(CommandDecision::Reject {
+            aggregate_kind: AggregateKind::Thread,
+            aggregate_id: thread_id.to_string(),
+            command_type,
+            error: format!("automatic delivery {run_id} cannot be changed manually"),
         });
     }
 
@@ -7042,9 +7059,26 @@ fn build_command(
                 };
                 ordered.push(run);
             }
-            for run in queued_runs {
+            for run in &queued_runs {
                 if !seen.contains(&run.id) {
-                    ordered.push(run);
+                    ordered.push(run.clone());
+                }
+            }
+            // The client sends a full permutation, including fixed automatic slots.
+            // Compare against the snapshot inside this transaction, including any
+            // trailing entries omitted by a partial reorder.
+            for (before, after) in queued_runs.iter().zip(&ordered) {
+                if before.id != after.id
+                    && before.created_by == Actor::Agent
+                    && before.creation_source == CreationSource::Server
+                    && ProjectionStore::run_input_origin(tx, &thread_id, &before.id)?.1.is_some()
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: format!("automatic delivery {} cannot be reordered", before.id),
+                    });
                 }
             }
 

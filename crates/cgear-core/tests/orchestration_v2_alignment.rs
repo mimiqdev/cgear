@@ -737,7 +737,7 @@ async fn item6_notify_delegated_question_wakes_parent_with_request_details() {
                 created_by: Actor::Agent,
                 creation_source: CreationSource::Server,
                 notification: Some(cgear_contracts::DelegatedNotification::DelegatedQuestion {
-                    task_id, request_id, request_kind: RuntimeRequestKind::UserInput,
+                    task_id, request_id, request_kind: RuntimeRequestKind::UserInput, ..
                 }),
                 text,
                 ..

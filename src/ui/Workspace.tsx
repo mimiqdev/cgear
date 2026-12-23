@@ -1100,6 +1100,7 @@ export function Workspace(props: WorkspaceProps) {
             <If when={registry.initialized() && activeThread() !== null}>
               <Timeline
                 registry={registry}
+                onOpenThread={openSubagentInInspector}
                 onOpenFile={openFileInInspector}
                 focusedEditor={() => focusedEditor}
                 onQuoteText={(quote) => {

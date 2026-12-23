@@ -321,11 +321,13 @@ pub struct RunRecord {
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum DelegatedNotification {
     DelegatedTask {
+        title: String,
         task_ids: Vec<DelegatedTaskId>,
         parent_run_id: RunId,
         status: RunStatus,
     },
     DelegatedQuestion {
+        title: String,
         task_id: DelegatedTaskId,
         request_id: RequestId,
         request_kind: RuntimeRequestKind,

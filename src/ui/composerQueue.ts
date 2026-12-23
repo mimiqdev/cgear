@@ -93,6 +93,57 @@ export interface QueueRowEntryLike {
   run: { id: string };
 }
 
+export interface QueuedRunClassificationLike {
+  createdBy: string;
+  creationSource: string;
+}
+
+/**
+ * Matches upstream QueuedRunOrder automatic completion/notification runs for
+ * C-Gear's persisted actor/source fields: only agent + server deliveries are
+ * automatic and must stay out of the user-editable queue.
+ */
+export function isAutomaticQueuedRun(run: QueuedRunClassificationLike): boolean {
+  return run.createdBy === "agent" && run.creationSource === "server";
+}
+
+export interface QueuedRunOrderEntryLike {
+  run: QueuedRunClassificationLike & { id: string };
+}
+
+/** Upstream `getUserQueuedThreadRuns`: automatic deliveries never join the user queue. */
+export function getUserQueuedEntries<T extends QueuedRunOrderEntryLike>(
+  entries: readonly T[],
+): T[] {
+  return entries.filter((entry) => !isAutomaticQueuedRun(entry.run));
+}
+
+/**
+ * Moves one user queued run by one user-queue slot while keeping automatic
+ * runs at their fixed positions in the full `run_ids` reorder contract.
+ * Returns null when the target is automatic, missing, or out of bounds.
+ */
+export function reorderQueuedRunIdsForMove(
+  entries: readonly QueuedRunOrderEntryLike[],
+  runId: string,
+  delta: -1 | 1,
+): string[] | null {
+  const target = entries.find((entry) => entry.run.id === runId);
+  if (target === undefined || isAutomaticQueuedRun(target.run)) return null;
+  const userIds = getUserQueuedEntries(entries).map((entry) => entry.run.id);
+  const fromIndex = userIds.indexOf(runId);
+  const toIndex = fromIndex + delta;
+  if (fromIndex === -1 || toIndex < 0 || toIndex >= userIds.length) return null;
+  const nextUserIds = userIds.slice();
+  const moved = nextUserIds[fromIndex]!;
+  nextUserIds[fromIndex] = nextUserIds[toIndex]!;
+  nextUserIds[toIndex] = moved;
+  let userIndex = 0;
+  return entries.map((entry) =>
+    isAutomaticQueuedRun(entry.run) ? entry.run.id : nextUserIds[userIndex++]!,
+  );
+}
+
 export function queuedEditsStorageKey(contextKey: string): string {
   return `cgear.composer.queuedEdits.${contextKey}`;
 }

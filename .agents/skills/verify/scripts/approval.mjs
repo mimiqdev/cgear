@@ -298,7 +298,10 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       const container = el.closest('[data-testid="timeline-scroll"]').getBoundingClientRect();
       const row = el.getBoundingClientRect();
       return row.top >= container.top && row.bottom <= container.bottom;
-    }, await locator.elementHandle());
+    }, await locator.elementHandle()).catch(async error => {
+      await page.screenshot({ path: path.join(evidenceDir, "timeline-jump-failure.png") });
+      throw error;
+    });
     await waitInView(first);
     record("timeline-home", true, "Home and Enter reveal the first prompt");
     await page.mouse.move(80, 200);
@@ -387,6 +390,35 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
     await page.keyboard.press("Escape");
     await page.getByTestId("thread-lineage").waitFor({ state: "hidden" });
     await request("rpc/dispatch", { type: "threadDelete", threadId: forkId, commandId: crypto.randomUUID() });
+
+    const resultTask = crypto.randomUUID();
+    const resultChild = "thr_" + crypto.randomUUID();
+    const parentRunId = (await detail()).thread.latestRunId;
+    await request("rpc/dispatch", {
+      type: "delegatedTaskCreate", commandId: crypto.randomUUID(), taskId: resultTask,
+      parentThreadId: threadId, parentRunId, childThreadId: resultChild, childRunId: crypto.randomUUID(),
+      title: "A24 result probe", task: "Report delegated result", wakePolicy: "on_complete",
+      modelSelection: { instanceId: "pi", model: "default", options: [] },
+      runtimeMode: "approval-required", interactionMode: "default",
+    });
+    await page.getByTestId(/^timeline-delegation-status-/).filter({ hasText: "Completed" }).first().waitFor();
+    const returns = (await detail()).items.filter(item => item.notification?.taskIds?.includes(resultTask));
+    const result = returns[0];
+    const body = page.getByTestId("timeline-delegation-body-" + result.id);
+    const summary = await page.getByTestId("timeline-delegation-summary-" + result.id).innerText();
+    record("delegation-notification", summary === "A24 result probe" &&
+      returns.length === 1 && result.senderThreadId === resultChild &&
+      result.notification.parentRunId === parentRunId && !await body.isVisible() &&
+      !await page.getByTestId("timeline-user-message-" + result.id).count(),
+      "one structured result without a user bubble");
+    await page.getByTestId("timeline-delegation-toggle-" + result.id).click();
+    await body.filter({ hasText: "Child result evidence" }).waitFor();
+    await page.getByTestId("timeline-delegation-open-" + result.id).click();
+    await page.getByTestId("subagent-status-bar").waitFor();
+    record("delegation-inspector", await body.isVisible() && !await mainStatus.count(),
+      "expanded result remains in parent with the child in the inspector");
+    await page.screenshot({ path: path.join(evidenceDir, "delegated-result.png") });
+    await page.getByTestId("subagent-pane-close").click();
 
     const queueThread = "thr_" + crypto.randomUUID();
     const base = { threadId: queueThread, createdBy: "user", creationSource: "client" };

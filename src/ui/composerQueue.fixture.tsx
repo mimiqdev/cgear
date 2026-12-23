@@ -108,11 +108,20 @@ function makeThread(
   };
 }
 
+interface QueueActor {
+  createdBy: RunRecord["createdBy"];
+  creationSource: RunRecord["creationSource"];
+}
+
+const USER_ACTOR: QueueActor = { createdBy: "user", creationSource: "client" };
+const AUTOMATIC_ACTOR: QueueActor = { createdBy: "agent", creationSource: "server" };
+
 function makeQueuedRun(
   threadId: string,
   runId: string,
   queueOrder: number,
   attachments?: ChatAttachment[],
+  actor: QueueActor = USER_ACTOR,
 ): RunRecord {
   return {
     id: runId,
@@ -123,8 +132,8 @@ function makeQueuedRun(
     modelSelection: { instanceId: "pi", model: "default" },
     runtimeMode: "approval-required",
     interactionMode: "default",
-    createdBy: "user",
-    creationSource: "client",
+    createdBy: actor.createdBy,
+    creationSource: actor.creationSource,
     requestedAt: `2026-01-01T00:00:0${queueOrder}Z`,
     startedAt: null,
     completedAt: null,
@@ -134,14 +143,19 @@ function makeQueuedRun(
   };
 }
 
-function makeUserItem(threadId: string, runId: string, text: string): TurnItem {
+function makeUserItem(
+  threadId: string,
+  runId: string,
+  text: string,
+  actor: QueueActor = USER_ACTOR,
+): TurnItem {
   return {
     type: "user_message",
     id: `msg-${runId}`,
     threadId,
     runId,
-    createdBy: "user",
-    creationSource: "client",
+    createdBy: actor.createdBy,
+    creationSource: actor.creationSource,
     text,
     createdAt: "2026-01-01T00:00:01Z",
   };
@@ -251,7 +265,14 @@ function ComposerQueueFixture() {
     });
   };
 
-  const setup = async (options?: { running?: boolean; many?: boolean; clearStorage?: boolean }) => {
+  const setup = async (options?: {
+    running?: boolean;
+    many?: boolean;
+    clearStorage?: boolean;
+    mixed?: boolean;
+    automaticOnly?: boolean;
+    held?: boolean;
+  }) => {
     if (options?.clearStorage !== false) {
       await Storage.clear();
     }
@@ -265,12 +286,13 @@ function ComposerQueueFixture() {
     envIdRef = saved.environmentId;
     const store = registry.getStore(saved.environmentId)!;
     const isRunning = options?.running === true;
-    const t1 = makeThread(
+    const baseThread = makeThread(
       "t-q-1",
       "Queue One",
       isRunning ? "running" : "idle",
       isRunning ? "r-active" : null,
     );
+    const t1: ThreadShell = options?.held ? { ...baseThread, queueHeld: true } : baseThread;
     const t2 = makeThread("t-q-2", "Queue Two");
 
     const runs: RunRecord[] = [];
@@ -279,15 +301,31 @@ function ComposerQueueFixture() {
       runs.push(makeActiveRun("t-q-1", "r-active"));
       items.push(makeUserItem("t-q-1", "r-active", "Active turn"));
     }
-    runs.push(makeQueuedRun("t-q-1", "q-1", 1, queuedAttachments));
-    items.push(makeUserItem("t-q-1", "q-1", "Original queued message"));
-    if (options?.many) {
-      runs.push(makeQueuedRun("t-q-1", "q-2", 2));
+    if (options?.mixed) {
+      runs.push(makeQueuedRun("t-q-1", "a-1", 1, undefined, AUTOMATIC_ACTOR));
+      items.push(makeUserItem("t-q-1", "a-1", "Automatic delivery one", AUTOMATIC_ACTOR));
+      runs.push(makeQueuedRun("t-q-1", "q-1", 2, queuedAttachments));
+      items.push(makeUserItem("t-q-1", "q-1", "Original queued message"));
+      runs.push(makeQueuedRun("t-q-1", "a-2", 3, undefined, AUTOMATIC_ACTOR));
+      items.push(makeUserItem("t-q-1", "a-2", "Automatic delivery two", AUTOMATIC_ACTOR));
+      runs.push(makeQueuedRun("t-q-1", "q-2", 4));
       items.push(makeUserItem("t-q-1", "q-2", "Second queued message"));
-      runs.push(makeQueuedRun("t-q-1", "q-3", 3));
-      items.push(makeUserItem("t-q-1", "q-3", "Third queued message"));
-      runs.push(makeQueuedRun("t-q-1", "q-4", 4));
-      items.push(makeUserItem("t-q-1", "q-4", "Fourth queued message"));
+    } else if (options?.automaticOnly) {
+      runs.push(makeQueuedRun("t-q-1", "a-1", 1, undefined, AUTOMATIC_ACTOR));
+      items.push(makeUserItem("t-q-1", "a-1", "Automatic delivery one", AUTOMATIC_ACTOR));
+      runs.push(makeQueuedRun("t-q-1", "a-2", 2, undefined, AUTOMATIC_ACTOR));
+      items.push(makeUserItem("t-q-1", "a-2", "Automatic delivery two", AUTOMATIC_ACTOR));
+    } else {
+      runs.push(makeQueuedRun("t-q-1", "q-1", 1, queuedAttachments));
+      items.push(makeUserItem("t-q-1", "q-1", "Original queued message"));
+      if (options?.many) {
+        runs.push(makeQueuedRun("t-q-1", "q-2", 2));
+        items.push(makeUserItem("t-q-1", "q-2", "Second queued message"));
+        runs.push(makeQueuedRun("t-q-1", "q-3", 3));
+        items.push(makeUserItem("t-q-1", "q-3", "Third queued message"));
+        runs.push(makeQueuedRun("t-q-1", "q-4", 4));
+        items.push(makeUserItem("t-q-1", "q-4", "Fourth queued message"));
+      }
     }
 
     store.applyShellMessage({
@@ -343,6 +381,36 @@ function ComposerQueueFixture() {
         </Button>
         <Button testID="a32-init-keep-storage" onPress={() => void setup({ clearStorage: false })}>
           <Text>Init reload</Text>
+        </Button>
+        <Button
+          testID="a32-init-mixed"
+          onPress={() => void setup({ mixed: true, running: true })}
+        >
+          <Text>Init mixed</Text>
+        </Button>
+        <Button
+          testID="a32-init-mixed-held"
+          onPress={() => void setup({ mixed: true, running: true, held: true })}
+        >
+          <Text>Init mixed held</Text>
+        </Button>
+        <Button
+          testID="a32-init-mixed-keep-storage"
+          onPress={() => void setup({ mixed: true, running: true, clearStorage: false })}
+        >
+          <Text>Init mixed reload</Text>
+        </Button>
+        <Button
+          testID="a32-init-auto-only"
+          onPress={() => void setup({ automaticOnly: true, running: true })}
+        >
+          <Text>Init auto only</Text>
+        </Button>
+        <Button
+          testID="a32-init-auto-only-held"
+          onPress={() => void setup({ automaticOnly: true, running: true, held: true })}
+        >
+          <Text>Init auto held</Text>
         </Button>
         <Button testID="a32-go-t1" onPress={() => switchTo("t-q-1")}>
           <Text>T1</Text>

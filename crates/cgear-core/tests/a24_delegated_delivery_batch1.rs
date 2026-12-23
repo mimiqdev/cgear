@@ -985,6 +985,35 @@ async fn delegated_delivery_respects_queue_held_and_existing_user_queue_priority
     assert_eq!(after_deliver.runs[2].created_by, Actor::Agent);
     assert_eq!(after_deliver.runs[2].status, RunStatus::Queued);
 
+    let wake = after_deliver.runs[2].id.clone();
+    for command in [
+        OrchestrationCommand::RunEditQueued {
+            command_id: CommandId::generate(), thread_id: parent.clone(), run_id: wake.clone(),
+            text: "edited".to_owned(), attachments: None,
+        },
+        OrchestrationCommand::RunStartQueued {
+            command_id: CommandId::generate(), thread_id: parent.clone(), run_id: wake.clone(),
+        },
+        OrchestrationCommand::RunPromoteQueuedToSteer {
+            command_id: CommandId::generate(), thread_id: parent.clone(), run_id: wake.clone(),
+        },
+        OrchestrationCommand::RunCancelQueued {
+            command_id: CommandId::generate(), thread_id: parent.clone(), run_id: wake.clone(),
+        },
+        OrchestrationCommand::RunReorderQueued {
+            command_id: CommandId::generate(), thread_id: parent.clone(),
+            run_ids: vec![wake.clone(), user_queued.clone()],
+        },
+    ] {
+        let receipt = orch.dispatch(command).await.unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+        assert!(receipt.error.unwrap().contains("automatic delivery"));
+    }
+    let unchanged = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(unchanged.runs, after_deliver.runs);
+    assert_eq!(unchanged.items, after_deliver.items);
+    assert!(unchanged.thread.queue_held);
+
     // Resuming the queue starts the user's queued message FIRST, and only after it settles starts the wake.
     let resume_r = orch
         .dispatch(OrchestrationCommand::QueueResume {
@@ -1149,7 +1178,7 @@ async fn provider_receives_correct_sender_for_child_steer_and_fallback() {
         assert_eq!(notifications.len(), if fail_steer { 2 } else { 1 });
         for n in notifications {
             assert_eq!(n, serde_json::json!({
-                "kind": "delegated_task", "taskIds": [task.task_id],
+                "kind": "delegated_task", "title": task.title, "taskIds": [task.task_id],
                 "parentRunId": run, "status": "completed"
             }));
         }

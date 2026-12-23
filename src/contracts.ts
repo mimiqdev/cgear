@@ -836,8 +836,8 @@ export interface RunRecord {
 }
 
 export type DelegatedNotification =
-  | { kind: "delegated_task"; taskIds: DelegatedTaskId[]; parentRunId: RunId; status: RunStatus }
-  | { kind: "delegated_question"; taskId: DelegatedTaskId; requestId: RequestId; requestKind: RuntimeRequestKind };
+  | { kind: "delegated_task"; title: string; taskIds: DelegatedTaskId[]; parentRunId: RunId; status: RunStatus }
+  | { kind: "delegated_question"; title: string; taskId: DelegatedTaskId; requestId: RequestId; requestKind: RuntimeRequestKind };
 
 export type TurnItem =
   | {

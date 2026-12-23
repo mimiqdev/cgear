@@ -7,7 +7,7 @@ const wake: Extract<TurnItem, { type: "user_message" }> = {
   type: "user_message", id: "wake", threadId: "parent", runId: "auto", createdAt: "2026-12-23",
   createdBy: "agent", creationSource: "server", senderThreadId: "child",
   text: 'Delegated task "Audit" [completed] full result',
-  notification: { kind: "delegated_task", taskIds: ["task"], parentRunId: "first", status: "completed" },
+  notification: { kind: "delegated_task", title: "Audit", taskIds: ["task"], parentRunId: "first", status: "completed" },
 };
 const human = { ...wake, createdBy: "user" as const, creationSource: "client" as const,
   id: "user", runId: "first" };
