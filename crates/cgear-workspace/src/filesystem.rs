@@ -15,8 +15,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const MAX_BINARY_PROBE_BYTES: usize = 8_000;
-const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+// Matches T3 Code's git grep/finder content caps: 10 MiB per file, 512-byte previews represented
+// here by a 240-char centered window, and 100 matching lines per file.
+const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SEARCH_PREVIEW_CHARS: usize = 240;
+const CONTENT_SEARCH_MAX_MATCHES_PER_FILE: usize = 100;
 const MAX_ENTRY_SCAN: usize = 25_000;
 const DEFAULT_ENTRY_SEARCH_LIMIT: usize = 80;
 const ENTRY_SEARCH_SKIP_NAMES: &[&str] = &[".git", "node_modules", "target", ".nsh"];
@@ -348,8 +351,8 @@ pub fn search_files_advanced(
     .matches)
 }
 
-/// Full content search returning match ranges, match-centered previews, and `truncated` flag
-/// (aligned with T3 Code's `ProjectSearchContentsResult`).
+/// Full content search returning UTF-16 match ranges relative to match-centered previews, a
+/// per-file 100-match cap, and a `truncated` flag aligned with T3 Code's `ProjectSearchContentsResult`.
 pub fn search_files_content(
     root_path: impl AsRef<Path>,
     query: &str,
@@ -378,21 +381,30 @@ pub fn search_files_content(
             query.to_lowercase()
         })
     };
-    let mut matches = Vec::new();
+    let mut state = ContentSearchState {
+        matches: Vec::new(),
+        max_results,
+        scan_limit: max_results.saturating_add(1),
+        file_capped: false,
+    };
     let mut rel_prefix = PathBuf::new();
-    let scan_limit = max_results.saturating_add(1);
+    let mut ignore_layers = Vec::new();
     walk_search(
         &root,
         &mut rel_prefix,
+        0,
         &matcher,
         case_sensitive,
         whole_word,
-        scan_limit,
-        &mut matches,
+        &mut state,
+        &mut ignore_layers,
     )?;
-    let truncated = matches.len() > max_results;
-    matches.truncate(max_results);
-    Ok(FileContentSearchResult { matches, truncated })
+    let truncated = state.file_capped || state.matches.len() > max_results;
+    state.matches.truncate(max_results);
+    Ok(FileContentSearchResult {
+        matches: state.matches,
+        truncated,
+    })
 }
 
 /// Lists untracked files ignored by Git (excluding wholly ignored directories such as
@@ -510,7 +522,8 @@ fn literal_find_ranges(
     }
     let mut ranges = Vec::new();
     let mut idx = 0usize;
-    while idx + needle_chars.len() <= line_chars.len() {
+    // No later non-overlapping match can fit in the centered preview.
+    while idx + needle_chars.len() <= line_chars.len() && ranges.len() < MAX_SEARCH_PREVIEW_CHARS {
         let matched = if case_sensitive {
             line_chars[idx..idx + needle_chars.len()] == needle_chars[..]
         } else {
@@ -564,9 +577,13 @@ fn build_match_centered_preview(
 
     if trimmed.len() <= MAX_SEARCH_PREVIEW_CHARS {
         let preview: String = trimmed.iter().collect();
+        let utf16 = utf16_prefix(trimmed);
         let ranges = shifted
             .into_iter()
-            .map(|(start, end)| FileSearchMatchRange { start, end })
+            .map(|(start, end)| FileSearchMatchRange {
+                start: utf16[start],
+                end: utf16[end],
+            })
             .collect();
         return (preview, ranges);
     }
@@ -589,32 +606,46 @@ fn build_match_centered_preview(
     }
 
     let mut preview = String::new();
-    let offset_shift = if prefix_ellipsis {
+    let ellipsis_prefix_utf16 = if prefix_ellipsis {
         preview.push('…');
         1usize
     } else {
         0usize
     };
-    preview.extend(trimmed[win_start..win_end].iter());
+    let body = &trimmed[win_start..win_end];
+    preview.extend(body.iter());
     if suffix_ellipsis {
         preview.push('…');
     }
-
+    // Match ranges are JavaScript UTF-16 code-unit offsets relative to `preview`, matching
+    // T3 Code's `ProjectContentMatch.matchRanges` and `String.prototype.slice`.
+    let body_utf16 = utf16_prefix(body);
     let ranges = shifted
         .into_iter()
         .filter_map(|(s, e)| {
             if e <= win_start || s >= win_end {
                 return None;
             }
-            let clamped_s = s.max(win_start) - win_start + offset_shift;
-            let clamped_e = e.min(win_end) - win_start + offset_shift;
+            let clamped_s = s.max(win_start) - win_start;
+            let clamped_e = e.min(win_end) - win_start;
             Some(FileSearchMatchRange {
-                start: clamped_s,
-                end: clamped_e,
+                start: ellipsis_prefix_utf16 + body_utf16[clamped_s],
+                end: ellipsis_prefix_utf16 + body_utf16[clamped_e],
             })
         })
         .collect();
     (preview, ranges)
+}
+
+fn utf16_prefix(chars: &[char]) -> Vec<usize> {
+    let mut prefix = Vec::with_capacity(chars.len() + 1);
+    prefix.push(0);
+    let mut offset = 0usize;
+    for ch in chars {
+        offset += ch.len_utf16();
+        prefix.push(offset);
+    }
+    prefix
 }
 
 #[derive(Debug, Clone)]
@@ -1082,7 +1113,7 @@ impl Regex {
         let mut ranges = Vec::new();
 
         let mut start_pos = 0usize;
-        while start_pos <= chars.len() {
+        while start_pos <= chars.len() && ranges.len() < MAX_SEARCH_PREVIEW_CHARS {
             if whole_word && start_pos > 0 && is_word_char(chars[start_pos - 1]) {
                 start_pos += 1;
                 continue;
@@ -1226,18 +1257,502 @@ fn compile_node(states: &mut Vec<NfaState>, node: &RegexNode, next: usize) -> Re
     }
 }
 
+#[derive(Debug, Clone)]
+enum IgnoreToken {
+    Char(u8),
+    One,
+    Class { negated: bool, ranges: Vec<(u8, u8)> },
+    Star,
+    Any,
+    Folders,
+}
+
+#[derive(Debug, Clone)]
+struct IgnorePattern {
+    basename_only: bool,
+    tokens: Vec<IgnoreToken>,
+    negated: bool,
+    folder_only: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct IgnoreRules {
+    patterns: Vec<IgnorePattern>,
+}
+
+impl IgnoreRules {
+    fn parse(contents: &str) -> Self {
+        Self {
+            patterns: contents.split('\n').filter_map(parse_ignore_line).collect(),
+        }
+    }
+
+    /// Returns `true` when the last matching rule ignores the path, `false` when it re-includes
+    /// it, and `None` when no rule matches, matching Git's last-match-wins semantics.
+    fn decide(&self, relative_path: &str, is_folder: bool) -> Option<bool> {
+        for pattern in self.patterns.iter().rev() {
+            if pattern.folder_only && !is_folder {
+                continue;
+            }
+            let matched = if pattern.basename_only {
+                let basename = relative_path.rsplit('/').next().unwrap_or(relative_path);
+                ignore_glob_matches(&pattern.tokens, basename.as_bytes())
+            } else {
+                ignore_glob_matches(&pattern.tokens, relative_path.as_bytes())
+            };
+            if matched {
+                return Some(!pattern.negated);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IgnoreLayerKind {
+    IgnoreFile,
+    GitIgnore,
+    GitInfoExclude,
+}
+
+#[derive(Debug, Clone)]
+struct IgnoreLayer {
+    directory: String,
+    priority: usize,
+    kind: IgnoreLayerKind,
+    rules: IgnoreRules,
+}
+
+fn named_ignore_class(name: &[u8]) -> Option<&'static [(u8, u8)]> {
+    match name {
+        b"alnum" => Some(&[(b'0', b'9'), (b'A', b'Z'), (b'a', b'z')]),
+        b"alpha" => Some(&[(b'A', b'Z'), (b'a', b'z')]),
+        b"blank" => Some(&[(b'\t', b'\t'), (b' ', b' ')]),
+        b"cntrl" => Some(&[(0x00, 0x1f), (0x7f, 0x7f)]),
+        b"digit" => Some(&[(b'0', b'9')]),
+        b"graph" => Some(&[(b'!', b'~')]),
+        b"lower" => Some(&[(b'a', b'z')]),
+        b"print" => Some(&[(b' ', b'~')]),
+        b"punct" => Some(&[
+            (b'!', b'/'),
+            (b':', b'@'),
+            (b'[', b'`'),
+            (b'{', b'~'),
+        ]),
+        b"space" => Some(&[(b'\t', b'\n'), (b'\r', b'\r'), (b' ', b' ')]),
+        b"upper" => Some(&[(b'A', b'Z')]),
+        b"xdigit" => Some(&[(b'0', b'9'), (b'A', b'F'), (b'a', b'f')]),
+        _ => None,
+    }
+}
+
+fn parse_ignore_class(bytes: &[u8], start: usize) -> Option<(IgnoreToken, usize)> {
+    let mut index = start + 1;
+    let mut negated = false;
+    if bytes
+        .get(index)
+        .is_some_and(|&byte| byte == b'!' || byte == b'^')
+    {
+        negated = true;
+        index += 1;
+    }
+    let mut ranges: Vec<(u8, u8)> = Vec::new();
+    let mut first = true;
+    let mut found_close: Option<usize> = None;
+    loop {
+        let ch = *bytes.get(index)?;
+        if ch == b']' && !first {
+            return Some((IgnoreToken::Class { negated, ranges }, index));
+        }
+        if ch == b'[' && bytes.get(index + 1) == Some(&b':') {
+            let close = match found_close {
+                Some(close) if close >= index + 2 => close,
+                _ => {
+                    let found = bytes[index + 2..]
+                        .iter()
+                        .position(|&byte| byte == b']')
+                        .map(|offset| index + 2 + offset);
+                    match found {
+                        Some(close) => {
+                            found_close = Some(close);
+                            close
+                        }
+                        None => return None,
+                    }
+                }
+            };
+            if close > index + 2 && bytes[close - 1] == b':' {
+                let named = named_ignore_class(&bytes[index + 2..close - 1])?;
+                ranges.extend_from_slice(named);
+                index = close + 1;
+                first = false;
+                continue;
+            }
+        }
+        first = false;
+        let mut start_byte = ch;
+        if start_byte == b'\\' && index + 1 < bytes.len() {
+            index += 1;
+            start_byte = bytes[index];
+        }
+        if bytes.get(index + 1) == Some(&b'-')
+            && bytes.get(index + 2).is_some_and(|&byte| byte != b']')
+        {
+            index += 2;
+            let mut end_byte = *bytes.get(index)?;
+            if end_byte == b'\\' && index + 1 < bytes.len() {
+                index += 1;
+                end_byte = bytes[index];
+            }
+            ranges.push((start_byte, end_byte));
+        } else {
+            ranges.push((start_byte, start_byte));
+        }
+        index += 1;
+    }
+}
+
+fn is_trailing_char_escaped(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut backslashes = 0usize;
+    while let Some(index) = bytes.len().checked_sub(2 + backslashes) {
+        if bytes.get(index) == Some(&b'\\') {
+            backslashes += 1;
+        } else {
+            break;
+        }
+    }
+    backslashes % 2 == 1
+}
+
+fn parse_ignore_line(raw: &str) -> Option<IgnorePattern> {
+    let mut line = raw.strip_suffix('\r').unwrap_or(raw);
+    // Trailing spaces are dropped unless escaped; `\\ ` escapes the backslash, not the space.
+    while line.ends_with(' ') && !is_trailing_char_escaped(line) {
+        line = &line[..line.len() - 1];
+    }
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let mut negated = false;
+    if let Some(rest) = line.strip_prefix('!') {
+        negated = true;
+        line = rest;
+    } else if line.starts_with("\\!") || line.starts_with("\\#") {
+        line = &line[1..];
+    }
+    let folder_only = line.ends_with('/') && !is_trailing_char_escaped(line);
+    if folder_only {
+        line = &line[..line.len() - 1];
+    }
+    if line.is_empty() {
+        return None;
+    }
+    let anchored = match line.char_indices().last() {
+        Some((last_index, _)) => line[..last_index].contains('/'),
+        None => false,
+    };
+    if let Some(rest) = line.strip_prefix('/') {
+        line = rest;
+    }
+    if line.is_empty() {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut tokens = Vec::new();
+    if !anchored {
+        tokens.push(IgnoreToken::Folders);
+    }
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let ch = bytes[index];
+        if ch == b'*'
+            && bytes.get(index + 1) == Some(&b'*')
+            && (index == 0 || bytes[index - 1] == b'/')
+        {
+            let mut end = index + 2;
+            while bytes.get(end) == Some(&b'*') {
+                end += 1;
+            }
+            match bytes.get(end) {
+                Some(&b'/') => {
+                    tokens.push(IgnoreToken::Folders);
+                    index = end + 1;
+                    continue;
+                }
+                None => {
+                    tokens.push(IgnoreToken::Any);
+                    index = end;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match ch {
+            b'*' => tokens.push(IgnoreToken::Star),
+            b'?' => tokens.push(IgnoreToken::One),
+            b'[' => {
+                let (token, end) = parse_ignore_class(bytes, index)?;
+                tokens.push(token);
+                index = end + 1;
+                continue;
+            }
+            b'\\' if index + 1 < bytes.len() => {
+                index += 1;
+                tokens.push(IgnoreToken::Char(bytes[index]));
+            }
+            other => tokens.push(IgnoreToken::Char(other)),
+        }
+        index += 1;
+    }
+    let basename_only = !anchored
+        && !line.contains('/')
+        && !tokens
+            .iter()
+            .any(|token| matches!(token, IgnoreToken::Any));
+    if basename_only && matches!(tokens.first(), Some(IgnoreToken::Folders)) {
+        tokens.remove(0);
+    }
+    Some(IgnorePattern {
+        basename_only,
+        tokens,
+        negated,
+        folder_only,
+    })
+}
+
+fn add_ignore_next(tokens: &[IgnoreToken], next: &mut [bool], mut position: usize) {
+    while position <= tokens.len() {
+        if next[position] {
+            return;
+        }
+        next[position] = true;
+        match tokens.get(position) {
+            Some(IgnoreToken::Star) | Some(IgnoreToken::Any) | Some(IgnoreToken::Folders) => {
+                position += 1;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Gitignore glob matcher over bytes: `*` and `?` never cross `/`, `**/` folds folders, and
+/// character classes use Git's ASCII byte classes. Linear in pattern states × path length.
+fn ignore_glob_matches(tokens: &[IgnoreToken], path: &[u8]) -> bool {
+    let token_count = tokens.len();
+    let folder_offset = token_count + 1;
+    let total_states = folder_offset * 2;
+    let mut current = vec![false; total_states];
+    let mut next = vec![false; total_states];
+    add_ignore_next(tokens, &mut current, 0);
+
+    for &byte in path {
+        next.fill(false);
+        for state in 0..total_states {
+            if !current[state] {
+                continue;
+            }
+            let position = if state >= folder_offset {
+                state - folder_offset
+            } else {
+                state
+            };
+            let Some(token) = tokens.get(position) else {
+                continue;
+            };
+            match token {
+                IgnoreToken::Char(expected) => {
+                    if byte == *expected {
+                        add_ignore_next(tokens, &mut next, position + 1);
+                    }
+                }
+                IgnoreToken::One => {
+                    if byte != b'/' {
+                        add_ignore_next(tokens, &mut next, position + 1);
+                    }
+                }
+                IgnoreToken::Class { negated, ranges } => {
+                    if byte != b'/' {
+                        let hit = ranges
+                            .iter()
+                            .any(|&(start, end)| byte >= start && byte <= end);
+                        if hit != *negated {
+                            add_ignore_next(tokens, &mut next, position + 1);
+                        }
+                    }
+                }
+                IgnoreToken::Star => {
+                    if byte != b'/' {
+                        add_ignore_next(tokens, &mut next, position);
+                    }
+                }
+                IgnoreToken::Any => {
+                    add_ignore_next(tokens, &mut next, position);
+                }
+                IgnoreToken::Folders => {
+                    if byte == b'/' {
+                        add_ignore_next(tokens, &mut next, position);
+                    } else {
+                        next[position + folder_offset] = true;
+                    }
+                }
+            }
+        }
+        if !next.iter().any(|&value| value) {
+            return false;
+        }
+        std::mem::swap(&mut current, &mut next);
+    }
+    current[token_count]
+}
+
+fn read_ignore_rules(path: &Path) -> Option<IgnoreRules> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_SEARCH_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(IgnoreRules::parse(&String::from_utf8_lossy(&bytes)))
+}
+
+fn git_info_exclude_path(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_dir() {
+        return Some(dot_git.join("info").join("exclude"));
+    }
+    if meta.is_file() && meta.len() <= 64 * 1024 {
+        let contents = fs::read_to_string(&dot_git).ok()?;
+        let first_line = contents.lines().next()?.trim();
+        let git_dir = first_line.strip_prefix("gitdir:")?.trim();
+        let git_dir = if Path::new(git_dir).is_absolute() {
+            PathBuf::from(git_dir)
+        } else {
+            dir.join(git_dir)
+        };
+        return Some(git_dir.join("info").join("exclude"));
+    }
+    None
+}
+
+fn push_directory_ignore_layers(
+    dir: &Path,
+    directory: &str,
+    depth: usize,
+    layers: &mut Vec<IgnoreLayer>,
+) {
+    if let Some(rules) = read_ignore_rules(&dir.join(".ignore")) {
+        layers.push(IgnoreLayer {
+            directory: directory.to_owned(),
+            priority: 0,
+            kind: IgnoreLayerKind::IgnoreFile,
+            rules,
+        });
+    }
+    let base_priority = depth * 2;
+    if let Some(rules) = read_ignore_rules(&dir.join(".gitignore")) {
+        layers.push(IgnoreLayer {
+            directory: directory.to_owned(),
+            priority: base_priority + 2,
+            kind: IgnoreLayerKind::GitIgnore,
+            rules,
+        });
+    }
+    // Both walkers start at a canonical workspace root and skip symlink directories.
+    // A gitdir pointer or an intermediate link must not import external rules.
+    if let Some(exclude_path) = git_info_exclude_path(dir)
+        && let Some(root) = dir.ancestors().nth(depth)
+        && let Ok(resolved) = fs::canonicalize(&exclude_path)
+        && resolved.starts_with(root)
+        && let Some(rules) = read_ignore_rules(&exclude_path)
+    {
+        layers.push(IgnoreLayer {
+            directory: directory.to_owned(),
+            priority: base_priority + 1,
+            kind: IgnoreLayerKind::GitInfoExclude,
+            rules,
+        });
+    }
+}
+
+fn relative_to_ignore_directory<'a>(
+    relative_path: &'a str,
+    directory: &str,
+) -> Option<&'a str> {
+    if directory.is_empty() {
+        return Some(relative_path);
+    }
+    relative_path
+        .strip_prefix(directory)?
+        .strip_prefix('/')
+}
+
+fn decide_ignored(relative_path: &str, is_dir: bool, layers: &[IgnoreLayer]) -> bool {
+    // Like ripgrep and fff, the nearest `.ignore` that matches decides before any `.gitignore`.
+    for layer in layers.iter().rev() {
+        if layer.kind != IgnoreLayerKind::IgnoreFile {
+            continue;
+        }
+        let Some(relative) = relative_to_ignore_directory(relative_path, &layer.directory) else {
+            continue;
+        };
+        if let Some(ignored) = layer.rules.decide(relative, is_dir) {
+            return ignored;
+        }
+    }
+    let mut git_layers: Vec<&IgnoreLayer> = layers
+        .iter()
+        .filter(|layer| layer.kind != IgnoreLayerKind::IgnoreFile)
+        .collect();
+    git_layers.sort_by(|left, right| right.priority.cmp(&left.priority));
+    for layer in git_layers {
+        let Some(relative) = relative_to_ignore_directory(relative_path, &layer.directory) else {
+            continue;
+        };
+        if let Some(ignored) = layer.rules.decide(relative, is_dir) {
+            return ignored;
+        }
+    }
+    let basename = relative_path.rsplit('/').next().unwrap_or(relative_path);
+    ENTRY_SEARCH_SKIP_NAMES.contains(&basename)
+}
+
+struct ContentSearchState {
+    matches: Vec<FileSearchMatch>,
+    max_results: usize,
+    scan_limit: usize,
+    file_capped: bool,
+}
+
+impl ContentSearchState {
+    fn is_full(&self) -> bool {
+        self.matches.len() >= self.scan_limit
+            || (self.file_capped && self.matches.len() >= self.max_results)
+    }
+}
+
 fn walk_search(
     dir: &Path,
     rel_prefix: &mut PathBuf,
+    depth: usize,
     matcher: &SearchMatcher,
     case_sensitive: bool,
     whole_word: bool,
-    max_results: usize,
-    matches: &mut Vec<FileSearchMatch>,
+    state: &mut ContentSearchState,
+    ignore_layers: &mut Vec<IgnoreLayer>,
 ) -> Result<()> {
-    if matches.len() >= max_results {
+    if state.is_full() {
         return Ok(());
     }
+    let layer_count = ignore_layers.len();
+    let directory = path_to_slash_string(rel_prefix);
+    push_directory_ignore_layers(dir, &directory, depth, ignore_layers);
     let mut entries: Vec<_> = fs::read_dir(dir)
         .with_context(|| format!("failed to read {}", dir.display()))?
         .filter_map(Result::ok)
@@ -1245,11 +1760,11 @@ fn walk_search(
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
-        if matches.len() >= max_results {
+        if state.is_full() {
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if ENTRY_SEARCH_SKIP_NAMES.contains(&name.as_str()) {
+        if name == ".git" {
             continue;
         }
         let path = entry.path();
@@ -1259,21 +1774,31 @@ fn walk_search(
         if meta.file_type().is_symlink() {
             continue;
         }
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
         rel_prefix.push(&name);
-        if meta.is_dir() {
+        let rel = path_to_slash_string(rel_prefix);
+        if decide_ignored(&rel, is_dir, ignore_layers) {
+            rel_prefix.pop();
+            continue;
+        }
+        if is_dir {
             walk_search(
                 &path,
                 rel_prefix,
+                depth + 1,
                 matcher,
                 case_sensitive,
                 whole_word,
-                max_results,
-                matches,
+                state,
+                ignore_layers,
             )?;
             rel_prefix.pop();
             continue;
         }
-        if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+        if meta.len() > MAX_SEARCH_FILE_BYTES {
             rel_prefix.pop();
             continue;
         }
@@ -1289,25 +1814,32 @@ fn walk_search(
             rel_prefix.pop();
             continue;
         };
-        let rel = path_to_slash_string(rel_prefix);
+        let mut file_matches = 0usize;
         for (index, raw_line) in text.split('\n').enumerate() {
-            if matches.len() >= max_results {
+            if state.is_full() {
                 break;
             }
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             let raw_ranges = matcher.find_ranges(line, case_sensitive, whole_word);
-            if !raw_ranges.is_empty() {
-                let (preview, match_ranges) = build_match_centered_preview(line, &raw_ranges);
-                matches.push(FileSearchMatch {
-                    path: rel.clone(),
-                    line: u32::try_from(index + 1).unwrap_or(u32::MAX),
-                    preview,
-                    match_ranges,
-                });
+            if raw_ranges.is_empty() {
+                continue;
             }
+            if file_matches >= CONTENT_SEARCH_MAX_MATCHES_PER_FILE {
+                state.file_capped = true;
+                break;
+            }
+            let (preview, match_ranges) = build_match_centered_preview(line, &raw_ranges);
+            state.matches.push(FileSearchMatch {
+                path: rel.clone(),
+                line: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                preview,
+                match_ranges,
+            });
+            file_matches += 1;
         }
         rel_prefix.pop();
     }
+    ignore_layers.truncate(layer_count);
     Ok(())
 }
 
@@ -1427,15 +1959,18 @@ pub fn search_file_entries(
     let mut truncated = false;
     let mut scored: Vec<(u8, usize, FileEntryMatch)> = Vec::new();
     let mut rel_prefix = PathBuf::new();
+    let mut ignore_layers = Vec::new();
 
     walk_entries(
         &root,
         &mut rel_prefix,
+        0,
         &needle,
         cap,
         &mut visited,
         &mut truncated,
         &mut scored,
+        &mut ignore_layers,
     )?;
 
     if needle.is_empty() {
@@ -1467,16 +2002,21 @@ pub fn search_file_entries(
 fn walk_entries(
     dir: &Path,
     rel_prefix: &mut PathBuf,
+    depth: usize,
     needle: &str,
     cap: usize,
     visited: &mut usize,
     truncated: &mut bool,
     out: &mut Vec<(u8, usize, FileEntryMatch)>,
+    ignore_layers: &mut Vec<IgnoreLayer>,
 ) -> Result<()> {
     if *visited >= MAX_ENTRY_SCAN || (needle.is_empty() && out.len() > cap) {
         *truncated = true;
         return Ok(());
     }
+    let layer_count = ignore_layers.len();
+    let directory = path_to_slash_string(rel_prefix);
+    push_directory_ignore_layers(dir, &directory, depth, ignore_layers);
     let mut entries: Vec<_> = fs::read_dir(dir)
         .with_context(|| format!("failed to read {}", dir.display()))?
         .filter_map(Result::ok)
@@ -1489,7 +2029,7 @@ fn walk_entries(
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if ENTRY_SEARCH_SKIP_NAMES.contains(&name.as_str()) {
+        if name == ".git" {
             continue;
         }
         let path = entry.path();
@@ -1503,9 +2043,13 @@ fn walk_entries(
         if !is_dir && !meta.is_file() {
             continue;
         }
-        *visited += 1;
         rel_prefix.push(&name);
         let rel = path_to_slash_string(rel_prefix);
+        if decide_ignored(&rel, is_dir, ignore_layers) {
+            rel_prefix.pop();
+            continue;
+        }
+        *visited += 1;
 
         if needle.is_empty() {
             out.push((
@@ -1534,10 +2078,21 @@ fn walk_entries(
         }
 
         if is_dir {
-            walk_entries(&path, rel_prefix, needle, cap, visited, truncated, out)?;
+            walk_entries(
+                &path,
+                rel_prefix,
+                depth + 1,
+                needle,
+                cap,
+                visited,
+                truncated,
+                out,
+                ignore_layers,
+            )?;
         }
         rel_prefix.pop();
     }
+    ignore_layers.truncate(layer_count);
     Ok(())
 }
 

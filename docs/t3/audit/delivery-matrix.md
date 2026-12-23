@@ -89,12 +89,12 @@
 | [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [后端部分已测](a63-batch1.md) | A62 | 基准、分支与隔离目录选择 |
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | 待建 | A63 | 多仓绑定、任务目录和清理 |
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
-| [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
+| [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
 | [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | 有基础 | A66 | 逐提交审阅与批注 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | 有基础 | A60、A67 | 独立提交、推送、建 PR 与错误恢复 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | 有基础 | A61 | PR 活动、评审、CI 更新与重试 |
-| [A69 文件检索](review-workspace.md#L23) | 工作区 | 有基础 | A04 | 忽略规则、正则和匹配区间 |
+| [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端部分已测](a69-batch1.md) | A04 | 忽略规则、正则和匹配区间 |
 | [A70 文件读取](review-workspace.md#L24) | 工作区 | 有基础 | A69 | 大文件与二进制读取边界 |
 | [A71 文件编辑与引用](review-workspace.md#L25) | 工作台 | 有基础 | A70、A27 | 编辑冲突和结构化选区引用 |
 | [A40 文件读取结果](review-ui.md#L52) | 对话 | 有基础 | A70、A38 | 文件工具结果定位到行 |

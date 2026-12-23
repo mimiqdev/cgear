@@ -146,6 +146,22 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         "literal file after a truncated 1 MiB change loads independently");
       git("--literal-pathspecs", "restore", "--staged", "--", ...names);
       for (const name of names) fs.unlinkSync(path.join(projectDir, name));
+      const searchDir = fs.mkdtempSync(path.join(projectDir, "search-check-"));
+      try {
+        fs.writeFileSync(path.join(searchDir, ".gitignore"), "*.log\n!keep.log\n");
+        fs.writeFileSync(path.join(searchDir, ".ignore"), "hidden.txt\n");
+        for (const file of ["hidden.txt", "hidden.log", "keep.log"]) {
+          fs.writeFileSync(path.join(searchDir, file), "中文🔎 A69Needle A69NeedleSuffix a69needle\n");
+        }
+        const results = await request("threads/" + threadId + "/files/search?q=A69Needle&wholeWord=true&caseSensitive=true");
+        const hit = results.matches[0];
+        const range = hit?.matchRanges?.[0];
+        record("search-utf16", results.matches.length === 1 && hit.path.endsWith("/keep.log") &&
+          hit.matchRanges?.length === 1 && hit.preview.slice(range.start, range.end) === "A69Needle",
+          "nested ignores and negation, whole word and case, UTF-16 range following Chinese and emoji");
+      } finally {
+        fs.rmSync(searchDir, { recursive: true });
+      }
       await client.getByTestId("inspector-close").click();
       await changes.waitFor({ state: "detached" });
       const before = polls;
