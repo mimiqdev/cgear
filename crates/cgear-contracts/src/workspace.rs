@@ -433,9 +433,65 @@ pub enum GitDiffScope {
     Checkpoint,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewDiffChangeType {
+    Change,
+    RenamePure,
+    RenameChanged,
+    New,
+    Deleted,
+}
+
+pub const REVIEW_FILE_GROUP_LIMIT: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffFileInput {
+    pub path: String,
+    pub previous_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffGroupRequest {
+    pub scope: GitDiffScope,
+    pub target_ref: Option<String>,
+    pub base_ref: Option<String>,
+    pub ignore_whitespace: bool,
+    pub files: Vec<ReviewDiffFileInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffGroup {
+    /// Only complete, unambiguously matched sections. Retry omitted files individually.
+    pub patches: Vec<GitFilePatch>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffFileStat {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub change_type: ReviewDiffChangeType,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VcsDiffSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<ReviewDiffFileStat>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub patches_deferred: bool,
     pub scope: GitDiffScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,

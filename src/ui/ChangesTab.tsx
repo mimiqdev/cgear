@@ -21,6 +21,7 @@ import type {
   VcsStatusSnapshot,
 } from "../contracts";
 import { RpcHttpError, type ClientRegistry } from "../runtime";
+import { readReviewWindow, type ReviewFileWindow } from "./reviewFileWindow";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   canStartBackgroundChangesRefresh,
@@ -763,6 +764,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const checkpointRepositoryKey = signal<string | null>(null);
 
   const selectedKey = signal<string | null>(null);
+  const reviewWindow = signal<ReviewFileWindow | null>(null);
   const diff = signal<GitFilePatch | VcsDiffSnapshot | null>(null);
   const diffLoadedKey = signal<string | null>(null);
   const diffLoading = signal(false);
@@ -1541,6 +1543,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const clearSelectedDiff = () => {
     abortActiveDiffRequest();
     selectedKey.set(null);
+    reviewWindow.set(null);
     diff.set(null);
     diffLoadedKey.set(null);
     checkpointTurnDiff.set(null);
@@ -1599,6 +1602,7 @@ export function ChangesTab(props: ChangesTabProps) {
       targetRef?: string;
       baseRef?: string;
     },
+    page?: { window: ReviewFileWindow; start: number; previous: number[] },
   ) => {
     const env = environmentId();
     const tid = threadId();
@@ -1610,6 +1614,10 @@ export function ChangesTab(props: ChangesTabProps) {
       ...(options?.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
       ...(scope === "checkpoint" ? { checkpointSegment: "refs" as const } : {}),
     });
+    const deferred = scope === "commit" || scope === "branch_base";
+    const prior = untracked(() => reviewWindow());
+    if (page && (prior !== page.window || page.window.key !== requestKey)) return;
+    if (prior?.key !== requestKey) reviewWindow.set(null);
     abortActiveDiffRequest();
     const mine = ++diffGeneration;
     const controller = new AbortController();
@@ -1622,7 +1630,7 @@ export function ChangesTab(props: ChangesTabProps) {
     resetCommentTarget();
     diffLoading.set(true);
     try {
-      const patch = await props.registry.fetchVcsDiff(
+      let patch = page?.window.metadata ?? await props.registry.fetchVcsDiff(
         env,
         tid,
         options?.path ?? "",
@@ -1630,6 +1638,7 @@ export function ChangesTab(props: ChangesTabProps) {
         controller.signal,
         {
           scope,
+          metadataOnly: deferred,
           ...(options?.targetRef !== undefined ? { targetRef: options.targetRef } : {}),
           ...(options?.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
           ignoreWhitespace: ignoreWhitespace(),
@@ -1646,8 +1655,18 @@ export function ChangesTab(props: ChangesTabProps) {
       ) {
         return;
       }
+      if (deferred) {
+        const metadata = patch;
+        const priorPath = prior?.key === requestKey ? prior.metadata.files?.[prior.start]?.path : undefined;
+        const start = page?.start ?? (priorPath ? Math.max(0, metadata.files?.findIndex(f => f.path === priorPath) ?? 0) : 0);
+        const result = await readReviewWindow(props.registry, env, tid, metadata, start, controller.signal);
+        if (mine !== diffGeneration || controller.signal.aborted || !mounted ||
+            environmentId() !== env || threadId() !== tid || expectedDiffKey() !== requestKey) return;
+        patch = result.snapshot;
+        reviewWindow.set({ key: requestKey, metadata, start, end: result.end, previous: page?.previous ?? [] });
+      }
       if (scope === "branch_base") {
-        const snapshot = patch as Partial<VcsDiffSnapshot>;
+        const snapshot = page?.window.metadata ?? reviewWindow()?.metadata ?? patch;
         detectedBaseRef.set(
           typeof snapshot.baseRef === "string" && snapshot.baseRef !== ""
             ? snapshot.baseRef
@@ -1671,6 +1690,24 @@ export function ChangesTab(props: ChangesTabProps) {
       if (activeDiffController === controller) activeDiffController = null;
       if (mine === diffGeneration) diffLoading.set(false);
     }
+  };
+
+  const visibleWindow = computed(() => {
+    const w = reviewWindow();
+    return w?.key === expectedDiffKey() && (w?.metadata.files?.length ?? 0) > 1 ? w : null;
+  });
+  const windowItems = computed(() => (visibleWindow()?.metadata.files ?? []).map((file, index) => ({
+    value: String(index),
+    title: file.path + (file.binary ? " · binary" : `  +${file.additions} −${file.deletions}`),
+  })));
+  const moveWindow = (start: number, back = false) => {
+    const w = visibleWindow();
+    if (!w || diffLoading() || start < 0 || start >= windowItems().length || w.start === start) return;
+    const previous = back ? w.previous.slice(0, -1) : [...w.previous.slice(-63), w.start];
+    const options = w.metadata.scope === "commit"
+      ? { targetRef: w.metadata.targetRef }
+      : { baseRef: branchBaseRef() ?? undefined };
+    void loadScopedDiff(w.metadata.scope, options, { window: w, start, previous });
   };
 
   const loadCheckpointTurnDiff = async (
@@ -2408,6 +2445,7 @@ export function ChangesTab(props: ChangesTabProps) {
     checkpointRepositoryKey.set(null);
     filesOpen.set(true);
     selectedKey.set(null);
+    reviewWindow.set(null);
     diff.set(null);
     diffLoadedKey.set(null);
     detectedBaseRef.set(null);
@@ -4337,6 +4375,29 @@ export function ChangesTab(props: ChangesTabProps) {
                 {diffHeaderBadge()}
               </Text>
             </View>
+            <If when={visibleWindow() !== null}>
+              <View class="shrink-0 flex-row items-center gap-1 px-2 py-1" testID="vcs-review-window">
+                <UiButton label="Prev" size="xs" variant="ghost" testID="vcs-review-prev"
+                  disabled={diffLoading() || !visibleWindow()?.start}
+                  onPress={() => moveWindow(visibleWindow()?.previous.at(-1) ?? 0, true)} />
+                <View class="flex-1 min-w-0">
+                  <Select
+                    items={windowItems()}
+                    value={String(visibleWindow()?.start ?? 0)}
+                    onChange={({ value }) => { if (value !== null) moveWindow(Number(value)); }}
+                    disabled={diffLoading()}
+                    accessibilityLabel="Choose first file in review"
+                    trigger={<SelectTrigger label={`Files ${(visibleWindow()?.start ?? 0) + 1}–${visibleWindow()?.end} of ${windowItems().length}`} minWidth={90} maxWidth={260} />}
+                    testID="vcs-review-file-select"
+                    popupClass={SELECT_POPUP_CLASS}
+                    itemClass={SELECT_ITEM_CLASS}
+                  />
+                </View>
+                <UiButton label="Next" size="xs" variant="ghost" testID="vcs-review-next"
+                  disabled={diffLoading() || (visibleWindow()?.end ?? 0) >= windowItems().length}
+                  onPress={() => moveWindow(visibleWindow()?.end ?? 0)} />
+              </View>
+            </If>
             <If when={diffError() !== null}>
               <View class="shrink-0 px-2 pt-1.5">
                 <UiErrorBanner message={diffError()} />

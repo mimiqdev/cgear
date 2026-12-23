@@ -2168,6 +2168,9 @@ test("phase 1 git, diff, commits, stacked action, and PR CI runtime helpers", as
         ],
       });
     }
+    if (url.endsWith("/vcs/diff") && method === "POST") {
+      return json({ patches: [], truncated: true });
+    }
     if (url.includes("/vcs/diff")) {
       return json({
         scope: "branch_base",
@@ -2280,6 +2283,23 @@ test("phase 1 git, diff, commits, stacked action, and PR CI runtime helpers", as
     expect(lastRequest()?.url).toBe(
       "http://127.0.0.1:8080/api/threads/t1/vcs/diff?scope=branch_base&baseRef=main&ignoreWhitespace=true",
     );
+
+    await registry.fetchVcsDiff("env-1", "t1", "", false, undefined, {
+      scope: "commit", targetRef: "123abc", metadataOnly: true,
+    });
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/vcs/diff?metadataOnly=true&scope=commit&targetRef=123abc",
+    );
+
+    const group = await registry.fetchVcsDiffGroup("env-1", "t1", {
+      scope: "commit", targetRef: "123abc", ignoreWhitespace: true,
+      files: [{ path: "new name", previousPath: "old name" }],
+    });
+    expect(group.truncated).toBe(true);
+    expect(lastRequest()?.body).toEqual({
+      scope: "commit", targetRef: "123abc", ignoreWhitespace: true,
+      files: [{ path: "new name", previousPath: "old name" }],
+    });
 
     const branches = await registry.listVcsBranches("env-1", "t1", undefined, {
       includeRemotes: true,

@@ -88,3 +88,14 @@
 | `git diff --check` | 通过：无空白/补丁格式错误 |
 
 未修改 TS/业务代码，无受影响的定向 `nsh test` 用例，因此未运行 NSH 定向业务测试；未运行 Rust 业务测试，未接触真实服务、配置或数据库。
+
+## 2026-12-24 主线集成进展
+
+本节更新以上基线的缺口。对照同一上游版本的 `GitVcsDriverCore.ts`、`DiffPanel.tsx` 与 `packages/client-runtime/src/state/review.ts`。
+
+- 已配对的只读会话可用 `GET /api/threads/{threadId}/vcs/diff?scope=commit&targetRef=<sha>&metadataOnly=true` 读取清单。分支比较使用 `scope=branch_base`。清单来自同一次 Git 的 NUL 分隔 raw 与 numstat 输出，超出 16 MiB 明确报错。包含原路径、当前路径、变更类别、增删行与二进制标记。分支清单返回 headRef 和 mergeBase，后续组和单文件请求使用该对提交，刷新才重新取基点。
+- 同一路径 POST 接收单个比较范围的 1–32 个文件，路径按字面处理。每组最多读取 120,000 字节补丁，只返回能匹配请求且完整的文件段。界面按清单顺序消费连续完整段，组首未返回时单独读取该文件。独立文件上限 1 MiB，整仓和检查点仍为 512 KiB。单文件超限显示截断。
+- 提交和分支对比先取清单，每组最多 32 个文件或 3,000 个变更行，首文件可单独超过行预算。可前后翻页和按文件跳转。切换范围、线程或环境后丢弃旧请求。工作区文件沿用状态列表与单文件请求，多仓检查点仍走轮次接口。
+- `cargo test --offline -p cgear-workspace -- --test-threads=1` 116 项通过。含特殊路径和重命名、根提交、二进制、容量边界、提交变动后保留原比较和分组截断。服务端 `peer_handoff_integration phase2_workspace` 1 项通过，含 GET、POST 和非法参数。Rust 整理比较参数后重跑以上用例。
+- `nsh check`、`nsh test` 647 项、隔离 Web 打包及 Chromium `drive.mjs --approval` 138 项通过。证据目录 `2026-12-23T21-28-23-879Z-84459137-b043-45be-9877-a43fb044a7e2`。真实 33 文件提交记录清单及 32、1 两次分组请求，浏览器显示末文件正文。单文件回退和返回首组另由 NSH 夹具验证。
+- 仍缺指纹缓存、未跟踪文件的两阶段增量补齐和整文件展开。采用显式分页，未移植按滚动位置自动预取。超限单文件没有字节续读入口。

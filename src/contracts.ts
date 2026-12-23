@@ -323,7 +323,38 @@ export type GitDiffScope =
   | "commit"
   | "checkpoint";
 
+export const REVIEW_FILE_GROUP_LIMIT = 32;
+
+export interface ReviewDiffFileInput {
+  path: string;
+  previousPath: string | null;
+}
+
+export interface ReviewDiffGroupRequest {
+  scope: GitDiffScope;
+  targetRef?: string;
+  baseRef?: string;
+  ignoreWhitespace: boolean;
+  files: ReviewDiffFileInput[];
+}
+
+export interface ReviewDiffGroup {
+  patches: GitFilePatch[];
+  truncated: boolean;
+}
+
+export interface ReviewDiffFileStat extends ReviewDiffFileInput {
+  changeType: "change" | "rename-pure" | "rename-changed" | "new" | "deleted";
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
 export interface VcsDiffSnapshot {
+  mergeBase?: string;
+  headRef?: string;
+  files?: ReviewDiffFileStat[];
+  patchesDeferred?: boolean;
   scope: GitDiffScope;
   path?: string;
   staged: boolean;

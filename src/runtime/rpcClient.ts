@@ -29,7 +29,9 @@ import type {
   GitCommitResult,
   GitCommitsSnapshot,
   GitDiffScope,
-  GitFilePatch,
+  VcsDiffSnapshot,
+  ReviewDiffGroup,
+  ReviewDiffGroupRequest,
   GitOperationResult,
   GitRefKind,
   GitStackedActionRequest,
@@ -773,6 +775,7 @@ export async function fetchThreadPullRequest(
 }
 
 export interface VcsDiffOptions {
+  metadataOnly?: boolean;
   scope?: GitDiffScope;
   targetRef?: string;
   baseRef?: string;
@@ -862,10 +865,11 @@ export async function fetchVcsDiff(
   staged = false,
   signal?: AbortSignal,
   options?: VcsDiffOptions,
-): Promise<GitFilePatch> {
+): Promise<VcsDiffSnapshot> {
   const query = encodeQuery([
     ["path", path !== "" || options?.scope === undefined ? path : undefined],
     ["staged", options?.scope === undefined ? (staged ? "true" : "false") : undefined],
+    ["metadataOnly", options?.metadataOnly ? "true" : undefined],
     ["scope", options?.scope],
     ["targetRef", options?.targetRef],
     ["baseRef", options?.baseRef],
@@ -882,7 +886,21 @@ export async function fetchVcsDiff(
     threadApiUrl(baseUrl, threadId, "/vcs/diff") + query,
     getInit(token, signal),
   );
-  return expectRecord<GitFilePatch>(payload, "VCS diff");
+  return expectRecord<VcsDiffSnapshot>(payload, "VCS diff");
+}
+
+export async function fetchVcsDiffGroup(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ReviewDiffGroupRequest,
+  signal?: AbortSignal,
+): Promise<ReviewDiffGroup> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/diff"),
+    { ...postJsonInit(token, request), signal },
+  );
+  return expectRecord<ReviewDiffGroup>(payload, "VCS diff group");
 }
 
 export async function gitInit(

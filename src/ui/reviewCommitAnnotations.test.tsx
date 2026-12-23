@@ -322,48 +322,45 @@ function makeNetwork() {
     status: 200,
     body: { branch: "other", baseRef: null, commits: net.commits },
   });
-  routes[
-    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`
-  ] = () => ({
-    status: 200,
-    body: diffBody("commit", COMMIT_A_PATCH, { targetRef: SHA_A }),
-  });
-  routes[
-    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=commit&targetRef=${SHA_B}&ignoreWhitespace=false`
-  ] = () => ({
-    status: 200,
-    body: diffBody("commit", COMMIT_B_PATCH, { targetRef: SHA_B }),
-  });
-  routes[
-    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=commit&targetRef=${SHA_K}&ignoreWhitespace=false`
-  ] = () => ({
-    status: 200,
-    body: diffBody("commit", net.keyboardPatch, { targetRef: SHA_K }),
-  });
-  routes[
-    `GET ${BASE}/api/threads/t-other/vcs/diff?scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`
-  ] = () => ({
-    status: 200,
-    body: diffBody("commit", COMMIT_A_PATCH, { targetRef: SHA_A }),
-  });
-  routes[
-    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=branch_base&ignoreWhitespace=false`
-  ] = () => ({
-    status: 200,
-    body: diffBody("branch_base", net.branchAutoPatch, { baseRef: "main" }),
-  });
-  routes[
-    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=branch_base&baseRef=release&ignoreWhitespace=false`
-  ] = () => ({
-    status: 200,
-    body: diffBody("branch_base", net.branchReleasePatch, { baseRef: "release" }),
-  });
-  routes[
-    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=branch_base&baseRef=release&ignoreWhitespace=true`
-  ] = () => ({
-    status: 200,
-    body: diffBody("branch_base", net.branchReleasePatch, { baseRef: "release" }),
-  });
+  const sections = (patch: string) => patch.split(/(?=^diff --git )/m).map(text => ({
+    path: text.split("\n")[0]!.split(" b/")[1]!,
+    patch: text, binary: false, truncated: false, staged: false,
+  }));
+  for (const tid of ["t-review", "t-other"]) {
+    const prefix = BASE + "/api/threads/" + tid + "/vcs/diff";
+    for (const [sha, patch] of [[SHA_A, COMMIT_A_PATCH], [SHA_B, COMMIT_B_PATCH], [SHA_K, KEYBOARD_REVIEW_PATCH]] as const) {
+      routes[`GET ${prefix}?metadataOnly=true&scope=commit&targetRef=${sha}&ignoreWhitespace=false`] = () => ({
+        status: 200,
+        body: diffBody("commit", "", {
+          targetRef: sha, patchesDeferred: true,
+          files: sections(sha === SHA_K ? net.keyboardPatch : patch).map(({path}) => ({
+            path, previousPath: null, additions: 1, deletions: 0, changeType: "change", binary: false,
+          })),
+        }),
+      });
+    }
+    for (const base of ["main", "release"]) {
+      for (const ignore of [true, false]) {
+        routes[`GET ${prefix}?metadataOnly=true&scope=branch_base${base === "main" ? "" : "&baseRef=release"}&ignoreWhitespace=${ignore}`] = () => ({
+          status: 200,
+          body: diffBody("branch_base", "", {
+            baseRef: base, ignoreWhitespace: ignore, patchesDeferred: true,
+            files: sections(base === "main" ? net.branchAutoPatch : net.branchReleasePatch).map(({path}) => ({
+              path, previousPath: null, additions: 1, deletions: 0, changeType: "change", binary: false,
+            })),
+          }),
+        });
+      }
+    }
+    routes[`POST ${prefix}`] = request => {
+      const body = JSON.parse(request.body ?? "{}");
+      const patch = body.scope === "branch_base"
+        ? body.baseRef === "main" ? net.branchAutoPatch : net.branchReleasePatch
+        : body.targetRef === SHA_A ? COMMIT_A_PATCH : body.targetRef === SHA_K ? net.keyboardPatch : COMMIT_B_PATCH;
+      const paths = new Set(body.files.map((f: {path: string}) => f.path));
+      return { status: 200, body: { truncated: false, patches: sections(patch).filter(p => paths.has(p.path)) } };
+    };
+  }
   routes[
     `GET ${BASE}/api/threads/t-review/vcs/diff?path=src%2Fwork.ts&scope=working&ignoreWhitespace=false`
   ] = () => ({
@@ -1408,6 +1405,46 @@ test("RightPanel opens FilesTab at the working-tree line and restores drafts aft
     await app.press("id:fix-release-read");
     await app.waitFor("id:vcs-scope-select");
     expect(openedFilesText(app)).toBe("opened:src/work.ts@4");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("deferred commit review pages at 32 files, retries an omitted file alone, and returns to the first group", async () => {
+  const { routes } = makeNetwork();
+  const url = BASE + "/api/threads/t-review/vcs/diff";
+  const files = Array.from({ length: 33 }, (_, i) => ({
+    path: `file-${i}.txt`, previousPath: null, additions: 1, deletions: 0, changeType: "new", binary: false,
+  }));
+  const counts: number[] = [];
+  routes[`GET ${url}?metadataOnly=true&scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`] = () => ({
+    status: 200, body: { scope: "commit", targetRef: SHA_A, ignoreWhitespace: false, patchesDeferred: true, files, patch: "", binary: false, staged: false, truncated: false },
+  });
+  const section = (path: string) => ({
+    path, staged: false, binary: false, truncated: false,
+    patch: `diff --git a/${path} b/${path}\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1 @@\n+content-${path}\n`,
+  });
+  routes[`POST ${url}`] = request => {
+    const batch = JSON.parse(request.body ?? "{}").files as {path:string}[];
+    counts.push(batch.length);
+    return { status: 200, body: {
+      truncated: batch.length === 1, patches: batch.length === 1 ? [] : batch.map(f => section(f.path)),
+    }};
+  };
+  routes[`GET ${url}?path=file-32.txt&scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`] = () => ({
+    status: 200, body: { ...section("file-32.txt"), scope: "commit", targetRef: SHA_A, ignoreWhitespace: false },
+  });
+  const app = await setupApp(routes);
+  try {
+    await selectScope(app, "Commit");
+    await app.waitFor("text:Files 1–32 of 33");
+    expect(counts).toEqual([32]);
+    await app.press("id:vcs-review-next");
+    await app.waitFor("text:+content-file-32.txt");
+    expect(counts).toEqual([32, 1]);
+    await app.press("id:vcs-review-prev");
+    await app.waitFor("text:Files 1–32 of 33");
+    expect(counts).toEqual([32, 1, 32]);
   } finally {
     app.dispose();
   }

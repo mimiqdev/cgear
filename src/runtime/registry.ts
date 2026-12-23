@@ -32,7 +32,9 @@ import type {
   GitCommitRequest,
   GitCommitResult,
   GitCommitsSnapshot,
-  GitFilePatch,
+  VcsDiffSnapshot,
+  ReviewDiffGroup,
+  ReviewDiffGroupRequest,
   GitOperationResult,
   GitStackedActionRequest,
   GitStackedActionResult,
@@ -143,6 +145,7 @@ import {
   fetchProjectFolders,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
+  fetchVcsDiffGroup as fetchVcsDiffGroupHttp,
   fetchVcsStatus as fetchVcsStatusHttp,
   gitInit as gitInitHttp,
   gitPull as gitPullHttp,
@@ -1854,7 +1857,7 @@ export class ClientRegistry {
     staged = false,
     signal?: AbortSignal,
     options?: VcsDiffOptions,
-  ): Promise<GitFilePatch> {
+  ): Promise<VcsDiffSnapshot> {
     const connection = this.requireConnection(environmentId);
     return fetchVcsDiffHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
@@ -1864,6 +1867,18 @@ export class ClientRegistry {
       staged,
       signal,
       options,
+    );
+  }
+
+  async fetchVcsDiffGroup(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ReviewDiffGroupRequest,
+    signal?: AbortSignal,
+  ): Promise<ReviewDiffGroup> {
+    const connection = this.requireConnection(environmentId);
+    return fetchVcsDiffGroupHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, threadId, request, signal,
     );
   }
 

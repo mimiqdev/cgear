@@ -399,6 +399,32 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     assert!(entries.iter().any(|e| e["path"] == "README.md"));
     assert!(entries.iter().any(|e| e["path"] == "notes.txt"));
 
+    let metadata_url = format!(
+        "{}/api/threads/{thread_id}/vcs/diff?metadataOnly=true&scope=working",
+        srv.base_url
+    );
+    let metadata: Value = client.get(&metadata_url)
+        .bearer_auth(&srv.admin_token).send().await?.json()?;
+    assert_eq!(metadata["patchesDeferred"], true);
+    assert_eq!(metadata["patch"], "");
+    assert!(metadata["files"].as_array().unwrap().iter().any(|file|
+        file["path"] == "README.md" && file["changeType"] == "change" && file["additions"].as_u64().unwrap() > 0
+    ));
+    let group_url = format!("{}/api/threads/{thread_id}/vcs/diff", srv.base_url);
+    let mut group_body = serde_json::json!({
+        "scope":"working", "ignoreWhitespace":true, "files":[{"path":"README.md","previousPath":null}]
+    });
+    let grouped: Value = client.post(&group_url).bearer_auth(&srv.admin_token)
+        .json(&group_body).send().await?.json()?;
+    assert_eq!(grouped["patches"][0]["path"], "README.md");
+    assert!(grouped["patches"][0]["patch"].as_str().unwrap().contains("+updated line"));
+    group_body["files"] = serde_json::json!([]);
+    assert_eq!(client.post(&group_url).bearer_auth(&srv.admin_token)
+        .json(&group_body).send().await?.status(), 400);
+    let invalid = client.get(&format!("{metadata_url}&path=README.md"))
+        .bearer_auth(&srv.admin_token).send().await?;
+    assert_eq!(invalid.status(), 400);
+
     let diff: Value = client
         .get(&format!(
             "{}/api/threads/{thread_id}/vcs/diff?path=README.md&staged=false",

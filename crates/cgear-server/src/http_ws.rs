@@ -1202,7 +1202,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/threads/{thread_id}/vcs/diff",
-            get(workspace_api::get_vcs_diff),
+            get(workspace_api::get_vcs_diff).post(workspace_api::post_vcs_diff_group),
         )
         .route(
             "/api/threads/{thread_id}/vcs/stage",

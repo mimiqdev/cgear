@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cgear_contracts::GitDiffScope;
+use cgear_contracts::{GitDiffScope, ReviewDiffChangeType as Change};
+use cgear_workspace::vcs::{MAX_FILE_PATCH_BYTES, git_diff_metadata};
 use cgear_workspace::{MAX_DIFF_PATCH_BYTES, git_diff_scoped, git_file_diff};
 
 struct TestDir {
@@ -102,6 +103,12 @@ fn large_workspace_single_file_diffs_are_not_lost_to_global_truncation() {
 
     let all = git_diff_scoped(&repo, GitDiffScope::Unstaged, None, None, None, false)
         .expect("whole working diff");
+    let preview = git_diff_metadata(&repo, GitDiffScope::Unstaged, None, None, false).unwrap();
+    assert!(preview.patch.is_empty() && preview.patches_deferred && !preview.truncated);
+    let files = preview.files.unwrap();
+    assert_eq!(files.len(), names.len());
+    assert_eq!(files.last().unwrap().path, "z-last.txt");
+    assert_eq!(files.last().unwrap().additions, 9001);
     assert!(all.truncated, "combined diff must exceed the patch budget");
     assert!(all.patch.len() <= MAX_DIFF_PATCH_BYTES);
     assert!(all.patch.contains("[truncated]"));
@@ -155,11 +162,11 @@ fn untracked_preview_handles_large_utf8_boundaries_and_binary_files() {
 
     // The read cap lands inside a two-byte code point; a truncated text preview must
     // never be reclassified as binary because of the dangling UTF-8 tail.
-    write_file(&repo, "utf8-two.txt", "é".repeat(300_000));
+    write_file(&repo, "utf8-two.txt", "é".repeat(600_000));
     let two = git_file_diff(&repo, "utf8-two.txt", false).expect("utf8 two-byte preview");
     assert!(!two.binary);
     assert!(two.truncated);
-    assert!(two.patch.len() <= MAX_DIFF_PATCH_BYTES);
+    assert!(two.patch.len() <= MAX_FILE_PATCH_BYTES);
     assert!(two.patch.contains("[truncated]"));
     assert!(!two.patch.contains('\u{FFFD}'));
     assert!(
@@ -181,11 +188,11 @@ fn untracked_preview_handles_large_utf8_boundaries_and_binary_files() {
     assert_eq!(two_scoped.patch, two.patch);
 
     // The same cap also lands inside a four-byte code point.
-    write_file(&repo, "utf8-four.txt", "😀".repeat(150_000));
+    write_file(&repo, "utf8-four.txt", "😀".repeat(300_000));
     let four = git_file_diff(&repo, "utf8-four.txt", false).expect("utf8 four-byte preview");
     assert!(!four.binary);
     assert!(four.truncated);
-    assert!(four.patch.len() <= MAX_DIFF_PATCH_BYTES);
+    assert!(four.patch.len() <= MAX_FILE_PATCH_BYTES);
     assert!(!four.patch.contains('\u{FFFD}'));
     assert!(four.patch.contains("\n+😀😀"));
 
@@ -199,7 +206,7 @@ fn untracked_preview_handles_large_utf8_boundaries_and_binary_files() {
     write_file(
         &repo,
         "binary-large.bin",
-        vec![0u8; MAX_DIFF_PATCH_BYTES + 100],
+        vec![0u8; MAX_FILE_PATCH_BYTES + 100],
     );
     let binary = git_file_diff(&repo, "binary-large.bin", false).expect("large binary preview");
     assert!(binary.binary);
@@ -209,7 +216,7 @@ fn untracked_preview_handles_large_utf8_boundaries_and_binary_files() {
             .patch
             .contains("Binary files /dev/null and b/binary-large.bin differ")
     );
-    assert!(binary.patch.len() <= MAX_DIFF_PATCH_BYTES);
+    assert!(binary.patch.len() <= MAX_FILE_PATCH_BYTES);
 
     write_file(&repo, "invalid-utf8.txt", [0xff, 0xfe, b'a', b'\n']);
     let invalid = git_file_diff(&repo, "invalid-utf8.txt", false).expect("invalid utf8 preview");
@@ -444,14 +451,14 @@ fn utf8_tracked_diff_truncation_stays_on_character_boundaries() {
     init_repo(&repo);
     write_and_commit(&repo, &[("utf8.txt", "base\n")], "base");
 
-    let content = "😀éabc\n".repeat(80_000);
-    assert!(content.len() > MAX_DIFF_PATCH_BYTES);
+    let content = "😀éabc\n".repeat(160_000);
+    assert!(content.len() > MAX_FILE_PATCH_BYTES);
     write_file(&repo, "utf8.txt", &content);
 
     let file = git_file_diff(&repo, "utf8.txt", false).expect("large utf8 diff");
     assert!(file.truncated);
     assert!(!file.binary);
-    assert!(file.patch.len() <= MAX_DIFF_PATCH_BYTES);
+    assert!(file.patch.len() <= MAX_FILE_PATCH_BYTES);
     assert!(file.patch.contains("[truncated]"));
     assert!(!file.patch.contains('\u{FFFD}'));
 
@@ -466,7 +473,7 @@ fn utf8_tracked_diff_truncation_stays_on_character_boundaries() {
     .expect("scoped large utf8 diff");
     assert!(scoped.truncated);
     assert!(!scoped.binary);
-    assert!(scoped.patch.len() <= MAX_DIFF_PATCH_BYTES);
+    assert!(scoped.patch.len() <= MAX_FILE_PATCH_BYTES);
     assert!(!scoped.patch.contains('\u{FFFD}'));
 }
 
@@ -500,4 +507,174 @@ fn nested_workspace_rename_discovery_uses_workspace_relative_paths() {
     .expect("nested scoped staged rename");
     assert!(scoped.patch.contains("rename from sub/old.txt"));
     assert!(!scoped.patch.contains("root.txt"));
+}
+
+#[test]
+fn deferred_metadata_handles_root_commit_renames_binary_and_nested_scopes() {
+    let temp = TestDir::new("metadata");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    let base = write_and_commit(
+        &repo,
+        &[
+            ("sub/before", "alpha\nbeta\n"),
+            ("sub/gone", "remove\n"),
+            ("outer", "unrelated\n"),
+        ],
+        "initial",
+    );
+    let root = git_diff_metadata(&repo, GitDiffScope::Commit, Some(&base), None, false).unwrap();
+    assert!(
+        root.files
+            .unwrap()
+            .iter()
+            .all(|f| f.change_type == Change::New && f.additions > 0)
+    );
+    let sub = repo.join("sub");
+    let name = "名\twith\nnewline ";
+    fs::rename(sub.join("before"), sub.join(name)).unwrap();
+    fs::remove_file(sub.join("gone")).unwrap();
+    write_file(&sub, "binary", [0, 1, 2, 3]);
+    write_file(&repo, "outer", "ignored outside\n");
+    git(&repo, &["add", "-A"]);
+    let staged = git_diff_metadata(&sub, GitDiffScope::Staged, None, None, false).unwrap();
+    let files = staged.files.as_ref().unwrap();
+    assert_eq!(files.len(), 3);
+    let renamed = files.iter().find(|f| f.path == name).unwrap();
+    assert_eq!(renamed.previous_path.as_deref(), Some("before"));
+    assert_eq!(renamed.change_type, Change::RenamePure);
+    assert!(
+        files
+            .iter()
+            .any(|f| f.change_type == Change::Deleted && f.deletions == 1)
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f.path == "binary" && f.binary && f.change_type == Change::New)
+    );
+    git(&repo, &["commit", "-qm", "changed"]);
+    for (scope, target, from) in [
+        (GitDiffScope::Commit, Some("HEAD"), None),
+        (GitDiffScope::BranchBase, None, Some(base.as_str())),
+        (GitDiffScope::Checkpoint, Some("HEAD"), Some(base.as_str())),
+    ] {
+        let m = git_diff_metadata(&sub, scope, target, from, false).unwrap();
+        assert_eq!(m.files, staged.files);
+    }
+    write_file(&sub, name, "alpha  \nbeta\n");
+    assert!(
+        git_diff_metadata(&sub, GitDiffScope::Working, None, None, true)
+            .unwrap()
+            .files
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        git_diff_metadata(&sub, GitDiffScope::Working, None, None, false)
+            .unwrap()
+            .files
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn group_returns_complete_sections_only_and_rejects_invalid_selectors() {
+    use cgear_contracts::{ReviewDiffFileInput, ReviewDiffGroupRequest};
+    use cgear_workspace::vcs::git_diff_group;
+    let temp = TestDir::new("group");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    write_and_commit(
+        &repo,
+        &[
+            ("a*", "x\n"),
+            ("another", "old\n"),
+            ("b", "rename\n"),
+            ("z", "big\n"),
+        ],
+        "base",
+    );
+    let changed = "b 名\n";
+    fs::rename(repo.join("b"), repo.join(changed)).unwrap();
+    write_file(&repo, "a*", "literal\n");
+    write_file(&repo, "another", "unrelated\n");
+    write_file(&repo, "z", "large\n".repeat(30000));
+    git(&repo, &["add", "-A"]);
+    let file = |path: &str| ReviewDiffFileInput {
+        path: path.into(),
+        previous_path: None,
+    };
+    let mut request = ReviewDiffGroupRequest {
+        scope: GitDiffScope::Staged,
+        target_ref: None,
+        base_ref: None,
+        ignore_whitespace: false,
+        files: vec![
+            file("a*"),
+            ReviewDiffFileInput {
+                path: changed.into(),
+                previous_path: Some("b".into()),
+            },
+            file("z"),
+        ],
+    };
+    let group = git_diff_group(&repo, &request).unwrap();
+    assert!(group.truncated);
+    assert_eq!(group.patches.len(), 2);
+    assert!(group.patches[0].patch.contains("+literal"));
+    assert_eq!(group.patches[1].path, changed);
+    assert!(group.patches[1].patch.contains("rename from"));
+    assert!(
+        group
+            .patches
+            .iter()
+            .all(|p| p.staged && !p.truncated && !p.patch.contains("unrelated"))
+    );
+    for files in [
+        vec![],
+        vec![file("../outside")],
+        vec![file(".")],
+        vec![file("a*"); 2],
+        (0..33).map(|i| file(&i.to_string())).collect(),
+    ] {
+        request.files = files;
+        assert!(git_diff_group(&repo, &request).is_err());
+    }
+    request.files = (0..32).map(|i| file(&i.to_string())).collect();
+    assert!(git_diff_group(&repo, &request).unwrap().patches.is_empty());
+}
+
+#[test]
+fn grouped_branch_pages_stay_on_the_original_head_after_a_commit() {
+    use cgear_contracts::{ReviewDiffFileInput, ReviewDiffGroupRequest};
+    use cgear_workspace::vcs::git_diff_group;
+    let temp = TestDir::new("pinned");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    let base = write_and_commit(&repo, &[("file", "base\n")], "base");
+    let head = write_and_commit(&repo, &[("file", "page one\n")], "review");
+    let preview =
+        git_diff_metadata(&repo, GitDiffScope::BranchBase, None, Some(&base), false).unwrap();
+    assert_eq!(preview.head_ref.as_ref(), Some(&head));
+    assert_eq!(preview.merge_base.as_ref(), Some(&base));
+    write_and_commit(&repo, &[("file", "newer\n")], "later");
+    let group = git_diff_group(
+        &repo,
+        &ReviewDiffGroupRequest {
+            scope: preview.scope,
+            target_ref: preview.head_ref,
+            base_ref: preview.merge_base,
+            ignore_whitespace: false,
+            files: vec![ReviewDiffFileInput {
+                path: "file".into(),
+                previous_path: None,
+            }],
+        },
+    )
+    .unwrap();
+    assert!(group.patches[0].patch.contains("+page one"));
+    assert!(!group.patches[0].patch.contains("newer"));
 }

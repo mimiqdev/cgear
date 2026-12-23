@@ -315,9 +315,12 @@ fn vcs_operations_and_checkpoint_rollback() {
     assert!(!binary_diff.truncated);
 
     fs::write(repo.join("large.txt"), "0123456789abcdef\n".repeat(40_000)).unwrap();
+    let medium = git_file_diff(&repo, "large.txt", false).expect("single file preview");
+    assert!(!medium.truncated && medium.patch.len() > cgear_workspace::MAX_DIFF_PATCH_BYTES);
+    fs::write(repo.join("large.txt"), "0123456789abcdef\n".repeat(80_000)).unwrap();
     let large_diff = git_file_diff(&repo, "large.txt", false).expect("large preview");
     assert!(large_diff.truncated);
-    assert!(large_diff.patch.len() <= cgear_workspace::MAX_DIFF_PATCH_BYTES);
+    assert!(large_diff.patch.len() <= cgear_workspace::vcs::MAX_FILE_PATCH_BYTES);
     assert!(large_diff.patch.contains("[truncated]"));
     fs::remove_file(repo.join("binary.dat")).unwrap();
     fs::remove_file(repo.join("large.txt")).unwrap();

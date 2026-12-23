@@ -328,6 +328,32 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         "local checkout clears the PR and its open activity dialog");
       git("remote", "remove", "origin");
       git("branch", "-d", "verify-pr");
+      git("switch", "-c", "verify-review-groups");
+      const reviewNames = Array.from({ length: 33 }, (_, i) => "review-" + String(i).padStart(2, "0") + ".txt");
+      for (const name of reviewNames) fs.writeFileSync(path.join(projectDir, name), name + " added\n");
+      git("add", "--", ...reviewNames);
+      git("commit", "-m", "Verify paged review");
+      const reviewRequests = [];
+      const trackReview = req => {
+        if (req.url().includes("/threads/" + threadId + "/vcs/diff")) {
+          reviewRequests.push(req.method() === "POST" ? req.postDataJSON().files.length : new URL(req.url()).searchParams.get("metadataOnly"));
+        }
+      };
+      client.on("request", trackReview);
+      const chooseReviewScope = async label => {
+        await client.getByTestId("vcs-scope-select").click();
+        await client.getByText(label, { exact: true }).filter({ visible: true }).first().click();
+      };
+      await chooseReviewScope("Commit");
+      await client.getByTestId("vcs-review-window").filter({hasText:"Files 1–32 of 33"}).waitFor({timeout:6000});
+      await client.getByTestId("vcs-review-next").click();
+      await client.getByText("+review-32.txt added", {exact:true}).first().waitFor({timeout:5000});
+      client.off("request", trackReview);
+      record("review-file-window", reviewRequests.includes("true") && reviewRequests.includes(32) &&
+        reviewRequests.at(-1) === 1 && !reviewRequests.includes(null), JSON.stringify(reviewRequests));
+      await chooseReviewScope("Working Tree");
+      git("switch", "external-change");
+      git("branch", "-D", "verify-review-groups");
       const original = fs.readFileSync(readme);
       fs.appendFileSync(readme, Array.from({ length: 6000 }, (_, i) => "Review sample " + (i + 1) + "\n").join(""));
       await client.getByTestId("vcs-refresh").click();

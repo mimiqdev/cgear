@@ -276,6 +276,8 @@ fn map_workspace_err(code: &'static str, err: anyhow::Error) -> ApiError {
 #[serde(rename_all = "camelCase")]
 pub struct DiffQuery {
     #[serde(default)]
+    pub metadata_only: bool,
+    #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub staged: Option<bool>,
@@ -477,10 +479,18 @@ pub(crate) async fn get_vcs_diff(
         GitDiffScope::Working
     };
     let path = query.path;
+    if query.metadata_only && path.as_deref().is_some_and(|p| !p.is_empty()) {
+        return Err(ApiError::bad_request("metadataOnly cannot be combined with path"));
+    }
     let target_ref = query.target_ref;
     let base_ref = query.base_ref;
     let ignore_whitespace = query.ignore_whitespace.unwrap_or(true);
     let snapshot = tokio::task::spawn_blocking(move || {
+        if query.metadata_only {
+            return vcs::git_diff_metadata(
+                root, scope, target_ref.as_deref(), base_ref.as_deref(), ignore_whitespace,
+            );
+        }
         vcs::git_diff_scoped(
             root,
             scope,
@@ -494,6 +504,22 @@ pub(crate) async fn get_vcs_diff(
     .map_err(|err| ApiError::internal(err.to_string()))?
     .map_err(|err| map_workspace_err("vcs_error", err))?;
     Ok(Json(snapshot))
+}
+
+pub(crate) async fn post_vcs_diff_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<cgear_contracts::ReviewDiffGroupRequest>, JsonRejection>,
+) -> ApiResult<cgear_contracts::ReviewDiffGroup> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let result = tokio::task::spawn_blocking(move || vcs::git_diff_group(root.as_ref(), &request))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(Json(result))
 }
 
 pub(crate) async fn post_vcs_init(
