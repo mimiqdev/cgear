@@ -329,6 +329,19 @@ async fn phase3_ergonomics_http_routes() {
         .unwrap_or("")
         .contains("invalid regex"));
 
+    // The user saw a branch that no longer matches the scratch checkout.
+    // Reject before invoking push, even when no remote has been configured.
+    let (status, stale) = http_request(
+        addr,
+        "POST",
+        "/api/threads/t-p3-search/vcs/push",
+        Some(&token),
+        Some(&json!({"expectedBranch":"previous-branch","setUpstream":true})),
+    )
+    .await;
+    assert_eq!(status, 400, "{stale}");
+    assert!(stale.to_string().contains("Branch changed before push"));
+
     // POST /api/threads/{id}/create-project reuses matching canonical project root
     let (status, from_thread_existing) = http_request(
         addr,

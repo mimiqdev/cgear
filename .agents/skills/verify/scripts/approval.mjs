@@ -104,6 +104,23 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await changes.click();
       const branch = client.getByTestId("vcs-branch");
       await branch.getByText("main", { exact: true }).waitFor();
+      let writes = 0;
+      client.on("request", req => {
+        if (/\/vcs\/(push|stacked-action)$/.test(req.url())) writes++;
+      });
+      await client.getByTestId("vcs-push").click();
+      await client.getByTestId("vcs-default-cancel").click();
+      await client.getByTestId("vcs-default-dialog").waitFor({state: "detached"});
+      await client.getByTestId("vcs-stacked-action-select").click();
+      await client.getByText("Commit & Push", { exact: true }).last().click();
+      const message = client.getByTestId("vcs-commit-input").locator("input,textarea");
+      await message.fill("Keep this draft");
+      await client.getByTestId("vcs-commit-submit").click();
+      await client.getByTestId("vcs-default-dialog").filter({hasText: "main"}).waitFor();
+      await client.keyboard.press("Escape");
+      await client.getByTestId("vcs-default-dialog").waitFor({state: "detached"});
+      record("default-branch", writes === 0 && await message.inputValue() === "Keep this draft",
+        "cancel push and escape stacked action without posting or losing the draft");
       let polls = 0;
       const countStatus = req => {
         if (req.url().endsWith("/threads/" + threadId + "/vcs/status")) polls++;
@@ -250,6 +267,12 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await notes.filter({hasText: "+" + start + " to +" + (start + 2)}).waitFor();
         record("review-range-" + mode, Number.isFinite(start), "Shift-click quotes three added lines");
         await client.getByTestId("vcs-clear-review").click();
+        await list.getByText(/Review sample 5996$/).first().click();
+        await client.getByTestId("vcs-review-comment-cancel").click();
+        await client.keyboard.press("Shift+ArrowDown");
+        await target.filter({hasText: "README.md:" + start + "-" + (start + 1)}).waitFor({timeout: 3000});
+        record("review-keys-" + mode, true, "Shift+Down extends from the restored review row");
+        await client.getByTestId("vcs-review-comment-cancel").click();
       }
       await splitToggle.click();
       fs.writeFileSync(readme, original);

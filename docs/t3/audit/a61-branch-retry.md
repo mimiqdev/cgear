@@ -12,3 +12,9 @@
 参照同一上游版本的 GitManager.ts、GitWorkflowService.ts 与 GitActionsControl.tsx。每次操作或重试单独生成 actionId，先注册监听再 POST。服务器在真实执行点发出 prepare、stage、commit、push、pull_request 中实际到达的阶段。gitActionProgress 按会话投递，客户端按环境、线程和动作匹配，HTTP 完成时释放监听。进度允许丢失，不含命令参数或钩子日志，不触发重复执行。最终成功或错误以 HTTP 返回为准。
 
 服务端和工作区 140 项 Rust 测试、NSH 定向 50 项与隔离 Chromium 108 项通过。证据 `2026-12-23T18-53-32-986Z-91e66b07-9a64-4e7d-9e7e-1b3dcf66ecbc` 中 stacked-progress 覆盖临时 pre-commit 钩子执行时的状态、耗时、另一会话不接收进度和重试仅推送。
+
+## 2026-12-24 默认分支推送确认
+
+核对同一上游版本 GitActionsControl.tsx 第 1262–1304 行及 GitActionsControl.logic.test.ts。Changes 以状态中的 isDefaultRef 判定，推送、设置上游重试及包含推送的组合操作确认后才发出，单独提交保持原流程。确认绑定环境、线程、分支及原组合请求。直接推送也传 expectedBranch，服务端发现已切换时返回 400。该检查无法阻止其他进程在检查之后切换分支。尚未加入一键新建特性分支和独立新建 PR 的默认分支提示。
+
+隔离 Chromium `2026-12-23T18-56-42-705Z-d8e787cc-5b03-4e12-8cd0-9b4ab73cee86` 验证取消推送、Esc 关闭组合确认、零写请求及消息草稿保留。NSH 用延迟切线程覆盖弹窗存续期间的目标切换。phase3_ergonomics_integration 验证推送目标过期时拒绝。

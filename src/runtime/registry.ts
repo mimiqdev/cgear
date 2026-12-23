@@ -1884,6 +1884,7 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     setUpstream = false,
+    expectedBranch?: string,
   ): Promise<GitOperationResult> {
     const connection = this.requireConnection(environmentId);
     return gitPushHttp(
@@ -1891,6 +1892,7 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       setUpstream,
+      expectedBranch,
     );
   }
 

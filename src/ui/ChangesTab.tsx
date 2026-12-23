@@ -739,6 +739,10 @@ export function ChangesTab(props: ChangesTabProps) {
   const stagingKey = signal<string | null>(null);
   const discardingKey = signal<string | null>(null);
   const confirmDiscardKey = signal<string | null>(null);
+  const pendingPush = signal<{
+    env: string; tid: string; branch: string; label: string; proceed: () => void;
+  } | null>(null);
+  let pushGeneration = 0;
   const pendingRollback = signal<PendingCheckpointRollback | null>(null);
   const rollingBackId = signal<string | null>(null);
   const rollbackError = signal<string | null>(null);
@@ -2298,6 +2302,8 @@ export function ChangesTab(props: ChangesTabProps) {
     newBranchName.set("");
     gitOpBusy.set(null);
     gitOpFeedback.set(null);
+    pendingPush.set(null);
+    pushGeneration += 1;
     stackedGeneration += 1;
     retryAction.set(null);
     commitMessage.set("");
@@ -2625,15 +2631,37 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const handleGitPush = async (setUpstream = false) => {
+  const confirmDefaultPush = () => {
+    const pending = pendingPush();
+    if (!pending) return;
+    pendingPush.set(null);
+    if (pending.env !== environmentId() || pending.tid !== threadId() ||
+        pending.branch !== currentBranch() || !status()?.isDefaultRef) return;
+    pending.proceed();
+  };
+
+  const handleGitPush = async (setUpstream = false, confirmed = false) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || gitOpBusy() !== null) return;
+    const branch = currentBranch();
+    if (!branch) {
+      actionError.set("Check out a branch before pushing.");
+      return;
+    }
+    if (!confirmed && status()?.isDefaultRef) {
+      pendingPush.set({ env, tid, branch, label: setUpstream ? "Push and set upstream" : "Push",
+        proceed: () => void handleGitPush(setUpstream, true) });
+      return;
+    }
+    const mine = ++pushGeneration;
+    const active = () => mounted && mine === pushGeneration && env === environmentId() && tid === threadId();
     gitOpBusy.set("push");
     gitOpFeedback.set(null);
     actionError.set(null);
     try {
-      const result = await props.registry.gitPush(env, tid, setUpstream);
+      const result = await props.registry.gitPush(env, tid, setUpstream, branch);
+      if (!active() || branch !== currentBranch()) return;
       if (result.ok) {
         gitOpFeedback.set({
           tone: "success",
@@ -2650,12 +2678,13 @@ export function ChangesTab(props: ChangesTabProps) {
         });
       }
     } catch (pushError) {
+      if (!active() || branch !== currentBranch()) return;
       gitOpFeedback.set({
         tone: "error",
         message: sanitizeGitMessage(describeError(pushError)),
       });
     } finally {
-      gitOpBusy.set(null);
+      if (active()) gitOpBusy.set(null);
     }
   };
 
@@ -2765,7 +2794,7 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const runStackedAction = async (retry = false) => {
+  const runStackedAction = async (retry = false, confirmed?: GitStackedActionRequest) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || commitBusy()) return;
@@ -2773,14 +2802,14 @@ export function ChangesTab(props: ChangesTabProps) {
     const branch = currentBranch();
     const title = prTitle().trim();
     const base = prBase().trim();
-    const request: GitStackedActionRequest | null = retry ? retryAction() : {
+    const request: GitStackedActionRequest | null = confirmed ?? (retry ? retryAction() : {
       action,
       message: commitMessage().trim(),
       stageAll: stageAll(),
       ...(branch ? { expectedBranch: branch } : {}),
       ...(action === "commit_push_pr" && title ? { prTitle: title } : {}),
       ...(action === "commit_push_pr" && base ? { prBase: base } : {}),
-    };
+    });
     if (!request) return;
     if (!request.message) {
       actionError.set("Enter a commit message.");
@@ -2788,6 +2817,12 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     if (request.action !== "commit" && (!branch || request.expectedBranch !== branch)) {
       actionError.set("Check out the intended branch and refresh before pushing.");
+      return;
+    }
+    if (!confirmed && request.action !== "commit" && branch && status()?.isDefaultRef) {
+      pendingPush.set({ env, tid, branch,
+        label: retry ? "Retry " + stackedStepLabel(request.resume?.step ?? "push") : stackedActionLabel(request.action, false),
+        proceed: () => void runStackedAction(retry, request) });
       return;
     }
     const mine = ++stackedGeneration;
@@ -4707,6 +4742,28 @@ export function ChangesTab(props: ChangesTabProps) {
         </Scroll>
       </If>
 
+      <Dialog
+        open={pendingPush() !== null}
+        accessibilityLabel="Confirm default branch action"
+        testID="vcs-default-dialog"
+        onOpenChange={({ open }) => { if (!open) pendingPush.set(null); }}
+        backdropClass="bg-black/40"
+        class="m-auto w-full max-w-md rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+      >
+        <View class="gap-3 p-5">
+          <Text class="text-base font-semibold">{`${pendingPush()?.label} on ${pendingPush()?.branch}?`}</Text>
+          <Text class="text-sm text-muted-foreground">This is the default branch. To keep changes separate, cancel and switch branches first.</Text>
+          <If when={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef}>
+            <Text role="alert" class="text-sm text-destructive">Branch changed. Cancel and review the new target.</Text>
+          </If>
+          <View class="flex-row justify-end gap-2">
+            <UiButton label="Cancel" testID="vcs-default-cancel" onPress={() => pendingPush.set(null)} />
+            <UiButton label="Continue" variant="primary" testID="vcs-default-confirm"
+              disabled={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef || commitBusy() || gitOpBusy() !== null}
+              onPress={confirmDefaultPush} />
+          </View>
+        </View>
+      </Dialog>
       <Dialog
         open={pendingRollback() !== null}
         animation="fade"

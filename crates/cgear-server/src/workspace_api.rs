@@ -238,6 +238,7 @@ impl Default for CommitsQuery {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct VcsPushBody {
+    pub expected_branch: Option<String>,
     #[serde(default)]
     pub set_upstream: bool,
 }
@@ -425,10 +426,16 @@ pub(crate) async fn post_vcs_push(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: VcsPushBody = parse_optional_json(&body)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let result = tokio::task::spawn_blocking(move || vcs::git_push(root, parsed.set_upstream))
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .map_err(|err| map_workspace_err("vcs_error", err))?;
+    let result = tokio::task::spawn_blocking(move || {
+        if let Some(expected) = parsed.expected_branch {
+            if forge::current_branch(&root).as_deref() != Some(expected.as_str()) {
+                return Err(ApiError::bad_request("Branch changed before push. Refresh and review the target."));
+            }
+        }
+        vcs::git_push(root, parsed.set_upstream).map_err(|err| map_workspace_err("vcs_error", err))
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))??;
     Ok(Json(result))
 }
 

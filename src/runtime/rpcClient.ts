@@ -911,10 +911,11 @@ export async function gitPush(
   token: string,
   threadId: ThreadId,
   setUpstream = false,
+  expectedBranch?: string,
 ): Promise<GitOperationResult> {
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/vcs/push"),
-    postJsonInit(token, { setUpstream }),
+    postJsonInit(token, { setUpstream, expectedBranch }),
   );
   return expectRecord<GitOperationResult>(payload, "VCS push");
 }

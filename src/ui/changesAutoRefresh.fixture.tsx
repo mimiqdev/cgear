@@ -158,6 +158,9 @@ function ChangesAutoRefreshFixture() {
         <Button testID="fix-thread-a" onPress={() => selectThread("t-a")}>
           <Text class="text-xs">Thread A</Text>
         </Button>
+        <Button testID="fix-switch-later" onPress={() => { setTimeout(() => selectThread("t-b"), 500); }}>
+          Switch later
+        </Button>
         <Button testID="fix-thread-b" onPress={() => selectThread("t-b")}>
           <Text class="text-xs">Thread B</Text>
         </Button>

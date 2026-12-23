@@ -462,3 +462,40 @@ test("large file diff recycles unified and split rows without another patch requ
     app.dispose();
   }
 });
+
+test("default push confirms once, cancels without writes and drops switched targets", async () => {
+  const net = makeNetwork();
+  const pushes: string[] = [];
+  for (const tid of ["t-a", "t-b"]) {
+    net.routes[`POST ${BASE}/api/threads/${tid}/vcs/push`] = () => {
+      pushes.push(tid);
+      return { status: 200, body: { ok: true, summary: "Pushed" } };
+    };
+  }
+  const app = await open("./changesAutoRefresh.fixture.tsx", {
+    platform: "linux", width: 900, height: 820, clock: {}, network: net.routes,
+  });
+  try {
+    await app.press("id:fix-setup");
+    await app.waitFor("id:vcs-file-unstaged-src/a.ts");
+    await app.press("id:vcs-push");
+    await app.press("id:vcs-default-cancel");
+    expect(pushes).toEqual([]);
+    await app.press("id:vcs-push");
+    await app.press("id:vcs-default-confirm");
+    await app.waitUntil(() => pushes.length === 1);
+    expect(pushes).toEqual(["t-a"]);
+    await app.waitUntil(() => count(net.calls, statusKey("t-a")) > 1);
+    await app.press("id:fix-switch-later");
+    await app.press("id:vcs-push");
+    await app.waitFor("id:vcs-default-dialog");
+    await app.clock!.runFor(510);
+    await app.waitFor("id:vcs-default-dialog", { state: "gone" });
+    await app.waitUntil(() => app.texts().includes("other"));
+    await app.press("id:vcs-push");
+    await app.waitUntil(() => pushes.length === 2);
+    expect(pushes).toEqual(["t-a", "t-b"]);
+  } finally {
+    app.dispose();
+  }
+});
