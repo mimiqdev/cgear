@@ -10,10 +10,12 @@ import {
   moveRightPanelSurfacesByStep,
   parseRightPanelDragPayload,
   planReopenRightPanelSurface,
+  pruneRightPanelSelection,
   reopenAllRightPanelSurfaces,
   resolveTabDragAutoScrollDirection,
   rightPanelSelectionIds,
   shiftClickSelection,
+  toggleRightPanelSelection,
 } from "./rightPanelTabs";
 import {
   createRightPanelSessionCache,
@@ -82,6 +84,22 @@ test("selection ranges follow the active tab, scope, and Shift-click toggle", ()
   expect(
     rightPanelSelectionIds(list, "files", { scope: "ctx", anchorId: "files", endId: "missing" }, "ctx"),
   ).toEqual([]);
+});
+
+test("touch selection toggles arbitrary tabs and prunes closed or duplicate ids", () => {
+  const toggled = toggleRightPanelSelection([], "files");
+  expect(toggled).toEqual(["files"]);
+  expect(toggleRightPanelSelection(toggled, "peers")).toEqual(["files", "peers"]);
+  expect(toggleRightPanelSelection(["files", "peers"], "files")).toEqual(["peers"]);
+  expect(toggleRightPanelSelection(["files"], "files")).toEqual([]);
+
+  expect(
+    pruneRightPanelSelection(
+      ["files", "closed", "peers", "files", "terminal"],
+      ["changes", "files", "peers"],
+    ),
+  ).toEqual(["files", "peers"]);
+  expect(pruneRightPanelSelection(["closed"], ["changes", "files"])).toEqual([]);
 });
 
 test("group and keyboard moves match T3 insertion order", () => {

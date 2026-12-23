@@ -281,6 +281,9 @@ export function RightPanelTabsFixture() {
         <Button testID="a75-panel-320" onPress={() => panelWidth.set(320)}>
           <Text class="text-xs">Width 320</Text>
         </Button>
+        <Button testID="a75-panel-390" onPress={() => panelWidth.set(390)}>
+          <Text class="text-xs">Width 390</Text>
+        </Button>
         <Button testID="a75-panel-fit" onPress={() => panelWidth.set(360)}>
           <Text class="text-xs">Fit</Text>
         </Button>

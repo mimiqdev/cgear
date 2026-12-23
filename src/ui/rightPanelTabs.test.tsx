@@ -476,3 +476,136 @@ test("overflow controls release their own width when tabs fit again", async () =
     app.dispose();
   }
 });
+
+test("390px touch selection toggles tabs, drags the selected group, and closes selected without activating", async () => {
+  const app = await open("./rightPanelTabs.fixture.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    network: makeNetwork(),
+  });
+  try {
+    await start(app);
+    await app.press("id:a75-panel-390");
+    await openTab(app, "files");
+    await openTab(app, "peers");
+    await app.press("id:inspector-tab-changes");
+    const all = [
+      "inspector-tab-changes",
+      "inspector-tab-files",
+      "inspector-tab-peers",
+    ];
+
+    // Long press opens the touch menu without activating or closing the tab.
+    await app.longPress("id:inspector-tab-files");
+    await app.waitFor("id:right-panel-tab-menu-select");
+    expect(app.texts()).toContain("Select tabs");
+    expect(app.shows("id:inspector-tab-files")).toBe(true);
+    expect(app.texts()).toContain("Review annotations (0)");
+    expect(app.texts().some((text) => text.includes("closed:0"))).toBe(true);
+
+    await app.press("id:right-panel-tab-menu-select");
+    await app.waitFor("id:right-panel-selection-bar");
+    expect(app.texts()).toContain("1 selected");
+    expect(app.texts()).toContain("Review annotations (0)");
+
+    // In touch selection mode a tap toggles membership instead of activating.
+    await app.press("id:inspector-tab-peers");
+    await app.waitUntil(() => app.texts().includes("2 selected"));
+    expect(app.texts()).toContain("Review annotations (0)");
+
+    // A long-press drag moves the whole selected group and leaves no menu open.
+    await app.dragAndHold("id:inspector-tab-files", "id:inspector-tab-changes", {
+      hold: 650,
+    });
+    expect(app.shows("id:right-panel-tab-menu-close")).toBe(false);
+    await app.drop();
+    await app.waitUntil(() => tabOrder(app, all).join(",") === "files,peers,changes");
+    expect(app.shows("id:inspector-tab-files")).toBe(true);
+    expect(app.shows("id:inspector-tab-peers")).toBe(true);
+    expect(app.texts()).toContain("Review annotations (0)");
+    expect(app.texts().some((text) => text.includes("closed:0"))).toBe(true);
+    expect(app.shows("id:right-panel-selection-bar")).toBe(true);
+
+    // Existing batch close keeps the unselected active tab and reopens both tabs.
+    await app.press("id:right-panel-selection-close");
+    await app.waitFor("id:inspector-tab-files", { state: "gone" });
+    await app.waitFor("id:inspector-tab-peers", { state: "gone" });
+    await app.waitFor("id:right-panel-selection-bar", { state: "gone" });
+    expect(app.shows("id:inspector-tab-changes")).toBe(true);
+    await app.press("id:right-panel-add-surface");
+    await app.waitFor("id:right-panel-reopen-all");
+    await app.press("id:right-panel-reopen-all");
+    await app.waitFor("id:inspector-tab-files");
+    await app.waitFor("id:inspector-tab-peers");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("touch long press and hidden close areas never activate or close by accident", async () => {
+  const app = await open("./rightPanelTabs.fixture.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    network: makeNetwork(),
+  });
+  try {
+    await start(app);
+    await app.press("id:a75-panel-390");
+    await openTab(app, "files");
+    await openTab(app, "peers");
+    await app.press("id:inspector-tab-changes");
+
+    // Tapping the inactive tab's hidden close area activates the tab instead of closing it.
+    await app.press("id:inspector-tab-close-files");
+    await app.waitFor("id:inspector-tab-files");
+    expect(app.shows("id:inspector-tab-files")).toBe(true);
+    expect(app.texts().some((text) => text.includes("closed:0"))).toBe(true);
+    await app.press("id:inspector-tab-changes");
+
+    // Long press on a tab and on its close area opens the menu without activation or closing.
+    await app.longPress("id:inspector-tab-files");
+    await app.waitFor("id:right-panel-tab-menu-select");
+    expect(app.shows("id:inspector-tab-files")).toBe(true);
+    expect(app.texts()).toContain("Review annotations (0)");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:right-panel-tab-menu-select", { state: "gone" });
+
+    await app.longPress("id:inspector-tab-close-files");
+    await app.waitFor("id:right-panel-tab-menu-select");
+    expect(app.shows("id:inspector-tab-files")).toBe(true);
+    expect(app.texts().some((text) => text.includes("closed:0"))).toBe(true);
+    expect(app.texts()).toContain("Review annotations (0)");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:right-panel-tab-menu-select", { state: "gone" });
+
+    // Clearing touch selection restores normal activation.
+    await app.longPress("id:inspector-tab-files");
+    await app.waitFor("id:right-panel-tab-menu-select");
+    await app.press("id:right-panel-tab-menu-select");
+    await app.waitFor("id:right-panel-selection-bar");
+    await app.press("id:inspector-tab-peers");
+    await app.waitUntil(() => app.texts().includes("2 selected"));
+    await app.press("id:right-panel-selection-clear");
+    await app.waitFor("id:right-panel-selection-bar", { state: "gone" });
+    await app.press("id:inspector-tab-files");
+    expect(app.shows("id:inspector-tab-files")).toBe(true);
+    expect(app.texts()).toContain("This folder is empty.");
+
+    // Normal touch drag reorders without leaving the long-press menu or misclosing.
+    const all = ["inspector-tab-changes", "inspector-tab-files", "inspector-tab-peers"];
+    await app.dragAndHold("id:inspector-tab-files", "id:inspector-tab-changes", {
+      hold: 650,
+    });
+    expect(app.shows("id:right-panel-tab-menu-select")).toBe(false);
+    await app.drop();
+    await app.waitUntil(() => tabOrder(app, all).join(",") === "files,changes,peers");
+    expect(app.shows("id:inspector-tab-files")).toBe(true);
+    expect(app.texts()).toContain("This folder is empty.");
+    expect(app.texts().some((text) => text.includes("closed:0"))).toBe(true);
+    expect(app.shows("id:right-panel-tab-menu-select")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
