@@ -155,8 +155,17 @@ impl Lab {
 }
 const FAKE: &str = r#"#!/usr/bin/env python3
 import json,sys,os
-if '--version' in sys.argv: sys.exit(0)
 def emit(**v): print(json.dumps(v),flush=True)
+if '--no-session-persistence' in sys.argv:
+ assert '--strict-mcp-config' in sys.argv
+ frame=json.loads(input())
+ assert frame['request']=={'subtype':'initialize'}
+ data={'models':[{'value':'default'}, {'value':'fixture','displayName':'Test model',
+       'supportsEffort':True,'supportedEffortLevels':['max','unknown','max','medium']}],
+       'account':{'tokenSource':'none','apiKeySource':'ANTHROPIC_API_KEY'}}
+ emit(type='control_response',response={'subtype':'success','request_id':frame['request_id'],'response':data})
+ assert sys.stdin.read()==''
+ sys.exit(0)
 def arg(k): return sys.argv[sys.argv.index(k)+1]
 sid=arg('--resume' if '--resume' in sys.argv else '--session-id')
 prompt=json.loads(input())['message']['content'][-1]['text']
@@ -194,9 +203,27 @@ async fn write_approval_is_scoped_and_stream_deduplicates() {
     }
 }
 #[tokio::test]
+async fn catalog_uses_cli_aliases_and_only_executable_effort_levels() {
+    let lab = Lab::new(FAKE).await;
+    let models = lab.adapter.list_models().await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].is_default, Some(true));
+    assert!(models[0].options.is_empty());
+    assert_eq!(models[1].id, "fixture");
+    assert_eq!(models[1].label.as_deref(), Some("Test model"));
+    assert_eq!(
+        models[1].options[0].values,
+        vec![
+            ProviderOptionValue::String("max".into()),
+            ProviderOptionValue::String("medium".into())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn plan_question_resume_after_reopen() {
     let mut lab = Lab::new(FAKE).await;
-    assert_eq!(lab.adapter.list_models().await.unwrap().len(), 4);
+
     let mut turn = lab.turn("plan");
     turn.runtime_policy.interaction_mode = InteractionMode::Plan;
     lab.adapter.start_turn(turn).await.unwrap();
@@ -285,6 +312,8 @@ async fn interrupt_reaps_child_without_settling_next_run() {
 async fn real_cli_loopback_permissions() {
     for allow in [false, true] {
         let mut lab = Lab::new(include_str!("loopback.py")).await;
+        let models = lab.adapter.list_models().await.unwrap();
+        assert!(models.iter().any(|m| m.id == "sonnet" && m.label.is_some()));
         lab.verify_write(allow).await;
         lab.adapter
             .start_turn(lab.turn("resume-probe"))

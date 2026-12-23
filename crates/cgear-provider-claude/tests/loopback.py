@@ -8,6 +8,8 @@ import sys
 import threading
 
 home = os.path.dirname(os.path.realpath(__file__))
+if "--no-session-persistence" in sys.argv:
+    os.chdir(home)
 if not os.path.basename(home).startswith("cgear-") or (
     "--version" not in sys.argv and os.path.commonpath([home, os.getcwd()]) != home
 ):

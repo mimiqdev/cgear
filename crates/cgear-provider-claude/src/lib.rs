@@ -12,6 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod catalog;
 mod mcp;
 mod stream;
 type Events = mpsc::UnboundedSender<ProviderEvent>;
@@ -77,6 +78,17 @@ fn prompt(input: &ProviderStartTurnInput) -> Result<Value, Error> {
     Ok(json!({"type":"user","message":{"role":"user","content":blocks}}))
 }
 
+async fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: this child leads a private process group created above.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+}
+
 impl ClaudeAdapter {
     pub fn new(instance: ProviderInstanceId, binary: String) -> Self {
         Self {
@@ -93,19 +105,6 @@ impl ClaudeAdapter {
             .env_remove("CGEAR_MCP_URL");
         #[cfg(unix)]
         cmd.process_group(0);
-        cmd
-    }
-    fn launch(&self, session: &Session, input: &ProviderStartTurnInput) -> Result<Child, Error> {
-        let mut cmd = self.command();
-        let mut policy = input.runtime_policy.clone();
-        let opened = &session.open.runtime_policy;
-        policy.runtime_mode = narrow_runtime_mode(policy.runtime_mode, opened.runtime_mode);
-        if let Some(limit) = opened.max_runtime_mode {
-            policy.runtime_mode = narrow_runtime_mode(policy.runtime_mode, limit);
-        }
-        if opened.interaction_mode == InteractionMode::Plan {
-            policy.interaction_mode = InteractionMode::Plan;
-        }
         cmd.args([
             "--print",
             "--verbose",
@@ -119,15 +118,27 @@ impl ClaudeAdapter {
             "--strict-mcp-config",
             "--setting-sources",
             "user",
-            "--permission-mode",
-            permission(&policy),
-        ])
-        .arg(if session.resume {
-            "--resume"
-        } else {
-            "--session-id"
-        })
-        .arg(&session.native);
+        ]);
+        cmd
+    }
+    fn launch(&self, session: &Session, input: &ProviderStartTurnInput) -> Result<Child, Error> {
+        let mut cmd = self.command();
+        let mut policy = input.runtime_policy.clone();
+        let opened = &session.open.runtime_policy;
+        policy.runtime_mode = narrow_runtime_mode(policy.runtime_mode, opened.runtime_mode);
+        if let Some(limit) = opened.max_runtime_mode {
+            policy.runtime_mode = narrow_runtime_mode(policy.runtime_mode, limit);
+        }
+        if opened.interaction_mode == InteractionMode::Plan {
+            policy.interaction_mode = InteractionMode::Plan;
+        }
+        cmd.args(["--permission-mode", permission(&policy)])
+            .arg(if session.resume {
+                "--resume"
+            } else {
+                "--session-id"
+            })
+            .arg(&session.native);
         if let Some(cwd) = &input.runtime_policy.cwd {
             cmd.current_dir(cwd);
         }
@@ -139,9 +150,7 @@ impl ClaudeAdapter {
         }
         for option in &input.model_selection.options {
             match (option.id.as_str(), &option.value) {
-                ("effort", ProviderOptionValue::String(s))
-                    if matches!(s.as_str(), "low" | "medium" | "high" | "xhigh" | "max") =>
-                {
+                ("effort", ProviderOptionValue::String(s)) if catalog::valid_effort(s) => {
                     cmd.arg("--effort").arg(s);
                 }
                 _ => {
@@ -199,40 +208,7 @@ impl ProviderAdapter for ClaudeAdapter {
         }
     }
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, Error> {
-        let status = timeout(
-            Duration::from_secs(5),
-            self.command()
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status(),
-        )
-        .await;
-        if !matches!(status,Ok(Ok(s)) if s.success()) {
-            return Err(Error::SessionOpenFailed("Claude CLI unavailable".into()));
-        }
-        Ok(["default", "sonnet", "opus", "haiku"]
-            .into_iter()
-            .map(|id| ProviderModelInfo {
-                id: id.into(),
-                label: Some(format!("Claude {id}")),
-                description: Some("Claude Code alias".into()),
-                is_default: Some(id == "default"),
-                context_window: None,
-                options: if id == "haiku" {
-                    vec![]
-                } else {
-                    vec![ProviderModelOption {
-                        id: "effort".into(),
-                        values: ["low", "medium", "high"]
-                            .into_iter()
-                            .map(|v| ProviderOptionValue::String(v.into()))
-                            .collect(),
-                        default: None,
-                    }]
-                },
-            })
-            .collect())
+        catalog::probe(self).await
     }
     async fn open_session(
         &self,
@@ -298,14 +274,7 @@ impl ProviderAdapter for ClaudeAdapter {
             if !matches!(result, Ok(None))
                 || timeout(Duration::from_secs(2), child.wait()).await.is_err()
             {
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    // SAFETY: this child leads a private process group created above.
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
-                }
-                let _ = child.kill().await;
+                terminate(&mut child).await;
             }
             let Some(registry) = sessions_ref.upgrade() else {
                 return;

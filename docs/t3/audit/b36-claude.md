@@ -1,5 +1,12 @@
 # B36 Claude 驱动与原生 CLI stream-json 边界 · 2026-12-23
 
+## 2026-12-24 动态模型目录与状态
+
+对照上游 `739704f1` 的 `apps/server/src/provider/ClaudeProvider.ts`（claudeAuthStatus、checkClaudeProviderStatus）与 `Drivers/ClaudeDriver.ts`。本批取代下文首批的固定四个别名。探测以独立 CLI 进程发送 initialize，限时 25 秒，禁用会话持久化，不发送用户提示词。模型按 CLI 返回顺序去重，effort 取声明与启动参数支持值的交集。空目录和协议失败返回错误。第一方明确无登录信息时提示主机登录。API key、订阅信息和其他云后端不会仅因 tokenSource 为 none 被误判。本地只从服务进程环境识别 ANTHROPIC_BASE_URL 覆盖，未解析用户设置中的自定义地址。
+
+- Claude 驱动 9 项通过（含真实 CLI 2.1.353 隔离探针），Clippy 严格检查通过。
+- `drive.mjs --claude` 11 项通过，证据 `2026-12-23T20-46-09-069Z-8dcc8c81-b6e2-4e3b-9a6f-ce5c2b9bfc65`。临时服务的 `/api/providers` 返回 5 个选项，Sonnet 提供 low、medium、high、xhigh、max，未出现原始账号字段。审批和跨驱动回投回归通过。测试服务使用本地合成模型，目录存在不证明实际账号额度或模型授权。
+
 ## 2026-12-24 跨驱动投递验收
 
 在隔离服务上运行 `drive.mjs --claude`，真实 Claude Code 通过本地 SSE 依次请求目录和派发工具，两次由 Chromium 人工审批路径确认。模拟 Pi 在独立子线程返回固定内容，驱动使用相同原生会话继续。回环模型仅在上一轮回答存在并收到子任务结果时返回 `Received!`。验证父线程共两轮、一个已完成子任务、一条带子线程来源的结构化通知、对应的 delivered 运行 ID 和两条助手回复。浏览器只显示原始提问一个用户气泡。

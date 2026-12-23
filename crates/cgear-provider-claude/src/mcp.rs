@@ -56,6 +56,42 @@ pub(super) fn servers(
     Ok(servers)
 }
 
+pub(super) async fn control(
+    stdin: &mut ChildStdin,
+    lines: &mut Lines<BufReader<tokio::process::ChildStdout>>,
+    request: Value,
+) -> Result<Value, String> {
+    let id = Uuid::new_v4().to_string();
+    stream::write(
+        stdin,
+        json!({"type":"control_request","request_id":id,"request":request}),
+    )
+    .await?;
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|_| "Claude control stream error")?
+            .ok_or("Claude exited during initialization")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut frame: Value =
+            serde_json::from_str(&line).map_err(|_| "Invalid Claude control response")?;
+        if frame["type"] == "system" {
+            continue;
+        }
+        let reply = &frame["response"];
+        if frame["type"] != "control_response"
+            || reply["request_id"] != id
+            || reply["subtype"] != "success"
+        {
+            return Err("Claude rejected control request".into());
+        }
+        return Ok(frame["response"]["response"].take());
+    }
+}
+
 pub(super) async fn configure(
     stdin: &mut ChildStdin,
     lines: &mut Lines<BufReader<tokio::process::ChildStdout>>,
@@ -65,50 +101,20 @@ pub(super) async fn configure(
         return Ok(());
     }
 
-    for request in [
-        json!({"subtype":"initialize"}),
+    control(stdin, lines, json!({"subtype":"initialize"})).await?;
+    let data = control(
+        stdin,
+        lines,
         json!({"subtype":"mcp_set_servers","servers":servers}),
-    ] {
-        let id = Uuid::new_v4().to_string();
-        stream::write(
-            stdin,
-            json!({"type":"control_request","request_id":id,"request":request}),
-        )
-        .await?;
-        loop {
-            let line = lines
-                .next_line()
-                .await
-                .map_err(|_| "Claude MCP stream error")?
-                .ok_or("Claude exited during MCP setup")?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let frame: Value =
-                serde_json::from_str(&line).map_err(|_| "Invalid Claude MCP response")?;
-            if frame["type"] == "system" {
-                continue;
-            }
-            let reply = &frame["response"];
-            if frame["type"] != "control_response"
-                || reply["request_id"] != id
-                || reply["subtype"] != "success"
-            {
-                return Err("Claude rejected MCP configuration".into());
-            }
-            if request["subtype"] == "mcp_set_servers" {
-                let data = &reply["response"];
-                // Claude can report transport errors even in a successful control response.
-                if !data["errors"].as_object().is_some_and(|m| m.is_empty())
-                    || !data["added"]
-                        .as_array()
-                        .is_some_and(|a| servers.keys().all(|k| a.iter().any(|v| v == k)))
-                {
-                    return Err("Claude could not connect to configured MCP servers".into());
-                }
-            }
-            break;
-        }
+    )
+    .await?;
+    // Claude can report transport errors even in a successful control response.
+    if !data["errors"].as_object().is_some_and(|m| m.is_empty())
+        || !data["added"]
+            .as_array()
+            .is_some_and(|a| servers.keys().all(|k| a.iter().any(|v| v == k)))
+    {
+        return Err("Claude could not connect to configured MCP servers".into());
     }
     Ok(())
 }

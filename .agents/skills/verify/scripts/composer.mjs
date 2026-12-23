@@ -314,6 +314,13 @@ async function checkProviderOrHandoff(page, baseUrl, token, evidenceDir, record,
   const [{ id: projectId }] = await request("/api/projects");
   const { environmentId } = await request("/api/environment");
   if (claudeProject) {
+    const provider = (await request("/api/providers")).find(row => row.instanceId === "claude");
+    const sonnet = provider?.models.find(model => model.id === "sonnet");
+    const effort = sonnet?.options?.find(option => option.id === "effort");
+    record("claude-probe", provider?.status.type === "ready" && provider.driver === "claudeAgent" &&
+      sonnet?.label && sonnet.description && effort?.values.includes("high") &&
+      !/"(email|account|tokenSource|apiKeySource|subscriptionType)":/.test(JSON.stringify(provider)),
+      `CLI catalog with ${provider?.models.length} models, Sonnet effort: ${effort?.values.join(", ")}`);
     for (const action of ["deny", "approve", "catalog"]) {
       const threadId = "thr_" + crypto.randomUUID();
       const catalog = action === "catalog";
