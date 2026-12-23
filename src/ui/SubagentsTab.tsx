@@ -1,213 +1,143 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import type { ViewRef } from "nsh";
+import { computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 
 import type {
-  DelegatedTaskId,
-  DelegatedTaskRecord,
   RunId,
   ThreadId,
-  ThreadShell,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
 import { ChatComposer } from "./ChatComposer";
+import { SubagentStatusBar } from "./SubagentStatusBar";
 import { Timeline } from "./Timeline";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon, type IconName } from "./icons";
 import {
   describeError,
   dispatchChecked,
   isQuestionRequest,
-  type Tone,
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import {
+  buildSubagentContextKey,
+  deliveryNoteForTask,
+  findOwnerTaskForChild,
+  formatSubagentElapsed,
+  formatSubagentSummaryFooter,
+  isSubagentStatusActive,
+  resolveOpenParentAction,
+  resolveSubagentAttentionKind,
+  resolveSubagentDisplayStatus,
+  resolveSubagentModelMeta,
+  resolveSubagentProgressLabel,
+  resolveSubagentStopTarget,
+  SubagentCancelTracker,
+  subagentStatusPillMeta,
+  summarizeSubagents,
+  wakePolicyLabel,
+  type SubagentDisplayStatus,
+  type SubagentListEntry,
+  type SubagentStopTarget,
+  type SubagentSummary,
+} from "./subagents";
+
+export {
+  isSubagentStatusActive,
+  summarizeSubagents,
+  type SubagentDisplayStatus,
+  type SubagentListEntry,
+  type SubagentSummary,
+};
 
 export interface SubagentsTabProps {
   registry: ClientRegistry;
   selectedSubagentId: ThreadId | null;
   onSelectSubagent: (threadId: ThreadId | null) => void;
   onOpenInMainView?: (threadId: ThreadId) => void;
+  onOpenParent?: (parentThreadId: ThreadId) => void;
   onOpenFile?: (path: string) => void;
+  cancelTracker?: SubagentCancelTracker;
 }
 
-export type SubagentDisplayStatus =
-  | "running"
-  | "waiting_approval"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "idle";
+const FOCUS_RING_CLASS =
+  "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
 
-export interface SubagentListEntry {
-  readonly id: ThreadId;
-  readonly title: string;
-  readonly role?: string;
-  readonly model?: string;
-  readonly summary?: string;
-  readonly status: SubagentDisplayStatus;
-  readonly activeRunId: RunId | null;
-  readonly taskId?: DelegatedTaskId;
-  readonly hasPendingApproval: boolean;
-  readonly hasPendingQuestion: boolean;
-  readonly updatedAt: string;
-}
-
-export interface SubagentSummary {
-  readonly entries: SubagentListEntry[];
-  readonly runningCount: number;
-  readonly totalCount: number;
-}
-
-function resolveDisplayStatus(
-  thread: ThreadShell | undefined,
-  task: DelegatedTaskRecord | undefined,
-  hasPendingApproval: boolean,
-  hasPendingQuestion: boolean,
-): SubagentDisplayStatus {
-  if (hasPendingApproval || hasPendingQuestion || thread?.status === "waiting_approval") {
-    return "waiting_approval";
-  }
-  if (
-    thread?.status === "running" ||
-    task?.workState === "working" ||
-    task?.workState === "waiting_for_children" ||
-    task?.status === "running" ||
-    task?.status === "queued"
-  ) {
-    return "running";
-  }
-  if (thread?.status === "error" || task?.workState === "failed" || task?.status === "failed") {
-    return "failed";
-  }
-  if (
-    thread?.status === "interrupted" ||
-    task?.workState === "cancelled" ||
-    task?.status === "cancelled" ||
-    task?.status === "interrupted"
-  ) {
-    return "cancelled";
-  }
-  if (
-    task?.workState === "completed" ||
-    task?.workState === "result_available" ||
-    task?.status === "completed"
-  ) {
-    return "completed";
-  }
-  return "idle";
-}
-
-function statusPillMeta(
-  status: SubagentDisplayStatus,
-  compact = false,
-): { label: string; tone: Tone } {
-  switch (status) {
-    case "running":
-      return { label: "Running", tone: "info" };
-    case "waiting_approval":
-      return { label: compact ? "Waiting" : "Waiting approval", tone: "warning" };
-    case "completed":
-      return { label: compact ? "Done" : "Completed", tone: "success" };
-    case "failed":
-      return { label: "Failed", tone: "danger" };
-    case "cancelled":
-      return { label: "Cancelled", tone: "neutral" };
-    case "idle":
-      return { label: "Idle", tone: "neutral" };
-  }
-}
-
-export function isSubagentStatusActive(status: SubagentDisplayStatus): boolean {
-  return status === "running" || status === "waiting_approval";
-}
-
-function isStatusActive(status: SubagentDisplayStatus): boolean {
-  return isSubagentStatusActive(status);
-}
-
-/**
- * Collects delegated tasks on the active thread detail together with any child
- * threads marked `relationshipToParent === "subagent"`.
- */
-export function summarizeSubagents(
-  store: EnvironmentStore | null,
-  parentThreadId: ThreadId | null,
-): SubagentSummary {
-  if (store === null || parentThreadId === null) {
-    return { entries: [], runningCount: 0, totalCount: 0 };
-  }
-
-  const threads = store.threads();
-  const threadsById = new Map<ThreadId, ThreadShell>();
-  for (const thread of threads) {
-    threadsById.set(thread.id, thread);
-  }
-
-  const parentDetail = store.getThreadDetail(parentThreadId);
-  const taskByChildId = new Map<ThreadId, DelegatedTaskRecord>();
-  for (const task of parentDetail?.delegatedTasks ?? []) {
-    const existing = taskByChildId.get(task.childThreadId);
-    if (existing === undefined || task.updatedAt >= existing.updatedAt) {
-      taskByChildId.set(task.childThreadId, task);
-    }
-  }
-
-  const childIds = new Set<ThreadId>(taskByChildId.keys());
-  for (const thread of threads) {
-    if (
-      thread.lineage.parentThreadId === parentThreadId &&
-      thread.lineage.relationshipToParent === "subagent"
-    ) {
-      childIds.add(thread.id);
-    }
-  }
-
-  const entries: SubagentListEntry[] = [];
-  let runningCount = 0;
-
-  for (const childId of childIds) {
-    const task = taskByChildId.get(childId);
-    const thread = threadsById.get(childId);
-    const hasPendingApproval =
-      task?.hasPendingApproval === true || thread?.status === "waiting_approval";
-    const hasPendingQuestion = task?.hasPendingQuestion === true;
-    const status = resolveDisplayStatus(thread, task, hasPendingApproval, hasPendingQuestion);
-    if (isStatusActive(status)) runningCount += 1;
-
-    const updatedAt =
-      thread !== undefined && task !== undefined
-        ? thread.updatedAt >= task.updatedAt
-          ? thread.updatedAt
-          : task.updatedAt
-        : (thread?.updatedAt ?? task?.updatedAt ?? "");
-
-    entries.push({
-      id: childId,
-      title: task?.title || thread?.title || "Subagent",
-      ...(task?.role !== undefined ? { role: task.role } : {}),
-      model: task?.modelSelection.model ?? thread?.modelSelection.model,
-      ...(task?.summary !== undefined
-        ? { summary: task.summary }
-        : thread?.latestMessagePreview !== null && thread?.latestMessagePreview !== undefined
-          ? { summary: thread.latestMessagePreview }
-          : {}),
-      status,
-      activeRunId: thread?.activeRunId ?? task?.childRunId ?? null,
-      ...(task !== undefined ? { taskId: task.taskId } : {}),
-      hasPendingApproval,
-      hasPendingQuestion,
-      updatedAt,
+function useTrackerVersion(tracker: () => SubagentCancelTracker) {
+  const version = signal(0);
+  effect(() => {
+    const current = tracker();
+    return current.subscribe(() => {
+      version.update((n) => n + 1);
     });
-  }
-
-  entries.sort((a, b) => {
-    const aActive = isStatusActive(a.status);
-    const bActive = isStatusActive(b.status);
-    if (aActive !== bActive) return aActive ? -1 : 1;
-    if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
-    return a.title.localeCompare(b.title);
   });
+  return version;
+}
 
-  return { entries, runningCount, totalCount: entries.length };
+function useElapsedNow(active: () => boolean) {
+  const nowMs = signal(Date.now());
+  effect(() => {
+    if (!active()) return;
+    nowMs.set(Date.now());
+    const timer = setInterval(() => {
+      nowMs.set(Date.now());
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+    };
+  });
+  return nowMs;
+}
+
+function buildStopCommand(
+  target: SubagentStopTarget,
+  reason: string,
+) {
+  if (target.kind === "delegatedTask") {
+    return {
+      type: "delegatedTaskCancel" as const,
+      parentThreadId: target.parentThreadId,
+      taskId: target.taskId,
+      reason,
+    };
+  }
+  return {
+    type: "runInterrupt" as const,
+    threadId: target.threadId,
+    ...(target.runId !== null ? { runId: target.runId } : {}),
+    reason,
+  };
+}
+
+function FocusableIconButton(props: {
+  icon: IconName;
+  accessibilityLabel: string;
+  onPress: () => void;
+  disabled?: boolean;
+  tone?: "default" | "danger";
+  testID?: string;
+}) {
+  return (
+    <Button
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel}
+      onPress={props.onPress}
+      testID={props.testID}
+      class={`size-6 shrink-0 items-center justify-center rounded-md transition active:opacity-80 disabled:opacity-35 ${FOCUS_RING_CLASS}`}
+      classList={{
+        "hover:bg-red-500/10": props.tone === "danger",
+        "hover:bg-accent/80": props.tone !== "danger",
+      }}
+    >
+      <UiIcon
+        name={props.icon}
+        class={
+          props.tone === "danger"
+            ? "size-3 shrink-0 tint-red-600 dark:tint-red-400"
+            : "size-3 shrink-0 tint-muted-foreground"
+        }
+      />
+    </Button>
+  );
 }
 
 export function SubagentsTab(props: SubagentsTabProps) {
@@ -217,6 +147,9 @@ export function SubagentsTab(props: SubagentsTabProps) {
         <SubagentsListView
           registry={props.registry}
           onSelectSubagent={props.onSelectSubagent}
+          onOpenInMainView={props.onOpenInMainView}
+          onOpenParent={props.onOpenParent}
+          cancelTracker={props.cancelTracker}
         />
       </If>
       <If when={props.selectedSubagentId}>
@@ -228,7 +161,9 @@ export function SubagentsTab(props: SubagentsTabProps) {
             onClose={() => props.onSelectSubagent(null)}
             onOpenSubagent={(childId) => props.onSelectSubagent(childId)}
             onOpenInMainView={props.onOpenInMainView}
+            onOpenParent={props.onOpenParent}
             onOpenFile={props.onOpenFile}
+            cancelTracker={props.cancelTracker}
           />
         )}
       </If>
@@ -239,32 +174,185 @@ export function SubagentsTab(props: SubagentsTabProps) {
 function SubagentsListView(props: {
   registry: ClientRegistry;
   onSelectSubagent: (threadId: ThreadId) => void;
+  onOpenInMainView?: (threadId: ThreadId) => void;
+  onOpenParent?: (parentThreadId: ThreadId) => void;
+  cancelTracker?: SubagentCancelTracker;
 }) {
+  const tracker = computed(() => props.cancelTracker ?? trackerFor(props.registry));
+  const trackerVersion = useTrackerVersion(tracker);
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const store = computed(() => props.registry.activeStore());
   const parentThreadId = computed(() => props.registry.activeThreadId());
+  const contextKey = computed(() =>
+    buildSubagentContextKey(environmentId(), parentThreadId()),
+  );
   const summary = computed(() => summarizeSubagents(store(), parentThreadId()));
   const entries = computed(() => summary().entries);
   const runningCount = computed(() => summary().runningCount);
-  const stoppingId = signal<ThreadId | null>(null);
-  const actionError = signal<string | null>(null);
+  const waitingCount = computed(
+    () => summary().waitingApprovalCount + summary().waitingQuestionCount,
+  );
+  const activeWorkingCount = computed(() =>
+    Math.max(0, runningCount() - waitingCount()),
+  );
+  const hasActive = computed(() => runningCount() > 0);
+  const nowMs = useElapsedNow(hasActive);
 
-  const stopSubagent = async (entry: SubagentListEntry) => {
+  const activeThreadShell = computed(() => {
+    const id = parentThreadId();
+    if (id === null) return null;
+    return store()?.threads().find((entry) => entry.id === id) ?? null;
+  });
+
+  const headerParentAction = computed(() => {
+    const activeId = parentThreadId();
+    if (activeId === null) return null;
+    const ownerParentId = activeThreadShell()?.lineage.parentThreadId ?? null;
+    return resolveOpenParentAction({
+      ownerParentId,
+      activeMainThreadId: activeId,
+      subagentThreadId: activeId,
+      hasCustomCallback: props.onOpenParent !== undefined,
+      hasOpenInMainView: props.onOpenInMainView !== undefined,
+    });
+  });
+
+  const actionError = computed(() => {
+    void trackerVersion();
+    return tracker().getContextError(contextKey());
+  });
+
+  const footerText = computed(() => formatSubagentSummaryFooter(summary()));
+
+  // Prune accepted stop locks when authoritative store state becomes terminal or advances.
+  effect(() => {
     const envId = environmentId();
-    if (envId === null || stoppingId() !== null) return;
-    stoppingId.set(entry.id);
-    actionError.set(null);
+    const currentStore = store();
+    void entries();
+    if (envId === null || currentStore === null) return;
+    tracker().prune(envId, currentStore);
+  });
+
+  // Track focused row for ArrowUp/ArrowDown/Home/End keyboard navigation across rows.
+  const focusedRowId = signal<ThreadId | null>(null);
+  const rowRefs = new Map<ThreadId, ViewRef>();
+
+  effect(() => {
+    const currentEntries = entries();
+    const activeId = focusedRowId();
+    if (activeId === null || currentEntries.length === 0) return;
+
+    const focusAt = (index: number) => {
+      const list = entries();
+      if (list.length === 0) return;
+      const clamped = Math.max(0, Math.min(list.length - 1, index));
+      const target = list[clamped]!;
+      focusedRowId.set(target.id);
+      rowRefs.get(target.id)?.focus();
+    };
+
+    const currentIndex = () => {
+      const list = entries();
+      const id = focusedRowId();
+      if (id === null) return 0;
+      const idx = list.findIndex((item) => item.id === id);
+      return idx === -1 ? 0 : idx;
+    };
+
+    const unbinders = [
+      keymap.bind(
+        "down",
+        () => {
+          const list = entries();
+          if (list.length === 0) return;
+          focusAt((currentIndex() + 1) % list.length);
+        },
+        { when: "notEditing" },
+      ),
+      keymap.bind(
+        "up",
+        () => {
+          const list = entries();
+          if (list.length === 0) return;
+          focusAt((currentIndex() - 1 + list.length) % list.length);
+        },
+        { when: "notEditing" },
+      ),
+      keymap.bind("home", () => focusAt(0), { when: "notEditing" }),
+      keymap.bind("end", () => focusAt(entries().length - 1), { when: "notEditing" }),
+    ];
+
+    return () => {
+      for (const unbind of unbinders) unbind();
+    };
+  });
+
+  // Clear stale row focus when switching parent thread/environment or row disappears.
+  let lastListContextKey = "";
+  effect(() => {
+    const key = contextKey();
+    const list = entries();
+    if (key !== lastListContextKey) {
+      lastListContextKey = key;
+      focusedRowId.set(null);
+      return;
+    }
+    const activeId = focusedRowId();
+    if (activeId !== null && !list.some((item) => item.id === activeId)) {
+      focusedRowId.set(null);
+    }
+  });
+
+  const stopSubagent = async (entryId: ThreadId) => {
+    const envId = environmentId();
+    const parentId = parentThreadId();
+    if (envId === null || parentId === null) return;
+    if (props.registry.activeEnvironmentId() !== envId) return;
+    if (props.registry.activeThreadId() !== parentId) return;
+
+    const liveEntry = summary().entries.find((item) => item.id === entryId);
+    const target = liveEntry?.stopTarget ?? null;
+    if (target === null) return;
+
+    const currentTracker = tracker();
+    const reqContextKey = buildSubagentContextKey(envId, parentId);
+    const lockKey = currentTracker.begin(envId, target, reqContextKey);
+    if (lockKey === null) return;
+
     try {
-      await dispatchChecked(props.registry, envId, {
-        type: "runInterrupt",
-        threadId: entry.id,
-        ...(entry.activeRunId !== null ? { runId: entry.activeRunId } : {}),
-        reason: "Stopped from subagents panel.",
-      });
+      await dispatchChecked(
+        props.registry,
+        envId,
+        buildStopCommand(target, "Stopped from subagents panel."),
+      );
+      currentTracker.markAccepted(lockKey);
+      currentTracker.prune(envId, props.registry.getStore(envId) ?? null);
     } catch (error) {
-      actionError.set(describeError(error));
-    } finally {
-      stoppingId.set(null);
+      currentTracker.markFailed(lockKey, reqContextKey, describeError(error));
+    }
+  };
+
+  const openSubagent = (entryId: ThreadId) => {
+    const envId = environmentId();
+    if (envId === null || props.registry.activeEnvironmentId() !== envId) return;
+    props.onSelectSubagent(entryId);
+  };
+
+  const openInMain = (entryId: ThreadId) => {
+    const envId = environmentId();
+    if (envId === null || props.registry.activeEnvironmentId() !== envId) return;
+    props.onOpenInMainView?.(entryId);
+  };
+
+  const openHeaderParent = () => {
+    const envId = environmentId();
+    const action = headerParentAction();
+    if (envId === null || action === null) return;
+    if (props.registry.activeEnvironmentId() !== envId) return;
+    if (action.mode === "callback") {
+      props.onOpenParent?.(action.parentThreadId);
+    } else if (action.mode === "main") {
+      props.onOpenInMainView?.(action.parentThreadId);
     }
   };
 
@@ -277,15 +365,43 @@ function SubagentsListView(props: {
             {`Subagents (${entries().length})`}
           </Text>
         </View>
-        <If when={runningCount() > 0}>
-          <UiBadge label={`${runningCount()} running`} tone="info" />
-        </If>
+        <View class="flex-row items-center gap-1 shrink-0">
+          <If when={waitingCount() > 0}>
+            <UiBadge
+              label={`${waitingCount()} waiting`}
+              tone="warning"
+              testID="subagents-waiting-badge"
+            />
+          </If>
+          <If when={activeWorkingCount() > 0}>
+            <UiBadge
+              label={`${activeWorkingCount()} running`}
+              tone="info"
+              testID="subagents-running-badge"
+            />
+          </If>
+          <If when={headerParentAction() !== null && headerParentAction()!.mode !== "already-active"}>
+            <Button
+              onPress={openHeaderParent}
+              accessibilityLabel="Open parent thread in main view"
+              testID="subagents-list-open-parent"
+              class={`h-6 shrink-0 flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 text-xs font-medium text-foreground hover:bg-accent/80 active:opacity-80 ${FOCUS_RING_CLASS}`}
+            >
+              <Text class="text-xs leading-none text-muted-foreground">↖</Text>
+              <Text class="text-[11px] font-medium leading-none">Parent</Text>
+            </Button>
+          </If>
+        </View>
       </View>
 
       <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-1">
         <If when={actionError() !== null}>
-          <View class="px-1 pb-1">
-            <UiErrorBanner message={actionError()} />
+          <View class="px-1 pb-1" testID="subagents-action-error">
+            <UiErrorBanner
+              message={actionError()}
+              actionLabel="Dismiss"
+              onAction={() => tracker().clearContextError(contextKey())}
+            />
           </View>
         </If>
 
@@ -301,55 +417,228 @@ function SubagentsListView(props: {
 
         <Each of={entries()} key={(entry) => entry.id}>
           {(entry) => {
-            const pill = computed(() => statusPillMeta(entry().status));
-            const preview = computed(
-              () => entry().summary || entry().role || entry().model || "",
+            const pill = computed(() =>
+              subagentStatusPillMeta(entry().status, {
+                attentionKind: entry().attentionKind,
+                workState: entry().workState,
+                taskStatus: entry().taskStatus,
+                threadStatus: entry().threadStatus,
+                compact: true,
+              }),
             );
-            const active = computed(() => isStatusActive(entry().status));
+            const active = computed(() => isSubagentStatusActive(entry().status));
+            const elapsed = computed(() =>
+              formatSubagentElapsed(
+                entry().startedAt,
+                entry().completedAt,
+                nowMs(),
+                active(),
+              ),
+            );
+            const clampedDepth = computed(() => Math.min(entry().depth, 3));
+            const isStopLocked = computed(() => {
+              void trackerVersion();
+              const envId = environmentId();
+              const target = entry().stopTarget;
+              if (target !== null) return tracker().isLocked(envId, target);
+              return tracker().isChildLocked(envId, entry().id);
+            });
+            const showStop = computed(
+              () => entry().stopTarget !== null || isStopLocked(),
+            );
+            const modelParts = computed(() => {
+              const parts: string[] = [];
+              if (entry().modelLabel) parts.push(entry().modelLabel!);
+              if (entry().effortLabel) parts.push(entry().effortLabel!);
+              return parts;
+            });
+            const deliveryNote = computed(() =>
+              deliveryNoteForTask({
+                workState: entry().workState,
+                observedByParentRunId: entry().observedByParentRunId,
+                notificationDisposedAt: entry().notificationDisposedAt,
+              }),
+            );
+            const wakeNote = computed(() => wakePolicyLabel(entry().wakePolicy));
+            const previewText = computed(
+              () => entry().summary || entry().role || "",
+            );
+            const rowA11yLabel = computed(() => {
+              const parts: string[] = [entry().title];
+              if (modelParts().length > 0) parts.push(modelParts().join(" "));
+              parts.push(entry().progressLabel);
+              if (elapsed() !== null) parts.push(elapsed()!);
+              if (entry().childCount > 0) {
+                parts.push(
+                  entry().childCount === 1
+                    ? "1 nested subagent"
+                    : `${entry().childCount} nested subagents`,
+                );
+              }
+              return parts.join(", ");
+            });
+
             return (
-              <View class="flex-row items-center gap-1 rounded-md border border-border/50 bg-muted/15 px-1.5 py-1.5 hover:bg-accent/40">
-                <Button
-                  onPress={() => props.onSelectSubagent(entry().id)}
-                  testID={`subagent-row-${entry().id}`}
-                  class="flex-1 min-w-0 flex-row items-start gap-2 rounded px-1 py-0.5 active:opacity-80"
-                >
-                  <View class="pt-0.5">
-                    <UiIcon name="bot" class="size-3.5 shrink-0 tint-muted-foreground" />
-                  </View>
-                  <View class="flex-1 min-w-0 gap-1">
-                    <View class="flex-row items-center gap-1.5 min-w-0">
-                      <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                        {entry().title}
-                      </Text>
-                      <UiBadge label={pill().label} tone={pill().tone} />
-                    </View>
-                    <If when={preview() !== ""}>
-                      <Text class="truncate text-xs text-muted-foreground">
-                        {preview()}
-                      </Text>
-                    </If>
-                    <If when={entry().model !== undefined && entry().summary !== undefined}>
-                      <Text class="truncate text-[11px] font-mono text-muted-foreground/75">
-                        {entry().model}
-                      </Text>
-                    </If>
-                  </View>
-                </Button>
-                <If when={active()}>
-                  <UiButton
-                    size="xs"
-                    variant="ghost"
-                    label="Stop"
-                    disabled={stoppingId() === entry().id}
-                    onPress={() => void stopSubagent(entry())}
-                    testID={`subagent-row-stop-${entry().id}`}
+              <View
+                style={
+                  clampedDepth() > 0
+                    ? { paddingLeft: clampedDepth() * 14 }
+                    : undefined
+                }
+                class="flex-row items-center gap-1"
+                testID={`subagent-row-container-${entry().id}`}
+              >
+                <If when={clampedDepth() > 0}>
+                  <View
+                    class="w-1.5 h-6 shrink-0 rounded-bl-sm border-b border-l border-border/70"
                   />
                 </If>
+                <View class="flex-1 min-w-0 flex-row items-center gap-1 rounded-md border border-border/50 bg-muted/15 px-1.5 py-1.5 hover:bg-accent/40">
+                  <Button
+                    ref={(el) => {
+                      if (el) rowRefs.set(entry().id, el);
+                      else rowRefs.delete(entry().id);
+                    }}
+                    onPress={() => openSubagent(entry().id)}
+                    onFocusIn={() => focusedRowId.set(entry().id)}
+                    onFocusOut={() => {
+                      if (focusedRowId() === entry().id) {
+                        focusedRowId.set(null);
+                      }
+                    }}
+                    accessibilityLabel={rowA11yLabel()}
+                    testID={`subagent-row-${entry().id}`}
+                    class={`flex-1 min-w-0 flex-row items-start gap-2 rounded px-1 py-0.5 active:opacity-80 ${FOCUS_RING_CLASS}`}
+                  >
+                    <View class="pt-0.5">
+                      <UiIcon
+                        name={entry().attentionKind !== null ? "alertCircle" : "bot"}
+                        class={
+                          entry().attentionKind !== null
+                            ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                            : "size-3.5 shrink-0 tint-muted-foreground"
+                        }
+                      />
+                    </View>
+                    <View class="flex-1 min-w-0 gap-1">
+                      <View class="flex-row items-center gap-1.5 min-w-0">
+                        <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                          {entry().title}
+                        </Text>
+                        <If when={entry().childCount > 0}>
+                          <View
+                            class="shrink-0 flex-row items-center gap-0.5 rounded bg-muted px-1 py-0.5"
+                            testID={`subagent-row-children-${entry().id}`}
+                          >
+                            <UiIcon name="gitFork" class="size-2.5 shrink-0 tint-muted-foreground" />
+                            <Text class="text-[10px] font-mono leading-none text-muted-foreground">
+                              {String(entry().childCount)}
+                            </Text>
+                          </View>
+                        </If>
+                        <UiBadge
+                          label={pill().label}
+                          tone={pill().tone}
+                          testID={`subagent-row-status-${entry().id}`}
+                        />
+                        <If when={elapsed() !== null}>
+                          <Text
+                            class="shrink-0 text-[10px] font-mono text-muted-foreground"
+                            testID={`subagent-row-elapsed-${entry().id}`}
+                          >
+                            {elapsed()}
+                          </Text>
+                        </If>
+                      </View>
+
+                      <If when={previewText() !== ""}>
+                        <Text class="truncate text-xs text-muted-foreground">
+                          {previewText()}
+                        </Text>
+                      </If>
+
+                      <If
+                        when={
+                          modelParts().length > 0 ||
+                          entry().branch !== undefined ||
+                          wakeNote() !== null ||
+                          deliveryNote() !== null
+                        }
+                      >
+                        <View class="flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                          <If when={modelParts().length > 0}>
+                            <Text
+                              class="truncate text-[11px] font-mono text-muted-foreground/80"
+                              testID={`subagent-row-model-${entry().id}`}
+                            >
+                              {modelParts().join(" · ")}
+                            </Text>
+                          </If>
+                          <If when={entry().branch !== undefined}>
+                            <View class="flex-row items-center gap-0.5 min-w-0">
+                              <UiIcon name="gitBranch" class="size-2.5 shrink-0 tint-muted-foreground" />
+                              <Text class="truncate text-[11px] font-mono text-muted-foreground/75">
+                                {entry().branch}
+                              </Text>
+                            </View>
+                          </If>
+                          <If when={wakeNote() !== null}>
+                            <Text class="text-[10px] text-muted-foreground/75">
+                              {wakeNote()}
+                            </Text>
+                          </If>
+                          <If when={deliveryNote() !== null}>
+                            <Text class="text-[10px] text-muted-foreground/75">
+                              {deliveryNote()}
+                            </Text>
+                          </If>
+                        </View>
+                      </If>
+                    </View>
+                  </Button>
+
+                  <View class="shrink-0 flex-row items-center gap-0.5">
+                    <If when={showStop()}>
+                      <UiButton
+                        size="xs"
+                        variant="ghost"
+                        label={isStopLocked() ? "Stopping…" : "Stop"}
+                        accessibilityLabel={
+                          entry().stopTarget?.kind === "delegatedTask"
+                            ? `Cancel delegated task ${entry().title}`
+                            : `Stop subagent ${entry().title}`
+                        }
+                        disabled={isStopLocked()}
+                        onPress={() => void stopSubagent(entry().id)}
+                        testID={`subagent-row-stop-${entry().id}`}
+                      />
+                    </If>
+                    <If when={props.onOpenInMainView !== undefined}>
+                      <FocusableIconButton
+                        icon="externalLink"
+                        accessibilityLabel={`Open ${entry().title} in main view`}
+                        onPress={() => openInMain(entry().id)}
+                        testID={`subagent-row-open-main-${entry().id}`}
+                      />
+                    </If>
+                  </View>
+                </View>
               </View>
             );
           }}
         </Each>
       </Scroll>
+
+      <If when={entries().length > 0}>
+        <View
+          testID="subagents-summary-footer"
+          class="shrink-0 border-t border-border/60 px-2.5 py-1.5 flex-row items-center justify-between"
+        >
+          <Text class="min-w-0 truncate text-[11px] text-muted-foreground">
+            {footerText()}
+          </Text>
+        </View>
+      </If>
     </View>
   );
 }
@@ -359,27 +648,30 @@ export interface SideThreadPaneProps {
   threadId: ThreadId;
   onBackToSubagents?: () => void;
   onOpenInMainView?: (threadId: ThreadId) => void;
+  onOpenParent?: (parentThreadId: ThreadId) => void;
   onClose?: () => void;
   onOpenFile?: (path: string) => void;
   onOpenSubagent?: (threadId: ThreadId) => void;
+  cancelTracker?: SubagentCancelTracker;
 }
 
-export function SideThreadPane(props: SideThreadPaneProps) {
+
+const trackers = new WeakMap<ClientRegistry, SubagentCancelTracker>();
+
+function trackerFor(registry: ClientRegistry) {
+  let tracker = trackers.get(registry);
+  if (!tracker) {
+    tracker = new SubagentCancelTracker();
+    trackers.set(registry, tracker);
+  }
+  return tracker;
+}
+
+function useSubagentStatus(props: SideThreadPaneProps) {
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const store = computed(() => props.registry.activeStore());
-  const parentThreadId = computed(() => props.registry.activeThreadId());
+  const activeMainThreadId = computed(() => props.registry.activeThreadId());
   const subagentId = computed(() => props.threadId);
-  const stopping = signal(false);
-  const actionError = signal<string | null>(null);
-
-  // Keep the side thread streaming live without switching the main activeThreadId.
-  effect(() => {
-    const envId = environmentId();
-    const subId = subagentId();
-    if (envId === null || subId === "") return;
-    return props.registry.subscribeSideThread(envId, subId);
-  });
-
   const detail = computed(() => {
     const currentStore = store();
     const subId = subagentId();
@@ -389,62 +681,260 @@ export function SideThreadPane(props: SideThreadPaneProps) {
 
   const threadShell = computed(() => {
     const currentDetail = detail();
-    if (currentDetail !== null) return currentDetail.thread;
+
     const subId = subagentId();
-    return store()?.threads().find((entry) => entry.id === subId) ?? null;
+    const shell = store()?.threads().find((entry) => entry.id === subId);
+    if (shell && (!currentDetail || shell.updatedAt > currentDetail.thread.updatedAt)) return shell;
+    return currentDetail?.thread ?? shell ?? null;
   });
 
-  const parentTask = computed(() => {
-    const currentStore = store();
-    const parentId = parentThreadId();
-    const subId = subagentId();
-    if (currentStore === null || parentId === null) return undefined;
-    return currentStore
-      .getThreadDetail(parentId)
-      ?.delegatedTasks.find((task) => task.childThreadId === subId);
-  });
+  const parentTask = computed(() =>
+    findOwnerTaskForChild(store(), subagentId(), activeMainThreadId()),
+  );
+
+  const ownerParentId = computed<ThreadId | null>(
+    () =>
+      threadShell()?.lineage.parentThreadId ??
+      parentTask()?.parentThreadId ??
+      null,
+  );
 
   const pendingRequests = computed(() =>
-    (detail()?.pendingRequests ?? []).filter((request) => request.status === "pending"),
+    (detail()?.pendingRequests ?? []).filter(
+      (request) => request.status === "pending",
+    ),
+  );
+
+  const hasPendingApproval = computed(
+    () =>
+      pendingRequests().some((req) => !isQuestionRequest(req)) ||
+      parentTask()?.hasPendingApproval === true ||
+      threadShell()?.status === "waiting_approval",
+  );
+  const hasPendingQuestion = computed(
+    () =>
+      pendingRequests().some((req) => isQuestionRequest(req)) ||
+      parentTask()?.hasPendingQuestion === true,
+  );
+  const attentionKind = computed(() =>
+    resolveSubagentAttentionKind(
+      hasPendingApproval(),
+      hasPendingQuestion(),
+      threadShell()?.status,
+    ),
   );
 
   const title = computed(
     () => threadShell()?.title || parentTask()?.title || "Subagent",
   );
   const status = computed<SubagentDisplayStatus>(() =>
-    resolveDisplayStatus(
+    resolveSubagentDisplayStatus(
       threadShell() ?? undefined,
       parentTask(),
-      pendingRequests().some((req) => !isQuestionRequest(req)) ||
-        parentTask()?.hasPendingApproval === true,
-      pendingRequests().some((req) => isQuestionRequest(req)) ||
-        parentTask()?.hasPendingQuestion === true,
+      hasPendingApproval(),
+      hasPendingQuestion(),
     ),
   );
-  const pill = computed(() => statusPillMeta(status(), true));
-  const running = computed(() => isStatusActive(status()));
-  const activeRunId = computed(
-    () => threadShell()?.activeRunId ?? parentTask()?.childRunId ?? null,
+  const progressLabel = computed(() =>
+    resolveSubagentProgressLabel({
+      status: status(),
+      attentionKind: attentionKind(),
+      workState: parentTask()?.workState,
+      taskStatus: parentTask()?.status,
+      threadStatus: threadShell()?.status,
+    }),
   );
+  const pill = computed(() =>
+    subagentStatusPillMeta(status(), {
+      attentionKind: attentionKind(),
+      workState: parentTask()?.workState,
+      taskStatus: parentTask()?.status,
+      threadStatus: threadShell()?.status,
+      compact: true,
+    }),
+  );
+  const active = computed(() => isSubagentStatusActive(status()));
+  const nowMs = useElapsedNow(active);
+
+  const matchedRun = computed(() => {
+    const runs = detail()?.runs;
+    if (runs === undefined) return undefined;
+    const targetRunId: RunId | null =
+      threadShell()?.activeRunId ??
+      threadShell()?.latestRunId ??
+      parentTask()?.childRunId ??
+      null;
+    return targetRunId !== null
+      ? runs.find((run) => run.id === targetRunId)
+      : undefined;
+  });
+
+  const elapsed = computed(() => {
+    const run = matchedRun();
+    const task = parentTask();
+    const startedAt = run?.startedAt ?? run?.requestedAt ?? task?.createdAt ?? null;
+    const completedAt = run ? run.completedAt : task?.completedAt ?? null;
+    return formatSubagentElapsed(startedAt, completedAt, nowMs(), active());
+  });
+
+  const openParentAction = computed(() =>
+    resolveOpenParentAction({
+      ownerParentId: props.onOpenParent || store()?.threads().some(t => t.id === ownerParentId())
+        ? ownerParentId() : null,
+      activeMainThreadId: activeMainThreadId(),
+      subagentThreadId: subagentId(),
+      hasCustomCallback: props.onOpenParent !== undefined,
+      hasOpenInMainView: props.onOpenInMainView !== undefined,
+    }),
+  );
+
+  const wakeNote = computed(() => wakePolicyLabel(parentTask()?.wakePolicy));
+  const deliveryNote = computed(() =>
+    parentTask() !== undefined ? deliveryNoteForTask(parentTask()!) : null,
+  );
+
+  const handleOpenParent = () => {
+    const envId = environmentId();
+    const action = openParentAction();
+    if (envId === null || action === null) return;
+    if (props.registry.activeEnvironmentId() !== envId) return;
+    if (action.mode === "callback") {
+      props.onOpenParent?.(action.parentThreadId);
+    } else if (action.mode === "main") {
+      props.onOpenInMainView?.(action.parentThreadId);
+    }
+  };
+
+  const modelMeta = computed(() =>
+    resolveSubagentModelMeta(
+      store(),
+      matchedRun()?.modelSelection ?? threadShell()?.modelSelection ?? parentTask()?.modelSelection ?? null,
+    ),
+  );
+
+  return { parentTask, threadShell, active, attentionKind, title, pill, modelMeta, status,
+    progressLabel, elapsed, wakeNote, deliveryNote, openParentAction, handleOpenParent };
+}
+
+function StatusStrip(props: { state: ReturnType<typeof useSubagentStatus> }) {
+  const { attentionKind, title, pill, modelMeta, status, progressLabel, elapsed, wakeNote,
+    deliveryNote, openParentAction, handleOpenParent } = props.state;
+  return (
+    <SubagentStatusBar
+      title={title()}
+      modelLabel={modelMeta()?.modelLabel ?? null}
+      effortLabel={modelMeta()?.effortLabel ?? null}
+      providerLabel={modelMeta()?.providerLabel ?? null}
+      status={status()}
+      progressLabel={progressLabel()}
+      tone={pill().tone}
+      attentionKind={attentionKind()}
+      elapsed={elapsed()}
+      wakePolicyLabel={wakeNote()}
+      deliveryNote={deliveryNote()}
+      openParentAction={openParentAction()}
+      onOpenParent={handleOpenParent}
+    />
+  );
+}
+
+export function MainSubagentStatus(props: { registry: ClientRegistry }) {
+  const state = useSubagentStatus({
+    registry: props.registry,
+    get threadId() { return props.registry.activeThreadId() ?? ""; },
+    onOpenInMainView: id => {
+      if (props.registry.activeStore()?.threads().some(t => t.id === id)) props.registry.selectThread(id);
+    },
+  });
+  return (
+    <View class="shrink-0" testID="main-subagent-status">
+      <StatusStrip state={state} />
+    </View>
+  );
+}
+
+export function SideThreadPane(props: SideThreadPaneProps) {
+  const tracker = computed(() => props.cancelTracker ?? trackerFor(props.registry));
+  const trackerVersion = useTrackerVersion(tracker);
+  const environmentId = computed(() => props.registry.activeEnvironmentId());
+  const store = computed(() => props.registry.activeStore());
+  const subagentId = computed(() => props.threadId);
+  const contextKey = computed(() =>
+    buildSubagentContextKey(environmentId(), `pane:${subagentId()}`),
+  );
+
+  // Keep the side thread streaming live without switching the main activeThreadId.
+  effect(() => {
+    const envId = environmentId();
+    const subId = subagentId();
+    if (envId === null || subId === "") return;
+    return props.registry.subscribeSideThread(envId, subId);
+  });
+
+  const state = useSubagentStatus(props);
+  const { parentTask, threadShell, active, attentionKind, title, pill } = state;
+  const stopTarget = computed<SubagentStopTarget | null>(() =>
+    resolveSubagentStopTarget({
+      task: parentTask(),
+      childThread: threadShell() ?? undefined,
+      active: active(),
+    }),
+  );
+
+  const isStopLocked = computed(() => {
+    void trackerVersion();
+    const envId = environmentId();
+    const target = stopTarget();
+    if (target !== null) return tracker().isLocked(envId, target);
+    return tracker().isChildLocked(envId, subagentId());
+  });
+
+  const showStop = computed(() => stopTarget() !== null || isStopLocked());
+
+  const actionError = computed(() => {
+    void trackerVersion();
+    return tracker().getContextError(contextKey());
+  });
+
+  // Prune accepted stop locks when authoritative store state becomes terminal or advances.
+  effect(() => {
+    const envId = environmentId();
+    const currentStore = store();
+    void stopTarget();
+    if (envId === null || currentStore === null) return;
+    tracker().prune(envId, currentStore);
+  });
 
   const stopSubagent = async () => {
     const envId = environmentId();
     const subId = subagentId();
-    if (envId === null || stopping()) return;
-    stopping.set(true);
-    actionError.set(null);
+    const target = stopTarget();
+    if (envId === null || target === null) return;
+    if (props.registry.activeEnvironmentId() !== envId) return;
+
+    const currentTracker = tracker();
+    const reqContextKey = buildSubagentContextKey(envId, `pane:${subId}`);
+    const lockKey = currentTracker.begin(envId, target, reqContextKey);
+    if (lockKey === null) return;
+
     try {
-      await dispatchChecked(props.registry, envId, {
-        type: "runInterrupt",
-        threadId: subId,
-        ...(activeRunId() !== null ? { runId: activeRunId()! } : {}),
-        reason: "Stopped from subagent pane.",
-      });
+      await dispatchChecked(
+        props.registry,
+        envId,
+        buildStopCommand(target, "Stopped from subagent pane."),
+      );
+      currentTracker.markAccepted(lockKey);
+      currentTracker.prune(envId, props.registry.getStore(envId) ?? null);
     } catch (error) {
-      actionError.set(describeError(error));
-    } finally {
-      stopping.set(false);
+      currentTracker.markFailed(lockKey, reqContextKey, describeError(error));
     }
+  };
+
+  const handleOpenInMainView = () => {
+    const envId = environmentId();
+    const subId = subagentId();
+    if (envId === null || props.registry.activeEnvironmentId() !== envId) return;
+    props.onOpenInMainView?.(subId);
   };
 
   return (
@@ -456,40 +946,50 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             onPress={() => props.onBackToSubagents?.()}
             accessibilityLabel="Back to subagents"
             testID="subagent-pane-back"
-            class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/80 active:opacity-80"
+            class={`size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/80 active:opacity-80 ${FOCUS_RING_CLASS}`}
           >
             <Text class="text-xs leading-none text-muted-foreground">←</Text>
           </Button>
         </If>
-        <UiIcon name="bot" class="size-3.5 shrink-0 tint-muted-foreground" />
+        <UiIcon
+          name={attentionKind() !== null ? "alertCircle" : "bot"}
+          class={
+            attentionKind() !== null
+              ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+              : "size-3.5 shrink-0 tint-muted-foreground"
+          }
+        />
         <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
           {title()}
         </Text>
         <UiBadge label={pill().label} tone={pill().tone} />
-        <If when={running()}>
-          <UiIconButton
+        <If when={showStop()}>
+          <FocusableIconButton
             icon="square"
-            size="xs"
             tone="danger"
-            disabled={stopping()}
-            accessibilityLabel="Stop subagent"
+            disabled={isStopLocked()}
+            accessibilityLabel={
+              isStopLocked()
+                ? "Stopping subagent"
+                : stopTarget()?.kind === "delegatedTask"
+                  ? "Cancel delegated task"
+                  : "Stop subagent"
+            }
             onPress={() => void stopSubagent()}
             testID="subagent-pane-stop"
           />
         </If>
         <If when={props.onOpenInMainView !== undefined}>
-          <UiIconButton
+          <FocusableIconButton
             icon="externalLink"
-            size="xs"
             accessibilityLabel="Open in main view"
-            onPress={() => props.onOpenInMainView?.(subagentId())}
+            onPress={handleOpenInMainView}
             testID="subagent-open-main"
           />
         </If>
         <If when={props.onClose !== undefined}>
-          <UiIconButton
+          <FocusableIconButton
             icon="x"
-            size="xs"
             accessibilityLabel="Close subagent pane"
             onPress={() => props.onClose?.()}
             testID="subagent-pane-close"
@@ -498,8 +998,12 @@ export function SideThreadPane(props: SideThreadPaneProps) {
       </View>
 
       <If when={actionError() !== null}>
-        <View class="shrink-0 px-2.5 pt-2">
-          <UiErrorBanner message={actionError()} />
+        <View class="shrink-0 px-2.5 pt-2" testID="subagent-pane-error">
+          <UiErrorBanner
+            message={actionError()}
+            actionLabel="Dismiss"
+            onAction={() => tracker().clearContextError(contextKey())}
+          />
         </View>
       </If>
 
@@ -510,6 +1014,7 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         onOpenFile={props.onOpenFile}
         onOpenSubagent={props.onOpenSubagent}
       />
+      <StatusStrip state={state} />
       <ApprovalBar registry={props.registry} threadId={subagentId()} />
       <ChatComposer registry={props.registry} threadId={subagentId()} embedded />
     </View>

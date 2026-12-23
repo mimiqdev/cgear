@@ -1,6 +1,6 @@
 import type { Accessor, ScrollEvent, ViewRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
-import { Button, Collapsible, Dialog, Input, TextView } from "nsh/base";
+import { Button, Collapsible, Dialog, Input } from "nsh/base";
 
 import type {
   ChatAttachment,
@@ -29,6 +29,8 @@ import {
   resolveTimelineMinimapCurrentIndex,
 } from "./timelineMinimap";
 import { TimelineMinimap } from "./TimelineMinimap";
+import { isSafeMarkdownLinkUrl, type HtmlPreviewRequest } from "./markdownExtensions";
+import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
 
 export type QuotedSnippet = { text: string; author: string };
 
@@ -106,7 +108,7 @@ function formatRelativeTimestamp(iso: string): string {
 
 function handleMarkdownLink(url: string, onOpenFile?: (path: string) => void): void {
   const trimmed = url.trim();
-  if (trimmed === "") return;
+  if (trimmed === "" || !isSafeMarkdownLinkUrl(trimmed)) return;
   if (/^https?:\/\//i.test(trimmed)) {
     const win = (
       globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
@@ -471,6 +473,7 @@ export function Timeline(props: TimelineProps) {
 
   const store = computed(() => props.registry.activeStore());
   const previewImage = signal<{ src: string; attachment: ChatAttachment } | null>(null);
+  const htmlPreview = signal<HtmlPreviewRequest | null>(null);
 
   const resolveAttachmentImageSrc = (attachment: ChatAttachment): string | null => {
     if (!attachment.mimeType.toLowerCase().startsWith("image/")) return null;
@@ -822,7 +825,9 @@ export function Timeline(props: TimelineProps) {
   if (props.embedded !== true) {
     cleanup(keymap.bind("mod+f", openSearch, { when: "always" }));
     effect(() => {
-      if (searchOpen()) return keymap.bind("escape", closeSearch, { when: "always" });
+      if (searchOpen() && htmlPreview() === null && previewImage() === null) {
+        return keymap.bind("escape", closeSearch, { when: "always" });
+      }
     });
   }
 
@@ -840,6 +845,9 @@ export function Timeline(props: TimelineProps) {
     if (event.isComposing === true || event.defaultPrevented === true) return;
     const key = (event.key ?? "").toLowerCase();
     if (key === "escape") {
+      if (previewImage() !== null || htmlPreview() !== null) {
+        return;
+      }
       if (minimapConsumedEscape) {
         minimapConsumedEscape = false;
         if (escapePreviewTimer !== null) {
@@ -921,6 +929,8 @@ export function Timeline(props: TimelineProps) {
       minimapCurrentIndex.set(null);
       minimapAtEnd.set(true);
       minimapConsumedEscape = false;
+      previewImage.set(null);
+      htmlPreview.set(null);
       if (escapePreviewTimer !== null) {
         clearTimeout(escapePreviewTimer);
         escapePreviewTimer = null;
@@ -1416,6 +1426,7 @@ export function Timeline(props: TimelineProps) {
                           }}
                           onToggle={() => toggleWorkGroup(group().key)}
                           onOpenFile={props.onOpenFile}
+                          onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                         />
                         <If when={tasks().length > 0}>
                           <View class="gap-1.5">
@@ -1473,6 +1484,7 @@ export function Timeline(props: TimelineProps) {
                           groupedWithNext={computed(() => entry().groupedWithNext)}
                           isLatestAssistant={computed(() => entry().isLatestAssistant)}
                           onOpenFile={props.onOpenFile}
+                          onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                           onQuoteText={props.onQuoteText}
                           resolveImageSrc={resolveAttachmentImageSrc}
                           onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
@@ -1619,6 +1631,12 @@ export function Timeline(props: TimelineProps) {
           )}
         </If>
       </Dialog>
+
+      <HtmlPreviewDialog
+        request={htmlPreview()}
+        onClose={() => htmlPreview.set(null)}
+        onCopyText={writeTextToBrowserClipboard}
+      />
     </View>
   );
 }
@@ -1630,6 +1648,7 @@ function WorkGroupView(props: {
   onItemRef: (id: TurnItemId, node: ViewRef) => void;
   onToggle: () => void;
   onOpenFile: ((path: string) => void) | undefined;
+  onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
 }) {
   const label = computed(() => (props.group().running ? props.group().liveLabel : props.group().summary));
   const icon = computed<IconName>(() => (props.group().running ? props.group().liveIcon : "wrench"));
@@ -1671,6 +1690,7 @@ function WorkGroupView(props: {
                     <ReasoningRow
                       item={entry as Accessor<ReasoningItem>}
                       onOpenFile={props.onOpenFile}
+                      onOpenHtmlPreview={props.onOpenHtmlPreview}
                     />
                   </If>
                   <If when={entry().type === "tool_call"}>
@@ -1726,6 +1746,7 @@ function NonWorkTimelineItem(props: {
   groupedWithNext: Accessor<boolean>;
   isLatestAssistant: Accessor<boolean>;
   onOpenFile: ((path: string) => void) | undefined;
+  onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewImage: (attachment: ChatAttachment, src: string) => void;
@@ -1753,6 +1774,7 @@ function NonWorkTimelineItem(props: {
           isLatest={props.isLatestAssistant}
           runsById={props.runsById}
           onOpenFile={props.onOpenFile}
+          onOpenHtmlPreview={props.onOpenHtmlPreview}
           onQuoteText={props.onQuoteText}
           showFork={props.showFork}
           forking={props.forking}
@@ -1928,6 +1950,7 @@ function AssistantMessageRow(props: {
   isLatest: Accessor<boolean>;
   runsById: Accessor<Map<RunId, RunRecord>>;
   onOpenFile: ((path: string) => void) | undefined;
+  onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   showFork: boolean;
   forking: boolean;
@@ -1994,24 +2017,15 @@ function AssistantMessageRow(props: {
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
     >
-      <TextView
+      <TimelineMarkdown
         markdown={props.item().text}
-        options={{ streaming: streaming(), preserveLineBreaks: true }}
-        codeBlockActions={[{ id: "copy" }]}
+        streaming={streaming()}
         streamingCaret={
           streaming() ? <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" /> : undefined
         }
-        selectable
-        onLinkPress={({ url }) => handleMarkdownLink(url, props.onOpenFile)}
-        class="text-sm text-foreground"
-        classes={{
-          paragraph: "text-sm leading-relaxed",
-          codeBlock: "rounded-lg border border-border/60 bg-muted/45 font-mono text-xs",
-          code: "rounded bg-muted/60 px-1 py-0.5 font-mono text-xs",
-          heading1: "text-lg font-semibold",
-          heading2: "text-base font-semibold",
-          heading3: "text-sm font-semibold",
-        }}
+        onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+        onOpenHtmlPreview={props.onOpenHtmlPreview}
+        onCopyText={writeTextToBrowserClipboard}
       />
       <If when={!streaming()}>
         <View
@@ -2074,6 +2088,7 @@ function AssistantMessageRow(props: {
 function ReasoningRow(props: {
   item: Accessor<ReasoningItem>;
   onOpenFile: ((path: string) => void) | undefined;
+  onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
 }) {
   const open = signal(props.item().streaming);
   const streaming = computed(() => props.item().streaming);
@@ -2086,18 +2101,13 @@ function ReasoningRow(props: {
         reveal
         content={
           <View class="ml-5 mb-1 mt-0.5 rounded-lg bg-muted/40 px-3 py-2">
-            <TextView
+            <TimelineMarkdown
               markdown={props.item().text}
-              options={{ streaming: streaming(), preserveLineBreaks: true }}
-              codeBlockActions={[{ id: "copy" }]}
-              selectable
-              onLinkPress={({ url }) => handleMarkdownLink(url, props.onOpenFile)}
-              class="text-xs text-muted-foreground"
-              classes={{
-                paragraph: "text-xs leading-relaxed",
-                codeBlock: "rounded-md bg-muted/60 font-mono text-xs",
-                code: "rounded bg-muted/60 px-1 py-0.5 font-mono text-xs",
-              }}
+              streaming={streaming()}
+              compact
+              onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+              onOpenHtmlPreview={props.onOpenHtmlPreview}
+              onCopyText={writeTextToBrowserClipboard}
             />
           </View>
         }

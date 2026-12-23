@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-23 阶段 2 [A31 图片上传与预览](a31-batch1.md)、[A38 Markdown 静态预览](a38-batch1.md)、[A41 子代理导航](a41-batch1.md)部分已测。NSH 186 项通过，隔离 API 18 步、Chromium 输入框 25 步、审批及时间线 13 步、交接 6 步、重配 7 步通过。使用临时库与模拟 Pi。
+
 2026-12-23 阶段 2 [A30 混合附件暂存](a30-batch1.md)和 [A37 时间线导航](a37-batch1.md)主线联测通过。NSH 157 项，Rust 附件和 HTTP 访问控制 11 项，隔离 API 18 步、Chromium 输入框 23 步、审批及时间线 10 步、交接 6 步、重新配对 7 步。使用模拟 Pi 和临时数据库。旧文本暂存项不迁移。
 
 2026-12-23 阶段 2 [A34 模型选项](a34-batch1.md)已按环境、实例和模型保存。NSH 136 项、隔离 API 18 步与 Chromium 41 步通过，含两模型切换及重载。真实服务商、多设备同步与 ultrathink 提示词仍未验收。

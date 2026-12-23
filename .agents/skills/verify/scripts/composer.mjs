@@ -164,11 +164,12 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     await page.getByTestId("composer-pick-files").click();
     const uploaded = () => page.waitForResponse(r => r.url() === baseUrl + "/api/attachments" && r.ok());
     const imageUpload = uploaded();
+    const pixel = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
     const csv = Buffer.from("name,value\na,1\n");
     await (await choosing).setFiles([
       { name: "notes.csv", mimeType: "text/csv", buffer: csv },
-      { name: "pixel.png", mimeType: "image/png", buffer: Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64") },
+      { name: "pixel.png", mimeType: "image/png", buffer: pixel },
     ]);
     const image = await (await imageUpload).json();
     await page.getByLabel("Close attach panel").click();
@@ -207,6 +208,31 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
       && dispatches === 0 && sentMessages === 0, "CSV, image, prompt and focus restored after reload");
     for (const name of ["notes.csv", "pixel.png"]) await page.getByLabel("Remove " + name).click();
     await page.getByTestId("composer-attachments").waitFor({ state: "hidden" });
+    await page.route("**/api/attachments", route => route.fulfill({
+      status: 500, json: { code: "internal", message: "Image test failure" },
+    }), { times: 1 });
+    await page.getByTestId("composer-attach").click();
+    const pick = page.waitForEvent("filechooser");
+    await page.getByTestId("composer-pick-files").click();
+    await (await pick).setFiles({ name: "retry.png", mimeType: "image/png", buffer: pixel });
+    await page.getByLabel("Close attach panel").click();
+    await page.getByTestId("composer-upload-error").waitFor();
+    await send.click();
+    await page.getByLabel("Preview retry.png").click();
+    const zoom = page.getByTestId("image-preview-zoom-level");
+    await page.getByTestId("image-preview-zoom-in").click();
+    await zoom.filter({ hasText: "150%" }).waitFor();
+    await page.getByTestId("image-preview-zoom-reset").click();
+    await zoom.filter({ hasText: "100%" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(el => document.activeElement === el, await input.elementHandle());
+    record("image-preview", await input.inputValue() === draft && dispatches === 0 && sentMessages === 0,
+      "failed image remains previewable and editor focus returns without sending");
+    const retried = uploaded();
+    await page.getByLabel("Retry upload for retry.png").click();
+    await page.getByTestId("composer-upload-error").waitFor({ state: "hidden" });
+    record("image-retry", (await (await retried).json()).name === "retry.png", "image retry succeeded");
+    await page.getByLabel("Remove retry.png").click();
     for (const [prefix, key, expected] of [
       ["/g", "Enter", "/goal "],
       ["/", "Tab", "/compact "],

@@ -10,8 +10,10 @@ import {
   classifyAttachmentFile,
   describeUploadFailure,
   failedDocumentUploadBanner,
+  failedUploadBanner,
   formatAttachmentRejectionSummary,
   guessMimeTypeForName,
+  isImageAttachment,
   isSupportedRasterImageMimeType,
   parseDataUrlBase64,
   resolveFileAttachmentMimeType,
@@ -202,4 +204,97 @@ test("blocks sending on uploading, failed, or inline documents while keeping ras
 
   const tooLarge = new RpcHttpError(413, "Failed to parse body: length limit exceeded", null);
   expect(describeUploadFailure(tooLarge, "big.pdf")).toContain("exceeds the server upload limit");
+});
+
+test("blocks failed raster image uploads, reports unified upload banners, and keeps disconnected inline images sendable", () => {
+  const imgFailed = {
+    id: "img-fail-1",
+    name: "screenshot.png",
+    mimeType: "image/png",
+    dataBase64: "AAAA",
+    sizeBytes: 3,
+  };
+  const imgFailed2 = {
+    id: "img-fail-2",
+    name: "photo.jpg",
+    mimeType: "image/jpeg",
+    dataBase64: "BBBB",
+    sizeBytes: 3,
+  };
+  const docFailed = {
+    id: "doc-fail-1",
+    name: "notes.pdf",
+    mimeType: "application/pdf",
+    sizeBytes: 12,
+  };
+  const wsImage = {
+    id: "ws-img",
+    name: "logo.png",
+    mimeType: "image/png",
+    filePath: "assets/logo.png",
+  };
+  const inlineImage = {
+    id: "img-inline",
+    name: "offline.png",
+    mimeType: "image/png",
+    dataBase64: "CCCC",
+  };
+
+  expect(isImageAttachment(imgFailed)).toBe(true);
+  expect(isImageAttachment(wsImage)).toBe(false);
+  expect(isImageAttachment(docFailed)).toBe(false);
+
+  // Single failed image blocks sending and surfaces in unified banner.
+  expect(
+    attachmentSendBlockReason([imgFailed], {
+      "img-fail-1": { status: "failed", reason: "Failed to upload 'screenshot.png': 500" },
+    }),
+  ).toBe("Failed to upload 'screenshot.png': 500 Retry or remove it before sending.");
+  expect(
+    failedUploadBanner([imgFailed], {
+      "img-fail-1": { status: "failed", reason: "Failed to upload 'screenshot.png': 500" },
+    }),
+  ).toBe("Failed to upload 'screenshot.png': 500 Retry or remove it before sending.");
+
+  // Two failed images report image count.
+  expect(
+    attachmentSendBlockReason([imgFailed, imgFailed2], {
+      "img-fail-1": { status: "failed", reason: "err1" },
+      "img-fail-2": { status: "failed", reason: "err2" },
+    }),
+  ).toContain("Upload failed for 2 images");
+  expect(
+    failedUploadBanner([imgFailed, imgFailed2], {
+      "img-fail-1": { status: "failed", reason: "err1" },
+      "img-fail-2": { status: "failed", reason: "err2" },
+    }),
+  ).toContain("2 image uploads failed");
+
+  // Mixed failed image + document report unified attachment count.
+  expect(
+    attachmentSendBlockReason([imgFailed, docFailed], {
+      "img-fail-1": { status: "failed", reason: "err1" },
+      "doc-fail-1": { status: "failed", reason: "err2" },
+    }),
+  ).toContain("Upload failed for 2 attachments");
+  expect(
+    failedUploadBanner([imgFailed, docFailed], {
+      "img-fail-1": { status: "failed", reason: "err1" },
+      "doc-fail-1": { status: "failed", reason: "err2" },
+    }),
+  ).toContain("2 attachment uploads failed");
+
+  // Disconnected inline image with ready/inline-image status stays sendable and produces no banner.
+  expect(
+    attachmentSendBlockReason([inlineImage, wsImage], {
+      "img-inline": { status: "ready", source: "inline-image" },
+      "ws-img": { status: "ready", source: "workspace" },
+    }),
+  ).toBeNull();
+  expect(
+    failedUploadBanner([inlineImage, wsImage], {
+      "img-inline": { status: "ready", source: "inline-image" },
+      "ws-img": { status: "ready", source: "workspace" },
+    }),
+  ).toBeNull();
 });

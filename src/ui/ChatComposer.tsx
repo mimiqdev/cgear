@@ -39,7 +39,7 @@ import {
   basenameOf,
   classifyAttachmentFile,
   describeUploadFailure,
-  failedDocumentUploadBanner,
+  failedUploadBanner,
   formatAttachmentRejectionSummary,
   guessMimeTypeForName,
   isSupportedRasterImageMimeType,
@@ -88,6 +88,7 @@ import {
   stashEntrySnippet,
   toStashedAttachment,
 } from "./composerDraftState";
+import { ImagePreviewDialog, type ImagePreviewItem } from "./ImagePreviewDialog";
 import { UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
@@ -334,6 +335,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const attachError = signal<string | null>(null);
   let hydrationGeneration = 0;
   const pendingImages = signal(0);
+  const imagePreviewState = signal<{ contextKey: string; index: number } | null>(null);
 
   // Inline queued-run editing state
   const editingQueuedRunId = signal<string | null>(null);
@@ -508,6 +510,7 @@ export function ChatComposer(props: ChatComposerProps) {
       editingQueuedRunId.set(null);
       editingQueuedText.set("");
       busyQueuedRunId.set(null);
+      imagePreviewState.set(null);
       if (contextKey !== null) {
         const snapshot = getComposerSnapshot(props.registry, contextKey);
         stashedDrafts.set(snapshot.stashedDrafts.slice());
@@ -1599,7 +1602,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const uploadErrorBanner = computed(() =>
-    failedDocumentUploadBanner(attachments(), attachmentStatuses()),
+    failedUploadBanner(attachments(), attachmentStatuses()),
   );
 
   const addFileAttachment = () => {
@@ -1652,40 +1655,83 @@ export function ChatComposer(props: ChatComposerProps) {
     return props.registry.attachmentUrl(envId, att.id);
   };
 
-  const persistImageAttachment = async (
-    envId: EnvironmentId | null,
-    attachment: ChatAttachment,
-  ): Promise<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> => {
-    if (
-      envId === null ||
-      attachment.dataBase64 === undefined ||
-      attachment.dataBase64.trim() === ""
-    ) {
-      return {
-        attachment,
-        status: { status: "ready", source: "inline-image" },
-      };
-    }
-    try {
-      const stored = await props.registry.uploadAttachment(envId, {
+  const previewItems = computed<ImagePreviewItem[]>(() => {
+    const items: ImagePreviewItem[] = [];
+    for (const attachment of attachments()) {
+      const src =
+        attachmentImageSrc(attachment) ??
+        (hasImagePreview(attachment)
+          ? `data:${attachment.mimeType};base64,${attachment.dataBase64 ?? ""}`
+          : null);
+      if (src === null) continue;
+      items.push({
+        id: attachment.id,
+        src,
         name: attachment.name,
         mimeType: attachment.mimeType,
-        dataBase64: attachment.dataBase64,
+        ...(attachment.sizeBytes !== undefined ? { sizeBytes: attachment.sizeBytes } : {}),
       });
-      return {
-        attachment: stripInlineBinary(stored),
-        status: { status: "ready", source: "uploaded" },
-      };
-    } catch {
-      // Preserve existing inline preview/send fallback for raster images.
-      return {
-        attachment,
-        status: { status: "ready", source: "inline-image" },
-      };
+    }
+    return items;
+  });
+
+  const activeImagePreview = computed<{ contextKey: string; index: number } | null>(() => {
+    const state = imagePreviewState();
+    const key = activeContextKey();
+    if (state === null || key === null || state.contextKey !== key) return null;
+    const count = previewItems().length;
+    if (count === 0) return null;
+    return { contextKey: key, index: Math.max(0, Math.min(count - 1, state.index)) };
+  });
+
+  const openImagePreview = (attachmentId: string) => {
+    const key = currentComposerKey();
+    if (key === null) return;
+    const idx = untracked(() => previewItems()).findIndex((entry) => entry.id === attachmentId);
+    if (idx < 0) return;
+    imagePreviewState.set({ contextKey: key, index: idx });
+  };
+
+  const restorePreviewFocus = (originKey: string) => {
+    if (currentComposerKey() !== originKey) return;
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    snapshot.focused = true;
+    queueMicrotask(() => {
+      if (currentComposerKey() !== originKey) return;
+      composerInput?.focus();
+    });
+  };
+
+  const clearResolvedUploadErrors = (originKey: string) => {
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    if (failedUploadBanner(snapshot.attachments, snapshot.attachmentStatuses) !== null) {
+      return;
+    }
+    if (
+      snapshot.lastUploadErrorMessage !== null &&
+      snapshot.attachError === snapshot.lastUploadErrorMessage
+    ) {
+      setSnapshotAttachError(originKey, null);
+    }
+    snapshot.lastUploadErrorMessage = null;
+    if (
+      snapshot.lastSendBlockError !== null &&
+      currentComposerKey() === originKey &&
+      untracked(() => error()) === snapshot.lastSendBlockError
+    ) {
+      error.set(null);
+    }
+    snapshot.lastSendBlockError = null;
+    if (
+      snapshot.stashNotice?.tone === "error" &&
+      snapshot.stashNotice.title ===
+        "Retry or remove failed uploads before stashing this prompt."
+    ) {
+      setSnapshotStashNotice(originKey, null);
     }
   };
 
-  const uploadDocumentAttachment = async (
+  const uploadPendingAttachment = async (
     originKey: string,
     envId: EnvironmentId | null,
     localId: string,
@@ -1770,32 +1816,7 @@ export function ChatComposer(props: ChatComposerProps) {
         status: "ready",
         source: "uploaded",
       });
-      if (
-        failedDocumentUploadBanner(snapshot.attachments, snapshot.attachmentStatuses) === null
-      ) {
-        if (
-          snapshot.lastUploadErrorMessage !== null &&
-          snapshot.attachError === snapshot.lastUploadErrorMessage
-        ) {
-          setSnapshotAttachError(originKey, null);
-        }
-        snapshot.lastUploadErrorMessage = null;
-        if (
-          snapshot.lastSendBlockError !== null &&
-          currentComposerKey() === originKey &&
-          untracked(() => error()) === snapshot.lastSendBlockError
-        ) {
-          error.set(null);
-        }
-        snapshot.lastSendBlockError = null;
-        if (
-          snapshot.stashNotice?.tone === "error" &&
-          snapshot.stashNotice.title ===
-            "Retry or remove failed uploads before stashing this prompt."
-        ) {
-          setSnapshotStashNotice(originKey, null);
-        }
-      }
+      clearResolvedUploadErrors(originKey);
     } catch (uploadError) {
       if (
         generation !== snapshot.attachmentGeneration ||
@@ -1814,7 +1835,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const originKey = currentComposerKey();
     const envId = props.registry.activeEnvironmentId();
     if (originKey === null) return;
-    void uploadDocumentAttachment(originKey, envId, id);
+    void uploadPendingAttachment(originKey, envId, id);
   };
 
   const stageDocumentAttachment = (
@@ -1846,7 +1867,41 @@ export function ChatComposer(props: ChatComposerProps) {
     });
     setSnapshotAttachments(originKey, [...snapshot.attachments, placeholder]);
     setAttachmentStatusFor(originKey, localId, { status: "uploading" });
-    void uploadDocumentAttachment(originKey, envId, localId);
+    void uploadPendingAttachment(originKey, envId, localId);
+  };
+
+  const stageImageAttachment = (
+    originKey: string,
+    envId: EnvironmentId | null,
+    attachment: ChatAttachment,
+  ) => {
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    if (
+      envId === null ||
+      attachment.dataBase64 === undefined ||
+      attachment.dataBase64.trim() === ""
+    ) {
+      setSnapshotAttachments(originKey, [...snapshot.attachments, attachment]);
+      setAttachmentStatusFor(originKey, attachment.id, {
+        status: "ready",
+        source: "inline-image",
+      });
+      return;
+    }
+    const safeName = sanitizeAttachmentName(attachment.name, "image.png");
+    const staged: ChatAttachment = {
+      ...attachment,
+      name: safeName,
+    };
+    snapshot.pendingUploadSources.set(staged.id, {
+      dataBase64: staged.dataBase64,
+      name: safeName,
+      mimeType: staged.mimeType,
+      ...(staged.sizeBytes !== undefined ? { sizeBytes: staged.sizeBytes } : {}),
+    });
+    setSnapshotAttachments(originKey, [...snapshot.attachments, staged]);
+    setAttachmentStatusFor(originKey, staged.id, { status: "uploading" });
+    void uploadPendingAttachment(originKey, envId, staged.id);
   };
 
   const addImageAttachment = () => {
@@ -1870,14 +1925,7 @@ export function ChatComposer(props: ChatComposerProps) {
       });
       return;
     }
-    const snapshot = getComposerSnapshot(props.registry, originKey);
-    const generation = snapshot.attachmentGeneration;
-    void trackImages(originKey, async () => {
-      const { attachment, status } = await persistImageAttachment(envId, parsed.attachment);
-      if (generation !== snapshot.attachmentGeneration) return;
-      setSnapshotAttachments(originKey, [...snapshot.attachments, attachment]);
-      setAttachmentStatusFor(originKey, attachment.id, status);
-    });
+    stageImageAttachment(originKey, envId, parsed.attachment);
   };
 
   const addImageFiles = (
@@ -1889,7 +1937,7 @@ export function ChatComposer(props: ChatComposerProps) {
       if (files.length === 0) return;
       const snapshot = getComposerSnapshot(props.registry, originKey);
       const generation = snapshot.attachmentGeneration;
-      const accepted: Array<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> = [];
+      const accepted: ChatAttachment[] = [];
       const errors: string[] = [];
       for (const file of files) {
         const safeName = sanitizeAttachmentName(file.name, "image.png");
@@ -1929,25 +1977,19 @@ export function ChatComposer(props: ChatComposerProps) {
             continue;
           }
           if (generation !== snapshot.attachmentGeneration) return;
-          accepted.push(await persistImageAttachment(envId, attachment));
+          accepted.push(attachment);
         } catch {
           errors.push(`Could not read '${safeName}'.`);
         }
       }
       if (generation !== snapshot.attachmentGeneration) return;
-      if (accepted.length > 0) {
-        setSnapshotAttachments(originKey, [
-          ...snapshot.attachments,
-          ...accepted.map((entry) => entry.attachment),
-        ]);
-        const nextStatuses = { ...snapshot.attachmentStatuses };
-        for (const entry of accepted) nextStatuses[entry.attachment.id] = entry.status;
-        setSnapshotStatuses(originKey, nextStatuses);
+      for (const attachment of accepted) {
+        stageImageAttachment(originKey, envId, attachment);
       }
       const summary = formatAttachmentRejectionSummary(errors);
       if (summary !== null) {
         setSnapshotAttachError(originKey, summary);
-      } else if (accepted.length > 0) {
+      } else if (accepted.length > 0 && snapshot.lastUploadErrorMessage === null) {
         setSnapshotAttachError(originKey, null);
       }
     });
@@ -2172,24 +2214,7 @@ export function ChatComposer(props: ChatComposerProps) {
       originKey,
       snapshot.attachments.filter((entry) => entry.id !== id),
     );
-    if (
-      failedDocumentUploadBanner(snapshot.attachments, snapshot.attachmentStatuses) === null
-    ) {
-      if (
-        snapshot.lastUploadErrorMessage !== null &&
-        snapshot.attachError === snapshot.lastUploadErrorMessage
-      ) {
-        setSnapshotAttachError(originKey, null);
-      }
-      snapshot.lastUploadErrorMessage = null;
-      if (
-        snapshot.stashNotice?.tone === "error" &&
-        snapshot.stashNotice.title ===
-          "Retry or remove failed uploads before stashing this prompt."
-      ) {
-        setSnapshotStashNotice(originKey, null);
-      }
-    }
+    clearResolvedUploadErrors(originKey);
     if (
       attachmentSendBlockReason(snapshot.attachments, snapshot.attachmentStatuses) === null
     ) {
@@ -3412,21 +3437,68 @@ export function ChatComposer(props: ChatComposerProps) {
                           }
                         >
                           {(src) => (
-                            <View class="h-11 flex-row items-center gap-2 rounded-lg border border-border/70 bg-muted/40 p-1 pr-1.5">
-                              <Image
-                                src={src()}
-                                class="size-9 shrink-0 rounded-md object-cover"
-                              />
+                            <View
+                              class="h-11 flex-row items-center gap-2 rounded-lg border p-1 pr-1.5"
+                              classList={{
+                                "border-red-500/40 bg-red-500/10":
+                                  attachmentStatuses()[item().id]?.status === "failed",
+                                "border-border/70 bg-muted/40":
+                                  attachmentStatuses()[item().id]?.status !== "failed",
+                              }}
+                            >
+                              <Button
+                                accessibilityLabel={`Preview ${item().name}`}
+                                testID={`composer-preview-image-${item().id}`}
+                                onPress={() => openImagePreview(item().id)}
+                                class="size-9 shrink-0 overflow-hidden rounded-md transition hover:opacity-85 active:opacity-75"
+                              >
+                                <Image
+                                  src={src()}
+                                  class="size-9 shrink-0 rounded-md object-cover"
+                                />
+                              </Button>
                               <View class="min-w-0 max-w-40 gap-0.5">
-                                <Text class="truncate text-xs font-medium text-foreground">
-                                  {item().name}
-                                </Text>
-                                <If when={item().sizeBytes !== undefined}>
-                                  <Text class="text-xs font-mono text-muted-foreground">
-                                    {formatBytes(item().sizeBytes ?? 0)}
+                                <View class="flex-row items-center gap-1">
+                                  <If when={attachmentStatuses()[item().id]?.status === "failed"}>
+                                    <UiIcon
+                                      name="alertCircle"
+                                      class="size-3 shrink-0 tint-red-600 dark:tint-red-400"
+                                    />
+                                  </If>
+                                  <Text class="truncate text-xs font-medium text-foreground">
+                                    {item().name}
                                   </Text>
+                                </View>
+                                <If
+                                  when={attachmentStatusLabel(
+                                    attachmentStatuses()[item().id],
+                                    item().sizeBytes,
+                                  )}
+                                >
+                                  {(label) => (
+                                    <Text
+                                      class="truncate text-xs font-mono"
+                                      classList={{
+                                        "text-red-700 dark:text-red-300":
+                                          attachmentStatuses()[item().id]?.status === "failed",
+                                        "text-muted-foreground":
+                                          attachmentStatuses()[item().id]?.status !== "failed",
+                                      }}
+                                    >
+                                      {label()}
+                                    </Text>
+                                  )}
                                 </If>
                               </View>
+                              <If when={attachmentStatuses()[item().id]?.status === "failed"}>
+                                <UiIconButton
+                                  icon="refresh"
+                                  size="xs"
+                                  accessibilityLabel={`Retry upload for ${item().name}`}
+                                  onPress={() => retryAttachmentUpload(item().id)}
+                                  testID={`composer-retry-attachment-${item().id}`}
+                                />
+                              </If>
                               <UiIconButton
                                 icon="x"
                                 size="xs"
@@ -3877,6 +3949,17 @@ export function ChatComposer(props: ChatComposerProps) {
           <BranchToolbar registry={props.registry} />
         </If>
       </View>
+
+      <ImagePreviewDialog
+        open={activeImagePreview() !== null}
+        items={previewItems()}
+        initialIndex={activeImagePreview()?.index ?? 0}
+        onClose={() => imagePreviewState.set(null)}
+        onRestoreFocus={() => {
+          const originKey = currentComposerKey();
+          if (originKey !== null) restorePreviewFocus(originKey);
+        }}
+      />
     </View>
   );
 }

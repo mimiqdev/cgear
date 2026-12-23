@@ -45,17 +45,17 @@
 | [A27 输入编辑](review-ui.md#L39) | 对话 | [部分已测](a27-batch1.md) | A42 | 输入法、光标与线程草稿隔离 |
 | [A28 补全](review-ui.md#L40) | 对话 | [部分已测](a28-batch1.md) | A27、A25、A26 | 文件与技能补全、命令和键盘选择 |
 | [A30 暂存](review-ui.md#L42) | 对话 | [Web 部分已测](a30-batch1.md) | A27、A56 | 多条暂存、混合附件与恢复焦点 |
-| [A31 图片](review-ui.md#L43) | 对话 | 有基础 | A56 | 粘贴、上传失败保留与预览 |
+| [A31 图片](review-ui.md#L43) | 对话 | [Web 部分已测](a31-batch1.md) | A56 | 粘贴、上传失败保留与预览 |
 | [A32 运行队列](review-ui.md#L44) | 对话 | 有基础 | A45、A27 | 队列编辑撤销、重排与引导 |
 | [A33 发送提示](review-ui.md#L45) | 对话 | 有基础 | A32 | 发送方式与快捷键提示一致 |
 | [A34 模型选项](review-ui.md#L46) | 对话 | [部分已测](a34-batch1.md) | A26、A50 | 模型选项按能力显示并持久化 |
 | [A35 问答](review-ui.md#L47) | 对话 | [部分已测](a35-batch1.md) | A42 | 结构化多问题、重复回复与恢复 |
 | [A36 审批](review-ui.md#L48) | 对话 | [Web 部分已测](a36-batch1.md) | A18、A42 | 审批拒绝、断线重试与单次执行 |
 | [A37 时间线缩略导航](review-ui.md#L49) | 对话 | [Web 部分已测](a37-batch1.md) | A46 | 长历史定位与滚动锚点 |
-| [A38 Markdown 扩展](review-ui.md#L50) | 对话 | 有基础 | A46 | 流式富文本与代码渲染 |
+| [A38 Markdown 扩展](review-ui.md#L50) | 对话 | [Web 部分已测](a38-batch1.md) | A46 | 流式富文本与代码渲染 |
 | [A39 消息引用](review-ui.md#L51) | 对话 | 有基础 | A27、A38 | 引用片段可追溯且可撤销 |
 | [A23 分叉合回](review-runtime.md#L23) | 运行 | 有基础 | A43 | 分叉点与指定区间合回 |
-| [A41 子代理面板](review-ui.md#L53) | 对话 | 有基础 | A24、A36 | 子任务进度、取消、审批与回执 |
+| [A41 子代理面板](review-ui.md#L53) | 对话 | [Web 部分已测](a41-batch1.md) | A24、A36 | 子任务进度、取消、审批与回执 |
 | [A44 线程标题](review-runtime.md#L29) | 运行 | 有基础 | A43 | 自动标题与手动覆盖 |
 | [A47 命令输出订阅](review-runtime.md#L32) | 运行 | 有基础 | A42 | 命令输出续传和终态 |
 | [B33 提议计划卡片](review-extensions.md#L16) | 对话 | 待建 | A38、A35 | 计划流式状态、复制与保存冲突 |

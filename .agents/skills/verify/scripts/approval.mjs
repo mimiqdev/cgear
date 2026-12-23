@@ -10,6 +10,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     const replies = [];
     const submissions = new Map();
     let attempts = 0;
+    let cancellations = 0;
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       pages.push(page);
@@ -22,6 +23,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
         const approvalRequests = new Set();
         ws.onMessage(message => {
           const frame = JSON.parse(message.toString());
+          if (frame.command?.type === "delegatedTaskCancel") cancellations++;
           if (frame.type !== "dispatchCommand" || frame.command.type !== "runtimeRequestRespond") {
             server.send(message);
             return;
@@ -136,11 +138,45 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     await search.fill("Timeline sample 18");
     await page.getByTestId("timeline-search-count").filter({ hasText: "1 / 1" }).waitFor();
     await waitInView(page.getByTestId("timeline-scroll").getByText("Timeline sample 18", { exact: true }).first());
+    await page.getByTestId("markdown-code-preview").click();
+    await page.getByTestId("html-preview-surface").filter({ hasText: "Preview sample" }).waitFor();
+    await page.getByTestId("html-preview-tab-source").click();
+    await page.getByTestId("html-preview-source").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("html-preview-source").waitFor({ state: "hidden" });
+    record("html-preview", await search.isVisible(), "Escape dismisses preview without closing search");
     await search.press("Escape");
     await page.getByTestId("timeline-search-bar").waitFor({ state: "hidden" });
     await page.waitForFunction(el => document.activeElement === el, await editor.elementHandle());
     record("timeline-search", true,
       "search reveals final prompt and Escape restores editor focus");
+
+    const taskId = crypto.randomUUID();
+    const childThreadId = "thr_" + crypto.randomUUID();
+    await request("rpc/dispatch", {
+      type: "delegatedTaskCreate", commandId: crypto.randomUUID(), taskId, parentThreadId: threadId,
+      parentRunId: (await detail()).thread.latestRunId, childThreadId, childRunId: crypto.randomUUID(),
+      title: "Verify child", task: "Hold this task", wakePolicy: "silent",
+      modelSelection: { instanceId: "pi", model: "verify/alpha", options: [{ id: "thinking", value: "high" }] },
+      runtimeMode: "approval-required", interactionMode: "default",
+    });
+    const openChild = page.getByTestId("open-child-" + taskId);
+    await openChild.click();
+    await page.getByTestId("subagent-status-effort").waitFor();
+    await page.getByTestId("subagent-open-main").click();
+    const mainStatus = page.getByTestId("main-subagent-status");
+    await mainStatus.getByTestId("subagent-status-effort").waitFor();
+    await page.screenshot({ path: path.join(evidenceDir, "subagent-main.png") });
+    await mainStatus.getByTestId("subagent-open-parent").click();
+    await mainStatus.waitFor({ state: "hidden" });
+    await openChild.waitFor();
+    record("subagent-parent", true, "opened child in main and returned to the owning parent");
+    if (!await page.getByTestId("subagent-pane-stop").isVisible()) await openChild.click();
+    await page.getByTestId("subagent-pane-stop").evaluate(button => { button.click(); button.click(); });
+    await page.getByTestId("subagent-pane-stop").waitFor({ state: "hidden" });
+    const task = (await detail()).delegatedTasks.find(t => t.taskId === taskId);
+    record("subagent-stop", cancellations === 1 && task.status === "cancelled",
+      "cancel commands=" + cancellations + ", task=" + task.status);
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

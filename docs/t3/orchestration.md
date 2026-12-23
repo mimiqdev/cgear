@@ -1,5 +1,7 @@
 # 把工作台的编排能力交给 Agent
 
+2026-12-23 [子代理状态栏](audit/a41-batch1.md)在主视图和侧栏显示运行状态和父线程入口。仍属于委派任务的运行使用 delegatedTaskCancel，后续独立运行使用 runInterrupt。列表与侧栏共享同一客户端内的取消锁。
+
 2026-12-23 [检查点回退](audit/a54-batch1.md)保留目标轮与可查时间线。服务端核对实际派发顺序和 Codex 原生历史，跨轮回退需要在线会话。文件恢复失败时请重试同一检查点。原生结果未知且会话丢失时无法自动恢复。
 
 2026-12-23 [Pi 续接](audit/a53-batch1.md)以 get_state 返回的 sessionFile 为准。[Codex MCP 表单](audit/a55-batch1.md)通过 permission 和 user-input 投递。未支持的表单直接取消，审批由用户确认。

@@ -4,6 +4,7 @@ import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { clientRegistry } from "../runtime";
+import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
 import { clearComposerCache } from "./composerDraftState";
 import { ChatComposer } from "./ChatComposer";
@@ -474,6 +475,9 @@ export function Workspace(props: WorkspaceProps) {
                 requestedItemId={requestedItemId()}
                 onClearRequestedItem={() => requestedItemId.set(null)}
               />
+              <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
+                <MainSubagentStatus registry={registry} />
+              </If>
               <ApprovalBar registry={registry} />
               <ChatComposer
                 registry={registry}

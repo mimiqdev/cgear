@@ -1,5 +1,13 @@
 # 移植差距与验收矩阵
 
+2026-12-23 阶段 2 [A31 图片上传与预览](audit/a31-batch1.md)、[A38 Markdown 静态预览](audit/a38-batch1.md)、[A41 子代理导航](audit/a41-batch1.md)部分已测。NSH 186 项通过，隔离 API 18 步、Chromium 输入框 25 步、审批及时间线 13 步、交接 6 步、重配 7 步通过。使用临时库与模拟 Pi。
+
+**DELAY · NSH 0.10.1 b799cb0 · T3 739704f1**
+
+- A31 对照 ExpandedImageDialog.tsx、ImageAnnotationOverlay.tsx。Ctrl+滚轮缩放时 Web 宿主处理手势，Scroll 无缩放变更回调，百分比只能跟随按钮操作。Button 无可用 ref，Escape 暂回焦输入框。见 src/.nsh/types/nsh/types.d.ts、base.d.ts 与 ~/.nsh/runtime/web/nsh.js。建议框架提供缩放回调与按钮聚焦句柄，再测手势、复位与关闭后回到原缩略图。
+- A31 无头测试调用 OffscreenCanvas.convertToBlob 报 ERR_FEATURE_UNAVAILABLE_ON_PLATFORM，test.d.ts 的剪贴板查询不返回图片字节。建议补齐测试宿主导出和图片读取后复测标注像素与复制内容。应用层标注仍待实现。
+- A38 对照 HtmlRenderDialog.tsx、BrowserDocumentFrame.tsx。将带样式和脚本的 HTML 围栏切到预览只显示清洗后的静态内容。当前 nsh.json 未启用 WebView，跨平台宿主缺少可验证的独立来源沙箱。建议框架提供隔离文档、禁用脚本和限制网络与本地资源的策略，再跨端验证样式、资源隔离及焦点。Mermaid 渲染单独待开发。
+
 2026-12-23 阶段 2 [A30 混合附件暂存](audit/a30-batch1.md)和 [A37 时间线导航](audit/a37-batch1.md)主线联测通过。NSH 157 项，Rust 附件和 HTTP 访问控制 11 项，隔离 API 18 步、Chromium 输入框 23 步、审批及时间线 10 步、交接 6 步、重新配对 7 步。使用模拟 Pi 和临时数据库。旧文本暂存项不迁移。 输入框证据目录为 `2026-12-23T12-42-55-204Z-da4b1951-babe-4d1d-8371-37ed3a9bad81`。
 
 2026-12-23 阶段 2 [A34 模型选项](audit/a34-batch1.md)已按环境、实例和模型保存。NSH 136 项、隔离 API 18 步与 Chromium 41 步通过，含两模型切换及重载。真实服务商、多设备同步与 ultrathink 提示词仍未验收。

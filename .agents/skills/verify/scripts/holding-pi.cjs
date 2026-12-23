@@ -33,6 +33,11 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     fs.appendFileSync(process.env.VERIFY_PROMPTS, message.includes("ordinary restart probe") ? "ordinary\n" : "goal\n");
     console.log(JSON.stringify({ type: "agent_start" }));
     console.log(JSON.stringify({ type: "turn_start" }));
+    if (message === "Timeline sample 18") {
+      console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: {
+        type: "text_delta", contentIndex: 0, delta: "```html\n<p>Preview sample</p>\n```",
+      }}));
+    }
     if (message.includes("Timeline sample ")) {
       console.log(JSON.stringify({ type: "agent_end" }));
     }

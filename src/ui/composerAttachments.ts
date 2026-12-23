@@ -364,6 +364,11 @@ export function describeUploadFailure(error: unknown, name: string): string {
   return `Failed to upload '${safeName}': ${raw}`;
 }
 
+export function isImageAttachment(attachment: ChatAttachment): boolean {
+  if (attachment.filePath !== undefined && attachment.filePath.trim() !== "") return false;
+  return isSupportedRasterImageMimeType(attachment.mimeType);
+}
+
 export function isDocumentAttachment(attachment: ChatAttachment): boolean {
   if (attachment.filePath !== undefined && attachment.filePath.trim() !== "") return false;
   return !isSupportedRasterImageMimeType(attachment.mimeType);
@@ -386,7 +391,7 @@ export function attachmentSendBlockReason(
   statuses: Readonly<Record<string, AttachmentUploadStatus>>,
 ): string | null {
   const uploading: ChatAttachment[] = [];
-  const failedDocs: Array<{ attachment: ChatAttachment; reason: string }> = [];
+  const failed: Array<{ attachment: ChatAttachment; reason: string; isImage: boolean }> = [];
   const inlineDocs: ChatAttachment[] = [];
 
   for (const attachment of attachments) {
@@ -398,11 +403,15 @@ export function attachmentSendBlockReason(
     if (attachment.filePath !== undefined && attachment.filePath.trim() !== "") {
       continue;
     }
-    if (isSupportedRasterImageMimeType(attachment.mimeType)) {
+    if (status?.status === "failed") {
+      failed.push({
+        attachment,
+        reason: status.reason,
+        isImage: isSupportedRasterImageMimeType(attachment.mimeType),
+      });
       continue;
     }
-    if (status?.status === "failed") {
-      failedDocs.push({ attachment, reason: status.reason });
+    if (isSupportedRasterImageMimeType(attachment.mimeType)) {
       continue;
     }
     if (attachment.dataBase64 !== undefined && attachment.dataBase64.trim() !== "") {
@@ -410,9 +419,10 @@ export function attachmentSendBlockReason(
       continue;
     }
     if (status !== undefined && status.status !== "ready") {
-      failedDocs.push({
+      failed.push({
         attachment,
         reason: `Upload did not complete for '${sanitizeAttachmentName(attachment.name)}'.`,
+        isImage: false,
       });
     }
   }
@@ -422,16 +432,49 @@ export function attachmentSendBlockReason(
       ? `Waiting for '${sanitizeAttachmentName(uploading[0]!.name)}' to finish uploading before sending.`
       : `Waiting for ${uploading.length} attachments to finish uploading before sending.`;
   }
-  if (failedDocs.length > 0) {
-    if (failedDocs.length === 1) {
-      return `${failedDocs[0]!.reason} Retry or remove it before sending.`;
+  if (failed.length > 0) {
+    if (failed.length === 1) {
+      return `${failed[0]!.reason} Retry or remove it before sending.`;
     }
-    return `Upload failed for ${failedDocs.length} documents. Retry or remove them before sending.`;
+    const allImages = failed.every((entry) => entry.isImage);
+    const allDocs = failed.every((entry) => !entry.isImage);
+    const noun = allImages ? "images" : allDocs ? "documents" : "attachments";
+    return `Upload failed for ${failed.length} ${noun}. Retry or remove them before sending.`;
   }
   if (inlineDocs.length > 0) {
     return `'${sanitizeAttachmentName(inlineDocs[0]!.name)}' must finish uploading before sending.`;
   }
   return null;
+}
+
+export function failedUploadBanner(
+  attachments: readonly ChatAttachment[],
+  statuses: Readonly<Record<string, AttachmentUploadStatus>>,
+): string | null {
+  const failed: Array<{ name: string; reason: string; isImage: boolean }> = [];
+  for (const attachment of attachments) {
+    if (attachment.filePath !== undefined && attachment.filePath.trim() !== "") continue;
+    const status = statuses[attachment.id];
+    if (status?.status === "failed") {
+      failed.push({
+        name: sanitizeAttachmentName(attachment.name),
+        reason: status.reason,
+        isImage: isSupportedRasterImageMimeType(attachment.mimeType),
+      });
+    }
+  }
+  if (failed.length === 0) return null;
+  if (failed.length === 1) {
+    return `${failed[0]!.reason} Retry or remove it before sending.`;
+  }
+  const allImages = failed.every((entry) => entry.isImage);
+  const allDocs = failed.every((entry) => !entry.isImage);
+  const label = allImages
+    ? "image uploads"
+    : allDocs
+      ? "document uploads"
+      : "attachment uploads";
+  return `${failed.length} ${label} failed (${failed[0]!.name}, …). Retry or remove them before sending.`;
 }
 
 export function failedDocumentUploadBanner(
