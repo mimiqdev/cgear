@@ -91,3 +91,7 @@
 2. **`src/runtime/storage.ts:740-773` 环境删除清理**：移除环境时当前不会清理 `cgear.composer.{stash,history,selection}.*` 键。
 3. **`src/ui/Workspace.tsx:218,462-466` `pendingQuote` 归属**：当前为工作区单份信号，未按 `(environmentId, threadId)` 隔离或切换清理；需协调者决定是否按线程保存。
 4. **A27 其余未覆盖范围**：Tiptap/ProseMirror 富文本块模型、代码块语言选择器、行内引用/技能/模型 chip、按草稿持久化撤销/重做栈、真实浏览器/真实中文输入法（fcitx5/ibus/macOS/Safari）手工或 Playwright 端到端验收。
+
+### 2026-12-24 组合输入证据更正
+
+上文只读核对第 2 项依据的文档不完整。升级前在 0.10.1（b799cb0）的 `src/.nsh/types/nsh/test.d.ts` 核实已有 `app.compose(selector, text)`。对照 T3 Code `739704f1` 的 ComposerPromptEditorTiptap.tsx 中 Enter 组合保护，新增 composerIsolation.test.tsx 的 IME candidate 用例。Linux 无头宿主实际输入 prefix，依次组合 zhong 和中，按 Enter 确认后得到 prefix中，派发数为 0。跨环境往返后原草稿保留，点击发送后仅派发一次。隔离 Chromium 的 composer-ime-reload 同样通过。物理输入法候选窗口尚未实测。

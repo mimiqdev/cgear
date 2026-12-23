@@ -309,3 +309,29 @@ test("in-flight send completing or failing after thread/environment switch never
     app.dispose();
   }
 });
+
+test("IME candidate Enter keeps the draft unsent until committed and explicitly submitted", async () => {
+  const app = await open("./composerIsolation.fixture.tsx", {
+    platform: "linux", width: 1100, height: 760, network: makeNetwork(),
+  });
+  try {
+    await app.press("id:iso-init-fresh");
+    const input = "id:composer-input";
+    await app.waitFor(input);
+    await app.type(input, "prefix");
+    await app.compose(input, "zhong");
+    await app.compose(input, "中");
+    await app.keyboard.press("enter");
+    expect(app.texts().some(t => t.includes("dispatched=0"))).toBe(true);
+    expect(app.value(input)).toBe("prefix中");
+    await app.press("id:iso-go-beta-shared");
+    await app.waitUntil(() => app.value(input) === "");
+    await app.press("id:iso-go-alpha-shared");
+    await app.waitUntil(() => app.value(input) === "prefix中");
+    await app.press("id:composer-send");
+    await app.waitUntil(() => app.texts().includes("env-alpha|t-shared|prefix中"));
+    expect(app.texts().some(t => t.includes("dispatched=1"))).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
