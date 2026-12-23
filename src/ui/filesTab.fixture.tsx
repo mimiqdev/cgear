@@ -21,6 +21,7 @@ interface Dataset {
   readonly needleMatches: FileSearchMatch[];
   readonly groupMatches?: FileSearchMatch[];
   readonly windowMatches?: FileSearchMatch[];
+  readonly longPathMatches?: FileSearchMatch[];
   readonly ignoredFiles: IgnoredFileEntry[];
   readonly ignoredTruncated: boolean;
 }
@@ -119,6 +120,30 @@ function numberedFile(lineCount: number, prefix: string): string {
 
 const WINDOW_MATCHES = buildWindowMatches();
 
+const LONG_SEARCH_PATH =
+  "packages/workspace-browser/src/features/deeply/nested/component/ExtremelyLongFileNameThatShouldRemainReadableInNarrowPanels.tsx";
+
+const LONG_PATH_MATCHES: FileSearchMatch[] = [
+  {
+    path: LONG_SEARCH_PATH,
+    line: 7,
+    preview: "long needle first",
+    matchRanges: [{ start: 0, end: 4 }],
+  },
+  {
+    path: LONG_SEARCH_PATH,
+    line: 123456,
+    preview: "long needle sixth line",
+    matchRanges: [{ start: 0, end: 4 }],
+  },
+  {
+    path: "README.md",
+    line: 42,
+    preview: "long needle readme",
+    matchRanges: [{ start: 0, end: 4 }],
+  },
+];
+
 const NEEDLE_T2: FileSearchMatch = {
   path: "thread2.ts",
   line: 2,
@@ -153,6 +178,7 @@ function seedDatasets(): Map<string, Dataset> {
     needleMatches: [NEEDLE_APP, NEEDLE_README],
     groupMatches: GROUP_MATCHES,
     windowMatches: WINDOW_MATCHES,
+    longPathMatches: LONG_PATH_MATCHES,
     ignoredFiles: [
       { path: "dist/bundle.js", byteLength: 1536 },
       { path: ".env.local", byteLength: 20 },
@@ -365,6 +391,9 @@ export function FilesTabFixture() {
     }
     if (query === "window") {
       return { matches: dataset.windowMatches ?? [], truncated: false };
+    }
+    if (query === "longlines") {
+      return { matches: dataset.longPathMatches ?? [], truncated: false };
     }
     if (query === "truncated") {
       return {

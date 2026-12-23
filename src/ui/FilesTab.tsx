@@ -24,6 +24,7 @@ import type { ClientRegistry } from "../runtime";
 import {
   buildFilesSearchRequest,
   buildSearchPreviewSegments,
+  contentLineNumberColumnWidth,
   contentMatchCountsByPath,
   contentSearchFileCount,
   countTextLines,
@@ -31,6 +32,7 @@ import {
   formatByteLength,
   groupContentMatches,
   IGNORED_FILES_LIMIT,
+  MIN_LINE_NUMBER_COLUMN_WIDTH,
   moveSearchHighlight,
   nextVisibleMatchWindow,
   normalizeSearchQuery,
@@ -90,6 +92,8 @@ const CODE_FILE_EXTENSIONS = new Set([
   "md",
   "toml",
 ]);
+
+const NARROW_CONTENT_GROUP_WIDTH = 300;
 
 function fileIconName(name: string): "fileCode" | "file" {
   const dot = name.lastIndexOf(".");
@@ -287,6 +291,7 @@ export function FilesTab(props: FilesTabProps) {
   const searchOutcome = signal<FilesSearchOutcome | null>(null);
   const searchHighlight = signal<number | null>(null);
   const visibleMatchCount = signal(VISIBLE_MATCH_WINDOW);
+  const contentResultsWidth = signal(0);
   const collapsedSearchGroups = signal<Record<string, boolean>>({});
   const searching = signal(false);
   const searchError = signal<string | null>(null);
@@ -340,6 +345,19 @@ export function FilesTab(props: FilesTabProps) {
       ? []
       : groupContentMatches(outcome.matches.slice(0, visibleMatchCount()));
   });
+  const contentLineNumberWidth = computed(() => {
+    const outcome = contentOutcome();
+    return outcome === null
+      ? MIN_LINE_NUMBER_COLUMN_WIDTH
+      : contentLineNumberColumnWidth(
+          outcome.matches.slice(0, visibleMatchCount()),
+        );
+  });
+  const compactContentGroupHeader = computed(
+    () =>
+      contentResultsWidth() > 0 &&
+      contentResultsWidth() < NARROW_CONTENT_GROUP_WIDTH,
+  );
   const regexWarning = computed(() => {
     const result = searchOutcome();
     return result?.kind === "content" && hasCurrentSearchOutcome() && !searchError()
@@ -2269,6 +2287,12 @@ export function FilesTab(props: FilesTabProps) {
                 return (
                   <View
                     class="gap-0.5"
+                    onLayout={({ bounds }) => {
+                      const width = bounds.size.width;
+                      if (Math.abs(width - contentResultsWidth()) > 0.5) {
+                        contentResultsWidth.set(width);
+                      }
+                    }}
                     onKeyDown={(event) => handleSearchResultKeyDown(event)}
                   >
                     <Each
@@ -2292,7 +2316,7 @@ export function FilesTab(props: FilesTabProps) {
                               accessibilityState={{ expanded: !collapsed() }}
                               onPress={() => toggleSearchGroup(group().path)}
                               testID={`files-search-group-${group().path}`}
-                              class="h-7 min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 transition active:opacity-80"
+                              class="min-h-7 w-full min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 py-0.5 transition active:opacity-80"
                               classList={{
                                 "bg-muted/40 hover:bg-accent/60": !collapsed(),
                                 "hover:bg-accent/50": collapsed(),
@@ -2306,23 +2330,66 @@ export function FilesTab(props: FilesTabProps) {
                                 name={fileIconName(group().name)}
                                 class="size-3.5 shrink-0 tint-muted-foreground"
                               />
-                              <Text
-                                class="shrink-0 truncate text-xs font-medium text-foreground"
-                                style={{ maxWidth: 160 }}
+                              <View
+                                testID={`files-search-group-path-${group().path}`}
+                                class="min-w-0 flex-1"
+                                classList={{
+                                  "flex-row items-center gap-1.5":
+                                    !compactContentGroupHeader(),
+                                  "flex-col gap-0": compactContentGroupHeader(),
+                                }}
+                                style={{ direction: "ltr" }}
                               >
-                                {group().name}
-                              </Text>
-                              <If when={group().directory !== ""}>
-                                <Text class="flex-1 min-w-0 truncate text-[11px] font-mono text-muted-foreground/70">
-                                  {group().directory}
+                                <Text
+                                  testID={`files-search-group-name-${group().path}`}
+                                  class="min-w-0 truncate text-xs font-medium text-foreground"
+                                  classList={{
+                                    "w-full": compactContentGroupHeader(),
+                                    shrink: !compactContentGroupHeader(),
+                                  }}
+                                  style={
+                                    compactContentGroupHeader()
+                                      ? { width: "100%" }
+                                      : { maxWidth: "55%" }
+                                  }
+                                >
+                                  {group().name}
                                 </Text>
-                              </If>
-                              <If when={group().directory === ""}>
-                                <View class="flex-1" />
-                              </If>
+                                <If when={group().directory !== ""}>
+                                  <Text
+                                    testID={`files-search-group-directory-${group().path}`}
+                                    class="min-w-0 truncate text-[11px] font-mono text-muted-foreground/70"
+                                    classList={{
+                                      "w-full": compactContentGroupHeader(),
+                                      "flex-1": !compactContentGroupHeader(),
+                                    }}
+                                    style={
+                                      compactContentGroupHeader()
+                                        ? {
+                                            writingDirection: "ltr",
+                                            textOverflow: "ellipsis-middle",
+                                          }
+                                        : {
+                                            writingDirection: "ltr",
+                                            textOverflow: "ellipsis",
+                                          }
+                                    }
+                                  >
+                                    {group().directory}
+                                  </Text>
+                                </If>
+                                <If
+                                  when={
+                                    group().directory === "" &&
+                                    !compactContentGroupHeader()
+                                  }
+                                >
+                                  <View class="flex-1" />
+                                </If>
+                              </View>
                               <Text
                                 testID={`files-search-group-count-${group().path}`}
-                                class="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-mono text-muted-foreground"
+                                class="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-muted-foreground"
                               >
                                 {`${matchCount()}`}
                               </Text>
@@ -2384,29 +2451,32 @@ export function FilesTab(props: FilesTabProps) {
                                           searchHighlight.set(resultIndex());
                                       }}
                                       accessibilityLabel={`Open ${match().path}, line ${match().line}`}
+                                      accessibilityDescription={
+                                        match().preview.trim() === ""
+                                          ? undefined
+                                          : match().preview
+                                      }
                                       testID={`files-search-result-${match().path}:${match().line}`}
-                                      class="gap-0.5 rounded-md px-2 py-1 transition active:opacity-80"
+                                      class="h-7 w-full min-w-0 flex-row items-center gap-2 rounded-md px-1.5 transition active:opacity-80"
                                       classList={{
                                         "bg-accent/80 ring-1 ring-inset ring-ring":
                                           highlighted(),
                                         "hover:bg-accent/60": !highlighted(),
                                       }}
                                     >
-                                      <View class="flex-row items-center gap-2">
-                                        <UiIcon
-                                          name={fileIconName(match().path)}
-                                          class="size-3.5 shrink-0 tint-muted-foreground"
-                                        />
-                                        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                                          {match().path}
-                                        </Text>
-                                        <Text class="shrink-0 text-xs font-mono text-muted-foreground/60">
-                                          {`L${match().line}`}
-                                        </Text>
-                                      </View>
+                                      <Text
+                                        testID={`files-search-line-${resultIndex()}`}
+                                        class="shrink-0 text-right text-[11px] font-mono tabular-nums text-muted-foreground/70"
+                                        style={{
+                                          width: contentLineNumberWidth(),
+                                        }}
+                                      >
+                                        {String(match().line)}
+                                      </Text>
                                       <Text
                                         testID={`files-search-preview-${resultIndex()}`}
-                                        class="pl-5 text-xs text-muted-foreground truncate"
+                                        class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
+                                        style={{ writingDirection: "ltr" }}
                                       >
                                         <Each
                                           of={segments()}
