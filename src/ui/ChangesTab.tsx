@@ -95,6 +95,7 @@ import {
   reviewWriteStatus,
   saveReviewSessionAnnotation,
   saveReviewSessionDraft,
+  subscribeReviewSessionAnnotations,
   type ReviewSessionDraft,
 } from "./reviewSession";
 import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
@@ -2606,6 +2607,21 @@ export function ChangesTab(props: ChangesTabProps) {
     if (env !== null && tid !== null) {
       void refresh("manual");
     }
+  });
+
+  // Remote storage events update confirmed annotations only; an open composer
+  // draft, selection and detached draft stay exactly where this page left them.
+  effect(() => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    const refresh = () => {
+      if (!mounted || environmentId() !== env || threadId() !== tid) return;
+      annotations.set(listReviewSessionAnnotations(env, tid));
+    };
+    const unsubscribe = subscribeReviewSessionAnnotations(env, refresh);
+    refresh();
+    cleanup(() => unsubscribe());
   });
 
   cleanup(() => {

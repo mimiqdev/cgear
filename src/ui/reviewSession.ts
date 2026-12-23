@@ -60,6 +60,9 @@ export const MAX_REVIEW_ANNOTATION_JSON_CHARS = 32_768;
 export const MAX_REVIEW_DRAFT_JSON_CHARS = 65_536;
 export const MAX_REVIEW_ENVIRONMENT_JSON_CHARS = 262_144;
 
+const MAX_REVIEW_DELETION_TOMBSTONES_PER_ENVIRONMENT =
+  MAX_REVIEW_THREADS_PER_ENVIRONMENT * MAX_REVIEW_ANNOTATIONS_PER_THREAD;
+
 const MAX_REVIEW_CONTEXT_LINES = 4;
 const REVIEW_STORAGE_KEY_PREFIX = "cgear.review.session.";
 
@@ -500,12 +503,16 @@ export function reviewDiffSourceKey(input: ReviewDiffSourceIdentity): string {
 const annotationsByThread = new Map<string, ReviewAnnotation[]>();
 const draftsByScope = new Map<string, ReviewSessionDraft>();
 const threadRecency = new Map<string, number>();
+const environmentListeners = new Map<string, Set<() => void>>();
 let threadRecencyCounter = 0;
+let storageSubscription: (() => void) | null = null;
+let storageSubscriptionActive = false;
 
 interface EnvironmentPersistence {
   readonly environmentId: string;
   baseline: PersistedReviewEnvironmentState;
   clearPending: boolean;
+  forgotten: boolean;
   hydrated: boolean;
   hydrating: Promise<void> | null;
   generation: number;
@@ -527,6 +534,7 @@ function getEnvironmentPersistence(environmentId: string): EnvironmentPersistenc
       environmentId,
       baseline: emptyReviewEnvironmentState(),
       clearPending: false,
+      forgotten: false,
       hydrated: false,
       hydrating: null,
       generation: 0,
@@ -609,6 +617,304 @@ function buildEnvironmentState(
   return { version: REVIEW_SESSION_STORAGE_VERSION, threads };
 }
 
+function annotationToken(threadKey: string, id: string): string {
+  return `${threadKey}\u0000${id}`;
+}
+
+function rememberDeletedAnnotation(
+  state: EnvironmentPersistence,
+  token: string,
+): void {
+  state.removedAnnotations.delete(token);
+  state.removedAnnotations.add(token);
+  while (
+    state.removedAnnotations.size >
+    MAX_REVIEW_DELETION_TOMBSTONES_PER_ENVIRONMENT
+  ) {
+    const oldest = state.removedAnnotations.values().next().value;
+    if (oldest === undefined) break;
+    state.removedAnnotations.delete(oldest);
+  }
+}
+
+function environmentIdFromReviewSessionStorageKey(key: string): string | null {
+  if (!key.startsWith(REVIEW_STORAGE_KEY_PREFIX)) return null;
+  const encoded = key.slice(REVIEW_STORAGE_KEY_PREFIX.length);
+  if (encoded === "") return null;
+  try {
+    const decoded = decodeURIComponent(encoded);
+    return decoded !== "" && reviewSessionStorageKey(decoded) === key
+      ? decoded
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseRemoteReviewState(
+  environmentId: string,
+  raw: string | null,
+): PersistedReviewEnvironmentState | null {
+  if (raw === null) return emptyReviewEnvironmentState();
+  if (raw === "") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.version !== REVIEW_SESSION_STORAGE_VERSION ||
+    !isRecord(parsed.threads)
+  ) {
+    return null;
+  }
+  return parseReviewEnvironmentState(environmentId, raw);
+}
+
+function notifyReviewEnvironmentChanged(environmentId: string): void {
+  const listeners = environmentListeners.get(environmentId);
+  if (listeners === undefined) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch {
+      // A subscriber must not prevent the remaining page state updates.
+    }
+  }
+}
+
+// Merge confirmed annotations from another page in the same environment.
+// Drafts stay local so a remote annotation event cannot overwrite an open edit.
+function applyRemoteEnvironmentState(
+  state: EnvironmentPersistence,
+  raw: string | null,
+): void {
+  if (state.forgotten) return;
+  const environmentId = state.environmentId;
+  const remote = parseRemoteReviewState(environmentId, raw);
+  if (remote === null) return;
+
+  const localState = buildEnvironmentState(environmentId);
+  const baseline = state.baseline;
+  const threadKeys = new Set<string>([
+    ...Object.keys(baseline.threads),
+    ...Object.keys(localState.threads),
+    ...Object.keys(remote.threads),
+  ]);
+  const nextAnnotations = new Map<string, ReviewAnnotation[]>();
+  const nextBaselineThreads: Record<string, PersistedReviewThreadState> = {};
+  for (const [threadKey, thread] of Object.entries(baseline.threads)) {
+    nextBaselineThreads[threadKey] = {
+      annotations: [...thread.annotations],
+      drafts: [...thread.drafts],
+    };
+  }
+  const newTombstones: string[] = [];
+  const changedThreads = new Set<string>();
+
+  for (const threadKey of threadKeys) {
+    const decoded = parseThreadStoreKey(threadKey);
+    if (decoded === null || decoded[0] !== environmentId) continue;
+    const baselineThread = baseline.threads[threadKey];
+    const localThread = localState.threads[threadKey];
+    const remoteThread = remote.threads[threadKey];
+    const baselineAnnotations = baselineThread?.annotations ?? [];
+    const localAnnotations = localThread?.annotations ?? [];
+    const remoteAnnotations = remoteThread?.annotations ?? [];
+    const baselineById = new Map(
+      baselineAnnotations.map((entry) => [entry.id, entry] as const),
+    );
+    const localById = new Map(
+      localAnnotations.map((entry) => [entry.id, entry] as const),
+    );
+    const remoteById = new Map(
+      remoteAnnotations.map((entry) => [entry.id, entry] as const),
+    );
+    const ids = new Set<string>([
+      ...baselineById.keys(),
+      ...localById.keys(),
+      ...remoteById.keys(),
+    ]);
+    const nextLocalById = new Map<string, ReviewAnnotation>();
+    const nextBaselineById = new Map<string, ReviewAnnotation>();
+
+    for (const id of ids) {
+      const token = annotationToken(threadKey, id);
+      const before = baselineById.get(id);
+      const local = localById.get(id);
+      const incoming = remoteById.get(id);
+      const beforeJson = before === undefined ? undefined : JSON.stringify(before);
+      const localJson = local === undefined ? undefined : JSON.stringify(local);
+      const incomingJson =
+        incoming === undefined ? undefined : JSON.stringify(incoming);
+      const localChanged = localJson !== beforeJson;
+      const tombstoned =
+        local === undefined && state.removedAnnotations.has(token);
+      if (tombstoned) {
+        if (before !== undefined) nextBaselineById.set(id, before);
+        continue;
+      }
+      if (localChanged) {
+        if (
+          local !== undefined &&
+          incoming !== undefined &&
+          localJson === incomingJson
+        ) {
+          nextLocalById.set(id, incoming);
+          nextBaselineById.set(id, incoming);
+        } else {
+          if (local !== undefined) nextLocalById.set(id, local);
+          if (before !== undefined) nextBaselineById.set(id, before);
+        }
+        continue;
+      }
+      if (incoming !== undefined) {
+        nextLocalById.set(id, incoming);
+        nextBaselineById.set(id, incoming);
+      } else {
+        if (before !== undefined || local !== undefined) {
+          newTombstones.push(token);
+        }
+      }
+    }
+
+    const orderedLocal: ReviewAnnotation[] = [];
+    const seenLocal = new Set<string>();
+    for (const entry of [...localAnnotations, ...remoteAnnotations]) {
+      const resolved = nextLocalById.get(entry.id);
+      if (resolved === undefined || seenLocal.has(entry.id)) continue;
+      seenLocal.add(entry.id);
+      orderedLocal.push(cloneAnnotation(resolved));
+    }
+    const boundedLocal = orderedLocal.slice(-MAX_REVIEW_ANNOTATIONS_PER_THREAD);
+    const orderedBaseline: ReviewAnnotation[] = [];
+    const seenBaseline = new Set<string>();
+    for (const entry of [...baselineAnnotations, ...remoteAnnotations]) {
+      const resolved = nextBaselineById.get(entry.id);
+      if (resolved === undefined || seenBaseline.has(entry.id)) continue;
+      seenBaseline.add(entry.id);
+      orderedBaseline.push(cloneAnnotation(resolved));
+    }
+    const boundedBaseline = orderedBaseline.slice(
+      -MAX_REVIEW_ANNOTATIONS_PER_THREAD,
+    );
+    const localDiffers =
+      localAnnotations.length !== boundedLocal.length ||
+      localAnnotations.some(
+        (entry, index) =>
+          JSON.stringify(entry) !== JSON.stringify(boundedLocal[index]),
+      );
+    if (localDiffers) {
+      changedThreads.add(threadKey);
+      if (boundedLocal.length > 0) nextAnnotations.set(threadKey, boundedLocal);
+      else nextAnnotations.delete(threadKey);
+    }
+    // Keep local drafts as pending edits so a remote annotation event never
+    // makes a saved-but-unsent draft disappear on the next local write.
+    const localDraftKeys = new Set(
+      (localThread?.drafts ?? []).map((entry) => draftStoreKey(entry)),
+    );
+    const drafts = (nextBaselineThreads[threadKey]?.drafts ?? []).filter(
+      (entry) => !localDraftKeys.has(draftStoreKey(entry)),
+    );
+    if (boundedBaseline.length === 0 && drafts.length === 0) {
+      delete nextBaselineThreads[threadKey];
+    } else {
+      nextBaselineThreads[threadKey] = {
+        annotations: boundedBaseline,
+        drafts,
+      };
+    }
+  }
+
+  for (const token of newTombstones) rememberDeletedAnnotation(state, token);
+  state.baseline = pruneReviewEnvironmentState({
+    version: REVIEW_SESSION_STORAGE_VERSION,
+    threads: nextBaselineThreads,
+  });
+  if (changedThreads.size === 0) return;
+  for (const threadKey of changedThreads) {
+    const entries = nextAnnotations.get(threadKey);
+    if (entries !== undefined && entries.length > 0) {
+      annotationsByThread.set(threadKey, entries);
+      touchThread(threadKey);
+    } else {
+      annotationsByThread.delete(threadKey);
+    }
+  }
+  notifyReviewEnvironmentChanged(environmentId);
+}
+
+function handleReviewStorageChange(change: {
+  readonly key?: string | null;
+  readonly value?: string | null;
+}): void {
+  if (change.key === null) {
+    for (const state of [...environmentPersistences.values()]) {
+      applyRemoteEnvironmentState(state, null);
+    }
+    return;
+  }
+  if (typeof change.key !== "string") return;
+  const environmentId = environmentIdFromReviewSessionStorageKey(change.key);
+  if (environmentId === null) return;
+  const state = environmentPersistences.get(environmentId);
+  if (state === undefined) return;
+  applyRemoteEnvironmentState(
+    state,
+    typeof change.value === "string" ? change.value : null,
+  );
+}
+
+function ensureStorageSubscription(): void {
+  if (storageSubscriptionActive) return;
+  if (typeof Storage.on !== "function") return;
+  storageSubscriptionActive = true;
+  try {
+    const unsubscribe = Storage.on("change", (change) => {
+      handleReviewStorageChange(change);
+    });
+    storageSubscription = typeof unsubscribe === "function" ? unsubscribe : null;
+  } catch {
+    storageSubscription = null;
+  }
+}
+
+function releaseStorageSubscription(): void {
+  if (storageSubscription !== null) {
+    try {
+      storageSubscription();
+    } catch {
+      // Best effort cleanup for a host whose listener is already gone.
+    }
+  }
+  storageSubscription = null;
+  storageSubscriptionActive = false;
+}
+
+/** Subscribes to live confirmed-annotation changes for one environment. */
+export function subscribeReviewSessionAnnotations(
+  environmentId: string,
+  listener: () => void,
+): () => void {
+  if (environmentId === "") return () => undefined;
+  ensureStorageSubscription();
+  let listeners = environmentListeners.get(environmentId);
+  if (listeners === undefined) {
+    listeners = new Set();
+    environmentListeners.set(environmentId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const current = environmentListeners.get(environmentId);
+    if (current === undefined) return;
+    current.delete(listener);
+    if (current.size === 0) environmentListeners.delete(environmentId);
+  };
+}
+
 // Apply only edits made by this page. Replaying an entire stale thread would
 // resurrect comments removed elsewhere or erase a sibling draft.
 function mergeReviewEntries<T>(
@@ -655,9 +961,104 @@ function applyPageChanges(
   return { version: REVIEW_SESSION_STORAGE_VERSION, threads };
 }
 
+// Keep concurrent remote updates while recording only what this page wrote.
+function applyWrittenChanges(
+  current: PersistedReviewEnvironmentState,
+  before: PersistedReviewEnvironmentState,
+  after: PersistedReviewEnvironmentState,
+): PersistedReviewEnvironmentState {
+  const threads: Record<string, PersistedReviewThreadState> = {};
+  for (const [key, thread] of Object.entries(current.threads)) {
+    threads[key] = {
+      annotations: [...thread.annotations],
+      drafts: [...thread.drafts],
+    };
+  }
+  const threadKeys = new Set([
+    ...Object.keys(before.threads),
+    ...Object.keys(after.threads),
+  ]);
+  for (const key of threadKeys) {
+    const oldThread = before.threads[key];
+    const newThread = after.threads[key];
+    const currentThread = threads[key];
+    const annotations = new Map(
+      (currentThread?.annotations ?? []).map((entry) => [entry.id, entry] as const),
+    );
+    const oldAnnotations = new Map(
+      (oldThread?.annotations ?? []).map((entry) => [entry.id, entry] as const),
+    );
+    const newAnnotations = new Map(
+      (newThread?.annotations ?? []).map((entry) => [entry.id, entry] as const),
+    );
+    const annotationIds = new Set([
+      ...oldAnnotations.keys(),
+      ...newAnnotations.keys(),
+    ]);
+    let annotationsChanged = false;
+    for (const id of annotationIds) {
+      const previous = oldAnnotations.get(id);
+      const next = newAnnotations.get(id);
+      if (JSON.stringify(previous) === JSON.stringify(next)) continue;
+      annotationsChanged = true;
+      if (next === undefined) annotations.delete(id);
+      else annotations.set(id, next);
+    }
+    const drafts = new Map(
+      (currentThread?.drafts ?? []).map((entry) => [draftStoreKey(entry), entry] as const),
+    );
+    const oldDrafts = new Map(
+      (oldThread?.drafts ?? []).map((entry) => [draftStoreKey(entry), entry] as const),
+    );
+    const newDrafts = new Map(
+      (newThread?.drafts ?? []).map((entry) => [draftStoreKey(entry), entry] as const),
+    );
+    const draftKeys = new Set([...oldDrafts.keys(), ...newDrafts.keys()]);
+    let draftsChanged = false;
+    for (const draftKey of draftKeys) {
+      const previous = oldDrafts.get(draftKey);
+      const next = newDrafts.get(draftKey);
+      if (JSON.stringify(previous) === JSON.stringify(next)) continue;
+      draftsChanged = true;
+      if (next === undefined) drafts.delete(draftKey);
+      else drafts.set(draftKey, next);
+    }
+    if (!annotationsChanged && !draftsChanged) continue;
+    const nextAnnotations = [...annotations.values()];
+    const nextDrafts = [...drafts.values()];
+    if (nextAnnotations.length === 0 && nextDrafts.length === 0) {
+      delete threads[key];
+    } else {
+      threads[key] = { annotations: nextAnnotations, drafts: nextDrafts };
+    }
+  }
+  return pruneReviewEnvironmentState({
+    version: REVIEW_SESSION_STORAGE_VERSION,
+    threads,
+  });
+}
+
+function filterDeletedAnnotations(
+  state: EnvironmentPersistence,
+  input: PersistedReviewEnvironmentState,
+): PersistedReviewEnvironmentState {
+  if (state.removedAnnotations.size === 0) return input;
+  const threads: Record<string, PersistedReviewThreadState> = {};
+  for (const [threadKey, thread] of Object.entries(input.threads)) {
+    const annotations = thread.annotations.filter(
+      (entry) =>
+        !state.removedAnnotations.has(annotationToken(threadKey, entry.id)),
+    );
+    if (annotations.length === 0 && thread.drafts.length === 0) continue;
+    threads[threadKey] = { annotations, drafts: thread.drafts };
+  }
+  return { version: REVIEW_SESSION_STORAGE_VERSION, threads };
+}
+
 async function writeReviewChanges(state: EnvironmentPersistence): Promise<void> {
   const { environmentId, generation, clearPending } = state;
   const key = reviewSessionStorageKey(environmentId);
+  const baseline = state.baseline;
   const local = pruneReviewEnvironmentState(buildEnvironmentState(environmentId));
   const current = () => environmentPersistences.get(environmentId) === state &&
     generation === state.generation;
@@ -665,15 +1066,16 @@ async function writeReviewChanges(state: EnvironmentPersistence): Promise<void> 
     if (!current()) return;
     const merged = clearPending ? local : applyPageChanges(
       parseReviewEnvironmentState(environmentId, await Storage.getItem(key)),
-      state.baseline, local,
+      baseline, local,
     );
     if (!current()) return;
-    const payload = serializeReviewEnvironmentState(merged);
+    const filtered = filterDeletedAnnotations(state, merged);
+    const payload = serializeReviewEnvironmentState(filtered);
     if (payload === null) await Storage.removeItem(key);
     else await Storage.setItem(key, payload);
     if (current()) {
-      // Foreign edits must not become local deletions on the next keystroke.
-      state.baseline = local;
+      if (clearPending) state.baseline = local;
+      else state.baseline = applyWrittenChanges(state.baseline, baseline, local);
       state.clearPending = false;
     }
   };
@@ -796,7 +1198,6 @@ function hydrateEnvironment(state: EnvironmentPersistence): Promise<void> {
       if (annotations.length === 0 && drafts.length === 0) continue;
       threads[threadKey] = { annotations, drafts };
     }
-    state.removedAnnotations.clear();
     state.removedDrafts.clear();
     const filtered = pruneReviewEnvironmentState({
       version: REVIEW_SESSION_STORAGE_VERSION,
@@ -822,6 +1223,7 @@ export function reviewWriteStatus(environmentId: string | null): ReviewWriteStat
 }
 
 function persistEnvironment(environmentId: string): Promise<void> {
+  ensureStorageSubscription();
   const state = getEnvironmentPersistence(environmentId);
   state.revision += 1;
   if (state.persisting) return state.writeChain;
@@ -860,6 +1262,7 @@ function persistEnvironment(environmentId: string): Promise<void> {
 /** Loads persisted annotations and drafts for one environment into memory. */
 export function hydrateReviewSession(environmentId: string): Promise<void> {
   if (environmentId === "") return Promise.resolve();
+  ensureStorageSubscription();
   return hydrateEnvironment(getEnvironmentPersistence(environmentId));
 }
 
@@ -905,9 +1308,9 @@ export function saveReviewSessionAnnotation(
   }
   annotationsByThread.set(key, next);
   touchThread(key);
-  getEnvironmentPersistence(environmentId).removedAnnotations.delete(
-    `${key}\u0000${copy.id}`,
-  );
+  const state = getEnvironmentPersistence(environmentId);
+  state.forgotten = false;
+  state.removedAnnotations.delete(annotationToken(key, copy.id));
   return persistEnvironment(environmentId);
 }
 
@@ -929,10 +1332,9 @@ export function removeReviewSessionAnnotations(
     else annotationsByThread.set(key, next);
   }
   const state = getEnvironmentPersistence(environmentId);
-  if (!state.hydrated) {
-    for (const id of removed) {
-      state.removedAnnotations.add(`${key}\u0000${id}`);
-    }
+  state.forgotten = false;
+  for (const id of removed) {
+    rememberDeletedAnnotation(state, annotationToken(key, id));
   }
   return persistEnvironment(environmentId);
 }
@@ -968,7 +1370,9 @@ export function saveReviewSessionDraft(
     }
   }
   touchThread(threadStoreKey(environmentId, threadId));
-  getEnvironmentPersistence(environmentId).removedDrafts.delete(key);
+  const state = getEnvironmentPersistence(environmentId);
+  state.forgotten = false;
+  state.removedDrafts.delete(key);
   return persistEnvironment(environmentId);
 }
 
@@ -1000,6 +1404,7 @@ export function removeReviewSessionDraft(
   draftsByScope.delete(storeKey);
   if (key.environmentId === "" || key.threadId === "") return Promise.resolve();
   const state = getEnvironmentPersistence(key.environmentId);
+  state.forgotten = false;
   if (!state.hydrated) state.removedDrafts.add(storeKey);
   return persistEnvironment(key.environmentId);
 }
@@ -1010,6 +1415,7 @@ export function forgetReviewEnvironment(environmentId: string): Promise<void> {
   const state = getEnvironmentPersistence(environmentId);
   state.generation += 1;
   state.clearPending = true;
+  state.forgotten = true;
   state.hydrated = true;
   state.hydrating = null;
   state.removedAnnotations.clear();
@@ -1019,12 +1425,14 @@ export function forgetReviewEnvironment(environmentId: string): Promise<void> {
 
 /** Test-only reset of the in-memory store; persisted Storage entries remain. */
 export function resetReviewSessionStore(): void {
+  releaseStorageSubscription();
   for (const state of environmentPersistences.values()) {
     state.generation += 1;
     state.hydrated = true;
     state.hydrating = null;
   }
   environmentPersistences.clear();
+  environmentListeners.clear();
   annotationsByThread.clear();
   draftsByScope.clear();
   threadRecency.clear();
