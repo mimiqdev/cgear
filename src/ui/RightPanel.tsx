@@ -44,6 +44,7 @@ import {
   type SubagentListEntry,
 } from "./SubagentsTab";
 import { TerminalTab } from "./TerminalTab";
+import { PreviewPanel } from "./PreviewPanel";
 import {
   createRightPanelSessionCache,
   DEFAULT_BUILT_IN_SURFACE,
@@ -98,6 +99,7 @@ function surfaceIcon(kind: RightPanelSurface["kind"]): IconName {
       return "bot";
     case "terminal":
       return "terminal";
+    case "preview": return "monitor";
     case "peers":
       return "server";
   }
@@ -109,6 +111,7 @@ function surfaceTestId(surface: RightPanelSurface): string {
     case "files":
     case "subagents":
     case "terminal":
+    case "preview":
     case "peers":
       return `inspector-tab-${surface.kind}`;
     case "thread":
@@ -275,6 +278,7 @@ export function RightPanel(props: RightPanelProps) {
         return "Subagents";
       case "terminal":
         return "Terminal";
+      case "preview": return "Preview";
       case "peers":
         return "Peers";
       case "thread": {
@@ -683,6 +687,7 @@ export function RightPanel(props: RightPanelProps) {
       { surface: { id: "files", kind: "files" }, label: "Files", icon: "fileCode" },
       { surface: { id: "subagents", kind: "subagents" }, label: "Subagents", icon: "bot" },
       { surface: { id: "terminal", kind: "terminal" }, label: "Terminal", icon: "terminal" },
+      { surface: { id: "preview", kind: "preview" }, label: "Preview", icon: "monitor" },
       { surface: { id: "peers", kind: "peers" }, label: "Peers", icon: "server" },
     ];
     for (const entry of subagentSummary().entries.slice(0, 8)) {
@@ -1108,6 +1113,9 @@ export function RightPanel(props: RightPanelProps) {
               onOpenInMainView={(subId) => props.registry.selectThread(subId)}
               onOpenFile={props.onOpenFile}
             />
+          </If>
+          <If when={activeSurface().kind === "preview"}>
+            <PreviewPanel registry={props.registry} />
           </If>
           <If when={activeSurface().kind === "terminal"}>
             <TerminalTab registry={props.registry} requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened} />

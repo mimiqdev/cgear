@@ -25,6 +25,8 @@ pub enum AuthScope {
     AccessRead,
     #[serde(rename = "access:write")]
     AccessWrite,
+    #[serde(rename = "preview:operate")]
+    PreviewOperate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

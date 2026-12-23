@@ -1,6 +1,8 @@
 # 移植差距与验收矩阵
 
-2026-12-24 [A18 / A13](audit/a18-session-scopes.md) 环境会话权限随配对与 WS 票据刷新，MCP 配置区按 access:write 禁用写操作。B50 独立授权与宿主能力仍待接入。
+2026-12-24 [B50](audit/b50-direct.md) 已接入独立权限、右栏直连与脚本预览地址。隔离 Web 验证切换与关闭，无头验证断线与撤权。端口归属、隧道与真实跨机待补。
+
+2026-12-24 [A18 / A13](audit/a18-session-scopes.md) 环境会话权限随配对与 WS 票据刷新，MCP 配置区按 access:write 禁用写操作。B50 初期依赖这条权限刷新路径。
 
 ## NSH 0.11.0 复核 · 2026-12-24
 
@@ -102,7 +104,7 @@
 **A31 Web 手势缩放 DELAY 已解除（2026-12-24）**　对照 T3 `739704f1` 的 ZoomableImage.tsx。此前只检查独立缩放回调，遗漏了 Scroll 的 onScroll.zoomScale。0.10.1 和 0.11.0 的 Chromium 均通过 Ctrl+滚轮、百分比与复位按钮联测。物理触摸板捏合待验。
 
 - A31 无头测试调用 OffscreenCanvas.convertToBlob 报 ERR_FEATURE_UNAVAILABLE_ON_PLATFORM，test.d.ts 的剪贴板查询不返回图片字节。建议补齐测试宿主导出和图片读取后复测标注像素与复制内容。应用层标注仍待实现。
-- A38 对照 HtmlRenderDialog.tsx、BrowserDocumentFrame.tsx。将带样式和脚本的 HTML 围栏切到预览只显示清洗后的静态内容。当前 nsh.json 未启用 WebView，跨平台宿主缺少可验证的独立来源沙箱。建议框架提供隔离文档、禁用脚本和限制网络与本地资源的策略，再跨端验证样式、资源隔离及焦点。Mermaid 渲染单独待开发。
+- A38 对照 HtmlRenderDialog.tsx、BrowserDocumentFrame.tsx。将带样式和脚本的 HTML 围栏切到预览只显示清洗后的静态内容。当时 nsh.json 未启用 WebView（2026-12-24 仅 B50 启用），跨平台宿主缺少可验证的独立来源沙箱。建议框架提供隔离文档、禁用脚本和限制网络与本地资源的策略，再跨端验证样式、资源隔离及焦点。Mermaid 渲染单独待开发。
 
 2026-12-23 阶段 2 [A30 混合附件暂存](audit/a30-batch1.md)和 [A37 时间线导航](audit/a37-batch1.md)主线联测通过。NSH 157 项，Rust 附件和 HTTP 访问控制 11 项，隔离 API 18 步、Chromium 输入框 23 步、审批及时间线 10 步、交接 6 步、重新配对 7 步。使用模拟 Pi 和临时数据库。旧文本暂存项不迁移。 输入框证据目录为 `2026-12-23T12-42-55-204Z-da4b1951-babe-4d1d-8371-37ed3a9bad81`。
 

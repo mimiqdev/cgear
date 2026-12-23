@@ -1388,6 +1388,7 @@ export const AUTH_SCOPES = [
   "providers:manage",
   "access:read",
   "access:write",
+  "preview:operate",
 ] as const;
 export type AuthScope = typeof AUTH_SCOPES[number];
 

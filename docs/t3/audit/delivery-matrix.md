@@ -103,8 +103,8 @@
 | [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出和 ASCII 控制序列截断已测，观察模式待补 |
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [拆分部分已测](a72-panes.md) | A73 | 拆分窗格与焦点恢复 |
 | [A29 终端上下文](review-ui.md#L41) | 对话 | 有基础 | A72、A27 | 终端选区与输出上下文引用 |
-| [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行已测](b03-scripts.md) | A72、A10 | 编辑、自动执行、停止与预览待补 |
-| [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | 待建 | A75、A17 | 网页预览、端口归属与断线提示 |
+| [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行已测](b03-scripts.md) | A72、A10 | 脚本地址可手动预览，编辑、自动执行与停止待补 |
+| [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连部分已测](b50-direct.md) | A75、A17 | 断线卸载已测，进程归属和隧道待补 |
 
 ## 5 · 2 项
 

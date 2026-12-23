@@ -77,6 +77,7 @@
   "capabilities": {
     "windows": true,
     "picker": true,
+    "webview": { "hosts": [], "runtimeOrigin": true },
     "clipboard": true,
     "network": {
       "hosts": [

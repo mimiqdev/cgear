@@ -174,6 +174,7 @@ pub fn auth_scope_to_str(scope: AuthScope) -> &'static str {
         AuthScope::ProvidersManage => "providers:manage",
         AuthScope::AccessRead => "access:read",
         AuthScope::AccessWrite => "access:write",
+        AuthScope::PreviewOperate => "preview:operate",
     }
 }
 
@@ -184,6 +185,7 @@ pub fn default_scopes() -> Vec<AuthScope> {
         AuthScope::ProvidersManage,
         AuthScope::AccessRead,
         AuthScope::AccessWrite,
+        AuthScope::PreviewOperate,
     ]
 }
 

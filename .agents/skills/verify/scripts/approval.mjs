@@ -270,6 +270,29 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         await filesTab.waitFor();
         await peersTab.waitFor();
         record("panel-tab-range", await changes.isVisible(), "Shift selection, context close and reopen all preserve Changes");
+        const previewOrigin = new URL(baseUrl).port === "43111" ? "http://127.0.0.1:43112" : "http://127.0.0.1:43111";
+        const previewRequests = [];
+        await client.route(previewOrigin + "/**", route => {
+          previewRequests.push(route.request());
+          return route.fulfill({ contentType: "text/html", body: "<p>Preview fixture</p>" });
+        });
+        await client.getByTestId("right-panel-add-surface").click();
+        await client.getByTestId("right-panel-add-preview").click();
+        const address = client.getByTestId("preview-address").locator("input").or(client.locator("input[data-testid=preview-address]"));
+        await address.fill("localhost:" + new URL(previewOrigin).port + "/first");
+        await client.getByTestId("preview-go").click();
+        const pageFixture = client.frameLocator(`iframe[src^="${previewOrigin}/"]`).getByText("Preview fixture");
+        await pageFixture.waitFor();
+        await address.fill("localhost:" + new URL(previewOrigin).port + "/second");
+        const nextPreview = client.waitForRequest(previewOrigin + "/second");
+        await address.press("Enter");
+        await nextPreview;
+        await pageFixture.waitFor();
+        await client.getByTestId("preview-close").click();
+        await client.getByTestId("preview-page").waitFor({ state: "detached" });
+        record("preview-direct", previewRequests.length === 2 && previewRequests[1].url() === previewOrigin + "/second" &&
+          previewRequests.every(req => !req.headers().authorization), "two isolated addresses, no bearer, iframe disposed");
+        await client.getByTestId("inspector-tab-preview").click({ button: "middle" });
         await client.getByTestId("right-panel-add-surface").click();
         await client.getByTestId("right-panel-add-terminal").click();
         await client.getByTestId("terminal-new").click();

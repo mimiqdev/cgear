@@ -59,6 +59,7 @@ export type BuiltInRightPanelSurfaceKind =
   | "files"
   | "subagents"
   | "terminal"
+  | "preview"
   | "peers";
 
 export type PersistedRightPanelSurface = {
@@ -126,6 +127,7 @@ const BUILT_IN_SURFACE_KINDS: ReadonlySet<string> = new Set<BuiltInRightPanelSur
   "files",
   "subagents",
   "terminal",
+  "preview",
   "peers",
 ]);
 
