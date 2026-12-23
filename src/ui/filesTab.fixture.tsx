@@ -1,0 +1,416 @@
+import { computed, mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+import type {
+  FileContent,
+  FileContentSearchResult,
+  FileEntry,
+  FileEntryMatch,
+  FileEntrySearchResult,
+  FileSearchMatch,
+  IgnoredFileEntry,
+  IgnoredFilesResult,
+} from "../contracts";
+import { ClientRegistry, type FileSearchOptions } from "../runtime";
+import { FilesTab } from "./FilesTab";
+
+interface Dataset {
+  readonly rootEntries: FileEntry[];
+  readonly dirs: Record<string, FileEntry[]>;
+  readonly files: Record<string, string>;
+  readonly needleMatches: FileSearchMatch[];
+  readonly ignoredFiles: IgnoredFileEntry[];
+  readonly ignoredTruncated: boolean;
+}
+
+function entry(path: string, isDir = false): FileEntry {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return { path, name, isDir, sizeBytes: isDir ? 0 : 32 };
+}
+
+function fileContent(path: string, content: string): FileContent {
+  return {
+    path,
+    content,
+    sha256: `sha:${path}:${content.length}`,
+    sizeBytes: content.length,
+    binary: false,
+    truncated: path === "large.txt",
+  };
+}
+
+const NEEDLE_APP: FileSearchMatch = {
+  path: "src/app.ts",
+  line: 2,
+  preview: "needle 😀 needle",
+  matchRanges: [
+    { start: 0, end: 6 },
+    { start: 10, end: 16 },
+  ],
+};
+
+const NEEDLE_README: FileSearchMatch = {
+  path: "README.md",
+  line: 2,
+  preview: "needle in docs",
+  matchRanges: [{ start: 0, end: 6 }],
+};
+
+const NEEDLE_T2: FileSearchMatch = {
+  path: "thread2.ts",
+  line: 2,
+  preview: "needle in thread two",
+  matchRanges: [{ start: 0, end: 6 }],
+};
+
+const NEEDLE_B: FileSearchMatch = {
+  path: "b.ts",
+  line: 2,
+  preview: "needle in env b",
+  matchRanges: [{ start: 0, end: 6 }],
+};
+
+function seedDatasets(): Map<string, Dataset> {
+  const datasets = new Map<string, Dataset>();
+  datasets.set("env-a:t-1", {
+    rootEntries: [entry("src", true), entry("README.md"), entry("large.txt")],
+    dirs: {
+      src: [entry("src/app.ts"), entry("src/util.ts")],
+    },
+    files: {
+      "large.txt": "Preview only",
+      "README.md": "# Readme\nneedle in docs\n",
+      "src/app.ts": "const first = 1;\nneedle 😀 needle\nconst third = 3;\n",
+      "src/util.ts": "export const util = true;\n",
+      "dist/bundle.js": "console.log('ignored');\n",
+      ".env.local": "SECRET=1\n",
+    },
+    needleMatches: [NEEDLE_APP, NEEDLE_README],
+    ignoredFiles: [
+      { path: "dist/bundle.js", byteLength: 1536 },
+      { path: ".env.local", byteLength: 20 },
+    ],
+    ignoredTruncated: true,
+  });
+  datasets.set("env-a:t-2", {
+    rootEntries: [entry("thread2.ts")],
+    dirs: {},
+    files: {
+      "thread2.ts": "line one\nneedle in thread two\nline three\n",
+    },
+    needleMatches: [NEEDLE_T2],
+    ignoredFiles: [],
+    ignoredTruncated: false,
+  });
+  datasets.set("env-b:t-1", {
+    rootEntries: [entry("b.ts")],
+    dirs: {},
+    files: {
+      "b.ts": "env b first\nneedle in env b\n",
+    },
+    needleMatches: [NEEDLE_B],
+    ignoredFiles: [],
+    ignoredTruncated: false,
+  });
+  return datasets;
+}
+
+interface HeldRequest {
+  readonly kind: string;
+  readonly env: string;
+  readonly tid: string;
+  readonly resolve: () => void;
+  readonly reject: (error: Error) => void;
+}
+
+export function FilesTabFixture() {
+  const registry = new ClientRegistry();
+  const ready = signal(false);
+  const heldCount = signal(0);
+  const lastRequest = signal("none");
+  const requestLog = signal<string[]>([]);
+  const abortLog = signal<string[]>([]);
+  const datasets = seedDatasets();
+  let failSearch = 0;
+  let holdSearch = 0;
+  let holdRead = 0;
+  let holdList = 0;
+  const held: HeldRequest[] = [];
+
+  const statusText = computed(
+    () =>
+      `ready:${ready() ? "yes" : "no"}:${registry.activeEnvironmentId() ?? "none"}:${
+        registry.activeThreadId() ?? "none"
+      }`,
+  );
+
+  const record = (summary: string) => {
+    lastRequest.set(summary);
+    requestLog.update((list) => [...list.slice(-24), summary]);
+  };
+
+  const watchAbort = (
+    kind: string,
+    env: string,
+    tid: string,
+    abortSignal?: AbortSignal,
+  ) => {
+    if (abortSignal === undefined || abortSignal === null) return () => {};
+    const onAbort = () => {
+      abortLog.update((list) => [...list.slice(-20), `${kind}|${env}|${tid}`]);
+    };
+    if (abortSignal.aborted) {
+      onAbort();
+      return () => {};
+    }
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+    return () => abortSignal.removeEventListener("abort", onAbort);
+  };
+
+  const waitIfHeld = async (
+    kind: "search" | "read" | "list",
+    env: string,
+    tid: string,
+    abortSignal?: AbortSignal,
+  ) => {
+    const removeAbort = watchAbort(kind, env, tid, abortSignal);
+    const shouldHold =
+      (kind === "search" && holdSearch > 0) ||
+      (kind === "read" && holdRead > 0) ||
+      (kind === "list" && holdList > 0);
+    if (!shouldHold) {
+      removeAbort();
+      return;
+    }
+    if (kind === "search") holdSearch -= 1;
+    else if (kind === "read") holdRead -= 1;
+    else holdList -= 1;
+    heldCount.update((count) => count + 1);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        held.push({ kind, env, tid, resolve, reject });
+      });
+    } finally {
+      removeAbort();
+    }
+  };
+
+  const maybeFailSearch = () => {
+    if (failSearch > 0) {
+      failSearch -= 1;
+      throw new Error("search service unavailable");
+    }
+  };
+
+  const datasetFor = (env: string, tid: string): Dataset => {
+    const dataset = datasets.get(`${env}:${tid}`);
+    if (dataset === undefined) throw new Error("workspace unavailable");
+    return dataset;
+  };
+
+  registry.listFiles = async (envId, threadId, dir, abortSignal) => {
+    record(`list|${envId}|${threadId}|${dir ?? ""}`);
+    await waitIfHeld("list", envId, threadId, abortSignal);
+    const dataset = datasetFor(envId, threadId);
+    const entries =
+      dir === undefined ? dataset.rootEntries : (dataset.dirs[dir] ?? []);
+    return entries.map((item) => ({ ...item }));
+  };
+
+  registry.readFile = async (envId, threadId, path, abortSignal) => {
+    record(`read|${envId}|${threadId}|${path}`);
+    await waitIfHeld("read", envId, threadId, abortSignal);
+    const dataset = datasetFor(envId, threadId);
+    const content = dataset.files[path];
+    if (content === undefined) throw new Error(`file not found: ${path}`);
+    return fileContent(path, content);
+  };
+
+  registry.searchFiles = async (
+    envId,
+    threadId,
+    query,
+    abortSignal,
+    options,
+  ): Promise<FileContentSearchResult> => {
+    const effective = options ?? {};
+    record(
+      `search|${envId}|${threadId}|${query}|${JSON.stringify({
+        caseSensitive: effective.caseSensitive === true,
+        wholeWord: effective.wholeWord === true,
+        regex: effective.regex === true,
+      })}`,
+    );
+    await waitIfHeld("search", envId, threadId, abortSignal);
+    maybeFailSearch();
+    const dataset = datasetFor(envId, threadId);
+    if (query === "needle") {
+      return { matches: dataset.needleMatches, truncated: false };
+    }
+    if (query === "truncated") {
+      return {
+        matches: [
+          {
+            path: "src/util.ts",
+            line: 1,
+            preview: "truncated preview",
+            matchRanges: [{ start: 0, end: 9 }],
+          },
+        ],
+        truncated: true,
+      };
+    }
+    return { matches: [], truncated: false };
+  };
+
+  registry.searchFileEntries = async (
+    envId,
+    threadId,
+    query,
+    limit,
+    abortSignal,
+  ): Promise<FileEntrySearchResult> => {
+    record(`entries|${envId}|${threadId}|${query}|${limit ?? 0}`);
+    await waitIfHeld("search", envId, threadId, abortSignal);
+    maybeFailSearch();
+    const dataset = datasetFor(envId, threadId);
+    const needle = query.trim().toLowerCase();
+    const all: FileEntry[] = [
+      ...dataset.rootEntries,
+      ...Object.values(dataset.dirs).flat(),
+    ];
+    const matches: FileEntryMatch[] = all
+      .filter(
+        (item) =>
+          item.name.toLowerCase().includes(needle) ||
+          item.path.toLowerCase().includes(needle),
+      )
+      .map(({ path, name, isDir }) => ({ path, name, isDir }));
+    return { query, matches, truncated: false };
+  };
+
+  registry.listIgnoredFiles = async (
+    envId,
+    threadId,
+    query,
+    limit,
+    abortSignal,
+  ): Promise<IgnoredFilesResult> => {
+    record(`ignored|${envId}|${threadId}|${query ?? ""}|${limit ?? 0}`);
+    await waitIfHeld("search", envId, threadId, abortSignal);
+    maybeFailSearch();
+    const dataset = datasetFor(envId, threadId);
+    const filtered =
+      query === undefined || query === ""
+        ? dataset.ignoredFiles
+        : dataset.ignoredFiles.filter((file) =>
+            file.path.toLowerCase().includes(query.toLowerCase()),
+          );
+    return {
+      files: filtered,
+      truncated:
+        query === undefined || query === ""
+          ? dataset.ignoredTruncated
+          : false,
+    };
+  };
+
+  const init = () => {
+    registry.activeEnvironmentId.set("env-a");
+    registry.activeThreadId.set("t-1");
+    ready.set(true);
+  };
+
+  const select = (env: string, tid: string) => {
+    registry.activeEnvironmentId.set(env);
+    registry.activeThreadId.set(tid);
+  };
+
+  const armFailSearch = () => {
+    failSearch += 1;
+    record("arm|fail-search");
+  };
+  const armHoldSearch = () => {
+    holdSearch += 1;
+    record("arm|hold-search");
+  };
+  const armHoldRead = () => {
+    holdRead += 1;
+    record("arm|hold-read");
+  };
+  const armHoldList = () => {
+    holdList += 1;
+    record("arm|hold-list");
+  };
+  const releaseHeld = (ok: boolean) => {
+    const pending = held.splice(0);
+    heldCount.set(0);
+    for (const request of pending) {
+      if (ok) request.resolve();
+      else request.reject(new Error("held request failed"));
+    }
+  };
+
+  return (
+    <View class="flex-1 bg-background p-2 gap-2" style={{ height: 840 }}>
+      <View class="flex-row flex-wrap items-center gap-1">
+        <Button testID="fix-init" onPress={init}>
+          <Text class="text-xs">Init</Text>
+        </Button>
+        <Button testID="fix-select-a1" onPress={() => select("env-a", "t-1")}>
+          <Text class="text-xs">A1</Text>
+        </Button>
+        <Button testID="fix-select-a2" onPress={() => select("env-a", "t-2")}>
+          <Text class="text-xs">A2</Text>
+        </Button>
+        <Button testID="fix-select-b1" onPress={() => select("env-b", "t-1")}>
+          <Text class="text-xs">B1</Text>
+        </Button>
+        <Button testID="fix-fail-search" onPress={armFailSearch}>
+          <Text class="text-xs">Fail search</Text>
+        </Button>
+        <Button testID="fix-hold-search" onPress={armHoldSearch}>
+          <Text class="text-xs">Hold search</Text>
+        </Button>
+        <Button testID="fix-hold-read" onPress={armHoldRead}>
+          <Text class="text-xs">Hold read</Text>
+        </Button>
+        <Button testID="fix-hold-list" onPress={armHoldList}>
+          <Text class="text-xs">Hold list</Text>
+        </Button>
+        <Button testID="fix-release-ok" onPress={() => releaseHeld(true)}>
+          <Text class="text-xs">Release ok</Text>
+        </Button>
+        <Button testID="fix-release-error" onPress={() => releaseHeld(false)}>
+          <Text class="text-xs">Release error</Text>
+        </Button>
+      </View>
+
+      <View class="flex-row flex-wrap items-center gap-3">
+        <Text testID="fix-status" class="text-xs font-mono text-muted-foreground">
+          {statusText()}
+        </Text>
+        <Text testID="fix-held" class="text-xs font-mono text-muted-foreground">
+          {`held:${heldCount()}`}
+        </Text>
+        <Text testID="fix-last-request" class="text-xs font-mono text-muted-foreground">
+          {lastRequest()}
+        </Text>
+        <Text testID="fix-aborts" class="text-xs font-mono text-muted-foreground">
+          {`aborts:${abortLog().join(",")}`}
+        </Text>
+        <Text testID="fix-request-log" class="text-xs font-mono text-muted-foreground">
+          {requestLog().join(" || ")}
+        </Text>
+      </View>
+
+      <If when={ready()}>
+        <View class="flex-1 min-h-0 rounded-md border border-border">
+          <FilesTab registry={registry} />
+        </View>
+      </If>
+    </View>
+  );
+}
+
+mount(FilesTabFixture);

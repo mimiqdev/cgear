@@ -430,6 +430,7 @@ export interface FileContent {
   sha256: string;
   sizeBytes: number;
   binary: boolean;
+  truncated: boolean;
 }
 
 export interface FileWriteRequest {

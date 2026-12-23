@@ -25,6 +25,8 @@ Edit a queued message and choose Undo to restore its previous text while it rema
 
 In the Web composer, a failed image upload keeps the preview and blocks sending until you retry or remove it. HTML code blocks offer a static preview. Mermaid and SVG blocks display source only. Use Open parent above a subagent’s composer to return to its parent thread.
 
+Open **Files** from the inspector’s **+** menu to search file names, contents or ignored paths. Files larger than 1 MiB open as read-only previews.
+
 Expand a command in the work log to follow its output. The panel retains up to 64 KiB. In Plan mode, an assistant response with a proposed plan block offers Save. Existing files require confirmation. First-time saves require a filesystem that supports hard links.
 
 Use Add project to browse a folder, select an existing project by its environment and path, or create a scratch project. In the command palette, enclose a phrase in double quotes to find matching messages in active projects. Select a message to jump to it. The sidebar filter menu groups projects by environment or folder path. Choose Manual and use the arrow buttons to reorder projects. Web saves this preference in browser storage. On narrow screens the sidebar and inspector open over the chat. Use Ctrl+[ and Ctrl+] (Cmd on macOS) to move through visited threads. History is kept for the current app session. In Settings → Projects, check the server and folder before renaming a project or changing its default model.

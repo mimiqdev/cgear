@@ -1,8 +1,9 @@
 //! Workspace-scoped filesystem access with a strict path jail.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -15,6 +16,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const MAX_BINARY_PROBE_BYTES: usize = 8_000;
+// T3 Code previews at most 1 MiB of text; files past that are truncated previews.
+const PROJECT_READ_FILE_MAX_BYTES: u64 = 1024 * 1024;
+// T3 Code allows an editor to compare saves up to 8x the preview limit while a file grows.
+// C-Gear exposes only the 1 MiB preview and whole-file hashes, so writes stay within the
+// editable preview range and never write a truncated preview back.
+const FILE_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+const UTF8_BOM_CHAR: char = '\u{FEFF}';
 // Matches T3 Code's git grep/finder content caps: 10 MiB per file, 512-byte previews represented
 // here by a 240-char centered window, and 100 matching lines per file.
 const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -142,11 +151,6 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
-    let prefix = &bytes[..bytes.len().min(MAX_BINARY_PROBE_BYTES)];
-    prefix.contains(&0) || std::str::from_utf8(bytes).is_err()
-}
-
 /// List entries directly inside `rel_dir`, skipping `.git`, `node_modules`, and `target`.
 pub fn list_entries(root_path: impl AsRef<Path>, rel_dir: &str) -> Result<Vec<FileEntry>> {
     let dir = resolve_safe_path(root_path, rel_dir)?;
@@ -182,7 +186,93 @@ pub fn list_entries(root_path: impl AsRef<Path>, rel_dir: &str) -> Result<Vec<Fi
     Ok(entries)
 }
 
-/// Read a UTF-8 text file (or report binary content) with its SHA-256 digest.
+struct FileSnapshot {
+    content: String,
+    sha256: String,
+    size_bytes: u64,
+    binary: bool,
+    truncated: bool,
+    has_utf8_bom: bool,
+}
+
+/// Stream the whole file for its SHA-256 while keeping only the bounded text preview in memory.
+/// A trailing UTF-8 sequence cut by the preview limit is dropped instead of being treated as
+/// binary; any other invalid UTF-8 byte or NUL in the preview marks the file binary.
+fn snapshot_file(
+    file: &mut fs::File,
+    label: &str,
+    initial_len: u64,
+) -> Result<FileSnapshot> {
+    // A file can grow or shrink after stat. Classify the same bytes we hash.
+    let mut size_bytes = 0_u64;
+    let preview_limit = PROJECT_READ_FILE_MAX_BYTES as usize;
+    let mut preview = Vec::with_capacity(initial_len.min(PROJECT_READ_FILE_MAX_BYTES) as usize);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; FILE_STREAM_BUFFER_BYTES];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("failed to read {label}"))?;
+        if read == 0 {
+            break;
+        }
+        size_bytes += read as u64;
+        let chunk = &buffer[..read];
+        hasher.update(chunk);
+        let remaining = preview_limit.saturating_sub(preview.len());
+        if remaining > 0 {
+            preview.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+    }
+
+    let truncated = size_bytes > PROJECT_READ_FILE_MAX_BYTES;
+    let has_utf8_bom = preview.starts_with(UTF8_BOM);
+    let text = if preview.contains(&0) {
+        None
+    } else {
+        match std::str::from_utf8(&preview) {
+            Ok(text) => Some(text),
+            Err(error) if truncated && error.error_len().is_none() => {
+                std::str::from_utf8(&preview[..error.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        }
+    };
+    let binary = text.is_none();
+    let content = match text {
+        Some(text) => text
+            .strip_prefix(UTF8_BOM_CHAR)
+            .unwrap_or(text)
+            .to_owned(),
+        None => String::new(),
+    };
+    Ok(FileSnapshot {
+        content,
+        sha256: hex::encode(hasher.finalize()),
+        size_bytes,
+        binary,
+        truncated,
+        has_utf8_bom,
+    })
+}
+
+fn inspect_existing_file(path: &Path, display_path: &str) -> Result<Option<FileSnapshot>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to stat {display_path}"));
+        }
+    };
+    if !metadata.is_file() {
+        bail!("not a file: {display_path}");
+    }
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("failed to read {display_path}"))?;
+    snapshot_file(&mut file, display_path, metadata.len()).map(Some)
+}
+
+/// Read a UTF-8 text file (or report binary content) with its full original size and SHA-256.
 pub fn read_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<FileContent> {
     let normalized = normalize_relative_path(rel_path)?;
     if normalized.as_os_str().is_empty() {
@@ -194,24 +284,23 @@ pub fn read_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<FileCont
     if !metadata.is_file() {
         bail!("not a file: {rel_path}");
     }
-    let bytes = fs::read(&resolved).with_context(|| format!("failed to read {rel_path}"))?;
-    let binary = is_binary_bytes(&bytes);
-    let content = if binary {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+    let mut file =
+        fs::File::open(&resolved).with_context(|| format!("failed to read {rel_path}"))?;
+    let snapshot = snapshot_file(&mut file, rel_path, metadata.len())?;
     Ok(FileContent {
         path: path_to_slash_string(&normalized),
-        content,
-        sha256: sha256_hex(&bytes),
-        size_bytes: bytes.len() as u64,
-        binary,
+        content: snapshot.content,
+        sha256: snapshot.sha256,
+        size_bytes: snapshot.size_bytes,
+        binary: snapshot.binary,
+        truncated: snapshot.truncated,
     })
 }
 
 /// Write a file atomically, enforcing optimistic concurrency when `expected_sha256` is given.
 /// On a hash mismatch the file is left untouched and `FileWriteResult::conflict` is `true`.
+/// Writes stay within the 1 MiB editable preview range so a truncated preview can never be
+/// written back over a larger original file.
 pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<FileWriteResult> {
     let normalized = normalize_relative_path(&req.path)?;
     if normalized.as_os_str().is_empty() {
@@ -225,30 +314,23 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
         bail!("path is a directory, not a file: {}", req.path);
     }
 
-    let existing_bytes = match fs::read(&resolved) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", req.path));
-        }
-    };
-
+    let existing = inspect_existing_file(&resolved, &req.path)?;
     let normalized_path = path_to_slash_string(&normalized);
-    let current_sha256 = existing_bytes
-        .as_deref()
-        .map(sha256_hex)
+    let current_sha256 = existing
+        .as_ref()
+        .map(|snapshot| snapshot.sha256.clone())
         .unwrap_or_else(|| sha256_hex(b""));
 
-    if (req.create_only && existing_bytes.is_some())
+    if (req.create_only && existing.is_some())
         || req.expected_sha256.as_deref().is_some_and(|expected| {
             expected.trim().to_ascii_lowercase() != current_sha256
         })
     {
-        let disk_content = existing_bytes.as_deref().map(|bytes| {
-            if is_binary_bytes(bytes) {
-                String::new()
+        let disk_content = existing.as_ref().and_then(|snapshot| {
+            if snapshot.truncated {
+                None
             } else {
-                String::from_utf8_lossy(bytes).into_owned()
+                Some(snapshot.content.clone())
             }
         });
         return Ok(FileWriteResult {
@@ -258,6 +340,44 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
             disk_content,
         });
     }
+
+    if let Some(snapshot) = existing.as_ref()
+        && snapshot.size_bytes > PROJECT_READ_FILE_MAX_BYTES
+    {
+        bail!(
+            "refusing to discard large file contents: file is too large to overwrite safely ({} bytes exceeds {} byte editable limit): {}",
+            snapshot.size_bytes,
+            PROJECT_READ_FILE_MAX_BYTES,
+            req.path
+        );
+    }
+
+    let preserve_bom = existing
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.has_utf8_bom)
+        && !req.content.starts_with(UTF8_BOM_CHAR);
+    let bom_bytes = if preserve_bom { UTF8_BOM.len() } else { 0 };
+    let write_len = req
+        .content
+        .len()
+        .checked_add(bom_bytes)
+        .context("file contents are too large to write")?;
+    if write_len as u64 > PROJECT_READ_FILE_MAX_BYTES {
+        bail!(
+            "refusing to discard oversized input: content is too large to write ({} bytes exceeds {} byte editable limit): {}",
+            write_len,
+            PROJECT_READ_FILE_MAX_BYTES,
+            req.path
+        );
+    }
+    let content_bytes: Cow<'_, [u8]> = if preserve_bom {
+        let mut bytes = Vec::with_capacity(write_len);
+        bytes.extend_from_slice(UTF8_BOM);
+        bytes.extend_from_slice(req.content.as_bytes());
+        Cow::Owned(bytes)
+    } else {
+        Cow::Borrowed(req.content.as_bytes())
+    };
 
     let parent = resolved
         .parent()
@@ -272,7 +392,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
             .create_new(true)
             .open(&temp_path)?;
         use std::io::Write;
-        file.write_all(req.content.as_bytes())?;
+        file.write_all(content_bytes.as_ref())?;
         file.flush()?;
         drop(file);
         if let Ok(meta) = fs::metadata(&resolved) {
@@ -293,11 +413,16 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
             .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists)
         {
             let file = read_file(&canonical_root, &req.path)?;
+            let disk_content = if file.truncated {
+                None
+            } else {
+                Some(file.content)
+            };
             return Ok(FileWriteResult {
                 path: normalized_path,
                 sha256: file.sha256,
                 conflict: true,
-                disk_content: Some(file.content),
+                disk_content,
             });
         }
         return Err(error).with_context(|| format!("failed to write {}", req.path));
@@ -305,7 +430,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
 
     Ok(FileWriteResult {
         path: normalized_path,
-        sha256: sha256_hex(req.content.as_bytes()),
+        sha256: sha256_hex(content_bytes.as_ref()),
         conflict: false,
         disk_content: None,
     })

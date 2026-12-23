@@ -94,11 +94,11 @@
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | 有基础 | A60、A67 | 独立提交、推送、建 PR 与错误恢复 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | 有基础 | A61 | PR 活动、评审、CI 更新与重试 |
-| [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端部分已测](a69-batch1.md) | A04 | 忽略规则、正则和匹配区间 |
-| [A70 文件读取](review-workspace.md#L24) | 工作区 | 有基础 | A69 | 大文件与二进制读取边界 |
+| [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端](a69-batch1.md)与 [Web 部分已测](a69-ui-batch1.md) | A04 | 忽略规则、正则和匹配区间 |
+| [A70 文件读取](review-workspace.md#L24) | 工作区 | [Web 部分已测](a70-batch1.md) | A69 | 大文件与二进制读取边界 |
 | [A71 文件编辑与引用](review-workspace.md#L25) | 工作台 | 有基础 | A70、A27 | 编辑冲突和结构化选区引用 |
 | [A40 文件读取结果](review-ui.md#L52) | 对话 | 有基础 | A70、A38 | 文件工具结果定位到行 |
-| [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | 有基础 | A09 | 右栏标签切换与线程隔离 |
+| [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [菜单已测](a69-ui-batch1.md) | A09 | 右栏标签切换与线程隔离 |
 | [A72 终端交互](review-workspace.md#L26) | 工作区 | 有基础 | A75 | 真实终端控制序列、输入与尺寸 |
 | [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | 有基础 | A72、A17 | 断线游标去重与进程退出 |
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | 有基础 | A73 | 拆分窗格与焦点恢复 |

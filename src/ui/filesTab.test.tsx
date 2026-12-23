@@ -1,0 +1,339 @@
+import { expect, open, test } from "nsh/test";
+
+async function openFilesFixture() {
+  const app = await open("./filesTab.fixture.tsx", {
+    platform: "linux",
+    width: 1000,
+    height: 900,
+  });
+  await app.waitFor("id:fix-init");
+  await app.press("id:fix-init");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("ready:yes:env-a:t-1")),
+  );
+  await app.waitFor("id:files-entry-README.md");
+  return app;
+}
+
+test("highlights content match ranges, navigates results by keyboard, jumps to line, and clears with Escape", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-result-src/app.ts:2");
+    await app.waitFor("id:files-search-result-README.md:2");
+
+    expect(
+      app
+        .texts()
+        .some(
+          (text) =>
+            text.startsWith("search|env-a|t-1|needle|") &&
+            text.includes(
+              '{"caseSensitive":false,"wholeWord":false,"regex":false}',
+            ),
+        ),
+    ).toBe(true);
+    expect(
+      app.spanStyle("id:files-search-highlight-0-0").backgroundColor,
+    ).toBeTruthy();
+    expect(
+      app.spanStyle("id:files-search-highlight-0-2").backgroundColor,
+    ).toBeTruthy();
+    expect(app.texts().some((text) => text.includes("2 matches in 2 files"))).toBe(true);
+
+    // ArrowDown selects the second result and Enter opens it at its match line.
+    await app.keyboard.press("down");
+    await app.keyboard.press("enter");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "# Readme\nneedle in docs\n",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, line 2",
+    );
+    expect(
+      app.texts().some((text) => text.includes("read|env-a|t-1|README.md")),
+    ).toBe(true);
+
+    // Pressing a result opens the emoji preview's match line directly.
+    await app.press("id:files-search-result-src/app.ts:2");
+    await app.waitUntil(
+      () => app.value("id:files-editor")?.includes("needle 😀 needle") === true,
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "src/app.ts, line 2",
+    );
+    // The target line is selected in the editor, so typing replaces that line.
+    await app.keyboard.press("shift+a");
+    await app.waitUntil(
+      () =>
+        app.value("id:files-editor") ===
+        "const first = 1;\nA\nconst third = 3;\n",
+    );
+
+    // Escape clears the search and returns to the workspace tree.
+    await app.type("id:files-search-input", "");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.value("id:files-search-input") === "");
+    await app.waitFor("id:files-search-result-src/app.ts:2", { state: "gone" });
+    expect(app.shows("id:files-entry-README.md")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("wires content options, truncation, ignored files, and entry results", async () => {
+  const app = await openFilesFixture();
+  try {
+    // Content options are sent to the real search call and the result flag shows truncation.
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "truncated");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-result-src/util.ts:1");
+    await app.waitFor("id:files-search-truncated");
+    expect(
+      app.texts().some((text) => text.includes("Showing first matches")),
+    ).toBe(true);
+
+    for (const [testID, expected] of [
+      ["files-search-case", '"caseSensitive":true'],
+      ["files-search-word", '"wholeWord":true'],
+      ["files-search-regex", '"regex":true'],
+    ] as const) {
+      await app.press(`id:${testID}`);
+      await app.waitUntil(() =>
+        app.texts().some((text) => text.includes(expected)),
+      );
+    }
+    expect(
+      app
+        .texts()
+        .some(
+          (text) =>
+            text.startsWith("search|env-a|t-1|truncated|") &&
+            text.includes(
+              '{"caseSensitive":true,"wholeWord":true,"regex":true}',
+            ),
+        ),
+    ).toBe(true);
+
+    // File-name search uses the entry endpoint and a directory result reveals the tree.
+    await app.clear("id:files-search-input");
+    await app.press("id:files-search-mode-files");
+    await app.type("id:files-search-input", "src");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-entry-result-src");
+    expect(
+      app.texts().some((text) => text.includes("entries|env-a|t-1|src|80")),
+    ).toBe(true);
+    await app.press("id:files-entry-result-src");
+    await app.waitFor("id:files-entry-src/app.ts");
+    expect(app.value("id:files-search-input")).toBe("");
+
+    // Ignored mode lists all ignored files with byte lengths and truncation, then filters.
+    await app.press("id:files-search-mode-ignored");
+    await app.waitFor("id:files-ignored-result-dist/bundle.js");
+    await app.waitFor("id:files-ignored-result-.env.local");
+    expect(
+      app.texts().some((text) => text.includes("ignored|env-a|t-1||200")),
+    ).toBe(true);
+    expect(app.texts().some((text) => text.includes("1.5 KB"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("20 B"))).toBe(true);
+    await app.waitFor("id:files-search-truncated");
+    expect(
+      app.texts().some((text) => text.includes("Showing first ignored files")),
+    ).toBe(true);
+
+    await app.type("id:files-search-input", "bundle");
+    await app.submit("id:files-search-input");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ignored|env-a|t-1|bundle|200")),
+    );
+    await app.waitFor("id:files-ignored-result-.env.local", { state: "gone" });
+    await app.waitFor("id:files-ignored-result-dist/bundle.js");
+    expect(app.shows("id:files-search-truncated")).toBe(false);
+    await app.press("id:files-ignored-result-dist/bundle.js");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "console.log('ignored');\n",
+    );
+  } finally {
+    app.dispose();
+  }
+});
+
+test("shows search errors, keeps current results on refresh failure, and retries", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-result-src/app.ts:2");
+
+    await app.press("id:fix-fail-search");
+    await app.press("id:files-search-submit");
+    await app.waitFor("id:files-search-error");
+    expect(
+      app.texts().some((text) => text.includes("search service unavailable")),
+    ).toBe(true);
+    // Same-query refresh failure keeps the previous matches available.
+    expect(app.shows("id:files-search-result-src/app.ts:2")).toBe(true);
+
+    await app.press("id:files-search-retry");
+    await app.waitFor("id:files-search-error", { state: "gone" });
+    expect(app.shows("id:files-search-result-src/app.ts:2")).toBe(true);
+
+    // A failing different query clears stale results until retry succeeds.
+    await app.clear("id:files-search-input");
+    await app.press("id:fix-fail-search");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-error");
+    expect(app.shows("id:files-search-result-src/app.ts:2")).toBe(false);
+    await app.press("id:files-search-retry");
+    await app.waitFor("id:files-search-result-src/app.ts:2");
+    await app.waitFor("id:files-search-error", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("switches threads and environments without leaking searches, errors, or stale results", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.press("id:fix-hold-search");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitUntil(() => app.texts().some((text) => text === "held:1"));
+
+    await app.press("id:fix-select-a2");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-2")),
+    );
+    await app.waitFor("id:files-entry-thread2.ts");
+    expect(app.value("id:files-search-input")).toBe("");
+    expect(app.shows("id:files-search-loading")).toBe(false);
+    expect(
+      app.texts().some((text) => text.includes("aborts:search|env-a|t-1")),
+    ).toBe(true);
+
+    await app.press("id:fix-release-ok");
+    await app.wait(50);
+    expect(app.shows("id:files-search-result-src/app.ts:2")).toBe(false);
+    expect(app.shows("id:files-entry-thread2.ts")).toBe(true);
+
+    // A stale failure from the old thread must not overwrite the new thread's result.
+    await app.press("id:fix-select-a1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-1")),
+    );
+    await app.waitFor("id:files-entry-README.md");
+    await app.press("id:files-search-mode-content");
+    await app.press("id:fix-hold-search");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitUntil(() => app.texts().some((text) => text === "held:1"));
+
+    await app.press("id:fix-select-a2");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-2")),
+    );
+    await app.waitFor("id:files-entry-thread2.ts");
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-result-thread2.ts:2");
+
+    await app.press("id:fix-release-error");
+    await app.wait(50);
+    expect(app.shows("id:files-search-error")).toBe(false);
+    expect(app.shows("id:files-search-result-thread2.ts:2")).toBe(true);
+    expect(app.shows("id:files-search-result-src/app.ts:2")).toBe(false);
+
+    // Same thread id in another environment has its own context.
+    await app.press("id:fix-select-a1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-1")),
+    );
+    await app.waitFor("id:files-entry-README.md");
+    await app.press("id:files-search-mode-content");
+    await app.press("id:fix-hold-search");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitUntil(() => app.texts().some((text) => text === "held:1"));
+
+    await app.press("id:fix-select-b1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-b:t-1")),
+    );
+    await app.waitFor("id:files-entry-b.ts");
+    expect(app.value("id:files-search-input")).toBe("");
+    expect(
+      app.texts().some((text) => text.includes("aborts:") && text.includes("search|env-a|t-1")),
+    ).toBe(true);
+    await app.press("id:fix-release-ok");
+    expect(app.shows("id:files-search-result-src/app.ts:2")).toBe(false);
+    expect(app.shows("id:files-entry-b.ts")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("discards stale directory and file reads after thread or environment switches", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:fix-hold-read");
+    await app.press("id:files-entry-README.md");
+    await app.waitUntil(() => app.texts().some((text) => text === "held:1"));
+    await app.press("id:fix-select-b1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-b:t-1")),
+    );
+    await app.waitFor("id:files-entry-b.ts");
+    await app.press("id:fix-release-ok");
+    expect(app.shows("id:files-editor")).toBe(false);
+    expect(
+      app.texts().some((text) => text.includes("aborts:") && text.includes("read|env-a|t-1")),
+    ).toBe(true);
+
+    // A held directory listing from an old context cannot populate the current tree.
+    await app.press("id:fix-hold-list");
+    await app.press("id:fix-select-a2");
+    await app.waitUntil(() => app.texts().some((text) => text === "held:1"));
+    await app.press("id:fix-select-b1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-b:t-1")),
+    );
+    await app.waitFor("id:files-entry-b.ts");
+    await app.press("id:fix-release-ok");
+    expect(app.shows("id:files-entry-thread2.ts")).toBe(false);
+    expect(app.shows("id:files-entry-README.md")).toBe(false);
+    expect(app.shows("id:files-entry-b.ts")).toBe(true);
+    expect(
+      app.texts().some((text) => text.includes("aborts:") && text.includes("list|env-a|t-2")),
+    ).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("truncated previews cannot be saved and the next complete file is editable", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-large.txt");
+    await app.waitFor("id:files-preview-truncated");
+    let blocked = false;
+    try {
+      await app.press("id:files-save");
+    } catch (error) {
+      blocked = String(error).includes("disabled");
+    }
+    expect(blocked).toBe(true);
+    await app.press("id:files-entry-README.md");
+    await app.waitUntil(() => !app.shows("id:files-preview-truncated"));
+    await app.type("id:files-editor", "edit");
+  } finally {
+    app.dispose();
+  }
+});

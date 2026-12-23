@@ -1,0 +1,182 @@
+import { describe, expect, test } from "nsh/test";
+
+import {
+  buildFilesSearchRequest,
+  buildSearchPreviewSegments,
+  contentSearchFileCount,
+  countTextLines,
+  ENTRY_SEARCH_LIMIT,
+  formatByteLength,
+  IGNORED_FILES_LIMIT,
+  moveSearchHighlight,
+  normalizeSearchQuery,
+  resolveLineSelection,
+  resolveSearchHighlightIndex,
+} from "./filesSearch";
+
+describe("filesSearch request keys and options", () => {
+  test("trims queries, allows empty ignored listings, and keys content options", () => {
+    const options = { caseSensitive: false, wholeWord: false, regex: false };
+    expect(normalizeSearchQuery("  needle  ")).toBe("needle");
+    expect(buildFilesSearchRequest({ mode: "files", query: "   ", options })).toBeNull();
+    expect(buildFilesSearchRequest({ mode: "content", query: "\t", options })).toBeNull();
+    expect(ENTRY_SEARCH_LIMIT).toBe(80);
+    expect(IGNORED_FILES_LIMIT).toBe(200);
+
+    expect(buildFilesSearchRequest({ mode: "files", query: " side ", options })).toEqual({
+      mode: "files",
+      query: "side",
+      key: JSON.stringify(["files", "side", null]),
+      contentOptions: { caseSensitive: false, wholeWord: false, regex: false },
+    });
+    const ignoredEmpty = buildFilesSearchRequest({ mode: "ignored", query: "  ", options });
+    expect(ignoredEmpty).toEqual({
+      mode: "ignored",
+      query: "",
+      key: JSON.stringify(["ignored", "", null]),
+      contentOptions: { caseSensitive: false, wholeWord: false, regex: false },
+    });
+
+    const content = buildFilesSearchRequest({
+      mode: "content",
+      query: "  foo  ",
+      options: { caseSensitive: true, wholeWord: false, regex: true },
+    });
+    expect(content).toEqual({
+      mode: "content",
+      query: "foo",
+      key: JSON.stringify(["content", "foo", [true, false, true]]),
+      contentOptions: { caseSensitive: true, wholeWord: false, regex: true },
+    });
+    const toggled = buildFilesSearchRequest({
+      mode: "content",
+      query: "foo",
+      options: { caseSensitive: true, wholeWord: true, regex: true },
+    });
+    expect(toggled?.key).not.toBe(content?.key);
+  });
+});
+
+describe("search preview highlighting", () => {
+  test("splits plain previews and merges overlapping or adjacent server ranges", () => {
+    expect(buildSearchPreviewSegments("", [{ start: 0, end: 1 }])).toEqual([]);
+    expect(buildSearchPreviewSegments("plain", undefined)).toEqual([
+      { text: "plain", highlighted: false, start: 0, end: 5 },
+    ]);
+    expect(
+      buildSearchPreviewSegments("abcdef", [
+        { start: 1, end: 3 },
+        { start: 2, end: 4 },
+        { start: 4, end: 5 },
+      ]),
+    ).toEqual([
+      { text: "a", highlighted: false, start: 0, end: 1 },
+      { text: "bcde", highlighted: true, start: 1, end: 5 },
+      { text: "f", highlighted: false, start: 5, end: 6 },
+    ]);
+  });
+
+  test("uses wire UTF-16 offsets around astral characters", () => {
+    const preview = "needle 😀 needle";
+    expect(
+      buildSearchPreviewSegments(preview, [
+        { start: 0, end: 6 },
+        { start: 10, end: 16 },
+      ]),
+    ).toEqual([
+      { text: "needle", highlighted: true, start: 0, end: 6 },
+      { text: " 😀 ", highlighted: false, start: 6, end: 10 },
+      { text: "needle", highlighted: true, start: 10, end: 16 },
+    ]);
+  });
+
+  test("clamps invalid, reversed, out-of-range, and excessive ranges defensively", () => {
+    expect(
+      buildSearchPreviewSegments("abc", [
+        { start: -4, end: 2 },
+        { start: 2, end: 99 },
+        { start: 2, end: 1 },
+        { start: Number.NaN, end: 3 },
+        { start: 5, end: 9 },
+      ]),
+    ).toEqual([{ text: "abc", highlighted: true, start: 0, end: 3 }]);
+    expect(buildSearchPreviewSegments("abcdef", [{ start: 4, end: 6 }])).toEqual([
+      { text: "abcd", highlighted: false, start: 0, end: 4 },
+      { text: "ef", highlighted: true, start: 4, end: 6 },
+    ]);
+    const long = "x".repeat(1_001);
+    expect(buildSearchPreviewSegments(long, [{ start: 0, end: 3 }])).toEqual([
+      { text: long, highlighted: false, start: 0, end: 1_001 },
+    ]);
+  });
+});
+
+describe("line navigation, highlight movement, and status labels", () => {
+  test("resolves 1-based line selections with clamping and CRLF handling", () => {
+    expect(countTextLines("")).toBe(1);
+    expect(countTextLines("a\nb\n")).toBe(3);
+    expect(resolveLineSelection("one\ntwo\nthree", 2)).toEqual({
+      line: 2,
+      start: 4,
+      end: 7,
+    });
+    expect(resolveLineSelection("one\r\ntwo\r\nthree", 2)).toEqual({
+      line: 2,
+      start: 5,
+      end: 8,
+    });
+    expect(resolveLineSelection("one\ntwo", 99)).toEqual({
+      line: 2,
+      start: 4,
+      end: 7,
+    });
+    expect(resolveLineSelection("one\ntwo", -4)).toEqual({
+      line: 1,
+      start: 0,
+      end: 3,
+    });
+    expect(resolveLineSelection("one\ntwo", Number.NaN)).toEqual({
+      line: 1,
+      start: 0,
+      end: 3,
+    });
+    expect(resolveLineSelection("a😀b\nnext", 1)).toEqual({
+      line: 1,
+      start: 0,
+      end: 4,
+    });
+    expect(resolveLineSelection("a\n", 2)).toEqual({ line: 2, start: 2, end: 2 });
+  });
+
+  test("moves and resolves result highlights with wrap-around and empty guards", () => {
+    expect(resolveSearchHighlightIndex(null, 0)).toBeNull();
+    expect(resolveSearchHighlightIndex(4, 3)).toBe(2);
+    expect(resolveSearchHighlightIndex(-2, 3)).toBe(0);
+    expect(resolveSearchHighlightIndex(null, 3)).toBe(0);
+    expect(moveSearchHighlight(null, 1, 3)).toBe(0);
+    expect(moveSearchHighlight(null, -1, 3)).toBe(2);
+    expect(moveSearchHighlight(0, -1, 3)).toBe(2);
+    expect(moveSearchHighlight(2, 1, 3)).toBe(0);
+    expect(moveSearchHighlight(37, 1, 3)).toBe(0);
+    expect(moveSearchHighlight(0, 1, 0)).toBeNull();
+  });
+
+  test("counts distinct content files and formats ignored byte lengths", () => {
+    expect(contentSearchFileCount([])).toBe(0);
+    expect(
+      contentSearchFileCount([
+        { path: "a.ts", line: 1, preview: "x" },
+        { path: "a.ts", line: 2, preview: "x" },
+        { path: "b.ts", line: 1, preview: "x" },
+      ]),
+    ).toBe(2);
+    expect(formatByteLength(0)).toBe("0 B");
+    expect(formatByteLength(20)).toBe("20 B");
+    expect(formatByteLength(1024)).toBe("1 KB");
+    expect(formatByteLength(1536)).toBe("1.5 KB");
+    expect(formatByteLength(10_240)).toBe("10 KB");
+    expect(formatByteLength(1_572_864)).toBe("1.5 MB");
+    expect(formatByteLength(-3)).toBe("0 B");
+    expect(formatByteLength(Number.NaN)).toBe("0 B");
+  });
+});

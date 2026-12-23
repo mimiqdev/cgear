@@ -1,5 +1,7 @@
 # Workspace Git, Branches, Discard & Files
 
+The approval driver opens Files from the inspector plus menu, searches for PreviewTarget after Chinese text and an emoji, and checks the original byte count, preview limit and read-only editor.
+
 ## Sub-features
 - Git status, staged/unstaged/untracked diffs, stage/unstage, commit, and two-step per-file discard.
 - Local branch listing, branch switching, and new branch creation.

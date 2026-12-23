@@ -1,12 +1,12 @@
 import { untracked, cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Tab, Tabs } from "nsh/base";
-import { Menu, type MenuItem } from "nsh/desktop";
+import { Button, Menu, MenuItem, MenuSeparator, Tab, Tabs } from "nsh/base";
+
 
 import type { ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { ChangesTab } from "./ChangesTab";
 import { FilesTab } from "./FilesTab";
-import { ICONS, UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiIcon, UiIconButton, type IconName } from "./icons";
 import { describeError, runtimeModeLabel } from "./logic";
 import {
   isSubagentStatusActive,
@@ -304,75 +304,20 @@ export function RightPanel(props: RightPanelProps) {
     closedSurfaces.set([]);
   };
 
-  const openAddSurfaceMenu = () => {
-    const openIds = new Set(surfaces().map((entry) => entry.id));
-    const items: MenuItem[] = [
-      {
-        label: "Changes",
-        icon: ICONS.gitBranch,
-        checked: openIds.has("changes"),
-        onSelect: () => openOrActivateSurface({ id: "changes", kind: "changes" }),
-      },
-      {
-        label: "Files",
-        icon: ICONS.fileCode,
-        checked: openIds.has("files"),
-        onSelect: () => openOrActivateSurface({ id: "files", kind: "files" }),
-      },
-      {
-        label: "Subagents",
-        icon: ICONS.bot,
-        checked: openIds.has("subagents"),
-        onSelect: () => openOrActivateSurface({ id: "subagents", kind: "subagents" }),
-      },
-      {
-        label: "Terminal",
-        icon: ICONS.terminal,
-        checked: openIds.has("terminal"),
-        onSelect: () => openOrActivateSurface({ id: "terminal", kind: "terminal" }),
-      },
-      {
-        label: "Peers",
-        icon: ICONS.server,
-        checked: openIds.has("peers"),
-        onSelect: () => openOrActivateSurface({ id: "peers", kind: "peers" }),
-      },
+  const addChoices = computed(() => {
+    const items: { surface: RightPanelSurface; label: string; icon: IconName }[] = [
+      { surface: { id: "changes", kind: "changes" }, label: "Changes", icon: "gitBranch" },
+      { surface: { id: "files", kind: "files" }, label: "Files", icon: "fileCode" },
+      { surface: { id: "subagents", kind: "subagents" }, label: "Subagents", icon: "bot" },
+      { surface: { id: "terminal", kind: "terminal" }, label: "Terminal", icon: "terminal" },
+      { surface: { id: "peers", kind: "peers" }, label: "Peers", icon: "server" },
     ];
-    const recentSubagents = subagentSummary().entries.slice(0, 8);
-    if (recentSubagents.length > 0) {
-      items.push({ type: "separator" });
-      for (const entry of recentSubagents) {
-        const target = threadSurface(entry.id);
-        items.push({
-          label: entry.title,
-          icon: ICONS.bot,
-          checked: openIds.has(target.id),
-          onSelect: () => openOrActivateSurface(target),
-        });
-      }
+    for (const entry of subagentSummary().entries.slice(0, 8)) {
+      items.push({ surface: threadSurface(entry.id), label: entry.title, icon: "bot" });
     }
-    if (closedSurfaces().length > 0) {
-      items.push({ type: "separator" });
-      items.push({
-        label: "Reopen closed tab",
-        icon: ICONS.rotateCcw,
-        onSelect: reopenClosedTab,
-      });
-    }
-    if (props.onResetWidth !== undefined) {
-      items.push({ type: "separator" });
-      items.push({
-        label: "Reset panel width",
-        icon: ICONS.rotateCcw,
-        onSelect: () => props.onResetWidth?.(),
-      });
-    }
-    try {
-      void Menu.popup(items).catch(() => undefined);
-    } catch {
-      // Ignore popup failures on non-menu hosts.
-    }
-  };
+    return items;
+  });
+  const menuRow = "flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent";
 
   return (
     <View
@@ -508,13 +453,46 @@ export function RightPanel(props: RightPanelProps) {
               }}
             </Each>
           </Tabs>
-          <UiIconButton
-            icon="plus"
-            size="xs"
-            accessibilityLabel="Add panel surface"
-            onPress={openAddSurfaceMenu}
-            testID="right-panel-add-surface"
-          />
+          <Menu
+            align="end"
+            popupClass="w-56 rounded-lg border border-border bg-popover p-1 shadow-lg"
+            trigger={
+              <Button
+                class="size-6 items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                accessibilityLabel="Add panel surface"
+                testID="right-panel-add-surface"
+              >
+                <UiIcon name="plus" class="size-3.5 tint-muted-foreground" />
+              </Button>
+            }
+          >
+            <Each of={addChoices()} key={(choice) => choice.surface.id}>
+              {(choice) => (
+                <MenuItem
+                  class={menuRow}
+                  checked={surfaces().some((entry) => entry.id === choice().surface.id)}
+                  testID={`right-panel-add-${choice().surface.id}`}
+                  onSelect={() => openOrActivateSurface(choice().surface)}
+                >
+                  <UiIcon name={choice().icon} class="size-3.5 tint-muted-foreground" />
+                  <Text class="flex-1 truncate text-sm text-foreground">{choice().label}</Text>
+                </MenuItem>
+              )}
+            </Each>
+            <If when={closedSurfaces().length > 0 || props.onResetWidth !== undefined}>
+              <MenuSeparator class="my-1 h-px bg-border" />
+            </If>
+            <If when={closedSurfaces().length > 0}>
+              <MenuItem class={menuRow} onSelect={reopenClosedTab}>
+                <Text class="text-sm text-foreground">Reopen closed tab</Text>
+              </MenuItem>
+            </If>
+            <If when={props.onResetWidth !== undefined}>
+              <MenuItem class={menuRow} onSelect={() => props.onResetWidth?.()}>
+                <Text class="text-sm text-foreground">Reset panel width</Text>
+              </MenuItem>
+            </If>
+          </Menu>
         </Scroll>
         <View class="shrink-0 flex-row items-center gap-0.5">
           <If when={props.onToggleMaximize !== undefined}>

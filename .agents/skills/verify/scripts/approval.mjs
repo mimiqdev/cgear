@@ -159,6 +159,26 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         record("search-utf16", results.matches.length === 1 && hit.path.endsWith("/keep.log") &&
           hit.matchRanges?.length === 1 && hit.preview.slice(range.start, range.end) === "A69Needle",
           "nested ignores and negation, whole word and case, UTF-16 range following Chinese and emoji");
+        const large = path.join(searchDir, "large-preview.txt");
+        fs.writeFileSync(large, "前端🔎 PreviewTarget\n" + "sample line\n".repeat(88000));
+        const relative = path.relative(projectDir, large);
+        const preview = await request("threads/" + threadId + "/files/read?path=" + encodeURIComponent(relative));
+        record("file-preview", preview.truncated && !preview.binary && preview.sizeBytes === fs.statSync(large).size &&
+          Buffer.byteLength(preview.content) <= 1024 * 1024, "bounded text preview reports original byte count");
+        await client.getByTestId("right-panel-add-surface").click();
+        await client.getByTestId("right-panel-add-files").click();
+        await client.getByTestId("files-search-mode-content").click();
+        await client.getByTestId("files-search-input").locator("input, textarea").fill("PreviewTarget");
+        await client.getByTestId("files-search-input").locator("input, textarea").press("Enter");
+        const result = client.getByTestId("files-search-result-" + relative + ":1");
+        await result.waitFor();
+        await result.click();
+        await client.getByTestId("files-preview-truncated").waitFor();
+        const editor = client.getByTestId("files-editor").locator("textarea");
+        record("file-preview-readonly", await editor.evaluate(el => el.readOnly && el.value.startsWith("前端🔎 PreviewTarget")),
+          "search opens a read-only truncated preview");
+        await changes.click();
+        await branch.waitFor();
       } finally {
         fs.rmSync(searchDir, { recursive: true });
       }

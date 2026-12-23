@@ -136,6 +136,7 @@ export function ProposedPlanFixture() {
         sha256: EMPTY_FILE_SHA256,
         sizeBytes: 0,
         binary: false,
+        truncated: false,
       };
     }
     if (current === "existing" || current === "double-conflict") {
@@ -145,6 +146,7 @@ export function ProposedPlanFixture() {
         sha256: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
         sizeBytes: 26,
         binary: false,
+        truncated: false,
       };
     }
     throw Object.assign(new Error(`failed to stat ${path}: No such file`), { status: 404 });

@@ -454,6 +454,7 @@ pub struct FileContent {
     pub size_bytes: u64,
     #[serde(default)]
     pub binary: bool,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

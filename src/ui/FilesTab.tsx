@@ -1,15 +1,40 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type InputRef,
+  type ViewRef,
+} from "nsh";
 import { Button, Input } from "nsh/base";
 
 import type {
   FileContent,
   FileEntry,
-  FileEntryMatch,
-  FileSearchMatch,
   FileWriteRequest,
   FileWriteResult,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import {
+  buildFilesSearchRequest,
+  buildSearchPreviewSegments,
+  contentSearchFileCount,
+  countTextLines,
+  ENTRY_SEARCH_LIMIT,
+  formatByteLength,
+  IGNORED_FILES_LIMIT,
+  moveSearchHighlight,
+  normalizeSearchQuery,
+  resolveLineSelection,
+  resolveSearchHighlightIndex,
+  type FilesSearchMode,
+  type FilesSearchOutcome,
+  type FilesSearchRequest,
+} from "./filesSearch";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { UiButton, UiErrorBanner } from "./primitives";
@@ -67,11 +92,6 @@ function formatFileQuoteSnippet(
     return `${header}\n${fence}\n${excerpt}\n${fence}`;
   }
   return `${header}\n${fence}\n${excerpt}\n${fence}\n${trimmedNote}`;
-}
-
-function countLines(text: string): number {
-  if (text === "") return 1;
-  return text.split("\n").length;
 }
 
 function locateExcerptLineRange(
@@ -156,6 +176,21 @@ interface TreeRow {
   readonly isCode: boolean;
 }
 
+function searchOutcomeRowKey(outcome: FilesSearchOutcome, index: number): string | null {
+  if (outcome.kind === "files") {
+    const entry = outcome.matches[index];
+    return entry === undefined ? null : `files:${entry.path}`;
+  }
+  if (outcome.kind === "content") {
+    const match = outcome.matches[index];
+    return match === undefined
+      ? null
+      : `content:${match.path}:${match.line}:${index}`;
+  }
+  const file = outcome.files[index];
+  return file === undefined ? null : `ignored:${file.path}`;
+}
+
 export function FilesTab(props: FilesTabProps) {
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
@@ -175,22 +210,107 @@ export function FilesTab(props: FilesTabProps) {
   );
 
   const searchQuery = signal("");
-  const searchMode = signal<"files" | "content">("files");
+  const searchMode = signal<FilesSearchMode>("files");
   const searchCaseSensitive = signal(false);
   const searchWholeWord = signal(false);
   const searchRegex = signal(false);
-  const searchResults = signal<FileSearchMatch[] | null>(null);
-  const entryResults = signal<FileEntryMatch[] | null>(null);
-  const entryResultsTruncated = signal(false);
+  const searchOutcome = signal<FilesSearchOutcome | null>(null);
+  const searchHighlight = signal<number | null>(null);
   const searching = signal(false);
   const searchError = signal<string | null>(null);
-  const activeSearchLabel = signal<string | null>(null);
-  const searchActive = computed(
-    () =>
-      searchResults() !== null ||
-      entryResults() !== null ||
-      activeSearchLabel() !== null,
+  const searchInputFocused = signal(false);
+  const searchImeComposing = signal(false);
+
+  const currentSearchRequest = computed(() =>
+    buildFilesSearchRequest({
+      mode: searchMode(),
+      query: searchQuery(),
+      options: {
+        caseSensitive: searchCaseSensitive(),
+        wholeWord: searchWholeWord(),
+        regex: searchRegex(),
+      },
+    }),
   );
+  const searchActive = computed(
+    () => searching() || searchError() !== null || searchOutcome() !== null,
+  );
+  const searchResultCount = computed(() => {
+    const outcome = searchOutcome();
+    if (outcome === null) return 0;
+    return outcome.kind === "ignored" ? outcome.files.length : outcome.matches.length;
+  });
+  const resolvedSearchHighlight = computed(() =>
+    resolveSearchHighlightIndex(searchHighlight(), searchResultCount()),
+  );
+  const hasCurrentSearchOutcome = computed(() => {
+    const outcome = searchOutcome();
+    const request = currentSearchRequest();
+    return outcome !== null && request !== null && outcome.requestKey === request.key;
+  });
+  const fileOutcome = computed(() => {
+    const outcome = searchOutcome();
+    return outcome?.kind === "files" ? outcome : null;
+  });
+  const contentOutcome = computed(() => {
+    const outcome = searchOutcome();
+    return outcome?.kind === "content" ? outcome : null;
+  });
+  const ignoredOutcome = computed(() => {
+    const outcome = searchOutcome();
+    return outcome?.kind === "ignored" ? outcome : null;
+  });
+  const searchHeaderLabel = computed(() => {
+    const outcome = searchOutcome();
+    if (outcome !== null) {
+      if (outcome.kind === "ignored" && outcome.query === "") return "Ignored files";
+      return `Results for “${outcome.query}”`;
+    }
+    const query = normalizeSearchQuery(searchQuery());
+    if (searchMode() === "ignored" && query === "") return "Ignored files";
+    return query === "" ? "Search results" : `Results for “${query}”`;
+  });
+  const searchCountLabel = computed(() => {
+    const outcome = searchOutcome();
+    if (outcome === null) return "";
+    if (outcome.kind === "ignored") {
+      const count = outcome.files.length;
+      return `${count} ${count === 1 ? "file" : "files"}`;
+    }
+    if (outcome.kind === "files") {
+      const count = outcome.matches.length;
+      return `${count} ${count === 1 ? "file" : "files"}`;
+    }
+    const count = outcome.matches.length;
+    const files = contentSearchFileCount(outcome.matches);
+    return `${count} ${count === 1 ? "match" : "matches"} in ${files} ${
+      files === 1 ? "file" : "files"
+    }`;
+  });
+  const searchEmptyLabel = computed(() => {
+    const outcome = searchOutcome();
+    if (outcome?.kind === "ignored") {
+      return outcome.query === "" ? "No ignored files." : "No matching ignored files.";
+    }
+    return "No matching files.";
+  });
+  const searchTruncatedNote = computed(() => {
+    const outcome = searchOutcome();
+    if (outcome === null || !outcome.truncated) return null;
+    return outcome.kind === "ignored"
+      ? "Showing first ignored files — refine query to narrow."
+      : "Showing first matches — refine query to narrow.";
+  });
+  const searchPlaceholder = computed(() => {
+    switch (searchMode()) {
+      case "files":
+        return "Find files by name…";
+      case "content":
+        return "Search file contents…";
+      case "ignored":
+        return "Filter ignored files…";
+    }
+  });
 
   const openedFile = signal<FileContent | null>(null);
   const editorValue = signal("");
@@ -200,20 +320,59 @@ export function FilesTab(props: FilesTabProps) {
   const saveError = signal<string | null>(null);
   const saveStatus = signal<string | null>(null);
   const conflict = signal<FileWriteResult | null>(null);
+  const revealLine = signal<number | null>(null);
   const quoteOpen = signal(false);
   const quoteStartLine = signal("1");
   const quoteEndLine = signal("1");
   const quoteNote = signal("");
   const quoting = signal(false);
 
+  let contextEpoch = 0;
+  let mounted = true;
   let treeGeneration = 0;
   let searchGeneration = 0;
   let fileGeneration = 0;
+  let saveGeneration = 0;
+  let quoteGeneration = 0;
   let lastContext = "";
   let lastRequestedPath: string | null = null;
+  let searchController: AbortController | null = null;
+  let fileController: AbortController | null = null;
+  let searchInputRef: InputRef | null = null;
+  let editorInputRef: InputRef | null = null;
+  const treeControllers = new Map<string, AbortController>();
+  const resultRowRefs = new Map<string, ViewRef>();
+
+  const isCurrentContext = (env: string, tid: string, epoch: number) =>
+    mounted && epoch === contextEpoch && environmentId() === env && threadId() === tid;
+  const abortTreeRequests = () => {
+    for (const controller of treeControllers.values()) controller.abort();
+    treeControllers.clear();
+  };
+  const abortSearchRequest = () => {
+    searchController?.abort();
+    searchController = null;
+  };
+  const abortFileRequest = () => {
+    fileController?.abort();
+    fileController = null;
+  };
+
+  cleanup(() => {
+    mounted = false;
+    abortTreeRequests();
+    abortSearchRequest();
+    abortFileRequest();
+    resultRowRefs.clear();
+    searchInputRef = null;
+    editorInputRef = null;
+  });
 
   const resetFileState = () => {
     fileGeneration += 1;
+    saveGeneration += 1;
+    quoteGeneration += 1;
+    abortFileRequest();
     openedFile.set(null);
     editorValue.set("");
     fileLoading.set(false);
@@ -222,6 +381,7 @@ export function FilesTab(props: FilesTabProps) {
     saveError.set(null);
     saveStatus.set(null);
     conflict.set(null);
+    revealLine.set(null);
     quoteOpen.set(false);
     quoteStartLine.set("1");
     quoteEndLine.set("1");
@@ -250,22 +410,50 @@ export function FilesTab(props: FilesTabProps) {
 
   const loadDirectory = async (env: string, tid: string, dir: string | null) => {
     const key = dir ?? "";
+    const epoch = contextEpoch;
     const generation = treeGeneration;
+    treeControllers.get(key)?.abort();
+    const controller = new AbortController();
+    treeControllers.set(key, controller);
     setDirectoryLoading(key, true);
     clearDirectoryError(key);
     try {
-      const list = await props.registry.listFiles(env, tid, dir ?? undefined);
-      if (generation !== treeGeneration) return;
+      const list = await props.registry.listFiles(
+        env,
+        tid,
+        dir ?? undefined,
+        controller.signal,
+      );
+      if (
+        controller.signal.aborted ||
+        generation !== treeGeneration ||
+        !isCurrentContext(env, tid, epoch)
+      ) {
+        return;
+      }
       childrenByDir.update((cache) => ({ ...cache, [key]: sortEntries(list) }));
     } catch (listError) {
-      if (generation !== treeGeneration) return;
+      if (
+        controller.signal.aborted ||
+        generation !== treeGeneration ||
+        !isCurrentContext(env, tid, epoch)
+      ) {
+        return;
+      }
       const message = describeError(listError);
       dirErrors.update((errors) => ({ ...errors, [key]: message }));
       if (key === "") {
         childrenByDir.update((cache) => ({ ...cache, [key]: [] }));
       }
     } finally {
-      if (generation === treeGeneration) {
+      if (treeControllers.get(key) === controller) {
+        treeControllers.delete(key);
+      }
+      if (
+        !controller.signal.aborted &&
+        generation === treeGeneration &&
+        isCurrentContext(env, tid, epoch)
+      ) {
         setDirectoryLoading(key, false);
       }
     }
@@ -281,34 +469,6 @@ export function FilesTab(props: FilesTabProps) {
     const tid = threadId();
     if (env === null || tid === null) return;
     void loadDirectory(env, tid, dir);
-  };
-
-  const openFile = async (path: string) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null) return;
-    const mine = ++fileGeneration;
-    fileLoading.set(true);
-    fileError.set(null);
-    saveError.set(null);
-    saveStatus.set(null);
-    conflict.set(null);
-    quoteOpen.set(false);
-    quoteNote.set("");
-    try {
-      const file = await props.registry.readFile(env, tid, path);
-      if (mine !== fileGeneration) return;
-      openedFile.set(file);
-      editorValue.set(file.content);
-      const totalLines = countLines(file.content);
-      quoteStartLine.set("1");
-      quoteEndLine.set(String(Math.min(totalLines, 20)));
-    } catch (readError) {
-      if (mine !== fileGeneration) return;
-      fileError.set(describeError(readError));
-    } finally {
-      if (mine === fileGeneration) fileLoading.set(false);
-    }
   };
 
   const expandAncestors = (path: string) => {
@@ -333,92 +493,326 @@ export function FilesTab(props: FilesTabProps) {
 
   const clearSearchResults = () => {
     searchGeneration += 1;
-    searchResults.set(null);
-    entryResults.set(null);
-    entryResultsTruncated.set(false);
+    abortSearchRequest();
+    searchOutcome.set(null);
+    searchHighlight.set(null);
     searchError.set(null);
-    activeSearchLabel.set(null);
     searching.set(false);
   };
 
-  const runSearch = async () => {
+  const performSearch = async (request: FilesSearchRequest) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
-    const query = searchQuery().trim();
-    if (query === "") {
-      clearSearchResults();
-      return;
-    }
-    const mode = searchMode();
+    const epoch = contextEpoch;
     const mine = ++searchGeneration;
+    abortSearchRequest();
+    const controller = new AbortController();
+    searchController = controller;
+    const sameRequest = searchOutcome()?.requestKey === request.key;
+    if (!sameRequest) {
+      searchOutcome.set(null);
+      searchHighlight.set(null);
+    }
     searching.set(true);
     searchError.set(null);
     try {
-      if (mode === "files") {
-        const result = await props.registry.searchFileEntries(env, tid, query);
-        if (mine !== searchGeneration) return;
-        searchResults.set(null);
-        entryResults.set(result.matches);
-        entryResultsTruncated.set(result.truncated);
-        activeSearchLabel.set(query);
+      if (request.mode === "files") {
+        const result = await props.registry.searchFileEntries(
+          env,
+          tid,
+          request.query,
+          ENTRY_SEARCH_LIMIT,
+          controller.signal,
+        );
+        if (
+          controller.signal.aborted ||
+          mine !== searchGeneration ||
+          !isCurrentContext(env, tid, epoch)
+        ) {
+          return;
+        }
+        const query = result.query.trim() === "" ? request.query : result.query.trim();
+        const outcome: FilesSearchOutcome = {
+          kind: "files",
+          requestKey: request.key,
+          query,
+          matches: result.matches,
+          truncated: result.truncated,
+        };
+        searchOutcome.set(outcome);
+        searchHighlight.set(outcome.matches.length > 0 ? 0 : null);
+      } else if (request.mode === "content") {
+        const result = await props.registry.searchFiles(
+          env,
+          tid,
+          request.query,
+          controller.signal,
+          { ...request.contentOptions },
+        );
+        if (
+          controller.signal.aborted ||
+          mine !== searchGeneration ||
+          !isCurrentContext(env, tid, epoch)
+        ) {
+          return;
+        }
+        const outcome: FilesSearchOutcome = {
+          kind: "content",
+          requestKey: request.key,
+          query: request.query,
+          matches: result.matches,
+          truncated: result.truncated,
+        };
+        searchOutcome.set(outcome);
+        searchHighlight.set(outcome.matches.length > 0 ? 0 : null);
       } else {
-        const result = await props.registry.searchFiles(env, tid, query, undefined, {
-          caseSensitive: searchCaseSensitive(),
-          wholeWord: searchWholeWord(),
-          regex: searchRegex(),
-        });
-        if (mine !== searchGeneration) return;
-        entryResults.set(null);
-        entryResultsTruncated.set(result.truncated);
-        searchResults.set(result.matches);
-        activeSearchLabel.set(query);
+        const ignoredQuery = request.query === "" ? undefined : request.query;
+        const result = await props.registry.listIgnoredFiles(
+          env,
+          tid,
+          ignoredQuery,
+          IGNORED_FILES_LIMIT,
+          controller.signal,
+        );
+        if (
+          controller.signal.aborted ||
+          mine !== searchGeneration ||
+          !isCurrentContext(env, tid, epoch)
+        ) {
+          return;
+        }
+        const outcome: FilesSearchOutcome = {
+          kind: "ignored",
+          requestKey: request.key,
+          query: request.query,
+          files: result.files,
+          truncated: result.truncated,
+        };
+        searchOutcome.set(outcome);
+        searchHighlight.set(outcome.files.length > 0 ? 0 : null);
       }
     } catch (searchFailure) {
-      if (mine !== searchGeneration) return;
-      searchResults.set(null);
-      entryResults.set(null);
-      entryResultsTruncated.set(false);
-      activeSearchLabel.set(query);
+      if (
+        controller.signal.aborted ||
+        mine !== searchGeneration ||
+        !isCurrentContext(env, tid, epoch)
+      ) {
+        return;
+      }
+      if (!sameRequest) {
+        searchOutcome.set(null);
+        searchHighlight.set(null);
+      }
       searchError.set(describeError(searchFailure));
     } finally {
-      if (mine === searchGeneration) searching.set(false);
+      if (searchController === controller) searchController = null;
+      if (
+        !controller.signal.aborted &&
+        mine === searchGeneration &&
+        isCurrentContext(env, tid, epoch)
+      ) {
+        searching.set(false);
+      }
     }
   };
 
-  const setSearchMode = (mode: "files" | "content") => {
+  const runSearch = async () => {
+    const request = currentSearchRequest();
+    if (request === null) {
+      clearSearchResults();
+      return;
+    }
+    await performSearch(request);
+  };
+
+  const setSearchMode = (mode: FilesSearchMode) => {
     if (searchMode() === mode) return;
     searchMode.set(mode);
+    searchHighlight.set(null);
     clearSearchResults();
-    if (searchQuery().trim() !== "") {
+    if (normalizeSearchQuery(searchQuery()) !== "" || mode === "ignored") {
+      void runSearch();
+    }
+  };
+
+  const rerunContentSearch = () => {
+    searchHighlight.set(null);
+    if (searchMode() === "content" && normalizeSearchQuery(searchQuery()) !== "") {
       void runSearch();
     }
   };
 
   const toggleCaseSensitive = () => {
     searchCaseSensitive.update((current) => !current);
-    if (searchMode() === "content" && searchQuery().trim() !== "") {
-      void runSearch();
-    }
+    rerunContentSearch();
   };
 
   const toggleWholeWord = () => {
     searchWholeWord.update((current) => !current);
-    if (searchMode() === "content" && searchQuery().trim() !== "") {
-      void runSearch();
-    }
+    rerunContentSearch();
   };
 
   const toggleRegex = () => {
     searchRegex.update((current) => !current);
-    if (searchMode() === "content" && searchQuery().trim() !== "") {
-      void runSearch();
-    }
+    rerunContentSearch();
   };
 
   const clearSearch = () => {
     searchQuery.set("");
     clearSearchResults();
+  };
+
+  const handleSearchQueryChange = (value: string) => {
+    searchQuery.set(value);
+    searchHighlight.set(null);
+    if (value.trim() === "") {
+      if (searchMode() === "ignored") {
+        void runSearch();
+      } else {
+        clearSearchResults();
+      }
+    }
+  };
+
+  const openFile = async (path: string, targetLine: number | null = null) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    const epoch = contextEpoch;
+    const mine = ++fileGeneration;
+    abortFileRequest();
+    const controller = new AbortController();
+    fileController = controller;
+    saveGeneration += 1;
+    saving.set(false);
+    fileLoading.set(true);
+    fileError.set(null);
+    saveError.set(null);
+    saveStatus.set(null);
+    conflict.set(null);
+    revealLine.set(null);
+    quoteOpen.set(false);
+    quoteNote.set("");
+    try {
+      const file = await props.registry.readFile(env, tid, path, controller.signal);
+      if (
+        controller.signal.aborted ||
+        mine !== fileGeneration ||
+        !isCurrentContext(env, tid, epoch)
+      ) {
+        return;
+      }
+      openedFile.set(file);
+      editorValue.set(file.content);
+      const totalLines = countTextLines(file.content);
+      quoteStartLine.set("1");
+      quoteEndLine.set(String(Math.min(totalLines, 20)));
+      if (
+        targetLine !== null &&
+        file.binary !== true &&
+        Number.isFinite(targetLine)
+      ) {
+        if (file.truncated && targetLine > totalLines) {
+          fileError.set("Match is beyond the first 1 MiB of this file.");
+          return;
+        }
+        const selection = resolveLineSelection(file.content, targetLine);
+        revealLine.set(selection.line);
+        queueMicrotask(() => {
+          if (
+            mine !== fileGeneration ||
+            controller.signal.aborted ||
+            !isCurrentContext(env, tid, epoch)
+          ) {
+            return;
+          }
+          const current = openedFile();
+          if (current === null || current.path !== file.path || current.binary) return;
+          const currentSelection = resolveLineSelection(editorValue(), selection.line);
+          editorInputRef?.setSelection(currentSelection.start, currentSelection.end);
+          editorInputRef?.focus();
+          editorInputRef?.reveal({ vertical: "nearest", animated: false });
+        });
+      }
+    } catch (readError) {
+      if (
+        controller.signal.aborted ||
+        mine !== fileGeneration ||
+        !isCurrentContext(env, tid, epoch)
+      ) {
+        return;
+      }
+      fileError.set(describeError(readError));
+    } finally {
+      if (fileController === controller) fileController = null;
+      if (
+        !controller.signal.aborted &&
+        mine === fileGeneration &&
+        isCurrentContext(env, tid, epoch)
+      ) {
+        fileLoading.set(false);
+      }
+    }
+  };
+
+  const activateSearchResultAt = (index: number | null) => {
+    const outcome = searchOutcome();
+    if (outcome === null || index === null) return;
+    if (outcome.kind === "files") {
+      const entry = outcome.matches[index];
+      if (entry === undefined) return;
+      if (entry.isDir) revealDirectory(entry.path);
+      else void openFile(entry.path);
+      return;
+    }
+    if (outcome.kind === "content") {
+      const match = outcome.matches[index];
+      if (match === undefined) return;
+      void openFile(match.path, match.line);
+      return;
+    }
+    const file = outcome.files[index];
+    if (file !== undefined) void openFile(file.path);
+  };
+
+  const moveResultHighlight = (delta: number) => {
+    if (searchImeComposing()) return;
+    if (!hasCurrentSearchOutcome()) return;
+    const count = searchResultCount();
+    if (count <= 0) return;
+    const next = moveSearchHighlight(resolvedSearchHighlight(), delta, count);
+    if (next === null) return;
+    searchHighlight.set(next);
+    const outcome = searchOutcome();
+    const key = outcome === null ? null : searchOutcomeRowKey(outcome, next);
+    if (key === null) return;
+    queueMicrotask(() => {
+      if (!hasCurrentSearchOutcome()) return;
+      resultRowRefs.get(key)?.reveal({ vertical: "nearest", animated: false });
+    });
+  };
+
+  const handleSearchSubmit = () => {
+    if (searchImeComposing()) return;
+    const outcome = searchOutcome();
+    const request = currentSearchRequest();
+    if (outcome !== null && request !== null && outcome.requestKey === request.key) {
+      const index = resolvedSearchHighlight();
+      if (index !== null && searchResultCount() > 0) {
+        activateSearchResultAt(index);
+        return;
+      }
+    }
+    void runSearch();
+  };
+
+  const handleSearchEscape = () => {
+    if (searchImeComposing()) return;
+    searchQuery.set("");
+    clearSearchResults();
+    searchImeComposing.set(false);
+    searchInputRef?.blur();
   };
 
   const revealDirectory = (dirPath: string) => {
@@ -434,10 +828,14 @@ export function FilesTab(props: FilesTabProps) {
     const tid = threadId();
     if (env === null || tid === null) return;
     if (searchActive()) {
-      void runSearch();
-      return;
+      if (currentSearchRequest() !== null) {
+        void runSearch();
+        return;
+      }
+      clearSearchResults();
     }
     treeGeneration += 1;
+    abortTreeRequests();
     const expanded = Object.keys(expandedDirs()).filter(
       (dir) => expandedDirs()[dir] === true,
     );
@@ -450,26 +848,180 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
+  const save = async (force = false) => {
+    const env = environmentId();
+    const tid = threadId();
+    const file = openedFile();
+    if (env === null || tid === null || file === null || file.binary || file.truncated || saving()) {
+      return;
+    }
+    const epoch = contextEpoch;
+    const mineFile = fileGeneration;
+    const mineSave = ++saveGeneration;
+    const content = editorValue();
+    saving.set(true);
+    saveError.set(null);
+    saveStatus.set(null);
+    try {
+      const request: FileWriteRequest = { path: file.path, content };
+      if (!force && file.sha256 !== "") request.expectedSha256 = file.sha256;
+      const result = await props.registry.writeFile(env, tid, request);
+      if (
+        mineSave !== saveGeneration ||
+        mineFile !== fileGeneration ||
+        !isCurrentContext(env, tid, epoch)
+      ) {
+        return;
+      }
+      if (result.conflict) {
+        conflict.set(result);
+        return;
+      }
+      conflict.set(null);
+      openedFile.set({ ...file, content, sha256: result.sha256 });
+      saveStatus.set(`Saved ${result.path}`);
+    } catch (writeError) {
+      if (
+        mineSave !== saveGeneration ||
+        mineFile !== fileGeneration ||
+        !isCurrentContext(env, tid, epoch)
+      ) {
+        return;
+      }
+      saveError.set(describeError(writeError));
+    } finally {
+      if (
+        mineSave === saveGeneration &&
+        mineFile === fileGeneration &&
+        isCurrentContext(env, tid, epoch)
+      ) {
+        saving.set(false);
+      }
+    }
+  };
+
+  const reloadFromDisk = () => {
+    const file = openedFile();
+    if (file === null) return;
+    conflict.set(null);
+    void openFile(file.path);
+  };
+
+  const appendQuoteToDraft = async (
+    path: string,
+    startLine: number,
+    endLine: number,
+    excerpt: string,
+    note: string,
+  ) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || quoting()) return;
+    const epoch = contextEpoch;
+    const mineQuote = ++quoteGeneration;
+    const snippet = formatFileQuoteSnippet(path, startLine, endLine, excerpt, note);
+    const existing = props.registry.getDraft(env, tid);
+    const nextDraft =
+      existing.trim() === ""
+        ? `${snippet}\n\n`
+        : `${existing.trimEnd()}\n\n${snippet}\n\n`;
+    quoting.set(true);
+    saveError.set(null);
+    try {
+      await props.registry.setDraft(env, tid, nextDraft);
+      if (mineQuote !== quoteGeneration || !isCurrentContext(env, tid, epoch)) {
+        return;
+      }
+      saveStatus.set("Quoted to composer");
+      quoteOpen.set(false);
+      quoteNote.set("");
+    } catch (quoteError) {
+      if (mineQuote !== quoteGeneration || !isCurrentContext(env, tid, epoch)) {
+        return;
+      }
+      saveError.set(describeError(quoteError));
+    } finally {
+      if (mineQuote === quoteGeneration && isCurrentContext(env, tid, epoch)) {
+        quoting.set(false);
+      }
+    }
+  };
+
+  const handleQuoteButton = () => {
+    const file = openedFile();
+    if (file === null || file.binary) return;
+    const content = editorValue();
+    const selected = readFileSelection(content);
+    if (selected !== null) {
+      void appendQuoteToDraft(
+        file.path,
+        selected.startLine,
+        selected.endLine,
+        selected.text,
+        "",
+      );
+      return;
+    }
+    const nextOpen = !quoteOpen();
+    if (nextOpen) {
+      const totalLines = countTextLines(content);
+      const parsedStart = Number.parseInt(quoteStartLine().trim(), 10);
+      const parsedEnd = Number.parseInt(quoteEndLine().trim(), 10);
+      if (!Number.isFinite(parsedStart) || parsedStart < 1 || parsedStart > totalLines) {
+        quoteStartLine.set("1");
+      }
+      if (!Number.isFinite(parsedEnd) || parsedEnd < 1 || parsedEnd > totalLines) {
+        quoteEndLine.set(String(Math.min(totalLines, 20)));
+      }
+    }
+    quoteOpen.set(nextOpen);
+  };
+
+  const insertQuoteRange = () => {
+    const file = openedFile();
+    if (file === null || file.binary) return;
+    const lines = editorValue().split("\n");
+    const totalLines = Math.max(1, lines.length);
+    const rawStart = Number.parseInt(quoteStartLine().trim(), 10);
+    const rawEnd = Number.parseInt(quoteEndLine().trim(), 10);
+    let startLine = Number.isFinite(rawStart) ? Math.min(totalLines, Math.max(1, rawStart)) : 1;
+    let endLine = Number.isFinite(rawEnd) ? Math.min(totalLines, Math.max(1, rawEnd)) : startLine;
+    if (startLine > endLine) {
+      const swap = startLine;
+      startLine = endLine;
+      endLine = swap;
+    }
+    const excerpt = lines.slice(startLine - 1, endLine).join("\n");
+    void appendQuoteToDraft(file.path, startLine, endLine, excerpt, quoteNote());
+  };
+
   effect(() => {
     const env = environmentId();
     const tid = threadId();
     const contextKey = `${env ?? ""}:${tid ?? ""}`;
     if (contextKey === lastContext) return;
     lastContext = contextKey;
+    contextEpoch += 1;
     treeGeneration += 1;
     searchGeneration += 1;
-    fileGeneration += 1;
+    abortTreeRequests();
+    abortSearchRequest();
+    abortFileRequest();
     childrenByDir.set({});
     expandedDirs.set({});
     loadingDirs.set({});
     dirErrors.set({});
     searchQuery.set("");
-    searchResults.set(null);
-    entryResults.set(null);
-    entryResultsTruncated.set(false);
+    searchMode.set("files");
+    searchCaseSensitive.set(false);
+    searchWholeWord.set(false);
+    searchRegex.set(false);
+    searchOutcome.set(null);
+    searchHighlight.set(null);
     searching.set(false);
     searchError.set(null);
-    activeSearchLabel.set(null);
+    searchImeComposing.set(false);
+    resultRowRefs.clear();
     lastRequestedPath = null;
     resetFileState();
     if (env !== null && tid !== null) {
@@ -488,9 +1040,33 @@ export function FilesTab(props: FilesTabProps) {
     if (env === null || tid === null) return;
     if (requested === lastRequestedPath) return;
     lastRequestedPath = requested;
+    const epoch = contextEpoch;
     expandAncestors(requested);
     void openFile(requested).finally(() => {
-      if (lastRequestedPath === requested) props.onFileOpened?.();
+      if (lastRequestedPath === requested && contextEpoch === epoch) {
+        props.onFileOpened?.();
+      }
+    });
+  });
+
+  effect(() => {
+    if (!searchInputFocused()) return;
+    const unbinders = [
+      keymap.bind("down", () => moveResultHighlight(1), {
+        when: "always",
+        overFocused: true,
+      }),
+      keymap.bind("up", () => moveResultHighlight(-1), {
+        when: "always",
+        overFocused: true,
+      }),
+      keymap.bind("escape", handleSearchEscape, {
+        when: "always",
+        overFocused: true,
+      }),
+    ];
+    cleanup(() => {
+      for (const unbind of unbinders) unbind();
     });
   });
 
@@ -570,120 +1146,6 @@ export function FilesTab(props: FilesTabProps) {
     return rows;
   });
 
-  const save = async (force = false) => {
-    const env = environmentId();
-    const tid = threadId();
-    const file = openedFile();
-    if (env === null || tid === null || file === null || file.binary || saving()) {
-      return;
-    }
-    const content = editorValue();
-    saving.set(true);
-    saveError.set(null);
-    saveStatus.set(null);
-    try {
-      const request: FileWriteRequest = { path: file.path, content };
-      if (!force && file.sha256 !== "") request.expectedSha256 = file.sha256;
-      const result = await props.registry.writeFile(env, tid, request);
-      if (result.conflict) {
-        conflict.set(result);
-        return;
-      }
-      conflict.set(null);
-      openedFile.set({ ...file, content, sha256: result.sha256 });
-      saveStatus.set(`Saved ${result.path}`);
-    } catch (writeError) {
-      saveError.set(describeError(writeError));
-    } finally {
-      saving.set(false);
-    }
-  };
-
-  const reloadFromDisk = () => {
-    const file = openedFile();
-    if (file === null) return;
-    conflict.set(null);
-    void openFile(file.path);
-  };
-
-  const appendQuoteToDraft = async (
-    path: string,
-    startLine: number,
-    endLine: number,
-    excerpt: string,
-    note: string,
-  ) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || quoting()) return;
-    const snippet = formatFileQuoteSnippet(path, startLine, endLine, excerpt, note);
-    const existing = props.registry.getDraft(env, tid);
-    const nextDraft =
-      existing.trim() === ""
-        ? `${snippet}\n\n`
-        : `${existing.trimEnd()}\n\n${snippet}\n\n`;
-    quoting.set(true);
-    saveError.set(null);
-    try {
-      await props.registry.setDraft(env, tid, nextDraft);
-      saveStatus.set("Quoted to composer");
-      quoteOpen.set(false);
-      quoteNote.set("");
-    } catch (quoteError) {
-      saveError.set(describeError(quoteError));
-    } finally {
-      quoting.set(false);
-    }
-  };
-
-  const handleQuoteButton = () => {
-    const file = openedFile();
-    if (file === null || file.binary) return;
-    const content = editorValue();
-    const selected = readFileSelection(content);
-    if (selected !== null) {
-      void appendQuoteToDraft(
-        file.path,
-        selected.startLine,
-        selected.endLine,
-        selected.text,
-        "",
-      );
-      return;
-    }
-    const nextOpen = !quoteOpen();
-    if (nextOpen) {
-      const totalLines = countLines(content);
-      const parsedStart = Number.parseInt(quoteStartLine().trim(), 10);
-      const parsedEnd = Number.parseInt(quoteEndLine().trim(), 10);
-      if (!Number.isFinite(parsedStart) || parsedStart < 1 || parsedStart > totalLines) {
-        quoteStartLine.set("1");
-      }
-      if (!Number.isFinite(parsedEnd) || parsedEnd < 1 || parsedEnd > totalLines) {
-        quoteEndLine.set(String(Math.min(totalLines, 20)));
-      }
-    }
-    quoteOpen.set(nextOpen);
-  };
-
-  const insertQuoteRange = () => {
-    const file = openedFile();
-    if (file === null || file.binary) return;
-    const lines = editorValue().split("\n");
-    const totalLines = Math.max(1, lines.length);
-    const rawStart = Number.parseInt(quoteStartLine().trim(), 10);
-    const rawEnd = Number.parseInt(quoteEndLine().trim(), 10);
-    let startLine = Number.isFinite(rawStart) ? Math.min(totalLines, Math.max(1, rawStart)) : 1;
-    let endLine = Number.isFinite(rawEnd) ? Math.min(totalLines, Math.max(1, rawEnd)) : startLine;
-    if (startLine > endLine) {
-      const swap = startLine;
-      startLine = endLine;
-      endLine = swap;
-    }
-    const excerpt = lines.slice(startLine - 1, endLine).join("\n");
-    void appendQuoteToDraft(file.path, startLine, endLine, excerpt, quoteNote());
-  };
-
   const openConflictContent = computed(() => conflict()?.diskContent ?? null);
 
   return (
@@ -692,26 +1154,27 @@ export function FilesTab(props: FilesTabProps) {
         <View class="flex-row items-center gap-1.5">
           <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
           <Input
-            value={searchQuery()}
-            onChange={({ value }) => {
-              searchQuery.set(value);
-              if (value.trim() === "") {
-                clearSearchResults();
-              }
+            ref={(el) => {
+              searchInputRef = el;
             }}
-            onSubmit={() => void runSearch()}
-            placeholder={
-              searchMode() === "files"
-                ? "Find files by name…"
-                : "Search file contents…"
-            }
+            value={searchQuery()}
+            onChange={({ value }) => handleSearchQueryChange(value)}
+            onSubmit={handleSearchSubmit}
+            onFocus={() => searchInputFocused.set(true)}
+            onBlur={() => {
+              searchInputFocused.set(false);
+              searchImeComposing.set(false);
+            }}
+            onCompositionChange={({ composing }) => searchImeComposing.set(composing)}
+            placeholder={searchPlaceholder()}
+            accessibilityLabel="Search workspace files"
             autoCapitalize="none"
             autoCorrect={false}
             submitBehavior="submit"
             testID="files-search-input"
             class="h-7 flex-1 min-w-0 bg-transparent px-0 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
-          <If when={searchActive()}>
+          <If when={searchActive() || searchQuery() !== ""}>
             <UiIconButton
               icon="x"
               size="xs"
@@ -723,16 +1186,27 @@ export function FilesTab(props: FilesTabProps) {
           <UiIconButton
             icon="search"
             size="xs"
-            accessibilityLabel={searching() ? "Searching files" : "Search files"}
-            disabled={searching() || searchQuery().trim() === ""}
+            accessibilityLabel={
+              searching()
+                ? "Searching files"
+                : searchMode() === "ignored"
+                  ? "List ignored files"
+                  : "Search files"
+            }
+            disabled={
+              searching() ||
+              (searchQuery().trim() === "" && searchMode() !== "ignored")
+            }
             onPress={() => void runSearch()}
             testID="files-search-submit"
           />
           <UiIconButton
             icon="refresh"
             size="xs"
-            accessibilityLabel={treeLoading() ? "Refreshing files" : "Refresh files"}
-            disabled={treeLoading()}
+            accessibilityLabel={
+              treeLoading() || searching() ? "Refreshing files" : "Refresh files"
+            }
+            disabled={treeLoading() || searching()}
             onPress={refreshCurrent}
             testID="files-refresh"
           />
@@ -778,6 +1252,27 @@ export function FilesTab(props: FilesTabProps) {
               }}
             >
               Content
+            </Text>
+          </Button>
+          <Button
+            onPress={() => setSearchMode("ignored")}
+            selected={searchMode() === "ignored"}
+            accessibilityLabel="List git-ignored files"
+            testID="files-search-mode-ignored"
+            class="h-5 rounded px-1.5 items-center justify-center transition active:opacity-80"
+            classList={{
+              "bg-accent text-foreground": searchMode() === "ignored",
+              "text-muted-foreground hover:bg-accent/50": searchMode() !== "ignored",
+            }}
+          >
+            <Text
+              class="text-[11px] font-medium"
+              classList={{
+                "text-foreground": searchMode() === "ignored",
+                "text-muted-foreground": searchMode() !== "ignored",
+              }}
+            >
+              Ignored
             </Text>
           </Button>
           <View class="flex-1" />
@@ -853,91 +1348,268 @@ export function FilesTab(props: FilesTabProps) {
 
       <Scroll class="flex-1 min-h-0" contentClass="gap-0.5 p-1.5">
         <UiErrorBanner message={rootError()} />
-        <UiErrorBanner message={searchError()} />
 
         <If when={searchActive()}>
           <View class="gap-0.5">
-            <Text class="px-2 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
-              {activeSearchLabel() !== null
-                ? `Results for “${activeSearchLabel() ?? ""}”`
-                : "Search results"}
-            </Text>
-            <If when={searchMode() === "files"}>
-              <If when={!searching() && (entryResults()?.length ?? 0) === 0}>
-                <Text class="px-2 text-xs text-muted-foreground">No matching files.</Text>
-              </If>
-              <Each
-                of={entryResults() ?? []}
-                key={(entry) => `${entry.isDir ? "d" : "f"}:${entry.path}`}
-              >
-                {(entry) => (
-                  <Button
-                    onPress={() => {
-                      if (entry().isDir) revealDirectory(entry().path);
-                      else void openFile(entry().path);
-                    }}
-                    accessibilityLabel={
-                      entry().isDir
-                        ? `Open folder ${entry().path}`
-                        : `Open ${entry().path}`
-                    }
-                    testID={`files-entry-result-${entry().path}`}
-                    class="flex-row items-center gap-2 rounded-md px-2 py-1 transition hover:bg-accent/60 active:opacity-80"
-                  >
-                    <UiIcon
-                      name={entry().isDir ? "folder" : fileIconName(entry().name)}
-                      class="size-3.5 shrink-0 tint-muted-foreground"
-                    />
-                    <Text class="shrink-0 text-xs font-medium text-foreground">
-                      {entry().name}
-                    </Text>
-                    <If when={entry().path !== entry().name}>
-                      <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground/70">
-                        {entry().path}
-                      </Text>
-                    </If>
-                  </Button>
-                )}
-              </Each>
-              <If when={entryResultsTruncated()}>
-                <Text class="px-2 pt-1 text-[11px] text-muted-foreground/70">
-                  Showing first matches — refine query to narrow.
+            <View class="flex-row items-center justify-between gap-2 px-2 pb-0.5 pt-1">
+              <Text class="flex-1 min-w-0 truncate text-xs font-medium text-muted-foreground">
+                {searchHeaderLabel()}
+              </Text>
+              <If when={searchCountLabel() !== ""}>
+                <Text
+                  testID="files-search-count"
+                  class="shrink-0 text-[11px] font-mono text-muted-foreground/60"
+                >
+                  {searchCountLabel()}
                 </Text>
               </If>
-            </If>
-            <If when={searchMode() === "content"}>
-              <If when={!searching() && (searchResults()?.length ?? 0) === 0}>
-                <Text class="px-2 text-xs text-muted-foreground">No matching files.</Text>
-              </If>
-              <Each
-                of={searchResults() ?? []}
-                key={(match, index) => `${match.path}:${match.line}:${index}`}
+            </View>
+
+            <If when={searchError() !== null}>
+              <View
+                testID="files-search-error"
+                role="alert"
+                class="mx-0.5 flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-red-700 dark:border-red-400/30 dark:text-red-300"
               >
-                {(match) => (
-                  <Button
-                    onPress={() => void openFile(match().path)}
-                    accessibilityLabel={`Open ${match().path}`}
-                    testID={`files-search-result-${match().path}:${match().line}`}
-                    class="gap-0.5 rounded-md px-2 py-1 transition hover:bg-accent/60 active:opacity-80"
-                  >
-                    <View class="flex-row items-center gap-2">
-                      <UiIcon
-                        name={fileIconName(match().path)}
-                        class="size-3.5 shrink-0 tint-muted-foreground"
-                      />
-                      <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                        {match().path}
-                      </Text>
-                      <Text class="shrink-0 text-xs font-mono text-muted-foreground/60">
-                        {`L${match().line}`}
-                      </Text>
-                    </View>
-                    <Text class="pl-5 text-xs text-muted-foreground truncate">
-                      {match().preview}
-                    </Text>
-                  </Button>
-                )}
-              </Each>
+                <Text class="flex-1 text-xs leading-relaxed">{searchError() ?? ""}</Text>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label="Retry"
+                  disabled={searching()}
+                  onPress={() => void runSearch()}
+                  testID="files-search-retry"
+                />
+              </View>
+            </If>
+
+            <If when={searching() && searchOutcome() === null}>
+              <Text
+                testID="files-search-loading"
+                class="px-2 py-1 text-xs text-muted-foreground"
+              >
+                Searching…
+              </Text>
+            </If>
+
+            <If
+              when={
+                searchOutcome() !== null &&
+                !searching() &&
+                searchResultCount() === 0 &&
+                searchError() === null
+              }
+            >
+              <Text
+                testID="files-search-empty"
+                class="px-2 py-1 text-xs text-muted-foreground"
+              >
+                {searchEmptyLabel()}
+              </Text>
+            </If>
+
+            <If when={fileOutcome()}>
+              {(outcome) => (
+                <Each of={outcome().matches} key={(entry) => `files:${entry.path}`}>
+                  {(entry, index) => {
+                    const rowKey = () => `files:${entry().path}`;
+                    const highlighted = () =>
+                      hasCurrentSearchOutcome() &&
+                      resolvedSearchHighlight() === index();
+                    return (
+                      <Button
+                        ref={(el) => {
+                          if (el === null || el === undefined) {
+                            resultRowRefs.delete(rowKey());
+                          } else {
+                            resultRowRefs.set(rowKey(), el);
+                          }
+                        }}
+                        selected={highlighted()}
+                        onPress={() => {
+                          const current = entry();
+                          if (current.isDir) revealDirectory(current.path);
+                          else void openFile(current.path);
+                        }}
+                        onMouseEnter={() => {
+                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
+                        }}
+                        onFocusIn={() => {
+                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
+                        }}
+                        accessibilityLabel={
+                          entry().isDir
+                            ? `Open folder ${entry().path}`
+                            : `Open ${entry().path}`
+                        }
+                        testID={`files-entry-result-${entry().path}`}
+                        class="flex-row items-center gap-2 rounded-md px-2 py-1 transition active:opacity-80"
+                        classList={{
+                          "bg-accent/80 ring-1 ring-inset ring-ring": highlighted(),
+                          "hover:bg-accent/60": !highlighted(),
+                        }}
+                      >
+                        <UiIcon
+                          name={entry().isDir ? "folder" : fileIconName(entry().name)}
+                          class="size-3.5 shrink-0 tint-muted-foreground"
+                        />
+                        <Text class="shrink-0 text-xs font-medium text-foreground">
+                          {entry().name}
+                        </Text>
+                        <If when={entry().path !== entry().name}>
+                          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground/70">
+                            {entry().path}
+                          </Text>
+                        </If>
+                      </Button>
+                    );
+                  }}
+                </Each>
+              )}
+            </If>
+
+            <If when={contentOutcome()}>
+              {(outcome) => (
+                <Each
+                  of={outcome().matches}
+                  key={(match, index) => `${match.path}:${match.line}:${index}`}
+                >
+                  {(match, index) => {
+                    const rowKey = () =>
+                      `content:${match().path}:${match().line}:${index()}`;
+                    const highlighted = () =>
+                      hasCurrentSearchOutcome() &&
+                      resolvedSearchHighlight() === index();
+                    const segments = computed(() =>
+                      buildSearchPreviewSegments(match().preview, match().matchRanges),
+                    );
+                    return (
+                      <Button
+                        ref={(el) => {
+                          if (el === null || el === undefined) {
+                            resultRowRefs.delete(rowKey());
+                          } else {
+                            resultRowRefs.set(rowKey(), el);
+                          }
+                        }}
+                        selected={highlighted()}
+                        onPress={() => void openFile(match().path, match().line)}
+                        onMouseEnter={() => {
+                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
+                        }}
+                        onFocusIn={() => {
+                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
+                        }}
+                        accessibilityLabel={`Open ${match().path}, line ${match().line}`}
+                        testID={`files-search-result-${match().path}:${match().line}`}
+                        class="gap-0.5 rounded-md px-2 py-1 transition active:opacity-80"
+                        classList={{
+                          "bg-accent/80 ring-1 ring-inset ring-ring": highlighted(),
+                          "hover:bg-accent/60": !highlighted(),
+                        }}
+                      >
+                        <View class="flex-row items-center gap-2">
+                          <UiIcon
+                            name={fileIconName(match().path)}
+                            class="size-3.5 shrink-0 tint-muted-foreground"
+                          />
+                          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                            {match().path}
+                          </Text>
+                          <Text class="shrink-0 text-xs font-mono text-muted-foreground/60">
+                            {`L${match().line}`}
+                          </Text>
+                        </View>
+                        <Text
+                          testID={`files-search-preview-${index()}`}
+                          class="pl-5 text-xs text-muted-foreground truncate"
+                        >
+                          <Each
+                            of={segments()}
+                            key={(segment, partIndex) =>
+                              `${segment.start}:${segment.end}:${partIndex}`
+                            }
+                          >
+                            {(segment, partIndex) =>
+                              segment().highlighted ? (
+                                <Text
+                                  testID={`files-search-highlight-${index()}-${partIndex()}`}
+                                  class="rounded-xs bg-primary/20 text-foreground"
+                                >
+                                  {segment().text}
+                                </Text>
+                              ) : (
+                                <Text>{segment().text}</Text>
+                              )
+                            }
+                          </Each>
+                        </Text>
+                      </Button>
+                    );
+                  }}
+                </Each>
+              )}
+            </If>
+
+            <If when={ignoredOutcome()}>
+              {(outcome) => (
+                <Each of={outcome().files} key={(file) => `ignored:${file.path}`}>
+                  {(file, index) => {
+                    const rowKey = () => `ignored:${file().path}`;
+                    const highlighted = () =>
+                      hasCurrentSearchOutcome() &&
+                      resolvedSearchHighlight() === index();
+                    return (
+                      <Button
+                        ref={(el) => {
+                          if (el === null || el === undefined) {
+                            resultRowRefs.delete(rowKey());
+                          } else {
+                            resultRowRefs.set(rowKey(), el);
+                          }
+                        }}
+                        selected={highlighted()}
+                        onPress={() => void openFile(file().path)}
+                        onMouseEnter={() => {
+                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
+                        }}
+                        onFocusIn={() => {
+                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
+                        }}
+                        accessibilityLabel={`Open ignored file ${file().path}, ${formatByteLength(
+                          file().byteLength,
+                        )}`}
+                        testID={`files-ignored-result-${file().path}`}
+                        class="flex-row items-center gap-2 rounded-md px-2 py-1 transition active:opacity-80"
+                        classList={{
+                          "bg-accent/80 ring-1 ring-inset ring-ring": highlighted(),
+                          "hover:bg-accent/60": !highlighted(),
+                        }}
+                      >
+                        <UiIcon
+                          name={fileIconName(file().path)}
+                          class="size-3.5 shrink-0 tint-muted-foreground"
+                        />
+                        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                          {file().path}
+                        </Text>
+                        <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/60">
+                          {formatByteLength(file().byteLength)}
+                        </Text>
+                      </Button>
+                    );
+                  }}
+                </Each>
+              )}
+            </If>
+
+            <If when={searchTruncatedNote() !== null}>
+              <Text
+                testID="files-search-truncated"
+                class="px-2 pt-1 text-[11px] text-muted-foreground/70"
+              >
+                {searchTruncatedNote() ?? ""}
+              </Text>
             </If>
           </View>
         </If>
@@ -1072,7 +1744,7 @@ export function FilesTab(props: FilesTabProps) {
                 variant="primary"
                 label={saving() ? "Saving…" : "Save"}
                 busy={saving()}
-                disabled={saving() || openedFile()?.binary === true}
+                disabled={saving() || openedFile()?.binary === true || openedFile()?.truncated === true}
                 onPress={() => void save()}
                 testID="files-save"
               />
@@ -1193,20 +1865,34 @@ export function FilesTab(props: FilesTabProps) {
               </Text>
             </If>
 
+            <If when={openedFile()?.truncated === true && !openedFile()?.binary}>
+              <Text role="status" testID="files-preview-truncated" class="text-xs text-muted-foreground">
+                First 1 MiB only. This preview is read-only.
+              </Text>
+            </If>
             <If when={openedFile()?.binary !== true}>
               <Input
+                ref={(el) => {
+                  editorInputRef = el;
+                }}
+                readonly={openedFile()?.truncated === true}
                 value={editorValue()}
                 onChange={({ value }) => {
                   editorValue.set(value);
                   saveStatus.set(null);
                 }}
+                accessibilityLabel={
+                  revealLine() !== null
+                    ? `File editor: ${openedFile()?.path ?? ""}, line ${revealLine()}`
+                    : `File editor: ${openedFile()?.path ?? ""}`
+                }
                 multiline
                 submitBehavior="newline"
                 autoCapitalize="none"
                 autoCorrect={false}
                 testID="files-editor"
                 class="w-full rounded-md bg-muted/30 px-2.5 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:ring-2 focus:ring-ring"
-                style={{ minHeight: 170 }}
+                style={{ minHeight: 160, maxHeight: 240 }}
               />
             </If>
           </If>

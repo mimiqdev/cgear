@@ -677,6 +677,7 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     sha256: "abc123",
     sizeBytes: 2,
     binary: false,
+    truncated: false,
   };
   const writeResult: FileWriteResult = { path: "a.ts", sha256: "def456", conflict: false };
   const searchMatch: FileSearchMatch = { path: "a.ts", line: 1, preview: "hi" };
