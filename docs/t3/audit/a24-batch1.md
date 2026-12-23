@@ -1,5 +1,14 @@
 # A24 委派回执第 1 批：原子结果投递、重启恢复、去重与队列保护（`cgear-core`）
 
+## 2026-12-23 · P0 A24.2 通知来源与缩略导航
+
+上游 `739704f19f2800bba80974f4b0fb28f8ecee43d6`，参照 `packages/provider-core/src/server/notification.ts`、`apps/server/src/orchestration-v2/Orchestrator.ts` 和 `apps/web/src/components/chat/timelineMinimapItems.ts`。
+
+- 存储和模型仍保留完整输入。Rust 与 TS 在 `user_message` 上共享可选的 `notification`。服务端投递完成结果时写入 `delegated_task` 与 taskIds、parentRunId、status，提问或审批写入 `delegated_question` 与 taskId、requestId、requestKind。客户端发送命令不接受这项元数据。引导失败排队、排队转引导和交接保留来源。
+- 提问命令按父线程与请求标识去重，拒绝不记为投递成功。恢复时按线程、请求 ID 与待执行出箱行复位孤立认领。完整投递状态机及投递失败后的重新调度留给 A24.3。
+- `src/runtime/delegatedNotification.ts` 提供不携带原始正文的通知投影，要求代理作者、服务端来源、发送线程与结构化标记。A37 已接人工轮次判定。主时间线接入与合并仍待 A24.5，未在 UI 推断旧消息类型。引导失败时库中可同时存在引导记录与排队记录，显示层仍需处理重复。
+- `cargo check --offline --workspace --tests` 通过。A24.1 下列四组加 `--test phase2_resilience` 共 48 项通过。覆盖完成与失败、提问、排队重发和恢复时邮箱复位。通过 `nsh check`、`nsh test src/runtime/delegatedNotification.test.ts` 及 A37 的 `timelineMinimap.test.ts`、`timelineMinimap.test.tsx` 共 12 项。未打包、重启或实测真实 CLI 和浏览器。
+
 ## 2026-12-23 · P0 A24.1 发送者与 A46 分页
 
 对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6`。上游 `packages/provider-core/src/server/notification.ts` 将带来源的消息投影为通知，`apps/web/src/components/chat/timelineMinimapItems.ts` 依赖投影后的角色。保留实际交给模型的原文与来源，后续在读模型中区分通知，避免用文本前缀猜测。上游 `apps/server/src/orchestration-v2/QueuedRunOrder.ts` 按各通道队首的请求时间交错调度。`apps/web/src/components/chat/MessagesTimeline.logic.ts` 的唤醒合并要求归属匹配，不能越过新的用户轮次。

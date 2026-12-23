@@ -98,6 +98,7 @@ fn make_user_item(thread_id: &str, item_id: &str, text: &str) -> TurnItem {
         run_id: None,
         created_by: Actor::User,
         creation_source: CreationSource::Client,
+        notification: None,
         sender_thread_id: None,
         text: text.to_owned(),
         attachments: Vec::new(),

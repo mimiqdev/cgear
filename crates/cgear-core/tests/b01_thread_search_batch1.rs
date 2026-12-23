@@ -107,6 +107,7 @@ fn user_msg(
         run_id: None,
         created_by,
         creation_source,
+        notification: None,
         sender_thread_id: None,
         text: text.to_owned(),
         attachments: Vec::new(),

@@ -631,8 +631,11 @@ async fn item5_inline_delegated_completion_and_failure_summary_with_truncation()
         let parent_detail = orch2.get_thread_detail(&parent2).unwrap().unwrap();
         parent_detail.items.iter().any(|item| matches!(
             item,
-            TurnItem::UserMessage { text, .. }
-                if text.contains("Broken Job")
+            TurnItem::UserMessage {
+                notification: Some(cgear_contracts::DelegatedNotification::DelegatedTask {
+                    status: RunStatus::Failed, task_ids, ..
+                }), text, ..
+            } if task_ids == std::slice::from_ref(&fail_task.task_id) && text.contains("Broken Job")
                     && text.contains(fail_task.task_id.as_str())
                     && text.contains("[failed]")
                     && text.contains("boom: compile error in lib.rs")
@@ -733,9 +736,12 @@ async fn item6_notify_delegated_question_wakes_parent_with_request_details() {
             TurnItem::UserMessage {
                 created_by: Actor::Agent,
                 creation_source: CreationSource::Server,
+                notification: Some(cgear_contracts::DelegatedNotification::DelegatedQuestion {
+                    task_id, request_id, request_kind: RuntimeRequestKind::UserInput,
+                }),
                 text,
                 ..
-            } if text.contains("Schema Helper")
+            } if task_id == &task.task_id && request_id == &req_id && text.contains("Schema Helper")
                 && text.contains(req_id.as_str())
                 && text.contains("Should I delete the old file?")
                 && text.contains("Remove legacy.rs?")
@@ -818,6 +824,12 @@ async fn item7_restart_preserves_queued_user_runs_and_durable_outbox_effects() {
                 },
                 &now,
             )?;
+            tx.execute(
+                "INSERT INTO notification_mailbox
+                 (id, thread_id, source_kind, source_id, payload_json, status, created_at)
+                 VALUES ('question', ?1, 'delegated_question', 'req_durable', '{}', 'claimed', ?2)",
+                rusqlite::params![thread_id.as_str(), now.as_str()],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -860,6 +872,11 @@ async fn item7_restart_preserves_queued_user_runs_and_durable_outbox_effects() {
     assert_eq!(effect_status("eff_durable_pending"), "pending");
     assert_eq!(effect_status("eff_durable_running"), "pending");
     assert_eq!(effect_status("eff_durable_question"), "pending");
+    let db = orch.db().lock().unwrap();
+    let status: String = db.connection().query_row(
+        "SELECT status FROM notification_mailbox WHERE id = 'question'", [], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(status, "pending");
 }
 
 #[tokio::test]

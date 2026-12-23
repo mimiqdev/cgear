@@ -1834,18 +1834,22 @@ fn reconcile_interrupted_state(
                AND effect_type IN ('deliverDelegatedResult', 'notifyDelegatedQuestion', 'captureCheckpoint')",
             params![now.as_str()],
         )?;
-        // Reset orphaned in-flight delegated result claims so retried effects can deliver them.
+        // Reset orphaned in-flight delegated result and question claims so retried effects can deliver them.
         tx.execute(
             "UPDATE notification_mailbox
              SET status = 'pending'
              WHERE status = 'claimed'
-               AND source_kind = 'delegated_task'
+               AND source_kind IN ('delegated_task', 'delegated_question')
                AND EXISTS (
                    SELECT 1 FROM effect_outbox e
                    WHERE e.thread_id = notification_mailbox.thread_id
-                     AND e.effect_type = 'deliverDelegatedResult'
                      AND e.status IN ('pending', 'running')
-                     AND json_extract(e.payload_json, '$.taskId') = notification_mailbox.source_id
+                     AND ((notification_mailbox.source_kind = 'delegated_task'
+                           AND e.effect_type = 'deliverDelegatedResult'
+                           AND json_extract(e.payload_json, '$.taskId') = notification_mailbox.source_id)
+                       OR (notification_mailbox.source_kind = 'delegated_question'
+                           AND e.effect_type = 'notifyDelegatedQuestion'
+                           AND json_extract(e.payload_json, '$.requestId') = notification_mailbox.source_id))
                )",
             [],
         )?;
@@ -2208,7 +2212,7 @@ async fn execute_effect(
                     prior_runs,
                     custom_instructions,
                     extra_mcp_servers,
-                    ProjectionStore::run_input_sender(conn, thread_id, run_id)?,
+                    ProjectionStore::run_input_origin(conn, thread_id, run_id)?.0,
                 )
             };
 
@@ -2481,7 +2485,7 @@ async fn execute_effect(
                 ProjectionStore::get_turn_item_for_thread(db.connection(), thread_id, item_id)?
             };
             let Some(TurnItem::UserMessage {
-                run_id: Some(owner), text, sender_thread_id, created_by, creation_source, ..
+                run_id: Some(owner), text, sender_thread_id, created_by, creation_source, notification, ..
             }) = item else {
                 anyhow::bail!("steer input {item_id} missing on thread {thread_id}");
             };
@@ -2521,7 +2525,7 @@ async fn execute_effect(
                     "steer failed or unsupported; falling back to queued follow-up turn"
                 );
                 let receipt = orchestrator
-                    .dispatch(OrchestrationCommand::RunSendMessage {
+                    .dispatch_worker_message(OrchestrationCommand::RunSendMessage {
                         command_id: cgear_contracts::CommandId::new(format!("steer-fallback:{item_id}")),
                         thread_id: thread_id.clone(),
                         run_id: RunId::generate(),
@@ -2532,7 +2536,7 @@ async fn execute_effect(
                         model_selection: None,
                         queue_if_running: true,
                         attachments: Vec::new(),
-                    })
+                    }, notification)
                     .await?;
                 if receipt.status == CommandReceiptStatus::Rejected {
                     anyhow::bail!(
@@ -2744,9 +2748,16 @@ async fn execute_effect(
                     .as_ref()
                     .map(|t| t.child_thread_id.clone())
                     .or_else(|| Some(req.thread_id.clone()));
-                orchestrator
-                    .dispatch(OrchestrationCommand::RunSendMessage {
-                        command_id: cgear_contracts::CommandId::generate(),
+                let notification = Some(cgear_contracts::DelegatedNotification::DelegatedQuestion {
+                    task_id: task_id.clone(),
+                    request_id: request_id.clone(),
+                    request_kind: req.kind,
+                });
+                let receipt = orchestrator
+                    .dispatch_worker_message(OrchestrationCommand::RunSendMessage {
+                        command_id: cgear_contracts::CommandId::new(format!(
+                            "message:delegated-task-question:{parent_thread_id}:{request_id}"
+                        )),
                         thread_id: parent_thread_id.clone(),
                         run_id: RunId::generate(),
                         text: wake_text,
@@ -2756,8 +2767,10 @@ async fn execute_effect(
                         model_selection: None,
                         queue_if_running: true,
                         attachments: Vec::new(),
-                    })
+                    }, notification)
                     .await?;
+                anyhow::ensure!(receipt.status == CommandReceiptStatus::Accepted,
+                    "delegated question enqueue rejected for {request_id}");
             }
 
             let now = IsoDateTime::now();

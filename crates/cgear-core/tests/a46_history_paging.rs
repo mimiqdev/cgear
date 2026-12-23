@@ -150,6 +150,7 @@ fn user_msg(
     ts: &str,
 ) -> TurnItem {
     TurnItem::UserMessage {
+        notification: None,
         id: TurnItemId::new(id),
         thread_id: thread_id.clone(),
         run_id: run_id.map(RunId::new),

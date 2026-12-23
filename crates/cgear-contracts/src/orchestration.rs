@@ -316,6 +316,22 @@ pub struct RunRecord {
     pub queue_order: Option<i64>,
 }
 
+/// Server-authored facts for projecting a provider input as a timeline notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum DelegatedNotification {
+    DelegatedTask {
+        task_ids: Vec<DelegatedTaskId>,
+        parent_run_id: RunId,
+        status: RunStatus,
+    },
+    DelegatedQuestion {
+        task_id: DelegatedTaskId,
+        request_id: RequestId,
+        request_kind: RuntimeRequestKind,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnItem {
@@ -328,6 +344,8 @@ pub enum TurnItem {
         creation_source: CreationSource,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notification: Option<DelegatedNotification>,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<ChatAttachment>,

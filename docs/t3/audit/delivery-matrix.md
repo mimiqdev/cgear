@@ -28,7 +28,7 @@
 | [A52 服务商实例](review-runtime.md#L37) | 适配 | [部分已测](a52-batch1.md) | - | 实例配置、状态、能力隔离 |
 | [A50 会话切换](review-runtime.md#L35) | 适配 | [部分已测](a50-transition-batch1.md) | A52 | 原生句柄重建与选项转换决策 |
 | [A45 消息调度](review-runtime.md#L30) | 运行 | [部分已测](a45-batch1.md) | A50、A42 | 显式与跟随选择、转引导和重启队列 |
-| [A24 委派回执](review-runtime.md#L24) | 运行 | [部分已测](a24-batch1.md) | A42、A18 | 发送者归属、父轮切换、观察确认、合并与处置 |
+| [A24 委派回执](review-runtime.md#L24) | 运行 | [部分已测](a24-batch1.md) | A42、A18 | 发送者归属、结构化通知来源、父轮切换、观察确认、合并与处置 |
 | [A56 文档附件](review-runtime.md#L41) | 适配 | [部分已测](a56-batch1.md) | A52 | 上传文件、正文提取与适配器实际可读性 |
 | [A49 上下文压缩](review-runtime.md#L34) | 运行 | [部分已测](a49-batch1.md) | A46、A50 | 压缩摘要只消费一次 |
 | [A51 额度恢复](review-runtime.md#L36) | 运行 | [部分已测](a51-batch1.md) | A45 | 额度恢复只启动合格队列项 |
@@ -51,7 +51,7 @@
 | [A34 模型选项](review-ui.md#L46) | 对话 | [部分已测](a34-batch1.md) | A26、A50 | 模型选项按能力显示并持久化 |
 | [A35 问答](review-ui.md#L47) | 对话 | [部分已测](a35-batch1.md) | A42 | 结构化多问题、重复回复与恢复 |
 | [A36 审批](review-ui.md#L48) | 对话 | [Web 部分已测](a36-batch1.md) | A18、A42 | 审批拒绝、断线重试与单次执行 |
-| [A37 时间线缩略导航](review-ui.md#L49) | 对话 | [Web 部分已测](a37-batch1.md) | A46 | 长历史定位与滚动锚点 |
+| [A37 时间线缩略导航](review-ui.md#L49) | 对话 | [Web 部分已测](a37-batch1.md) | A46、A24 | 人工轮次、长历史定位与滚动锚点 |
 | [A38 Markdown 扩展](review-ui.md#L50) | 对话 | [Web 部分已测](a38-batch1.md) | A46 | 流式富文本与代码渲染 |
 | [A39 消息引用](review-ui.md#L51) | 对话 | [Web 部分已测](a39-batch1.md) | A27、A38 | 引用片段可追溯且可撤销 |
 | [A23 分叉合回](review-runtime.md#L23) | 运行 | [部分已测](a23-batch1.md) | A43 | 分叉点与指定区间合回 |

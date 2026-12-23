@@ -835,6 +835,10 @@ export interface RunRecord {
   queueOrder?: number;
 }
 
+export type DelegatedNotification =
+  | { kind: "delegated_task"; taskIds: DelegatedTaskId[]; parentRunId: RunId; status: RunStatus }
+  | { kind: "delegated_question"; taskId: DelegatedTaskId; requestId: RequestId; requestKind: RuntimeRequestKind };
+
 export type TurnItem =
   | {
       type: "user_message";
@@ -844,6 +848,7 @@ export type TurnItem =
       createdBy: Actor;
       creationSource: CreationSource;
       senderThreadId?: ThreadId;
+      notification?: DelegatedNotification;
       text: string;
       attachments?: ChatAttachment[];
       createdAt: IsoDateTime;

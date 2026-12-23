@@ -1244,6 +1244,7 @@ async fn failed_open_cancelled_queued_and_interrupted_open_do_not_swallow_merge_
                     run_id: Some(r_cancelled),
                     created_by: Actor::User,
                     creation_source: CreationSource::Client,
+                    notification: None,
                     sender_thread_id: None,
                     text: "never sent".to_owned(),
                     attachments: Vec::new(),

@@ -734,6 +734,7 @@ async fn validation_permissions_cross_thread_isolation_and_revocation() -> Resul
             run_id: None,
             created_by: Actor::User,
             creation_source: CreationSource::Client,
+            notification: None,
             sender_thread_id: None,
             text: "not a tool call".to_owned(),
             attachments: vec![],

@@ -1253,6 +1253,7 @@ async fn failed_open_and_cancelled_queued_run_do_not_swallow_compaction_summary(
                         run_id: Some(cancelled_run.clone()),
                         created_by: Actor::User,
                         creation_source: CreationSource::Client,
+                        notification: None,
                         sender_thread_id: None,
                         text: "cancelled msg".to_owned(),
                         attachments: Vec::new(),

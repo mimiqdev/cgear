@@ -1190,19 +1190,21 @@ impl ProjectionStore {
     }
 
     /// Only the opening input owns a run's sender. Later steers have their own sender.
-    pub(crate) fn run_input_sender(
+    pub(crate) fn run_input_origin(
         conn: &Connection,
         thread_id: &ThreadId,
         run_id: &RunId,
-    ) -> Result<Option<ThreadId>> {
-        let sender: Option<String> = conn.query_row(
-            "SELECT json_extract(payload_json, '$.senderThreadId') FROM turn_items
+    ) -> Result<(Option<ThreadId>, Option<cgear_contracts::DelegatedNotification>)> {
+        let row: Option<(Option<String>, Option<String>)> = conn.query_row(
+            "SELECT json_extract(payload_json, '$.senderThreadId'),
+                    json_extract(payload_json, '$.notification') FROM turn_items
              WHERE thread_id = ?1 AND run_id = ?2 AND item_type = 'user_message'
              ORDER BY ordinal LIMIT 1",
             params![thread_id.as_str(), run_id.as_str()],
-            |row| row.get(0),
-        ).optional()?.flatten();
-        Ok(sender.map(ThreadId::new))
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let (sender, notification) = row.unwrap_or_default();
+        Ok((sender.map(ThreadId::new), notification.as_deref().map(serde_json::from_str).transpose()?))
     }
 
     /// Reads a single turn item scoped to `thread_id` so callers cannot fetch items

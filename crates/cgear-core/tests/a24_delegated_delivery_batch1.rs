@@ -1141,6 +1141,18 @@ async fn provider_receives_correct_sender_for_child_steer_and_fallback() {
             assert_eq!(starts[2].thread_id, parent);
             assert_eq!(starts[2].message, steer);
         }
+        let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        let notifications: Vec<_> = detail.items.iter().filter_map(|item| match item {
+            TurnItem::UserMessage { notification: Some(n), .. } => Some(serde_json::to_value(n).unwrap()),
+            _ => None,
+        }).collect();
+        assert_eq!(notifications.len(), if fail_steer { 2 } else { 1 });
+        for n in notifications {
+            assert_eq!(n, serde_json::json!({
+                "kind": "delegated_task", "taskIds": [task.task_id],
+                "parentRunId": run, "status": "completed"
+            }));
+        }
         assert_eq!(adapter.steers.lock().unwrap().len(), 1);
         worker.shutdown().await;
     }

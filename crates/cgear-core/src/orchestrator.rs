@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ApprovalDecision, CheckpointRecord, CheckpointStatus, CommandId,
-    CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
+    CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedNotification, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectShell,
@@ -370,7 +370,7 @@ impl Orchestrator {
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
     ) -> Result<CommandReceipt> {
-        self.dispatch_internal(command, caller_max_mode, caller_link_origin, None).await
+        self.dispatch_internal(command, caller_max_mode, caller_link_origin, None, None).await
     }
 
     pub(crate) async fn resume_after_usage_limit(
@@ -390,7 +390,15 @@ impl Orchestrator {
             queue_if_running: false,
             attachments: Vec::new(),
         };
-        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id)).await
+        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id), None).await
+    }
+
+    pub(crate) async fn dispatch_worker_message(
+        &self,
+        command: OrchestrationCommand,
+        notification: Option<DelegatedNotification>,
+    ) -> Result<CommandReceipt> {
+        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, None, notification).await
     }
 
     async fn dispatch_internal(
@@ -399,6 +407,7 @@ impl Orchestrator {
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
         usage_limit_run: Option<&RunId>,
+        notification: Option<DelegatedNotification>,
     ) -> Result<CommandReceipt> {
         match &mut command {
             OrchestrationCommand::RunSendMessage { attachments, .. } if !attachments.is_empty() => {
@@ -542,6 +551,7 @@ impl Orchestrator {
                     caller_link_origin.as_ref(),
                     prepared_workspace,
                     &mut lifecycle_cleanup,
+                    notification,
                 )
             },
         )?;
@@ -1796,6 +1806,7 @@ impl Orchestrator {
                 run_id: Some(run_id.clone()),
                 created_by: Actor::Agent,
                 creation_source: CreationSource::Server,
+                notification: None,
                 sender_thread_id: None,
                 text: text.clone(),
                 attachments: Vec::new(),
@@ -1923,7 +1934,7 @@ impl Orchestrator {
         let outcome = self
             .sink
             .commit_command_with(&command_id, |tx| {
-                build_command(tx, cmd, max_mode, None, None, &mut _lifecycle_cleanup)
+                build_command(tx, cmd, max_mode, None, None, &mut _lifecycle_cleanup, None)
             })?;
 
         let db = self.db.lock().expect("database mutex poisoned");
@@ -2141,6 +2152,11 @@ impl Orchestrator {
             }
 
             let text = format_delegated_completion_wake(&task);
+            let notification = Some(DelegatedNotification::DelegatedTask {
+                task_ids: vec![task.task_id.clone()],
+                parent_run_id: task.parent_run_id.clone(),
+                status: task.status,
+            });
             let child_thread_id = task.child_thread_id.clone();
             let has_active = parent_thread.active_run_id.is_some()
                 && matches!(
@@ -2169,6 +2185,7 @@ impl Orchestrator {
                     run_id: Some(active_run_id.clone()),
                     created_by: Actor::Agent,
                     creation_source: CreationSource::Server,
+                    notification,
                     sender_thread_id: Some(child_thread_id),
                     text: text.clone(),
                     attachments: Vec::new(),
@@ -2237,6 +2254,7 @@ impl Orchestrator {
                     run_id: Some(wake_run_id.clone()),
                     created_by: Actor::Agent,
                     creation_source: CreationSource::Server,
+                    notification,
                     sender_thread_id: Some(child_thread_id),
                     text: text.clone(),
                     attachments: Vec::new(),
@@ -2997,6 +3015,7 @@ impl Orchestrator {
                                     run_id: Some(new_run_id.clone()),
                                     created_by: Actor::Agent,
                                     creation_source: CreationSource::Server,
+                                    notification: None,
                                     sender_thread_id: None,
                                     text: continuation_text.clone(),
                                     attachments: Vec::new(),
@@ -4531,6 +4550,7 @@ fn build_command(
     caller_link_origin: Option<&LinkOrigin>,
     prepared_workspace: Option<WorkspaceBinding>,
     lifecycle_cleanup: &mut Option<ThreadLifecycleCleanup>,
+    notification: Option<DelegatedNotification>,
 ) -> Result<CommandDecision> {
     let now = IsoDateTime::now();
     let command_type = command.command_type().to_owned();
@@ -4816,6 +4836,7 @@ fn build_command(
                     run_id: Some(run_id.clone()),
                     created_by,
                     creation_source,
+                    notification: None,
                     sender_thread_id: None,
                     text: text.clone(),
                     attachments: Vec::new(),
@@ -6013,6 +6034,7 @@ fn build_command(
                 run_id: Some(run_id.clone()),
                 created_by,
                 creation_source,
+                notification,
                 sender_thread_id,
                 text: text.clone(),
                 attachments,
@@ -6140,6 +6162,7 @@ fn build_command(
                 run_id: Some(target_run_id.clone()),
                 created_by,
                 creation_source,
+                notification: None,
                 sender_thread_id: None,
                 text: text.clone(),
                 attachments: Vec::new(),
@@ -6646,7 +6669,7 @@ fn build_command(
                     error: format!("no user message item found for queued run {run_id}"),
                 });
             };
-            let sender_thread_id = ProjectionStore::run_input_sender(tx, &thread_id, &run_id)?;
+            let (sender_thread_id, notification) = ProjectionStore::run_input_origin(tx, &thread_id, &run_id)?;
             if queued_run.provider_instance_id != queued_run.model_selection.instance_id {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -6751,6 +6774,7 @@ fn build_command(
                     run_id: Some(target_run_id.clone()),
                     created_by,
                     creation_source,
+                    notification,
                     sender_thread_id,
                     text: prompt_text.clone(),
                     attachments,
@@ -7433,6 +7457,7 @@ fn build_command(
                 run_id: Some(child_run_id.clone()),
                 created_by: Actor::Agent,
                 creation_source: CreationSource::Mcp,
+                notification: None,
                 sender_thread_id: Some(parent_thread_id.clone()),
                 text: task.clone(),
                 attachments: Vec::new(),
@@ -8461,6 +8486,7 @@ fn bound_portable_items(items: &[TurnItem], max_bytes: usize) -> Vec<TurnItem> {
                 created_by,
                 creation_source,
                 sender_thread_id,
+                notification,
                 text,
                 created_at,
                 ..
@@ -8470,6 +8496,7 @@ fn bound_portable_items(items: &[TurnItem], max_bytes: usize) -> Vec<TurnItem> {
                 run_id: None,
                 created_by: *created_by,
                 creation_source: *creation_source,
+                notification: notification.clone(),
                 sender_thread_id: sender_thread_id.clone(),
                 text: text.clone(),
                 attachments: Vec::new(),

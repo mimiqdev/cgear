@@ -80,6 +80,7 @@ fn search_threads_matches_messages_and_titles_dedupes_filters_and_truncates() {
                 run_id: None,
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
+                notification: None,
                 sender_thread_id: None,
                 text: "First mention of QuantumWidget in user prompt".to_owned(),
                 attachments: Vec::new(),

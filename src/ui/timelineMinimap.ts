@@ -1,3 +1,4 @@
+import { humanTurnStarts } from "../runtime/delegatedNotification";
 import type { TurnItem, TurnItemId } from "../contracts";
 
 export const TIMELINE_MINIMAP_MIN_ITEMS = 2;
@@ -94,34 +95,24 @@ function summarizeUserItemText(item: Extract<TurnItem, { type: "user_message" }>
   return "";
 }
 
-function resolveFinalAssistantTextForTurn(
-  items: readonly TurnItem[],
-  userItemIndex: number,
-): string | null {
-  let finalAssistantText: string | null = null;
-  for (let index = userItemIndex + 1; index < items.length; index += 1) {
-    const item = items[index];
-    if (item === undefined) continue;
-    if (item.type === "user_message") break;
-    if (item.type === "assistant_message" && /\S/.test(item.text)) {
-      finalAssistantText = item.text;
-    }
-  }
-  return finalAssistantText;
-}
-
 export function deriveTimelineMinimapItems(
   items: readonly TurnItem[],
 ): TimelineMinimapItem[] {
   const turns: TimelineMinimapItem[] = [];
+  const starts = humanTurnStarts(items);
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
-    if (item === undefined || item.type !== "user_message") continue;
+    if (item === undefined) continue;
+    const last = turns[turns.length - 1];
+    if (last && item.type === "assistant_message" && /\S/.test(item.text)) {
+      turns[turns.length - 1] = { ...last, assistantText: item.text };
+    }
+    if (item.type !== "user_message" || !starts.has(item.id)) continue;
     turns.push({
       id: item.id,
       itemIndex: index,
       userText: summarizeUserItemText(item),
-      assistantText: resolveFinalAssistantTextForTurn(items, index),
+      assistantText: null,
     });
   }
   return turns;

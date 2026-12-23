@@ -1092,6 +1092,7 @@ async fn thread_handoff_state_machine_and_handback() {
         run_id: None,
         created_by: Actor::User,
         creation_source: CreationSource::Client,
+        notification: None,
         sender_thread_id: None,
         text: "follow-up on target".to_owned(),
         created_at: IsoDateTime::now(),
