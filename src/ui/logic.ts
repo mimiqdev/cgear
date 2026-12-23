@@ -220,8 +220,10 @@ export function modelsForInstance(
   instanceId: ProviderInstanceId,
 ): ProviderModelInfo[] {
   if (store === null) return [];
-  const fromMap = store.modelsByProvider()[instanceId];
-  if (fromMap !== undefined && fromMap.length > 0) return fromMap;
+  const modelsMap = store.modelsByProvider();
+  if (Object.prototype.hasOwnProperty.call(modelsMap, instanceId)) {
+    return modelsMap[instanceId] ?? [];
+  }
   const provider = store.providers().find((entry) => entry.instanceId === instanceId);
   return provider?.models ?? [];
 }
@@ -231,14 +233,7 @@ export function findModelInfo(
   instanceId: ProviderInstanceId,
   model: string,
 ): ProviderModelInfo | null {
-  const direct = modelsForInstance(store, instanceId).find((entry) => entry.id === model);
-  if (direct !== undefined) return direct;
-  if (store === null) return null;
-  for (const provider of store.providers()) {
-    const found = (provider.models ?? []).find((entry) => entry.id === model);
-    if (found !== undefined) return found;
-  }
-  return null;
+  return modelsForInstance(store, instanceId).find((entry) => entry.id === model) ?? null;
 }
 
 export function findModelInfoForSelection(
@@ -257,10 +252,7 @@ export function resolvePiModelSelection(store: EnvironmentStore | null): ModelSe
     providers.find((entry) => entry.enabled) ??
     providers[0];
   const instanceId = provider?.instanceId ?? "pi";
-  const models =
-    provider !== undefined && (provider.models?.length ?? 0) > 0
-      ? (provider.models ?? [])
-      : modelsForInstance(store, instanceId);
+  const models = modelsForInstance(store, instanceId);
   const preferred =
     models.find((entry) => entry.isDefault === true) ??
     models.find((entry) => entry.id === "default") ??
@@ -294,10 +286,7 @@ export function modelSelectItems(
   const showGroup = providers.length > 1;
 
   for (const provider of providers) {
-    const models =
-      (provider.models?.length ?? 0) > 0
-        ? (provider.models ?? [])
-        : modelsForInstance(store, provider.instanceId);
+    const models = modelsForInstance(store, provider.instanceId);
     for (const model of models) {
       const value = encodeModelValue(provider.instanceId, model.id);
       if (seen.has(value)) continue;

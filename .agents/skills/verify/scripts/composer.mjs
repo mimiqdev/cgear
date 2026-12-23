@@ -44,6 +44,23 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     const send = page.getByLabel("Send message", { exact: true });
     const draft = "audit unsent draft";
     await input.fill(draft);
+    const catalogUrl = baseUrl + "/api/providers";
+    const loaded = page.waitForResponse(r => r.url() === catalogUrl && r.ok());
+    await page.getByTestId("model-picker-trigger").click();
+    await loaded;
+    await page.route(catalogUrl, route => route.fulfill({
+      status: 503, json: { code: "unavailable", message: "Catalog offline", retryable: true },
+    }), { times: 1 });
+    await page.getByTestId("model-picker-refresh").click();
+    await page.getByTestId("model-picker-error").waitFor();
+    const catalogRetry = page.waitForResponse(r => r.url() === catalogUrl && r.ok());
+    await page.getByTestId("model-picker-retry").click();
+    await catalogRetry;
+    await page.getByTestId("model-picker-error").waitFor({ state: "hidden" });
+    await page.getByTestId("model-picker-loading").waitFor({ state: "hidden" });
+    await page.screenshot({ path: path.join(evidenceDir, "model-picker-recovered.png") });
+    await page.getByTestId("model-picker-close").click();
+    record("model-picker-retry", await input.inputValue() === draft, "503, retry and draft preservation");
     async function shortcutChangesDraftTo(expected) {
       await input.press("ControlOrMeta+s");
       try {

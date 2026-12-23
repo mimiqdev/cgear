@@ -15,7 +15,7 @@ import path from "node:path";
 
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../..");
 const serverBin = path.join(repoRoot, "target/release/cgear");
-const webDir = path.join(repoRoot, ".nsh/out/web/c-gear");
+const webDir = process.env.CGEAR_VERIFY_WEB_DIR ?? path.join(repoRoot, ".nsh/out/web/c-gear");
 const doctorScript = path.join(repoRoot, ".agents/skills/verify/scripts/doctor.mjs");
 
 if (!fs.existsSync(serverBin)) {

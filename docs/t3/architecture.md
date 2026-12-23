@@ -1,5 +1,7 @@
 # T3 Code 移植设计审查
 
+2026-12-23 [模型目录](audit/a26-batch1.md)按环境和实例隔离。全量刷新和单实例更新按请求顺序合并，重连复用同一路径。空模型列表清除对应缓存，输入框不借用其他实例的同名模型参数。
+
 2026-12-22 · [上游 64c0efd6](https://github.com/pingdotgg/t3code/tree/64c0efd6cbbda6866586c0c70b358f1208014f77) · [模块及接口索引](inventory.md) · [功能差距和验收](coverage.md) · [Agent 编排与 MCP](orchestration.md)
 
 2026-12-23 [恢复与投递](orchestration.md)按普通运行、显式 Goal 和委派分别处理。恢复原生会话还要求目标适配器声明支持重启续接。

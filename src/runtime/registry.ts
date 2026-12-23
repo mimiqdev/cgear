@@ -48,6 +48,7 @@ import type {
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
+  ProviderModelOption,
   PullRequestCreateRequest,
   PullRequestInfo,
   RequestId,
@@ -302,7 +303,80 @@ export interface RemoteRuntimeRequestResponse {
   readonly commandId?: CommandId;
 }
 
+export type ModelCatalogPhase = "idle" | "loading" | "ready" | "error";
+
+export interface ModelCatalogStatus {
+  readonly phase: ModelCatalogPhase;
+  readonly refreshing: boolean;
+  readonly error: string | null;
+  readonly updatedAt: string | null;
+}
+
+const IDLE_MODEL_CATALOG_STATUS: ModelCatalogStatus = {
+  phase: "idle",
+  refreshing: false,
+  error: null,
+  updatedAt: null,
+};
+
 const MAX_NAVIGATION_HISTORY = 50;
+
+function errorMessageOf(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message !== "" ? error.message : error.name;
+  }
+  if (typeof error === "string") return error;
+  return String(error);
+}
+
+function modelCatalogEnvKey(environmentId: EnvironmentId): string {
+  return `env:${environmentId.length}:${environmentId}`;
+}
+
+function modelCatalogKey(environmentId: EnvironmentId, instanceId: string): string {
+  return `inst:${environmentId.length}:${environmentId}${instanceId}`;
+}
+
+function modelCatalogKeyPrefix(environmentId: EnvironmentId): string {
+  return `inst:${environmentId.length}:${environmentId}`;
+}
+
+function cloneProviderModelOption(option: ProviderModelOption): ProviderModelOption {
+  const cloned: ProviderModelOption = {
+    id: option.id,
+    values: [...option.values],
+  };
+  if (option.default !== undefined) cloned.default = option.default;
+  return cloned;
+}
+
+function cloneProviderModelInfo(model: ProviderModelInfo): ProviderModelInfo {
+  const cloned: ProviderModelInfo = { id: model.id };
+  if (model.label !== undefined) cloned.label = model.label;
+  if (model.description !== undefined) cloned.description = model.description;
+  if (model.options !== undefined) cloned.options = model.options.map(cloneProviderModelOption);
+  if (model.contextWindow !== undefined) cloned.contextWindow = model.contextWindow;
+  if (model.isDefault !== undefined) cloned.isDefault = model.isDefault;
+  return cloned;
+}
+
+function cloneProviderDescriptor(
+  descriptor: ProviderInstanceDescriptor,
+): ProviderInstanceDescriptor {
+  return {
+    ...descriptor,
+    status: { ...descriptor.status },
+    capabilities: {
+      ...descriptor.capabilities,
+      sessions: { ...descriptor.capabilities.sessions },
+      turns: { ...descriptor.capabilities.turns },
+      streaming: { ...descriptor.capabilities.streaming },
+      tools: { ...descriptor.capabilities.tools },
+      approvals: { ...descriptor.capabilities.approvals },
+    },
+    models: (descriptor.models ?? []).map(cloneProviderModelInfo),
+  };
+}
 
 function sameNavigationEntry(a: NavigationEntry, b: NavigationEntry): boolean {
   return (
@@ -351,6 +425,9 @@ export class ClientRegistry {
   readonly storesByEnvironment: Signal<Record<EnvironmentId, EnvironmentStore>> = signal<
     Record<EnvironmentId, EnvironmentStore>
   >({});
+  readonly modelCatalogStatuses: Signal<Record<string, ModelCatalogStatus>> = signal<
+    Record<string, ModelCatalogStatus>
+  >({});
   readonly canGoBack: Accessor<boolean>;
   readonly canGoForward: Accessor<boolean>;
   readonly draftRevision: Signal<number> = signal<number>(0);
@@ -360,6 +437,14 @@ export class ClientRegistry {
   private readonly environmentLocks = new Map<EnvironmentId, Promise<unknown>>();
   private pairAttemptSeq = 0;
   private readonly lastEnvironmentMutationSeq = new Map<EnvironmentId, number>();
+  private readonly environmentStateEpoch = new Map<EnvironmentId, number>();
+  private catalogRequestSeq = 0;
+  private readonly latestProvidersRefreshSeq = new Map<EnvironmentId, number>();
+  private readonly latestProvidersAppliedSeq = new Map<EnvironmentId, number>();
+  private readonly latestInstanceRequestSeq = new Map<string, number>();
+  private readonly latestInstanceAppliedSeq = new Map<string, number>();
+  private readonly recentModelsWriteSeq = new Map<EnvironmentId, number>();
+  private readonly projectModelWriteSeq = new Map<string, number>();
   private readonly navHistory = signal<NavigationEntry[]>([]);
   private readonly navIndex = signal<number>(-1);
   private isTraversingHistory = false;
@@ -528,6 +613,9 @@ export class ClientRegistry {
       target: targetOf(saved),
       token: saved.token,
       store,
+      refreshCatalog: async isCurrent => {
+        await this.refreshProviders(saved.environmentId, isCurrent);
+      },
       ...(this.wsPath !== undefined ? { wsPath: this.wsPath } : {}),
       ...(initialSubscriptions !== undefined ? { initialSubscriptions } : {}),
     });
@@ -649,13 +737,14 @@ export class ClientRegistry {
         // Stop the old supervisor before mutating descriptor/providers so it cannot overwrite new state.
         await existing.supervisor.stop({ preserveStoreState: true });
         store.lastError.set(null);
+        this.resetEnvironmentCatalogState(saved.environmentId, false);
       }
 
-      const environmentProviders = response.environment.providers ?? [];
+      const environmentProviders = (response.environment.providers ?? []).map(
+        cloneProviderDescriptor,
+      );
       store.setDescriptor(response.environment);
-      if (environmentProviders.length > 0) {
-        store.setProviders(environmentProviders);
-      }
+      store.setProviders(environmentProviders);
 
       if (loadedPreferences !== undefined) {
         this.recentModelsByEnv.update((current) => ({
@@ -724,6 +813,7 @@ export class ClientRegistry {
       }
 
       await removeEnvironmentWithCredential(environmentId, this.credentialStore);
+      this.resetEnvironmentCatalogState(environmentId, true);
       this.missingCredentialEnvironmentIds.update((ids) =>
         ids.includes(environmentId) ? ids.filter((id) => id !== environmentId) : ids,
       );
@@ -800,6 +890,7 @@ export class ClientRegistry {
       const profiles = await loadEnvironmentProfiles();
       const hasProfile = profiles.some((entry) => entry.environmentId === environmentId);
       await credentialStore.remove(environmentId);
+      this.resetEnvironmentCatalogState(environmentId, true);
       this.environments.update((environments) =>
         environments.filter((entry) => entry.environmentId !== environmentId),
       );
@@ -1030,16 +1121,223 @@ export class ClientRegistry {
     return connection.supervisor.dispatchCommand(fullCommand);
   }
 
-  async refreshProviders(environmentId: EnvironmentId): Promise<ProviderInstanceDescriptor[]> {
-    const connection = this.requireConnection(environmentId);
-    const providers = await fetchProviders(
-      buildHttpBaseUrl(targetOf(connection.saved)),
-      connection.saved.token,
-    );
-    if (this.connections.get(environmentId) === connection) {
-      connection.store.setProviders(providers);
+  getModelCatalogStatus(
+    environmentId: EnvironmentId,
+    instanceId?: ProviderInstanceId,
+  ): ModelCatalogStatus {
+    const key =
+      instanceId === undefined
+        ? modelCatalogEnvKey(environmentId)
+        : modelCatalogKey(environmentId, instanceId);
+    return this.modelCatalogStatuses()[key] ?? IDLE_MODEL_CATALOG_STATUS;
+  }
+
+  getProviderModels(
+    environmentId: EnvironmentId,
+    instanceId: ProviderInstanceId,
+  ): ProviderModelInfo[] {
+    const connection = this.connections.get(environmentId);
+    if (connection === undefined) return [];
+    const modelsMap = connection.store.modelsByProvider();
+    if (Object.prototype.hasOwnProperty.call(modelsMap, instanceId)) {
+      return modelsMap[instanceId] ?? [];
     }
-    return providers;
+    const provider = connection.store
+      .providers()
+      .find((entry) => entry.instanceId === instanceId);
+    return provider?.models ?? [];
+  }
+
+  async refreshModelCatalog(
+    environmentId: EnvironmentId,
+    instanceId?: ProviderInstanceId,
+  ): Promise<ProviderInstanceDescriptor | ProviderInstanceDescriptor[]> {
+    if (instanceId !== undefined) {
+      return this.refreshProvider(environmentId, instanceId);
+    }
+    return this.refreshProviders(environmentId);
+  }
+
+  private setModelCatalogStatus(key: string, status: ModelCatalogStatus): void {
+    this.modelCatalogStatuses.update((current) => ({
+      ...current,
+      [key]: status,
+    }));
+  }
+
+  private resetEnvironmentCatalogState(
+    environmentId: EnvironmentId,
+    clearUsageSeq: boolean,
+  ): void {
+    const nextEpoch = (this.environmentStateEpoch.get(environmentId) ?? 0) + 1;
+    this.environmentStateEpoch.set(environmentId, nextEpoch);
+    this.latestProvidersRefreshSeq.delete(environmentId);
+    this.latestProvidersAppliedSeq.delete(environmentId);
+
+    const envKey = modelCatalogEnvKey(environmentId);
+    const prefix = modelCatalogKeyPrefix(environmentId);
+    for (const key of [...this.latestInstanceRequestSeq.keys()]) {
+      if (key.startsWith(prefix)) this.latestInstanceRequestSeq.delete(key);
+    }
+    for (const key of [...this.latestInstanceAppliedSeq.keys()]) {
+      if (key.startsWith(prefix)) this.latestInstanceAppliedSeq.delete(key);
+    }
+    if (clearUsageSeq) {
+      this.recentModelsWriteSeq.delete(environmentId);
+      for (const key of [...this.projectModelWriteSeq.keys()]) {
+        if (key.startsWith(prefix)) this.projectModelWriteSeq.delete(key);
+      }
+    }
+    this.modelCatalogStatuses.update((current) => {
+      let changed = false;
+      const next: Record<string, ModelCatalogStatus> = {};
+      for (const [key, value] of Object.entries(current)) {
+        if (key === envKey || key.startsWith(prefix)) {
+          changed = true;
+          continue;
+        }
+        next[key] = value;
+      }
+      return changed ? next : current;
+    });
+  }
+
+  async refreshProviders(
+    environmentId: EnvironmentId,
+    isCurrent: () => boolean = () => true,
+  ): Promise<ProviderInstanceDescriptor[]> {
+    const connection = this.requireConnection(environmentId);
+    const epoch = this.environmentStateEpoch.get(environmentId) ?? 0;
+    const envKey = modelCatalogEnvKey(environmentId);
+    const requestSeq = ++this.catalogRequestSeq;
+    this.latestProvidersRefreshSeq.set(environmentId, requestSeq);
+
+    const previousStatus = this.modelCatalogStatuses()[envKey] ?? IDLE_MODEL_CATALOG_STATUS;
+    const hasExisting =
+      previousStatus.updatedAt !== null || connection.store.providers().length > 0;
+    this.setModelCatalogStatus(envKey, {
+      phase: "loading",
+      refreshing: hasExisting,
+      error: null,
+      updatedAt: previousStatus.updatedAt,
+    });
+
+    const cancelled = () => {
+      if (isCurrent()) return false;
+      if (this.latestProvidersRefreshSeq.get(environmentId) === requestSeq) {
+        this.setModelCatalogStatus(envKey, {
+          ...previousStatus,
+          phase: previousStatus.updatedAt === null ? "idle" : "ready",
+          refreshing: false,
+        });
+      }
+      return true;
+    };
+    let rawProviders: ProviderInstanceDescriptor[];
+    try {
+      rawProviders = await fetchProviders(
+        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.saved.token,
+      );
+    } catch (error) {
+      if (cancelled()) return [];
+      if (
+        this.connections.get(environmentId) === connection &&
+        (this.environmentStateEpoch.get(environmentId) ?? 0) === epoch &&
+        this.latestProvidersRefreshSeq.get(environmentId) === requestSeq
+      ) {
+        const latestStatus = this.modelCatalogStatuses()[envKey] ?? previousStatus;
+        this.setModelCatalogStatus(envKey, {
+          phase: "error",
+          refreshing: false,
+          error: errorMessageOf(error),
+          updatedAt: latestStatus.updatedAt,
+        });
+      }
+      throw error;
+    }
+
+    if (cancelled()) return [];
+    const providers = rawProviders.map(cloneProviderDescriptor);
+    if (
+      this.connections.get(environmentId) !== connection ||
+      (this.environmentStateEpoch.get(environmentId) ?? 0) !== epoch ||
+      this.latestProvidersRefreshSeq.get(environmentId) !== requestSeq ||
+      requestSeq < (this.latestProvidersAppliedSeq.get(environmentId) ?? 0)
+    ) {
+      return providers;
+    }
+
+    this.latestProvidersAppliedSeq.set(environmentId, requestSeq);
+    const existingProviders = connection.store.providers();
+    const existingById = new Map<ProviderInstanceId, ProviderInstanceDescriptor>();
+    for (const entry of existingProviders) {
+      existingById.set(entry.instanceId, entry);
+    }
+
+    const merged: ProviderInstanceDescriptor[] = [];
+    const seenIds = new Set<ProviderInstanceId>();
+    const modelUpdates: ProviderInstanceId[] = [];
+    const now = new Date().toISOString();
+
+    for (const incoming of providers) {
+      if (seenIds.has(incoming.instanceId)) continue;
+      seenIds.add(incoming.instanceId);
+      const instanceKey = modelCatalogKey(environmentId, incoming.instanceId);
+      const instanceApplied = this.latestInstanceAppliedSeq.get(instanceKey) ?? 0;
+      const existing = existingById.get(incoming.instanceId);
+      if (instanceApplied > requestSeq && existing !== undefined) {
+        // Keep the newer per-instance descriptor and models intact.
+        merged.push(existing);
+      } else {
+        merged.push(incoming);
+        modelUpdates.push(incoming.instanceId);
+      }
+    }
+
+    for (const existing of existingProviders) {
+      if (seenIds.has(existing.instanceId)) continue;
+      const instanceKey = modelCatalogKey(environmentId, existing.instanceId);
+      const instanceApplied = this.latestInstanceAppliedSeq.get(instanceKey) ?? 0;
+      if (instanceApplied > requestSeq) {
+        merged.push(existing);
+      } else {
+        modelUpdates.push(existing.instanceId);
+      }
+    }
+
+    batch(() => {
+      connection.store.setProviders(merged);
+      for (const instanceId of modelUpdates) {
+        const instanceKey = modelCatalogKey(environmentId, instanceId);
+        if ((this.latestInstanceRequestSeq.get(instanceKey) ?? 0) <= requestSeq) {
+          this.latestInstanceAppliedSeq.set(instanceKey, requestSeq);
+          if (seenIds.has(instanceId)) {
+            this.setModelCatalogStatus(instanceKey, {
+              phase: "ready",
+              refreshing: false,
+              error: null,
+              updatedAt: now,
+            });
+          } else {
+            this.modelCatalogStatuses.update((current) => {
+              if (!(instanceKey in current)) return current;
+              const next = { ...current };
+              delete next[instanceKey];
+              return next;
+            });
+          }
+        }
+      }
+      this.setModelCatalogStatus(envKey, {
+        phase: "ready",
+        refreshing: false,
+        error: null,
+        updatedAt: now,
+      });
+    });
+
+    return providers.map(cloneProviderDescriptor);
   }
 
   async loadModels(
@@ -1047,15 +1345,78 @@ export class ClientRegistry {
     providerInstanceId: ProviderInstanceId,
   ): Promise<ProviderModelInfo[]> {
     const connection = this.requireConnection(environmentId);
-    const models = await fetchModels(
-      buildHttpBaseUrl(targetOf(connection.saved)),
-      connection.saved.token,
-      providerInstanceId,
-    );
-    if (this.connections.get(environmentId) === connection) {
-      connection.store.setModels(providerInstanceId, models);
+    const epoch = this.environmentStateEpoch.get(environmentId) ?? 0;
+    const instanceKey = modelCatalogKey(environmentId, providerInstanceId);
+    const requestSeq = ++this.catalogRequestSeq;
+    this.latestInstanceRequestSeq.set(instanceKey, requestSeq);
+
+    const previousStatus =
+      this.modelCatalogStatuses()[instanceKey] ?? IDLE_MODEL_CATALOG_STATUS;
+    const hasExisting =
+      previousStatus.updatedAt !== null ||
+      this.getProviderModels(environmentId, providerInstanceId).length > 0;
+    this.setModelCatalogStatus(instanceKey, {
+      phase: "loading",
+      refreshing: hasExisting,
+      error: null,
+      updatedAt: previousStatus.updatedAt,
+    });
+
+    let rawModels: ProviderModelInfo[];
+    try {
+      rawModels = await fetchModels(
+        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.saved.token,
+        providerInstanceId,
+      );
+    } catch (error) {
+      if (
+        this.connections.get(environmentId) === connection &&
+        (this.environmentStateEpoch.get(environmentId) ?? 0) === epoch &&
+        this.latestInstanceRequestSeq.get(instanceKey) === requestSeq &&
+        requestSeq >= (this.latestProvidersAppliedSeq.get(environmentId) ?? 0)
+      ) {
+        const latestStatus = this.modelCatalogStatuses()[instanceKey] ?? previousStatus;
+        this.setModelCatalogStatus(instanceKey, {
+          phase: "error",
+          refreshing: false,
+          error: errorMessageOf(error),
+          updatedAt: latestStatus.updatedAt,
+        });
+      }
+      throw error;
     }
-    return models;
+
+    const models = rawModels.map(cloneProviderModelInfo);
+    if (
+      this.connections.get(environmentId) !== connection ||
+      (this.environmentStateEpoch.get(environmentId) ?? 0) !== epoch ||
+      this.latestInstanceRequestSeq.get(instanceKey) !== requestSeq ||
+      requestSeq < (this.latestProvidersAppliedSeq.get(environmentId) ?? 0)
+    ) {
+      return models;
+    }
+
+    this.latestInstanceAppliedSeq.set(instanceKey, requestSeq);
+    const now = new Date().toISOString();
+    const existingProvider = connection.store
+      .providers()
+      .find((entry) => entry.instanceId === providerInstanceId);
+    batch(() => {
+      if (existingProvider !== undefined) {
+        connection.store.upsertProvider({ ...existingProvider, models });
+      } else {
+        connection.store.setModels(providerInstanceId, models);
+      }
+      this.setModelCatalogStatus(instanceKey, {
+        phase: "ready",
+        refreshing: false,
+        error: null,
+        updatedAt: now,
+      });
+    });
+
+    return models.map(cloneProviderModelInfo);
   }
 
   retryEnvironment(environmentId: EnvironmentId): void {
@@ -1103,6 +1464,13 @@ export class ClientRegistry {
     projectId: ProjectId,
     selection: ModelSelection,
   ): Promise<void> {
+    const epoch = this.environmentStateEpoch.get(environmentId) ?? 0;
+    const recentSeq = (this.recentModelsWriteSeq.get(environmentId) ?? 0) + 1;
+    this.recentModelsWriteSeq.set(environmentId, recentSeq);
+    const projectKey = modelCatalogKey(environmentId, projectId);
+    const projectSeq = (this.projectModelWriteSeq.get(projectKey) ?? 0) + 1;
+    this.projectModelWriteSeq.set(projectKey, projectSeq);
+
     const entry: RecentModelEntry = {
       instanceId: selection.instanceId,
       model: selection.model,
@@ -1130,11 +1498,18 @@ export class ClientRegistry {
       selection.instanceId,
       selection.model,
     );
-    this.recentModelsByEnv.update((current) => ({
-      ...current,
-      [environmentId]: persistedRecent,
-    }));
-    await saveLastModelForProject(environmentId, projectId, selection);
+    if ((this.environmentStateEpoch.get(environmentId) ?? 0) !== epoch) {
+      return;
+    }
+    if (this.recentModelsWriteSeq.get(environmentId) === recentSeq) {
+      this.recentModelsByEnv.update((current) => ({
+        ...current,
+        [environmentId]: persistedRecent,
+      }));
+    }
+    if (this.projectModelWriteSeq.get(projectKey) === projectSeq) {
+      await saveLastModelForProject(environmentId, projectId, snapshot);
+    }
   }
 
   getPreferredRuntimeMode(environmentId: EnvironmentId): RuntimeMode {
@@ -2286,15 +2661,73 @@ export class ClientRegistry {
     instanceId: ProviderInstanceId,
   ): Promise<ProviderInstanceDescriptor> {
     const connection = this.requireConnection(environmentId);
-    const descriptor = await refreshProviderDescriptorHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
-      connection.saved.token,
-      instanceId,
-    );
-    if (this.connections.get(environmentId) === connection) {
-      connection.store.upsertProvider(descriptor);
+    const epoch = this.environmentStateEpoch.get(environmentId) ?? 0;
+    const instanceKey = modelCatalogKey(environmentId, instanceId);
+    const requestSeq = ++this.catalogRequestSeq;
+    this.latestInstanceRequestSeq.set(instanceKey, requestSeq);
+
+    const previousStatus =
+      this.modelCatalogStatuses()[instanceKey] ?? IDLE_MODEL_CATALOG_STATUS;
+    const hasExisting =
+      previousStatus.updatedAt !== null ||
+      this.getProviderModels(environmentId, instanceId).length > 0;
+    this.setModelCatalogStatus(instanceKey, {
+      phase: "loading",
+      refreshing: hasExisting,
+      error: null,
+      updatedAt: previousStatus.updatedAt,
+    });
+
+    let rawDescriptor: ProviderInstanceDescriptor;
+    try {
+      rawDescriptor = await refreshProviderDescriptorHttp(
+        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.saved.token,
+        instanceId,
+      );
+      if (rawDescriptor.instanceId !== instanceId) {
+        throw new Error(
+          `Provider refresh returned mismatched instance "${rawDescriptor.instanceId}" for "${instanceId}".`,
+        );
+      }
+    } catch (error) {
+      if (
+        this.connections.get(environmentId) === connection &&
+        (this.environmentStateEpoch.get(environmentId) ?? 0) === epoch &&
+        this.latestInstanceRequestSeq.get(instanceKey) === requestSeq &&
+        requestSeq >= (this.latestProvidersAppliedSeq.get(environmentId) ?? 0)
+      ) {
+        const latestStatus = this.modelCatalogStatuses()[instanceKey] ?? previousStatus;
+        this.setModelCatalogStatus(instanceKey, {
+          phase: "error",
+          refreshing: false,
+          error: errorMessageOf(error),
+          updatedAt: latestStatus.updatedAt,
+        });
+      }
+      throw error;
     }
-    return descriptor;
+
+    const descriptor = cloneProviderDescriptor(rawDescriptor);
+    if (
+      this.connections.get(environmentId) === connection &&
+      (this.environmentStateEpoch.get(environmentId) ?? 0) === epoch &&
+      this.latestInstanceRequestSeq.get(instanceKey) === requestSeq &&
+      requestSeq >= (this.latestProvidersAppliedSeq.get(environmentId) ?? 0)
+    ) {
+      this.latestInstanceAppliedSeq.set(instanceKey, requestSeq);
+      const now = new Date().toISOString();
+      batch(() => {
+        connection.store.upsertProvider(descriptor);
+        this.setModelCatalogStatus(instanceKey, {
+          phase: "ready",
+          refreshing: false,
+          error: null,
+          updatedAt: now,
+        });
+      });
+    }
+    return cloneProviderDescriptor(descriptor);
   }
 
   // --- thread actions ------------------------------------------------------

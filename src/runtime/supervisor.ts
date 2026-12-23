@@ -128,6 +128,7 @@ export interface EnvironmentSupervisorOptions {
   store: EnvironmentStore;
   wsPath?: string;
   initialSubscriptions?: SupervisorSubscriptionSnapshot;
+  refreshCatalog?: (isCurrent: () => boolean) => Promise<void>;
   /** Override for the wakeup liveness ping timeout (defaults to `WAKEUP_PROBE_TIMEOUT_MS`). */
   wakeupProbeTimeoutMs?: number;
 }
@@ -161,6 +162,7 @@ export class EnvironmentSupervisor {
   private readonly wsUrl: string;
   private readonly token: string;
   private readonly store: EnvironmentStore;
+  private readonly refreshCatalog: EnvironmentSupervisorOptions["refreshCatalog"];
   private readonly wakeupProbeTimeoutMs: number;
 
   private stopped = false;
@@ -201,6 +203,7 @@ export class EnvironmentSupervisor {
     this.wsUrl = buildWsUrl(target, options.wsPath);
     this.token = options.token;
     this.store = options.store;
+    this.refreshCatalog = options.refreshCatalog;
     this.wakeupProbeTimeoutMs = Math.max(
       1,
       options.wakeupProbeTimeoutMs ?? WAKEUP_PROBE_TIMEOUT_MS,
@@ -1182,20 +1185,17 @@ export class EnvironmentSupervisor {
         throw protocolError;
       }
       this.store.setDescriptor(descriptor);
-      const descriptorProviders = descriptor.providers ?? [];
-      if (descriptorProviders.length > 0) {
-        this.store.setProviders(descriptorProviders);
+      // Reconnect and manual refresh share request ordering. The environment
+      // descriptor can predate a manual refresh, so never overwrite the catalog with it.
+      const isCurrent = () => !this.stopped && !this.authFailed &&
+        this.protocolBlockedError === null && generation === this.connectGeneration;
+      if (this.refreshCatalog !== undefined) {
+        await this.refreshCatalog(isCurrent);
+      } else {
+        const providers = await fetchProviders(this.baseUrl, this.token);
+        if (isCurrent()) this.store.setProviders(providers);
       }
-      const providers = await fetchProviders(this.baseUrl, this.token);
-      if (
-        this.stopped ||
-        this.authFailed ||
-        this.protocolBlockedError !== null ||
-        generation !== this.connectGeneration
-      ) {
-        return;
-      }
-      this.store.setProviders(providers);
+      if (!isCurrent()) return;
       await this.refreshPeerLinks(generation);
     } catch (error) {
       if (

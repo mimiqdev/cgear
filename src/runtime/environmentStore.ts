@@ -154,17 +154,14 @@ export class EnvironmentStore {
   }
 
   setProviders(providers: readonly ProviderInstanceDescriptor[]): void {
-    this.providers.set([...providers]);
-    let next: Record<ProviderInstanceId, ProviderModelInfo[]> | null = null;
+    const next: Record<ProviderInstanceId, ProviderModelInfo[]> = Object.create(null);
     for (const provider of providers) {
-      const models = provider.models ?? [];
-      if (models.length === 0) continue;
-      next ??= { ...this.modelsByProvider() };
-      next[provider.instanceId] = [...models];
+      next[provider.instanceId] = [...(provider.models ?? [])];
     }
-    if (next !== null) {
+    batch(() => {
+      this.providers.set([...providers]);
       this.modelsByProvider.set(next);
-    }
+    });
   }
 
   setModels(providerInstanceId: ProviderInstanceId, models: readonly ProviderModelInfo[]): void {

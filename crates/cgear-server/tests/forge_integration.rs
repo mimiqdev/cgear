@@ -206,6 +206,9 @@ exit 1
     let db = Database::open(dir.path().join("cgear.db")).expect("open db");
     let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
     let registry = ProviderRegistry::new();
+    let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path("/bin/false".to_owned());
+    registry.register(std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)), "Pi", true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");

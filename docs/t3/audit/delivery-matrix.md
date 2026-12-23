@@ -37,8 +37,8 @@
 
 | 模块与细项 | 主责 | 状态 | 前置能力 | 可验收结果或排除依据 |
 |---|---|---|---|---|
-| [A25 工具目录](review-runtime.md#L25) | 适配 | 有基础 | A52 | 工具目录按实例刷新 |
-| [A26 模型目录](review-runtime.md#L26) | 适配 | 有基础 | A52 | 模型能力与可选参数同步 |
+| [A25 工具目录](review-runtime.md#L25) | 适配 | [部分已测](a25-batch1.md) | A52 | 工具目录按实例刷新 |
+| [A26 模型目录](review-runtime.md#L26) | 适配 | [部分已测](a26-batch1.md) | A52 | 模型能力与可选参数同步 |
 | [A53 Pi 原生会话](review-runtime.md#L38) | 适配 | 有基础 | A50 | Pi 会话原生续接与结束事件 |
 | [A54 Codex 回退](review-runtime.md#L39) | 适配 | 有基础 | A50 | Codex 原生回退与失败一致性 |
 | [A55 Codex MCP 交互](review-runtime.md#L40) | 适配 | 有基础 | A25 | Codex 工具请求和确认回送 |

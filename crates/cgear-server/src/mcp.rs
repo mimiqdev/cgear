@@ -16,10 +16,10 @@ use axum::response::{IntoResponse, Response};
 use cgear_contracts::{
     Actor, ApprovalDecision, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
     DelegatedTaskWorkState, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
-    OrchestrationCommand, ProjectId, ProviderOptionSelection, ProviderOptionValue,
-    RemoteDelegationRecord, RequestId, RunId, RunStatus, RuntimeMode, RuntimeRequest,
-    ScheduledTaskRecord, ThreadId, ThreadShell, ThreadStatus, TurnItem, WorkspaceMode,
-    narrow_runtime_mode,
+    OrchestrationCommand, ProjectId, ProviderInstanceId, ProviderOptionSelection,
+    ProviderOptionValue, RemoteDelegationRecord, RequestId, RunId, RunStatus, RuntimeMode,
+    RuntimeRequest, ScheduledTaskRecord, ThreadId, ThreadRelationship, ThreadShell, ThreadStatus,
+    TurnItem, WorkspaceMode, narrow_runtime_mode,
 };
 use cgear_core::projection::ProjectionStore;
 use cgear_core::{
@@ -40,6 +40,262 @@ use crate::peer::{
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2024-11-05"];
+pub const MAX_TOOL_SEARCH_QUERY_CHARS: usize = 500;
+pub const MAX_TOOL_SEARCH_RESULTS: usize = 10;
+pub const MAX_PROXY_SCHEMA_BYTES: usize = 8_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolExposure {
+    Eager,
+    Deferred,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ToolSpec {
+    name: &'static str,
+    exposure: ToolExposure,
+    /// Requires the calling thread's provider instance to be enabled and advertise
+    /// `capabilities.tools.supports_mcp_tools`. `orchestrator_capabilities` stays readable.
+    requires_mcp_instance: bool,
+    /// Cannot be invoked via `tool_call`.
+    is_meta: bool,
+    /// Matches upstream T3 `hiddenFromSubagents` on watch tools.
+    hidden_from_subagents: bool,
+    /// Extra exact search terms matched by `tool_search`.
+    search_aliases: &'static [&'static str],
+}
+
+const TOOL_SPECS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "orchestrator_capabilities",
+        exposure: ToolExposure::Eager,
+        requires_mcp_instance: false,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "delegate_task",
+        exposure: ToolExposure::Eager,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "task_status",
+        exposure: ToolExposure::Eager,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "tool_search",
+        exposure: ToolExposure::Eager,
+        requires_mcp_instance: true,
+        is_meta: true,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "tool_call",
+        exposure: ToolExposure::Eager,
+        requires_mcp_instance: true,
+        is_meta: true,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "task_cancel",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_task_wake_policy",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_task_dispose",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_thread_list",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_thread_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_thread_send",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_thread_interrupt",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_pending_request_list",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_pending_request_respond",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &[],
+    },
+    ToolSpec {
+        name: "schedule_task",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["remind", "reminder", "reminders"],
+    },
+    ToolSpec {
+        name: "pull_request_create",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge"],
+    },
+    ToolSpec {
+        name: "ci_logs",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["github", "forgejo", "forge"],
+    },
+    ToolSpec {
+        name: "ci_rerun",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["github", "forgejo", "forge"],
+    },
+    ToolSpec {
+        name: "watch_pull_request",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["pr", "github", "forgejo", "forge"],
+    },
+];
+
+fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
+    TOOL_SPECS.iter().find(|spec| spec.name == name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstanceToolStatus {
+    Ready,
+    Disabled,
+    McpUnsupported,
+    Unregistered,
+}
+
+impl InstanceToolStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Disabled => "disabled",
+            Self::McpUnsupported => "mcp_unsupported",
+            Self::Unregistered => "unregistered",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedToolAccess {
+    instance_id: Option<ProviderInstanceId>,
+    instance_status: InstanceToolStatus,
+    is_subagent: bool,
+}
+
+impl ResolvedToolAccess {
+    fn unavailability_reason(&self, spec: &ToolSpec) -> Option<String> {
+        if spec.requires_mcp_instance {
+            match self.instance_status {
+                InstanceToolStatus::Disabled => {
+                    let instance = self
+                        .instance_id
+                        .as_ref()
+                        .map_or("unknown", ProviderInstanceId::as_str);
+                    return Some(format!(
+                        "Provider instance `{instance}` is disabled; tool `{}` is unavailable.",
+                        spec.name
+                    ));
+                }
+                InstanceToolStatus::McpUnsupported => {
+                    let instance = self
+                        .instance_id
+                        .as_ref()
+                        .map_or("unknown", ProviderInstanceId::as_str);
+                    return Some(format!(
+                        "Provider instance `{instance}` does not advertise MCP tool support; tool `{}` is unavailable.",
+                        spec.name
+                    ));
+                }
+                InstanceToolStatus::Unregistered => {
+                    return Some(format!(
+                        "Provider instance is not registered; tool `{}` is unavailable.",
+                        spec.name
+                    ));
+                }
+                InstanceToolStatus::Ready => {}
+            }
+        }
+        if spec.hidden_from_subagents && self.is_subagent {
+            return Some(format!(
+                "Tool `{}` is not available to delegated subagent threads.",
+                spec.name
+            ));
+        }
+        None
+    }
+
+    fn is_available(&self, spec: &ToolSpec) -> bool {
+        self.unavailability_reason(spec).is_none()
+    }
+}
 
 /// High-frequency tools always exposed by `tools/list`.
 pub const EAGER_TOOL_NAMES: &[&str] = &[
@@ -146,8 +402,52 @@ impl McpSessionRegistry {
             return None;
         }
         let key = sha256_hex(token);
-        let state = self.state.lock().expect("mcp sessions mutex poisoned");
-        state.sessions.get(&key).filter(|s| s.active).cloned()
+        let snapshot = {
+            let state = self.state.lock().expect("mcp sessions mutex poisoned");
+            state.sessions.get(&key).filter(|s| s.active).cloned()?
+        };
+
+        // Re-validate against persisted thread/run state without holding both locks at once.
+        let live_mode = {
+            let db = self.orchestrator.db().lock().expect("database mutex poisoned");
+            let thread = ProjectionStore::get_thread_shell(db.connection(), &snapshot.parent_thread_id)
+                .ok()
+                .flatten();
+            let run = ProjectionStore::get_run(db.connection(), &snapshot.parent_run_id)
+                .ok()
+                .flatten();
+            match (thread, run) {
+                (Some(thread), Some(run))
+                    if thread.archived_at.is_none()
+                        && thread.active_run_id.as_ref() == Some(&snapshot.parent_run_id)
+                        && run.thread_id == snapshot.parent_thread_id
+                        && run.status.is_active() =>
+                {
+                    Some(narrow_runtime_mode(
+                        snapshot.effective_runtime_mode,
+                        narrow_runtime_mode(thread.runtime_mode, run.runtime_mode),
+                    ))
+                }
+                _ => None,
+            }
+        };
+
+        let mut state = self.state.lock().expect("mcp sessions mutex poisoned");
+        let entry = state.sessions.get_mut(&key)?;
+        if !entry.active || entry.parent_run_id != snapshot.parent_run_id {
+            // A newer run replaced this entry while we checked the DB; never clobber it.
+            return None;
+        }
+        match live_mode {
+            Some(effective_runtime_mode) => Some(McpRunScope {
+                effective_runtime_mode,
+                ..entry.clone()
+            }),
+            None => {
+                entry.active = false;
+                None
+            }
+        }
     }
 
     pub fn active_count(&self) -> usize {
@@ -293,15 +593,98 @@ impl OrchestratorMcpService {
         self
     }
 
-    pub async fn call_tool(&self, name: &str, args: &Value) -> Result<Value, McpToolError> {
-        if name == "tool_call" {
-            let (target_name, target_args) = resolve_tool_call(args)?;
-            return self.dispatch_tool(&target_name, &target_args).await;
-        }
-        self.dispatch_tool(name, args).await
+    fn resolve_tool_access(&self) -> Result<ResolvedToolAccess, McpToolError> {
+        let (instance_id, is_subagent) = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let conn = db.connection();
+            let thread = ProjectionStore::get_thread_shell(conn, &self.scope.parent_thread_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let run = ProjectionStore::get_run(conn, &self.scope.parent_run_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let is_subagent = thread.as_ref().is_some_and(|t| {
+                t.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
+            });
+            let instance_id = run
+                .map(|r| r.provider_instance_id)
+                .or_else(|| thread.map(|t| t.provider_instance_id));
+            (instance_id, is_subagent)
+        };
+        let instance_status = match instance_id
+            .as_ref()
+            .and_then(|id| self.registry.get(id))
+        {
+            Some(entry) if !entry.enabled => InstanceToolStatus::Disabled,
+            Some(entry) if !entry.adapter.capabilities().tools.supports_mcp_tools => {
+                InstanceToolStatus::McpUnsupported
+            }
+            Some(_) => InstanceToolStatus::Ready,
+            None => InstanceToolStatus::Unregistered,
+        };
+        Ok(ResolvedToolAccess {
+            instance_id,
+            instance_status,
+            is_subagent,
+        })
     }
 
-    async fn dispatch_tool(&self, name: &str, args: &Value) -> Result<Value, McpToolError> {
+    fn ensure_tool_available(
+        &self,
+        access: &ResolvedToolAccess,
+        name: &str,
+    ) -> Result<&'static ToolSpec, McpToolError> {
+        let spec = find_tool_spec(name)
+            .ok_or_else(|| McpToolError::new("unknown_tool", format!("Unknown tool: {name}")))?;
+        if let Some(reason) = access.unavailability_reason(spec) {
+            return Err(McpToolError::new("tool_unavailable", reason));
+        }
+        Ok(spec)
+    }
+
+    /// Returns the eager MCP tool definitions currently available for this run scope and live instance capabilities.
+    pub fn list_tools(&self) -> Vec<Value> {
+        let Ok(access) = self.resolve_tool_access() else {
+            return definitions_for(&["orchestrator_capabilities"]);
+        };
+        all_tool_definitions()
+            .into_iter()
+            .filter(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .and_then(find_tool_spec)
+                    .is_some_and(|spec| {
+                        spec.exposure == ToolExposure::Eager && access.is_available(spec)
+                    })
+            })
+            .collect()
+    }
+
+    pub async fn call_tool(&self, name: &str, args: &Value) -> Result<Value, McpToolError> {
+        if find_tool_spec(name).is_none() {
+            return Err(McpToolError::new(
+                "unknown_tool",
+                format!("Unknown tool: {name}"),
+            ));
+        }
+        let access = self.resolve_tool_access()?;
+        self.ensure_tool_available(&access, name)?;
+        if name == "tool_call" {
+            let (target_name, target_args) = resolve_tool_call(args)?;
+            self.ensure_tool_available(&access, &target_name)?;
+            return self.dispatch_tool(&target_name, &target_args, &access).await;
+        }
+        self.dispatch_tool(name, args, &access).await
+    }
+
+    async fn dispatch_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        access: &ResolvedToolAccess,
+    ) -> Result<Value, McpToolError> {
         match name {
             "orchestrator_capabilities" => self.capabilities_tool(args).await,
             "delegate_task" => self.delegate_task(args).await,
@@ -309,7 +692,7 @@ impl OrchestratorMcpService {
             "task_cancel" => self.task_cancel(args).await,
             "cgear_task_wake_policy" => self.task_wake_policy(args).await,
             "cgear_task_dispose" => self.task_dispose(args).await,
-            "tool_search" => self.tool_search(args),
+            "tool_search" => self.tool_search(args, access),
             "tool_call" => Err(McpToolError::invalid(
                 "Cannot invoke `tool_call` via tool_call.",
             )),
@@ -376,6 +759,7 @@ impl OrchestratorMcpService {
         let thread_id = optional_str(args, &["threadId", "thread_id"])?
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
         let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let req = cgear_contracts::PullRequestCreateRequest {
             title,
@@ -404,6 +788,7 @@ impl OrchestratorMcpService {
         let thread_id = optional_str(args, &["threadId", "thread_id"])?
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_in_project(&thread_id)?;
         let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let result = tokio::task::spawn_blocking(move || {
             cgear_workspace::forge::fetch_ci_logs(
@@ -425,6 +810,7 @@ impl OrchestratorMcpService {
         let thread_id = optional_str(args, &["threadId", "thread_id"])?
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
         let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let root_for_call = root.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -447,6 +833,7 @@ impl OrchestratorMcpService {
 
         match action.as_str() {
             "start" => {
+                self.ensure_thread_accessible(&thread_id)?;
                 let (root, branch_hint) = self.resolve_workspace_root_for_mcp(&thread_id)?;
                 let branch = optional_str(args, &["branch"])?.or(branch_hint);
                 let interval_secs = optional_u64(args, &["intervalSecs", "interval_secs"])?;
@@ -458,11 +845,28 @@ impl OrchestratorMcpService {
                 serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
             }
             "list" => {
+                self.ensure_thread_in_project(&thread_id)?;
                 let watches = self.pr_watcher.list_watches(Some(&thread_id));
                 Ok(json!({ "watches": watches }))
             }
             "cancel" => {
                 let watch_id = required_str(args, &["watchId", "watch_id"])?;
+                self.ensure_thread_accessible(&thread_id)?;
+                let Some(existing) = self
+                    .pr_watcher
+                    .list_watches(None)
+                    .into_iter()
+                    .find(|w| w.watch_id == watch_id)
+                else {
+                    return Err(McpToolError::not_found(format!(
+                        "PR watch `{watch_id}` not found."
+                    )));
+                };
+                if existing.thread_id != thread_id {
+                    return Err(McpToolError::forbidden(format!(
+                        "PR watch `{watch_id}` belongs to a different thread."
+                    )));
+                }
                 let Some(record) = self.pr_watcher.cancel_watch(&watch_id) else {
                     return Err(McpToolError::not_found(format!(
                         "PR watch `{watch_id}` not found."
@@ -476,35 +880,40 @@ impl OrchestratorMcpService {
         }
     }
 
-    fn tool_search(&self, args: &Value) -> Result<Value, McpToolError> {
+    fn tool_search(&self, args: &Value, access: &ResolvedToolAccess) -> Result<Value, McpToolError> {
         let query = optional_str(args, &["query"])?.unwrap_or_default();
+        if query.chars().count() > MAX_TOOL_SEARCH_QUERY_CHARS {
+            return Err(McpToolError::invalid(format!(
+                "Argument `query` exceeds maximum length of {MAX_TOOL_SEARCH_QUERY_CHARS} characters."
+            )));
+        }
         let trimmed = query.trim();
-        let mut tools = deferred_tool_definitions();
+        let mut tools: Vec<Value> = deferred_tool_definitions()
+            .into_iter()
+            .filter(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .and_then(find_tool_spec)
+                    .is_some_and(|spec| access.is_available(spec))
+            })
+            .collect();
         if !trimmed.is_empty() {
-            let mut terms = search_terms(trimmed);
-            if terms
-                .iter()
-                .any(|term| matches!(term.as_str(), "remind" | "reminder" | "reminders"))
-                && !terms.iter().any(|term| term == "schedule_task")
-            {
-                terms.push("schedule_task".to_owned());
-            }
-            if terms
-                .iter()
-                .any(|term| matches!(term.as_str(), "pr" | "github" | "forgejo" | "forge"))
-                && !terms.iter().any(|term| term == "pull_request")
-            {
-                terms.push("pull_request".to_owned());
-            }
+            let terms = search_terms(trimmed);
             let mut scored: Vec<(i32, Value)> = tools
                 .into_iter()
                 .filter_map(|tool| {
-                    let score = tool_search_score(&tool, &terms);
+                    let spec = tool
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(find_tool_spec)?;
+                    let score = tool_search_score(&tool, spec, &terms);
                     (score > 0).then_some((score, tool))
                 })
                 .collect();
             scored.sort_by(|a, b| b.0.cmp(&a.0));
-            tools = scored.into_iter().map(|(_, tool)| tool).collect();
+            tools = apply_tool_search_budget(
+                scored.into_iter().map(|(_, tool)| tool).collect(),
+            );
         }
         Ok(json!({ "tools": tools }))
     }
@@ -1649,6 +2058,20 @@ impl OrchestratorMcpService {
                 let target = ProjectionStore::get_thread_shell(conn, &tid)
                     .map_err(|e| McpToolError::internal(e.to_string()))?
                     .ok_or_else(|| McpToolError::not_found(format!("Thread {tid} not found.")))?;
+                if target.project_id != current_thread.project_id {
+                    return Err(McpToolError::forbidden(
+                        "Scheduled task target thread belongs to a different project.",
+                    ));
+                }
+                if tid != self.scope.parent_thread_id
+                    && target
+                        .runtime_mode
+                        .is_above(self.scope.effective_runtime_mode)
+                {
+                    return Err(McpToolError::forbidden(
+                        "Target thread runtime mode is above this session's ceiling.",
+                    ));
+                }
                 let project_id = match requested_project {
                     Some(raw) => ProjectId::new(raw.trim()),
                     None => target.project_id.clone(),
@@ -1664,12 +2087,12 @@ impl OrchestratorMcpService {
                     Some(raw) => ProjectId::new(raw.trim()),
                     None => current_thread.project_id.clone(),
                 };
-                let thread_id = if project_id == current_thread.project_id {
-                    Some(self.scope.parent_thread_id.clone())
-                } else {
-                    None
-                };
-                (project_id, thread_id)
+                if project_id != current_thread.project_id {
+                    return Err(McpToolError::forbidden(
+                        "Scheduled task creation is restricted to the current project.",
+                    ));
+                }
+                (project_id, Some(self.scope.parent_thread_id.clone()))
             };
             let project_exists = ProjectionStore::get_project_shell(conn, &project_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
@@ -1711,7 +2134,7 @@ impl OrchestratorMcpService {
         serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
     }
 
-    fn ensure_thread_accessible(&self, thread_id: &ThreadId) -> Result<(), McpToolError> {
+    fn ensure_thread_in_project(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
         let parent = self.parent_thread()?;
         let target = self
             .orchestrator
@@ -1723,6 +2146,11 @@ impl OrchestratorMcpService {
                 "Thread belongs to a different project.",
             ));
         }
+        Ok(target)
+    }
+
+    fn ensure_thread_accessible(&self, thread_id: &ThreadId) -> Result<(), McpToolError> {
+        let target = self.ensure_thread_in_project(thread_id)?;
         if thread_id != &self.scope.parent_thread_id
             && target
                 .runtime_mode
@@ -1982,6 +2410,23 @@ impl OrchestratorMcpService {
         .filter(|mode| mode.rank() <= max_rank)
         .map(runtime_mode_to_str)
         .collect();
+        let access = self.resolve_tool_access()?;
+        let mut eager_tools = Vec::new();
+        let mut deferred_tools = Vec::new();
+        let mut unavailable_tools = Vec::new();
+        for spec in TOOL_SPECS {
+            if let Some(reason) = access.unavailability_reason(spec) {
+                unavailable_tools.push(json!({
+                    "name": spec.name,
+                    "reason": reason,
+                }));
+            } else {
+                match spec.exposure {
+                    ToolExposure::Eager => eager_tools.push(spec.name),
+                    ToolExposure::Deferred => deferred_tools.push(spec.name),
+                }
+            }
+        }
         Ok(json!({
             "parentThreadId": self.scope.parent_thread_id,
             "parentRunId": self.scope.parent_run_id,
@@ -1989,6 +2434,17 @@ impl OrchestratorMcpService {
             "runtimeModes": runtime_modes,
             "thinkingLevels": PI_THINKING_LEVELS,
             "note": "Short model list shown per provider. Pass `search` to filter large catalogs; any advertised catalog model works with delegate_task.",
+            "toolCatalog": {
+                "instanceId": access.instance_id,
+                "instanceStatus": access.instance_status.as_str(),
+                "isSubagent": access.is_subagent,
+                "eagerTools": eager_tools,
+                "deferredTools": deferred_tools,
+                "unavailableTools": unavailable_tools,
+                "toolOverridesSupported": false,
+                "maxSearchResults": MAX_TOOL_SEARCH_RESULTS,
+                "maxProxySchemaBytes": MAX_PROXY_SCHEMA_BYTES,
+            },
             "providers": providers,
         }))
     }
@@ -2253,7 +2709,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Optional case-insensitive name/description query. Empty or omitted lists all deferred tools." }
+                    "query": { "type": "string", "maxLength": 500, "description": "Optional case-insensitive name/description query. Empty or omitted lists all available deferred tools." }
                 },
                 "additionalProperties": false
             },
@@ -2577,16 +3033,16 @@ fn definitions_for(names: &[&str]) -> Vec<Value> {
 fn resolve_tool_call(args: &Value) -> Result<(String, Value), McpToolError> {
     let raw_name = required_str(args, &["name"])?;
     let name = raw_name.trim();
-    if name == "tool_call" || name == "tool_search" {
-        return Err(McpToolError::invalid(format!(
-            "Cannot invoke `{name}` via tool_call."
-        )));
-    }
-    if !TOOL_NAMES.contains(&name) {
+    let Some(spec) = find_tool_spec(name) else {
         return Err(McpToolError::new(
             "unknown_tool",
             format!("Unknown tool: {name}"),
         ));
+    };
+    if spec.is_meta {
+        return Err(McpToolError::invalid(format!(
+            "Cannot invoke `{name}` via tool_call."
+        )));
     }
     let forwarded = match arg_value(args, &["arguments"]) {
         None => json!({}),
@@ -2609,7 +3065,7 @@ fn search_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-fn tool_search_score(tool: &Value, terms: &[String]) -> i32 {
+fn tool_search_score(tool: &Value, spec: &ToolSpec, terms: &[String]) -> i32 {
     let name = tool
         .get("name")
         .and_then(Value::as_str)
@@ -2626,11 +3082,61 @@ fn tool_search_score(tool: &Value, terms: &[String]) -> i32 {
             score += 100;
         } else if name.contains(term.as_str()) {
             score += 3;
+        } else if spec.search_aliases.contains(&term.as_str()) {
+            score += 2;
         } else if description.contains(term.as_str()) {
             score += 1;
         }
     }
     score
+}
+
+fn utf8_json_bytes(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn apply_tool_search_budget(found: Vec<Value>) -> Vec<Value> {
+    let mut results: Vec<Value> = Vec::new();
+    for tool in found.into_iter().take(MAX_TOOL_SEARCH_RESULTS) {
+        let name = tool.get("name").cloned().unwrap_or_else(|| json!(""));
+        let description = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut with_schema = serde_json::Map::new();
+        with_schema.insert("name".to_owned(), name.clone());
+        with_schema.insert("description".to_owned(), json!(description));
+        if let Some(schema) = tool.get("inputSchema") {
+            with_schema.insert("inputSchema".to_owned(), schema.clone());
+        }
+        if let Some(annotations) = tool.get("annotations") {
+            with_schema.insert("annotations".to_owned(), annotations.clone());
+        }
+        results.push(Value::Object(with_schema));
+        if utf8_json_bytes(&json!({ "tools": &results })) <= MAX_PROXY_SCHEMA_BYTES {
+            continue;
+        }
+        results.pop();
+
+        results.push(json!({
+            "name": name,
+            "description": description,
+        }));
+        if utf8_json_bytes(&json!({ "tools": &results })) <= MAX_PROXY_SCHEMA_BYTES {
+            continue;
+        }
+        results.pop();
+
+        if results.is_empty() {
+            let prefix: String = description.chars().take(200).collect();
+            results.push(json!({
+                "name": name,
+                "description": format!("{prefix} (Truncated: exceeds response budget.)"),
+            }));
+        }
+        break;
+    }
+    results
 }
 
 fn json_response(status: StatusCode, payload: &Value, extra_headers: &[(&str, &str)]) -> Response {
@@ -2762,13 +3268,22 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             )
         }
         "ping" => rpc_result(id, json!({})),
-        "tools/list" => rpc_result(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            let service = OrchestratorMcpService::new(
+                state.orchestrator.clone(),
+                state.registry.clone(),
+                scope,
+            )
+            .with_http_client(state.http_client.clone())
+            .with_pr_watcher(state.pr_watcher.clone());
+            rpc_result(id, json!({ "tools": service.list_tools() }))
+        }
         "tools/call" => {
             let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return rpc_error(id, -32602, "Invalid params: missing tool name.");
             };
-            if !TOOL_NAMES.contains(&name) {
+            if find_tool_spec(name).is_none() {
                 return rpc_error(id, -32602, format!("Unknown tool: {name}"));
             }
             let args = params
@@ -2805,5 +3320,100 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             }
         }
         other => rpc_error(id, -32601, format!("Method not found: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn tool_specs_match_constants_and_definitions() {
+        let defs = all_tool_definitions();
+        let def_names: Vec<&str> = defs
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name"))
+            .collect();
+        let spec_names: Vec<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
+        assert_eq!(spec_names, TOOL_NAMES, "TOOL_SPECS must match TOOL_NAMES");
+        assert_eq!(
+            def_names, TOOL_NAMES,
+            "all_tool_definitions must match TOOL_NAMES"
+        );
+        let unique: BTreeSet<&str> = spec_names.iter().copied().collect();
+        assert_eq!(unique.len(), spec_names.len(), "duplicate tool names");
+
+        let eager_from_specs: Vec<&str> = TOOL_SPECS
+            .iter()
+            .filter(|s| s.exposure == ToolExposure::Eager)
+            .map(|s| s.name)
+            .collect();
+        let deferred_from_specs: Vec<&str> = TOOL_SPECS
+            .iter()
+            .filter(|s| s.exposure == ToolExposure::Deferred)
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(eager_from_specs, EAGER_TOOL_NAMES);
+        assert_eq!(deferred_from_specs, DEFERRED_TOOL_NAMES);
+        for tool in &defs {
+            assert!(
+                tool["description"].as_str().is_some_and(|d| !d.is_empty()),
+                "missing description: {tool}"
+            );
+            assert!(
+                tool["inputSchema"].is_object(),
+                "missing inputSchema: {tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_search_budget_caps_count_and_bytes() {
+        let big_desc = "x".repeat(900);
+        let many: Vec<Value> = (0..15)
+            .map(|i| {
+                json!({
+                    "name": format!("tool_{i}"),
+                    "description": big_desc,
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "payload": { "type": "string", "description": "y".repeat(600) }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let budgeted = apply_tool_search_budget(many);
+        assert!(budgeted.len() <= MAX_TOOL_SEARCH_RESULTS);
+        assert!(
+            utf8_json_bytes(&json!({ "tools": &budgeted })) <= MAX_PROXY_SCHEMA_BYTES,
+            "budgeted search exceeded {MAX_PROXY_SCHEMA_BYTES} bytes"
+        );
+        assert!(
+            budgeted.iter().any(|t| t.get("inputSchema").is_none()),
+            "expected trailing entries to shed inputSchema under budget"
+        );
+
+        let huge_single = vec![json!({
+            "name": "huge_tool",
+            "description": "z".repeat(9_000),
+            "inputSchema": { "type": "object" }
+        })];
+        let single = apply_tool_search_budget(huge_single);
+        assert_eq!(single.len(), 1);
+        assert!(single[0].get("inputSchema").is_none());
+        let desc = single[0]["description"].as_str().expect("description");
+        assert!(desc.ends_with("(Truncated: exceeds response budget.)"));
+        assert!(desc.chars().count() < 260);
+    }
+
+    #[test]
+    fn deferred_catalog_schema_bytes_report() {
+        let deferred = deferred_tool_definitions();
+        let bytes = utf8_json_bytes(&json!({ "tools": deferred }));
+        // Informational sanity bound: ensures the deferred catalog stays reasonably sized.
+        assert!(bytes > 0 && bytes < 32_768, "unexpected deferred size: {bytes}");
     }
 }

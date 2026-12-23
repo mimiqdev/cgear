@@ -4,16 +4,17 @@ import { Button, Dialog, Input, Select, Switch } from "nsh/base";
 
 import type {
   ModelSelection,
+  ProviderInstanceDescriptor,
   ProviderInstanceId,
+  ProviderModelInfo,
   ProviderModelOption,
   ProviderOptionValue,
   RuntimeMode,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import type { ClientRegistry, ModelCatalogStatus } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   RUNTIME_MODES,
-  modelLabelForSelection,
   modelsForInstance,
   runtimeModeLabel,
   thinkingLabel,
@@ -128,6 +129,7 @@ interface ModelCatalogEntry {
   label: string;
   description: string | null;
   contextLabel: string | null;
+  unavailable: boolean;
   searchText: string;
 }
 
@@ -143,8 +145,12 @@ interface WebStorageLike {
   setItem(key: string, value: string): void;
 }
 
-const FAVORITES_STORAGE_KEY = "cgear.ui.favoriteModels";
-const favoriteModelsMemory = new Set<string>();
+const FAVORITES_STORAGE_KEY_PREFIX = "cgear.ui.favoriteModels.";
+const favoriteModelsMemoryByEnv = new Map<string, string[]>();
+
+function favoritesStorageKey(environmentId: string): string {
+  return `${FAVORITES_STORAGE_KEY_PREFIX}${encodeURIComponent(environmentId)}`;
+}
 
 function resolveFavoritesStorage(): WebStorageLike | undefined {
   try {
@@ -163,34 +169,34 @@ function resolveFavoritesStorage(): WebStorageLike | undefined {
   return undefined;
 }
 
-function loadFavoriteKeys(): string[] {
+function loadFavoriteKeys(environmentId: string | null): string[] {
+  if (environmentId === null) return [];
   const storage = resolveFavoritesStorage();
   if (storage !== undefined) {
     try {
-      const raw = storage.getItem(FAVORITES_STORAGE_KEY);
+      const raw = storage.getItem(favoritesStorageKey(environmentId));
       if (raw !== null) {
         const parsed: unknown = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           const valid = parsed.filter((item): item is string => typeof item === "string" && item !== "");
-          favoriteModelsMemory.clear();
-          for (const key of valid) favoriteModelsMemory.add(key);
+          favoriteModelsMemoryByEnv.set(environmentId, valid);
           return valid;
         }
       }
+      return [];
     } catch {
       // Ignore malformed storage payload.
     }
   }
-  return [...favoriteModelsMemory];
+  return [...(favoriteModelsMemoryByEnv.get(environmentId) ?? [])];
 }
 
-function saveFavoriteKeys(keys: string[]): void {
-  favoriteModelsMemory.clear();
-  for (const key of keys) favoriteModelsMemory.add(key);
+function saveFavoriteKeys(environmentId: string, keys: string[]): void {
+  favoriteModelsMemoryByEnv.set(environmentId, [...keys]);
   const storage = resolveFavoritesStorage();
   if (storage === undefined) return;
   try {
-    storage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(keys));
+    storage.setItem(favoritesStorageKey(environmentId), JSON.stringify(keys));
   } catch {
     // Ignore quota or privacy errors.
   }
@@ -207,9 +213,30 @@ function formatContextWindow(tokens: number | undefined): string | null {
   return String(tokens);
 }
 
+/** Length-prefixed model key prevents delimiter collisions across instance and model IDs. */
 function entryKey(instanceId: ProviderInstanceId, modelId: string): string {
-  return `${instanceId}:${modelId}`;
+  return `model:${instanceId.length}:${instanceId}${modelId}`;
 }
+
+function isProviderUnavailable(provider: ProviderInstanceDescriptor | undefined): boolean {
+  if (provider === undefined) return false;
+  if (!provider.enabled) return true;
+  return provider.status.type === "unavailable" || provider.status.type === "error";
+}
+
+function providerStatusError(provider: ProviderInstanceDescriptor | undefined): string | null {
+  if (provider === undefined) return null;
+  if (provider.status.type === "error") return provider.status.message;
+  if (provider.status.type === "unavailable") return provider.status.reason;
+  return null;
+}
+
+const IDLE_CATALOG_STATUS: ModelCatalogStatus = {
+  phase: "idle",
+  refreshing: false,
+  error: null,
+  updatedAt: null,
+};
 
 function monogramOf(name: string): string {
   const trimmed = name.trim();
@@ -221,25 +248,33 @@ export function ModelPicker(props: ModelPickerProps) {
   const open = signal(false);
   const query = signal("");
   const providerFilter = signal<string>("all");
-  const favoriteKeys = signal<string[]>(loadFavoriteKeys());
+  const favoritesRevision = signal(0);
   const highlightedIndex = signal(0);
   let navKeyGate = false;
+  let wasOpen = false;
+  let previousEnvironmentId: string | null | undefined;
 
   const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const providers = computed(() => store()?.providers() ?? []);
 
+  const favoriteKeys = computed<string[]>(() => {
+    favoritesRevision();
+    return loadFavoriteKeys(environmentId());
+  });
   const favoriteSet = computed(() => new Set(favoriteKeys()));
 
   const isFavorite = (key: string): boolean => favoriteSet().has(key);
 
   const toggleFavorite = (key: string) => {
+    const envId = environmentId();
+    if (envId === null) return;
     const current = favoriteKeys();
     const next = current.includes(key)
       ? current.filter((item) => item !== key)
       : [...current, key];
-    favoriteKeys.set(next);
-    saveFavoriteKeys(next);
+    saveFavoriteKeys(envId, next);
+    favoritesRevision.update((rev) => rev + 1);
   };
 
   const catalog = computed<ModelCatalogEntry[]>(() => {
@@ -249,6 +284,7 @@ export function ModelPicker(props: ModelPickerProps) {
 
     for (const provider of providers()) {
       const models = modelsForInstance(currentStore, provider.instanceId);
+      const unavailable = isProviderUnavailable(provider);
       for (const model of models) {
         const key = entryKey(provider.instanceId, model.id);
         if (seen.has(key)) continue;
@@ -268,6 +304,7 @@ export function ModelPicker(props: ModelPickerProps) {
           label,
           description: description !== "" ? description : null,
           contextLabel: formatContextWindow(model.contextWindow),
+          unavailable,
           searchText: `${label} ${model.id} ${description} ${provider.displayName} ${provider.driver}`.toLowerCase(),
         });
       }
@@ -292,6 +329,7 @@ export function ModelPicker(props: ModelPickerProps) {
           label,
           description: null,
           contextLabel: null,
+          unavailable: true,
           searchText: `${label} ${sel.model} ${providerName}`.toLowerCase(),
         });
       }
@@ -388,6 +426,7 @@ export function ModelPicker(props: ModelPickerProps) {
           label: item.model,
           description: null,
           contextLabel: null,
+          unavailable: true,
           searchText: `${item.model} ${item.instanceId}`.toLowerCase(),
         });
       }
@@ -400,11 +439,23 @@ export function ModelPicker(props: ModelPickerProps) {
     ...filteredEntries(),
   ]);
 
+  const activeModelInfo = computed<ProviderModelInfo | null>(() => {
+    const sel = props.selection;
+    if (sel === null) return null;
+    const models = modelsForInstance(store(), sel.instanceId);
+    return models.find((entry) => entry.id === sel.model) ?? null;
+  });
+
+  const activeProviderDescriptor = computed(() => {
+    const sel = props.selection;
+    if (sel === null) return null;
+    return providers().find((p) => p.instanceId === sel.instanceId) ?? null;
+  });
+
   const activeProviderLabel = computed(() => {
     const sel = props.selection;
     if (sel === null) return null;
-    const matched = providers().find((p) => p.instanceId === sel.instanceId);
-    return matched?.displayName ?? sel.instanceId;
+    return activeProviderDescriptor()?.displayName ?? sel.instanceId;
   });
 
   const activeProviderMonogram = computed(() => {
@@ -413,35 +464,97 @@ export function ModelPicker(props: ModelPickerProps) {
     return monogramOf(name);
   });
 
-  const triggerLabel = computed(() => modelLabelForSelection(store(), props.selection));
+  const triggerLabel = computed(() => {
+    const sel = props.selection;
+    if (sel === null) return "Pi default";
+    const info = activeModelInfo();
+    if (info?.label !== undefined) return info.label;
+    if (sel.model === "default" || sel.model === "antigravity-default") {
+      return `${activeProviderLabel() ?? sel.instanceId} default`;
+    }
+    return sel.model;
+  });
 
-  const hasDynamicOptions = computed(
-    () => props.modelOptions !== undefined && props.modelOptions.length > 0,
+  const hasAuthoritativeModelOptions = computed(
+    () => activeModelInfo()?.options !== undefined,
   );
+
+  const effectiveModelOptions = computed<readonly ProviderModelOption[]>(() => {
+    if (hasAuthoritativeModelOptions()) {
+      return activeModelInfo()?.options ?? [];
+    }
+    return props.modelOptions ?? [];
+  });
+
+  const effectiveSelectedOptions = computed<Readonly<Record<string, unknown>>>(() => {
+    if (props.selectedOptions !== undefined) return props.selectedOptions;
+    const map: Record<string, unknown> = {};
+    for (const entry of props.selection?.options ?? []) {
+      map[entry.id] = entry.value;
+    }
+    return map;
+  });
+
+  const hasDynamicOptions = computed(() => effectiveModelOptions().length > 0);
+
+  const activeFilterInstanceId = computed<ProviderInstanceId | undefined>(() => {
+    const filter = providerFilter();
+    if (filter === "all" || filter === "favorites") return undefined;
+    return filter;
+  });
+
+  const activeCatalogStatus = computed<ModelCatalogStatus>(() => {
+    const envId = environmentId();
+    if (envId === null) return IDLE_CATALOG_STATUS;
+    const envStatus = props.registry.getModelCatalogStatus(envId);
+    const instanceId = activeFilterInstanceId();
+    if (instanceId !== undefined) {
+      const instStatus = props.registry.getModelCatalogStatus(envId, instanceId);
+      if (instStatus.phase !== "idle") return instStatus;
+    }
+    return envStatus;
+  });
+
+  const activeFilterProviderError = computed<string | null>(() => {
+    const instanceId = activeFilterInstanceId();
+    if (instanceId === undefined) return null;
+    const provider = providers().find((entry) => entry.instanceId === instanceId);
+    return providerStatusError(provider);
+  });
+
+  const catalogErrorText = computed<string | null>(() => {
+    const status = activeCatalogStatus();
+    if (status.phase === "error" && status.error !== null && status.error !== "") {
+      return status.error;
+    }
+    return activeFilterProviderError();
+  });
+
+  const catalogLoading = computed(() => activeCatalogStatus().phase === "loading");
 
   const effortSuffix = computed(() => {
     if (hasDynamicOptions()) {
-      const opts = props.modelOptions ?? [];
+      const opts = effectiveModelOptions();
       const primary = opts.find((opt) => EFFORT_OPTION_IDS.has(opt.id));
       if (primary !== undefined && !isBooleanModelOption(primary)) {
-        const selected = props.selectedOptions?.[primary.id];
+        const selected = effectiveSelectedOptions()[primary.id];
         const raw =
           selected !== undefined ? selected : (primary.default ?? primary.values[0]);
         if (typeof raw === "string" && raw !== "") return thinkingLabel(raw);
       }
     }
+    if (hasAuthoritativeModelOptions()) return null;
     const val = props.effortValue;
     if (val === undefined || val === "") return null;
     return thinkingLabel(val);
   });
 
   const savedUnknownOptions = computed(() => {
-    const selected = props.selectedOptions;
-    if (selected === undefined) return [];
+    const selected = effectiveSelectedOptions();
     const known = new Set(
       hasDynamicOptions()
-        ? (props.modelOptions ?? []).map((opt) => opt.id)
-        : props.effortOptionId !== undefined
+        ? effectiveModelOptions().map((opt) => opt.id)
+        : !hasAuthoritativeModelOptions() && props.effortOptionId !== undefined
           ? [props.effortOptionId]
           : [],
     );
@@ -453,23 +566,33 @@ export function ModelPicker(props: ModelPickerProps) {
     return entries;
   });
 
+  const effortOptions = computed(() => {
+    if (hasAuthoritativeModelOptions()) return [];
+    const vals = props.effortValues ?? [];
+    const current = props.effortValue;
+    if (current !== undefined && current !== "" && !vals.includes(current)) {
+      return [current, ...vals];
+    }
+    return vals;
+  });
+
   const showEffortColumn = computed(
     () =>
       hasDynamicOptions() ||
-      (props.effortValues !== undefined && props.effortValues.length > 0) ||
+      effortOptions().length > 0 ||
       savedUnknownOptions().length > 0 ||
       (props.allowedRuntimeModes !== undefined && props.allowedRuntimeModes.length > 0),
   );
 
   const optionCurrentValue = (option: ProviderModelOption): unknown => {
-    const selected = props.selectedOptions?.[option.id];
+    const selected = effectiveSelectedOptions()[option.id];
     if (selected !== undefined) return selected;
     if (option.default !== undefined) return option.default;
     return option.values[0];
   };
 
   const optionDisplayValues = (option: ProviderModelOption): ProviderOptionValue[] => {
-    const current = props.selectedOptions?.[option.id];
+    const current = effectiveSelectedOptions()[option.id];
     if (
       (typeof current === "string" || typeof current === "boolean") &&
       !option.values.some((val) => sameOptionValue(val, current))
@@ -478,15 +601,6 @@ export function ModelPicker(props: ModelPickerProps) {
     }
     return option.values;
   };
-
-  const effortOptions = computed(() => {
-    const vals = props.effortValues ?? [];
-    const current = props.effortValue;
-    if (current !== undefined && current !== "" && !vals.includes(current)) {
-      return [current, ...vals];
-    }
-    return vals;
-  });
 
   const runtimeSelectItems = computed(() => {
     const allowed = new Set(props.allowedRuntimeModes ?? []);
@@ -502,6 +616,32 @@ export function ModelPicker(props: ModelPickerProps) {
   const isSelected = (entry: ModelCatalogEntry): boolean => {
     const sel = props.selection;
     return sel !== null && sel.instanceId === entry.instanceId && sel.model === entry.modelId;
+  };
+
+  effect(() => {
+    const envId = environmentId();
+    if (previousEnvironmentId !== undefined && previousEnvironmentId !== envId) {
+      query.set("");
+      providerFilter.set("all");
+      highlightedIndex.set(0);
+    }
+    previousEnvironmentId = envId;
+  });
+
+  effect(() => {
+    const isOpen = open();
+    const envId = environmentId();
+    if (isOpen && !wasOpen && envId !== null) {
+      void props.registry.refreshModelCatalog(envId).catch(() => undefined);
+    }
+    wasOpen = isOpen;
+  });
+
+  const triggerCatalogRefresh = () => {
+    const envId = environmentId();
+    if (envId === null || catalogLoading()) return;
+    const instanceId = activeFilterInstanceId();
+    void props.registry.refreshModelCatalog(envId, instanceId).catch(() => undefined);
   };
 
   effect(() => {
@@ -712,6 +852,18 @@ export function ModelPicker(props: ModelPickerProps) {
                 class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
               />
               <UiIconButton
+                icon="refresh"
+                size="xs"
+                disabled={environmentId() === null || catalogLoading()}
+                accessibilityLabel={
+                  activeFilterInstanceId() !== undefined
+                    ? "Refresh provider models"
+                    : "Refresh models"
+                }
+                onPress={triggerCatalogRefresh}
+                testID="model-picker-refresh"
+              />
+              <UiIconButton
                 icon="x"
                 size="xs"
                 accessibilityLabel="Close model picker"
@@ -719,6 +871,44 @@ export function ModelPicker(props: ModelPickerProps) {
                 testID="model-picker-close"
               />
             </View>
+
+            <If when={catalogLoading()}>
+              <View
+                class="shrink-0 flex-row items-center gap-2 border-b border-border/50 bg-muted/20 px-3 py-1.5"
+                testID="model-picker-loading"
+              >
+                <Text class="text-xs text-muted-foreground">
+                  {activeCatalogStatus().refreshing
+                    ? "Refreshing models…"
+                    : "Loading models…"}
+                </Text>
+              </View>
+            </If>
+
+            <If when={catalogErrorText()}>
+              {(message) => (
+                <View
+                  class="shrink-0 flex-row items-center gap-2 border-b border-red-500/30 bg-red-500/10 px-3 py-1.5"
+                  testID="model-picker-error"
+                >
+                  <UiIcon
+                    name="alertCircle"
+                    class="size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
+                  />
+                  <Text class="min-w-0 flex-1 truncate text-xs text-red-700 dark:text-red-300">
+                    {`Failed to load models: ${message()}`}
+                  </Text>
+                  <Button
+                    disabled={environmentId() === null || catalogLoading()}
+                    onPress={triggerCatalogRefresh}
+                    testID="model-picker-retry"
+                    class="h-6 shrink-0 rounded-md border border-red-500/40 bg-background/80 px-2 text-xs font-medium text-red-700 transition hover:bg-red-500/15 active:opacity-80 disabled:opacity-40 dark:text-red-300"
+                  >
+                    <Text class="text-xs font-medium">Retry</Text>
+                  </Button>
+                </View>
+              )}
+            </If>
 
             <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-0.5">
               <If when={recentEntries().length > 0}>
@@ -745,17 +935,34 @@ export function ModelPicker(props: ModelPickerProps) {
               </If>
 
               <If when={filteredEntries().length === 0}>
-                <View class="items-center gap-1 px-4 py-12">
+                <View class="items-center gap-2 px-4 py-12">
                   <Text class="text-sm font-medium text-foreground">
                     {providerFilter() === "favorites" && !searching()
                       ? "No favorite models"
-                      : "No matching models"}
+                      : catalogLoading()
+                        ? "Loading models…"
+                        : catalogErrorText() !== null
+                          ? "Could not load models"
+                          : "No matching models"}
                   </Text>
                   <Text class="text-xs text-muted-foreground">
                     {providerFilter() === "favorites" && !searching()
                       ? "Click the star next to a model to pin it here."
-                      : "Try another search term or switch providers."}
+                      : catalogLoading()
+                        ? "Fetching the latest model catalog from the server."
+                        : catalogErrorText() !== null
+                          ? catalogErrorText() ?? "Check the provider and try again."
+                          : "Try another search term or switch providers."}
                   </Text>
+                  <If when={catalogErrorText() !== null && !catalogLoading()}>
+                    <Button
+                      onPress={triggerCatalogRefresh}
+                      testID="model-picker-empty-retry"
+                      class="mt-1 h-7 rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition hover:bg-accent/70 active:opacity-80"
+                    >
+                      <Text class="text-xs font-medium">Retry</Text>
+                    </Button>
+                  </If>
                 </View>
               </If>
 
@@ -788,7 +995,7 @@ export function ModelPicker(props: ModelPickerProps) {
               <View class="flex-1 min-h-0 gap-1.5">
                 <If when={hasDynamicOptions()}>
                   <Scroll class="flex-1 min-h-0" contentClass="gap-2.5">
-                    <Each of={props.modelOptions ?? []} key={(opt) => opt.id}>
+                    <Each of={effectiveModelOptions()} key={(opt) => opt.id}>
                       {(opt) => (
                         <View class="gap-1">
                           <If when={isBooleanModelOption(opt())}>
@@ -1014,6 +1221,11 @@ function ModelListRow(props: {
         <If when={props.showProvider === true}>
           <Text class="shrink-0 text-xs text-muted-foreground/70">
             {props.entry().providerName}
+          </Text>
+        </If>
+        <If when={props.entry().unavailable}>
+          <Text class="shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 text-[10px] font-medium text-muted-foreground">
+            Unavailable
           </Text>
         </If>
         <View class="flex-1" />

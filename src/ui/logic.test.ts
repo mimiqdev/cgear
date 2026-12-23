@@ -2,7 +2,7 @@ import { expect, test } from "nsh/test";
 
 import type { ProviderModelInfo, ThreadShell } from "../contracts";
 import type { SavedEnvironment } from "../runtime";
-import { RpcHttpError } from "../runtime";
+import { EnvironmentStore, RpcHttpError } from "../runtime";
 import {
   MAX_HANDOFF_BUNDLE_BYTES,
   buildThreadTreeRows,
@@ -13,6 +13,8 @@ import {
   describePairingError,
   effectiveRuntimeModeCeiling,
   encodeModelValue,
+  findModelInfo,
+  modelsForInstance,
   formatBytes,
   formatPayload,
   handoffModeLabel,
@@ -252,4 +254,15 @@ test("Phase 2/3 helpers format VCS, diff, checkpoints, bundles, and handoffs", (
   ]);
 
   expect(stripAnsi("\u001b[31mred\u001b[0m normal")).toBe("red normal");
+});
+
+test("composer model lookup is scoped to the selected instance and respects empty catalogs", () => {
+  const store = new EnvironmentStore("catalog-test");
+  store.setModels("one", [{ id: "shared", label: "One" }]);
+  store.setModels("two", [{ id: "shared", label: "Two" }]);
+  expect(findModelInfo(store, "two", "shared")?.label).toBe("Two");
+  store.setModels("two", []);
+  expect(findModelInfo(store, "two", "shared")).toBeNull();
+  store.setProviders([]);
+  expect(modelsForInstance(store, "one")).toEqual([]);
 });
