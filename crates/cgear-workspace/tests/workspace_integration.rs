@@ -1649,3 +1649,35 @@ fn script_metadata_and_invalid_entries_are_scoped_to_the_workspace() {
     assert_eq!(dev["autoOpenPreview"], true);
     assert_eq!(result.scripts[1].command, "npm run 'dev app'");
 }
+
+#[test]
+fn individual_git_actions_treat_pathspecs_as_literal_and_restore_staged_deletion() {
+    let temp = TestDir::new("vcs-literal-actions");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    for path in ["a*.txt", "a[1].txt", "a1.txt", ":(glob)*", " pad "] {
+        fs::write(repo.join(path), "base").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "base"]);
+    fs::write(repo.join("a1.txt"), "preserve").unwrap();
+    for path in ["a*.txt", "a[1].txt", ":(glob)*", " pad "] {
+        fs::write(repo.join(path), "edit").unwrap();
+        git_stage_file(&repo, path).unwrap();
+        assert_eq!(git(&repo, &["show", ":a1.txt"]), "base");
+        git_stage_file(&repo, "a1.txt").unwrap();
+        git_unstage_file(&repo, path).unwrap();
+        assert_eq!(git(&repo, &["diff", "--cached", "--name-only"]), "a1.txt");
+        git_discard_file(&repo, path).unwrap();
+        assert_eq!(fs::read_to_string(repo.join(path)).unwrap(), "base");
+        assert_eq!(git(&repo, &["show", ":a1.txt"]), "preserve");
+        git_unstage_file(&repo, "a1.txt").unwrap();
+    }
+    git(&repo, &["--literal-pathspecs", "rm", "--", "a*.txt"]);
+    git_discard_file(&repo, "a*.txt").unwrap();
+    assert_eq!(fs::read_to_string(repo.join("a*.txt")).unwrap(), "base");
+    assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "preserve");
+    fs::write(repo.join(".git/index.lock"), "busy").unwrap();
+    assert!(git_discard_file(&repo, "a1.txt").is_err());
+    assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "preserve");
+}

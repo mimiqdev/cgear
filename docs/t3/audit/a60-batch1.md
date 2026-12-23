@@ -119,3 +119,9 @@ nsh test src/ui/checkpointRollback.test.tsx
 - 本地解析主远端的 HEAD，缺失时尝试远端和本地 main、master，使用完整引用名以避开同名标签。不抓取远端，不推断无基准时的提交数。未实现上游所有基准优先级、缓存或托管平台默认分支发现。
 - Changes 已跟踪时显示双向计数，未跟踪时按情况提示本地、无上游或相对基准的新增提交。分支未附着时隐藏计数。仅跟踪关系变化也能触发更新。
 - `cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 135 项通过，含未出生分支、同名标签、非 origin 远端、分离 HEAD 与上游和默认基准不同的场景。NSH 类型检查与 529 项测试通过。隔离 Chromium 99 项通过，验证本地新增 1 个提交与推送后上游同步两种展示。证据目录 `2026-12-23T18-33-49-190Z-40e02a42-ab24-4ecb-adaa-37a9f13555ad`。
+
+## 2026-12-24 逐文件操作
+
+参考 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/vcs/GitVcsDriverCore.ts` 中 commitPathspecs。C-Gear 使用相对工作区的字面路径暂存、取消暂存和丢弃，避免通配符、字符类或 Git 特殊路径语法误选邻近文件。丢弃前分别检查索引和 HEAD，已暂存删除可从 HEAD 恢复。恢复命令失败直接报错，避免误删工作文件。
+
+隔离临时仓库 workspace_integration 21 项、服务端 peer_handoff_integration 5 项通过。特殊文件名操作未在浏览器实测。

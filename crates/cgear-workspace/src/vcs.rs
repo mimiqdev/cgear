@@ -776,7 +776,7 @@ pub fn git_stage_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<()>
         bail!("path must name a file: {rel_path}");
     }
     let root = root_path.as_ref();
-    run_git_stdout(root, &["add", "--", normalized.as_str()]).map(|_| ())
+    run_git_stdout(root, &["--literal-pathspecs", "add", "--", normalized.as_str()]).map(|_| ())
 }
 
 /// Unstage one workspace-relative file.
@@ -787,9 +787,9 @@ pub fn git_unstage_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<(
     }
     let root = root_path.as_ref();
     if git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
-        run_git_stdout(root, &["reset", "-q", "HEAD", "--", normalized.as_str()]).map(|_| ())
+        run_git_stdout(root, &["--literal-pathspecs", "reset", "-q", "HEAD", "--", normalized.as_str()]).map(|_| ())
     } else {
-        run_git_stdout(root, &["rm", "--cached", "-q", "--", normalized.as_str()]).map(|_| ())
+        run_git_stdout(root, &["--literal-pathspecs", "rm", "--cached", "-q", "--", normalized.as_str()]).map(|_| ())
     }
 }
 
@@ -884,41 +884,27 @@ pub fn git_discard_file(
     // itself rather than its target inside the workspace.
     let target = canonical_root.join(&normalized_path);
 
-    let tracked = git_succeeds(
-        root,
-        &["ls-files", "--error-unmatch", "--", normalized.as_str()],
-    );
-    if tracked {
-        let has_head = git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-        if has_head {
-            let checkout_args = ["checkout", "HEAD", "--", normalized.as_str()];
-            let output = run_git_output(root, &checkout_args)
-                .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-            if !output.status.success() {
-                // The path is staged but absent from HEAD (e.g. a newly added file).
-                // Unstage it, then remove the working copy so discard leaves a clean tree.
-                let reset_args = ["reset", "-q", "HEAD", "--", normalized.as_str()];
-                let reset = run_git_output(root, &reset_args)
-                    .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-                if !reset.status.success() {
-                    return Err(WorkspaceBackendError::CommandFailed(
-                        command_failure(&reset_args, &reset).to_string(),
-                    ));
-                }
-                remove_discard_target(&target)?;
-            }
-        } else {
-            let rm_args = ["rm", "--cached", "-q", "--", normalized.as_str()];
-            let output = run_git_output(root, &rm_args)
-                .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-            if !output.status.success() {
-                return Err(WorkspaceBackendError::CommandFailed(
-                    command_failure(&rm_args, &output).to_string(),
-                ));
-            }
-            remove_discard_target(&target)?;
-        }
+    let git = |args: &[&str]| {
+        run_git_stdout(root, args)
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))
+    };
+    let path = normalized.as_str();
+    let indexed = !git(&["--literal-pathspecs", "ls-files", "-z", "--", path])?.is_empty();
+    let head = run_git_output(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+    if !head.status.success() && head.status.code() != Some(1) {
+        return Err(WorkspaceBackendError::CommandFailed(stderr_trim(&head.stderr)));
+    }
+    // A staged deletion is absent from the index. Check the tree independently.
+    // Never interpret a failed restore as permission to delete a working file.
+    if head.status.success() && (indexed ||
+        !git(&["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", path])?.is_empty())
+    {
+        git(&["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", path])?;
     } else {
+        if indexed {
+            git(&["--literal-pathspecs", "rm", "--cached", "-q", "--", path])?;
+        }
         remove_discard_target(&target)?;
     }
 
