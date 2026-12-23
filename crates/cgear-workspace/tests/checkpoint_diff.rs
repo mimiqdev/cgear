@@ -14,7 +14,8 @@ struct TestDir {
 
 impl TestDir {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("cgear-cp-diff-{label}-{}", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("cgear-cp-diff-{label}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -107,7 +108,11 @@ fn diff_thread_repositories_returns_turn_ranges_and_split_repository_patches() {
     assert!(full_diff.contains("root turn2"));
     assert!(full_diff.contains("alpha turn2"));
     assert!(full_diff.contains("beta turn2"));
-    assert_eq!(full_repos.len(), 3, "root + both nested repos: {full_repos:?}");
+    assert_eq!(
+        full_repos.len(),
+        3,
+        "root + both nested repos: {full_repos:?}"
+    );
     assert_eq!(full_repos[0].relative_path, ".");
     assert!(full_repos[0].diff.contains("root turn2"));
     assert!(!full_repos[0].diff.contains("packages/alpha"));
@@ -244,7 +249,7 @@ fn nested_repository_discovery_is_not_limited_to_six_levels() {
     init_repo(&deep);
     write_and_commit(&deep, &[("deep.txt", "deep base\n")], "deep base");
 
-    let discovered = discover_nested_git_repositories(&root);
+    let discovered = discover_nested_git_repositories(&root).unwrap();
     assert!(
         discovered
             .iter()
@@ -267,4 +272,136 @@ fn nested_repository_discovery_is_not_limited_to_six_levels() {
                 && repo.diff.contains("deep turn")),
         "deep repository missing from diff: {repos:?}"
     );
+}
+
+#[test]
+fn rollback_checks_every_checkout_before_restoring_any_files() {
+    use cgear_workspace::{check_rollback_safety, rollback_to_checkpoint};
+    for root_is_git in [true, false] {
+        let temp = TestDir::new("rollback");
+        let root = temp.join("project");
+        if root_is_git {
+            init_repo(&root);
+            write_and_commit(&root, &[("base", "original")], "root");
+        }
+        let a = root.join("a");
+        let b = root.join("b");
+        for repo in [&a, &b] {
+            init_repo(repo);
+            write_and_commit(repo, &[("tracked", "original")], "base");
+        }
+        let tid = ThreadId::new("multi");
+        let (reference, _) = capture_checkpoint(&root, &tid, &RunId::new("one")).unwrap();
+        for repo in [&a, &b] {
+            write_file(repo, "tracked", "later");
+        }
+        if root_is_git {
+            write_file(&root, "base", "later");
+        }
+        let assert_blocked = || {
+            let safety = check_rollback_safety(&root, &reference).unwrap();
+            assert!(!safety.safe, "{safety:?}");
+            assert!(rollback_to_checkpoint(&root, &reference).is_err());
+            assert_eq!(fs::read_to_string(a.join("tracked")).unwrap(), "later");
+            if root_is_git {
+                assert_eq!(fs::read_to_string(root.join("base")).unwrap(), "later");
+            }
+        };
+        write_file(&b, ".git/index.lock", "");
+        assert_blocked();
+        fs::remove_file(b.join(".git/index.lock")).unwrap();
+        fs::rename(&b, temp.join("moved")).unwrap();
+        assert_blocked();
+        let err =
+            diff_thread_repositories(&root, &tid, None, &reference, &reference, false).unwrap_err();
+        assert!(err.to_string().contains("repository b"), "{err}");
+        fs::rename(temp.join("moved"), &b).unwrap();
+        let original = git(&b, &["rev-parse", &reference]);
+        git(&b, &["update-ref", "-d", &reference]);
+        assert_blocked();
+        git(&b, &["update-ref", &reference, "HEAD"]);
+        assert_blocked();
+        git(&b, &["update-ref", &reference, &original]);
+        let safety = check_rollback_safety(&root, &reference).unwrap();
+        assert!(safety.safe, "{safety:?}");
+        assert!(safety.dirty_files.contains(&"b/tracked".to_owned()));
+        rollback_to_checkpoint(&root, &reference).unwrap();
+        for repo in [&a, &b] {
+            assert_eq!(
+                fs::read_to_string(repo.join("tracked")).unwrap(),
+                "original"
+            );
+        }
+        if root_is_git {
+            assert_eq!(fs::read_to_string(root.join("base")).unwrap(), "original");
+        }
+    }
+}
+
+#[test]
+fn broken_nested_checkout_cannot_be_silently_omitted() {
+    let temp = TestDir::new("broken");
+    let root = temp.join("project");
+    init_repo(&root);
+    write_and_commit(&root, &[(".gitignore", "/broken/\n")], "root");
+    write_file(&root, "broken/.git", "gitdir: missing");
+    let tid = ThreadId::new("capture");
+    assert!(capture_baseline_checkpoint(&root, &tid).is_err());
+    assert!(capture_checkpoint(&root, &tid, &RunId::new("one")).is_err());
+}
+
+#[test]
+fn mixed_batches_and_reclassified_ignored_files() {
+    use cgear_workspace::{check_rollback_safety, rollback_to_checkpoint};
+    let temp = TestDir::new("mixed");
+    let root = temp.join("project");
+    let a = root.join("a");
+    let b = root.join("b");
+    for repo in [&a, &b] {
+        init_repo(repo);
+        write_and_commit(repo, &[("tracked", "original")], "base");
+    }
+    let tid = ThreadId::new("multi");
+    let run = RunId::new("one");
+    let (reference, _) = capture_checkpoint(&root, &tid, &run).unwrap();
+    let old = git(&b, &["rev-parse", &reference]);
+    capture_checkpoint(&root, &tid, &run).unwrap();
+    let new = git(&b, &["rev-parse", &reference]);
+    git(&b, &["update-ref", &reference, &old]);
+    write_file(&a, ".gitignore", "local-only\n");
+    write_file(&a, "local-only", "retain");
+    write_file(&a, "extra", "remove");
+    assert!(!check_rollback_safety(&root, &reference).unwrap().safe);
+    assert!(rollback_to_checkpoint(&root, &reference).is_err());
+    assert!(diff_thread_repositories(&root, &tid, None, &reference, &reference, false).is_err());
+    assert!(a.join("extra").exists());
+    git(&b, &["update-ref", &reference, &new]);
+    rollback_to_checkpoint(&root, &reference).unwrap();
+    assert!(!a.join("extra").exists());
+    assert_eq!(fs::read_to_string(a.join("local-only")).unwrap(), "retain");
+}
+
+#[test]
+fn outer_tree_cannot_overwrite_files_owned_by_a_nested_checkout() {
+    use cgear_workspace::{check_rollback_safety, rollback_to_checkpoint};
+    let temp = TestDir::new("overlap");
+    let root = temp.join("project");
+    let child = root.join("child");
+    init_repo(&root);
+    write_and_commit(&root, &[("child/shared", "initial")], "root");
+    init_repo(&child);
+    write_and_commit(&child, &[("shared", "initial")], "child");
+    let (reference, _) =
+        capture_checkpoint(&root, &ThreadId::new("multi"), &RunId::new("one")).unwrap();
+    write_file(&child, "shared", "later");
+    let safety = check_rollback_safety(&root, &reference).unwrap();
+    assert!(!safety.safe);
+    assert!(
+        safety
+            .reason
+            .unwrap()
+            .contains("overlaps nested repository")
+    );
+    assert!(rollback_to_checkpoint(&root, &reference).is_err());
+    assert_eq!(fs::read_to_string(child.join("shared")).unwrap(), "later");
 }

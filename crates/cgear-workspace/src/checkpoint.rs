@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cgear_contracts::{CheckpointRollbackSafety, RunId, ThreadId, ThreadTurnRepositoryDiff};
 
 use crate::vcs::{
@@ -63,34 +63,34 @@ const NESTED_REPO_SKIP_NAMES: &[&str] = &[".git", "node_modules", "target", ".ns
 
 /// Discover nested Git repositories inside `root_path` (excluding `root_path` itself).
 /// Returns `(canonical_repo_path, posix_relative_path)` sorted by `relative_path`.
-pub fn discover_nested_git_repositories(root_path: impl AsRef<Path>) -> Vec<(PathBuf, String)> {
-    let Ok(root) = fs::canonicalize(root_path.as_ref()) else {
-        return Vec::new();
-    };
+pub fn discover_nested_git_repositories(
+    root_path: impl AsRef<Path>,
+) -> Result<Vec<(PathBuf, String)>> {
+    let root = fs::canonicalize(root_path.as_ref())?;
     let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
     while let Some((dir, rel)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let entries = fs::read_dir(&dir)
+            .with_context(|| format!("scan repositories in {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 directory under {}", dir.display()))?;
             if NESTED_REPO_SKIP_NAMES.contains(&name.as_str()) {
                 continue;
             }
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                continue;
-            }
             let child_rel = if rel.is_empty() {
                 name
             } else {
                 format!("{rel}/{name}")
             };
-            if path.join(".git").exists() {
+            if path.join(".git").try_exists()? {
                 let canonical = fs::canonicalize(&path).unwrap_or(path);
                 found.push((canonical, child_rel));
             } else {
@@ -99,26 +99,20 @@ pub fn discover_nested_git_repositories(root_path: impl AsRef<Path>) -> Vec<(Pat
         }
     }
     found.sort_by(|a, b| a.1.cmp(&b.1));
-    found
+    Ok(found)
 }
 
 fn ensure_git_worktree(root: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(root)
         .with_context(|| format!("workspace root does not exist: {}", root.display()))?;
     let output = run_git_output(&canonical, &["rev-parse", "--is-inside-work-tree"])?;
-    if !output.status.success()
-        || String::from_utf8_lossy(&output.stdout).trim() != "true"
-    {
+    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "true" {
         bail!("{} is not a Git repository", root.display());
     }
     Ok(canonical)
 }
 
-fn run_with_index(
-    root: &Path,
-    index_path: &Path,
-    args: &[&str],
-) -> Result<std::process::Output> {
+fn run_with_index(root: &Path, index_path: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut command = git_base_command(root);
     command.env("GIT_INDEX_FILE", index_path);
     command.args(args);
@@ -129,10 +123,7 @@ fn run_with_index(
 
 /// Capture the working tree into a throwaway index and run `action` against it.
 /// The real Git index, HEAD, and branch history are never modified.
-fn with_working_tree_index<T>(
-    root: &Path,
-    action: impl FnOnce(&Path) -> Result<T>,
-) -> Result<T> {
+fn with_working_tree_index<T>(root: &Path, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let unique = uuid::Uuid::new_v4();
     let index_path = std::env::temp_dir().join(format!("cgear-checkpoint-index-{unique}.idx"));
     let lock_path = PathBuf::from(format!("{}.lock", index_path.display()));
@@ -167,11 +158,7 @@ fn with_working_tree_index<T>(
     outcome
 }
 
-fn capture_single_repo_ref(
-    root: &Path,
-    git_ref: &str,
-    message: &str,
-) -> Result<(String, String)> {
+fn prepare_snapshot(root: &Path, message: &str) -> Result<(String, String)> {
     with_working_tree_index(root, |index_path| {
         let has_head = git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
         let tree_output = run_with_index(root, index_path, &["write-tree"])?;
@@ -224,8 +211,7 @@ fn capture_single_repo_ref(
             bail!("git commit-tree produced an empty commit id");
         }
 
-        run_git_stdout(root, &["update-ref", git_ref, &commit_sha])?;
-        Ok((git_ref.to_owned(), tree_sha))
+        Ok((commit_sha, tree_sha))
     })
 }
 
@@ -237,41 +223,29 @@ pub fn capture_baseline_checkpoint(
     root_path: impl AsRef<Path>,
     thread_id: &ThreadId,
 ) -> Result<(String, String)> {
-    let canonical_root = fs::canonicalize(root_path.as_ref())
-        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
+    let canonical_root = fs::canonicalize(root_path.as_ref()).with_context(|| {
+        format!(
+            "workspace root does not exist: {}",
+            root_path.as_ref().display()
+        )
+    })?;
     let git_ref = baseline_checkpoint_ref(thread_id);
     let message = format!("cgear baseline {thread_id}");
     let tree_spec = format!("{git_ref}^{{tree}}");
-    let nested = discover_nested_git_repositories(&canonical_root);
-
-    let mut primary_result: Option<(String, String)> = None;
-    if let Ok(root) = ensure_git_worktree(&canonical_root) {
-        let res = if git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &tree_spec]) {
-            let tree_sha = run_git_stdout(&root, &["rev-parse", "--verify", &tree_spec])?;
-            (git_ref.clone(), tree_sha)
+    let repos = checkpoint_repositories(&canonical_root)?;
+    let mut primary = None;
+    for (root, label) in repos {
+        let tree = if git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &tree_spec]) {
+            run_git_stdout(&root, &["rev-parse", "--verify", &tree_spec])?
         } else {
-            capture_single_repo_ref(&root, &git_ref, &message)?
+            let (commit, tree) = prepare_snapshot(&root, &message)
+                .with_context(|| format!("baseline capture failed for {label}"))?;
+            run_git_stdout(&root, &["update-ref", &git_ref, &commit, ""])?;
+            tree
         };
-        primary_result = Some(res);
+        primary.get_or_insert(tree);
     }
-
-    for (nested_root, _) in nested {
-        let res = if git_succeeds(&nested_root, &["rev-parse", "--verify", "--quiet", &tree_spec]) {
-            run_git_stdout(&nested_root, &["rev-parse", "--verify", &tree_spec])
-                .map(|sha| (git_ref.clone(), sha))
-        } else {
-            capture_single_repo_ref(&nested_root, &git_ref, &message)
-        };
-        if primary_result.is_none()
-            && let Ok(pair) = res
-        {
-            primary_result = Some(pair);
-        }
-    }
-
-    primary_result.ok_or_else(|| {
-        anyhow::anyhow!("{} is not a Git repository", root_path.as_ref().display())
-    })
+    Ok((git_ref, primary.context("no baseline repository")?))
 }
 
 /// Capture the entire working tree of `root_path` (and any nested Git repositories) as a hidden
@@ -282,64 +256,250 @@ pub fn capture_checkpoint(
     thread_id: &ThreadId,
     run_id: &RunId,
 ) -> Result<(String, String)> {
-    let canonical_root = fs::canonicalize(root_path.as_ref())
-        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
+    let canonical_root = fs::canonicalize(root_path.as_ref()).with_context(|| {
+        format!(
+            "workspace root does not exist: {}",
+            root_path.as_ref().display()
+        )
+    })?;
     let git_ref = checkpoint_ref(thread_id, run_id);
-    let message = format!("cgear checkpoint {}/{}", thread_id, run_id);
-    let nested = discover_nested_git_repositories(&canonical_root);
-
-    let mut primary_result: Option<(String, String)> = None;
-    if let Ok(root) = ensure_git_worktree(&canonical_root) {
-        primary_result = Some(capture_single_repo_ref(&root, &git_ref, &message)?);
+    let repos = checkpoint_repositories(&canonical_root)?;
+    let labels: Vec<_> = repos.iter().map(|(_, label)| label.as_str()).collect();
+    let batch = uuid::Uuid::new_v4().to_string();
+    let mut snapshots = Vec::new();
+    for (root, label) in &repos {
+        // Every member records the complete set, even in a plain container without a root ref.
+        let scope = serde_json::to_string(&(&git_ref, &batch, &labels, label))?;
+        let message = format!("cgear checkpoint {thread_id}/{run_id}\n\nCgear-Scope: {scope}");
+        let pair = prepare_snapshot(root, &message)
+            .with_context(|| format!("checkpoint capture failed for {label}"))?;
+        snapshots.push(pair);
     }
-
-    for (nested_root, _) in nested {
-        if let Ok(pair) = capture_single_repo_ref(&nested_root, &git_ref, &message)
-            && primary_result.is_none()
-        {
-            primary_result = Some(pair);
-        }
+    // Prepare every object before publishing any ref. A failed publication still
+    // cannot pass rollback preflight with a mixture of two capture batches.
+    for ((root, label), (commit, _)) in repos.iter().zip(&snapshots) {
+        run_git_stdout(root, &["update-ref", &git_ref, commit])
+            .with_context(|| format!("cannot publish checkpoint for {label}"))?;
     }
-
-    primary_result.ok_or_else(|| {
-        anyhow::anyhow!("{} is not a Git repository", root_path.as_ref().display())
-    })
+    Ok((git_ref, snapshots[0].1.clone()))
 }
 
-/// Verify that `git_ref` exists and list any currently dirty files in the checkout.
+fn checkpoint_repositories(root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let mut repos = discover_nested_git_repositories(root)?;
+    if root.join(".git").try_exists()? || ensure_git_worktree(root).is_ok() {
+        repos.insert(0, (root.to_owned(), ".".into()));
+    }
+    ensure!(
+        !repos.is_empty(),
+        "{} is not a Git repository",
+        root.display()
+    );
+    let mut common_dirs = HashSet::new();
+    for (path, label) in &repos {
+        let common = run_git_stdout(path, &["rev-parse", "--git-common-dir"])
+            .with_context(|| format!("cannot read repository {label}"))?;
+        ensure!(
+            common_dirs.insert(fs::canonicalize(path.join(common))?),
+            "repository {label} shares checkpoint refs with another checkout"
+        );
+    }
+    Ok(repos)
+}
+
+struct RestoreTarget {
+    root: PathBuf,
+    tree: String,
+    cleanup: Vec<PathBuf>,
+}
+
+// Never let the outer checkout replace a nested worktree with a file or rewrite its contents.
+fn plan_cleanup(root: &Path, tree: &str, nested: &[&str]) -> Result<Vec<PathBuf>> {
+    let listing = run_git_output(root, &["ls-tree", "-r", "-z", tree])?;
+    ensure!(
+        listing.status.success(),
+        "cannot enumerate checkpoint files"
+    );
+    let mut files = HashSet::new();
+    for record in std::str::from_utf8(&listing.stdout)?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+    {
+        let (meta, name) = record.split_once('\t').context("invalid tree entry")?;
+        let path = Path::new(name);
+        for child in nested {
+            let other = Path::new(child);
+            ensure!(
+                (path == other && meta.starts_with("160000 "))
+                    || (!path.starts_with(other) && !other.starts_with(path)),
+                "checkpoint path {name} overlaps nested repository {child}"
+            );
+        }
+        files.insert(path);
+    }
+    // Enumerate before read-tree can replace .gitignore. Never recursively remove a directory.
+    let output = run_git_output(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    ensure!(output.status.success(), "cannot enumerate untracked files");
+    let mut cleanup = Vec::new();
+    for name in std::str::from_utf8(&output.stdout)?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+    {
+        let path = Path::new(name);
+        ensure!(
+            path.is_relative() && !name.split('/').any(|s| matches!(s, ".." | ".git")),
+            "unsafe file path"
+        );
+        if name.ends_with('/')
+            || files.contains(path)
+            || nested.iter().any(|repo| path.starts_with(repo))
+        {
+            continue;
+        }
+        cleanup.push(root.join(path));
+    }
+    Ok(cleanup)
+}
+
+fn read_scope(path: &Path, label: &str, git_ref: &str) -> Result<(String, String, Vec<String>)> {
+    let commit = run_git_stdout(
+        path,
+        &["rev-parse", "--verify", &format!("{git_ref}^{{commit}}")],
+    )
+    .with_context(|| format!("checkpoint ref {git_ref} does not exist in {label}"))?;
+    let message = run_git_stdout(
+        path,
+        &["log", "-1", "--no-show-signature", "--format=%B", &commit],
+    )?;
+    let scope = message
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("Cgear-Scope: "))
+        .with_context(|| format!("missing checkpoint scope for repository {label}"))?;
+    let (reference, capture, members, owner): (String, String, Vec<String>, String) =
+        serde_json::from_str(scope)?;
+    uuid::Uuid::parse_str(&capture)?;
+    ensure!(
+        reference == git_ref && owner == *label,
+        "checkpoint repository set changed at {label}"
+    );
+    Ok((commit, capture, members))
+}
+
+// Only compare repositories present at this endpoint. Newer checkouts may be absent,
+// but every member recorded at capture time must still be accessible.
+fn verify_diff_scope(repos: &[(PathBuf, String)], git_ref: &str) -> Result<()> {
+    let mut expected = None;
+    let mut observed = HashSet::new();
+    for (path, label) in repos {
+        if !checkpoint_ref_exists(path, git_ref) {
+            continue;
+        }
+        let (_, batch, members) = read_scope(path, label, git_ref)?;
+        let scope = (batch, members);
+        ensure!(
+            expected.get_or_insert_with(|| scope.clone()) == &scope,
+            "mixed checkpoint captures at {label}"
+        );
+        observed.insert(label.as_str());
+    }
+    let (_, members) = expected.with_context(|| {
+        let checked = repos
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect::<Vec<_>>();
+        format!(
+            "checkpoint ref {git_ref} does not exist in any checked repository: {}",
+            checked.join(", ")
+        )
+    })?;
+    for label in &members {
+        ensure!(
+            observed.contains(label.as_str()),
+            "checkpoint ref {git_ref} does not exist for repository {label}"
+        );
+    }
+    ensure!(
+        observed.len() == members.len(),
+        "checkpoint membership mismatch for {git_ref}"
+    );
+    Ok(())
+}
+
+fn restore_plan(root: &Path, git_ref: &str, dirty: &mut Vec<String>) -> Result<Vec<RestoreTarget>> {
+    ensure!(
+        git_ref.starts_with("refs/cgear/checkpoints/")
+            && git_succeeds(root, &["check-ref-format", git_ref]),
+        "invalid checkpoint ref: {git_ref}"
+    );
+    let repos = checkpoint_repositories(&fs::canonicalize(root)?)?;
+    let labels: Vec<_> = repos.iter().map(|(_, label)| label.as_str()).collect();
+    let mut targets = Vec::new();
+    let mut batch = None;
+    for (path, label) in &repos {
+        let prefix = run_git_stdout(path, &["rev-parse", "--show-prefix"])?;
+        ensure!(
+            prefix.is_empty(),
+            "cannot restore a partial repository at {label}"
+        );
+        let lock = run_git_stdout(path, &["rev-parse", "--git-path", "index.lock"])?;
+        ensure!(
+            !path.join(lock).try_exists()?,
+            "repository {label} has an active Git index lock"
+        );
+        let (commit, capture, members) = read_scope(path, label, git_ref)?;
+        ensure!(
+            members == labels,
+            "checkpoint repository set changed at {label}"
+        );
+        ensure!(
+            batch.get_or_insert_with(|| capture.clone()) == &capture,
+            "mixed checkpoint captures at {label}"
+        );
+        let tree = run_git_stdout(
+            path,
+            &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+        )?;
+        let children = if label == "." { &labels[1..] } else { &[][..] };
+        let cleanup = plan_cleanup(path, &tree, children)?;
+        run_git_stdout(
+            path,
+            &[
+                "read-tree",
+                "--no-recurse-submodules",
+                "--dry-run",
+                "--reset",
+                "-u",
+                &tree,
+            ],
+        )
+        .with_context(|| format!("cannot restore repository {label}"))?;
+        for entry in crate::vcs::git_status(path)?.entries {
+            dirty.push(if label == "." {
+                entry.path
+            } else {
+                format!("{label}/{}", entry.path)
+            });
+        }
+        targets.push(RestoreTarget {
+            root: path.clone(),
+            tree,
+            cleanup,
+        });
+    }
+    Ok(targets)
+}
+
 pub fn check_rollback_safety(
     root_path: impl AsRef<Path>,
     git_ref: &str,
 ) -> Result<CheckpointRollbackSafety> {
-    let root = ensure_git_worktree(root_path.as_ref())?;
-    let dirty_files = crate::vcs::git_status(&root)?
-        .entries
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect::<Vec<_>>();
-
-    if git_ref.trim().is_empty() || git_ref.starts_with('-') {
-        return Ok(CheckpointRollbackSafety {
-            safe: false,
-            reason: Some(format!("invalid checkpoint ref: {git_ref}")),
-            dirty_files,
-        });
-    }
-    let spec = format!("{git_ref}^{{tree}}");
-    let exists = git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &spec]);
-    if exists {
-        Ok(CheckpointRollbackSafety {
-            safe: true,
-            reason: None,
-            dirty_files,
-        })
-    } else {
-        Ok(CheckpointRollbackSafety {
-            safe: false,
-            reason: Some(format!("checkpoint ref {git_ref} does not exist")),
-            dirty_files,
-        })
-    }
+    let mut dirty_files = Vec::new();
+    let result = restore_plan(root_path.as_ref(), git_ref, &mut dirty_files);
+    Ok(CheckpointRollbackSafety {
+        safe: result.is_ok(),
+        reason: result.err().map(|error| format!("{error:#}")),
+        dirty_files,
+    })
 }
 
 /// Resolve the parent commit of checkpoint `git_ref`, or `EMPTY_TREE_SHA` if it is a root commit.
@@ -384,7 +544,10 @@ pub fn diff_checkpoint_refs_with_excludes(
         bail!("invalid from checkpoint ref: {from_ref}");
     }
     let from_tree_spec = format!("{from}^{{tree}}");
-    if !git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &from_tree_spec]) {
+    if !git_succeeds(
+        &root,
+        &["rev-parse", "--verify", "--quiet", &from_tree_spec],
+    ) {
         bail!("checkpoint ref {from} does not exist");
     }
 
@@ -403,16 +566,29 @@ pub fn diff_checkpoint_refs_with_excludes(
             bail!("invalid to checkpoint ref: {target_raw}");
         }
         let target_tree_spec = format!("{target}^{{tree}}");
-        if !git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &target_tree_spec]) {
+        if !git_succeeds(
+            &root,
+            &["rev-parse", "--verify", "--quiet", &target_tree_spec],
+        ) {
             bail!("checkpoint ref {target} does not exist");
         }
         let from_is_commit = git_succeeds(
             &root,
-            &["rev-parse", "--verify", "--quiet", &format!("{from}^{{commit}}")],
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{from}^{{commit}}"),
+            ],
         );
         let target_is_commit = git_succeeds(
             &root,
-            &["rev-parse", "--verify", "--quiet", &format!("{target}^{{commit}}")],
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{target}^{{commit}}"),
+            ],
         );
         if from_is_commit && target_is_commit {
             owned_args.push(format!("{from}..{target}"));
@@ -568,13 +744,18 @@ pub fn diff_thread_repositories(
     first_ref: &str,
     ignore_whitespace: bool,
 ) -> Result<(String, bool, Vec<ThreadTurnRepositoryDiff>)> {
-    let canonical_root = fs::canonicalize(root_path.as_ref())
-        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
-    let root_is_git = ensure_git_worktree(&canonical_root).ok();
-    let nested = discover_nested_git_repositories(&canonical_root);
-    if root_is_git.is_none() && nested.is_empty() {
-        bail!("{} is not a Git repository", root_path.as_ref().display());
+    let canonical_root = fs::canonicalize(root_path.as_ref()).with_context(|| {
+        format!(
+            "workspace root does not exist: {}",
+            root_path.as_ref().display()
+        )
+    })?;
+    let mut nested = checkpoint_repositories(&canonical_root)?;
+    verify_diff_scope(&nested, to_ref)?;
+    if let Some(from) = explicit_from_ref {
+        verify_diff_scope(&nested, from)?;
     }
+    let root_is_git = (nested[0].1 == ".").then(|| nested.remove(0).0);
 
     let mut nested_ranges = Vec::new();
     for (nested_root, rel_path) in nested {
@@ -705,31 +886,27 @@ pub fn diff_thread_repositories(
 /// Restore the working tree of `root_path` to the tree captured by `git_ref`. Untracked,
 /// non-ignored files absent from the checkpoint are removed; branch history and HEAD stay put.
 pub fn rollback_to_checkpoint(root_path: impl AsRef<Path>, git_ref: &str) -> Result<()> {
-    let root = ensure_git_worktree(root_path.as_ref())?;
-    if git_ref.trim().is_empty() || git_ref.starts_with('-') {
-        bail!("invalid checkpoint ref: {git_ref}");
+    let targets = restore_plan(root_path.as_ref(), git_ref, &mut Vec::new())?;
+    for target in targets {
+        restore_tree(&target.root, &target.tree, &target.cleanup)
+            .with_context(|| format!("failed to restore {}", target.root.display()))?;
     }
-    let spec = format!("{git_ref}^{{tree}}");
-    let tree_sha = run_git_stdout(&root, &["rev-parse", "--verify", &spec])
-        .with_context(|| format!("checkpoint ref {git_ref} does not exist"))?;
+    Ok(())
+}
 
-    let tree_output = run_git_output(&root, &["ls-tree", "-r", "-z", "--name-only", &tree_sha])?;
-    if !tree_output.status.success() {
-        bail!(
-            "git ls-tree failed: {}",
-            String::from_utf8_lossy(&tree_output.stderr).trim()
-        );
-    }
-    let tree_paths: HashSet<String> = tree_output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-        .map(|record| String::from_utf8_lossy(record).into_owned())
-        .collect();
-
+fn restore_tree(root: &Path, tree_sha: &str, cleanup: &[PathBuf]) -> Result<()> {
     // Restore tracked files via `git read-tree --reset -u` BEFORE removing untracked files,
     // so any Git failure (e.g. an existing index.lock) aborts without deleting user data.
-    let output = run_git_output(&root, &["read-tree", "--reset", "-u", &tree_sha])?;
+    let output = run_git_output(
+        root,
+        &[
+            "read-tree",
+            "--no-recurse-submodules",
+            "--reset",
+            "-u",
+            tree_sha,
+        ],
+    )?;
     if !output.status.success() {
         bail!(
             "git read-tree failed: {}",
@@ -737,41 +914,23 @@ pub fn rollback_to_checkpoint(root_path: impl AsRef<Path>, git_ref: &str) -> Res
         );
     }
 
-    let untracked_output = run_git_output(
-        &root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?;
-    if !untracked_output.status.success() {
-        bail!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&untracked_output.stderr).trim()
+    for target in cleanup {
+        // A file/directory transition may already have removed this path.
+        let Some(parent) = target.parent() else {
+            continue;
+        };
+        if !parent.is_dir() {
+            continue;
+        }
+        ensure!(
+            parent.canonicalize()? == parent,
+            "cleanup path changed during restore"
         );
-    }
-    for record in untracked_output.stdout.split(|byte| *byte == 0) {
-        if record.is_empty() {
-            continue;
-        }
-        let relative = String::from_utf8_lossy(record).into_owned();
-        if tree_paths.contains(&relative) {
-            continue;
-        }
-        // Git paths are relative to the repository root; refuse anything that could escape.
-        if relative.split('/').any(|segment| segment == ".." || segment == ".git") {
-            continue;
-        }
-        let target = root.join(&relative);
-        match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.is_dir() => {
-                // Never delete an untracked nested Git repository!
-                if target.join(".git").exists() {
-                    continue;
-                }
-                let _ = fs::remove_dir_all(&target);
-            }
-            Ok(_) => {
-                let _ = fs::remove_file(&target);
-            }
-            Err(_) => continue,
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => fs::remove_file(target)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         }
         let mut cursor = target.parent();
         while let Some(dir) = cursor {

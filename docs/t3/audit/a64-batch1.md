@@ -105,3 +105,13 @@
 3. **已删除嵌套仓库与逐仓库基线追踪**：本地没有持久化 repository scope 列表，`discover_nested_git_repositories` 只能基于当前文件系统；纯非 Git 容器内被删除的嵌套仓库无法在读取时定位，根 Git 仓库可借根补丁显示 gitlink/路径删除。新建于线程首轮的仓库在 fullThread 基线缺失时仍走既有 `checkpoint_base_ref(first_ref)` 回退，若首轮内提交过文件，该回退只看 HEAD 父提交，可能漏掉首轮已提交内容；彻底修复需要捕获阶段为仓库 scope 持久化逐仓基线/序号，属于跨组 schema 与捕获链路工作。
 4. **全新仓库在范围内创建但捕获失败**：若新嵌套仓库在范围内出现且其 `to` 检查点捕获失败，仓库没有任何线程 ref 证据，当前会按“请求范围之后新建”跳过；要明确报错需持久化仓库发现记录或检查点行中的仓库列表。
 5. **其他 A64 差距**：上游按 `ignoreWhitespace` 默认 `true` 已对齐，但服务端未提供 `fromTurnCount > 0` 时跨仓库不同基线的逐仓回退候选（本批要求整组起止 ref 存在，缺失即报错）；未改 `docs/t3/audit/delivery-matrix.md`、`review-workspace.md`、`ROADMAP.md` 状态，待协调者按集成结果更新。未运行全 workspace/server/NSH 测试套件。
+
+## 2026-12-24 多仓捕获、读取与回退预检
+
+核对 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/orchestration-v2/CheckpointCaptureService.ts`、`CheckpointRollbackService.ts` 和 `apps/server/src/checkpointing/CheckpointStore.ts`，沿用 C-Gear 的 Git 隐藏引用。
+
+临时仓库复现了损坏的子仓库被漏掉以及子仓库 index.lock 未阻止根仓库回退。现先准备全部提交，再逐仓发布引用。每个轮次提交的 Cgear-Scope 保存引用、批次、相对目录清单与本仓目录。差异端点核对记录的成员和批次，允许后来增加的仓库不参与旧范围。回退还要求当前集合完全相符，拒绝缺失清单、混合批次、共用引用的检出、部分检出、路径覆盖和索引锁。逐仓预演通过后恢复固定树，清理只使用恢复前列出的未跟踪文件，保留当时被忽略的文件。普通容器内只恢复各 Git 仓库。
+
+- `cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 通过 143 项。补充重叠路径用例后单跑 `cargo test --offline -p cgear-workspace --test checkpoint_diff -- --test-threads=1` 通过 7 项。
+- 隔离 Chromium 的 `drive.mjs --approval` 通过 114 项，覆盖分仓筛选、轮次边界和审阅跳转。多仓回退本身由临时仓库测试覆盖。
+- 旧轮次没有清单时拒绝范围比较和恢复。跨仓发布和写盘仍依次执行，预检后的并发写入或 I/O 故障仍可能留下部分结果。尚未实现跨仓事务、导入变更排除及基线失败强制阻止开轮。未在开发服务部署。

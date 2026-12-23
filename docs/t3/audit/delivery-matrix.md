@@ -88,9 +88,9 @@
 | [A62 分支选择](review-workspace.md#L16) | 工作区 | [Web 部分已测](a62-ui-batch1.md) | A60 | 本地远程筛选、分页、仓库状态、默认分支与变基或二分查找时的工作树归属已测，跨工作树切换待补 |
 | [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [基准选择部分已测](a63-batch1.md) | A62 | 基准、分支与隔离目录选择 |
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | 待建 | A63 | 多仓绑定、任务目录和清理 |
-| [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
+| [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围和多仓预检已测](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
-| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复已测](a65-recovery.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，跨重载持久化待补 |
+| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，跨重载持久化待补 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 默认分支推送确认、分支校验、分步恢复和实时阶段已测，钩子输出待补 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离与活动分页 Web 已测](a68-branch.md) | A61 | PR 活动、GitHub 讨论串与回复读取已测，CI 状态推送与独立创建前确认已测，产物待补 |

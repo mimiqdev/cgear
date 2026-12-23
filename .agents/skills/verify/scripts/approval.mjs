@@ -309,6 +309,16 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.getByTestId("vcs-review-comment-cancel").click();
       }
       await splitToggle.click();
+      const sample = client.getByTestId("vcs-diff-unified-rows").getByText(/Review sample 1$/).first();
+      await sample.click();
+      await client.getByTestId("vcs-review-composer-open").click();
+      const sourceEditor = client.getByTestId("files-editor").locator("textarea");
+      await sourceEditor.waitFor();
+      await client.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="files-editor"] textarea');
+        return el?.value.slice(el.selectionStart).startsWith("Review sample 1\n");
+      }, null, {timeout: 4000});
+      record("review-source", true, "opens the current file at the selected review line");
       fs.writeFileSync(readme, original);
       const large = "a-large-review.txt";
       const literal = "z-review[1].txt";
@@ -345,8 +355,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         const preview = await request("threads/" + threadId + "/files/read?path=" + encodeURIComponent(relative));
         record("file-preview", preview.truncated && !preview.binary && preview.sizeBytes === fs.statSync(large).size &&
           Buffer.byteLength(preview.content) <= 1024 * 1024, "bounded text preview reports original byte count");
-        await client.getByTestId("right-panel-add-surface").click();
-        await client.getByTestId("right-panel-add-files").click();
+
         await client.getByTestId("files-search-mode-content").click();
         await client.getByTestId("files-search-input").locator("input, textarea").fill("PreviewTarget");
         await client.getByTestId("files-search-input").locator("input, textarea").press("Enter");
