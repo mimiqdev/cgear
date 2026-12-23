@@ -346,6 +346,7 @@ test("each overwrite checks the last displayed disk revision", async () => {
   try {
     await app.press("id:files-entry-README.md");
     await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
     await app.type("id:files-editor", "local edits");
     await app.press("id:files-save");
     await app.waitUntil(() => app.texts().includes("external version 1"));
@@ -799,6 +800,196 @@ test("keyboard wrap extends the visible match window across file groups", async 
     expect(app.accessibility("id:files-editor")?.label).toContain(
       "later.ts, line 20",
     );
+  } finally {
+    app.dispose();
+  }
+});
+
+test("shows draft and disk differences, confirms discard, and restores editor focus", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
+    await app.type("id:files-editor", "draft\nbody\nend");
+    await app.press("id:fix-request-line");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "draft\nbody\nend",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, lines 2-3",
+    );
+
+    await app.press("id:files-save");
+    await app.waitUntil(() => app.texts().includes("external version 1"));
+    await app.waitFor("id:files-conflict-diff-toggle");
+    expect(app.shows("id:files-conflict-diff")).toBe(false);
+
+    await app.press("id:files-conflict-diff-toggle");
+    await app.waitFor("id:files-conflict-diff");
+    expect(app.texts("id:files-conflict-diff-summary")[0]).toContain(
+      "3 differing rows",
+    );
+    expect(app.texts("id:files-conflict-diff-draft-0")[0]).toBe("draft");
+    expect(app.texts("id:files-conflict-diff-disk-0")[0]).toBe(
+      "external version 1",
+    );
+    expect(app.texts("id:files-conflict-diff-draft-1")[0]).toBe("body");
+    expect(app.texts("id:files-conflict-diff-draft-2")[0]).toBe("end");
+
+    // Discard from the draft bar also asks first while a conflict is pending.
+    await app.press("id:files-discard-draft");
+    await app.waitFor("id:files-conflict-discard-confirm");
+    expect(app.texts("id:files-conflict-discard-message")[0]).toContain(
+      "Discard your local draft",
+    );
+    expect(app.value("id:files-editor")).toBe("draft\nbody\nend");
+
+    // The cancel control is focused, so Enter keeps the draft and returns focus
+    // to the editor with the selected lines intact.
+    await app.keyboard.press("enter");
+    await app.waitFor("id:files-conflict-discard-confirm", { state: "gone" });
+    expect(app.value("id:files-editor")).toBe("draft\nbody\nend");
+    await app.keyboard.press("shift+a");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "draft\nA",
+    );
+
+    // Reloading the disk version prompts again, then drops the draft on confirm.
+    await app.press("id:files-conflict-reload");
+    await app.waitFor("id:files-conflict-discard-confirm");
+    await app.press("id:files-conflict-reload-confirm");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "external version 1",
+    );
+    await app.waitFor("id:files-conflict", { state: "gone" });
+    await app.waitFor("id:files-conflict-diff", { state: "gone" });
+    expect(app.shows("id:files-draft-status")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("updates conflict differences on a second overwrite and restores focus after saving", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
+    await app.type("id:files-editor", "draft\nbody\nend");
+    await app.press("id:fix-request-line");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "draft\nbody\nend",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, lines 2-3",
+    );
+
+    await app.press("id:files-save");
+    await app.waitUntil(() => app.texts().includes("external version 1"));
+    await app.press("id:files-conflict-diff-toggle");
+    await app.waitFor("id:files-conflict-diff");
+    expect(app.texts("id:files-conflict-diff-disk-0")[0]).toBe(
+      "external version 1",
+    );
+
+    await app.press("id:files-conflict-overwrite");
+    await app.waitUntil(() => app.texts().includes("external version 2"));
+    expect(app.texts("id:files-conflict-diff-disk-0")[0]).toBe(
+      "external version 2",
+    );
+    expect(app.value("id:files-editor")).toBe("draft\nbody\nend");
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, lines 2-3",
+    );
+    expect(app.shows("id:files-conflict-discard-confirm")).toBe(false);
+
+    await app.press("id:files-conflict-overwrite");
+    await app.waitUntil(() => app.texts().includes("Saved README.md"));
+    await app.waitFor("id:files-conflict", { state: "gone" });
+    await app.waitFor("id:files-conflict-diff", { state: "gone" });
+    expect(
+      app.texts().some((text) => text.includes("save|revision-1")),
+    ).toBe(true);
+    expect(
+      app.texts().some((text) => text.includes("save|revision-2")),
+    ).toBe(true);
+
+    // Focus returns to the editor with the selection still active, so typing
+    // replaces the selected draft lines instead of being lost with the panel.
+    await app.keyboard.press("shift+a");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "draft\nA",
+    );
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keeps conflict diff and overwrite disabled when disk content is unavailable", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:fix-omit-conflict-content");
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
+    await app.type("id:files-editor", "local edits");
+    await app.press("id:files-save");
+    await app.waitFor("id:files-conflict");
+    expect(
+      app.texts().some((text) => text.includes("(disk content unavailable)")),
+    ).toBe(true);
+    expect(app.enabled("id:files-conflict-diff-toggle")).toBe(false);
+    expect(app.enabled("id:files-conflict-overwrite")).toBe(false);
+
+    await app.press("id:files-conflict-reload");
+    await app.waitFor("id:files-conflict-discard-confirm");
+    expect(app.value("id:files-editor")).toBe("local edits");
+    await app.press("id:files-conflict-reload-confirm");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "external version 1",
+    );
+    await app.waitFor("id:files-conflict", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("clears conflict diff and discard confirmation across environment switches", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
+    await app.type("id:files-editor", "local edits");
+    await app.press("id:files-save");
+    await app.waitUntil(() => app.texts().includes("external version 1"));
+    await app.press("id:files-conflict-diff-toggle");
+    await app.waitFor("id:files-conflict-diff");
+    await app.press("id:files-conflict-reload");
+    await app.waitFor("id:files-conflict-discard-confirm");
+
+    await app.press("id:fix-select-b1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-b:t-1")),
+    );
+    await app.waitFor("id:files-entry-b.ts");
+    expect(app.shows("id:files-conflict")).toBe(false);
+    expect(app.shows("id:files-conflict-diff")).toBe(false);
+    expect(app.shows("id:files-conflict-discard-confirm")).toBe(false);
+    expect(app.shows("id:files-editor")).toBe(false);
+
+    await app.press("id:fix-select-a1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-1")),
+    );
+    await app.waitFor("id:files-entry-README.md");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "local edits",
+    );
+    expect(app.shows("id:files-conflict")).toBe(false);
+    expect(app.shows("id:files-conflict-diff")).toBe(false);
+    expect(app.shows("id:files-conflict-discard-confirm")).toBe(false);
   } finally {
     app.dispose();
   }

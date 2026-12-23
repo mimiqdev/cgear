@@ -57,6 +57,10 @@ import {
   type FilesContextState,
   type StoredFileView,
 } from "./filesSelection";
+import {
+  computeFileConflictDiff,
+  formatFileConflictDiffSummary,
+} from "./filesConflict";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { UiButton, UiErrorBanner } from "./primitives";
@@ -407,6 +411,8 @@ export function FilesTab(props: FilesTabProps) {
   const saveError = signal<string | null>(null);
   const saveStatus = signal<string | null>(null);
   const conflict = signal<FileWriteResult | null>(null);
+  const conflictDiffOpen = signal(false);
+  const conflictDiscardConfirm = signal(false);
   const revealLine = signal<number | null>(null);
   const revealEndLine = signal<number | null>(null);
   const quoteOpen = signal(false);
@@ -447,6 +453,7 @@ export function FilesTab(props: FilesTabProps) {
   let pendingResultReveal: { readonly key: string; readonly focus: boolean } | null = null;
   let searchInputRef: InputRef | null = null;
   let editorInputRef: InputRef | null = null;
+  let conflictReloadCancelRef: ViewRef | null = null;
   let sessionState: FilesContextState = emptyFilesContextState();
   let sessionEnv = "";
   let sessionTid = "";
@@ -595,17 +602,27 @@ export function FilesTab(props: FilesTabProps) {
     return promise;
   };
 
-  const restoreEditorFocusAndSelection = (): void => {
+  const restoreEditorFocusAndSelection = (expectedPath?: string): void => {
     const file = openedFile();
     if (file === null || file.binary) return;
+    if (expectedPath !== undefined && file.path !== expectedPath) return;
     const generation = fileGeneration;
     const selection = currentSelection;
     queueMicrotask(() => {
-      if (generation !== fileGeneration || openedFile()?.path !== file.path) return;
+      if (
+        !mounted ||
+        generation !== fileGeneration ||
+        openedFile()?.path !== file.path
+      ) {
+        return;
+      }
       const input = editorInputRef;
       if (input === null) return;
       if (selection !== null) {
-        input.setSelection(selection.start, selection.end);
+        const clamped = clampFileSelection(selection, editorValue().length);
+        if (clamped !== null) {
+          input.setSelection(clamped.start, clamped.end);
+        }
       }
       input.focus();
       input.reveal({ vertical: "nearest", animated: false });
@@ -622,6 +639,7 @@ export function FilesTab(props: FilesTabProps) {
     resultRowRefs.clear();
     searchInputRef = null;
     editorInputRef = null;
+    conflictReloadCancelRef = null;
   });
 
   const resetFileState = () => {
@@ -639,6 +657,9 @@ export function FilesTab(props: FilesTabProps) {
     saveError.set(null);
     saveStatus.set(null);
     conflict.set(null);
+    conflictDiffOpen.set(false);
+    conflictDiscardConfirm.set(false);
+    conflictReloadCancelRef = null;
     revealLine.set(null);
     revealEndLine.set(null);
     quoteOpen.set(false);
@@ -1016,6 +1037,9 @@ export function FilesTab(props: FilesTabProps) {
     saveError.set(null);
     saveStatus.set(null);
     conflict.set(null);
+    conflictDiffOpen.set(false);
+    conflictDiscardConfirm.set(false);
+    conflictReloadCancelRef = null;
     revealLine.set(null);
     revealEndLine.set(null);
     quoteOpen.set(false);
@@ -1396,11 +1420,15 @@ export function FilesTab(props: FilesTabProps) {
       }
       if (result.conflict) {
         conflict.set(result);
+        conflictDiscardConfirm.set(false);
+        if (result.diskContent == null) conflictDiffOpen.set(false);
         captureCurrentFileState();
         persistCurrentSession();
         return;
       }
       conflict.set(null);
+      conflictDiscardConfirm.set(false);
+      conflictDiffOpen.set(false);
       openedFile.set({ ...file, content, sha256: result.sha256 });
       const currentValue = editorValue();
       const stillDirty = currentValue !== content;
@@ -1434,6 +1462,7 @@ export function FilesTab(props: FilesTabProps) {
       saveStatus.set(
         stillDirty ? "Newer edits are still unsaved." : `Saved ${result.path}`,
       );
+      restoreEditorFocusAndSelection(file.path);
     } catch (writeError) {
       if (
         mineSave !== saveGeneration ||
@@ -1454,10 +1483,39 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
-  const reloadFromDisk = () => {
+  const requestConflictDiscard = () => {
+    const file = openedFile();
+    if (file === null || conflict() === null) return;
+    conflictDiscardConfirm.set(true);
+    const generation = fileGeneration;
+    queueMicrotask(() => {
+      if (
+        !mounted ||
+        generation !== fileGeneration ||
+        conflict() === null ||
+        !conflictDiscardConfirm()
+      ) {
+        return;
+      }
+      const target = conflictReloadCancelRef;
+      if (target === null) return;
+      target.focus();
+      target.reveal({ vertical: "nearest", animated: false });
+    });
+  };
+
+  const cancelConflictDiscard = () => {
+    if (!conflictDiscardConfirm()) return;
+    conflictDiscardConfirm.set(false);
+    restoreEditorFocusAndSelection();
+  };
+
+  const loadDiskVersionDiscardingDraft = () => {
     const file = openedFile();
     if (file === null) return;
     conflict.set(null);
+    conflictDiscardConfirm.set(false);
+    conflictDiffOpen.set(false);
     void openFile(file.path, null, {
       discardDraft: true,
       clampSelection: currentSelection,
@@ -1465,9 +1523,20 @@ export function FilesTab(props: FilesTabProps) {
     });
   };
 
+  const confirmConflictDiscard = () => {
+    if (conflict() === null || saving() || fileLoading()) return;
+    loadDiskVersionDiscardingDraft();
+  };
+
   const discardDraft = () => {
     const file = openedFile();
     if (file === null) return;
+    if (conflict() !== null) {
+      requestConflictDiscard();
+      return;
+    }
+    conflictDiscardConfirm.set(false);
+    conflictDiffOpen.set(false);
     void openFile(file.path, null, {
       discardDraft: true,
       clampSelection: currentSelection,
@@ -1808,6 +1877,16 @@ export function FilesTab(props: FilesTabProps) {
   });
 
   const openConflictContent = computed(() => conflict()?.diskContent ?? null);
+  const conflictDiff = computed(() => {
+    const disk = openConflictContent();
+    if (disk === null) return null;
+    return computeFileConflictDiff(editorValue(), disk);
+  });
+  const conflictDiffRows = computed(() => conflictDiff()?.rows ?? []);
+  const conflictDiffSummary = computed(() => {
+    const diff = conflictDiff();
+    return diff === null ? "" : formatFileConflictDiffSummary(diff);
+  });
 
   return (
     <View class="h-full min-h-0 flex-col">
@@ -2699,23 +2778,191 @@ export function FilesTab(props: FilesTabProps) {
                     </Text>
                   </Scroll>
                 </View>
-                <View class="flex-row flex-wrap items-center gap-1.5">
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label="Reload disk version"
-                    onPress={reloadFromDisk}
-                    testID="files-conflict-reload"
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="danger"
-                    label="Overwrite disk"
-                    disabled={saving() || openConflictContent() === null}
-                    onPress={() => void save(true)}
-                    testID="files-conflict-overwrite"
-                  />
-                </View>
+                <If when={!conflictDiscardConfirm()}>
+                  <View class="flex-row flex-wrap items-center gap-1.5">
+                    <UiButton
+                      size="xs"
+                      variant="secondary"
+                      label={
+                        openConflictContent() === null
+                          ? "Differences unavailable"
+                          : conflictDiffOpen()
+                            ? "Hide differences"
+                            : "Show differences"
+                      }
+                      accessibilityLabel={
+                        openConflictContent() === null
+                          ? "Disk content unavailable for comparison"
+                          : conflictDiffOpen()
+                            ? "Hide draft and disk differences"
+                            : "Show differences between draft and disk"
+                      }
+                      disabled={openConflictContent() === null}
+                      onPress={() =>
+                        conflictDiffOpen.update((open) => !open)
+                      }
+                      testID="files-conflict-diff-toggle"
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="secondary"
+                      label="Reload disk version"
+                      onPress={requestConflictDiscard}
+                      testID="files-conflict-reload"
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="danger"
+                      label="Overwrite disk"
+                      disabled={saving() || openConflictContent() === null}
+                      onPress={() => void save(true)}
+                      testID="files-conflict-overwrite"
+                    />
+                  </View>
+                </If>
+                <If when={conflictDiscardConfirm()}>
+                  <View
+                    testID="files-conflict-discard-confirm"
+                    role="alert"
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        cancelConflictDiscard();
+                      }
+                    }}
+                    class="gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 p-2"
+                  >
+                    <Text
+                      testID="files-conflict-discard-message"
+                      role="status"
+                      class="text-xs text-red-700 dark:text-red-300"
+                    >
+                      Discard your local draft and load the disk version? This cannot be undone.
+                    </Text>
+                    <View class="flex-row flex-wrap items-center gap-1.5">
+                      <UiButton
+                        size="xs"
+                        variant="danger"
+                        label="Discard draft and load disk"
+                        disabled={saving() || fileLoading()}
+                        onPress={confirmConflictDiscard}
+                        testID="files-conflict-reload-confirm"
+                      />
+                      <Button
+                        ref={(el) => {
+                          conflictReloadCancelRef = el ?? null;
+                        }}
+                        onPress={cancelConflictDiscard}
+                        accessibilityLabel="Keep draft and cancel reloading disk"
+                        testID="files-conflict-reload-cancel"
+                        class="h-6 flex-row items-center justify-center rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      >
+                        <Text class="text-xs">Keep draft</Text>
+                      </Button>
+                    </View>
+                  </View>
+                </If>
+                <If when={conflictDiffOpen() && conflictDiff() !== null}>
+                  <View
+                    testID="files-conflict-diff"
+                    role="region"
+                    accessibilityLabel="Draft and disk differences"
+                    class="gap-1 rounded-md border border-border/60 bg-background/70 p-2"
+                  >
+                    <View class="flex-row items-center justify-between gap-2">
+                      <Text class="text-[11px] font-medium text-foreground">
+                        Draft vs disk
+                      </Text>
+                      <Text
+                        testID="files-conflict-diff-summary"
+                        class="text-[11px] text-muted-foreground"
+                      >
+                        {conflictDiffSummary()}
+                      </Text>
+                    </View>
+                    <View class="flex-row gap-2 rounded bg-muted/50 px-1 py-0.5">
+                      <Text class="flex-1 text-[10px] font-medium uppercase text-muted-foreground">
+                        Draft
+                      </Text>
+                      <Text class="flex-1 text-[10px] font-medium uppercase text-muted-foreground">
+                        Disk
+                      </Text>
+                    </View>
+                    <Scroll style={{ maxHeight: 140 }} contentClass="gap-0.5">
+                      <Each
+                        of={conflictDiffRows()}
+                        key={(row, index) =>
+                          `${row.kind}:${row.draftLine ?? "x"}:${
+                            row.diskLine ?? "x"
+                          }:${row.skippedRows ?? 0}:${index}`
+                        }
+                      >
+                        {(row, index) => (
+                          <View class="flex-col">
+                            <If when={row().kind === "gap"}>
+                              <Text
+                                testID={`files-conflict-diff-gap-${index()}`}
+                                class="px-1 py-0.5 text-[10px] text-muted-foreground/70"
+                              >
+                                {`… ${row().skippedRows ?? 1} unchanged ${
+                                  row().skippedRows === 1 ? "line" : "lines"
+                                }`}
+                              </Text>
+                            </If>
+                            <If when={row().kind !== "gap"}>
+                              <View
+                                testID={`files-conflict-diff-row-${index()}`}
+                                class="flex-row gap-2 rounded px-1 py-0.5"
+                                classList={{
+                                  "bg-amber-500/10":
+                                    row().kind === "changed" ||
+                                    row().kind === "draft-only",
+                                  "bg-sky-500/10": row().kind === "disk-only",
+                                }}
+                              >
+                                <View class="flex-1 min-w-0 flex-row gap-1">
+                                  <Text class="w-5 shrink-0 text-right text-[10px] font-mono text-muted-foreground/70">
+                                    {row().draftLine === null
+                                      ? ""
+                                      : String(row().draftLine)}
+                                  </Text>
+                                  <Text
+                                    testID={`files-conflict-diff-draft-${index()}`}
+                                    class="flex-1 min-w-0 text-[11px] font-mono text-foreground select-text"
+                                  >
+                                    {row().draftText ?? ""}
+                                  </Text>
+                                </View>
+                                <View class="flex-1 min-w-0 flex-row gap-1">
+                                  <Text class="w-5 shrink-0 text-right text-[10px] font-mono text-muted-foreground/70">
+                                    {row().diskLine === null
+                                      ? ""
+                                      : String(row().diskLine)}
+                                  </Text>
+                                  <Text
+                                    testID={`files-conflict-diff-disk-${index()}`}
+                                    class="flex-1 min-w-0 text-[11px] font-mono text-foreground select-text"
+                                  >
+                                    {row().diskText ?? ""}
+                                  </Text>
+                                </View>
+                              </View>
+                            </If>
+                          </View>
+                        )}
+                      </Each>
+                    </Scroll>
+                    <If when={conflictDiff()?.truncated === true}>
+                      <Text
+                        testID="files-conflict-diff-truncated"
+                        class="text-[10px] text-muted-foreground/70"
+                      >
+                        {conflictDiff()?.tooLarge === true
+                          ? "Line comparison is limited for this file. Use the disk content above or reload to inspect it."
+                          : "Diff preview limited. Only the first differing section is shown."}
+                      </Text>
+                    </If>
+                  </View>
+                </If>
               </View>
             </If>
 
@@ -2739,6 +2986,7 @@ export function FilesTab(props: FilesTabProps) {
                 value={editorValue()}
                 onChange={({ value }) => {
                   editorValue.set(value);
+                  conflictDiscardConfirm.set(false);
                   saveStatus.set(null);
                   draftRestored.set(false);
                   const file = openedFile();
