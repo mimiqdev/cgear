@@ -22,7 +22,7 @@
 | [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与幂等重试 |
 | [A43 线程生命周期](review-runtime.md#L28) | 运行 | [部分已测](a43-batch1.md) | A42 | 归档、恢复和并发删除一致 |
 | [A46 历史读取](review-runtime.md#L31) | 运行 | [部分已测](a46-batch1.md) | A42 | 分页保留完整轮次与定位 |
-| [A48 事件存储维护](review-runtime.md#L33) | 运行 | 有基础 | A46 | 裁剪后旧游标重取快照 |
+| [A48 事件存储维护](review-runtime.md#L33) | 运行 | [部分已测](a48-batch1.md) | A46 | 裁剪后旧游标重取快照 |
 | [A52 服务商实例](review-runtime.md#L37) | 适配 | [部分已测](a52-batch1.md) | - | 实例配置、状态、能力隔离 |
 | [A50 会话切换](review-runtime.md#L35) | 适配 | 模拟已测 | A52 | 原生句柄重建与选项转换决策 |
 | [A45 消息调度](review-runtime.md#L30) | 运行 | 有基础 | A50、A42 | 显式与跟随选择、转引导和重启队列 |

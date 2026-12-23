@@ -210,7 +210,10 @@ impl ProjectionStore {
 
     pub fn latest_seq(conn: &Connection) -> Result<u64> {
         let seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM events",
+            "SELECT MAX(
+                COALESCE((SELECT MAX(sequence) FROM events), 0),
+                COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0)
+            )",
             [],
             |row| row.get(0),
         )?;
@@ -254,7 +257,7 @@ impl ProjectionStore {
             [],
             |row| row.get::<_, i64>(0),
         )?;
-        let cutoff = head - retention;
+        let cutoff = head.saturating_sub(retention).min(head);
         if cutoff <= 0 {
             return Ok(0);
         }
@@ -1973,6 +1976,72 @@ impl ProjectionStore {
                 Self::upsert_delegated_task(tx, task)
             }
         }
+    }
+
+    pub fn read_replay_stats(
+        conn: &Connection,
+        after_seq: u64,
+        through_seq: u64,
+        thread_id: Option<&ThreadId>,
+        shell_only: bool,
+    ) -> Result<(u64, u64)> {
+        if through_seq <= after_seq {
+            return Ok((0, 0));
+        }
+        let (count, raw_bytes): (i64, i64) = if let Some(tid) = thread_id {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+                 FROM events
+                 WHERE aggregate_kind = 'thread' AND stream_id = ?1
+                   AND sequence > ?2 AND sequence <= ?3",
+                params![tid.as_str(), after_seq as i64, through_seq as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        } else if shell_only {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+                 FROM events
+                 WHERE sequence > ?1 AND sequence <= ?2
+                   AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted')",
+                params![after_seq as i64, through_seq as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+                 FROM events
+                 WHERE sequence > ?1 AND sequence <= ?2",
+                params![after_seq as i64, through_seq as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        };
+        Ok((count.max(0) as u64, raw_bytes.max(0) as u64))
+    }
+
+    pub fn read_shell_events_range(
+        conn: &Connection,
+        after_seq: u64,
+        through_seq: u64,
+    ) -> Result<Vec<StoredEvent>> {
+        if through_seq <= after_seq {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, payload_json, command_id, occurred_at
+             FROM events
+             WHERE sequence > ?1 AND sequence <= ?2
+               AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted')
+             ORDER BY sequence ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![after_seq as i64, through_seq as i64],
+            map_stored_event_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn read_events_range(
