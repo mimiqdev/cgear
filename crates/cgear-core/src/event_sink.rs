@@ -1,0 +1,446 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use cgear_contracts::{
+    AggregateKind, CommandId, CommandReceipt, CommandReceiptStatus, EffectLane, IsoDateTime,
+    OrchestrationEvent, OutboxEffect, ShellStreamMessage, ThreadId, ThreadStreamMessage,
+};
+use rusqlite::Transaction;
+use tokio::sync::{Notify, broadcast};
+use uuid::Uuid;
+
+use crate::persistence::Database;
+use crate::projection::{
+    DEFAULT_EVENT_RETENTION, NotificationMailboxEntry, ProjectionStore, StoredEvent,
+    shell_message_from_event, thread_message_from_event,
+};
+
+const SHELL_CHANNEL_CAPACITY: usize = 1_024;
+const THREAD_CHANNEL_CAPACITY: usize = 1_024;
+
+#[derive(Debug, Clone)]
+pub struct PendingEvent {
+    pub aggregate_kind: AggregateKind,
+    pub stream_id: String,
+    pub event: OrchestrationEvent,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingEffect {
+    pub effect_id: String,
+    pub thread_id: ThreadId,
+    pub effect: OutboxEffect,
+}
+
+impl PendingEffect {
+    pub fn new(thread_id: ThreadId, effect: OutboxEffect) -> Self {
+        Self {
+            effect_id: format!("eff_{}", Uuid::new_v4()),
+            thread_id,
+            effect,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CommandCommit {
+    pub command_id: CommandId,
+    pub aggregate_kind: AggregateKind,
+    pub aggregate_id: String,
+    pub command_type: String,
+    pub events: Vec<PendingEvent>,
+    pub effects: Vec<PendingEffect>,
+    pub notifications: Vec<NotificationMailboxEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitOutcome {
+    pub receipt: CommandReceipt,
+    pub stored_events: Vec<StoredEvent>,
+    pub already_applied: bool,
+}
+
+/// Holds in-process broadcast channels for streams and per-lane wakeup notifications
+/// for the `EffectWorker`. Publishing always happens after SQLite commit.
+pub struct StreamHub {
+    shell_tx: broadcast::Sender<ShellStreamMessage>,
+    thread_txs: Mutex<HashMap<ThreadId, broadcast::Sender<ThreadStreamMessage>>>,
+    turn_start_notify: Arc<Notify>,
+    control_notify: Arc<Notify>,
+    notification_notify: Arc<Notify>,
+}
+
+impl StreamHub {
+    pub fn new() -> Self {
+        let (shell_tx, _) = broadcast::channel(SHELL_CHANNEL_CAPACITY);
+        Self {
+            shell_tx,
+            thread_txs: Mutex::new(HashMap::new()),
+            turn_start_notify: Arc::new(Notify::new()),
+            control_notify: Arc::new(Notify::new()),
+            notification_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn subscribe_shell_raw(&self) -> broadcast::Receiver<ShellStreamMessage> {
+        self.shell_tx.subscribe()
+    }
+
+    pub fn subscribe_thread_raw(
+        &self,
+        thread_id: &ThreadId,
+    ) -> broadcast::Receiver<ThreadStreamMessage> {
+        let mut map = self.thread_txs.lock().expect("thread_txs mutex poisoned");
+        if let Some(tx) = map.get(thread_id) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = broadcast::channel(THREAD_CHANNEL_CAPACITY);
+        map.insert(thread_id.clone(), tx);
+        rx
+    }
+
+    pub fn publish_shell(&self, msg: ShellStreamMessage) {
+        let _ = self.shell_tx.send(msg);
+    }
+
+    pub fn publish_thread(&self, thread_id: &ThreadId, msg: ThreadStreamMessage) {
+        let tx = {
+            let mut map = self.thread_txs.lock().expect("thread_txs mutex poisoned");
+            if let Some(existing) = map.get(thread_id) {
+                if existing.receiver_count() == 0 {
+                    map.remove(thread_id);
+                    return;
+                }
+                existing.clone()
+            } else {
+                return;
+            }
+        };
+        let _ = tx.send(msg);
+    }
+
+    pub fn publish_events(&self, events: &[StoredEvent]) {
+        for stored in events {
+            if let Some(shell_msg) = shell_message_from_event(stored) {
+                self.publish_shell(shell_msg);
+            }
+            if let Some((thread_id, thread_msg)) = thread_message_from_event(stored) {
+                self.publish_thread(&thread_id, thread_msg);
+            }
+        }
+    }
+
+    pub fn notify_lane(&self, lane: EffectLane) {
+        match lane {
+            EffectLane::TurnStart => self.turn_start_notify.notify_waiters(),
+            EffectLane::Control => self.control_notify.notify_waiters(),
+            EffectLane::Notification => self.notification_notify.notify_waiters(),
+        }
+    }
+
+    pub fn notify_all_lanes(&self) {
+        self.turn_start_notify.notify_waiters();
+        self.control_notify.notify_waiters();
+        self.notification_notify.notify_waiters();
+    }
+
+    pub fn lane_notifier(&self, lane: EffectLane) -> Arc<Notify> {
+        match lane {
+            EffectLane::TurnStart => Arc::clone(&self.turn_start_notify),
+            EffectLane::Control => Arc::clone(&self.control_notify),
+            EffectLane::Notification => Arc::clone(&self.notification_notify),
+        }
+    }
+}
+
+impl Default for StreamHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Atomic event-log + projection + outbox + receipt committer.
+///
+/// Every commit executes in one SQLite transaction while holding the synchronous
+/// DB mutex (never across `.await`). Live stream broadcasts and worker wakeups
+/// happen strictly after the transaction commits and the mutex is released.
+#[derive(Clone)]
+pub struct EventSink {
+    db: Arc<Mutex<Database>>,
+    hub: Arc<StreamHub>,
+    event_retention: i64,
+}
+
+impl EventSink {
+    pub fn new(db: Arc<Mutex<Database>>, hub: Arc<StreamHub>) -> Self {
+        Self {
+            db,
+            hub,
+            event_retention: DEFAULT_EVENT_RETENTION,
+        }
+    }
+
+    pub fn with_retention(mut self, event_retention: i64) -> Self {
+        self.event_retention = event_retention.max(1);
+        self
+    }
+
+    pub fn db(&self) -> &Arc<Mutex<Database>> {
+        &self.db
+    }
+
+    pub fn hub(&self) -> &Arc<StreamHub> {
+        &self.hub
+    }
+
+    /// Commits a command using a closure that inspects current SQLite state and
+    /// builds the exact `CommandCommit` inside the same atomic transaction.
+    ///
+    /// Guarantees `command_id` idempotency, monotonic sequences, and atomic
+    /// projection + outbox + receipt writes.
+    pub fn commit_command_with<F>(&self, command_id: &CommandId, build: F) -> Result<CommitOutcome>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<CommandDecision>,
+    {
+        let now = IsoDateTime::now();
+        let retention = self.event_retention;
+
+        let (outcome, lanes_to_wake) = {
+            let mut db = self.db.lock().expect("database mutex poisoned");
+            db.transaction(|tx| -> Result<(CommitOutcome, Vec<EffectLane>)> {
+                if let Some(existing) = ProjectionStore::get_command_receipt(tx, command_id)? {
+                    return Ok((
+                        CommitOutcome {
+                            receipt: existing,
+                            stored_events: Vec::new(),
+                            already_applied: true,
+                        },
+                        Vec::new(),
+                    ));
+                }
+
+                match build(tx)? {
+                    CommandDecision::Commit(commit) => {
+                        let (stored_events, last_seq) =
+                            append_and_apply(tx, Some(&commit.command_id), &commit.events, &now)?;
+                        for entry in &commit.notifications {
+                            ProjectionStore::insert_notification_mailbox(tx, entry)?;
+                        }
+                        let mut lanes = Vec::new();
+                        for eff in &commit.effects {
+                            ProjectionStore::enqueue_outbox_effect(
+                                tx,
+                                &eff.effect_id,
+                                &commit.command_id,
+                                &eff.thread_id,
+                                &eff.effect,
+                                &now,
+                            )?;
+                            let lane = eff.effect.lane();
+                            if !lanes.contains(&lane) {
+                                lanes.push(lane);
+                            }
+                        }
+                        if !stored_events.is_empty() {
+                            ProjectionStore::prune_old_events(tx, retention, &now)?;
+                        }
+                        let receipt = CommandReceipt {
+                            command_id: commit.command_id,
+                            aggregate_kind: commit.aggregate_kind,
+                            aggregate_id: commit.aggregate_id,
+                            command_type: commit.command_type,
+                            accepted_at: now.clone(),
+                            result_sequence: last_seq,
+                            status: CommandReceiptStatus::Accepted,
+                            error: None,
+                        };
+                        ProjectionStore::insert_command_receipt(tx, &receipt)?;
+                        Ok((
+                            CommitOutcome {
+                                receipt,
+                                stored_events,
+                                already_applied: false,
+                            },
+                            lanes,
+                        ))
+                    }
+                    CommandDecision::Reject {
+                        aggregate_kind,
+                        aggregate_id,
+                        command_type,
+                        error,
+                    } => {
+                        let seq = ProjectionStore::latest_seq(tx)?;
+                        let receipt = CommandReceipt {
+                            command_id: command_id.clone(),
+                            aggregate_kind,
+                            aggregate_id,
+                            command_type,
+                            accepted_at: now.clone(),
+                            result_sequence: seq,
+                            status: CommandReceiptStatus::Rejected,
+                            error: Some(error),
+                        };
+                        ProjectionStore::insert_command_receipt(tx, &receipt)?;
+                        Ok((
+                            CommitOutcome {
+                                receipt,
+                                stored_events: Vec::new(),
+                                already_applied: false,
+                            },
+                            Vec::new(),
+                        ))
+                    }
+                    CommandDecision::ReturnExisting { receipt } => Ok((
+                        CommitOutcome {
+                            receipt,
+                            stored_events: Vec::new(),
+                            already_applied: true,
+                        },
+                        Vec::new(),
+                    )),
+                }
+            })?
+        };
+
+        // Publish and wake strictly after commit and mutex release.
+        if !outcome.stored_events.is_empty() {
+            self.hub.publish_events(&outcome.stored_events);
+        }
+        for lane in lanes_to_wake {
+            self.hub.notify_lane(lane);
+        }
+        Ok(outcome)
+    }
+
+    /// Writes internal events/effects/notifications (such as provider event ingestion
+    /// or startup recovery) in a single atomic transaction without a client command receipt.
+    pub fn write_internal_with<F>(&self, build: F) -> Result<Vec<StoredEvent>>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<InternalWrite>,
+    {
+        let now = IsoDateTime::now();
+        let retention = self.event_retention;
+        let synthetic_cmd = CommandId::generate();
+
+        let (stored_events, lanes_to_wake) = {
+            let mut db = self.db.lock().expect("database mutex poisoned");
+            db.transaction(|tx| -> Result<(Vec<StoredEvent>, Vec<EffectLane>)> {
+                let write = build(tx)?;
+                if write.events.is_empty()
+                    && write.effects.is_empty()
+                    && write.notifications.is_empty()
+                {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                let (stored, _) = append_and_apply(tx, write.command_id.as_ref(), &write.events, &now)?;
+                for entry in &write.notifications {
+                    ProjectionStore::insert_notification_mailbox(tx, entry)?;
+                }
+                let cmd_id = write.command_id.as_ref().unwrap_or(&synthetic_cmd);
+                let mut lanes = Vec::new();
+                for eff in &write.effects {
+                    ProjectionStore::enqueue_outbox_effect(
+                        tx,
+                        &eff.effect_id,
+                        cmd_id,
+                        &eff.thread_id,
+                        &eff.effect,
+                        &now,
+                    )?;
+                    let lane = eff.effect.lane();
+                    if !lanes.contains(&lane) {
+                        lanes.push(lane);
+                    }
+                }
+                if !stored.is_empty() {
+                    ProjectionStore::prune_old_events(tx, retention, &now)?;
+                }
+                Ok((stored, lanes))
+            })?
+        };
+
+        if !stored_events.is_empty() {
+            self.hub.publish_events(&stored_events);
+        }
+        for lane in lanes_to_wake {
+            self.hub.notify_lane(lane);
+        }
+        Ok(stored_events)
+    }
+
+    /// Broadcasts an ephemeral streaming chunk (e.g. token delta) without persisting
+    /// to the `events` table.
+    pub fn emit_ephemeral_delta(
+        &self,
+        thread_id: &ThreadId,
+        run_id: Option<cgear_contracts::RunId>,
+        item_id: cgear_contracts::TurnItemId,
+        delta: String,
+        is_reasoning: bool,
+    ) {
+        let seq = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            ProjectionStore::latest_seq(db.connection()).unwrap_or(0)
+        };
+        self.hub.publish_thread(
+            thread_id,
+            ThreadStreamMessage::TextDelta {
+                seq,
+                thread_id: thread_id.clone(),
+                run_id,
+                item_id,
+                delta,
+                is_reasoning,
+            },
+        );
+    }
+}
+
+pub enum CommandDecision {
+    Commit(CommandCommit),
+    Reject {
+        aggregate_kind: AggregateKind,
+        aggregate_id: String,
+        command_type: String,
+        error: String,
+    },
+    ReturnExisting {
+        receipt: CommandReceipt,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct InternalWrite {
+    pub command_id: Option<CommandId>,
+    pub events: Vec<PendingEvent>,
+    pub effects: Vec<PendingEffect>,
+    pub notifications: Vec<NotificationMailboxEntry>,
+}
+
+fn append_and_apply(
+    tx: &Transaction<'_>,
+    command_id: Option<&CommandId>,
+    events: &[PendingEvent],
+    now: &IsoDateTime,
+) -> Result<(Vec<StoredEvent>, u64)> {
+    let mut stored = Vec::with_capacity(events.len());
+    let mut last_seq = ProjectionStore::latest_seq(tx)?;
+    for pending in events {
+        let event_id = format!("evt_{}", Uuid::new_v4());
+        let saved = ProjectionStore::append_event(
+            tx,
+            &event_id,
+            pending.aggregate_kind,
+            &pending.stream_id,
+            &pending.event,
+            command_id,
+            now,
+        )?;
+        ProjectionStore::apply_event(tx, &pending.event)?;
+        last_seq = saved.seq;
+        stored.push(saved);
+    }
+    Ok((stored, last_seq))
+}

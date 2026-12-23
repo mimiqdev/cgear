@@ -52,7 +52,7 @@ interface WebStorageLike {
   setItem(key: string, value: string): void;
 }
 
-const FAVORITES_STORAGE_KEY = "mmq.ui.favoriteModels";
+const FAVORITES_STORAGE_KEY = "cgear.ui.favoriteModels";
 const favoriteModelsMemory = new Set<string>();
 
 function resolveFavoritesStorage(): WebStorageLike | undefined {

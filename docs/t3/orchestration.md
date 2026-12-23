@@ -37,7 +37,7 @@
 
 ## mmq 当前实现
 
-- [mmq-mcp](../../crates/mmq/src/bin/mmq-mcp.rs) 通过 stdio 提供五个工具。服务端为每次运行分配独立的 [Unix 通道](../../crates/mmq/src/mcp_channel.rs)。[Pi](../../crates/mmq/src/pi_mcp.mjs) 通过显式扩展使用工具，[Codex](../../crates/mmq/src/codex.rs) 在当前命令配置中挂载工具。
+- [cgear-mcp](../../crates/mmq/src/bin/cgear-mcp.rs) 通过 stdio 提供五个工具。服务端为每次运行分配独立的 [Unix 通道](../../crates/mmq/src/mcp_channel.rs)。[Pi](../../crates/mmq/src/pi_mcp.mjs) 通过显式扩展使用工具，[Codex](../../crates/mmq/src/codex.rs) 在当前命令配置中挂载工具。
 - [工具处理](../../crates/mmq/src/runtime/orchestration.rs) 根据调用通道确定运行身份。创建任务和发送使用相同事务，子线程继承父权限，Supervised 需要用户批准。父运行停止时递归停止委派树，结束后撤销通道。
 - [任务记录](../../crates/mmq/src/delegation.rs) 绑定父运行、子线程和首次运行。按当前父线程列出任务，task_status 返回首轮状态和有长度限制的结果。用户之后在子线程的独立对话不会进入任务摘要。
 - 当前限同一主机。默认 shared 沿用父线程实际目录，worktree 从父线程已提交的 HEAD 新建分支，不包含未提交修改。线程和任务返回 worktreeBranch 与 baseCommit。每个根运行最多同时有 8 个活动委派，最多向下 4 层。尚缺跨机派发与自动唤醒父 Agent。

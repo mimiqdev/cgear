@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Real end-to-end MVP acceptance test against compiled `mmq-server`:
+// Real end-to-end MVP acceptance test against compiled `cgear-server`:
 // 1. Headless server (DISPLAY/WAYLAND_DISPLAY unset) with fake Pi RPC CLI calling real /mcp
 // 2. Two paired devices (Client A + Client B); single-use invite replay rejected
 // 3. Client A starts Pi turn -> Pi calls /mcp delegate_task -> child Pi opens approval request
@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 
-const SERVER_BIN = process.argv[2] || path.resolve("target/release/mmq-server");
+const SERVER_BIN = process.argv[2] || path.resolve("target/release/cgear");
 if (!fs.existsSync(SERVER_BIN)) {
   throw new Error(`Server binary not found at ${SERVER_BIN}`);
 }
@@ -42,8 +42,8 @@ if (process.argv.includes("--version")) {
   process.exit(0);
 }
 
-const mcpUrl = process.env.MMQ_MCP_URL;
-const mcpToken = process.env.MMQ_MCP_BEARER_TOKEN;
+const mcpUrl = process.env.CGEAR_MCP_URL;
+const mcpToken = process.env.CGEAR_MCP_BEARER_TOKEN;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -307,7 +307,7 @@ async function dispatch(baseUrl, token, command) {
 }
 
 async function main() {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mmq-mvp-e2e-"));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cgear-mvp-e2e-"));
   const dataDir = path.join(tmpRoot, "data");
   const projectDir = path.join(tmpRoot, "project");
   fs.mkdirSync(dataDir, { recursive: true });

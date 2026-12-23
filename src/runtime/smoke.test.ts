@@ -1076,7 +1076,7 @@ test("preferences persist theme, recent models, and per-environment settings", a
   expect(await loadLastRuntimeMode("env-1")).toBe("auto");
 
   // Safe parse falls back to defaults on corrupt storage.
-  await Storage.setItem("mmq.theme", "{not-json");
+  await Storage.setItem("cgear.theme", "{not-json");
   expect(await loadTheme()).toBe("system");
   await saveTheme("dark");
 

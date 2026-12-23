@@ -7,11 +7,11 @@
 
 ## How to get to it (user POV)
 - Click `Settings` at the bottom of the Sidebar (or press `⌘/Ctrl+,`).
-- Send `/goal <objective>` in any thread; if `mmq-server` restarts via `./scripts/restart-server.sh`, the active `/goal` thread automatically enqueues a continuation run on startup.
+- Send `/goal <objective>` in any thread; if `cgear-server` restarts via `./scripts/restart-server.sh`, the active `/goal` thread automatically enqueues a continuation run on startup.
 
 ## Driving it with scripts/drive.mjs
-- `scripts/drive.mjs` verifies `GET /api/settings`, `POST /api/invites`, sets an active `/goal`, stops the isolated `mmq-server` with `SIGTERM`, relaunches it against the same `--data-dir`, and confirms an `agent`/`server` continuation run is enqueued automatically.
+- `scripts/drive.mjs` verifies `GET /api/settings`, `POST /api/invites`, sets an active `/goal`, stops the isolated `cgear-server` with `SIGTERM`, relaunches it against the same `--data-dir`, and confirms an `agent`/`server` continuation run is enqueued automatically.
 
 ## Gotchas
 - `resume_active_goals_on_startup` must ONLY be called on startup, never during graceful shutdown.
-- Never `pkill -f` with a command string that matches the invoking shell itself; use `systemctl --user restart --no-block mmq-server.service` (via `./scripts/restart-server.sh`) for the live server and exact child PIDs for verification instances.
+- Never `pkill -f` with a command string that matches the invoking shell itself; use `systemctl --user restart --no-block cgear.service` (via `./scripts/restart-server.sh`) for the live server and exact child PIDs for verification instances.

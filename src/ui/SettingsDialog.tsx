@@ -467,7 +467,7 @@ function NoServerNotice(props: { onOpenPairing?: () => void }) {
     <View class="gap-2.5 rounded-xl border border-border/70 bg-card p-4">
       <Text class="text-sm font-medium text-foreground">No active server selected</Text>
       <Text class="text-xs text-muted-foreground">
-        Pair or select an mmq-server environment to edit server settings, manage providers, configure MCP
+        Pair or select an cgear-server environment to edit server settings, manage providers, configure MCP
         servers, and schedule tasks.
       </Text>
       <If when={props.onOpenPairing !== undefined}>
@@ -1614,7 +1614,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
                     <SettingsGroup
                       label="Binary & Profile Paths"
-                      description="Leave blank to let mmq-server auto-detect executables and profile directories."
+                      description="Leave blank to let cgear-server auto-detect executables and profile directories."
                     >
                       <SettingsRow
                         title="Pi binary path"
@@ -2387,7 +2387,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 >
                   <SettingsGroup
                     label="Active Server Diagnostics"
-                    description="Live snapshot of the currently selected mmq-server environment."
+                    description="Live snapshot of the currently selected cgear-server environment."
                     action={
                       <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
                     }

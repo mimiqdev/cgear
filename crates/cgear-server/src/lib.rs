@@ -1,0 +1,54 @@
+//! Headless direct-IP server for c-gear.
+
+pub mod auth;
+pub mod handoff;
+pub mod http_ws;
+pub mod mcp;
+pub mod peer;
+pub mod peer_http;
+pub mod pr_watcher;
+pub mod scheduler;
+pub mod settings_api;
+pub mod workspace_api;
+
+pub use auth::{
+    AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, create_invite,
+    default_scopes, exchange_invite, is_session_active, list_sessions, require_scope,
+    revoke_session,
+};
+pub use http_ws::{AppState, build_router, extract_bearer_token};
+pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
+pub use pr_watcher::{PrFingerprint, PrWatchRecord, PrWatcher, PrWatcherRunner};
+pub use scheduler::TaskScheduler;
+pub use workspace_api::WorkspaceCheckpointEngine;
+
+use std::future::Future;
+
+use anyhow::Result;
+use tokio::net::TcpListener;
+
+/// Serves the router on an already-bound listener until the task is aborted.
+pub async fn start_server(listener: TcpListener, state: AppState) -> Result<()> {
+    axum::serve(listener, build_router(state)).await?;
+    Ok(())
+}
+
+/// Serves the router on an already-bound listener and shuts down gracefully on `shutdown`.
+pub async fn start_server_with_shutdown<F>(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let scheduler = TaskScheduler::start(state.orchestrator.clone());
+    let pr_watcher = PrWatcherRunner::start(state.orchestrator.clone(), state.pr_watcher.clone());
+    let served = axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(shutdown)
+        .await;
+    pr_watcher.shutdown().await;
+    scheduler.shutdown().await;
+    served?;
+    Ok(())
+}

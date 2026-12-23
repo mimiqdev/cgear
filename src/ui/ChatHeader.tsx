@@ -466,7 +466,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               )}
             </If>
             <If when={activeThread() === null}>
-              <Text class="truncate text-sm font-medium text-foreground">mmq-studio</Text>
+              <Text class="truncate text-sm font-medium text-foreground">c-gear</Text>
             </If>
           </If>
         </View>

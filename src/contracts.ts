@@ -1,5 +1,5 @@
 /**
- * Wire JSON contract mirror of `crates/mmq-contracts`.
+ * Wire JSON contract mirror of `crates/cgear-contracts`.
  *
  * Keep field names, optionality, enum values, and tagged union discriminators
  * strictly aligned with the Rust serde definitions.

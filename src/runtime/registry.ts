@@ -185,7 +185,7 @@ function cloneModelSelection(selection: ModelSelection): ModelSelection {
 }
 
 /**
- * Client-side registry for direct-IP mmq-server environments.
+ * Client-side registry for direct-IP cgear-server environments.
  *
  * Owns saved credentials, per-environment stores/supervisors, the active
  * selection, command dispatch, and unsent thread drafts.

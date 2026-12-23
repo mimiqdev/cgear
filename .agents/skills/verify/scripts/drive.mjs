@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Isolated end-to-end verification driver for mmq-studio.
- * Launches an isolated mmq-server on an ephemeral loopback port with a fresh temp
+ * Isolated end-to-end verification driver for c-gear.
+ * Launches an isolated cgear-server on an ephemeral loopback port with a fresh temp
  * --data-dir and temp git repo, exercises real user paths, writes persistent proof
  * artifacts to .agents/skills/verify/.evidence/<run-id>/, and tears down only its own PID.
  */
@@ -14,12 +14,12 @@ import os from "node:os";
 import path from "node:path";
 
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../..");
-const serverBin = path.join(repoRoot, "target/release/mmq-server");
-const webDir = path.join(repoRoot, ".nsh/out/web/mmq-studio");
+const serverBin = path.join(repoRoot, "target/release/cgear");
+const webDir = path.join(repoRoot, ".nsh/out/web/c-gear");
 const doctorScript = path.join(repoRoot, ".agents/skills/verify/scripts/doctor.mjs");
 
 if (!fs.existsSync(serverBin)) {
-  console.error(`Missing release binary: ${serverBin}\nRun: cargo build --release --offline --bin mmq-server`);
+  console.error(`Missing release binary: ${serverBin}\nRun: cargo build --release --offline --bin cgear`);
   process.exit(1);
 }
 if (!fs.existsSync(path.join(webDir, "index.html"))) {
@@ -82,7 +82,7 @@ const runId = new Date().toISOString().replace(/[:.]/g, "-");
 const evidenceDir = path.join(repoRoot, ".agents/skills/verify/.evidence", runId);
 fs.mkdirSync(evidenceDir, { recursive: true });
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mmq-verify-"));
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cgear-verify-"));
 const dataDir = path.join(tmpRoot, "data");
 const projectDir = path.join(tmpRoot, "sample-repo");
 fs.mkdirSync(dataDir, { recursive: true });

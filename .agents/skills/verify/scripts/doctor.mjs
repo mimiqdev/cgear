@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Read-only doctor for an mmq-studio server instance.
+ * Read-only doctor for an c-gear server instance.
  * Usage: node .agents/skills/verify/scripts/doctor.mjs --url http://127.0.0.1:7319
  */
 
@@ -23,10 +23,10 @@ function check(name, ok, detail) {
   if (!ok) report.ok = false;
 }
 
-const binPath = path.join(repoRoot, "target/release/mmq-server");
+const binPath = path.join(repoRoot, "target/release/cgear");
 check("release-binary", fs.existsSync(binPath), binPath);
 
-const webIndex = path.join(repoRoot, ".nsh/out/web/mmq-studio/index.html");
+const webIndex = path.join(repoRoot, ".nsh/out/web/c-gear/index.html");
 check("web-ui-bundle", fs.existsSync(webIndex), webIndex);
 
 try {

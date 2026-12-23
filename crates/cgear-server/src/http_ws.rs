@@ -1,0 +1,1143 @@
+//! Axum HTTP + WebSocket RPC surface for direct-IP clients.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use cgear_contracts::{
+    AuthScope, ChatAttachment, EnvironmentDescriptor, EnvironmentId, LinkOrigin,
+    OrchestrationCommand, PairingExchangeRequest, PairingExchangeResponse, PeerLinkId,
+    ProjectShell, ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail,
+    ThreadId, WsClientFrame, WsServerFrame, narrow_runtime_mode,
+};
+use cgear_core::{
+    AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, is_valid_attachment_id,
+};
+use cgear_workspace::{GitWorktreeBackend, PtyEvent, PtyManager};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::auth::{
+    AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, exchange_invite,
+    is_session_active, require_scope, runtime_mode_from_str,
+};
+use crate::handoff;
+use crate::mcp::{self, McpSessionRegistry};
+use crate::settings_api;
+use crate::peer::{
+    self, HEADER_MODE_LIMIT, HEADER_PEER_LINK_ID, HEADER_SOURCE_ENV, build_http_client,
+    get_active_peer_link_with_token, spawn_peer_thread_relay,
+};
+use crate::pr_watcher::PrWatcher;
+use crate::workspace_api::{self, WorkspaceCheckpointEngine};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub orchestrator: Orchestrator,
+    pub registry: ProviderRegistry,
+    pub mcp_registry: Arc<McpSessionRegistry>,
+    pub tickets: Arc<WsTicketStore>,
+    pub pty_manager: Arc<PtyManager>,
+    pub worktrees_root: PathBuf,
+    pub attachment_store: Arc<AttachmentStore>,
+    pub pr_watcher: PrWatcher,
+    pub web_dir: Option<PathBuf>,
+    pub http_client: crate::peer_http::PeerHttpClient,
+    pub listen_addr: String,
+    pub version: String,
+}
+
+impl AppState {
+    pub fn new(
+        orchestrator: Orchestrator,
+        registry: ProviderRegistry,
+        listen_addr: SocketAddr,
+    ) -> Self {
+        let default_worktrees = std::env::temp_dir().join(format!(
+            "cgear-server-worktrees-{}-{}",
+            std::process::id(),
+            listen_addr.port()
+        ));
+        Self::new_with_worktrees_root(orchestrator, registry, listen_addr, default_worktrees)
+    }
+
+    pub fn new_with_worktrees_root(
+        orchestrator: Orchestrator,
+        registry: ProviderRegistry,
+        listen_addr: SocketAddr,
+        worktrees_root: PathBuf,
+    ) -> Self {
+        let worktree_backend = Arc::new(GitWorktreeBackend::new(&worktrees_root));
+        orchestrator.set_workspace_backend(worktree_backend.clone());
+        registry.set_workspace_backend(worktree_backend);
+
+        let checkpoint_engine = Arc::new(WorkspaceCheckpointEngine::new());
+        orchestrator.set_checkpoint_engine(checkpoint_engine.clone());
+        registry.set_checkpoint_engine(checkpoint_engine);
+
+        let attachments_dir = worktrees_root
+            .parent()
+            .unwrap_or(&worktrees_root)
+            .join("attachments");
+        let attachment_store = Arc::new(AttachmentStore::new(attachments_dir));
+        orchestrator.set_attachment_store(attachment_store.clone());
+
+        let endpoint = mcp::mcp_endpoint(listen_addr);
+        let mcp_registry = Arc::new(McpSessionRegistry::new(orchestrator.clone(), endpoint));
+        registry.set_mcp_session_factory(mcp_registry.clone());
+
+        Self {
+            orchestrator,
+            registry,
+            mcp_registry,
+            tickets: Arc::new(WsTicketStore::new()),
+            pty_manager: Arc::new(PtyManager::new()),
+            worktrees_root,
+            attachment_store,
+            pr_watcher: PrWatcher::new(),
+            web_dir: None,
+            http_client: build_http_client(),
+            listen_addr: listen_addr.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    pub fn with_attachments_dir(mut self, attachments_dir: PathBuf) -> Self {
+        let store = Arc::new(AttachmentStore::new(attachments_dir));
+        self.orchestrator.set_attachment_store(store.clone());
+        self.attachment_store = store;
+        self
+    }
+
+    pub fn with_web_dir(mut self, web_dir: Option<PathBuf>) -> Self {
+        self.web_dir = web_dir.and_then(|dir| std::fs::canonicalize(&dir).ok().or(Some(dir)));
+        self
+    }
+
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, cgear_core::Database> {
+        self.orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned")
+    }
+}
+
+/// Extracts a case-insensitive `Authorization: Bearer <token>` header value.
+pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, rest) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_owned())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    status: StatusCode,
+    code: String,
+    message: String,
+    retryable: bool,
+}
+
+impl ApiError {
+    pub(crate) fn new(
+        status: StatusCode,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            retryable,
+        }
+    }
+
+    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message, false)
+    }
+
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", message, false)
+    }
+
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message, false)
+    }
+
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            message,
+            true,
+        )
+    }
+
+    pub(crate) fn from_auth(err: AuthError) -> Self {
+        let code = err.code().to_owned();
+        let retryable = matches!(err, AuthError::Internal(_));
+        let status = match err {
+            AuthError::Forbidden => StatusCode::FORBIDDEN,
+            AuthError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::UNAUTHORIZED,
+        };
+        Self {
+            status,
+            code,
+            message: err.to_string(),
+            retryable,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let payload = RpcError {
+            code: self.code,
+            message: self.message,
+            retryable: self.retryable,
+            details: None,
+        };
+        let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        (
+            self.status,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response()
+    }
+}
+
+pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
+
+fn authenticate_request(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedSession, ApiError> {
+    let token = extract_bearer_token(headers)
+        .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
+    let db = state.db();
+    authenticate_bearer(&db, &token).map_err(ApiError::from_auth)
+}
+
+pub(crate) fn authenticate_with_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: AuthScope,
+) -> Result<AuthenticatedSession, ApiError> {
+    let session = authenticate_request(state, headers)?;
+    require_scope(&session, scope).map_err(ApiError::from_auth)?;
+    Ok(session)
+}
+
+fn header_str(headers: &HeaderMap, name: &str) -> Result<Option<String>, ApiError> {
+    let Some(value) = headers.get(name) else {
+        return Ok(None);
+    };
+    let text = value
+        .to_str()
+        .map_err(|_| ApiError::bad_request(format!("Invalid UTF-8 in header {name}.")))?
+        .trim();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text.to_owned()))
+    }
+}
+
+async fn environment_descriptor(state: &AppState) -> Result<EnvironmentDescriptor, ApiError> {
+    let meta = state
+        .orchestrator
+        .get_or_init_environment_meta()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let providers = state.registry.list_descriptors().await;
+    Ok(EnvironmentDescriptor {
+        environment_id: meta.environment_id,
+        name: meta.display_name,
+        version: state.version.clone(),
+        protocol_version: 1,
+        listen_addr: state.listen_addr.clone(),
+        requires_pairing: true,
+        providers,
+    })
+}
+
+async fn get_environment(State(state): State<AppState>) -> ApiResult<EnvironmentDescriptor> {
+    Ok(Json(environment_descriptor(&state).await?))
+}
+
+async fn post_pairing_exchange(
+    State(state): State<AppState>,
+    payload: Result<Json<PairingExchangeRequest>, JsonRejection>,
+) -> ApiResult<PairingExchangeResponse> {
+    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let environment = environment_descriptor(&state).await?;
+    let mut db = state.db();
+    let response = exchange_invite(&mut db, &request, environment).map_err(ApiError::from_auth)?;
+    Ok(Json(response))
+}
+
+async fn post_rpc_dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<OrchestrationCommand>, JsonRejection>,
+) -> ApiResult<cgear_contracts::CommandReceipt> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let mode_limit = match header_str(&headers, HEADER_MODE_LIMIT)? {
+        Some(raw) => Some(runtime_mode_from_str(&raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "Invalid {HEADER_MODE_LIMIT} header `{raw}`; expected approval-required, auto-accept-edits, auto, or full-access."
+            ))
+        })?),
+        None => None,
+    };
+    let effective_ceiling = mode_limit.map_or(session.max_runtime_mode, |limit| {
+        narrow_runtime_mode(session.max_runtime_mode, limit)
+    });
+
+    let source_env = header_str(&headers, HEADER_SOURCE_ENV)?;
+    let peer_link_id = header_str(&headers, HEADER_PEER_LINK_ID)?;
+    let link_origin = match (source_env, peer_link_id) {
+        (Some(source_environment_id), Some(link_id)) => Some(LinkOrigin {
+            source_environment_id: EnvironmentId::new(source_environment_id),
+            link_id: PeerLinkId::new(link_id),
+            fenced: effective_ceiling != RuntimeMode::FullAccess,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "Both X-CGEAR-Source-Env and X-CGEAR-Peer-Link-Id headers must be provided together.",
+            ));
+        }
+    };
+
+    let Json(command) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let receipt = match link_origin {
+        Some(origin) => {
+            state
+                .orchestrator
+                .dispatch_with_origin(command, effective_ceiling, Some(origin))
+                .await
+        }
+        None => {
+            state
+                .orchestrator
+                .dispatch_with_ceiling(command, effective_ceiling)
+                .await
+        }
+    }
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dispatch_failed",
+            err.to_string(),
+            true,
+        )
+    })?;
+    Ok(Json(receipt))
+}
+
+async fn get_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<ProjectShell>> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let db = state.db();
+    let projects = ProjectionStore::list_projects(db.connection(), false)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(projects))
+}
+
+async fn get_thread_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<ThreadDetail> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let detail = state
+        .orchestrator
+        .get_thread_detail(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+    Ok(Json(detail))
+}
+
+async fn get_providers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<cgear_contracts::ProviderInstanceDescriptor>> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    Ok(Json(state.registry.list_descriptors().await))
+}
+
+async fn get_provider_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Vec<cgear_contracts::ProviderModelInfo>> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let instance_id = ProviderInstanceId::new(id.clone());
+    let Some(registered) = state.registry.get(&instance_id) else {
+        return Err(ApiError::not_found(format!(
+            "Provider instance {id} not found."
+        )));
+    };
+    let models = registered.adapter.list_models().await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "provider_error",
+            err.to_string(),
+            true,
+        )
+    })?;
+    Ok(Json(models))
+}
+
+async fn post_ws_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<serde_json::Value> {
+    let session = authenticate_request(&state, &headers)?;
+    let (ticket, expires_at) = state.tickets.mint_ws_ticket(&session);
+    Ok(Json(json!({ "ticket": ticket, "expiresAt": expires_at })))
+}
+
+#[derive(Debug, Deserialize)]
+struct WsQuery {
+    ticket: Option<String>,
+}
+
+fn resolve_ws_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    ticket: Option<&str>,
+) -> Result<AuthenticatedSession, ApiError> {
+    if let Some(token) = extract_bearer_token(headers) {
+        let db = state.db();
+        return authenticate_bearer(&db, &token).map_err(ApiError::from_auth);
+    }
+    if let Some(ticket) = ticket.filter(|value| !value.trim().is_empty()) {
+        let session = state.tickets.consume_ws_ticket(ticket).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_ticket",
+                "WebSocket ticket is invalid or expired.",
+                false,
+            )
+        })?;
+        let db = state.db();
+        if !is_session_active(&db, &session.session_id).map_err(ApiError::from_auth)? {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "session_revoked",
+                "Session has been revoked or expired.",
+                false,
+            ));
+        }
+        return Ok(session);
+    }
+    Err(ApiError::unauthorized(
+        "Missing bearer token or WebSocket ticket.",
+    ))
+}
+
+async fn ws_upgrade(
+    State(state): State<AppState>,
+    Query(query): Query<WsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let session = resolve_ws_session(&state, &headers, query.ticket.as_deref())?;
+    Ok(ws
+        .on_upgrade(move |socket| ws_loop(socket, state, session))
+        .into_response())
+}
+
+fn session_is_active(state: &AppState, session_id: &SessionId) -> bool {
+    let db = state.db();
+    is_session_active(&db, session_id).unwrap_or(false)
+}
+
+fn encode_frame(frame: &WsServerFrame) -> Option<Message> {
+    serde_json::to_string(frame)
+        .ok()
+        .map(|text| Message::Text(text.into()))
+}
+
+fn queue_frame(out_tx: &mpsc::UnboundedSender<Message>, frame: &WsServerFrame) -> bool {
+    match encode_frame(frame) {
+        Some(message) => out_tx.send(message).is_ok(),
+        None => true,
+    }
+}
+
+fn queue_error(
+    out_tx: &mpsc::UnboundedSender<Message>,
+    request_id: Option<String>,
+    code: impl Into<String>,
+    message: impl Into<String>,
+    retryable: bool,
+) {
+    let _ = queue_frame(
+        out_tx,
+        &WsServerFrame::Error {
+            request_id,
+            error: RpcError {
+                code: code.into(),
+                message: message.into(),
+                retryable,
+                details: None,
+            },
+        },
+    );
+}
+
+fn revocation_frame() -> WsServerFrame {
+    WsServerFrame::Error {
+        request_id: None,
+        error: RpcError {
+            code: "session_revoked".to_owned(),
+            message: "Session has been revoked or expired.".to_owned(),
+            retryable: false,
+            details: None,
+        },
+    }
+}
+
+async fn close_revoked(socket: &mut WebSocket, frame: Option<&WsServerFrame>) {
+    if let Some(frame) = frame
+        && let Some(message) = encode_frame(frame)
+    {
+        let _ = socket.send(message).await;
+    }
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: 4001,
+            reason: "session_revoked".into(),
+        })))
+        .await;
+}
+
+async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedSession) {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let mut shell_task: Option<JoinHandle<()>> = None;
+    let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
+    let mut terminal_tasks: HashMap<TerminalId, JoinHandle<()>> = HashMap::new();
+    let mut peer_thread_tasks: HashMap<(PeerLinkId, ThreadId), JoinHandle<()>> = HashMap::new();
+    let mut revoke_check = tokio::time::interval(Duration::from_millis(500));
+    revoke_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    'connection: loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    None => break 'connection,
+                    Some(Err(_)) => break 'connection,
+                    Some(Ok(Message::Close(_))) => break 'connection,
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = out_tx.send(Message::Pong(payload));
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Text(text))) => {
+                        let parsed: Result<WsClientFrame, _> = serde_json::from_str(text.as_str());
+                        let frame = match parsed {
+                            Ok(frame) => Some(frame),
+                            Err(err) => {
+                                queue_error(
+                                    &out_tx,
+                                    None,
+                                    "invalid_frame",
+                                    format!("Invalid client frame: {err}"),
+                                    false,
+                                );
+                                None
+                            }
+                        };
+                        if let Some(frame) = frame {
+                            match frame {
+                                WsClientFrame::Ping { ts } => {
+                                    queue_frame(&out_tx, &WsServerFrame::Pong { ts });
+                                }
+                                WsClientFrame::SubscribeShell { after_seq } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        let after = after_seq.and_then(|v| i64::try_from(v).ok());
+                                        match state.orchestrator.subscribe_shell(after) {
+                                            Ok(mut sub) => {
+                                                if let Some(handle) = shell_task.take() {
+                                                    handle.abort();
+                                                }
+                                                let tx = out_tx.clone();
+                                                shell_task = Some(tokio::spawn(async move {
+                                                    while let Some(message) = sub.recv().await {
+                                                        if !queue_frame(&tx, &WsServerFrame::ShellEvent { message }) {
+                                                            break;
+                                                        }
+                                                    }
+                                                }));
+                                            }
+                                            Err(err) => queue_error(&out_tx, None, "subscribe_failed", err.to_string(), true),
+                                        }
+                                    }
+                                }
+                                WsClientFrame::UnsubscribeShell => {
+                                    if let Some(handle) = shell_task.take() {
+                                        handle.abort();
+                                    }
+                                }
+                                WsClientFrame::SubscribeThread { thread_id, after_seq } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        let after = after_seq.and_then(|v| i64::try_from(v).ok());
+                                        match state.orchestrator.subscribe_thread(&thread_id, after) {
+                                            Ok(Some(mut sub)) => {
+                                                if let Some(handle) = thread_tasks.remove(&thread_id) {
+                                                    handle.abort();
+                                                }
+                                                let tx = out_tx.clone();
+                                                let tid = thread_id.clone();
+                                                let handle = tokio::spawn(async move {
+                                                    while let Some(message) = sub.recv().await {
+                                                        if !queue_frame(&tx, &WsServerFrame::ThreadEvent { thread_id: tid.clone(), message }) {
+                                                            break;
+                                                        }
+                                                    }
+                                                });
+                                                thread_tasks.insert(thread_id, handle);
+                                            }
+                                            Ok(None) => queue_error(
+                                                &out_tx,
+                                                None,
+                                                "thread_not_found",
+                                                format!("Thread {thread_id} not found."),
+                                                false,
+                                            ),
+                                            Err(err) => queue_error(&out_tx, None, "subscribe_failed", err.to_string(), true),
+                                        }
+                                    }
+                                }
+                                WsClientFrame::UnsubscribeThread { thread_id } => {
+                                    if let Some(handle) = thread_tasks.remove(&thread_id) {
+                                        handle.abort();
+                                    }
+                                }
+                                WsClientFrame::DispatchCommand { request_id, command } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                        queue_error(&out_tx, Some(request_id), err.code(), err.to_string(), false);
+                                    } else if !session_is_active(&state, &session.session_id) {
+                                        let frame = WsServerFrame::Error {
+                                            request_id: Some(request_id),
+                                            error: RpcError {
+                                                code: "session_revoked".to_owned(),
+                                                message: "Session has been revoked or expired.".to_owned(),
+                                                retryable: false,
+                                                details: None,
+                                            },
+                                        };
+                                        close_revoked(&mut socket, Some(&frame)).await;
+                                        break 'connection;
+                                    } else {
+                                        match state
+                                            .orchestrator
+                                            .dispatch_with_ceiling(command, session.max_runtime_mode)
+                                            .await
+                                        {
+                                            Ok(receipt) => {
+                                                queue_frame(&out_tx, &WsServerFrame::CommandResult { request_id, receipt });
+                                            }
+                                            Err(err) => queue_error(&out_tx, Some(request_id), "dispatch_failed", err.to_string(), true),
+                                        }
+                                    }
+                                }
+                                WsClientFrame::TerminalAttach { thread_id, terminal_id } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        let belongs = state
+                                            .pty_manager
+                                            .list_sessions(&thread_id)
+                                            .iter()
+                                            .any(|info| info.id == terminal_id);
+                                        if !belongs {
+                                            queue_error(
+                                                &out_tx,
+                                                None,
+                                                "terminal_not_found",
+                                                format!("Terminal {terminal_id} not found for thread {thread_id}."),
+                                                false,
+                                            );
+                                        } else {
+                                            match state.pty_manager.attach(&terminal_id) {
+                                                Ok((snapshot, mut rx)) => {
+                                                    if let Some(handle) = terminal_tasks.remove(&terminal_id) {
+                                                        handle.abort();
+                                                    }
+                                                    if !snapshot.is_empty() {
+                                                        queue_frame(
+                                                            &out_tx,
+                                                            &WsServerFrame::TerminalOutput {
+                                                                terminal_id: terminal_id.clone(),
+                                                                data: snapshot,
+                                                            },
+                                                        );
+                                                    }
+                                                    let tx = out_tx.clone();
+                                                    let tid = terminal_id.clone();
+                                                    let handle = tokio::spawn(async move {
+                                                        loop {
+                                                            match rx.recv().await {
+                                                                Ok(PtyEvent::Output(data)) => {
+                                                                    if !queue_frame(
+                                                                        &tx,
+                                                                        &WsServerFrame::TerminalOutput {
+                                                                            terminal_id: tid.clone(),
+                                                                            data,
+                                                                        },
+                                                                    ) {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                Ok(PtyEvent::Exit(exit_code)) => {
+                                                                    let _ = queue_frame(
+                                                                        &tx,
+                                                                        &WsServerFrame::TerminalExit {
+                                                                            terminal_id: tid.clone(),
+                                                                            exit_code,
+                                                                        },
+                                                                    );
+                                                                    break;
+                                                                }
+                                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                                            }
+                                                        }
+                                                    });
+                                                    terminal_tasks.insert(terminal_id, handle);
+                                                }
+                                                Err(err) => {
+                                                    queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                WsClientFrame::TerminalInput { terminal_id, data } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else if let Err(err) = state.pty_manager.write_input(&terminal_id, &data) {
+                                        queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
+                                    }
+                                }
+                                WsClientFrame::TerminalResize { terminal_id, cols, rows } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else if let Err(err) = state.pty_manager.resize(&terminal_id, cols, rows) {
+                                        queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
+                                    }
+                                }
+                                WsClientFrame::TerminalDetach { terminal_id } => {
+                                    // Abort forwarder only — keep the underlying PTY running.
+                                    if let Some(handle) = terminal_tasks.remove(&terminal_id) {
+                                        handle.abort();
+                                    }
+                                }
+                                WsClientFrame::SubscribePeerThread { link_id, remote_thread_id, after_seq } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        let link_result = {
+                                            let db = state.db();
+                                            get_active_peer_link_with_token(&db, &link_id)
+                                        };
+                                        match link_result {
+                                            Ok((link, peer_token)) => {
+                                                let key = (link_id.clone(), remote_thread_id.clone());
+                                                if let Some(handle) = peer_thread_tasks.remove(&key) {
+                                                    handle.abort();
+                                                }
+                                                let handle = spawn_peer_thread_relay(
+                                                    link.peer_base_url,
+                                                    peer_token,
+                                                    link_id,
+                                                    remote_thread_id,
+                                                    after_seq,
+                                                    out_tx.clone(),
+                                                );
+                                                peer_thread_tasks.insert(key, handle);
+                                            }
+                                            Err(err) => {
+                                                queue_error(&out_tx, None, err.code, err.message, err.retryable);
+                                            }
+                                        }
+                                    }
+                                }
+                                WsClientFrame::UnsubscribePeerThread { link_id, remote_thread_id } => {
+                                    if let Some(handle) = peer_thread_tasks.remove(&(link_id, remote_thread_id)) {
+                                        handle.abort();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            maybe_out = out_rx.recv() => {
+                match maybe_out {
+                    Some(message) => {
+                        if socket.send(message).await.is_err() {
+                            break 'connection;
+                        }
+                    }
+                    None => break 'connection,
+                }
+            }
+            _ = revoke_check.tick() => {
+                if !session_is_active(&state, &session.session_id) {
+                    let frame = revocation_frame();
+                    close_revoked(&mut socket, Some(&frame)).await;
+                    break 'connection;
+                }
+            }
+        }
+    }
+
+    if let Some(handle) = shell_task.take() {
+        handle.abort();
+    }
+    for (_, handle) in thread_tasks.drain() {
+        handle.abort();
+    }
+    for (_, handle) in terminal_tasks.drain() {
+        handle.abort();
+    }
+    for (_, handle) in peer_thread_tasks.drain() {
+        handle.abort();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadAttachmentRequest {
+    name: String,
+    #[serde(default)]
+    mime_type: String,
+    data_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentQuery {
+    token: Option<String>,
+}
+
+async fn post_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<UploadAttachmentRequest>, JsonRejection>,
+) -> ApiResult<ChatAttachment> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let store = state.attachment_store.clone();
+    let attachment = tokio::task::spawn_blocking(move || {
+        store.save_base64(&req.name, &req.mime_type, &req.data_base64)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
+    .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(Json(attachment))
+}
+
+async fn get_attachment(
+    State(state): State<AppState>,
+    Query(query): Query<AttachmentQuery>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let token = extract_bearer_token(&headers)
+        .or_else(|| {
+            query
+                .token
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+        })
+        .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
+    let session = {
+        let db = state.db();
+        authenticate_bearer(&db, &token).map_err(ApiError::from_auth)?
+    };
+    require_scope(&session, AuthScope::OrchestrationRead).map_err(ApiError::from_auth)?;
+
+    if !is_valid_attachment_id(&id) {
+        return Err(ApiError::bad_request(format!("Invalid attachment id `{id}`.")));
+    }
+    let store = state.attachment_store.clone();
+    let id_clone = id.clone();
+    let found = tokio::task::spawn_blocking(move || store.read(&id_clone))
+        .await
+        .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let Some((bytes, mime)) = found else {
+        return Err(ApiError::not_found(format!("Attachment `{id}` not found.")));
+    };
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable".to_owned(),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_owned(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+    mcp::handle_mcp(&state, &headers, &body).await
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/environment", get(get_environment))
+        .route("/api/pairing/exchange", post(post_pairing_exchange))
+        .route(
+            "/api/rpc/dispatch",
+            post(post_rpc_dispatch)
+                .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route(
+            "/api/attachments",
+            post(post_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route("/api/attachments/{id}", get(get_attachment))
+        .route("/api/projects", get(get_projects))
+        .route("/api/threads/{thread_id}", get(get_thread_detail))
+        .route("/api/providers", get(get_providers))
+        .route("/api/providers/{id}/models", get(get_provider_models))
+        .route("/api/ws-ticket", post(post_ws_ticket))
+        // Phase 2 workspace routes
+        .route(
+            "/api/threads/{thread_id}/vcs/status",
+            get(workspace_api::get_vcs_status),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/diff",
+            get(workspace_api::get_vcs_diff),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/stage",
+            post(workspace_api::post_vcs_stage),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/unstage",
+            post(workspace_api::post_vcs_unstage),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/commit",
+            post(workspace_api::post_vcs_commit),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/discard",
+            post(workspace_api::post_vcs_discard),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/branches",
+            get(workspace_api::get_vcs_branches),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/checkout",
+            post(workspace_api::post_vcs_checkout),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request",
+            get(workspace_api::get_thread_pull_request)
+                .post(workspace_api::post_thread_pull_request),
+        )
+        .route(
+            "/api/threads/{thread_id}/checkpoints",
+            get(workspace_api::get_checkpoints),
+        )
+        .route(
+            "/api/threads/{thread_id}/checkpoints/{run_id}/rollback",
+            post(workspace_api::post_checkpoint_rollback),
+        )
+        .route(
+            "/api/threads/{thread_id}/files",
+            get(workspace_api::get_files),
+        )
+        .route(
+            "/api/threads/{thread_id}/files/read",
+            get(workspace_api::get_file_read),
+        )
+        .route(
+            "/api/threads/{thread_id}/files/write",
+            post(workspace_api::post_file_write),
+        )
+        .route(
+            "/api/threads/{thread_id}/files/search",
+            get(workspace_api::get_file_search),
+        )
+        .route(
+            "/api/threads/{thread_id}/terminals",
+            post(workspace_api::post_terminal_create).get(workspace_api::get_terminals),
+        )
+        .route(
+            "/api/threads/{thread_id}/terminals/{terminal_id}",
+            delete(workspace_api::delete_terminal),
+        )
+        // Phase 3 peer links & handoff routes
+        .route("/api/peer-links", get(peer::get_peer_links))
+        .route("/api/peer-links/pair", post(peer::post_peer_link_pair))
+        .route("/api/peer-links/{link_id}", delete(peer::delete_peer_link))
+        .route(
+            "/api/threads/{thread_id}/handoff/preview",
+            post(handoff::post_handoff_preview),
+        )
+        .route(
+            "/api/threads/{thread_id}/handoff/start",
+            post(handoff::post_handoff_start),
+        )
+        .route(
+            "/api/threads/{thread_id}/handoff/cancel",
+            post(handoff::post_handoff_cancel),
+        )
+        .route(
+            "/api/peer/handoff/receive",
+            post(handoff::post_peer_handoff_receive)
+                .layer(axum::extract::DefaultBodyLimit::max(80 * 1024 * 1024)),
+        )
+        .route("/ws", get(ws_upgrade))
+        // Phase 5 settings, access, MCP servers & scheduled tasks routes
+        .route(
+            "/api/settings",
+            get(settings_api::get_settings).put(settings_api::put_settings),
+        )
+        .route(
+            "/api/mcp-servers",
+            get(settings_api::get_mcp_servers).post(settings_api::post_mcp_server),
+        )
+        .route(
+            "/api/mcp-servers/{id}",
+            put(settings_api::put_mcp_server).delete(settings_api::delete_mcp_server),
+        )
+        .route(
+            "/api/scheduled-tasks",
+            get(settings_api::get_scheduled_tasks).post(settings_api::post_scheduled_task),
+        )
+        .route(
+            "/api/scheduled-tasks/{id}",
+            put(settings_api::put_scheduled_task).delete(settings_api::delete_scheduled_task),
+        )
+        .route(
+            "/api/scheduled-tasks/{id}/run",
+            post(settings_api::post_run_scheduled_task),
+        )
+        .route("/api/sessions", get(settings_api::get_sessions))
+        .route(
+            "/api/sessions/{session_id}",
+            delete(settings_api::delete_session),
+        )
+        .route("/api/invites", post(settings_api::post_invite))
+        .route(
+            "/api/providers/{id}/refresh",
+            post(settings_api::post_provider_refresh),
+        )
+        .route("/api/ws", get(ws_upgrade))
+        .route("/mcp", post(post_mcp))
+        .fallback(get(serve_web_asset))
+        .with_state(state)
+}
+
+fn content_type_for_path(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "wasm" => "application/wasm",
+        "json" => "application/json; charset=utf-8",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "bin" => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_web_asset(
+    State(state): State<AppState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let Some(ref web_dir) = state.web_dir else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let req_path = uri.path();
+    if req_path.starts_with("/api/") || req_path == "/ws" || req_path == "/mcp" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let rel = req_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if rel.split('/').any(|seg| seg == ".." || seg.is_empty()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let candidate = web_dir.join(rel);
+    let resolved = match tokio::fs::canonicalize(&candidate).await {
+        Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+        _ => {
+            // SPA fallback for client routes without a file extension
+            if !rel.contains('.') {
+                let index = web_dir.join("index.html");
+                match tokio::fs::canonicalize(&index).await {
+                    Ok(path) if path.starts_with(web_dir) && path.is_file() => path,
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                }
+            } else {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+        }
+    };
+    let Ok(bytes) = tokio::fs::read(&resolved).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = content_type_for_path(&resolved);
+    let cache_control = if resolved.extension().and_then(|e| e.to_str()) == Some("html") {
+        "no-cache, no-store, must-revalidate"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        bytes,
+    )
+        .into_response()
+}

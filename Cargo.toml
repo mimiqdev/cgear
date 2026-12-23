@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/mmq-contracts",
-    "crates/mmq-core",
-    "crates/mmq-provider-antigravity",
-    "crates/mmq-provider-codex",
-    "crates/mmq-provider-pi",
-    "crates/mmq-server",
-    "crates/mmq-workspace",
+    "crates/cgear-contracts",
+    "crates/cgear-core",
+    "crates/cgear-provider-antigravity",
+    "crates/cgear-provider-codex",
+    "crates/cgear-provider-pi",
+    "crates/cgear-server",
+    "crates/cgear-workspace",
 ]
 
 [workspace.package]
@@ -32,9 +32,9 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
 
-mmq-contracts = { path = "crates/mmq-contracts" }
-mmq-core = { path = "crates/mmq-core" }
-mmq-provider-antigravity = { path = "crates/mmq-provider-antigravity" }
-mmq-provider-codex = { path = "crates/mmq-provider-codex" }
-mmq-provider-pi = { path = "crates/mmq-provider-pi" }
-mmq-workspace = { path = "crates/mmq-workspace" }
+cgear-contracts = { path = "crates/cgear-contracts" }
+cgear-core = { path = "crates/cgear-core" }
+cgear-provider-antigravity = { path = "crates/cgear-provider-antigravity" }
+cgear-provider-codex = { path = "crates/cgear-provider-codex" }
+cgear-provider-pi = { path = "crates/cgear-provider-pi" }
+cgear-workspace = { path = "crates/cgear-workspace" }

@@ -547,7 +547,7 @@ export function Sidebar(props: SidebarProps) {
         }}
       >
         <Text class="truncate text-sm font-medium tracking-tight text-sidebar-foreground">
-          mmq-studio
+          C-Gear
         </Text>
         <View class="shrink-0 flex-row items-center gap-0.5">
           <If when={props.onCollapseSidebar !== undefined}>
@@ -640,7 +640,7 @@ export function Sidebar(props: SidebarProps) {
           <View class="gap-0.5 px-2 py-1.5">
             <Text class="text-xs font-medium text-sidebar-foreground">No server paired</Text>
             <Text class="text-xs text-muted-foreground">
-              Pair a direct-IP mmq-server to load projects and threads.
+              Pair a direct-IP cgear-server to load projects and threads.
             </Text>
           </View>
         </If>

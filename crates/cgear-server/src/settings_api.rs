@@ -1,0 +1,667 @@
+//! Phase 5 settings, MCP servers, scheduled tasks, sessions, and invite HTTP APIs.
+
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use cgear_contracts::{
+    AuthScope, AuthorizedSessionInfo, CreateInviteResponse, IsoDateTime, McpServerConfig,
+    McpTransport, ProjectId, ProviderInstanceDescriptor, ProviderInstanceId, RuntimeMode,
+    ScheduledTaskRecord, ServerSettings, SessionId, ThreadId, narrow_runtime_mode,
+};
+use cgear_core::{ProjectionStore, SettingsStore};
+use serde_json::{Value, json};
+
+use crate::auth::{
+    DEFAULT_INVITE_TTL_SECS, create_invite, default_scopes, revoke_session, runtime_mode_from_str,
+};
+use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
+use crate::scheduler::{self, SchedulerError};
+
+fn storage_err(err: anyhow::Error) -> ApiError {
+    ApiError::internal(err.to_string())
+}
+
+fn optional_string_field(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Result<Option<Option<String>>, ApiError> {
+    let Some(value) = keys.iter().find_map(|key| obj.get(*key)) else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(Some(None)),
+        Value::String(text) => Ok(Some(Some(text.clone()))),
+        _ => Err(ApiError::bad_request(format!(
+            "`{}` must be a string or null.",
+            keys[0]
+        ))),
+    }
+}
+
+fn non_empty_string_field(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = keys.iter().find_map(|key| obj.get(*key)) else {
+        return Ok(None);
+    };
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Ok(Some(text.trim().to_owned())),
+        _ => Err(ApiError::bad_request(format!(
+            "`{}` must be a non-empty string.",
+            keys[0]
+        ))),
+    }
+}
+
+fn parse_cron_value(value: &str) -> Result<String, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !scheduler::validate_cron(trimmed) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid cron expression `{value}`; expected 5 fields (minute hour dom month dow)."
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_run_at_value(value: &str) -> Result<IsoDateTime, ApiError> {
+    let trimmed = value.trim();
+    chrono::DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
+        ApiError::bad_request(format!(
+            "Invalid runAt `{value}`; expected an RFC 3339 date-time with an offset."
+        ))
+    })?;
+    Ok(IsoDateTime::new(trimmed))
+}
+
+fn parse_transport(value: &Value) -> Result<McpTransport, ApiError> {
+    serde_json::from_value(value.clone())
+        .map_err(|err| ApiError::bad_request(format!("Invalid MCP transport: {err}")))
+}
+
+fn derive_task_name(prompt: &str) -> String {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Scheduled task");
+    let capped: String = first_line.chars().take(60).collect();
+    let name = capped.trim();
+    if name.is_empty() {
+        "Scheduled task".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn parse_json_body(body: String) -> Result<Value, ApiError> {
+    if body.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&body).map_err(|err| ApiError::bad_request(format!("Invalid JSON: {err}")))
+}
+
+// --- Settings ---
+
+pub(crate) async fn get_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<ServerSettings> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let db = state.db();
+    let settings = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
+    Ok(Json(settings))
+}
+
+pub(crate) async fn put_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<ServerSettings> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError::bad_request(
+            "Settings body must be a JSON object.",
+        ));
+    };
+    let current = {
+        let db = state.db();
+        SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?
+    };
+    let mut merged = serde_json::to_value(&current).map_err(|err| storage_err(err.into()))?;
+    if let Value::Object(map) = &mut merged {
+        for (key, value) in obj {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    let next: ServerSettings = serde_json::from_value(merged)
+        .map_err(|err| ApiError::bad_request(format!("Invalid settings: {err}")))?;
+    {
+        let db = state.db();
+        SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
+    }
+    Ok(Json(next))
+}
+
+// --- MCP servers ---
+
+pub(crate) async fn get_mcp_servers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<McpServerConfig>> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let db = state.db();
+    let servers = SettingsStore::list_mcp_servers(db.connection()).map_err(storage_err)?;
+    Ok(Json(servers))
+}
+
+pub(crate) async fn post_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<McpServerConfig> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError::bad_request(
+            "MCP server body must be a JSON object.",
+        ));
+    };
+    let name = non_empty_string_field(obj, &["name"])?
+        .ok_or_else(|| ApiError::bad_request("Missing required string `name`."))?;
+    let transport_value = obj
+        .get("transport")
+        .ok_or_else(|| ApiError::bad_request("Missing required object `transport`."))?;
+    let transport = parse_transport(transport_value)?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("mcp_{}", uuid::Uuid::new_v4()));
+    let enabled = match obj.get("enabled") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(ApiError::bad_request("`enabled` must be a boolean."));
+        }
+    };
+    let now = IsoDateTime::now();
+    let config = McpServerConfig {
+        id: id.clone(),
+        name,
+        transport,
+        enabled,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let db = state.db();
+    let exists = SettingsStore::list_mcp_servers(db.connection())
+        .map_err(storage_err)?
+        .iter()
+        .any(|existing| existing.id == id);
+    if exists {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("MCP server {id} already exists."),
+            false,
+        ));
+    }
+    SettingsStore::upsert_mcp_server(db.connection(), &config).map_err(storage_err)?;
+    Ok(Json(config))
+}
+
+pub(crate) async fn put_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<McpServerConfig> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError::bad_request(
+            "MCP server body must be a JSON object.",
+        ));
+    };
+    let db = state.db();
+    let mut config = SettingsStore::list_mcp_servers(db.connection())
+        .map_err(storage_err)?
+        .into_iter()
+        .find(|server| server.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("MCP server {id} not found.")))?;
+    if let Some(name) = non_empty_string_field(obj, &["name"])? {
+        config.name = name;
+    }
+    if let Some(value) = obj.get("transport") {
+        config.transport = parse_transport(value)?;
+    }
+    if let Some(value) = obj.get("enabled") {
+        config.enabled = value
+            .as_bool()
+            .ok_or_else(|| ApiError::bad_request("`enabled` must be a boolean."))?;
+    }
+    config.updated_at = IsoDateTime::now();
+    SettingsStore::upsert_mcp_server(db.connection(), &config).map_err(storage_err)?;
+    Ok(Json(config))
+}
+
+pub(crate) async fn delete_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let db = state.db();
+    let deleted = SettingsStore::delete_mcp_server(db.connection(), &id).map_err(storage_err)?;
+    if !deleted {
+        return Err(ApiError::not_found(format!("MCP server {id} not found.")));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+// --- Scheduled tasks ---
+
+pub(crate) async fn get_scheduled_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<ScheduledTaskRecord>> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let db = state.db();
+    let tasks = SettingsStore::list_scheduled_tasks(db.connection()).map_err(storage_err)?;
+    Ok(Json(tasks))
+}
+
+pub(crate) async fn post_scheduled_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<ScheduledTaskRecord> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError::bad_request(
+            "Scheduled task body must be a JSON object.",
+        ));
+    };
+    let prompt = non_empty_string_field(obj, &["prompt"])?
+        .ok_or_else(|| ApiError::bad_request("Missing required string `prompt`."))?;
+    let name = non_empty_string_field(obj, &["name", "title"])?
+        .unwrap_or_else(|| derive_task_name(&prompt));
+    let thread_id = non_empty_string_field(obj, &["threadId", "thread_id"])?.map(ThreadId::new);
+    let mut project_id = non_empty_string_field(obj, &["projectId", "project_id"])?
+        .map(ProjectId::new);
+    let cron_expression = match optional_string_field(obj, &["cronExpression", "cron"])? {
+        None | Some(None) => None,
+        Some(Some(expr)) => Some(parse_cron_value(&expr)?),
+    };
+    let run_at = match optional_string_field(obj, &["runAt", "run_at"])? {
+        None | Some(None) => None,
+        Some(Some(raw)) => Some(parse_run_at_value(&raw)?),
+    };
+    let enabled = match obj.get("enabled") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(ApiError::bad_request("`enabled` must be a boolean."));
+        }
+    };
+
+    {
+        let db = state.db();
+        let conn = db.connection();
+        if let Some(thread_id) = &thread_id {
+            let thread = ProjectionStore::get_thread_shell(conn, thread_id)
+                .map_err(storage_err)?
+                .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
+            match &project_id {
+                Some(explicit) if explicit != &thread.project_id => {
+                    return Err(ApiError::bad_request(format!(
+                        "Thread {thread_id} does not belong to project {explicit}."
+                    )));
+                }
+                None => project_id = Some(thread.project_id.clone()),
+                _ => {}
+            }
+        }
+        if let Some(project_id) = &project_id {
+            let exists = ProjectionStore::get_project_shell(conn, project_id)
+                .map_err(storage_err)?
+                .is_some();
+            if !exists {
+                return Err(ApiError::not_found(format!(
+                    "Project {project_id} not found."
+                )));
+            }
+        }
+    }
+    let project_id =
+        project_id.ok_or_else(|| ApiError::bad_request("Missing required `projectId`."))?;
+
+    let now = IsoDateTime::now();
+    let next_run_at = run_at.clone().or_else(|| {
+        cron_expression
+            .as_deref()
+            .and_then(|expr| scheduler::next_cron_time(expr, &now))
+    });
+    let task = ScheduledTaskRecord {
+        id: obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("sched_{}", uuid::Uuid::new_v4())),
+        project_id,
+        thread_id,
+        name,
+        cron_expression,
+        run_at,
+        prompt,
+        enabled,
+        last_run_at: None,
+        next_run_at,
+        last_error: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    {
+        let db = state.db();
+        SettingsStore::upsert_scheduled_task(db.connection(), &task).map_err(storage_err)?;
+    }
+    Ok(Json(task))
+}
+
+pub(crate) async fn put_scheduled_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<ScheduledTaskRecord> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError::bad_request(
+            "Scheduled task body must be a JSON object.",
+        ));
+    };
+    let mut task = {
+        let db = state.db();
+        SettingsStore::get_scheduled_task(db.connection(), &id)
+            .map_err(storage_err)?
+            .ok_or_else(|| ApiError::not_found(format!("Scheduled task {id} not found.")))?
+    };
+    let now = IsoDateTime::now();
+    let mut recompute_next = false;
+    if let Some(name) = non_empty_string_field(obj, &["name", "title"])? {
+        task.name = name;
+    }
+    if let Some(prompt) = non_empty_string_field(obj, &["prompt"])? {
+        task.prompt = prompt;
+    }
+    if let Some(project_id) = non_empty_string_field(obj, &["projectId", "project_id"])? {
+        let project_id = ProjectId::new(project_id);
+        let db = state.db();
+        let exists = ProjectionStore::get_project_shell(db.connection(), &project_id)
+            .map_err(storage_err)?
+            .is_some();
+        if !exists {
+            return Err(ApiError::not_found(format!(
+                "Project {project_id} not found."
+            )));
+        }
+        task.project_id = project_id;
+    }
+    if let Some(thread_value) = optional_string_field(obj, &["threadId", "thread_id"])? {
+        match thread_value {
+            None => task.thread_id = None,
+            Some(raw) => {
+                let thread_id = ThreadId::new(raw);
+                let db = state.db();
+                let thread = ProjectionStore::get_thread_shell(db.connection(), &thread_id)
+                    .map_err(storage_err)?
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!("Thread {thread_id} not found."))
+                    })?;
+                if thread.project_id != task.project_id {
+                    return Err(ApiError::bad_request(format!(
+                        "Thread {thread_id} does not belong to project {}.",
+                        task.project_id
+                    )));
+                }
+                task.thread_id = Some(thread_id);
+            }
+        }
+    }
+    if let Some(cron_value) = optional_string_field(obj, &["cronExpression", "cron"])? {
+        task.cron_expression = match cron_value {
+            None => None,
+            Some(expr) => Some(parse_cron_value(&expr)?),
+        };
+        recompute_next = true;
+    }
+    if let Some(run_at_value) = optional_string_field(obj, &["runAt", "run_at"])? {
+        task.run_at = match run_at_value {
+            None => None,
+            Some(raw) => Some(parse_run_at_value(&raw)?),
+        };
+        recompute_next = true;
+    }
+    if let Some(enabled) = obj.get("enabled") {
+        task.enabled = enabled
+            .as_bool()
+            .ok_or_else(|| ApiError::bad_request("`enabled` must be a boolean."))?;
+        if task.enabled && task.next_run_at.is_none() {
+            recompute_next = true;
+        }
+    }
+    if recompute_next {
+        task.next_run_at = task.run_at.clone().or_else(|| {
+            task.cron_expression
+                .as_deref()
+                .and_then(|expr| scheduler::next_cron_time(expr, &now))
+        });
+    }
+    task.updated_at = now;
+    {
+        let db = state.db();
+        SettingsStore::upsert_scheduled_task(db.connection(), &task).map_err(storage_err)?;
+    }
+    Ok(Json(task))
+}
+
+pub(crate) async fn delete_scheduled_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let db = state.db();
+    let deleted =
+        SettingsStore::delete_scheduled_task(db.connection(), &id).map_err(storage_err)?;
+    if !deleted {
+        return Err(ApiError::not_found(format!(
+            "Scheduled task {id} not found."
+        )));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn post_run_scheduled_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let outcome = scheduler::run_scheduled_task_now(&state.orchestrator, &id)
+        .await
+        .map_err(|err| match err {
+            SchedulerError::TaskNotFound(message) => {
+                ApiError::not_found(format!("Scheduled task {message} not found."))
+            }
+            SchedulerError::ProjectNotFound(project_id) => {
+                ApiError::not_found(format!("Project {project_id} not found."))
+            }
+            SchedulerError::DispatchRejected(message) => {
+                ApiError::bad_request(message)
+            }
+            SchedulerError::Storage(message) => ApiError::internal(message),
+        })?;
+    Ok(Json(json!({
+        "task": outcome.task,
+        "threadId": outcome.thread_id,
+        "runId": outcome.run_id,
+    })))
+}
+
+// --- Sessions & invites ---
+
+pub(crate) async fn get_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<AuthorizedSessionInfo>> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let db = state.db();
+    let conn = db.connection();
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, device_label, scopes_json, max_runtime_mode,
+                    issued_at, last_connected_at, revoked_at
+             FROM auth_sessions ORDER BY issued_at DESC",
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            session_id,
+            label,
+            scopes_json,
+            mode_str,
+            issued_at,
+            last_connected_at,
+            revoked_at,
+        ) = row.map_err(|err| ApiError::internal(err.to_string()))?;
+        let scopes: Vec<AuthScope> = serde_json::from_str(&scopes_json)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let max_runtime_mode = runtime_mode_from_str(&mode_str)
+            .ok_or_else(|| ApiError::internal(format!("invalid stored runtime mode: {mode_str}")))?;
+        out.push(AuthorizedSessionInfo {
+            session_id: SessionId::new(session_id),
+            label,
+            scopes,
+            max_runtime_mode,
+            created_at: IsoDateTime::new(issued_at),
+            last_seen_at: last_connected_at.map(IsoDateTime::new),
+            revoked_at: revoked_at.map(IsoDateTime::new),
+        });
+    }
+    Ok(Json(out))
+}
+
+pub(crate) async fn delete_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let db = state.db();
+    let session_id = SessionId::new(session_id);
+    let existed = revoke_session(&db, &session_id).map_err(ApiError::from_auth)?;
+    if !existed {
+        return Err(ApiError::not_found(format!(
+            "Session {session_id} not found."
+        )));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn post_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<CreateInviteResponse> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let parsed = parse_json_body(body)?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Invite body must be a JSON object."))?;
+    let label = match obj.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(ApiError::bad_request("`label` must be a string."));
+        }
+    };
+    let ttl_secs = match obj.get("ttlSecs") {
+        None | Some(Value::Null) => DEFAULT_INVITE_TTL_SECS,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| ApiError::bad_request("`ttlSecs` must be a non-negative integer."))?,
+    };
+    let requested_mode = match obj.get("maxRuntimeMode") {
+        None | Some(Value::Null) => session.max_runtime_mode,
+        Some(Value::String(raw)) => runtime_mode_from_str(raw).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "Invalid maxRuntimeMode `{raw}`; expected approval-required, auto-accept-edits, auto, or full-access."
+            ))
+        })?,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`maxRuntimeMode` must be a string.",
+            ));
+        }
+    };
+    let max_runtime_mode: RuntimeMode =
+        narrow_runtime_mode(session.max_runtime_mode, requested_mode);
+    let invite = {
+        let mut db = state.db();
+        create_invite(
+            &mut db,
+            label,
+            default_scopes(),
+            max_runtime_mode,
+            ttl_secs,
+        )
+        .map_err(ApiError::from_auth)?
+    };
+    Ok(Json(CreateInviteResponse {
+        code: invite.code,
+        expires_at: invite.expires_at,
+        label: invite.label,
+        max_runtime_mode: invite.max_runtime_mode,
+    }))
+}
+
+// --- Provider refresh ---
+
+pub(crate) async fn post_provider_refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<ProviderInstanceDescriptor> {
+    authenticate_with_scope(&state, &headers, AuthScope::ProvidersManage)?;
+    let instance_id = ProviderInstanceId::new(id.clone());
+    let descriptor = state
+        .registry
+        .refresh_descriptor(&instance_id)
+        .await
+        .ok_or_else(|| ApiError::not_found(format!("Provider instance {id} not found.")))?;
+    Ok(Json(descriptor))
+}

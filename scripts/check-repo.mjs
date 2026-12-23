@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Repository structural & anti-regression checks for mmq-studio.
+ * Repository structural & anti-regression checks for c-gear.
  * Each check encodes a real past mistake from git history so agents cannot repeat it.
  *
  * Usage:
@@ -58,7 +58,7 @@ function rel(file) {
           rel(file),
           idx + 1,
           "Found legacy `t3_thread_` MCP tool prefix.",
-          "Use `mmq_thread_` (mmq_thread_list / mmq_thread_read / mmq_thread_send / mmq_thread_interrupt).",
+          "Use `cgear_thread_` (cgear_thread_list / cgear_thread_read / cgear_thread_send / cgear_thread_interrupt).",
         );
       }
     });
@@ -81,7 +81,7 @@ function rel(file) {
           rel(file),
           idx + 1,
           "T3 Connect / cloud relay reference found.",
-          "mmq-studio uses direct-IP pairing and server-to-server PeerLinks only.",
+          "c-gear uses direct-IP pairing and server-to-server PeerLinks only.",
         );
       }
     });
@@ -116,7 +116,7 @@ function rel(file) {
 
 // 4. Ensure static HTML Web UI responses disable caching (real fix: 63bd94c).
 {
-  const httpWs = path.join(REPO_ROOT, "crates/mmq-server/src/http_ws.rs");
+  const httpWs = path.join(REPO_ROOT, "crates/cgear-server/src/http_ws.rs");
   if (fs.existsSync(httpWs)) {
     const content = fs.readFileSync(httpWs, "utf8");
     if (!content.includes("no-cache") || !content.includes("CACHE_CONTROL")) {

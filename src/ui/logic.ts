@@ -523,7 +523,7 @@ export function describePairingError(
       message,
     )
   ) {
-    return `Cannot reach mmq-server at ${target}. Check the host IP, port, and TLS setting. (${message})`;
+    return `Cannot reach cgear-server at ${target}. Check the host IP, port, and TLS setting. (${message})`;
   }
   return message !== "" ? message : "Pairing failed.";
 }

@@ -1,6 +1,6 @@
 {
-  "name": "mmq-studio",
-  "id": "dev.mmq.studio",
+  "name": "c-gear",
+  "id": "dev.cgear.app",
   "version": "0.1.0",
   "build": 1,
   "entry": "src/App.tsx",
@@ -82,7 +82,7 @@
     },
     "process": {
       "execute": [
-        "mmq-peer"
+        "cgear-peer"
       ]
     }
   }

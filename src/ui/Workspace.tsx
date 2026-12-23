@@ -22,14 +22,14 @@ export interface WorkspaceProps {
   registry?: ClientRegistry;
 }
 
-const RIGHT_PANEL_WIDTH_STORAGE_KEY = "mmq.ui.rightPanelWidth";
+const RIGHT_PANEL_WIDTH_STORAGE_KEY = "cgear.ui.rightPanelWidth";
 const RIGHT_PANEL_DEFAULT_WIDTH = 540;
 const RIGHT_PANEL_MIN_WIDTH = 360;
 const RIGHT_PANEL_MAX_WIDTH_FRACTION = 0.7;
 /** Below this, the sibling chat column's composer overflows. */
 const SIBLING_COLUMN_MIN_WIDTH = 360;
 const RIGHT_PANEL_FALLBACK_MAX_WIDTH = 1008;
-const SIDEBAR_WIDTH_STORAGE_KEY = "mmq.ui.sidebarWidth";
+const SIDEBAR_WIDTH_STORAGE_KEY = "cgear.ui.sidebarWidth";
 const SIDEBAR_DEFAULT_WIDTH = 280;
 const SIDEBAR_MIN_WIDTH = 220;
 const SIDEBAR_MAX_WIDTH = 420;
@@ -506,7 +506,7 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
       <View class="w-full max-w-sm items-center gap-3 px-6 py-8">
         <If when={environments().length === 0}>
           <Text class="text-base font-medium tracking-tight text-foreground">
-            Pair an mmq-server
+            Pair an cgear-server
           </Text>
           <Text class="text-center text-sm text-muted-foreground">
             Connect to a server by direct IP and one-time invite code. For this machine, loopback

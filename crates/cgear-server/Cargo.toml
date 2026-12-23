@@ -1,0 +1,33 @@
+[package]
+name = "cgear-server"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "cgear"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util = "0.3"
+hex.workspace = true
+cgear-contracts.workspace = true
+cgear-core.workspace = true
+cgear-provider-antigravity.workspace = true
+cgear-provider-codex.workspace = true
+cgear-provider-pi.workspace = true
+cgear-workspace.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite = "0.29"
+tracing.workspace = true
+tracing-subscriber = "0.3"
+uuid.workspace = true

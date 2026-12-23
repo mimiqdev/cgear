@@ -30,7 +30,7 @@ export function PairingDialog(props: PairingDialogProps) {
   const port = signal("7319");
   const useTls = signal(false);
   const code = signal("");
-  const deviceLabel = signal(`mmq-studio (${platform.os})`);
+  const deviceLabel = signal(`c-gear (${platform.os})`);
   const busy = signal(false);
   const error = signal<string | null>(null);
   const section = signal<"pair" | "peer-links">("pair");
@@ -186,7 +186,7 @@ export function PairingDialog(props: PairingDialogProps) {
           <View class="flex-1 gap-1 min-w-0">
             <Text class="text-lg font-semibold text-foreground">Pair a server</Text>
             <Text class="text-xs text-muted-foreground">
-              Connect directly to mmq-server by IP address and one-time invite code. No cloud account or relay is
+              Connect directly to cgear-server by IP address and one-time invite code. No cloud account or relay is
               used.
             </Text>
           </View>
@@ -234,7 +234,7 @@ export function PairingDialog(props: PairingDialogProps) {
             onPress={useLoopback}
             testID="pairing-use-loopback"
           />
-          <Text class="text-xs text-muted-foreground">Same-machine mmq-server quick start</Text>
+          <Text class="text-xs text-muted-foreground">Same-machine cgear-server quick start</Text>
         </View>
 
         <View class="flex-row flex-wrap items-start gap-3">
@@ -350,7 +350,7 @@ export function PairingDialog(props: PairingDialogProps) {
                 <Text class="text-sm font-medium text-foreground">Peer links</Text>
                 <Text class="text-xs text-muted-foreground">
                   {activeEnvironment() !== null
-                    ? `Pair another mmq-server with ${activeEnvironment()?.displayName ?? ""}`
+                    ? `Pair another cgear-server with ${activeEnvironment()?.displayName ?? ""}`
                     : "Select or pair an environment first."}
                 </Text>
               </View>
@@ -506,7 +506,7 @@ export function PairingDialog(props: PairingDialogProps) {
                   testID="peer-pair-submit"
                 />
                 <Text class="flex-1 text-xs text-muted-foreground">
-                  Links this environment with another mmq-server. Revoke a link at any time.
+                  Links this environment with another cgear-server. Revoke a link at any time.
                 </Text>
               </View>
             </View>

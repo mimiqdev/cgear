@@ -1,5 +1,5 @@
 // Usage: node scripts/inventory-t3.mjs /path/to/pinned/t3code > docs/t3/inventory.md
-// Verify from the mmq-studio root with the same command and --check instead of redirection.
+// Verify from the c-gear root with the same command and --check instead of redirection.
 import {readFileSync, readdirSync, existsSync} from 'node:fs'
 import {join, resolve, dirname} from 'node:path'
 import assert from 'node:assert/strict'

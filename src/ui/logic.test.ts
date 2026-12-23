@@ -158,7 +158,7 @@ test("pairing errors and payloads are explained clearly", () => {
     "No pairing endpoint",
   );
   expect(describePairingError(new Error("fetch failed"), "10.0.0.2", "7319", false)).toContain(
-    "Cannot reach mmq-server",
+    "Cannot reach cgear-server",
   );
   expect(describePairingError(new Error("Pairing code is required."), "127.0.0.1", "7319", false)).toBe(
     "Pairing code is required.",

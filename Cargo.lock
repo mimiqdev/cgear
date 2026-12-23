@@ -195,6 +195,123 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cgear-contracts"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "cgear-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cgear-contracts",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "cgear-provider-antigravity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cgear-contracts",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "cgear-provider-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cgear-contracts",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "cgear-provider-pi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cgear-contracts",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cgear-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "cgear-contracts",
+ "cgear-core",
+ "cgear-provider-antigravity",
+ "cgear-provider-codex",
+ "cgear-provider-pi",
+ "cgear-workspace",
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "rand",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "cgear-workspace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "cgear-contracts",
+ "chrono",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -626,123 +743,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mmq-contracts"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "mmq-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "mmq-contracts",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "mmq-provider-antigravity"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "libc",
- "mmq-contracts",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "mmq-provider-codex"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "libc",
- "mmq-contracts",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "mmq-provider-pi"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "mmq-contracts",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "mmq-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "chrono",
- "clap",
- "futures-util",
- "hex",
- "mmq-contracts",
- "mmq-core",
- "mmq-provider-antigravity",
- "mmq-provider-codex",
- "mmq-provider-pi",
- "mmq-workspace",
- "rand",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "mmq-workspace"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64",
- "chrono",
- "hex",
- "libc",
- "mmq-contracts",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]

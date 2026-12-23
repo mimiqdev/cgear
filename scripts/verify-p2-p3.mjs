@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Real dual-host headless E2E acceptance test for Phase 2 + Phase 3 (Bootstrapping):
-// Spawns TWO independent compiled `mmq-server` binaries (Host A & Host B) with
+// Spawns TWO independent compiled `cgear-server` binaries (Host A & Host B) with
 // separate `--data-dir`s, separate real Git repos, and DISPLAY/WAYLAND_DISPLAY unset.
 // Verifies:
 // 1. Phase 2: Worktree thread creation -> isolated branch/checkout -> Remote FS read/write +
@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 
-const SERVER_BIN = process.argv[2] || path.resolve("target/release/mmq-server");
+const SERVER_BIN = process.argv[2] || path.resolve("target/release/cgear");
 if (!fs.existsSync(SERVER_BIN)) {
   throw new Error(`Server binary not found at ${SERVER_BIN}`);
 }
@@ -38,7 +38,7 @@ function getFreePort() {
 function initGitRepo(dir, initialFile, content) {
   fs.mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "MMQ Test"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "CGEAR Test"], { cwd: dir, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "mmq@test.local"], { cwd: dir, stdio: "ignore" });
   fs.writeFileSync(path.join(dir, initialFile), content);
   execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
@@ -57,8 +57,8 @@ if (process.argv.includes("--version")) {
   process.exit(0);
 }
 
-const mcpUrl = process.env.MMQ_MCP_URL;
-const mcpToken = process.env.MMQ_MCP_BEARER_TOKEN;
+const mcpUrl = process.env.CGEAR_MCP_URL;
+const mcpToken = process.env.CGEAR_MCP_BEARER_TOKEN;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -252,7 +252,7 @@ async function api(baseUrl, token, method, route, body) {
 }
 
 async function main() {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mmq-p2p3-e2e-"));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cgear-p2p3-e2e-"));
   const dataA = path.join(tmpRoot, "data-a");
   const dataB = path.join(tmpRoot, "data-b");
   const repoA = path.join(tmpRoot, "repo-a");
@@ -262,7 +262,7 @@ async function main() {
   initGitRepo(repoA, "README.md", "# Host A Repo\n");
   // Clone repoA -> repoB so they share git history for realistic handoff
   execFileSync("git", ["clone", repoA, repoB], { stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "MMQ Test"], { cwd: repoB, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "CGEAR Test"], { cwd: repoB, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "mmq@test.local"], { cwd: repoB, stdio: "ignore" });
 
   const fakePi = createFakePiScript(tmpRoot);
@@ -371,8 +371,8 @@ async function main() {
     const wsA = new TestWsClient(urlA, authA.accessToken);
     await wsA.connect();
     wsA.send({ type: "terminalAttach", threadId, terminalId: term.id });
-    wsA.send({ type: "terminalInput", terminalId: term.id, data: "echo MMQ_PTY_OK\n" });
-    await wsA.waitFor((f) => f.type === "terminalOutput" && f.terminalId === term.id && f.data.includes("MMQ_PTY_OK"), 8000, "pty output");
+    wsA.send({ type: "terminalInput", terminalId: term.id, data: "echo CGEAR_PTY_OK\n" });
+    await wsA.waitFor((f) => f.type === "terminalOutput" && f.terminalId === term.id && f.data.includes("CGEAR_PTY_OK"), 8000, "pty output");
     wsA.send({ type: "terminalDetach", terminalId: term.id });
     wsA.close();
 
@@ -380,7 +380,7 @@ async function main() {
     const wsA2 = new TestWsClient(urlA, authA.accessToken);
     await wsA2.connect();
     wsA2.send({ type: "terminalAttach", threadId, terminalId: term.id });
-    await wsA2.waitFor((f) => f.type === "terminalOutput" && f.terminalId === term.id && f.data.includes("MMQ_PTY_OK"), 8000, "pty replay");
+    await wsA2.waitFor((f) => f.type === "terminalOutput" && f.terminalId === term.id && f.data.includes("CGEAR_PTY_OK"), 8000, "pty replay");
     wsA2.close();
     await api(urlA, authA.accessToken, "DELETE", `/api/threads/${threadId}/terminals/${term.id}`);
     console.log("4. Phase 2 Remote Unix PTY + detach/reattach buffered replay verified");

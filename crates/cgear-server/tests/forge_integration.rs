@@ -1,0 +1,444 @@
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cgear_contracts::{
+    Actor, CommandId, CreationSource, InteractionMode, ModelSelection, OrchestrationCommand,
+    ProjectId, ProviderInstanceId, RunId, RuntimeMode, ThreadId, WorkspaceMode,
+};
+use cgear_core::{Database, Orchestrator, OrchestratorConfig, ProviderRegistry};
+use cgear_server::auth::{create_invite, default_scopes};
+use cgear_server::{AppState, McpRunScope, OrchestratorMcpService, start_server};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct EnvGuard {
+    key: &'static str,
+    prev: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+        let prev = std::env::var(key).ok();
+        unsafe {
+            std::env::set_var(key, val);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(ref prev) = self.prev {
+                std::env::set_var(self.key, prev);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
+    let body_text = body.map(|v| v.to_string());
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(ref text) = body_text {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            text.len()
+        ));
+    }
+    req.push_str("\r\n");
+    if let Some(ref text) = body_text {
+        req.push_str(text);
+    }
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let raw = String::from_utf8_lossy(&buf);
+    let (head, rest) = raw.split_once("\r\n\r\n").expect("http framing");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("status");
+    let json = serde_json::from_str(rest).unwrap_or_else(|_| json!({ "raw": rest }));
+    (status, json)
+}
+
+fn init_fake_git_repo(dir: &Path) {
+    for args in [
+        &["init", "-b", "feat/forge-e2e"][..],
+        &["remote", "add", "origin", "git@github.com:acme/studio.git"][..],
+        &["config", "user.email", "dev@example.com"][..],
+        &["config", "user.name", "Dev"][..],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed", args);
+    }
+    std::fs::write(dir.join("hello.txt"), "hello\n").expect("write");
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(dir)
+        .output()
+        .expect("git add");
+    Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(dir)
+        .output()
+        .expect("git commit");
+}
+
+#[tokio::test]
+async fn pull_request_http_mcp_and_watch_wakeup_flow() {
+    let dir = TempDir::new("cgear-forge-int");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_fake_git_repo(&repo_dir);
+
+    let state_file = dir.path().join("pr_state.json");
+    std::fs::write(
+        &state_file,
+        json!({
+            "number": 101,
+            "title": "Add PR & Forge integration",
+            "url": "https://github.com/acme/studio/pull/101",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feat/forge-e2e",
+            "baseRefName": "main",
+            "reviewDecision": "REVIEW_REQUIRED",
+            "statusCheckRollup": [
+                {
+                    "name": "cargo test",
+                    "status": "IN_PROGRESS",
+                    "conclusion": "",
+                    "detailsUrl": "https://github.com/acme/studio/actions/runs/777/job/1"
+                }
+            ],
+            "updatedAt": "2026-12-23T04:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write state");
+
+    let fake_gh = dir.path().join("fake-gh.sh");
+    std::fs::write(
+        &fake_gh,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+STATE_FILE="{}"
+if [[ "$1" == "pr" && "$2" == "view" ]]; then
+  cat "$STATE_FILE"
+  exit 0
+fi
+if [[ "$1" == "pr" && "$2" == "create" ]]; then
+  echo "https://github.com/acme/studio/pull/101"
+  exit 0
+fi
+if [[ "$1" == "run" && "$2" == "view" ]]; then
+  echo "FAIL: test_pr_watcher panicked at line 42"
+  exit 0
+fi
+if [[ "$1" == "run" && "$2" == "rerun" ]]; then
+  echo "Rerunning $3"
+  exit 0
+fi
+exit 1
+"#,
+            state_file.display()
+        ),
+    )
+    .expect("write fake gh");
+    let mut perms = std::fs::metadata(&fake_gh).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_gh, perms).unwrap();
+
+    let _gh_guard = EnvGuard::set("CGEAR_GH_BIN", &fake_gh);
+
+    let db = Database::open(dir.path().join("cgear.db")).expect("open db");
+    let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
+    let registry = ProviderRegistry::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry.clone(),
+        addr,
+        dir.path().join("worktrees"),
+    );
+
+    let invite = {
+        let mut db = state.orchestrator.db().lock().unwrap();
+        create_invite(
+            &mut db,
+            Some("test-client".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            60,
+        )
+        .expect("invite")
+    };
+
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, server_state).await;
+    });
+
+    // Exchange invite for bearer token.
+    let exchange_body = json!({ "code": invite.code, "deviceLabel": "test" });
+    let (status, auth_json) = http_json(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&exchange_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let bearer = auth_json["accessToken"]
+        .as_str()
+        .expect("accessToken")
+        .to_owned();
+
+    // Create project & thread pointing to fake git repo.
+    let project_id = ProjectId::generate();
+    let thread_id = ThreadId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Studio".to_owned(),
+            workspace_root: repo_dir.to_string_lossy().into_owned(),
+            default_model_selection: None,
+        })
+        .await
+        .expect("project create");
+    orchestrator
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id,
+            title: "Forge test thread".to_owned(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "default".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            workspace_mode: Some(WorkspaceMode::Shared),
+            link_origin: None,
+        })
+        .await
+        .expect("thread create");
+
+    // 1. HTTP GET /api/threads/{id}/pull-request
+    let (status, pr_snap) = http_json(
+        addr,
+        "GET",
+        &format!("/api/threads/{thread_id}/pull-request"),
+        Some(&bearer),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "unexpected PR snapshot: {pr_snap}");
+    assert_eq!(pr_snap["forge"], "github");
+    assert_eq!(pr_snap["repo"], "acme/studio");
+    assert_eq!(pr_snap["pullRequest"]["number"], 101);
+    assert_eq!(pr_snap["pullRequest"]["ciStatus"], "pending");
+
+    // 2. MCP tool_search finds all 4 deferred forge/PR tools.
+    let scope = McpRunScope {
+        parent_thread_id: thread_id.clone(),
+        parent_run_id: RunId::generate(),
+        effective_runtime_mode: RuntimeMode::FullAccess,
+        active: true,
+    };
+    let mcp = OrchestratorMcpService::new(orchestrator.clone(), registry, scope)
+        .with_pr_watcher(state.pr_watcher.clone());
+
+    let found_pr = mcp
+        .call_tool("tool_search", &json!({ "query": "pull request" }))
+        .await
+        .expect("search pr");
+    let found_names: Vec<&str> = found_pr["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(found_names.contains(&"pull_request_create"));
+    assert!(found_names.contains(&"watch_pull_request"));
+
+    let found_ci = mcp
+        .call_tool("tool_search", &json!({ "query": "ci" }))
+        .await
+        .expect("search ci");
+    let ci_names: Vec<&str> = found_ci["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(ci_names.contains(&"ci_logs"));
+    assert!(ci_names.contains(&"ci_rerun"));
+
+    // 3. MCP tool_call: pull_request_create, ci_logs, ci_rerun.
+    let created = mcp
+        .call_tool(
+            "tool_call",
+            &json!({
+                "name": "pull_request_create",
+                "arguments": { "title": "Add PR & Forge integration", "body": "Details" }
+            }),
+        )
+        .await
+        .expect("pull_request_create");
+    assert_eq!(created["number"], 101);
+
+    let logs = mcp
+        .call_tool(
+            "tool_call",
+            &json!({ "name": "ci_logs", "arguments": {} }),
+        )
+        .await
+        .expect("ci_logs");
+    assert_eq!(logs["runId"], "777");
+    assert!(logs["logs"].as_str().unwrap().contains("test_pr_watcher"));
+
+    let rerun = mcp
+        .call_tool(
+            "tool_call",
+            &json!({ "name": "ci_rerun", "arguments": { "failedOnly": true } }),
+        )
+        .await
+        .expect("ci_rerun");
+    assert_eq!(rerun["triggered"], true);
+    assert_eq!(rerun["runId"], "777");
+
+    // 4. MCP watch_pull_request + PrWatcher wakeup on CI/review change.
+    let watch = mcp
+        .call_tool(
+            "tool_call",
+            &json!({ "name": "watch_pull_request", "arguments": { "once": true } }),
+        )
+        .await
+        .expect("watch start");
+    let watch_id = watch["watchId"].as_str().expect("watchId").to_owned();
+    assert_eq!(watch["active"], true);
+
+    // No change yet -> 0 wakeups.
+    let woken = state.pr_watcher.poll_once(&orchestrator, true).await;
+    assert_eq!(woken, 0);
+
+    // Mutate PR state: CI fails & review changes requested.
+    std::fs::write(
+        &state_file,
+        json!({
+            "number": 101,
+            "title": "Add PR & Forge integration",
+            "url": "https://github.com/acme/studio/pull/101",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feat/forge-e2e",
+            "baseRefName": "main",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "statusCheckRollup": [
+                {
+                    "name": "cargo test",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/studio/actions/runs/777/job/1"
+                }
+            ],
+            "updatedAt": "2026-12-23T04:05:00Z"
+        })
+        .to_string(),
+    )
+    .expect("update state");
+
+    let woken = state.pr_watcher.poll_once(&orchestrator, true).await;
+    assert_eq!(woken, 1, "expected PR watch to wake thread once");
+
+    // Verify a system message was appended to the thread.
+    let detail = orchestrator
+        .get_thread_detail(&thread_id)
+        .expect("thread detail")
+        .expect("exists");
+    let wakeup_msg = detail
+        .items
+        .iter()
+        .find_map(|item| match item {
+            cgear_contracts::TurnItem::UserMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("expected wakeup user message");
+    assert!(wakeup_msg.contains(&watch_id));
+    assert!(wakeup_msg.contains("cargo test"));
+    assert!(wakeup_msg.contains("ChangesRequested"));
+
+    // Since once=true, watch should now be inactive.
+    let listed = mcp
+        .call_tool(
+            "tool_call",
+            &json!({ "name": "watch_pull_request", "arguments": { "action": "list" } }),
+        )
+        .await
+        .expect("list watches");
+    assert_eq!(listed["watches"][0]["active"], false);
+
+    server.abort();
+}

@@ -20,7 +20,7 @@
 | B 委派 | orchestrator、subagents、NotificationMailbox | 局部 [受管工具](../../crates/mmq/src/runtime/orchestration.rs) 已接入共享与隔离委派，详见[编排审查](orchestration.md) | Pi 与 Codex 互派、隔离工作区、审批回送、级联停止、离线结果补投 |
 | C 工作树 | worktreeSetup、workspace、t3-json | 局部 [服务端工作树](../../crates/mmq/src/checkout/worktree.rs) 支持新建线程、委派、原目录恢复 | 新建与复用分支、布局与脚本确认、失败清理，多个仓库绑定正确。LayerFS 可选 |
 | C 文件 | filesystem、projects.searchContents、review | 原型 [文件读写](../../workspace.ts) 待移至执行主机 | 远端浏览、全文检索、跳行、未保存缓冲和磁盘冲突均指向原主机 |
-| C 终端 | terminal.attach、terminal-ghostty | 原型 [PTY](../../crates/mmq/src/bin/mmq-pty.rs)、[面板](../../PtyPanel.tsx) | 远端命令、缩放、重连、退出、Unicode、全屏程序可用，切线程不换进程目录 |
+| C 终端 | terminal.attach、terminal-ghostty | 原型 [PTY](../../crates/mmq/src/bin/cgear-pty.rs)、[面板](../../PtyPanel.tsx) | 远端命令、缩放、重连、退出、Unicode、全屏程序可用，切线程不换进程目录 |
 | C 变更 | vcs、review、diffs | 局部 [ChangesPanel](../../ChangesPanel.tsx) 已接入[服务端审查](../../crates/mmq/src/checkout/review.rs)，尚缺逐轮关联和行评论 | 暂存与未暂存分开展示，单文件操作只改目标，行评论能放入下一轮 |
 | C 回退 | CheckpointCaptureService、CheckpointRollbackService | 缺口 | 两轮修改后回退一轮，恢复文件与可续接上下文，遇到外部修改、待完成快照或不支持时阻止部分恢复 |
 | C 协作 | pullRequests、sourceControl、issues、triage | 缺口 托管平台未接入 | 专用仓库完成推送、建 PR、检查、评审、更新、合并与跟踪，Issue 可开线程并回链。再覆盖堆叠 PR 与其他平台 |

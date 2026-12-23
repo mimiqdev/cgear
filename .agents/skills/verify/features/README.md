@@ -1,4 +1,4 @@
-# mmq-studio Verification Feature Map
+# c-gear Verification Feature Map
 
 User-facing journeys covered by the project-local `verify` skill. Update this map whenever user-facing flows are added or changed (see `maintain-verification-skill`).
 

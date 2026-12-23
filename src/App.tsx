@@ -7,7 +7,7 @@ function App() {
   return (
     <Window
       id="main"
-      title="mmq-studio"
+      title="c-gear"
       defaultSize={{ width: 1200, height: 800 }}
       minSize={{ width: 760, height: 520 }}
     >

@@ -193,7 +193,7 @@ const composerStashMemory = new Map<string, string[]>();
 const composerHistoryMemory = new Map<string, string[]>();
 
 function composerStorageKey(kind: "stash" | "history", contextKey: string): string {
-  return `mmq.composer.${kind}.${contextKey}`;
+  return `cgear.composer.${kind}.${contextKey}`;
 }
 
 function resolveComposerStorage(globals: WebHostGlobals): WebStorageLike | undefined {

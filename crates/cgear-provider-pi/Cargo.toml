@@ -1,0 +1,12 @@
+[package]
+name = "cgear-provider-pi"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+cgear-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

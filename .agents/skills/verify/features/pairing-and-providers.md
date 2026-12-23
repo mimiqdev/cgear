@@ -1,7 +1,7 @@
 # Direct-IP Pairing & Live Providers
 
 ## Sub-features
-- One-time pairing code generation via CLI (`mmq-server invite --json`) and Web Settings (`POST /api/invites`).
+- One-time pairing code generation via CLI (`cgear-server invite --json`) and Web Settings (`POST /api/invites`).
 - Direct-IP pairing exchange (`POST /api/pairing/exchange`) returning scoped Bearer token and session metadata.
 - Live provider discovery (`GET /api/environment`, `GET /api/providers`) for `pi`, `codex`, and `antigravity`.
 
@@ -12,8 +12,8 @@
 
 ## Driving it with scripts/drive.mjs
 - `node .agents/skills/verify/scripts/doctor.mjs --url http://127.0.0.1:<port>` confirms `/api/environment` returns HTTP 200 and provider descriptors.
-- `node .agents/skills/verify/scripts/drive.mjs` runs `mmq-server --data-dir <tmp> invite --json` and exchanges the code via `POST /api/pairing/exchange`.
+- `node .agents/skills/verify/scripts/drive.mjs` runs `cgear-server --data-dir <tmp> invite --json` and exchanges the code via `POST /api/pairing/exchange`.
 
 ## Gotchas
-- `antigravity` requires an authenticated profile dir (`--agy-gemini-dir` or `MMQ_AGY_GEMINI_DIR`); without it, `agy acp` returns `Authentication required` and falls back to 1 default model entry.
+- `antigravity` requires an authenticated profile dir (`--agy-gemini-dir` or `CGEAR_AGY_GEMINI_DIR`); without it, `agy acp` returns `Authentication required` and falls back to 1 default model entry.
 - Static `index.html` must return `Cache-Control: no-cache` so browsers pick up new NSH Web UI bundles after `nsh package`.

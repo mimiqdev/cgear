@@ -38,15 +38,15 @@ export interface RecentModelEntry {
   usedAt: IsoDateTime;
 }
 
-const ENVIRONMENTS_KEY = "mmq.environments";
-const LAST_SELECTION_KEY = "mmq.lastSelection";
-const DRAFTS_KEY = "mmq.drafts";
-const THEME_KEY = "mmq.theme";
-const COLLAPSED_PROJECTS_KEY = "mmq.collapsedProjects";
-const NOTIFICATIONS_ENABLED_KEY = "mmq.notificationsEnabled";
-const RECENT_MODELS_KEY_PREFIX = "mmq.recentModels.";
-const PROJECT_MODELS_KEY_PREFIX = "mmq.projectModels.";
-const RUNTIME_MODE_KEY_PREFIX = "mmq.runtimeMode.";
+const ENVIRONMENTS_KEY = "cgear.environments";
+const LAST_SELECTION_KEY = "cgear.lastSelection";
+const DRAFTS_KEY = "cgear.drafts";
+const THEME_KEY = "cgear.theme";
+const COLLAPSED_PROJECTS_KEY = "cgear.collapsedProjects";
+const NOTIFICATIONS_ENABLED_KEY = "cgear.notificationsEnabled";
+const RECENT_MODELS_KEY_PREFIX = "cgear.recentModels.";
+const PROJECT_MODELS_KEY_PREFIX = "cgear.projectModels.";
+const RUNTIME_MODE_KEY_PREFIX = "cgear.runtimeMode.";
 
 export const MAX_RECENT_MODELS = 8;
 export const DEFAULT_THEME: ThemePreference = "system";

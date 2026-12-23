@@ -247,7 +247,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       {
         key: "pair",
         title: "Pair machine",
-        detail: "Connect another mmq-server by IP and invite code",
+        detail: "Connect another cgear-server by IP and invite code",
         keywords: "pair server machine add environment connect invite",
         disabled: props.onOpenPairing === undefined,
         run: () => {
