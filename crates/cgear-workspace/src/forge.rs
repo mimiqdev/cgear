@@ -73,6 +73,7 @@ struct ParsedRemoteUrl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConfiguredHost {
+    scheme: Option<String>,
     mount: String,
     host: String,
     hostname: String,
@@ -225,10 +226,10 @@ fn parse_configured_host(raw: &str) -> Option<ConfiguredHost> {
     if trimmed.is_empty() {
         return None;
     }
-    let without_scheme = trimmed
+    let (scheme, without_scheme) = trimmed
         .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
+        .map(|(scheme, rest)| (Some(scheme.to_ascii_lowercase()), rest))
+        .unwrap_or((None, trimmed));
     let authority_end = without_scheme
         .find(['/', '?', '#'])
         .unwrap_or(without_scheme.len());
@@ -247,6 +248,7 @@ fn parse_configured_host(raw: &str) -> Option<ConfiguredHost> {
         .trim_matches('/')
         .to_owned();
     Some(ConfiguredHost {
+        scheme,
         host,
         hostname,
         mount,
@@ -746,6 +748,8 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
     })
 }
 
+const GITHUB_PR_VIEW_JSON_FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt";
+
 fn fetch_github_pr(
     root: &Path,
     remote: &ForgeRemote,
@@ -768,7 +772,7 @@ fn fetch_github_pr(
             "view",
             reference.as_deref().unwrap_or(branch),
             "--json",
-            "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt",
+            GITHUB_PR_VIEW_JSON_FIELDS,
         ],
     )?;
     if !ok {
@@ -813,6 +817,19 @@ fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullReq
 }
 
 fn parse_forgejo_pr(remote: &ForgeRemote, pr: &Value, branch: &str) -> Result<PullRequestInfo> {
+    parse_forgejo_pr_with_details(remote, pr, branch, true)
+}
+
+fn parse_forgejo_pr_detail(remote: &ForgeRemote, pr: &Value) -> Result<PullRequestInfo> {
+    parse_forgejo_pr_with_details(remote, pr, "", false)
+}
+
+fn parse_forgejo_pr_with_details(
+    remote: &ForgeRemote,
+    pr: &Value,
+    branch: &str,
+    fetch_details: bool,
+) -> Result<PullRequestInfo> {
     let base = remote.api_base();
     let token = forgejo_token();
     let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
@@ -845,7 +862,7 @@ fn parse_forgejo_pr(remote: &ForgeRemote, pr: &Value, branch: &str) -> Result<Pu
     // Fetch commit statuses if head SHA is present.
     let mut checks = Vec::new();
     let head_sha = pr_head_sha(pr.pointer("/head/sha"));
-    if let Some(sha) = &head_sha {
+    if fetch_details && let Some(sha) = &head_sha {
         let status_url = format!(
             "{base}/repos/{}/{}/commits/{sha}/status",
             remote.owner, remote.repo
@@ -892,7 +909,7 @@ fn parse_forgejo_pr(remote: &ForgeRemote, pr: &Value, branch: &str) -> Result<Pu
 
     // Fetch reviews to derive review_state.
     let mut review_state = PullRequestReviewState::None;
-    if number > 0 {
+    if fetch_details && number > 0 {
         let reviews_url = format!(
             "{base}/repos/{}/{}/pulls/{number}/reviews",
             remote.owner, remote.repo
@@ -1629,3 +1646,7 @@ pub use activity::{ActivityTargetChanged, fetch_pull_request_activity};
 #[path = "forge_discussions.rs"]
 mod discussions;
 pub use discussions::fetch_pull_request_discussions;
+
+#[path = "forge_lookup.rs"]
+mod forge_lookup;
+pub use forge_lookup::resolve_pull_request;
