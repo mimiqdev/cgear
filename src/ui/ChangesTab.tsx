@@ -92,6 +92,7 @@ import {
   removeReviewSessionAnnotations,
   removeReviewSessionDraft,
   reviewDiffSourceKey,
+  reviewWriteStatus,
   saveReviewSessionAnnotation,
   saveReviewSessionDraft,
   type ReviewSessionDraft,
@@ -786,6 +787,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const composerFocusRequest = signal(0);
   const detachedDraft = signal<ReviewSessionDraft | null>(null);
   const reviewOpenNotice = signal<string | null>(null);
+  const localReviewWrite = computed(() => reviewWriteStatus(environmentId()));
   const reviewBusy = signal(false);
 
   const stagingKey = signal<string | null>(null);
@@ -4850,9 +4852,17 @@ export function ChangesTab(props: ChangesTabProps) {
           >
             <View class="flex-row items-center gap-1.5">
               <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
-              <Text class="flex-1 min-w-0 text-xs font-medium text-muted-foreground">
-                {`Review annotations (${activeReviewAnnotations().length})`}
-              </Text>
+              <View class="flex-1 min-w-0">
+                <If when={localReviewWrite() === "saving"} else={
+                  <Text class="truncate text-xs font-medium text-muted-foreground">
+                    {`Review annotations (${activeReviewAnnotations().length})`}
+                  </Text>
+                }>
+                  <Text class="truncate text-xs text-muted-foreground" testID="vcs-review-saving">
+                    Saving locally…
+                  </Text>
+                </If>
+              </View>
               <If when={activeReviewAnnotations().length > 0}>
                 <UiButton
                   size="xs"
@@ -4878,6 +4888,11 @@ export function ChangesTab(props: ChangesTabProps) {
             >
               {`Context: ${activeReviewContext()?.label ?? "No diff selected"}`}
             </Text>
+            <If when={localReviewWrite() === "failed"}>
+              <Text class="text-xs text-destructive" role="alert" testID="vcs-review-storage-failed">
+                Could not save reviews on this device. Recent edits may be lost on reload.
+              </Text>
+            </If>
             <If when={reviewOpenNotice() !== null}>
               <Text
                 role="status"

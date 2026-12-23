@@ -27,6 +27,7 @@ import {
   resetReviewSessionStore,
   reviewDiffSourceKey,
   reviewSessionStorageKey,
+  reviewWriteStatus,
   saveReviewSessionAnnotation,
   saveReviewSessionDraft,
   type PersistedReviewEnvironmentState,
@@ -568,11 +569,15 @@ describe("reviewSession store", () => {
     try {
       resetReviewSessionStore();
       await hydrateReviewSession("env-a");
-      await saveReviewSessionAnnotation({
+      const write = saveReviewSessionAnnotation({
         ...valid,
         id: "offline-note",
         comment: "Kept in memory",
       });
+      expect(reviewWriteStatus("env-a")).toBe("saving");
+      expect(reviewWriteStatus("env-b")).toBe("idle");
+      await write;
+      expect(reviewWriteStatus("env-a")).toBe("failed");
       expect(
         listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
       ).toEqual(["offline-note"]);

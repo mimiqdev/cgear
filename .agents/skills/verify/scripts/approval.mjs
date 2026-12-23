@@ -345,6 +345,10 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         (name === "review-32.txt" ? unchanged : "") + name + " added\n");
       git("add", "--", ...reviewNames);
       git("commit", "-m", "Verify paged review");
+      const waitForReviewWrite = async page => {
+        await page.getByTestId("vcs-review-saving").waitFor({state:"detached"});
+        if (await page.getByTestId("vcs-review-storage-failed").isVisible()) throw new Error("Local review write failed");
+      };
       const reviewRequests = [];
       const trackReview = req => {
         if (new URL(req.url()).pathname.endsWith("/threads/" + threadId + "/vcs/diff")) {
@@ -500,13 +504,29 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           }
         };
         if (mode === "unified") {
+          await waitForReviewWrite(client);
           await withReviewPage(async reopened => {
             const input = reopened.getByTestId("vcs-review-comment-input").locator("input, textarea");
             await reopened.getByTestId("vcs-review-composer-target")
               .filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
             record("review-storage", await input.inputValue() === "Keep range unified",
               "fresh page restores the unsent comment and relocated range");
-            await reopened.getByTestId("vcs-review-comment-submit").click();
+            // Hold the actual Web Lock to make a slow local save deterministic.
+            const key = "cgear.review.session." + encodeURIComponent(sessions[0].environment.environmentId);
+            await client.evaluate(name => new Promise((ready, reject) => {
+              navigator.locks.request(name, () => new Promise(release => {
+                window.releaseReviewLock = release;
+                ready(true);
+              })).catch(reject);
+            }), key);
+            try {
+              await reopened.getByTestId("vcs-review-comment-submit").click();
+              await reopened.getByTestId("vcs-review-saving").waitFor();
+            } finally {
+              await client.evaluate(() => window.releaseReviewLock());
+            }
+            await waitForReviewWrite(reopened);
+            record("review-write", true, "pending indicator waits for the cross-page storage lock");
             await reopened.getByTestId("vcs-review-annotations").filter({hasText: "Keep range unified"}).waitFor();
           });
         }
@@ -516,6 +536,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await notes.filter({hasText: "+" + start + " to +" + (start + 2)}).waitFor();
         record("review-range-" + mode, Number.isFinite(start), "Shift-click quotes three added lines");
         if (mode === "unified") {
+          await waitForReviewWrite(client);
           await withReviewPage(async reopened => {
             const saved = reopened.getByTestId("vcs-review-annotations");
             await saved.filter({hasText: "Keep range unified"}).waitFor();
@@ -523,6 +544,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
               "the original page's quote and the second page's comment survive together");
             await reopened.getByTestId("vcs-clear-review").click();
             await saved.waitFor({state: "detached"});
+            await waitForReviewWrite(reopened);
           });
         }
         await client.getByTestId("vcs-clear-review").click();

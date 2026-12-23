@@ -1,4 +1,4 @@
-import { Storage } from "nsh";
+import { Storage, signal, type Signal } from "nsh";
 
 import type { GitDiffScope } from "../contracts";
 import { onEnvironmentForgotten } from "../runtime/storage";
@@ -513,6 +513,7 @@ interface EnvironmentPersistence {
   persistedRevision: number;
   persisting: boolean;
   writeChain: Promise<void>;
+  writeStatus: Signal<ReviewWriteStatus>;
   readonly removedAnnotations: Set<string>;
   readonly removedDrafts: Set<string>;
 }
@@ -533,6 +534,7 @@ function getEnvironmentPersistence(environmentId: string): EnvironmentPersistenc
       persistedRevision: 0,
       persisting: false,
       writeChain: Promise.resolve(),
+      writeStatus: signal<ReviewWriteStatus>("idle"),
       removedAnnotations: new Set(),
       removedDrafts: new Set(),
     };
@@ -813,14 +815,22 @@ function hydrateEnvironment(state: EnvironmentPersistence): Promise<void> {
   return promise;
 }
 
+type ReviewWriteStatus = "idle" | "saving" | "failed";
+
+export function reviewWriteStatus(environmentId: string | null): ReviewWriteStatus {
+  return environmentId ? getEnvironmentPersistence(environmentId).writeStatus() : "idle";
+}
+
 function persistEnvironment(environmentId: string): Promise<void> {
   const state = getEnvironmentPersistence(environmentId);
   state.revision += 1;
   if (state.persisting) return state.writeChain;
   state.persisting = true;
+  state.writeStatus.set("saving");
   const chain = state.writeChain
     .catch(() => undefined)
     .then(async () => {
+      let failed = false;
       try {
         await hydrateEnvironment(state);
         while (
@@ -830,13 +840,17 @@ function persistEnvironment(environmentId: string): Promise<void> {
           const targetRevision = state.revision;
           try {
             await writeReviewChanges(state);
+            failed = false;
           } catch {
-            // Storage can be unavailable, blocked or full; memory state stays intact.
+            failed = true;
           }
           state.persistedRevision = targetRevision;
         }
+      } catch {
+        failed = true;
       } finally {
         state.persisting = false;
+        state.writeStatus.set(failed ? "failed" : "idle");
       }
     });
   state.writeChain = chain;
