@@ -545,6 +545,15 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         }
         record("terminal-panes", ids.length === 2 && ids[0] !== ids[1], "Prev and Next transfer keyboard input to separate real PTYs with distinct exit codes");
         const draft = client.getByTestId("composer-input").locator("textarea");
+        await client.getByTestId("terminal-find-open").click();
+        const find = client.getByTestId("terminal-find-input").locator("input, textarea");
+        await find.fill("A29_pane1");
+        await client.getByTestId("terminal-find-count").filter({hasText: "1/1"}).waitFor();
+        const context = await client.getByTestId("terminal-find-context").innerText();
+        await find.press("Escape");
+        await client.getByTestId("terminal-find-bar").waitFor({state: "detached"});
+        record("terminal-find", context.includes("A29_pane1") && !context.includes("A29_pane0"),
+          "Find shows the active PTY match and Escape closes the snapshot");
         await draft.fill("keep my draft");
         await client.getByTestId("terminal-context-open").click();
         await client.getByTestId("terminal-context-preview").filter({ hasText: "A29_pane1" }).waitFor();
