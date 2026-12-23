@@ -1,9 +1,8 @@
 import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 import { onEnvironmentForgotten } from "../runtime/storage";
-import type { Accessor, ViewRef, ContextMenuEvent, PressEvent } from "nsh";
+import type { Accessor, ViewRef, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Menu } from "nsh/desktop";
-import { Button, Dialog, Input, Popover } from "nsh/base";
+import { Button, ContextMenu, Dialog, Input, Popover } from "nsh/base";
 
 import type {
   EnvironmentId,
@@ -94,6 +93,17 @@ import {
   type SidebarVisibleThreadEntry,
   type ThreadSelectionState,
 } from "./sidebarSelection";
+import {
+  buildBulkMenuEntries,
+  buildGroupMenuEntries,
+  buildProjectMenuEntries,
+  buildSidebarHeaderMenuEntries,
+  buildThreadMenuEntries,
+  resolveSidebarContextMenuOpen,
+  SIDEBAR_MENU_POPUP_CLASS,
+  SidebarMenuItems,
+  type SidebarMenuEntry,
+} from "./sidebarContextMenu";
 import {
   applySnoozeToEntries,
   buildEffectiveSnoozedKeySet,
@@ -1570,109 +1580,47 @@ export function Sidebar(props: SidebarProps) {
     }, 0);
   };
 
-  const openBulkMenu = (event?: ContextMenuEvent) => {
-    rowMoveGuard.recordUserInput();
+  const bulkMenuEntries = computed<SidebarMenuEntry[]>(() => {
     const { targets } = resolveVisibleBulkTargets(
       selectionState().selectedKeys,
       orderedVisibleThreads(),
     );
-    if (targets.length === 0) return;
+    if (targets.length === 0) return [];
     const summary = summarizeBulkSelection(targets, effectiveSnoozedKeys());
-    const visibleTotal = orderedVisibleKeys().length;
-    const items: Array<
-      | { label: string; disabled?: boolean; onSelect: () => void }
-      | { type: "separator" }
-    > = [];
-    if (summary.unpinnedCount > 0) {
-      items.push({
-        label: `Pin (${summary.unpinnedCount})`,
-        disabled: bulkProgress() !== null,
-        onSelect: () => void executeBulkAction("pin"),
-      });
-    }
-    if (summary.pinnedCount > 0) {
-      items.push({
-        label: `Unpin (${summary.pinnedCount})`,
-        disabled: bulkProgress() !== null,
-        onSelect: () => void executeBulkAction("unpin"),
-      });
-    }
-    if (summary.snoozableCount > 0) {
-      items.push({
-        label: `Snooze (this device) (${summary.snoozableCount})…`,
-        disabled: bulkProgress() !== null,
-        onSelect: () => openSnoozeDialog(targets, "presets", bulkSnoozeButtonRef),
-      });
-    }
-    if (summary.snoozedCount > 0) {
-      items.push({
-        label: `Unsnooze (this device) (${summary.snoozedCount})`,
-        disabled: bulkProgress() !== null,
-        onSelect: () =>
-          unsnoozeLocalKeys(
-            targets
-              .filter((item) => effectiveSnoozedKeys().has(item.key))
-              .map((item) => item.key),
-          ),
-      });
-    }
-    items.push({
-      label: `Fork (${summary.forkableCount})`,
-      disabled: bulkProgress() !== null,
-      onSelect: () => void executeBulkAction("fork"),
+    return buildBulkMenuEntries({
+      summary,
+      visibleTotal: orderedVisibleKeys().length,
+      busy: bulkProgress() !== null,
+      onPin: () => void executeBulkAction("pin"),
+      onUnpin: () => void executeBulkAction("unpin"),
+      onSnooze: () => openSnoozeDialog(targets, "presets", bulkSnoozeButtonRef),
+      onUnsnooze: () =>
+        unsnoozeLocalKeys(
+          targets
+            .filter((item) => effectiveSnoozedKeys().has(item.key))
+            .map((item) => item.key),
+        ),
+      onFork: () => void executeBulkAction("fork"),
+      onArchive: () => void executeBulkAction("archive"),
+      onRestore: () => void executeBulkAction("unarchive"),
+      onCopyIds: () => void executeBulkAction("copyIds"),
+      onDelete: () => requestBulkDelete(),
+      onSelectAll: selectAllVisible,
+      onClearSelection: () => clearSelection(true),
     });
-    if (summary.archivableCount > 0) {
-      items.push({
-        label: `Archive (${summary.archivableCount})`,
-        disabled: bulkProgress() !== null,
-        onSelect: () => void executeBulkAction("archive"),
-      });
-    }
-    if (summary.restorableCount > 0) {
-      items.push({
-        label: `Restore (${summary.restorableCount})`,
-        disabled: bulkProgress() !== null,
-        onSelect: () => void executeBulkAction("unarchive"),
-      });
-    }
-    items.push({
-      label: `Copy Thread IDs (${summary.total})`,
-      onSelect: () => void executeBulkAction("copyIds"),
-    });
-    items.push({ type: "separator" });
-    items.push({
-      label: `Delete (${summary.deletableCount})…`,
-      disabled: bulkProgress() !== null,
-      onSelect: () => requestBulkDelete(),
-    });
-    items.push({ type: "separator" });
-    items.push({
-      label: `Select all visible (${visibleTotal})`,
-      disabled: visibleTotal === 0 || bulkProgress() !== null,
-      onSelect: selectAllVisible,
-    });
-    items.push({
-      label: "Clear selection",
-      disabled: bulkProgress() !== null,
-      onSelect: () => clearSelection(true),
-    });
-    try {
-      void Menu.popup(items, event?.pagePosition).catch(() => undefined);
-    } catch {
-      // Ignore popup failures on non-menu hosts.
-    }
-  };
+  });
 
   const selectionContext = {
     selectionMode,
     rangeMode,
     selectionState,
     bulkBusy: computed(() => bulkProgress() !== null),
+    bulkMenuEntries,
+    onRecordUserInput: () => rowMoveGuard.recordUserInput(),
     onThreadPress: handleThreadPress,
     onToggleSelect: handleThreadToggleSelect,
     onLongPressSelect: handleThreadLongPressSelect,
     onEnterSelectionMode: enterSelectionMode,
-    onOpenBulkMenu: openBulkMenu,
   };
 
   const snoozeContext: SidebarSnoozeContext = {
@@ -1746,78 +1694,82 @@ export function Sidebar(props: SidebarProps) {
         rowMoveGuard.recordUserInput();
       }}
     >
-      <View
-        class="h-[52px] shrink-0 px-3 flex-row items-center justify-between gap-2"
-        onContextMenu={(event) => {
-          if (props.onResetSidebarWidth === undefined) return;
-          try {
-            void Menu.popup(
-              [
-                {
-                  label: "Reset sidebar width",
-                  onSelect: () => props.onResetSidebarWidth?.(),
-                },
-              ],
-              event?.pagePosition,
-            ).catch(() => undefined);
-          } catch {
-            // Ignore popup failures on non-menu hosts.
-          }
+      <ContextMenu
+        presentation="popover"
+        class="shrink-0"
+        popupClass={SIDEBAR_MENU_POPUP_CLASS}
+        disabled={props.onResetSidebarWidth === undefined}
+        onOpenChange={({ open }) => {
+          if (open) rowMoveGuard.recordUserInput();
         }}
-      >
-        <View class="min-w-0 flex-1 flex-row items-center gap-2">
-          <CGearMark class="size-[18px] shrink-0" dark={theme() === "dark"} />
-          <Text class="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
-            C-Gear
-          </Text>
-          <View class="shrink-0 flex-row items-center gap-0.5">
-            <Button
-              ref={(el) => { backButton = el; }}
-              testID="sidebar-nav-back"
-              accessibilityLabel="Navigate back"
-              disabled={!props.registry.canGoBack()}
-              onPress={() => navigate(true)}
-              class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
-            >
-              <Text class="text-xs leading-none">←</Text>
-            </Button>
-            <Button
-              ref={(el) => { forwardButton = el; }}
-              testID="sidebar-nav-forward"
-              accessibilityLabel="Navigate forward"
-              disabled={!props.registry.canGoForward()}
-              onPress={() => navigate(false)}
-              class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
-            >
-              <Text class="text-xs leading-none">→</Text>
-            </Button>
+        trigger={
+          <View
+            testID="sidebar-header"
+            class="h-[52px] shrink-0 px-3 flex-row items-center justify-between gap-2"
+          >
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <CGearMark class="size-[18px] shrink-0" dark={theme() === "dark"} />
+              <Text class="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
+                C-Gear
+              </Text>
+              <View class="shrink-0 flex-row items-center gap-0.5">
+                <Button
+                  ref={(el) => { backButton = el; }}
+                  testID="sidebar-nav-back"
+                  accessibilityLabel="Navigate back"
+                  disabled={!props.registry.canGoBack()}
+                  onPress={() => navigate(true)}
+                  class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
+                >
+                  <Text class="text-xs leading-none">←</Text>
+                </Button>
+                <Button
+                  ref={(el) => { forwardButton = el; }}
+                  testID="sidebar-nav-forward"
+                  accessibilityLabel="Navigate forward"
+                  disabled={!props.registry.canGoForward()}
+                  onPress={() => navigate(false)}
+                  class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
+                >
+                  <Text class="text-xs leading-none">→</Text>
+                </Button>
+              </View>
+            </View>
+            <View class="shrink-0 flex-row items-center gap-0.5">
+              <If when={defaultEnvId() !== null}>
+                <Button
+                  ref={(el) => {
+                    headerAddProjectRef = el;
+                  }}
+                  accessibilityLabel="Add project"
+                  onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
+                  testID="sidebar-add-project"
+                  class="size-7 items-center justify-center rounded-md bg-transparent transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <UiIcon name="plus" class="size-3.5 shrink-0 tint-muted-foreground" />
+                </Button>
+              </If>
+              <If when={props.onCollapseSidebar !== undefined}>
+                <UiIconButton
+                  icon="panelLeft"
+                  size="sm"
+                  accessibilityLabel="Hide sidebar"
+                  onPress={() => props.onCollapseSidebar?.()}
+                  testID="sidebar-collapse"
+                />
+              </If>
+            </View>
           </View>
-        </View>
-        <View class="shrink-0 flex-row items-center gap-0.5">
-          <If when={defaultEnvId() !== null}>
-            <Button
-              ref={(el) => {
-                headerAddProjectRef = el;
-              }}
-              accessibilityLabel="Add project"
-              onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
-              testID="sidebar-add-project"
-              class="size-7 items-center justify-center rounded-md bg-transparent transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            >
-              <UiIcon name="plus" class="size-3.5 shrink-0 tint-muted-foreground" />
-            </Button>
-          </If>
-          <If when={props.onCollapseSidebar !== undefined}>
-            <UiIconButton
-              icon="panelLeft"
-              size="sm"
-              accessibilityLabel="Hide sidebar"
-              onPress={() => props.onCollapseSidebar?.()}
-              testID="sidebar-collapse"
-            />
-          </If>
-        </View>
-      </View>
+        }
+      >
+        <SidebarMenuItems
+          entries={() =>
+            buildSidebarHeaderMenuEntries({
+              onResetWidth: () => props.onResetSidebarWidth?.(),
+            })
+          }
+        />
+      </ContextMenu>
 
       <View class="shrink-0 px-2.5 pb-2 flex-row items-center gap-1">
         <View class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-sidebar-accent/60 focus-within:bg-sidebar-accent focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/60">
@@ -2860,7 +2812,8 @@ interface SidebarSelectionContext {
   readonly onToggleSelect: (entry: SidebarVisibleThreadEntry) => void;
   readonly onLongPressSelect: (entry: SidebarVisibleThreadEntry) => void;
   readonly onEnterSelectionMode: (initialKey?: string) => void;
-  readonly onOpenBulkMenu: (event?: ContextMenuEvent) => void;
+  readonly bulkMenuEntries: Accessor<readonly SidebarMenuEntry[]>;
+  readonly onRecordUserInput: () => void;
 }
 
 interface EnvironmentSectionProps {
@@ -3134,6 +3087,7 @@ interface ProjectSectionProps {
 
 function ProjectSection(props: ProjectSectionProps) {
   const hovered = signal(false);
+  const menuOpen = signal(false);
   const store = computed(
     () =>
       props.registry
@@ -3192,75 +3146,6 @@ function ProjectSection(props: ProjectSectionProps) {
     () => collapsed() && !hovered() && rows().length > 0,
   );
 
-  const openProjectMenu = (event?: ContextMenuEvent) => {
-    const project = props.project();
-    const threadCount = projectThreads().length;
-    const currentOverride = props.groupingOverride();
-    const items: Array<
-      | { label: string; disabled?: boolean; onSelect: () => void }
-      | { type: "separator" }
-    > = [
-      {
-        label: "New thread",
-        onSelect: () => props.onCreateThread(project.id, "shared"),
-      },
-      {
-        label: "New worktree thread",
-        onSelect: () => props.onCreateThread(project.id, "worktree"),
-      },
-      {
-        label: "Copy path",
-        onSelect: () => {
-          void copyTextToClipboard(project.workspaceRoot)?.catch(() => undefined);
-        },
-      },
-      { type: "separator" },
-      {
-        label: "Move project up",
-        disabled: !props.canMoveUp(),
-        onSelect: () => props.onMove("up"),
-      },
-      {
-        label: "Move project down",
-        disabled: !props.canMoveDown(),
-        onSelect: () => props.onMove("down"),
-      },
-      { type: "separator" },
-      {
-        label:
-          currentOverride === "repository_path"
-            ? "Use default grouping"
-            : "Always group by path",
-        onSelect: () =>
-          props.onSetGroupingOverride(
-            currentOverride === "repository_path" ? "inherit" : "repository_path",
-          ),
-      },
-      ...(currentOverride === "separate"
-        ? [
-            {
-              label: "Use default grouping",
-              onSelect: () => props.onSetGroupingOverride("inherit"),
-            },
-          ]
-        : []),
-      { type: "separator" },
-      {
-        label: "Project settings…",
-        onSelect: () => props.onOpenProjectSettings(project.id),
-      },
-      {
-        label: "Delete project…",
-        onSelect: () => props.onRequestDeleteProject(project, threadCount),
-      },
-    ];
-    try {
-      void Menu.popup(items, event?.pagePosition).catch(() => undefined);
-    } catch {
-      // Ignore popup failures on non-menu hosts.
-    }
-  };
-
   return (
     <View class="gap-0.5">
       <View
@@ -3269,54 +3154,93 @@ function ProjectSection(props: ProjectSectionProps) {
         onMouseLeave={() => hovered.set(false)}
         onFocusIn={() => hovered.set(true)}
         onFocusOut={() => hovered.set(false)}
-        onContextMenu={openProjectMenu}
+        onContextMenu={() => {
+          if (menuOpen()) return;
+          props.selection.onRecordUserInput();
+          menuOpen.set(true);
+        }}
       >
-        <Button
-          onPress={props.onToggleCollapsed}
-          accessibilityLabel={
-            props.pathHint() !== null
-              ? collapsed()
-                ? `Expand project ${props.project().title} (${props.pathHint()})`
-                : `Collapse project ${props.project().title} (${props.pathHint()})`
-              : collapsed()
-                ? `Expand project ${props.project().title}`
-                : `Collapse project ${props.project().title}`
-          }
-          testID={`project-${props.project().id}`}
-          class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-lg px-2.5 active:opacity-80"
-        >
-          <UiIcon
-            name={collapsed() ? "folder" : "folderOpen"}
-            class="size-4 shrink-0 tint-muted-foreground"
-          />
-          <View
-            class="flex-1 min-w-0 flex-row items-center gap-1.5"
-            classList={{ "pr-14": hovered() }}
-          >
-            <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
-              {props.project().title}
-            </Text>
-            <If when={props.pathHint() !== null}>
-              <Text
-                class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
-                style={{ maxWidth: 92 }}
+        <ContextMenu
+          open={menuOpen()}
+          onOpenChange={(event) => {
+            const open = resolveSidebarContextMenuOpen(event);
+            if (open) props.selection.onRecordUserInput();
+            menuOpen.set(open);
+          }}
+          presentation="popover"
+          popupClass={SIDEBAR_MENU_POPUP_CLASS}
+          class="flex-1 min-w-0 flex-row"
+          trigger={
+            <Button
+              onPress={props.onToggleCollapsed}
+              accessibilityLabel={
+                props.pathHint() !== null
+                  ? collapsed()
+                    ? `Expand project ${props.project().title} (${props.pathHint()})`
+                    : `Collapse project ${props.project().title} (${props.pathHint()})`
+                  : collapsed()
+                    ? `Expand project ${props.project().title}`
+                    : `Collapse project ${props.project().title}`
+              }
+              testID={`project-${props.project().id}`}
+              class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-lg px-2.5 active:opacity-80"
+            >
+              <UiIcon
+                name={collapsed() ? "folder" : "folderOpen"}
+                class="size-4 shrink-0 tint-muted-foreground"
+              />
+              <View
+                class="flex-1 min-w-0 flex-row items-center gap-1.5"
+                classList={{ "pr-14": hovered() }}
               >
-                {props.pathHint()!}
-              </Text>
-            </If>
-          </View>
-          <If when={showCollapsedCount()}>
-            <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
-              {String(rows().length)}
-            </Text>
-          </If>
-          <View testID={`project-collapse-${props.project().id}`} class="shrink-0">
-            <UiIcon
-              name={collapsed() ? "chevronRight" : "chevronDown"}
-              class="size-3 shrink-0 tint-muted-foreground"
-            />
-          </View>
-        </Button>
+                <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
+                  {props.project().title}
+                </Text>
+                <If when={props.pathHint() !== null}>
+                  <Text
+                    class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                    style={{ maxWidth: 92 }}
+                  >
+                    {props.pathHint()!}
+                  </Text>
+                </If>
+              </View>
+              <If when={showCollapsedCount()}>
+                <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
+                  {String(rows().length)}
+                </Text>
+              </If>
+              <View testID={`project-collapse-${props.project().id}`} class="shrink-0">
+                <UiIcon
+                  name={collapsed() ? "chevronRight" : "chevronDown"}
+                  class="size-3 shrink-0 tint-muted-foreground"
+                />
+              </View>
+            </Button>
+          }
+        >
+          <SidebarMenuItems
+            entries={() => {
+              const project = props.project();
+              const threadCount = projectThreads().length;
+              return buildProjectMenuEntries({
+                groupingOverride: props.groupingOverride(),
+                canMoveUp: props.canMoveUp(),
+                canMoveDown: props.canMoveDown(),
+                onNewThread: () => props.onCreateThread(project.id, "shared"),
+                onNewWorktreeThread: () => props.onCreateThread(project.id, "worktree"),
+                onCopyPath: () => {
+                  void copyTextToClipboard(project.workspaceRoot)?.catch(() => undefined);
+                },
+                onMoveUp: () => props.onMove("up"),
+                onMoveDown: () => props.onMove("down"),
+                onSetGroupingOverride: props.onSetGroupingOverride,
+                onOpenSettings: () => props.onOpenProjectSettings(project.id),
+                onDelete: () => props.onRequestDeleteProject(project, threadCount),
+              });
+            }}
+          />
+        </ContextMenu>
 
         <If when={props.projectSortOrder() === "manual"}>
           <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
@@ -3434,6 +3358,7 @@ interface GroupedProjectSectionProps {
 
 function GroupedProjectSection(props: GroupedProjectSectionProps) {
   const hovered = signal(false);
+  const menuOpen = signal(false);
   const rows = computed(() =>
     buildGroupedThreadRows(
       props.group().members,
@@ -3510,93 +3435,6 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
     });
   });
 
-  const openGroupMenu = (event?: ContextMenuEvent) => {
-    const group = props.group();
-    const rep = group.representative;
-    const repThreadCount = (props.threadsByEnv().get(rep.environmentId) ?? []).filter(
-      (t) => t.projectId === rep.project.id,
-    ).length;
-    const items: Array<
-      | { label: string; disabled?: boolean; onSelect: () => void }
-      | { type: "separator" }
-    > = [
-      {
-        label: "New thread",
-        onSelect: () => props.onCreateThread(rep.environmentId, rep.project.id, "shared"),
-      },
-      {
-        label: "New worktree thread",
-        onSelect: () => props.onCreateThread(rep.environmentId, rep.project.id, "worktree"),
-      },
-      {
-        label: "Copy path",
-        onSelect: () => {
-          void copyTextToClipboard(rep.project.workspaceRoot)?.catch(() => undefined);
-        },
-      },
-      { type: "separator" },
-      {
-        label: "Move project up",
-        disabled: !props.canMoveUp(),
-        onSelect: () => props.onMove("up"),
-      },
-      {
-        label: "Move project down",
-        disabled: !props.canMoveDown(),
-        onSelect: () => props.onMove("down"),
-      },
-      { type: "separator" },
-      ...(group.members.length > 1
-        ? group.members.map((member) => ({
-            label: `Keep ${member.environmentName} (${member.project.id.slice(0, 6)}) separate`,
-            onSelect: () => props.onSetGroupingOverride(member.identityKey, "separate"),
-          }))
-        : [
-            {
-              label: "Keep separate",
-              onSelect: () => props.onSetGroupingOverride(rep.identityKey, "separate"),
-            },
-          ]),
-      ...(group.hasOverride
-        ? [
-            {
-              label: "Use default grouping",
-              onSelect: () => {
-                for (const member of group.members) {
-                  props.onSetGroupingOverride(member.identityKey, "inherit");
-                }
-              },
-            },
-          ]
-        : []),
-      { type: "separator" },
-      {
-        label:
-          group.members.length > 1
-            ? `Project settings (${rep.environmentName})…`
-            : "Project settings…",
-        onSelect: () => props.onOpenProjectSettings(rep.environmentId, rep.project.id),
-      },
-      {
-        label:
-          group.members.length > 1
-            ? `Delete ${rep.environmentName} project…`
-            : "Delete project…",
-        onSelect: () =>
-          props.onRequestDeleteProject(
-            rep.environmentId,
-            rep.project,
-            group.members.length > 1 ? repThreadCount : totalThreadCount(),
-          ),
-      },
-    ];
-    try {
-      void Menu.popup(items, event?.pagePosition).catch(() => undefined);
-    } catch {
-      // Ignore popup failures on non-menu hosts.
-    }
-  };
-
   return (
     <View class="gap-0.5" testID={`project-group-wrapper-${props.group().domId}`}>
       <View
@@ -3605,70 +3443,132 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
         onMouseLeave={() => hovered.set(false)}
         onFocusIn={() => hovered.set(true)}
         onFocusOut={() => hovered.set(false)}
-        onContextMenu={openGroupMenu}
+        onContextMenu={() => {
+          if (menuOpen()) return;
+          props.selection.onRecordUserInput();
+          menuOpen.set(true);
+        }}
       >
-        <Button
-          onPress={props.onToggleCollapsed}
-          accessibilityLabel={
-            props.group().pathHint !== null
-              ? props.collapsed()
-                ? `Expand project group ${props.group().displayName} (${props.group().pathHint})`
-                : `Collapse project group ${props.group().displayName} (${props.group().pathHint})`
-              : props.collapsed()
-                ? `Expand project group ${props.group().displayName}`
-                : `Collapse project group ${props.group().displayName}`
+        <ContextMenu
+          open={menuOpen()}
+          onOpenChange={(event) => {
+            const open = resolveSidebarContextMenuOpen(event);
+            if (open) props.selection.onRecordUserInput();
+            menuOpen.set(open);
+          }}
+          presentation="popover"
+          popupClass={SIDEBAR_MENU_POPUP_CLASS}
+          class="flex-1 min-w-0 flex-row"
+          trigger={
+            <Button
+              onPress={props.onToggleCollapsed}
+              accessibilityLabel={
+                props.group().pathHint !== null
+                  ? props.collapsed()
+                    ? `Expand project group ${props.group().displayName} (${props.group().pathHint})`
+                    : `Collapse project group ${props.group().displayName} (${props.group().pathHint})`
+                  : props.collapsed()
+                    ? `Expand project group ${props.group().displayName}`
+                    : `Collapse project group ${props.group().displayName}`
+              }
+              testID={`project-group-${props.group().domId}`}
+              class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-lg px-2.5 active:opacity-80"
+            >
+              <UiIcon
+                name={props.collapsed() ? "folder" : "folderOpen"}
+                class="size-4 shrink-0 tint-muted-foreground"
+              />
+              <View
+                class="flex-1 min-w-0 flex-row items-center gap-1.5"
+                classList={{ "pr-14": hovered() }}
+              >
+                <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
+                  {props.group().displayName}
+                </Text>
+                <If when={props.group().pathHint !== null}>
+                  <Text
+                    class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                    style={{ maxWidth: 88 }}
+                  >
+                    {props.group().pathHint!}
+                  </Text>
+                </If>
+                <If when={props.group().members.length > 1}>
+                  <Text
+                    testID={`project-group-count-${props.group().domId}`}
+                    class="shrink-0 rounded-sm bg-muted px-1 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground"
+                  >
+                    {String(props.group().members.length)}
+                  </Text>
+                </If>
+                <If when={singleEnvBadge() !== null && !hovered()}>
+                  <Text
+                    class="shrink-0 truncate text-[10px] text-muted-foreground/70"
+                    style={{ maxWidth: 64 }}
+                  >
+                    {singleEnvBadge()!}
+                  </Text>
+                </If>
+              </View>
+              <If when={showCollapsedCount()}>
+                <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
+                  {String(rows().length)}
+                </Text>
+              </If>
+              <View class="shrink-0">
+                <UiIcon
+                  name={props.collapsed() ? "chevronRight" : "chevronDown"}
+                  class="size-3 shrink-0 tint-muted-foreground"
+                />
+              </View>
+            </Button>
           }
-          testID={`project-group-${props.group().domId}`}
-          class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-lg px-2.5 active:opacity-80"
         >
-          <UiIcon
-            name={props.collapsed() ? "folder" : "folderOpen"}
-            class="size-4 shrink-0 tint-muted-foreground"
+          <SidebarMenuItems
+            entries={() => {
+              const group = props.group();
+              const rep = group.representative;
+              const repThreadCount = (props.threadsByEnv().get(rep.environmentId) ?? []).filter(
+                (t) => t.projectId === rep.project.id,
+              ).length;
+              return buildGroupMenuEntries({
+                members: group.members.map((member) => ({
+                  identityKey: member.identityKey,
+                  environmentName: member.environmentName,
+                  projectId: member.project.id,
+                })),
+                hasOverride: group.hasOverride,
+                repEnvironmentName: rep.environmentName,
+                canMoveUp: props.canMoveUp(),
+                canMoveDown: props.canMoveDown(),
+                onNewThread: () =>
+                  props.onCreateThread(rep.environmentId, rep.project.id, "shared"),
+                onNewWorktreeThread: () =>
+                  props.onCreateThread(rep.environmentId, rep.project.id, "worktree"),
+                onCopyPath: () => {
+                  void copyTextToClipboard(rep.project.workspaceRoot)?.catch(() => undefined);
+                },
+                onMoveUp: () => props.onMove("up"),
+                onMoveDown: () => props.onMove("down"),
+                onKeepSeparate: (identityKey) =>
+                  props.onSetGroupingOverride(identityKey, "separate"),
+                onUseDefaultGrouping: () => {
+                  for (const member of group.members) {
+                    props.onSetGroupingOverride(member.identityKey, "inherit");
+                  }
+                },
+                onOpenSettings: () =>
+                  props.onOpenProjectSettings(rep.environmentId, rep.project.id),
+                onDelete: () =>
+                  props.onRequestDeleteProject(
+                    rep.environmentId,
+                    rep.project,
+                    group.members.length > 1 ? repThreadCount : totalThreadCount(),
+                  ),
+              });
+            }}
           />
-          <View
-            class="flex-1 min-w-0 flex-row items-center gap-1.5"
-            classList={{ "pr-14": hovered() }}
-          >
-            <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
-              {props.group().displayName}
-            </Text>
-            <If when={props.group().pathHint !== null}>
-              <Text
-                class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
-                style={{ maxWidth: 88 }}
-              >
-                {props.group().pathHint!}
-              </Text>
-            </If>
-            <If when={props.group().members.length > 1}>
-              <Text
-                testID={`project-group-count-${props.group().domId}`}
-                class="shrink-0 rounded-sm bg-muted px-1 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground"
-              >
-                {String(props.group().members.length)}
-              </Text>
-            </If>
-            <If when={singleEnvBadge() !== null && !hovered()}>
-              <Text
-                class="shrink-0 truncate text-[10px] text-muted-foreground/70"
-                style={{ maxWidth: 64 }}
-              >
-                {singleEnvBadge()!}
-              </Text>
-            </If>
-          </View>
-          <If when={showCollapsedCount()}>
-            <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
-              {String(rows().length)}
-            </Text>
-          </If>
-          <View class="shrink-0">
-            <UiIcon
-              name={props.collapsed() ? "chevronRight" : "chevronDown"}
-              class="size-3 shrink-0 tint-muted-foreground"
-            />
-          </View>
-        </Button>
+        </ContextMenu>
 
         <If when={props.orgPrefs().projectSortOrder === "manual"}>
           <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
@@ -3804,6 +3704,7 @@ interface ThreadRowProps {
 function ThreadRow(props: ThreadRowProps) {
   const busy = signal(false);
   const hovered = signal(false);
+  const menuOpen = signal(false);
   const rowError = signal<string | null>(null);
   let snoozeButtonRef: ViewRef | null = null;
   const thread = computed(() => props.row().thread);
@@ -3918,69 +3819,25 @@ function ThreadRow(props: ThreadRowProps) {
     }
   };
 
-  const openThreadMenu = (event?: ContextMenuEvent) => {
+  const threadMenuEntries = () => {
     const state = props.selection.selectionState();
     if (state.selectedKeys.size > 0 && state.selectedKeys.has(threadKey())) {
-      props.selection.onOpenBulkMenu(event);
-      return;
+      return props.selection.bulkMenuEntries();
     }
-    const items: Array<
-      | { label: string; onSelect: () => void }
-      | { type: "separator" }
-    > = [
-      {
-        label: "Select",
-        onSelect: () => props.selection.onEnterSelectionMode(threadKey()),
-      },
-      { type: "separator" },
-      {
-        label: pinned() ? "Unpin" : "Pin",
-        onSelect: () => void togglePin(),
-      },
-      ...(isSnoozed()
-        ? [
-            {
-              label: "Unsnooze (this device)",
-              onSelect: () => props.snooze.onUnsnooze(threadKey()),
-            },
-            {
-              label: "Change snooze… (this device)",
-              onSelect: () =>
-                props.snooze.onOpenSnooze(selectionEntry(), "custom", snoozeButtonRef),
-            },
-          ]
-        : canSnooze()
-          ? [
-              {
-                label: "Snooze (this device)…",
-                onSelect: () =>
-                  props.snooze.onOpenSnooze(selectionEntry(), "presets", snoozeButtonRef),
-              },
-              {
-                label: "Custom snooze… (this device)",
-                onSelect: () =>
-                  props.snooze.onOpenSnooze(selectionEntry(), "custom", snoozeButtonRef),
-              },
-            ]
-          : []),
-      {
-        label: "Fork",
-        onSelect: () => void forkThread(),
-      },
-      {
-        label: archived() ? "Restore" : "Archive",
-        onSelect: () => void toggleArchive(),
-      },
-      {
-        label: "Copy Thread ID",
-        onSelect: () => void copyThreadId(),
-      },
-    ];
-    try {
-      void Menu.popup(items, event?.pagePosition).catch(() => undefined);
-    } catch {
-      // Ignore popup failures on non-menu hosts.
-    }
+    return buildThreadMenuEntries({
+      pinned: pinned(),
+      archived: archived(),
+      snoozed: isSnoozed(),
+      canSnooze: canSnooze(),
+      onEnterSelectionMode: () => props.selection.onEnterSelectionMode(threadKey()),
+      onTogglePin: () => void togglePin(),
+      onUnsnooze: () => props.snooze.onUnsnooze(threadKey()),
+      onOpenSnooze: (initialView) =>
+        props.snooze.onOpenSnooze(selectionEntry(), initialView, snoozeButtonRef),
+      onFork: () => void forkThread(),
+      onToggleArchive: () => void toggleArchive(),
+      onCopyThreadId: () => void copyThreadId(),
+    });
   };
 
   return (
@@ -4002,7 +3859,11 @@ function ThreadRow(props: ThreadRowProps) {
         onMouseLeave={() => hovered.set(false)}
         onFocusIn={() => hovered.set(true)}
         onFocusOut={() => hovered.set(false)}
-        onContextMenu={openThreadMenu}
+        onContextMenu={() => {
+          if (menuOpen()) return;
+          props.selection.onRecordUserInput();
+          menuOpen.set(true);
+        }}
       >
         <If when={inSelectionMode()}>
           <Button
@@ -4040,124 +3901,140 @@ function ThreadRow(props: ThreadRowProps) {
           />
         </If>
 
-        <View
-          role="button"
-          onLongPress={() => props.selection.onLongPressSelect(selectionEntry())}
-          onPress={onRowPress}
-          accessibilityLabel={
-            inSelectionMode()
-              ? selected()
-                ? `Deselect thread ${thread().title}`
-                : `Select thread ${thread().title}`
-              : `Open thread ${thread().title}`
-          }
-          accessibilityState={{ selected: active() || selected() }}
-          testID={`thread-${thread().id}`}
-          class="flex-1 min-w-0 h-9 flex-row items-center gap-1.5 rounded-lg active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <View
-            class="flex-1 min-w-0 flex-col justify-center"
-          >
-            <View class="flex-row items-center gap-1.5 min-w-0">
-              <Text
-                class="flex-1 min-w-0 truncate text-[13px]"
-                classList={{
-                  "font-medium text-sidebar-accent-foreground": active(),
-                  "text-sidebar-foreground/85": !active(),
-                }}
-              >
-                {thread().title}
-              </Text>
-              <If when={pinned()}>
-                <View testID={`thread-pinned-${thread().id}`} class="shrink-0">
-                  <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
-                </View>
-              </If>
-              <If when={snoozeLabel() !== null}>
-                <View
-                  testID={`thread-snoozed-${thread().id}`}
-                  accessibilityLabel="Snoozed on this device"
-                  class="shrink-0 flex-row items-center gap-0.5 rounded-sm bg-muted/80 px-1 py-0.5"
-                >
-                  <UiIcon name="clock" class="size-2.5 shrink-0 tint-muted-foreground" />
-                  <Text class="text-[10px] font-medium tabular-nums text-muted-foreground">
-                    {snoozeLabel()!}
-                  </Text>
-                </View>
-              </If>
-              <If when={snoozeLabel() === null && wokeAt() !== null}>
-                <View
-                  testID={`thread-woke-${thread().id}`}
-                  accessibilityLabel="Woke from local snooze"
-                  class="shrink-0 rounded-sm bg-amber-500/15 px-1 py-0.5"
-                >
-                  <Text class="text-[10px] font-medium text-amber-800 dark:text-amber-300">
-                    Woke
-                  </Text>
-                </View>
-              </If>
-              <If when={pullRequest()}>
-                {(pr) => (
-                  <View
-                    testID={`thread-pr-${thread().id}`}
-                    class="shrink-0 flex-row items-center gap-1 rounded-sm bg-muted/70 px-1 py-0.5"
-                  >
-                    <View
-                      class="size-1.5 shrink-0 rounded-full"
-                      classList={{
-                        "bg-emerald-500": pr().ciStatus === "passing",
-                        "bg-red-500": pr().ciStatus === "failing",
-                        "bg-amber-500": pr().ciStatus === "pending",
-                        "bg-muted-foreground/40":
-                          pr().ciStatus === "neutral" || pr().ciStatus === "none",
-                      }}
-                    />
-                    <Text class="text-[10px] font-mono text-muted-foreground">
-                      {`#${pr().number}`}
-                    </Text>
-                  </View>
-                )}
-              </If>
-            </View>
-
-            <If
-              when={
-                branchLabel() !== null ||
-                props.runningSubagentCount > 0 ||
-                props.environmentLabel !== undefined
+        <ContextMenu
+          open={menuOpen()}
+          onOpenChange={(event) => {
+            const open = resolveSidebarContextMenuOpen(event, { ignoreLongPress: true });
+            if (open) props.selection.onRecordUserInput();
+            menuOpen.set(open);
+          }}
+          presentation="popover"
+          popupClass={SIDEBAR_MENU_POPUP_CLASS}
+          class="flex-1 min-w-0 flex-row"
+          disabled={selected() && props.selection.bulkMenuEntries().length === 0}
+          trigger={
+            <View
+              role="button"
+              onLongPress={() => props.selection.onLongPressSelect(selectionEntry())}
+              onPress={onRowPress}
+              accessibilityLabel={
+                inSelectionMode()
+                  ? selected()
+                    ? `Deselect thread ${thread().title}`
+                    : `Select thread ${thread().title}`
+                  : `Open thread ${thread().title}`
               }
+              accessibilityState={{ selected: active() || selected() }}
+              testID={`thread-${thread().id}`}
+              class="flex-1 min-w-0 h-9 flex-row items-center gap-1.5 rounded-lg active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <View class="flex-row items-center gap-2 min-w-0">
-                <If when={props.environmentLabel !== undefined}>
+              <View
+                class="flex-1 min-w-0 flex-col justify-center"
+              >
+                <View class="flex-row items-center gap-1.5 min-w-0">
                   <Text
-                    class="shrink-0 truncate text-[10px] text-muted-foreground/75"
-                    style={{ maxWidth: 72 }}
+                    class="flex-1 min-w-0 truncate text-[13px]"
+                    classList={{
+                      "font-medium text-sidebar-accent-foreground": active(),
+                      "text-sidebar-foreground/85": !active(),
+                    }}
                   >
-                    {props.environmentLabel!}
+                    {thread().title}
                   </Text>
-                </If>
-                <If when={branchLabel()}>
-                  {(branch) => (
-                    <View class="min-w-0 flex-row items-center gap-1">
-                      <UiIcon name="gitBranch" class="size-2.5 shrink-0 tint-muted-foreground" />
-                      <Text class="truncate text-[11px] text-muted-foreground/80">
-                        {branch()}
+                  <If when={pinned()}>
+                    <View testID={`thread-pinned-${thread().id}`} class="shrink-0">
+                      <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
+                    </View>
+                  </If>
+                  <If when={snoozeLabel() !== null}>
+                    <View
+                      testID={`thread-snoozed-${thread().id}`}
+                      accessibilityLabel="Snoozed on this device"
+                      class="shrink-0 flex-row items-center gap-0.5 rounded-sm bg-muted/80 px-1 py-0.5"
+                    >
+                      <UiIcon name="clock" class="size-2.5 shrink-0 tint-muted-foreground" />
+                      <Text class="text-[10px] font-medium tabular-nums text-muted-foreground">
+                        {snoozeLabel()!}
                       </Text>
                     </View>
-                  )}
-                </If>
-                <If when={props.runningSubagentCount > 0}>
-                  <View class="shrink-0 flex-row items-center gap-0.5">
-                    <UiIcon name="bot" class="size-2.5 shrink-0 tint-muted-foreground" />
-                    <Text class="text-[11px] tabular-nums text-muted-foreground">
-                      {String(props.runningSubagentCount)}
-                    </Text>
+                  </If>
+                  <If when={snoozeLabel() === null && wokeAt() !== null}>
+                    <View
+                      testID={`thread-woke-${thread().id}`}
+                      accessibilityLabel="Woke from local snooze"
+                      class="shrink-0 rounded-sm bg-amber-500/15 px-1 py-0.5"
+                    >
+                      <Text class="text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                        Woke
+                      </Text>
+                    </View>
+                  </If>
+                  <If when={pullRequest()}>
+                    {(pr) => (
+                      <View
+                        testID={`thread-pr-${thread().id}`}
+                        class="shrink-0 flex-row items-center gap-1 rounded-sm bg-muted/70 px-1 py-0.5"
+                      >
+                        <View
+                          class="size-1.5 shrink-0 rounded-full"
+                          classList={{
+                            "bg-emerald-500": pr().ciStatus === "passing",
+                            "bg-red-500": pr().ciStatus === "failing",
+                            "bg-amber-500": pr().ciStatus === "pending",
+                            "bg-muted-foreground/40":
+                              pr().ciStatus === "neutral" || pr().ciStatus === "none",
+                          }}
+                        />
+                        <Text class="text-[10px] font-mono text-muted-foreground">
+                          {`#${pr().number}`}
+                        </Text>
+                      </View>
+                    )}
+                  </If>
+                </View>
+
+                <If
+                  when={
+                    branchLabel() !== null ||
+                    props.runningSubagentCount > 0 ||
+                    props.environmentLabel !== undefined
+                  }
+                >
+                  <View class="flex-row items-center gap-2 min-w-0">
+                    <If when={props.environmentLabel !== undefined}>
+                      <Text
+                        class="shrink-0 truncate text-[10px] text-muted-foreground/75"
+                        style={{ maxWidth: 72 }}
+                      >
+                        {props.environmentLabel!}
+                      </Text>
+                    </If>
+                    <If when={branchLabel()}>
+                      {(branch) => (
+                        <View class="min-w-0 flex-row items-center gap-1">
+                          <UiIcon name="gitBranch" class="size-2.5 shrink-0 tint-muted-foreground" />
+                          <Text class="truncate text-[11px] text-muted-foreground/80">
+                            {branch()}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+                    <If when={props.runningSubagentCount > 0}>
+                      <View class="shrink-0 flex-row items-center gap-0.5">
+                        <UiIcon name="bot" class="size-2.5 shrink-0 tint-muted-foreground" />
+                        <Text class="text-[11px] tabular-nums text-muted-foreground">
+                          {String(props.runningSubagentCount)}
+                        </Text>
+                      </View>
+                    </If>
                   </View>
                 </If>
               </View>
-            </If>
-          </View>
-        </View>
+            </View>
+          }
+        >
+          <SidebarMenuItems entries={threadMenuEntries} />
+        </ContextMenu>
 
         <View
           class="relative shrink-0 h-7 flex-row items-center justify-end"
