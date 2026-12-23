@@ -12,16 +12,78 @@ import type {
   ThreadId,
 } from "../contracts";
 
-/** Direct-IP client-side environment record (no T3 Connect / cloud fields). */
-export interface SavedEnvironment {
+/** Non-secret direct-IP environment connection profile (no token). */
+export interface EnvironmentProfile {
   environmentId: EnvironmentId;
   displayName: string;
   host: string;
   port: number;
   useTls: boolean;
   sessionId: SessionId;
-  token: string;
   maxRuntimeMode: RuntimeMode;
+}
+
+/** Secret session credential stored separately from connection profiles. */
+export interface EnvironmentCredential {
+  sessionId: SessionId;
+  token: string;
+}
+
+export type EnvironmentProfilePatch = Partial<
+  Pick<EnvironmentProfile, "displayName" | "host" | "port" | "useTls" | "maxRuntimeMode">
+>;
+
+/** Protection level claimed by a `CredentialStore` backend. */
+export type CredentialProtection =
+  | "os-protected"
+  | "ephemeral-memory"
+  | "plaintext"
+  | "unavailable";
+
+export interface CredentialStorageCapability {
+  readonly available: boolean;
+  readonly persistent: boolean;
+  readonly protection: CredentialProtection;
+  readonly backend: string;
+  readonly reason?: string;
+}
+
+/**
+ * Separated credential store contract (mirrors upstream
+ * `packages/client-runtime/src/connection/credentialStore.ts`).
+ */
+export interface CredentialStore {
+  readonly capability: CredentialStorageCapability;
+  get(environmentId: EnvironmentId): Promise<EnvironmentCredential | null>;
+  put(environmentId: EnvironmentId, credential: EnvironmentCredential): Promise<void>;
+  remove(environmentId: EnvironmentId): Promise<void>;
+  clear?(): Promise<void>;
+}
+
+/** Raised when an operation requires a credential store backend that is unavailable. */
+export class CredentialStoreUnavailableError extends Error {
+  readonly capability: CredentialStorageCapability;
+
+  constructor(capability: CredentialStorageCapability, message?: string) {
+    super(
+      message ??
+        capability.reason ??
+        `Credential storage backend "${capability.backend}" is unavailable.`,
+    );
+    this.name = "CredentialStoreUnavailableError";
+    this.capability = capability;
+  }
+}
+
+export interface LoadedEnvironmentRecords {
+  environments: SavedEnvironment[];
+  profiles: EnvironmentProfile[];
+  missingCredentialIds: EnvironmentId[];
+}
+
+/** Direct-IP client-side environment record (no T3 Connect / cloud fields). */
+export interface SavedEnvironment extends EnvironmentProfile {
+  token: string;
 }
 
 export interface LastSelection {
@@ -81,18 +143,122 @@ function parseJson(raw: string | null): unknown {
   }
 }
 
-function parseSavedEnvironment(value: unknown): SavedEnvironment | null {
+/**
+ * Reports the verified credential storage capability of NSH 0.10.1.
+ *
+ * NSH 0.10.1 (`b799cb0`) exposes only plaintext `Storage` (`localStorage` on
+ * web, `storage.json` on native Linux) with no OS keyring/libsecret/KWallet/
+ * Keychain module. Callers must not treat plaintext `Storage` as secure.
+ */
+export function detectNshCredentialStorageCapability(): CredentialStorageCapability {
+  return {
+    available: false,
+    persistent: false,
+    protection: "unavailable",
+    backend: "none",
+    reason:
+      "NSH 0.10.1 exposes only plaintext Storage (localStorage on web, storage.json on native Linux); no OS keyring/libsecret/KWallet/Keychain API is available.",
+  };
+}
+
+/** Fail-closed credential store used when no OS-protected backend exists. */
+export function createUnavailableCredentialStore(
+  capability: CredentialStorageCapability = detectNshCredentialStorageCapability(),
+): CredentialStore {
+  const unavailableCapability: CredentialStorageCapability = {
+    ...capability,
+    available: false,
+    persistent: false,
+    protection: "unavailable",
+  };
+  const fail = async (): Promise<never> => {
+    throw new CredentialStoreUnavailableError(unavailableCapability);
+  };
+  return {
+    capability: unavailableCapability,
+    get: fail,
+    put: fail,
+    remove: fail,
+    clear: fail,
+  };
+}
+
+/** Ephemeral in-memory credential store (clones values; never writes to `Storage`). */
+export function createMemoryCredentialStore(
+  initial?: ReadonlyArray<readonly [EnvironmentId, EnvironmentCredential]>,
+): CredentialStore {
+  const entries = new Map<EnvironmentId, EnvironmentCredential>();
+  if (initial !== undefined) {
+    for (const [environmentId, credential] of initial) {
+      const parsed = parseEnvironmentCredential(credential);
+      if (parsed !== null) {
+        entries.set(environmentId, { ...parsed });
+      }
+    }
+  }
+  const capability: CredentialStorageCapability = {
+    available: true,
+    persistent: false,
+    protection: "ephemeral-memory",
+    backend: "memory",
+    reason: "In-memory credential store does not persist across application restarts.",
+  };
+  return {
+    capability,
+    async get(environmentId: EnvironmentId): Promise<EnvironmentCredential | null> {
+      const entry = entries.get(environmentId);
+      return entry === undefined ? null : { ...entry };
+    },
+    async put(environmentId: EnvironmentId, credential: EnvironmentCredential): Promise<void> {
+      const parsed = parseEnvironmentCredential(credential);
+      if (parsed === null) {
+        throw new Error(`Invalid credential for environment ${environmentId}.`);
+      }
+      entries.set(environmentId, { ...parsed });
+    },
+    async remove(environmentId: EnvironmentId): Promise<void> {
+      entries.delete(environmentId);
+    },
+    async clear(): Promise<void> {
+      entries.clear();
+    },
+  };
+}
+
+export function profileOfEnvironment(environment: SavedEnvironment): EnvironmentProfile {
+  return {
+    environmentId: environment.environmentId,
+    displayName: environment.displayName,
+    host: environment.host.trim(),
+    port: environment.port,
+    useTls: environment.useTls,
+    sessionId: environment.sessionId,
+    maxRuntimeMode: environment.maxRuntimeMode,
+  };
+}
+
+export function credentialOfEnvironment(environment: SavedEnvironment): EnvironmentCredential {
+  return {
+    sessionId: environment.sessionId,
+    token: environment.token,
+  };
+}
+
+export function combineEnvironmentRecord(
+  profile: EnvironmentProfile,
+  credential: EnvironmentCredential,
+): SavedEnvironment {
+  return {
+    ...profile,
+    host: profile.host.trim(),
+    sessionId: credential.sessionId,
+    token: credential.token,
+  };
+}
+
+export function parseEnvironmentProfile(value: unknown): EnvironmentProfile | null {
   if (!isRecord(value)) return null;
-  const {
-    environmentId,
-    displayName,
-    host,
-    port,
-    useTls,
-    sessionId,
-    token,
-    maxRuntimeMode,
-  } = value;
+  const { environmentId, displayName, host, port, useTls, sessionId, maxRuntimeMode } = value;
   if (
     typeof environmentId !== "string" ||
     environmentId.trim() === "" ||
@@ -106,7 +272,6 @@ function parseSavedEnvironment(value: unknown): SavedEnvironment | null {
     typeof useTls !== "boolean" ||
     typeof sessionId !== "string" ||
     sessionId.trim() === "" ||
-    typeof token !== "string" ||
     typeof maxRuntimeMode !== "string" ||
     !RUNTIME_MODES.has(maxRuntimeMode)
   ) {
@@ -119,9 +284,67 @@ function parseSavedEnvironment(value: unknown): SavedEnvironment | null {
     port,
     useTls,
     sessionId,
-    token,
     maxRuntimeMode: maxRuntimeMode as RuntimeMode,
   };
+}
+
+export function parseEnvironmentCredential(value: unknown): EnvironmentCredential | null {
+  if (!isRecord(value)) return null;
+  const { sessionId, token } = value;
+  if (
+    typeof sessionId !== "string" ||
+    sessionId.trim() === "" ||
+    typeof token !== "string" ||
+    token.trim() === ""
+  ) {
+    return null;
+  }
+  return { sessionId, token };
+}
+
+/** Plaintext persistence only. NSH Storage does not protect these values at rest. */
+export const plaintextCredentialStore: CredentialStore = {
+  capability: {
+    available: true,
+    persistent: true,
+    protection: "plaintext",
+    backend: "nsh-storage",
+    reason: "Pairing credentials are saved in plain text on this device. Only pair on a trusted device.",
+  },
+  async get(id) {
+    return parseEnvironmentCredential(await readStorageJson(credentialKey(id)));
+  },
+  async put(id, value) {
+    const credential = parseEnvironmentCredential(value);
+    if (!credential) throw new Error("Invalid pairing credential.");
+    await Storage.setItem(credentialKey(id), JSON.stringify(credential));
+  },
+  async remove(id) {
+    await Storage.removeItem(credentialKey(id));
+  },
+};
+
+function credentialKey(id: EnvironmentId): string {
+  return "cgear.credential." + encodeURIComponent(id);
+}
+
+/** Deduplicates environment profiles by `environmentId`, keeping the latest entry at the first slot. */
+export function dedupeEnvironmentProfiles(
+  profiles: readonly EnvironmentProfile[],
+): EnvironmentProfile[] {
+  const result: EnvironmentProfile[] = [];
+  const indexById = new Map<EnvironmentId, number>();
+  for (const entry of profiles) {
+    const normalized = profileOfEnvironment({ ...entry, token: "" });
+    const existingIndex = indexById.get(normalized.environmentId);
+    if (existingIndex === undefined) {
+      indexById.set(normalized.environmentId, result.length);
+      result.push(normalized);
+    } else {
+      result[existingIndex] = normalized;
+    }
+  }
+  return result;
 }
 
 /** Deduplicates saved environments by `environmentId`, keeping the latest entry at the first slot. */
@@ -289,19 +512,209 @@ async function readStorageJson(key: string): Promise<unknown> {
   return parseJson(raw);
 }
 
-async function readSavedEnvironments(): Promise<SavedEnvironment[]> {
+async function readEnvironmentProfiles(): Promise<EnvironmentProfile[]> {
   const parsed = await readStorageJson(ENVIRONMENTS_KEY);
   if (!Array.isArray(parsed)) return [];
-  const environments: SavedEnvironment[] = [];
+  const profiles: EnvironmentProfile[] = [];
   for (const entry of parsed) {
-    const saved = parseSavedEnvironment(entry);
-    if (saved !== null) environments.push(saved);
+    const profile = parseEnvironmentProfile(entry);
+    if (profile !== null) profiles.push(profile);
   }
-  return dedupeSavedEnvironments(environments);
+  return dedupeEnvironmentProfiles(profiles);
 }
 
-async function writeSavedEnvironments(environments: SavedEnvironment[]): Promise<void> {
-  await Storage.setItem(ENVIRONMENTS_KEY, JSON.stringify(environments));
+async function writeEnvironmentProfiles(profiles: readonly EnvironmentProfile[]): Promise<void> {
+  const sanitized = dedupeEnvironmentProfiles(profiles);
+  await Storage.setItem(ENVIRONMENTS_KEY, JSON.stringify(sanitized));
+}
+
+async function rollbackCredential(
+  credentialStore: CredentialStore,
+  environmentId: EnvironmentId,
+  previousCredential: EnvironmentCredential | null,
+): Promise<void> {
+  try {
+    if (previousCredential !== null) {
+      await credentialStore.put(environmentId, previousCredential);
+    } else {
+      await credentialStore.remove(environmentId);
+    }
+  } catch (rollbackError) {
+    console.error(
+      `Failed to roll back credential for environment ${environmentId}:`,
+      rollbackError,
+    );
+  }
+}
+
+async function commitProfileAndCredentialUnlocked(
+  profile: EnvironmentProfile,
+  credential: EnvironmentCredential,
+  credentialStore: CredentialStore,
+): Promise<SavedEnvironment> {
+  const previousCredential = await credentialStore.get(profile.environmentId);
+  await credentialStore.put(profile.environmentId, credential);
+  try {
+    const profiles = await readEnvironmentProfiles();
+    await writeEnvironmentProfiles([...profiles, profile]);
+  } catch (error) {
+    await rollbackCredential(credentialStore, profile.environmentId, previousCredential);
+    throw error;
+  }
+  return combineEnvironmentRecord(profile, credential);
+}
+
+async function cleanupEnvironmentLocalStateUnlocked(
+  environmentId: EnvironmentId,
+): Promise<void> {
+  await clearDraftsForEnvironmentUnlocked(environmentId);
+  await clearEnvironmentStorageUnlocked(environmentId);
+  const selection = parseLastSelection(await readStorageJson(LAST_SELECTION_KEY));
+  if (selection.environmentId === environmentId) {
+    await Storage.setItem(
+      LAST_SELECTION_KEY,
+      JSON.stringify({ environmentId: null, projectId: null, threadId: null }),
+    );
+  }
+}
+
+export async function loadEnvironmentProfiles(): Promise<EnvironmentProfile[]> {
+  return readEnvironmentProfiles();
+}
+
+export async function saveEnvironmentProfile(profile: EnvironmentProfile): Promise<void> {
+  const parsed = parseEnvironmentProfile(profile);
+  if (parsed === null) {
+    throw new Error("Invalid environment profile.");
+  }
+  return enqueueMutation(async () => {
+    const profiles = await readEnvironmentProfiles();
+    await writeEnvironmentProfiles([...profiles, parsed]);
+  });
+}
+
+/** Updates non-secret connection profile metadata without touching credentials or `sessionId`. */
+export async function updateEnvironmentProfile(
+  environmentId: EnvironmentId,
+  patch: EnvironmentProfilePatch,
+): Promise<EnvironmentProfile> {
+  return enqueueMutation(async () => {
+    const profiles = await readEnvironmentProfiles();
+    const index = profiles.findIndex((entry) => entry.environmentId === environmentId);
+    if (index === -1) {
+      throw new Error(`Environment ${environmentId} is not saved.`);
+    }
+    const current = profiles[index]!;
+    const updated = parseEnvironmentProfile({
+      environmentId: current.environmentId,
+      sessionId: current.sessionId,
+      displayName: patch.displayName ?? current.displayName,
+      host: patch.host ?? current.host,
+      port: patch.port ?? current.port,
+      useTls: patch.useTls ?? current.useTls,
+      maxRuntimeMode: patch.maxRuntimeMode ?? current.maxRuntimeMode,
+    });
+    if (updated === null) {
+      throw new Error(`Invalid profile update for environment ${environmentId}.`);
+    }
+    const next = [...profiles];
+    next[index] = updated;
+    await writeEnvironmentProfiles(next);
+    return updated;
+  });
+}
+
+/**
+ * Loads non-secret profiles from `Storage` and joins each with its credential
+ * from `credentialStore`. Profiles with missing or mismatched `sessionId`
+ * credentials are reported in `missingCredentialIds` instead of dropped.
+ */
+export async function loadEnvironmentRecordsWithCredential(
+  credentialStore: CredentialStore,
+): Promise<LoadedEnvironmentRecords> {
+  const profiles = await readEnvironmentProfiles();
+  const environments: SavedEnvironment[] = [];
+  const missingCredentialIds: EnvironmentId[] = [];
+  for (const profile of profiles) {
+    const rawCredential = await credentialStore.get(profile.environmentId);
+    const credential =
+      rawCredential === null ? null : parseEnvironmentCredential(rawCredential);
+    if (credential !== null && credential.sessionId === profile.sessionId) {
+      environments.push(combineEnvironmentRecord(profile, credential));
+    } else {
+      missingCredentialIds.push(profile.environmentId);
+    }
+  }
+  return { environments, profiles, missingCredentialIds };
+}
+
+/**
+ * Persists credential in `credentialStore` and non-secret profile (without
+ * `token`) in `Storage`. Rolls back the credential if the profile write fails.
+ */
+export async function saveEnvironmentWithCredential(
+  environment: SavedEnvironment,
+  credentialStore: CredentialStore,
+): Promise<SavedEnvironment> {
+  const profile = parseEnvironmentProfile(profileOfEnvironment(environment));
+  const credential = parseEnvironmentCredential(credentialOfEnvironment(environment));
+  if (profile === null) {
+    throw new Error("Invalid environment profile.");
+  }
+  if (credential === null) {
+    throw new Error(`Invalid credential for environment ${profile.environmentId}.`);
+  }
+  return enqueueMutation(() =>
+    commitProfileAndCredentialUnlocked(profile, credential, credentialStore),
+  );
+}
+
+/**
+ * Rotates an existing environment's credential and updates its `sessionId` in
+ * the profile without modifying host/port/TLS/displayName/maxRuntimeMode.
+ */
+export async function rotateEnvironmentCredential(
+  environmentId: EnvironmentId,
+  credential: EnvironmentCredential,
+  credentialStore: CredentialStore,
+): Promise<SavedEnvironment> {
+  const parsedCredential = parseEnvironmentCredential(credential);
+  if (parsedCredential === null) {
+    throw new Error(`Invalid credential for environment ${environmentId}.`);
+  }
+  return enqueueMutation(async () => {
+    const profiles = await readEnvironmentProfiles();
+    const existing = profiles.find((entry) => entry.environmentId === environmentId);
+    if (existing === undefined) {
+      throw new Error(`Environment ${environmentId} is not saved.`);
+    }
+    const updatedProfile: EnvironmentProfile = {
+      ...existing,
+      sessionId: parsedCredential.sessionId,
+    };
+    return commitProfileAndCredentialUnlocked(
+      updatedProfile,
+      parsedCredential,
+      credentialStore,
+    );
+  });
+}
+
+/**
+ * Removes credential first (fail-closed against orphaned secrets), then removes
+ * the profile, drafts, per-environment preferences, and matching selection.
+ */
+export async function removeEnvironmentWithCredential(
+  environmentId: EnvironmentId,
+  credentialStore: CredentialStore,
+): Promise<void> {
+  return enqueueMutation(async () => {
+    await credentialStore.remove(environmentId);
+    const profiles = await readEnvironmentProfiles();
+    const next = profiles.filter((entry) => entry.environmentId !== environmentId);
+    await writeEnvironmentProfiles(next);
+    await cleanupEnvironmentLocalStateUnlocked(environmentId);
+  });
 }
 
 async function readDrafts(): Promise<Record<string, string>> {
@@ -337,15 +750,11 @@ export async function clearEnvironmentStorage(environmentId: EnvironmentId): Pro
 }
 
 export async function loadSavedEnvironments(): Promise<SavedEnvironment[]> {
-  return readSavedEnvironments();
+  return (await loadEnvironmentRecordsWithCredential(plaintextCredentialStore)).environments;
 }
 
 export async function saveEnvironment(environment: SavedEnvironment): Promise<void> {
-  return enqueueMutation(async () => {
-    const environments = await readSavedEnvironments();
-    const next = dedupeSavedEnvironments([...environments, environment]);
-    await writeSavedEnvironments(next);
-  });
+  await saveEnvironmentWithCredential(environment, plaintextCredentialStore);
 }
 
 async function clearDraftsForEnvironmentUnlocked(environmentId: EnvironmentId): Promise<void> {
@@ -364,20 +773,7 @@ async function clearDraftsForEnvironmentUnlocked(environmentId: EnvironmentId): 
 }
 
 export async function removeEnvironment(environmentId: EnvironmentId): Promise<void> {
-  return enqueueMutation(async () => {
-    const environments = await readSavedEnvironments();
-    const next = environments.filter((entry) => entry.environmentId !== environmentId);
-    await writeSavedEnvironments(next);
-    await clearDraftsForEnvironmentUnlocked(environmentId);
-    await clearEnvironmentStorageUnlocked(environmentId);
-    const selection = parseLastSelection(await readStorageJson(LAST_SELECTION_KEY));
-    if (selection.environmentId === environmentId) {
-      await Storage.setItem(
-        LAST_SELECTION_KEY,
-        JSON.stringify({ environmentId: null, projectId: null, threadId: null }),
-      );
-    }
-  });
+  await removeEnvironmentWithCredential(environmentId, plaintextCredentialStore);
 }
 
 export async function loadLastSelection(): Promise<LastSelection> {

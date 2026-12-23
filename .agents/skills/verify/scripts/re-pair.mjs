@@ -64,6 +64,7 @@ export async function checkRePair({ baseUrl, code, mintCode, record }) {
       return response.json();
     };
     await page.goto(baseUrl);
+    await page.getByText(/Pairing credentials are saved in plain text/).first().waitFor();
     const first = await pair(baseUrl, code);
     await page.getByLabel("New thread", { exact: true }).first().click();
     const draft = page.getByPlaceholder(/^Ask anything/);

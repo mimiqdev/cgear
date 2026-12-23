@@ -311,7 +311,9 @@ export function PairingDialog(props: PairingDialogProps) {
             testID="pairing-submit"
           />
           <Text class="flex-1 text-xs text-muted-foreground">
-            The host must be reachable from this device and have an unexpired invite.
+            {props.registry.credentialStorageCapability.protection === "plaintext"
+              ? props.registry.credentialStorageCapability.reason
+              : "The host must be reachable and have an unexpired invite."}
           </Text>
         </View>
 

@@ -12,6 +12,7 @@ import {
 } from "./rpcClient";
 import {
   STORAGE_KEYS,
+  profileOfEnvironment,
   dedupeSavedEnvironments,
   loadSavedEnvironments,
   saveEnvironment,
@@ -223,6 +224,8 @@ test("storage deduplicates saved environments on reload and save while keeping o
     envB,
   ]);
 
+  await saveEnvironment(newA);
+  await saveEnvironment(envB);
   await Storage.setItem(
     STORAGE_KEYS.environments,
     JSON.stringify([
@@ -231,7 +234,7 @@ test("storage deduplicates saved environments on reload and save while keeping o
       { ...oldA, environmentId: "bad-port", port: 70000 },
       envB,
       newA,
-    ]),
+    ].map(profileOfEnvironment)),
   );
 
   const loaded = await loadSavedEnvironments();
@@ -562,6 +565,7 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
     await registry.forgetEnvironment("env-a");
 
     // Verify reload path with persisted duplicate records uses only the latest endpoint/token.
+    await saveEnvironment(updated);
     await Storage.setItem(
       STORAGE_KEYS.environments,
       JSON.stringify([
@@ -572,10 +576,9 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
           port: 8081,
           useTls: false,
           sessionId: "sess-a-old",
-          token: "tok-a-old",
           maxRuntimeMode: "auto",
         },
-        updated,
+        profileOfEnvironment(updated),
       ]),
     );
     await saveLastSelection({ environmentId: "env-a", projectId: "p-a", threadId: "t-a" });

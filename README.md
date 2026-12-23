@@ -53,6 +53,8 @@ Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authentica
 
 ### 3. Pair a Browser or Peer Machine
 
+**Use a trusted device.** The NSH client currently saves pairing credentials in plain text in browser `localStorage` or Linux `storage.json`. Anyone who can read that storage can use the credentials. Each environment has a separate credential entry so the client can reconnect after reload. Forgetting an environment removes its local entry. Revoke the session on the server to disable access. Devices that previously stored tokens inside environment profiles need a fresh invite and one new pairing after this update.
+
 ```sh
 # Mint a one-time pairing code for a browser or desktop client
 ./target/release/cgear invite --max-permission full-access

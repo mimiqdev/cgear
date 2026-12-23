@@ -1767,14 +1767,6 @@ test("registry exposes Phase 5 settings, MCP, scheduler, session, invite, and pr
     });
 
     expect((await registry.listAuthorizedSessions("env-1")).length).toBe(1);
-    expect((await registry.revokeAuthorizedSession("env-1", "sess-1")).ok).toBe(true);
-    expect(last()).toEqual({
-      url: "http://127.0.0.1:8080/api/sessions/sess-1",
-      method: "DELETE",
-      auth: "Bearer tok-1",
-      body: null,
-    });
-
     const inviteResult = await registry.createPairingInvite("env-1", {
       label: "Guest",
       maxRuntimeMode: "auto",
@@ -1799,6 +1791,16 @@ test("registry exposes Phase 5 settings, MCP, scheduler, session, invite, and pr
     expect(store?.providers().map((entry) => entry.instanceId)).toEqual(["pi"]);
     expect(store?.modelsByProvider()["pi"]?.[0]?.id).toBe("pi-refreshed");
 
+    expect((await registry.revokeAuthorizedSession("env-1", "sess-1")).ok).toBe(true);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/sessions/sess-1",
+      method: "DELETE",
+      auth: "Bearer tok-1",
+      body: null,
+    });
+
+    expect(registry.getConnection("env-1")).toBeNull();
+    expect(await loadSavedEnvironments()).toEqual([]);
     await registry.forgetEnvironment("env-1");
   } finally {
     globalThis.fetch = originalFetch;

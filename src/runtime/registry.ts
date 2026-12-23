@@ -157,23 +157,27 @@ import {
 import {
   clearDraft as clearPersistedDraft,
   dedupeSavedEnvironments,
+  plaintextCredentialStore,
   draftKey,
   loadDrafts,
+  loadEnvironmentProfiles,
+  loadEnvironmentRecordsWithCredential,
   loadLastRuntimeMode,
   loadLastSelection,
   loadProjectModels,
   loadRecentModels,
-  loadSavedEnvironments,
   loadTheme,
   mergeRecentModelEntry,
   recordRecentModel,
-  removeEnvironment,
-  saveEnvironment,
+  removeEnvironmentWithCredential,
+  saveEnvironmentWithCredential,
   saveLastModelForProject,
   saveLastRuntimeMode,
   saveLastSelection,
   saveTheme,
   setDraft as persistDraft,
+  type CredentialStorageCapability,
+  type CredentialStore,
   type LastSelection,
   type RecentModelEntry,
   type SavedEnvironment,
@@ -195,6 +199,8 @@ export type OrchestrationCommandInput = WithoutCommandId<OrchestrationCommand> &
 export interface ClientRegistryOptions {
   /** WebSocket path on the target server; defaults to `DEFAULT_WS_PATH`. */
   wsPath?: string;
+  /** Override the default plaintext NSH store. */
+  credentialStore?: CredentialStore;
 }
 
 export interface PairAndConnectInput {
@@ -265,6 +271,10 @@ export class ClientRegistry {
   readonly activeProjectId: Signal<ProjectId | null> = signal<ProjectId | null>(null);
   readonly activeThreadId: Signal<ThreadId | null> = signal<ThreadId | null>(null);
   readonly initialized: Signal<boolean> = signal<boolean>(false);
+  readonly missingCredentialEnvironmentIds: Signal<EnvironmentId[]> = signal<EnvironmentId[]>(
+    [],
+  );
+  readonly credentialStorageCapability: CredentialStorageCapability;
   readonly activeStore: Accessor<EnvironmentStore | null>;
   readonly theme: Signal<ThemePreference> = signal<ThemePreference>("system");
   readonly recentModelsByEnv: Signal<Record<string, RecentModelEntry[]>> = signal<
@@ -298,9 +308,12 @@ export class ClientRegistry {
   };
   private initPromise: Promise<void> | null = null;
   private readonly wsPath: string | undefined;
+  private readonly credentialStore: CredentialStore;
 
   constructor(options?: ClientRegistryOptions) {
     this.wsPath = options?.wsPath;
+    this.credentialStore = options?.credentialStore ?? plaintextCredentialStore;
+    this.credentialStorageCapability = this.credentialStore.capability;
     this.activeStore = computed(() => {
       this.connectionsRevision();
       const environmentId = this.activeEnvironmentId();
@@ -324,12 +337,14 @@ export class ClientRegistry {
   }
 
   private async doInit(): Promise<void> {
-    const [savedEnvironments, savedDrafts, savedSelection, savedTheme] = await Promise.all([
-      loadSavedEnvironments(),
+    const [loadedEnvironments, savedDrafts, savedSelection, savedTheme] = await Promise.all([
+      loadEnvironmentRecordsWithCredential(this.credentialStore),
       loadDrafts(),
       loadLastSelection(),
       loadTheme(),
     ]);
+    const savedEnvironments = loadedEnvironments.environments;
+    const missingCredentialIds = loadedEnvironments.missingCredentialIds;
 
     this.drafts.clear();
     for (const [key, text] of Object.entries(savedDrafts)) {
@@ -375,6 +390,7 @@ export class ClientRegistry {
       this.recentModelsByEnv.set(recentByEnv);
       this.projectModelsByEnv.set(projectModelsByEnv);
       this.runtimeModesByEnv.set(runtimeModesByEnv);
+      this.missingCredentialEnvironmentIds.set(missingCredentialIds);
     });
 
     const dedupedEnvironments = dedupeSavedEnvironments(savedEnvironments);
@@ -551,8 +567,13 @@ export class ClientRegistry {
         loadedPreferences = { recentModels, projectModels, runtimeMode };
       }
 
-      await saveEnvironment(saved);
+      await saveEnvironmentWithCredential(saved, this.credentialStore);
       this.lastEnvironmentMutationSeq.set(saved.environmentId, attemptSeq);
+      this.missingCredentialEnvironmentIds.update((ids) =>
+        ids.includes(saved.environmentId)
+          ? ids.filter((id) => id !== saved.environmentId)
+          : ids,
+      );
 
       const store = existing?.store ?? new EnvironmentStore(saved.environmentId);
       const inheritedSubscriptions = existing?.supervisor.snapshotSubscriptions();
@@ -634,7 +655,10 @@ export class ClientRegistry {
         connection.store.reset();
       }
 
-      await removeEnvironment(environmentId);
+      await removeEnvironmentWithCredential(environmentId, this.credentialStore);
+      this.missingCredentialEnvironmentIds.update((ids) =>
+        ids.includes(environmentId) ? ids.filter((id) => id !== environmentId) : ids,
+      );
       const prefix = `${environmentId}:`;
       for (const key of [...this.drafts.keys()]) {
         if (key.startsWith(prefix)) this.drafts.delete(key);
@@ -660,6 +684,62 @@ export class ClientRegistry {
       this.environments.update((environments) =>
         environments.filter((entry) => entry.environmentId !== environmentId),
       );
+      this.pruneNavigationHistoryForEnvironment(environmentId);
+
+      if (wasActive) {
+        this.lastSelection = { environmentId: null, projectId: null, threadId: null };
+        await saveLastSelection(this.lastSelection);
+        const next = this.environments()[0];
+        if (next !== undefined) {
+          this.selectEnvironment(next.environmentId);
+        }
+      }
+    });
+  }
+
+  /**
+   * Clears the stored credential for an environment while keeping its saved
+   * non-secret profile so the user can re-pair without losing the address.
+   * Requires a separated `credentialStore`.
+   */
+  async clearEnvironmentCredential(environmentId: EnvironmentId, expectedSession?: SessionId): Promise<void> {
+    const credentialStore = this.credentialStore;
+    await this.init();
+    const mutationSeq = ++this.pairAttemptSeq;
+    await this.withEnvironmentLock(environmentId, async () => {
+      if (expectedSession !== undefined &&
+          this.connections.get(environmentId)?.saved.sessionId !== expectedSession) return;
+      this.lastEnvironmentMutationSeq.set(environmentId, mutationSeq);
+      const connection = this.connections.get(environmentId);
+      const wasActive = this.activeEnvironmentId() === environmentId;
+
+      if (connection !== undefined) {
+        this.connections.delete(environmentId);
+        this.refreshConnectionSignals();
+      }
+      if (wasActive) {
+        batch(() => {
+          this.activeEnvironmentId.set(null);
+          this.activeProjectId.set(null);
+          this.activeThreadId.set(null);
+        });
+      }
+      if (connection !== undefined) {
+        await connection.supervisor.stop();
+        connection.store.reset();
+      }
+
+      const profiles = await loadEnvironmentProfiles();
+      const hasProfile = profiles.some((entry) => entry.environmentId === environmentId);
+      await credentialStore.remove(environmentId);
+      this.environments.update((environments) =>
+        environments.filter((entry) => entry.environmentId !== environmentId),
+      );
+      if (hasProfile) {
+        this.missingCredentialEnvironmentIds.update((ids) =>
+          ids.includes(environmentId) ? ids : [...ids, environmentId],
+        );
+      }
       this.pruneNavigationHistoryForEnvironment(environmentId);
 
       if (wasActive) {
@@ -1869,11 +1949,15 @@ export class ClientRegistry {
     sessionId: SessionId,
   ): Promise<{ ok: boolean }> {
     const connection = this.requireConnection(environmentId);
-    return revokeAuthorizedSessionHttp(
+    const result = await revokeAuthorizedSessionHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       sessionId,
     );
+    if (result.ok && sessionId === connection.saved.sessionId) {
+      await this.clearEnvironmentCredential(environmentId, sessionId);
+    }
+    return result;
   }
 
   async createPairingInvite(
