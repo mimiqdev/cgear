@@ -7,3 +7,5 @@
 隔离验证通过。cgear-workspace 69 项，phase3_ergonomics_integration 1 项，nsh check 和 nsh test 472 项。重新构建 release 和 Web 后运行 drive.mjs --approval，Chromium 81 项通过。其中 script-revalidate 在菜单打开后更换命令，验证未新建终端。script-panel 重新选择后验证新终端退出码。
 
 已读取生命周期、图标与预览元数据。配置编辑、自动运行、按脚本停止和 B50 预览尚未接入。
+
+补测清单在菜单打开后变成无效 JSON，旧命令不执行。修复清单后在原菜单选择 Reload project scripts，再选择新命令，Chromium 验证退出码为 8。全工作区 Rust 测试 358 项通过，跳过 1 项真实 Codex CLI 探针。

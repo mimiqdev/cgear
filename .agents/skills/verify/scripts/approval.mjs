@@ -278,12 +278,15 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         const verifyScript = client.getByTestId("project-script-cgear:verify");
         await openScripts.click();
         await verifyScript.getByText("exit 7", { exact: true }).waitFor();
-        setScript(8);
+        fs.writeFileSync(manifestPath, "{");
         await verifyScript.click();
         await client.getByTestId("header-script-notice").filter({ hasText: "Project scripts changed" }).waitFor();
         const terminalList = () => request("threads/" + threadId + "/terminals");
         record("script-revalidate", (await terminalList()).length === 2, "changed command requires a new menu selection");
         await changes.click();
+        await openScripts.click();
+        setScript(8);
+        await client.getByTestId("project-script-retry").click();
         await openScripts.click();
         await verifyScript.getByText("exit 8", { exact: true }).waitFor();
         await verifyScript.click();

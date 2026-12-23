@@ -222,7 +222,7 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   let lastThreadScope = "";
   let prGeneration = 0;
-  let lastScriptsScope: string | null = null;
+  const scriptsRefresh = signal(0);
   let scriptsGeneration = 0;
   const scriptWarnings = signal<string[]>([]);
   let scriptNoticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -604,12 +604,14 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   });
 
+  const scriptsScope = computed(() => JSON.stringify([
+    props.registry.activeEnvironmentId(), props.registry.activeThreadId(),
+    activeThread()?.workspace?.rootPath, scriptsRefresh(),
+  ]));
   effect(() => {
+    scriptsScope();
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    const scope = JSON.stringify([envId, threadId, activeThread()?.workspace?.rootPath]);
-    if (scope === lastScriptsScope) return;
-    lastScriptsScope = scope;
     const mine = ++scriptsGeneration;
     projectScripts.set([]);
     scriptWarnings.set([]);
@@ -1091,7 +1093,13 @@ export function ChatHeader(props: ChatHeaderProps) {
                 )}
               </Each>
               <If when={scriptWarnings().length > 0}>
-                <Text role="alert" class="p-2 text-xs text-destructive">{scriptWarnings().join("\n")}</Text>
+                <View>
+                  <Text role="alert" class="p-2 text-xs text-destructive">{scriptWarnings().join("\n")}</Text>
+                  <ScriptItem testID="project-script-retry" onSelect={() => scriptsRefresh.update(n => n + 1)}
+                    class="px-2 py-1.5 rounded-md hover:bg-accent">
+                    <Text class="text-sm text-foreground">Reload project scripts</Text>
+                  </ScriptItem>
+                </View>
               </If>
             </ScriptMenu>
           </If>
