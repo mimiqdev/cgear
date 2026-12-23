@@ -964,13 +964,29 @@ async fn execute_effect(
                 return Ok(());
             };
 
-            let (parent_thread, child_thread_id) = {
+            let (parent_thread, child_thread_id, already_delivered) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let parent = ProjectionStore::get_thread_shell(conn, parent_thread_id)?;
                 let task = ProjectionStore::get_delegated_task(conn, task_id)?;
-                (parent, task.map(|t| t.child_thread_id))
+                let delivered = task.as_ref().is_some_and(|t| {
+                    matches!(
+                        t.work_state,
+                        mmq_contracts::DelegatedTaskWorkState::Completed
+                            | mmq_contracts::DelegatedTaskWorkState::Failed
+                            | mmq_contracts::DelegatedTaskWorkState::Cancelled
+                    )
+                });
+                (parent, task.map(|t| t.child_thread_id), delivered)
             };
+
+            if already_delivered {
+                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                db.transaction(|tx| -> Result<()> {
+                    ProjectionStore::mark_notification_delivered(tx, &entry.id, &IsoDateTime::now())
+                })?;
+                return Ok(());
+            }
 
             let text = delegated_completion_text(task_id);
             let mut steered = false;

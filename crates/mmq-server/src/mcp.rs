@@ -244,7 +244,7 @@ impl OrchestratorMcpService {
 
     pub async fn call_tool(&self, name: &str, args: &Value) -> Result<Value, McpToolError> {
         match name {
-            "orchestrator_capabilities" => self.capabilities_tool().await,
+            "orchestrator_capabilities" => self.capabilities_tool(args).await,
             "delegate_task" => self.delegate_task(args).await,
             "task_status" => self.task_status(args).await,
             "task_cancel" => self.task_cancel(args).await,
@@ -1405,8 +1405,70 @@ impl OrchestratorMcpService {
 // `orchestrator_capabilities` needs the async provider catalog; keep the trait object clean
 // by having `call_tool` special-case it through `capabilities_full`.
 impl OrchestratorMcpService {
-    pub async fn capabilities_tool(&self) -> Result<Value, McpToolError> {
-        let providers = self.registry.list_descriptors().await;
+    pub async fn capabilities_tool(&self, args: &Value) -> Result<Value, McpToolError> {
+        let search = optional_str(args, &["search"])?
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let max_per_provider = optional_u64(args, &["limit"])?
+            .map(|n| (n as usize).clamp(1, 200))
+            .unwrap_or(if search.is_some() { 25 } else { 12 });
+
+        let raw_providers = self.registry.list_descriptors().await;
+        let providers: Vec<Value> = raw_providers
+            .into_iter()
+            .map(|provider| {
+                let total_models = provider.models.len();
+                let provider_matches_search = search.as_ref().is_some_and(|needle| {
+                    provider.instance_id.as_str().to_ascii_lowercase().contains(needle)
+                        || provider.display_name.to_ascii_lowercase().contains(needle)
+                });
+                let mut filtered: Vec<_> = provider
+                    .models
+                    .into_iter()
+                    .filter(|m| {
+                        let Some(ref needle) = search else {
+                            return true;
+                        };
+                        if provider_matches_search {
+                            return true;
+                        }
+                        m.id.to_ascii_lowercase().contains(needle)
+                            || m.label
+                                .as_deref()
+                                .is_some_and(|l| l.to_ascii_lowercase().contains(needle))
+                            || m.description
+                                .as_deref()
+                                .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
+                    })
+                    .collect();
+
+                // Always prioritize default models first when truncating.
+                filtered.sort_by_key(|m| {
+                    if m.is_default == Some(true) {
+                        0
+                    } else if m.id == "default" || m.id == "antigravity-default" {
+                        1
+                    } else {
+                        2
+                    }
+                });
+                let truncated = filtered.len() > max_per_provider;
+                filtered.truncate(max_per_provider);
+
+                json!({
+                    "instanceId": provider.instance_id,
+                    "driver": provider.driver,
+                    "displayName": provider.display_name,
+                    "enabled": provider.enabled,
+                    "status": provider.status,
+                    "capabilities": provider.capabilities,
+                    "totalModels": total_models,
+                    "truncated": truncated,
+                    "models": filtered,
+                })
+            })
+            .collect();
+
         let max_rank = self.scope.effective_runtime_mode.rank();
         let runtime_modes: Vec<&'static str> = [
             RuntimeMode::ApprovalRequired,
@@ -1424,6 +1486,7 @@ impl OrchestratorMcpService {
             "maxRuntimeMode": runtime_mode_to_str(self.scope.effective_runtime_mode),
             "runtimeModes": runtime_modes,
             "thinkingLevels": PI_THINKING_LEVELS,
+            "note": "Short model list shown per provider. Pass `search` to filter large catalogs; any advertised catalog model works with delegate_task.",
             "providers": providers,
         }))
     }
@@ -1568,10 +1631,13 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "orchestrator_capabilities",
-            "description": "List registered providers, available models, options, and the runtime modes available to delegate_task.",
+            "description": "List registered providers, short list of models (pass `search` to find others in large catalogs), options, and runtime modes for delegate_task.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "search": { "type": "string", "description": "Optional case-insensitive substring filter for provider or model IDs/labels." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max models returned per provider (defaults to 12, or 25 with search)." }
+                },
                 "additionalProperties": false
             },
             "annotations": {
@@ -1583,7 +1649,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delegate_task",
-            "description": "Start one child agent with only `task` and no parent history. Returns a taskId for task_status and task_cancel. Runtime mode is strictly narrowed against this session and the parent thread.",
+            "description": "Start one child agent with only `task` and no parent history. Returns a taskId for task_status and task_cancel. Omit runtimeMode to inherit the parent run's mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1592,9 +1658,13 @@ pub fn tool_definitions() -> Vec<Value> {
                     "role": { "type": "string", "description": "Optional child role label." },
                     "clientRequestId": { "type": "string", "description": "Idempotency key for this parent run." },
                     "requestId": { "type": "string", "description": "Alias for clientRequestId." },
+                    "providerInstanceId": { "type": "string", "description": "Optional provider instance id (e.g. pi, codex, antigravity)." },
+                    "provider": { "type": "string", "description": "Alias for providerInstanceId." },
                     "model": { "type": "string", "description": "Model id advertised by orchestrator_capabilities." },
                     "thinking": { "type": "string", "description": "Thinking level supported by the chosen model." },
-                    "runtimeMode": { "type": "string", "enum": ["approval-required", "auto-accept-edits", "auto", "full-access"] },
+                    "reasoningEffort": { "type": "string", "description": "Reasoning effort for Codex models." },
+                    "thought_level": { "type": "string", "description": "Thought level for Antigravity models." },
+                    "runtimeMode": { "type": "string", "enum": ["approval-required", "auto-accept-edits", "auto", "full-access"], "description": "Omit to inherit the parent run's runtimeMode. Narrower modes pause for human approval; only set when the user asks for a supervised child." },
                     "interactionMode": { "type": "string", "enum": ["default", "plan"] },
                     "isolation": { "type": "string", "enum": ["shared", "worktree"] },
                     "environmentId": { "type": "string", "description": "Optional linked peer environment id or link id for cross-machine delegation." },
