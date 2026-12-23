@@ -1045,11 +1045,23 @@ pub enum PullRequestActivityKind {
     Comments,
     Reviews,
     Commits,
+    Artifacts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestArtifactMetadata {
+    pub name: String,
+    pub artifact_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestActivityEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<PullRequestArtifactMetadata>,
     pub id: String,
     pub author: String,
     pub text: String,

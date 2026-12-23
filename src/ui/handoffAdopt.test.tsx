@@ -361,6 +361,7 @@ test("PR activity loads on demand, retries the same page and clears rows when ta
     await app.waitFor("id:header-pr-link");
     await app.press("id:header-pr-link");
     await app.waitFor("id:pr-tab-comments");
+    expect(app.shows("id:pr-tab-artifacts")).toBe(false);
     expect(app.shows("id:pr-head-sha")).toBe(false);
     expect(app.shows("id:pr-new-head")).toBe(false);
     expect(app.shows("id:pr-source-repository")).toBe(false);
@@ -416,6 +417,15 @@ test("PR review fast-forward pins both commits and leaves a refused checkout ret
     platform: "linux", width: 1200, height: 800,
     network: {
       ...makeNetwork({ adoptHandler: () => ({ status: 403, body: {} }) }),
+      "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request/activity*": (req: { url: string }) => {
+        if (!req.url.includes("kind=artifacts") || !req.url.includes("headSha=" + headSha)) return { status: 400, body: {} };
+        return { status: 200, body: {
+          number: 31, kind: "artifacts", headBranch: "fork", entries: [{
+            id: "9", author: "tester", artifact: { name: "Build report", artifactType: "embedded_html", commitSha: headSha },
+            text: "<b>source</b>", truncated: false,
+          }],
+        } };
+      },
       "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request": snapshot,
       "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request?refresh=true": snapshot,
       "POST http://127.0.0.1:7320/api/threads/t-fenced/pull-request/fast-forward": (req: { body?: string | null }) => {
@@ -430,6 +440,15 @@ test("PR review fast-forward pins both commits and leaves a refused checkout ret
     await app.press("id:fixture-load-full");
     await app.waitFor("id:header-pr-link");
     await app.press("id:header-pr-link");
+    await app.waitFor("id:pr-tab-artifacts");
+    await app.press("id:pr-tab-artifacts");
+    await app.waitFor("id:pr-artifact-toggle-9");
+    expect(app.texts().includes("<b>source</b>")).toBe(false);
+    await app.press("id:pr-artifact-toggle-9");
+    await app.waitFor("id:pr-artifact-preview-9");
+    await app.press("id:pr-artifact-source-9");
+    await app.waitUntil(() => app.texts().includes("<b>source</b>"));
+    await app.press("id:pr-tab-checks");
     await app.waitFor("id:pr-fast-forward");
     expect(posts).toHaveLength(0);
     await app.press("id:pr-fast-forward");
@@ -439,6 +458,41 @@ test("PR review fast-forward pins both commits and leaves a refused checkout ret
     await app.waitFor("id:pr-fast-forward", { state: "gone" });
     expect(app.texts().includes("Worktree at PR head")).toBe(true);
     expect(posts).toHaveLength(2);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("Forgejo commit statuses expose task summaries without guessing a workflow or job", async () => {
+  const app = await open("./handoffAdopt.fixture.tsx", {
+    platform: "linux", width: 1200, height: 800,
+    network: {
+      ...makeNetwork({ adoptHandler: () => ({ status: 403, body: {} }) }),
+      "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request": () => ({
+        status: 200,
+        body: {
+          branch: "feature/test", fetchedAt: "2026-12-24T00:00:00Z",
+          pullRequest: {
+            forge: "forgejo", repo: "team/app", number: 31, title: "PR demo", state: "open",
+            url: "https://codeberg.org/team/app/pulls/31", headBranch: "feature/test",
+            baseBranch: "main", headSha: "a".repeat(40), ciStatus: "failing",
+            checks: [{ name: "test workflow", status: "failing", detailsUrl: "https://codeberg.org/team/app/actions/runs/77" }],
+            checksPassed: 0, checksFailed: 1, checksPending: 0,
+          },
+        },
+      }),
+    },
+  });
+  try {
+    await app.press("id:fixture-load-full");
+    await app.waitFor("id:header-pr-link");
+    await app.press("id:header-pr-link");
+    await app.waitUntil(() => app.texts().includes("test workflow"));
+    expect(app.texts().includes("View CI tasks")).toBe(true);
+    expect(app.texts().includes("Logs")).toBe(false);
+    expect(app.shows("id:pr-rerun-ci")).toBe(false);
+    expect(app.shows("id:pr-tab-artifacts")).toBe(false);
+    expect(app.shows("id:pr-tab-threads")).toBe(false);
   } finally {
     app.dispose();
   }

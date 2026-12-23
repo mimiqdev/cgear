@@ -755,7 +755,7 @@ export async function fetchPullRequestActivity(
 ): Promise<PullRequestActivityPage> {
   const query = encodeQuery([
     ["number", String(pr.number)], ["url", pr.url], ["headBranch", pr.headBranch],
-    ["kind", kind], ["page", String(page)],
+    ["kind", kind], ["page", String(page)], ["headSha", kind === "artifacts" ? pr.headSha : undefined],
   ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/pull-request/activity" + query), getInit(token, signal),

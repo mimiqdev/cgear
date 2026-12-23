@@ -39,7 +39,12 @@ if (cmd === "pr" && verb === "view" && target === "32") {
       break;
     }
     case "repos/test/sample/pulls/31":
-      reply({ number: 31, head: { ref: branch }, html_url: url });
+      reply({ number: 31, head: { ref: branch, sha: (require("node:fs").existsSync(".git/verify-head-changed") ? "fedcba98" : "1234abcd").repeat(5) }, html_url: url });
+      break;
+    case "repos/test/sample/pulls/31/artifacts?per_page=5&page=1&commit_oid=" + "1234abcd".repeat(5):
+      process.stdout.write("HTTP/2 200 OK\r\n\r\n");
+      reply([{number: 88, name: "Bench results", type: "embedded_html", body: "<b>benchmark</b>",
+        commit_oid: "1234abcd".repeat(5), updated_by_actor: {login: "dev"}, updated_at: "2026-12-24"}]);
       break;
     case "repos/test/sample/issues/31/comments?page=1&per_page=30":
       reply(Array.from({ length: 30 }, (_, i) => ({ id: i + 1, user: { login: "dev" }, body: "Comment " + (i + 1) })));

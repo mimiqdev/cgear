@@ -1876,9 +1876,16 @@ export type ProviderEvent =
       closedAt: IsoDateTime;
     };
 
-export type PullRequestActivityKind = "comments" | "reviews" | "commits";
+export type PullRequestActivityKind = "comments" | "reviews" | "commits" | "artifacts";
+
+export interface PullRequestArtifactMetadata {
+  name: string;
+  artifactType: string;
+  commitSha?: string;
+}
 
 export interface PullRequestActivityEntry {
+  artifact?: PullRequestArtifactMetadata;
   id: string;
   author: string;
   text: string;

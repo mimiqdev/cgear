@@ -58,6 +58,7 @@ fn comments(connection: &Value) -> Result<Vec<PullRequestActivityEntry>> {
             let body = item["body"].as_str().unwrap_or_default();
             let end = body.floor_char_boundary(8192.min(body.len()));
             Ok(PullRequestActivityEntry {
+                artifact: None,
                 id: text(&item["id"])?.to_owned(),
                 author: item["author"]["login"]
                     .as_str()

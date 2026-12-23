@@ -599,7 +599,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const rerunFailedCi = async () => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null || ciRerunBusy()) return;
+    if (envId === null || threadId === null || ciRerunBusy() || pullRequest()?.forge !== "github") return;
     const generation = prGeneration;
     const failing = firstFailingCheck();
     ciRerunBusy.set(true);
@@ -1956,19 +1956,21 @@ export function ChatHeader(props: ChatHeaderProps) {
                       <UiButton
                         size="xs"
                         variant="secondary"
-                        label={ciLogsLoading() ? "Loading…" : "View CI Logs"}
+                        label={ciLogsLoading() ? "Loading…" : pr().forge === "forgejo" ? "View CI tasks" : "View CI Logs"}
                         busy={ciLogsLoading()}
                         onPress={() => void loadCiLogs()}
                         testID="pr-view-ci-logs"
                       />
-                      <UiButton
-                        size="xs"
-                        variant="primary"
-                        label={ciRerunBusy() ? "Rerunning…" : "Rerun failed CI"}
-                        busy={ciRerunBusy()}
-                        onPress={() => void rerunFailedCi()}
-                        testID="pr-rerun-ci"
-                      />
+                      <If when={pr().forge === "github"}>
+                        <UiButton
+                          size="xs"
+                          variant="primary"
+                          label={ciRerunBusy() ? "Rerunning…" : "Rerun failed CI"}
+                          busy={ciRerunBusy()}
+                          onPress={() => void rerunFailedCi()}
+                          testID="pr-rerun-ci"
+                        />
+                      </If>
                     </View>
                   </View>
 
@@ -2018,6 +2020,11 @@ export function ChatHeader(props: ChatHeaderProps) {
                           variant={activityKind() === "threads" ? "secondary" : "ghost"}
                           onPress={() => activityKind.set("threads")} />
                       </If>
+                      <If when={pr().forge === "github" && !!pr().headSha}>
+                        <UiButton size="xs" label="Artifacts" testID="pr-tab-artifacts"
+                          variant={activityKind() === "artifacts" ? "secondary" : "ghost"}
+                          onPress={() => activityKind.set("artifacts")} />
+                      </If>
                       <Each of={activityTabs} key={(kind) => kind}>
                         {(kind) => (
                           <UiButton size="xs" label={kind()[0]!.toUpperCase() + kind().slice(1)}
@@ -2031,7 +2038,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     </If>
                     <If when={prDialogOpen() && activityKind() !== null && activityKind() !== "threads"}>
                       <PullRequestActivityList registry={props.registry} pr={pr()}
-                        waitForHead={activityKind() === "commits" && !!unseenHead()}
+                        waitForHead={(activityKind() === "commits" || activityKind() === "artifacts") && !!unseenHead()}
                         kind={activityKind() as PullRequestActivityKind} revision={activityRevision()} />
                     </If>
                   </If>
@@ -2061,7 +2068,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                             <Text class="shrink-0 text-xs font-mono text-muted-foreground">
                               {ciCheckStatusLabel(check())}
                             </Text>
-                            <If when={Boolean(check().runId) || check().status === "failing"}>
+                            <If when={pr().forge === "github" && (Boolean(check().runId) || check().status === "failing")}>
                               <UiButton
                                 size="xs"
                                 variant="ghost"

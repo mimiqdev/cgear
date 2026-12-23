@@ -891,16 +891,13 @@ fn parse_forgejo_pr_with_details(
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let run_id = item
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .map(|n| n.to_string());
+                    // A commit status ID identifies neither an Actions run nor a job.
                     checks.push(PullRequestCheck {
                         name,
                         status,
                         conclusion: Some(raw),
                         details_url,
-                        run_id,
+                        run_id: None,
                     });
                 }
             }

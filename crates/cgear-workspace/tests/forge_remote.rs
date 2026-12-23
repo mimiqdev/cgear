@@ -505,7 +505,7 @@ EOF
     ;;
   "GET $base/commits/abc12345abc12345abc12345abc12345abc12345/status")
     cat <<'EOF'
-{"statuses":[{"context":"ci/test","status":"success","target_url":"http://scm.example.test:3000/team/app/actions/runs/77","id":77}]}
+{"statuses":[{"context":"ci/test","status":"success","target_url":"http://scm.example.test:3000/team/app/actions/runs/77","id":911}]}
 EOF
     ;;
   "GET $base/pulls/12")
@@ -558,7 +558,7 @@ esac
     assert_eq!(pr.number, 12);
     assert_eq!(pr.title, "Demo Forgejo PR");
     let activity = cgear_workspace::forge::fetch_pull_request_activity(
-        &repo, 12, &pr.url, &pr.head_branch, cgear_contracts::PullRequestActivityKind::Comments, 2,
+        &repo, 12, &pr.url, &pr.head_branch, cgear_contracts::PullRequestActivityKind::Comments, 2, None,
     ).unwrap();
     assert_eq!(activity.entries[0].text, "review note");
     assert_eq!(activity.entries[0].author, "casey");
@@ -577,7 +577,8 @@ esac
     assert_eq!(pr.checks_pending, 0);
     assert_eq!(pr.checks.len(), 1);
     assert_eq!(pr.checks[0].name, "ci/test");
-    assert_eq!(pr.checks[0].run_id.as_deref(), Some("77"));
+    assert_eq!(pr.checks[0].run_id, None);
+    assert_eq!(pr.checks[0].details_url.as_deref(), Some("http://scm.example.test:3000/team/app/actions/runs/77"));
     assert_eq!(pr.updated_at.as_deref(), Some("2026-12-23T04:00:00Z"));
 
     let created = create_pull_request(

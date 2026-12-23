@@ -1782,6 +1782,7 @@ pub(crate) struct ActivityQuery {
     number: u64,
     url: String,
     head_branch: String,
+    head_sha: Option<String>,
     kind: cgear_contracts::PullRequestActivityKind,
     page: u32,
 }
@@ -1805,6 +1806,7 @@ pub(crate) async fn get_thread_pr_activity(
             &query.head_branch,
             query.kind,
             query.page,
+            query.head_sha.as_deref(),
         )
     })
     .await

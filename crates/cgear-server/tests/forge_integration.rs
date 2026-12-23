@@ -178,7 +178,10 @@ set -euo pipefail
 STATE_FILE="{}"
 if [[ "$1" == "api" && "$2" == "--hostname" && "$3" == "github.com" ]]; then
   case "$4" in
-    "repos/acme/studio/pulls/101") echo '{{"number":101,"head":{{"ref":"feat/forge-e2e"}},"html_url":"https://github.com/acme/studio/pull/101"}}' ;;
+    "repos/acme/studio/pulls/101") echo '{{"number":101,"head":{{"ref":"feat/forge-e2e","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"html_url":"https://github.com/acme/studio/pull/101"}}' ;;
+    "repos/acme/studio/pulls/101/artifacts?per_page=5&page=1&commit_oid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+      printf 'HTTP/2 200\r\nLink: <next>; rel="next"\r\n\r\n'
+      echo '[{{"number":5,"name":"Bench","updated_by_actor":{{"login":"test"}},"commit_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"generic","updated_at":"today","body":"report"}}]' ;;
     "repos/acme/studio/issues/101/comments?page=1&per_page=30") echo '[{{"id":7,"user":{{"login":"alex"}},"body":"Please check"}}]' ;;
     "repos/acme/studio/pulls/101/reviews?page=1&per_page=30") echo '[{{"id":8,"state":"APPROVED","user":{{"login":"lee"}}}}]' ;;
     "repos/acme/studio/pulls/101/commits?page=1&per_page=30") echo '[{{"sha":"abc1234","commit":{{"message":"Test","author":{{"name":"dev"}}}}}}]' ;;
@@ -340,6 +343,15 @@ exit 1
         assert_eq!(result["kind"], kind);
         assert!(result.get("nextPage").is_none());
     }
+    let artifacts = format!("{endpoint}&kind=artifacts&page=1&headSha={}", "a".repeat(40));
+    let (status, result) = http_json(addr, "GET", &artifacts, Some(&bearer), None).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["entries"][0]["artifact"]["name"], "Bench");
+    assert_eq!(result["entries"][0]["artifact"]["commitSha"], "a".repeat(40));
+    assert_eq!(result["entries"][0]["text"], "report");
+    assert_eq!(result["nextPage"], 2);
+    let stale = artifacts.replace(&"a".repeat(40), &"b".repeat(40));
+    assert_eq!(http_json(addr, "GET", &stale, Some(&bearer), None).await.0, 409);
     let path = format!("{endpoint}&kind=comments&page=1");
     for bad in [path.replace("feat%2Fforge-e2e", "other"), path.replace("github.com", "other.test")] {
         let (status, _) = http_json(addr, "GET", &bad, Some(&bearer), None).await;
