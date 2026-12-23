@@ -84,7 +84,7 @@
 
 | 模块与细项 | 主责 | 状态 | 前置能力 | 可验收结果或排除依据 |
 |---|---|---|---|---|
-| [A60 Git 基本操作](review-workspace.md#L14) | 工作区 | 有基础 | A04 | Git 状态与分支实时更新 |
+| [A60 Git 基本操作](review-workspace.md#L14) | 工作区 | [Web 部分已测](a60-batch1.md) | A04 | Git 状态与分支实时更新 |
 | [A62 分支选择](review-workspace.md#L16) | 工作区 | [本地引用已测](a62-batch1.md) | A60 | 本地远程分支筛选和分页 |
 | [A63 隔离工作树](review-workspace.md#L17) | 工作区 | 有基础 | A62 | 基准、分支与隔离目录选择 |
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | 待建 | A63 | 多仓绑定、任务目录和清理 |

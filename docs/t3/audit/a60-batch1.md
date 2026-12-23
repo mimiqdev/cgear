@@ -1,0 +1,102 @@
+# A60 批次 1：受控后台自动刷新（前端轮询回退）
+
+2026-12-23 集成补记（原提交 `34c9851`）。增加回包时的操作状态复核，避免已在途的轮询覆盖回退确认期间的状态。NSH 368 项通过，含延迟响应测试。使用 `cargo build --offline --bin cgear` 和隔离打包 Web 执行 `drive.mjs --approval`，54 项通过。外部修改 README.md 耗时 1788 ms，切分支并提交后 1284 ms 更新，关闭检查器后 1800 ms 内无新状态请求。证据目录 `2026-12-23T14-46-54-882Z-73915484-65c4-4d7a-bf6f-466fe1758c10`。单次本机测量，未覆盖远程延迟。以下保留独立批次记录。
+
+- **日期**：2026-12-23
+- **基线提交**：`834aa6de592ac9debf21fe84d5c95ed99cc54778`（`834aa6d`）
+- **上游参考提交**：`/tmp/t3code@739704f1`（`739704f19f2800bba80974f4b0fb28f8ecee43d6`）
+- **改动范围**：`src/ui/ChangesTab.tsx`、`src/ui/changesRefresh.ts`（新增独立逻辑模块）、`src/ui/changesRefresh.test.ts`、`src/ui/changesAutoRefresh.fixture.tsx`、`src/ui/changesAutoRefresh.test.tsx`、本记录
+- **未改动范围**：`crates/`、`src/contracts.ts`、`src/runtime/`、共享契约、schema、跨组接口、`docs/t3/audit/review-workspace.md`、`delivery-matrix.md`、`ROADMAP.md` 及其他任务文件
+
+## 0. 明确标记：尚无推送
+
+本批**没有实现也没有声称实现服务端推送/订阅**。C-Gear 当前既没有 `vcsSubscribeStatus` / `vcsSubscribeBranch` 契约与路由，也没有服务端 HEAD 文件监视、远端轮询或广播流。ChangesTab 只是在既有 HTTP 只读 API（`fetchVcsStatus`、`listVcsBranches`、`fetchCheckpoints`）之上增加受生命周期约束的**轮询回退**（`CHANGES_AUTO_REFRESH_INTERVAL_MS = 1500`）。因此：
+
+- 更新延迟取决于轮询间隔与请求耗时，不是上游 `VcsStatusBroadcaster.streamStatus` / `streamBranchStatus` 的推送语义。
+- 断线重连后的订阅恢复、事件序号/去重、服务端缓存与 watcher 复用均不在本批范围。
+- 代码注释与本记录均明确标注“polling fallback / no server push”，未修改任何对外契约或路线图状态。
+
+## 1. 上游与本地依据
+
+- **上游参考（`T/`）**：
+  - `apps/server/src/vcs/VcsStatusBroadcaster.ts`：`streamStatus`、`streamBranchStatus`、`refreshStatus`、`retainHeadWatcher`、`retainRemotePoller`；订阅驱动本地状态、HEAD 变更与远端轮询（`DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL` 等）。
+  - `packages/contracts/src/git.ts`：`VcsStatusSubscriptionInput`、`VcsStatusStreamEvent`、`VcsListRefsInput`。
+  - `apps/web/src/hooks/useLiveRefresh.ts`：可见性/交互感知的刷新调度；视图隐藏或空闲时不轮询，昂贵 diff 使用 `intervalMs: null` 只在显示时按最小间隔重验。
+  - `apps/web/src/components/DiffPanel.tsx`（`useLiveRefresh` 调用与 `visible` gating）：面板隐藏时保留状态但不轮询，diff 不做无人请求的定时重载。
+  - `apps/web/src/state/vcs.ts`：状态/分支重验与文档返回唤醒。
+  - `apps/web/src/lib/documentActivity.ts` / `backgroundActivityReporter.ts`：可见性与后台活动门控参考。
+- **本地审计**：
+  - `docs/t3/audit/review-workspace.md` A60 行：状态与分支仅在进入线程、手动刷新或动作后请求；缺少推送式刷新、服务端广播和头部监视/远端轮询；验收要求不点刷新时外部修改、提交、切分支后 2 秒内状态与分支自动更新。
+- **既有本地 API（未变更）**：
+  - `src/runtime/registry.ts`：`fetchVcsStatus(env, tid, signal?)`、`listVcsBranches(env, tid, signal?)`、`fetchCheckpoints(env, tid, signal?)`、`fetchVcsDiff`、`fetchCheckpointTurnDiff`、`listVcsCommits`、`rollbackCheckpoint`。
+  - `src/runtime/rpcClient.ts`：对应 `GET /api/threads/{threadId}/vcs/status`、`/vcs/branches`、`/checkpoints` 等，均支持 `AbortSignal`。
+  - 既有检查点二步确认实现与测试：`src/ui/ChangesTab.tsx`、`src/ui/checkpointRollback.fixture.tsx`、`src/ui/checkpointRollback.test.tsx`。
+
+## 2. 本批改动
+
+### `src/ui/changesRefresh.ts`（新增独立模块）
+
+- 明确定义轮询回退间隔 `CHANGES_AUTO_REFRESH_INTERVAL_MS = 1500`（满足 A60“2 秒内”验收窗口；注释明确尚无浏览器/服务端推送）。
+- `gitStatusFingerprint` / `gitBranchesFingerprint` / `checkpointsFingerprint` 与 `sameGitStatus` / `sameGitBranches` / `sameCheckpoints`：对元数据做稳定指纹，后台轮询结果未变化时不重复写入 signal，避免无意义重算和 `onChangedFileCount` 抖动。
+- `statusEntrySignature`：识别选中文件条目被移除或状态变化，用于清理失效选择。
+- `isChangesRefreshVisible`：`active` / `inactive` 视为可见，`background` 暂停轮询。
+- `canStartBackgroundChangesRefresh`：后台刷新必须同时满足可见、无进行中刷新、无变更操作/检查点确认占用。
+- `nextChangesAutoRefreshDelay`：隐藏恢复时若已超过间隔则立即重验，否则补足剩余间隔，避免频繁显隐抖动请求。
+
+### `src/ui/ChangesTab.tsx`
+
+- **受控自动刷新（仅轮询回退，无推送）**：
+  - 初始进入线程仍走手动刷新（显示 `loading`）；完成后按间隔调度受控后台刷新（`refresh("background")`）。
+  - 后台刷新只读取状态/分支/检查点摘要，不拉取大 diff、提交列表或检查点 turn diff。
+  - 请求携带 `AbortController.signal`；手动刷新、切换线程/环境、隐藏或卸载时中止过期请求。
+- **区分手动与后台**：
+  - 手动刷新（刷新按钮及动作后的刷新）继续设置 `loading`、清空错误并禁用刷新按钮；失败展示错误。
+  - 后台刷新不切换 `loading`、不禁用刷新按钮、不显示加载态；后台失败静默忽略并保持已有数据，后台成功会在数据恢复时清理错误。
+  - 手动刷新成功后对当前有效选择重载一次 diff（文件/branch_base/commit/checkpoint）；后台刷新只更新元数据，仅在选中文件条目消失或检查点引用失效时清理旧 diff，不重复加载大 diff。
+  - 移除 `handleGitPull` 与 `confirmDiscard` 中已由手动刷新覆盖的重复主动 diff 重载，避免双请求。
+- **生命周期与并发保护**：
+  - `lifecycle()` 为 `background` 时清除定时器并中止后台在飞请求，恢复可见时按 `nextChangesAutoRefreshDelay` 立即或补时重验；`inactive` 仍视为可见。
+  - 切换线程/环境：清除定时器、中止在飞请求、递增全部世代并重置刷新时间。
+  - 卸载：`cleanup` 标记 `mounted = false`、清除定时器、中止在飞请求、递增世代；迟到响应不得回填状态或重新调度。
+  - 请求乱序：每次刷新记录 `mine = ++generation` 与 `activeRefresh`，结果应用前校验 `mine === generation`、signal 未中止、`mounted`、当前 `environmentId`/`threadId` 与发起时一致；手动刷新可中止旧的后台请求。后台定时器仅在无在飞刷新时调度，避免重叠请求。
+- **保留检查点确认**：
+  - 检查点确认弹窗打开期间（`pendingRollback() !== null`）后台刷新暂停，弹窗不被刷新状态清空或关闭；取消零请求、确认后仍按既有二步确认与 `rollbackCheckpoint` 流程执行，成功后手动刷新并恢复后续轮询。
+  - 既有 `checkpointRollback` 行为与测试保持通过。
+
+### 测试（新增）
+
+- `src/ui/changesRefresh.test.ts`：6 项纯逻辑测试，覆盖轮询间隔上限、元数据指纹对对象身份与真实变化的判断、检查点指纹、选中条目签名、后台刷新可见性/在飞/操作门控、隐藏恢复延迟计算。
+- `src/ui/changesAutoRefresh.fixture.tsx` & `src/ui/changesAutoRefresh.test.tsx`：5 项 NSH UI 测试，使用隔离 fixture、假 HTTP 路由与手动时钟：
+  1. 不点刷新时外部修改/切分支自动更新状态与文件列表；`background` 隐藏期间零请求；恢复可见后立即刷新并恢复轮询。
+  2. 连续后台轮询不重载已加载 diff；后台请求挂起时刷新按钮仍可用、diff 保持；手动刷新挂起时按钮禁用，完成后只重载 diff 一次。
+  3. 较早的后台响应晚于手动刷新返回时不覆盖新状态；挂起旧请求期间切换线程不污染新线程，后续仅轮询当前线程。
+  4. 卸载后停止轮询并丢弃迟到响应；重新挂载后恢复初始加载与轮询。
+  5. 检查点回退确认弹窗在多次轮询推进后仍保留且不触发后台请求；取消零请求；确认成功后才恢复后台轮询。
+
+## 3. 验证命令与结果
+
+本批未修改 Rust crate，未运行 `cargo test`；未接触线上服务、数据库或重启脚本。全部验证在隔离测试宿主与临时假网络路由中完成：
+
+```bash
+node scripts/check-repo.mjs
+nsh check
+nsh test src/ui/changesRefresh.test.ts
+nsh test src/ui/changesAutoRefresh.test.tsx
+nsh test src/ui/checkpointRollback.test.tsx
+```
+
+结果：
+
+- `node scripts/check-repo.mjs`：**PASS**（`5 structural checks, 0 violations`）
+- `nsh check`：**PASS**（`No type errors in src`）
+- `nsh test src/ui/changesRefresh.test.ts`：**PASS**（6 passed, 0 failed）
+- `nsh test src/ui/changesAutoRefresh.test.tsx`：**PASS**（5 passed, 0 failed）
+- `nsh test src/ui/checkpointRollback.test.tsx`：**PASS**（4 passed, 0 failed）
+
+## 4. 未覆盖项与剩余依赖
+
+1. **服务端推送订阅与广播（仍缺）**：`vcsSubscribeStatus` / `vcsSubscribeBranch`、`VcsStatusStreamEvent`、服务端 HEAD watcher、远端轮询、订阅重连补漏与去重均由协调者统一排期；本批只是 1.5 秒前端轮询回退，未改共享契约/schema/服务端，也不应将本批视作 A60 推送能力完成。
+2. **快照字段与操作结果分类（仍缺）**：`GitStatusSnapshot` 的 `isRepo`、`hasPrimaryRemote`、`hasUpstream`、`aheadOfDefaultCount`、工作树统计、分支变更、PR 摘要、`refsRevision`，以及 `git_pull`/`git_push` 分类与 `git_init` 仓库种类等仍依赖共享契约与服务端改动（`review-workspace.md` A60 原列差距），本批未触碰。
+3. **后台刷新范围限制**：后台轮询只更新状态、分支列表与检查点列表；commit/branch_base/检查点 diff 内容与文件内容变化仍需手动刷新或重新选择，避免无人请求时反复拉取大 diff。A66 的按需分组加载/缓存/续读未覆盖。
+4. **真实浏览器与服务端端到端**：未跑真实 `cgear-server` + 浏览器 Web 宿主联合验证；隐藏/恢复由 NSH `lifecycle()` 与手动时钟驱动，原生桌面最小化/休眠唤醒、真实网络延迟与并发重排留待集成验证。
+5. **未运行全量套件**：仅运行上述对应检查与测试，未执行全量 `nsh test`、Web 打包或 Rust 测试；若协调者集成时需要可补跑。

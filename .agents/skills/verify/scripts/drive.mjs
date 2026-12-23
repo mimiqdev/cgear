@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../..");
-const serverBin = path.join(repoRoot, "target/release/cgear");
+const serverBin = process.env.CGEAR_VERIFY_BIN ?? path.join(repoRoot, "target/release/cgear");
 const webDir = process.env.CGEAR_VERIFY_WEB_DIR ?? path.join(repoRoot, ".nsh/out/web/c-gear");
 const doctorScript = path.join(repoRoot, ".agents/skills/verify/scripts/doctor.mjs");
 
@@ -174,7 +174,7 @@ try {
   const invite = mintInvite();
   if (process.argv.includes("--approval")) {
     const { checkApproval } = await import("./approval.mjs");
-    await checkApproval({ baseUrl, codes: [invite.code, mintInvite().code], evidenceDir, record });
+    await checkApproval({ projectDir, baseUrl, codes: [invite.code, mintInvite().code], evidenceDir, record });
     const responses = fs.readFileSync(promptLog, "utf8").split("\n").filter(line => line.startsWith("answer:"));
     record("approval-provider-once", responses.length === 1 && responses[0] === "answer:shared-check",
       "provider responses=" + responses.length);

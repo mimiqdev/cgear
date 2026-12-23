@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, lifecycle, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button, Dialog, Input, Select, Switch } from "nsh/base";
 
 import type {
@@ -19,6 +19,17 @@ import type {
 } from "../contracts";
 import { RpcHttpError, type ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
+import {
+  canStartBackgroundChangesRefresh,
+  CHANGES_AUTO_REFRESH_INTERVAL_MS,
+  isChangesRefreshVisible,
+  nextChangesAutoRefreshDelay,
+  sameCheckpoints,
+  sameGitBranches,
+  sameGitStatus,
+  type ChangesLifecycleState,
+  type ChangesRefreshMode,
+} from "./changesRefresh";
 import {
   checkpointStatusMeta,
   classifyDiffLines,
@@ -817,6 +828,15 @@ export function ChangesTab(props: ChangesTabProps) {
   let rollbackGeneration = 0;
   let rollbackInFlight = false;
 
+  let mounted = true;
+  let lifecycleState: ChangesLifecycleState = lifecycle();
+  let autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeRefresh: {
+    readonly mode: ChangesRefreshMode;
+    readonly controller: AbortController;
+  } | null = null;
+  let lastRefreshCompletedAt = 0;
+
   const rows = computed(() => vcsEntryRows(status()));
   const unstagedRows = computed(() => rows().filter((row) => !row.staged));
   const stagedRows = computed(() => rows().filter((row) => row.staged));
@@ -1375,56 +1395,148 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const refresh = async () => {
+  const refreshKeyOf = (env: string, tid: string) => `${env}\u0000${tid}`;
+
+  function clearAutoRefreshTimer() {
+    if (autoRefreshTimer !== null) {
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+  }
+
+  function backgroundRefreshMutationBusy(): boolean {
+    return (
+      gitOpBusy() !== null ||
+      commitBusy() ||
+      branchBusy() ||
+      stagingKey() !== null ||
+      discardingKey() !== null ||
+      rollingBackId() !== null ||
+      rollbackInFlight ||
+      pendingRollback() !== null
+    );
+  }
+
+  function ensureAutoRefreshScheduled(delay = CHANGES_AUTO_REFRESH_INTERVAL_MS) {
+    if (!mounted || autoRefreshTimer !== null || activeRefresh !== null) return;
+    if (!isChangesRefreshVisible(lifecycleState)) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
+    const key = refreshKeyOf(env, tid);
+    autoRefreshTimer = setTimeout(() => {
+      autoRefreshTimer = null;
+      if (!mounted || !isChangesRefreshVisible(lifecycleState)) return;
+      const currentEnv = environmentId();
+      const currentTid = threadId();
+      if (currentEnv === null || currentTid === null) return;
+      if (refreshKeyOf(currentEnv, currentTid) !== key) return;
+      void refresh("background");
+    }, Math.max(0, delay));
+  }
+
+  async function refresh(mode: ChangesRefreshMode = "manual"): Promise<boolean> {
+    if (!mounted) return false;
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return false;
+    if (
+      mode === "background" &&
+      !canStartBackgroundChangesRefresh({
+        lifecycle: lifecycleState,
+        refreshInFlight: activeRefresh !== null,
+        mutationBusy: backgroundRefreshMutationBusy(),
+      })
+    ) {
+      ensureAutoRefreshScheduled(CHANGES_AUTO_REFRESH_INTERVAL_MS);
+      return false;
+    }
+    clearAutoRefreshTimer();
+    if (activeRefresh !== null) {
+      activeRefresh.controller.abort();
+    }
     const mine = ++generation;
-    loading.set(true);
-    error.set(null);
+    const controller = new AbortController();
+    const active = { mode, controller } as const;
+    activeRefresh = active;
+    if (mode === "manual") {
+      loading.set(true);
+      error.set(null);
+    }
     let branchFetchError: string | null = null;
     const branchesPromise = Promise.resolve()
-      .then(() => props.registry.listVcsBranches(env, tid))
+      .then(() => props.registry.listVcsBranches(env, tid, controller.signal))
       .catch((fetchError) => {
+        if (controller.signal.aborted) return null;
         const msg = describeError(fetchError);
         if (!isNotAGitRepoError(msg)) branchFetchError = msg;
         return null;
       });
     try {
       const [nextStatus, nextCheckpoints, nextBranches] = await Promise.all([
-        props.registry.fetchVcsStatus(env, tid),
-        props.registry.fetchCheckpoints(env, tid),
+        props.registry.fetchVcsStatus(env, tid, controller.signal),
+        props.registry.fetchCheckpoints(env, tid, controller.signal),
         branchesPromise,
       ]);
-      if (mine !== generation) return;
-      if (isStatusNotRepo(nextStatus)) {
-        status.set(null);
-        notAGitRepo.set(true);
-        checkpoints.set(nextCheckpoints);
-        branches.set(null);
-        branchError.set(null);
-        return;
-      }
-      notAGitRepo.set(false);
-      status.set(nextStatus);
-      checkpoints.set(nextCheckpoints);
-      branches.set(nextBranches);
-      branchError.set(branchFetchError);
-      const selected = selectedKey();
       if (
-        isFileListScope(diffScope()) &&
-        selected !== null &&
-        !vcsEntryRows(nextStatus).some((row) => row.key === selected)
+        mine !== generation ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
       ) {
-        clearSelectedDiff();
+        return false;
       }
+      // A mutation or rollback confirmation may have started after this poll.
+      if (mode === "background" && backgroundRefreshMutationBusy()) return false;
+      lastRefreshCompletedAt = Date.now();
+      if (isStatusNotRepo(nextStatus)) {
+        const hadRepo = status() !== null || !notAGitRepo();
+        if (hadRepo) status.set(null);
+        if (!notAGitRepo()) notAGitRepo.set(true);
+        if (mode === "manual" || !sameCheckpoints(checkpoints(), nextCheckpoints)) {
+          checkpoints.set(nextCheckpoints);
+        }
+        if (branches() !== null) branches.set(null);
+        branchError.set(null);
+        if (mode === "manual" || error() !== null) error.set(null);
+        return true;
+      }
+      const wasNotAGitRepo = notAGitRepo();
+      if (wasNotAGitRepo) notAGitRepo.set(false);
+      const previousStatus = status();
+      if (wasNotAGitRepo || !sameGitStatus(previousStatus, nextStatus)) {
+        status.set(nextStatus);
+      }
+      const checkpointsChanged = !sameCheckpoints(checkpoints(), nextCheckpoints);
+      if (mode === "manual" || checkpointsChanged) {
+        checkpoints.set(nextCheckpoints);
+      }
+      if (mode === "manual") {
+        branches.set(nextBranches);
+        branchError.set(branchFetchError);
+      } else if (
+        nextBranches !== null &&
+        (branches() === null || !sameGitBranches(branches(), nextBranches))
+      ) {
+        branches.set(nextBranches);
+      }
+      if (error() !== null) error.set(null);
+
       if (diffScope() === "commit") {
-        void loadCommits(false);
+        if (mode === "manual") {
+          void loadCommits(true);
+        }
       } else if (diffScope() === "checkpoint") {
         const captured = nextCheckpoints.filter((entry) => entry.status === "captured");
-        const cur = selectedCheckpointRef();
-        if (cur === null || !captured.some((entry) => entry.gitRef === cur)) {
-          selectedCheckpointRef.set(captured[0]?.gitRef ?? null);
+        const currentRef = selectedCheckpointRef();
+        const nextRef =
+          currentRef !== null && captured.some((entry) => entry.gitRef === currentRef)
+            ? currentRef
+            : (captured[0]?.gitRef ?? null);
+        if (nextRef !== currentRef) {
+          selectedCheckpointRef.set(nextRef);
+          if (mode === "background") clearSelectedDiff();
         }
         if (checkpointToTurn() === 0 || checkpointToTurn() > captured.length) {
           checkpointToTurn.set(captured.length);
@@ -1432,30 +1544,64 @@ export function ChangesTab(props: ChangesTabProps) {
         if (checkpointFromTurn() > checkpointToTurn()) {
           checkpointFromTurn.set(0);
         }
-        if (captured.length > 0 && checkpointMode() !== "refs") {
+        if (mode === "manual" && captured.length > 0) {
           reloadActiveDiff();
         }
+      } else if (mode === "manual" && hasDiffSelection()) {
+        reloadActiveDiff();
       }
+
+      if (mode === "background" && isFileListScope(diffScope())) {
+        const selected = selectedKey();
+        if (
+          selected !== null &&
+          !vcsEntryRows(nextStatus).some((row) => row.key === selected)
+        ) {
+          clearSelectedDiff();
+        }
+      }
+      return true;
     } catch (fetchError) {
-      if (mine !== generation) return;
-      const msg = describeError(fetchError);
-      if (isNotAGitRepoError(msg)) {
-        status.set(null);
-        notAGitRepo.set(true);
-        branches.set(null);
-        branchError.set(null);
-        error.set(null);
-      } else {
-        error.set(msg);
+      if (
+        mine !== generation ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return false;
       }
+      if (mode === "manual") {
+        const msg = describeError(fetchError);
+        if (isNotAGitRepoError(msg)) {
+          if (status() !== null) status.set(null);
+          if (!notAGitRepo()) notAGitRepo.set(true);
+          branches.set(null);
+          branchError.set(null);
+          error.set(null);
+        } else {
+          error.set(msg);
+        }
+      }
+      return false;
     } finally {
-      if (mine === generation) loading.set(false);
+      if (mine === generation) {
+        if (activeRefresh === active) activeRefresh = null;
+        if (mode === "manual") loading.set(false);
+        if (mounted) ensureAutoRefreshScheduled(CHANGES_AUTO_REFRESH_INTERVAL_MS);
+      }
     }
-  };
+  }
 
   effect(() => {
     const env = environmentId();
     const tid = threadId();
+    clearAutoRefreshTimer();
+    if (activeRefresh !== null) {
+      activeRefresh.controller.abort();
+      activeRefresh = null;
+    }
+    lastRefreshCompletedAt = 0;
     generation += 1;
     diffGeneration += 1;
     commitsGeneration += 1;
@@ -1510,8 +1656,58 @@ export function ChangesTab(props: ChangesTabProps) {
     rollbackError.set(null);
     rollbackSuccess.set(null);
     if (env !== null && tid !== null) {
-      void refresh();
+      void refresh("manual");
     }
+  });
+
+  cleanup(() => {
+    mounted = false;
+    clearAutoRefreshTimer();
+    generation += 1;
+    diffGeneration += 1;
+    commitsGeneration += 1;
+    reviewGeneration += 1;
+    rollbackGeneration += 1;
+    if (activeRefresh !== null) {
+      activeRefresh.controller.abort();
+      activeRefresh = null;
+    }
+  });
+
+  // Polling fallback only: C-Gear has no server-pushed VCS status stream yet.
+  effect(() => {
+    const state = lifecycle();
+    const wasHidden = lifecycleState === "background";
+    lifecycleState = state;
+    if (state === "background") {
+      untracked(() => {
+        clearAutoRefreshTimer();
+        if (activeRefresh !== null && activeRefresh.mode === "background") {
+          generation += 1;
+          activeRefresh.controller.abort();
+          activeRefresh = null;
+        }
+      });
+      return;
+    }
+    if (!wasHidden) return;
+    untracked(() => {
+      if (!mounted) return;
+      const env = environmentId();
+      const tid = threadId();
+      if (env === null || tid === null) return;
+      const delay = nextChangesAutoRefreshDelay({
+        now: Date.now(),
+        lastCompletedAt: lastRefreshCompletedAt,
+        intervalMs: CHANGES_AUTO_REFRESH_INTERVAL_MS,
+      });
+      if (delay === 0 && activeRefresh === null) {
+        clearAutoRefreshTimer();
+        void refresh("background");
+      } else {
+        ensureAutoRefreshScheduled(delay);
+      }
+    });
   });
 
   effect(() => {
@@ -1566,9 +1762,6 @@ export function ChangesTab(props: ChangesTabProps) {
           message: result.summary !== "" ? result.summary : "Pulled latest changes.",
         });
         await refresh();
-        if (hasDiffSelection() && !isFileListScope(diffScope())) {
-          reloadActiveDiff();
-        }
       } else {
         gitOpFeedback.set({
           tone: result.errorKind === "no_upstream" ? "warning" : "error",
@@ -1716,15 +1909,6 @@ export function ChangesTab(props: ChangesTabProps) {
       await props.registry.discardVcsFile(env, tid, row.path);
       if (confirmDiscardKey() === row.key) confirmDiscardKey.set(null);
       await refresh();
-      const remainingSelected = selectedKey();
-      if (remainingSelected !== null && isFileListScope(diffScope())) {
-        const selectedRow = rows().find((entry) => entry.key === remainingSelected);
-        if (selectedRow !== undefined) {
-          await selectFile(selectedRow);
-        } else {
-          clearSelectedDiff();
-        }
-      }
     } catch (discardError) {
       actionError.set(describeError(discardError));
     } finally {

@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
-export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
+export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, record }) {
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || "playwright-core");
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   const pages = [];
@@ -81,6 +83,43 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
       runtimeMode: "approval-required", interactionMode: "default",
     });
     await Promise.all(pages.map(page => page.getByTestId("thread-" + threadId).click()));
+    {
+      const client = pages[0];
+      const changes = client.getByTestId("inspector-tab-changes");
+      const toggle = client.getByTestId("toggle-inspector");
+      const initiallyOpen = await changes.isVisible();
+      if (!initiallyOpen) await toggle.click();
+      await changes.click();
+      const branch = client.getByTestId("vcs-branch");
+      await branch.getByText("main", { exact: true }).waitFor();
+      let polls = 0;
+      const countStatus = req => {
+        if (req.url().endsWith("/threads/" + threadId + "/vcs/status")) polls++;
+      };
+      client.on("request", countStatus);
+      const git = (...args) => execFileSync("git", args, { cwd: projectDir, stdio: "ignore" });
+      const row = client.getByTestId("vcs-file-unstaged-README.md");
+      const editAt = Date.now();
+      fs.appendFileSync(path.join(projectDir, "README.md"), "External edit\n");
+      await row.waitFor();
+      const editMs = Date.now() - editAt;
+      git("switch", "-c", "external-change");
+      git("commit", "-am", "External commit");
+      const commitAt = Date.now();
+      await branch.getByText("external-change", { exact: true }).waitFor();
+      await row.waitFor({ state: "detached" });
+      const commitMs = Date.now() - commitAt;
+      record("changes-auto", editMs <= 2000 && commitMs <= 2000 && polls >= 2,
+        "external edit " + editMs + "ms, branch and commit " + commitMs + "ms");
+      await client.getByTestId("inspector-close").click();
+      await changes.waitFor({ state: "detached" });
+      const before = polls;
+      git("switch", "main");
+      await client.waitForTimeout(1800);
+      record("changes-pause", polls === before, "no status reads while inspector is closed");
+      client.off("request", countStatus);
+      if (initiallyOpen) await toggle.click();
+    }
     await request("rpc/dispatch", {
       ...command, type: "runSendMessage", commandId: crypto.randomUUID(), runId: crypto.randomUUID(),
       text: "verify shared approval", queueIfRunning: false,
