@@ -4,6 +4,8 @@ import type {
   AuthorizedSessionInfo,
   ChatAttachment,
   CheckpointRecord,
+  CiLogsResponse,
+  CiRerunResponse,
   CommandReceipt,
   CreateInviteResponse,
   EnvironmentDescriptor,
@@ -16,7 +18,12 @@ import type {
   GitBranchesSnapshot,
   GitCommitRequest,
   GitCommitResult,
+  GitCommitsSnapshot,
+  GitDiffScope,
   GitFilePatch,
+  GitOperationResult,
+  GitStackedActionRequest,
+  GitStackedActionResult,
   GitStatusSnapshot,
   HandoffId,
   HandoffWorkspaceSummary,
@@ -536,6 +543,29 @@ export async function fetchThreadPullRequest(
   return expectRecord<ThreadPullRequestSnapshot>(payload, "pull request snapshot");
 }
 
+export interface VcsDiffOptions {
+  scope?: GitDiffScope;
+  targetRef?: string;
+  baseRef?: string;
+  ignoreWhitespace?: boolean;
+}
+
+export interface VcsBranchesOptions {
+  includeRemotes?: boolean;
+  query?: string;
+}
+
+export interface CiLogsOptions {
+  runId?: string;
+  checkName?: string;
+  maxBytes?: number;
+}
+
+export interface CiRerunOptions {
+  runId?: string;
+  failedOnly?: boolean;
+}
+
 export async function createThreadPullRequest(
   baseUrl: string,
   token: string,
@@ -549,6 +579,40 @@ export async function createThreadPullRequest(
   return expectRecord<PullRequestInfo>(payload, "pull request");
 }
 
+export const createPullRequest = createThreadPullRequest;
+
+export async function fetchPullRequestCiLogs(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  options?: CiLogsOptions,
+  signal?: AbortSignal,
+): Promise<CiLogsResponse> {
+  const query = encodeQuery([
+    ["runId", options?.runId],
+    ["checkName", options?.checkName],
+    ["maxBytes", options?.maxBytes !== undefined ? String(options.maxBytes) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/ci-logs") + query,
+    getInit(token, signal),
+  );
+  return expectRecord<CiLogsResponse>(payload, "CI logs");
+}
+
+export async function rerunPullRequestCi(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  options?: CiRerunOptions,
+): Promise<CiRerunResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/ci-rerun"),
+    postJsonInit(token, options ?? {}),
+  );
+  return expectRecord<CiRerunResponse>(payload, "CI rerun");
+}
+
 export async function fetchVcsDiff(
   baseUrl: string,
   token: string,
@@ -556,16 +620,93 @@ export async function fetchVcsDiff(
   path: string,
   staged = false,
   signal?: AbortSignal,
+  options?: VcsDiffOptions,
 ): Promise<GitFilePatch> {
   const query = encodeQuery([
-    ["path", path],
-    ["staged", staged ? "true" : "false"],
+    ["path", path !== "" || options?.scope === undefined ? path : undefined],
+    ["staged", options?.scope === undefined ? (staged ? "true" : "false") : undefined],
+    ["scope", options?.scope],
+    ["targetRef", options?.targetRef],
+    ["baseRef", options?.baseRef],
+    [
+      "ignoreWhitespace",
+      options?.ignoreWhitespace !== undefined
+        ? options.ignoreWhitespace
+          ? "true"
+          : "false"
+        : undefined,
+    ],
   ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/vcs/diff") + query,
     getInit(token, signal),
   );
   return expectRecord<GitFilePatch>(payload, "VCS diff");
+}
+
+export async function gitInit(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+): Promise<GitOperationResult> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/init"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<GitOperationResult>(payload, "VCS init");
+}
+
+export async function gitPull(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+): Promise<GitOperationResult> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/pull"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<GitOperationResult>(payload, "VCS pull");
+}
+
+export async function gitPush(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  setUpstream = false,
+): Promise<GitOperationResult> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/push"),
+    postJsonInit(token, { setUpstream }),
+  );
+  return expectRecord<GitOperationResult>(payload, "VCS push");
+}
+
+export async function gitStackedAction(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: GitStackedActionRequest,
+): Promise<GitStackedActionResult> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/stacked-action"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<GitStackedActionResult>(payload, "VCS stacked action");
+}
+
+export async function listVcsCommits(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  limit = 30,
+  signal?: AbortSignal,
+): Promise<GitCommitsSnapshot> {
+  const query = encodeQuery([["limit", String(limit)]]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/commits") + query,
+    getInit(token, signal),
+  );
+  return expectRecord<GitCommitsSnapshot>(payload, "VCS commits");
 }
 
 export async function stageVcsFile(
@@ -612,9 +753,21 @@ export async function fetchVcsBranches(
   token: string,
   threadId: ThreadId,
   signal?: AbortSignal,
+  options?: VcsBranchesOptions,
 ): Promise<GitBranchesSnapshot> {
+  const query = encodeQuery([
+    [
+      "includeRemotes",
+      options?.includeRemotes !== undefined
+        ? options.includeRemotes
+          ? "true"
+          : "false"
+        : undefined,
+    ],
+    ["query", options?.query !== undefined && options.query !== "" ? options.query : undefined],
+  ]);
   const payload = await requestJson<unknown>(
-    threadApiUrl(baseUrl, threadId, "/vcs/branches"),
+    threadApiUrl(baseUrl, threadId, "/vcs/branches") + query,
     getInit(token, signal),
   );
   return expectRecord<GitBranchesSnapshot>(payload, "VCS branches");

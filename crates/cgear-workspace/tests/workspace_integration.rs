@@ -4,15 +4,18 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use cgear_contracts::{
-    FileWriteRequest, HandoffWorkspaceBundle, RunId, TerminalCreateRequest, ThreadId,
-    WorkspaceBackend, WorkspaceBackendError, WorkspaceBackendKind, WorkspaceMode,
+    FileWriteRequest, GitActionErrorKind, GitDiffScope, HandoffWorkspaceBundle, RunId,
+    TerminalCreateRequest, ThreadId, WorkspaceBackend, WorkspaceBackendError,
+    WorkspaceBackendKind, WorkspaceMode,
 };
 use cgear_workspace::{
     GitWorktreeBackend, LayerFsStubBackend, PtyEvent, PtyManager, apply_handoff_bundle,
-    branch_name_for_thread, capture_checkpoint, check_rollback_safety, export_handoff_bundle,
-    git_checkout_branch, git_commit, git_discard_file, git_file_diff, git_list_branches,
-    git_stage_file, git_status, git_unstage_file, list_entries, read_file, resolve_safe_path,
-    rollback_to_checkpoint, search_files, summarize_handoff_workspace, write_file,
+    branch_name_for_thread, capture_checkpoint, check_rollback_safety, classify_git_error,
+    export_handoff_bundle, git_checkout_branch, git_commit, git_diff_scoped, git_discard_file,
+    git_file_diff, git_init, git_list_branch_commits, git_list_branches,
+    git_list_branches_filtered, git_pull, git_push, git_stage_file, git_status, git_unstage_file,
+    list_entries, read_file, resolve_safe_path, rollback_to_checkpoint, search_files,
+    summarize_handoff_workspace, write_file,
 };
 
 struct TestDir {
@@ -748,4 +751,244 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
     assert!(manager.attach(&info.id).is_err());
     // Closing again is idempotent.
     manager.close_session(&info.id).expect("close again");
+}
+
+#[test]
+fn git_init_pull_push_and_error_classification() {
+    assert_eq!(
+        classify_git_error("husky - pre-commit script failed (code 1)"),
+        GitActionErrorKind::HookFailed
+    );
+    assert_eq!(
+        classify_git_error("! [rejected] main -> main (non-fast-forward)"),
+        GitActionErrorKind::RemoteRejected
+    );
+    assert_eq!(
+        classify_git_error("fatal: The current branch feat has no upstream branch."),
+        GitActionErrorKind::NoUpstream
+    );
+    assert_eq!(
+        classify_git_error("nothing staged to commit"),
+        GitActionErrorKind::NothingToCommit
+    );
+    assert_eq!(
+        classify_git_error("fatal: not a git repository (or any of the parent directories): .git"),
+        GitActionErrorKind::NotAGitRepo
+    );
+    assert_eq!(
+        classify_git_error("something unexpected happened"),
+        GitActionErrorKind::Other
+    );
+
+    let temp = TestDir::new("phase1-sync");
+    let bare = temp.join("remote.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    let repo_a = temp.join("repo_a");
+    fs::create_dir_all(&repo_a).unwrap();
+    let init_res = git_init(&repo_a).expect("git_init");
+    assert!(init_res.ok, "expected git_init ok: {init_res:?}");
+
+    git(&repo_a, &["config", "user.name", "Test User"]);
+    git(&repo_a, &["config", "user.email", "test@example.com"]);
+    git(&repo_a, &["checkout", "-q", "-B", "main"]);
+    git(
+        &repo_a,
+        &["remote", "add", "origin", &bare.to_string_lossy()],
+    );
+    write_and_commit(&repo_a, &[("README.md", "v1\n")], "initial commit");
+
+    // Push without upstream fails with NoUpstream.
+    let no_upstream = git_push(&repo_a, false).expect("push without upstream");
+    assert!(!no_upstream.ok);
+    assert_eq!(no_upstream.error_kind, Some(GitActionErrorKind::NoUpstream));
+
+    // Push with set_upstream succeeds.
+    let pushed = git_push(&repo_a, true).expect("push with upstream");
+    assert!(pushed.ok, "expected push ok: {pushed:?}");
+    assert_eq!(pushed.branch.as_deref(), Some("main"));
+
+    // Clone repo_b from bare remote, advance remote, then verify repo_a gets RemoteRejected and pulls cleanly.
+    let repo_b = temp.join("repo_b");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "-q",
+            &bare.to_string_lossy(),
+            &repo_b.to_string_lossy(),
+        ],
+    );
+    git(&repo_b, &["config", "user.name", "Test User"]);
+    git(&repo_b, &["config", "user.email", "test@example.com"]);
+    write_and_commit(&repo_b, &[("remote.txt", "from b\n")], "commit from b");
+    let push_b = git_push(&repo_b, false).expect("push from b");
+    assert!(push_b.ok, "expected push_b ok: {push_b:?}");
+
+    // repo_a makes a divergent commit.
+    write_and_commit(&repo_a, &[("local.txt", "from a\n")], "commit from a");
+    let rejected = git_push(&repo_a, false).expect("rejected push");
+    assert!(!rejected.ok);
+    assert_eq!(rejected.error_kind, Some(GitActionErrorKind::RemoteRejected));
+
+    // git_pull merges remote commit into repo_a.
+    let pulled = git_pull(&repo_a).expect("pull");
+    assert!(pulled.ok, "expected pull ok: {pulled:?}");
+    assert!(repo_a.join("remote.txt").exists());
+    assert!(repo_a.join("local.txt").exists());
+
+    // Pull on non-repo returns NotAGitRepo.
+    let non_repo = temp.join("non_repo");
+    fs::create_dir_all(&non_repo).unwrap();
+    let bad_pull = git_pull(&non_repo).expect("pull non-repo");
+    assert!(!bad_pull.ok);
+    assert_eq!(bad_pull.error_kind, Some(GitActionErrorKind::NotAGitRepo));
+}
+
+#[test]
+fn git_remote_branches_commits_and_scoped_diffs() {
+    let temp = TestDir::new("phase1-diff");
+    let bare = temp.join("remote.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    git(&repo, &["checkout", "-q", "-B", "main"]);
+    git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+
+    let root_sha = write_and_commit(&repo, &[("app.txt", "hello world\n")], "root commit");
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    git(&repo, &["remote", "set-head", "origin", "-a"]);
+
+    // On main branch: commits snapshot falls back to recent HEAD commits.
+    let main_commits = git_list_branch_commits(&repo, 10).expect("main commits");
+    assert_eq!(main_commits.branch.as_deref(), Some("main"));
+    assert_eq!(main_commits.commits.len(), 1);
+    assert_eq!(main_commits.commits[0].sha, root_sha);
+    assert_eq!(main_commits.commits[0].subject, "root commit");
+
+    // Create a feature branch, add two commits, and push a remote branch.
+    git(&repo, &["checkout", "-q", "-b", "feat/review-loop"]);
+    let feat_sha1 = write_and_commit(&repo, &[("app.txt", "hello   world\n")], "whitespace tweak");
+    let feat_sha2 = write_and_commit(&repo, &[("feat.txt", "new feature\n")], "add feature file");
+    git(&repo, &["push", "-q", "-u", "origin", "feat/review-loop"]);
+
+    // Branch listing with remotes + case-insensitive filter (skipping origin/HEAD).
+    let local_only = git_list_branches_filtered(&repo, false, None).expect("local branches");
+    assert!(local_only.branches.iter().all(|b| !b.is_remote));
+    assert!(local_only.branches.iter().any(|b| b.name == "main"));
+
+    let with_remotes = git_list_branches_filtered(&repo, true, None).expect("all branches");
+    assert!(
+        !with_remotes
+            .branches
+            .iter()
+            .any(|b| b.name.ends_with("/HEAD"))
+    );
+    let remote_feat = with_remotes
+        .branches
+        .iter()
+        .find(|b| b.name == "origin/feat/review-loop")
+        .expect("expected origin/feat/review-loop");
+    assert!(remote_feat.is_remote);
+    assert_eq!(remote_feat.remote_name.as_deref(), Some("origin"));
+    assert!(!remote_feat.current);
+
+    let filtered = git_list_branches_filtered(&repo, true, Some("REVIEW-LOOP")).expect("filtered");
+    let filtered_names: Vec<&str> = filtered.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(
+        filtered_names,
+        vec!["feat/review-loop", "origin/feat/review-loop"]
+    );
+
+    // Feature branch commits relative to base ref.
+    let feat_commits = git_list_branch_commits(&repo, 10).expect("feature commits");
+    assert_eq!(feat_commits.branch.as_deref(), Some("feat/review-loop"));
+    assert_eq!(feat_commits.commits.len(), 2);
+    assert_eq!(feat_commits.commits[0].sha, feat_sha2);
+    assert_eq!(feat_commits.commits[1].sha, feat_sha1);
+
+    // BranchBase diff vs main.
+    let branch_diff = git_diff_scoped(
+        &repo,
+        GitDiffScope::BranchBase,
+        None,
+        Some("main"),
+        None,
+        false,
+    )
+    .expect("branch base diff");
+    assert_eq!(branch_diff.scope, GitDiffScope::BranchBase);
+    assert!(branch_diff.patch.contains("feat.txt"));
+    assert!(branch_diff.patch.contains("hello   world"));
+
+    // BranchBase diff with ignore_whitespace hides whitespace-only change in app.txt.
+    let branch_diff_no_ws = git_diff_scoped(
+        &repo,
+        GitDiffScope::BranchBase,
+        None,
+        Some("main"),
+        Some("app.txt"),
+        true,
+    )
+    .expect("branch base diff ignore ws");
+    assert!(
+        branch_diff_no_ws.patch.is_empty(),
+        "expected empty diff with -w, got: {}",
+        branch_diff_no_ws.patch
+    );
+
+    // Commit diff on normal commit.
+    let commit_diff = git_diff_scoped(
+        &repo,
+        GitDiffScope::Commit,
+        Some(&feat_sha2),
+        None,
+        None,
+        false,
+    )
+    .expect("commit diff");
+    assert!(commit_diff.patch.contains("new feature"));
+
+    // Commit diff on root commit (graceful git show --format=).
+    let root_diff = git_diff_scoped(
+        &repo,
+        GitDiffScope::Commit,
+        Some(&root_sha),
+        None,
+        None,
+        false,
+    )
+    .expect("root commit diff");
+    assert!(root_diff.patch.contains("hello world"));
+
+    // Checkpoint diff against working tree and against base_ref.
+    let tid = ThreadId::new("thread_cp_diff");
+    let rid = RunId::new("run_1");
+    let (cp_ref, _) = capture_checkpoint(&repo, &tid, &rid).expect("capture checkpoint");
+    fs::write(repo.join("feat.txt"), "edited after checkpoint\n").unwrap();
+
+    let cp_working = git_diff_scoped(
+        &repo,
+        GitDiffScope::Checkpoint,
+        Some(&cp_ref),
+        None,
+        None,
+        false,
+    )
+    .expect("checkpoint vs working");
+    assert!(cp_working.patch.contains("edited after checkpoint"));
+
+    let cp_vs_main = git_diff_scoped(
+        &repo,
+        GitDiffScope::Checkpoint,
+        Some(&cp_ref),
+        Some("main"),
+        None,
+        false,
+    )
+    .expect("checkpoint vs main");
+    assert!(cp_vs_main.patch.contains("new feature"));
 }

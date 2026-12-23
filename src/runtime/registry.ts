@@ -5,6 +5,8 @@ import type {
   AuthorizedSessionInfo,
   ChatAttachment,
   CheckpointRecord,
+  CiLogsResponse,
+  CiRerunResponse,
   CommandId,
   CommandReceipt,
   CreateInviteResponse,
@@ -17,7 +19,11 @@ import type {
   GitBranchesSnapshot,
   GitCommitRequest,
   GitCommitResult,
+  GitCommitsSnapshot,
   GitFilePatch,
+  GitOperationResult,
+  GitStackedActionRequest,
+  GitStackedActionResult,
   GitStatusSnapshot,
   HandoffId,
   McpServerConfig,
@@ -70,6 +76,7 @@ import {
   fetchModels,
   fetchPeerLinks as fetchPeerLinksHttp,
   fetchProviders,
+  fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
   fetchTerminals as fetchTerminalsHttp,
@@ -77,10 +84,16 @@ import {
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
   fetchVcsStatus as fetchVcsStatusHttp,
+  gitInit as gitInitHttp,
+  gitPull as gitPullHttp,
+  gitPush as gitPushHttp,
+  gitStackedAction as gitStackedActionHttp,
+  listVcsCommits as listVcsCommitsHttp,
   pairPeerLink as pairPeerLinkHttp,
   previewThreadHandoff as previewThreadHandoffHttp,
   readRemoteFile as readRemoteFileHttp,
   refreshProviderDescriptor as refreshProviderDescriptorHttp,
+  rerunPullRequestCi as rerunPullRequestCiHttp,
   revokeAuthorizedSession as revokeAuthorizedSessionHttp,
   revokePeerLink as revokePeerLinkHttp,
   rollbackCheckpoint as rollbackCheckpointHttp,
@@ -94,6 +107,8 @@ import {
   updateServerSettings as updateServerSettingsHttp,
   uploadAttachment as uploadAttachmentHttp,
   writeRemoteFile as writeRemoteFileHttp,
+  type CiLogsOptions,
+  type CiRerunOptions,
   type CreateInviteRequest,
   type DirectTarget,
   type HandoffPreviewRequest,
@@ -107,6 +122,8 @@ import {
   type ScheduledTaskUpdateRequest,
   type StartHandoffRequest,
   type UploadAttachmentInput,
+  type VcsBranchesOptions,
+  type VcsDiffOptions,
 } from "./rpcClient";
 import {
   clearDraft as clearPersistedDraft,
@@ -778,6 +795,46 @@ export class ClientRegistry {
     return pr;
   }
 
+  async createPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: PullRequestCreateRequest,
+  ): Promise<PullRequestInfo> {
+    return this.createThreadPullRequest(environmentId, threadId, request);
+  }
+
+  async fetchPullRequestCiLogs(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    options?: CiLogsOptions,
+    signal?: AbortSignal,
+  ): Promise<CiLogsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchPullRequestCiLogsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      options,
+      signal,
+    );
+  }
+
+  async rerunPullRequestCi(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    options?: CiRerunOptions,
+  ): Promise<CiRerunResponse> {
+    const connection = this.requireConnection(environmentId);
+    const result = await rerunPullRequestCiHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      options,
+    );
+    await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    return result;
+  }
+
   async fetchVcsStatus(
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -798,6 +855,7 @@ export class ClientRegistry {
     path: string,
     staged = false,
     signal?: AbortSignal,
+    options?: VcsDiffOptions,
   ): Promise<GitFilePatch> {
     const connection = this.requireConnection(environmentId);
     return fetchVcsDiffHttp(
@@ -806,6 +864,79 @@ export class ClientRegistry {
       threadId,
       path,
       staged,
+      signal,
+      options,
+    );
+  }
+
+  async gitInit(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<GitOperationResult> {
+    const connection = this.requireConnection(environmentId);
+    return gitInitHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+    );
+  }
+
+  async gitPull(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<GitOperationResult> {
+    const connection = this.requireConnection(environmentId);
+    return gitPullHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+    );
+  }
+
+  async gitPush(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    setUpstream = false,
+  ): Promise<GitOperationResult> {
+    const connection = this.requireConnection(environmentId);
+    return gitPushHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      setUpstream,
+    );
+  }
+
+  async gitStackedAction(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: GitStackedActionRequest,
+  ): Promise<GitStackedActionResult> {
+    const connection = this.requireConnection(environmentId);
+    const result = await gitStackedActionHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+    if (result.pullRequest !== undefined) {
+      await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    }
+    return result;
+  }
+
+  async listVcsCommits(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    limit = 30,
+    signal?: AbortSignal,
+  ): Promise<GitCommitsSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return listVcsCommitsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      limit,
       signal,
     );
   }
@@ -856,6 +987,7 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     signal?: AbortSignal,
+    options?: VcsBranchesOptions,
   ): Promise<GitBranchesSnapshot> {
     const connection = this.requireConnection(environmentId);
     return fetchVcsBranchesHttp(
@@ -863,6 +995,7 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       signal,
+      options,
     );
   }
 

@@ -5,15 +5,18 @@ use std::path::PathBuf;
 use anyhow::Result;
 use async_trait::async_trait;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
-    AuthScope, CheckpointRecord, CheckpointRollbackSafety, FileContent, FileEntry,
-    FileSearchMatch, FileWriteRequest, FileWriteResult, GitBranchesSnapshot, GitCommitRequest,
-    GitCommitResult, GitFilePatch, GitStatusSnapshot, PullRequestCreateRequest, PullRequestInfo,
-    RunId, TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId,
-    ThreadPullRequestSnapshot,
+    AuthScope, CheckpointRecord, CheckpointRollbackSafety, CiLogsResponse, CiRerunResponse,
+    FileContent, FileEntry, FileSearchMatch, FileWriteRequest, FileWriteResult,
+    GitActionErrorKind, GitBranchesSnapshot, GitCommitRequest, GitCommitResult,
+    GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitStackedAction,
+    GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult, GitStatusSnapshot,
+    PullRequestCreateRequest, PullRequestInfo, RunId, TerminalCreateRequest, TerminalId,
+    TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot, VcsDiffSnapshot,
 };
 use cgear_core::{CheckpointEngine, ProjectionStore};
 use cgear_workspace::{checkpoint, filesystem, forge, vcs};
@@ -145,10 +148,83 @@ fn map_workspace_err(code: &'static str, err: anyhow::Error) -> ApiError {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiffQuery {
-    pub path: String,
     #[serde(default)]
-    pub staged: bool,
+    pub path: Option<String>,
+    #[serde(default)]
+    pub staged: Option<bool>,
+    #[serde(default)]
+    pub scope: Option<GitDiffScope>,
+    #[serde(default)]
+    pub target_ref: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub ignore_whitespace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchesQuery {
+    #[serde(default)]
+    pub include_remotes: bool,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+fn default_commits_limit() -> usize {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitsQuery {
+    #[serde(default = "default_commits_limit")]
+    pub limit: usize,
+}
+
+impl Default for CommitsQuery {
+    fn default() -> Self {
+        Self {
+            limit: default_commits_limit(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsPushBody {
+    #[serde(default)]
+    pub set_upstream: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CiLogsQuery {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub check_name: Option<String>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CiRerunBody {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub failed_only: Option<bool>,
+}
+
+fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(
+    bytes: &Bytes,
+) -> Result<T, ApiError> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes).map_err(|err| ApiError::bad_request(err.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,16 +280,346 @@ pub(crate) async fn get_vcs_diff(
     headers: HeaderMap,
     Path(thread_id): Path<String>,
     Query(query): Query<DiffQuery>,
-) -> ApiResult<GitFilePatch> {
+) -> ApiResult<VcsDiffSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let scope = if let Some(explicit) = query.scope {
+        explicit
+    } else if query.staged == Some(true) {
+        GitDiffScope::Staged
+    } else if query.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        GitDiffScope::Unstaged
+    } else {
+        GitDiffScope::Working
+    };
     let path = query.path;
-    let staged = query.staged;
-    let patch = tokio::task::spawn_blocking(move || vcs::git_file_diff(root, &path, staged))
+    let target_ref = query.target_ref;
+    let base_ref = query.base_ref;
+    let ignore_whitespace = query.ignore_whitespace.unwrap_or(false);
+    let snapshot = tokio::task::spawn_blocking(move || {
+        vcs::git_diff_scoped(
+            root,
+            scope,
+            target_ref.as_deref(),
+            base_ref.as_deref(),
+            path.as_deref(),
+            ignore_whitespace,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("vcs_error", err))?;
+    Ok(Json(snapshot))
+}
+
+pub(crate) async fn post_vcs_init(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<GitOperationResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let result = tokio::task::spawn_blocking(move || vcs::git_init(root))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("vcs_error", err))?;
-    Ok(Json(patch))
+    Ok(Json(result))
+}
+
+pub(crate) async fn post_vcs_pull(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<GitOperationResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let result = tokio::task::spawn_blocking(move || vcs::git_pull(root))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("vcs_error", err))?;
+    Ok(Json(result))
+}
+
+pub(crate) async fn post_vcs_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<GitOperationResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let parsed: VcsPushBody = parse_optional_json(&body)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let result = tokio::task::spawn_blocking(move || vcs::git_push(root, parsed.set_upstream))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("vcs_error", err))?;
+    Ok(Json(result))
+}
+
+pub(crate) async fn get_vcs_commits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<CommitsQuery>,
+) -> ApiResult<GitCommitsSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let limit = query.limit;
+    let snapshot = tokio::task::spawn_blocking(move || vcs::git_list_branch_commits(root, limit))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("vcs_error", err))?;
+    Ok(Json(snapshot))
+}
+
+pub(crate) async fn post_vcs_stacked_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<GitStackedActionRequest>, JsonRejection>,
+) -> ApiResult<GitStackedActionResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let root_for_invalidate = root.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut steps = Vec::new();
+        let branch = forge::current_branch(&root);
+
+        if req.stage_all {
+            match vcs::git_stage_all(&root) {
+                Ok(()) => steps.push(GitStackedStepResult {
+                    step: "stage".to_owned(),
+                    ok: true,
+                    summary: "Staged all changes.".to_owned(),
+                    stderr: None,
+                    error_kind: None,
+                }),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let kind = vcs::classify_git_error(&msg);
+                    steps.push(GitStackedStepResult {
+                        step: "stage".to_owned(),
+                        ok: false,
+                        summary: "Failed to stage changes.".to_owned(),
+                        stderr: Some(msg.clone()),
+                        error_kind: Some(kind),
+                    });
+                    return GitStackedActionResult {
+                        ok: false,
+                        steps,
+                        commit: None,
+                        branch,
+                        pull_request: None,
+                        error_kind: Some(kind),
+                        error: Some(msg),
+                    };
+                }
+            }
+        }
+
+        let commit_sha = match vcs::git_commit(&root, &req.message) {
+            Ok(commit) => {
+                steps.push(GitStackedStepResult {
+                    step: "commit".to_owned(),
+                    ok: true,
+                    summary: format!("Committed {}", commit.summary),
+                    stderr: None,
+                    error_kind: None,
+                });
+                commit.commit_sha
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let kind = vcs::classify_git_error(&msg);
+                steps.push(GitStackedStepResult {
+                    step: "commit".to_owned(),
+                    ok: false,
+                    summary: "Commit failed.".to_owned(),
+                    stderr: Some(msg.clone()),
+                    error_kind: Some(kind),
+                });
+                return GitStackedActionResult {
+                    ok: false,
+                    steps,
+                    commit: None,
+                    branch,
+                    pull_request: None,
+                    error_kind: Some(kind),
+                    error: Some(msg),
+                };
+            }
+        };
+
+        if req.action == GitStackedAction::Commit {
+            return GitStackedActionResult {
+                ok: true,
+                steps,
+                commit: Some(commit_sha),
+                branch,
+                pull_request: None,
+                error_kind: None,
+                error: None,
+            };
+        }
+
+        let mut push_res = match vcs::git_push(&root, false) {
+            Ok(res) => res,
+            Err(err) => {
+                let msg = err.to_string();
+                let kind = vcs::classify_git_error(&msg);
+                steps.push(GitStackedStepResult {
+                    step: "push".to_owned(),
+                    ok: false,
+                    summary: "Push failed.".to_owned(),
+                    stderr: Some(msg.clone()),
+                    error_kind: Some(kind),
+                });
+                return GitStackedActionResult {
+                    ok: false,
+                    steps,
+                    commit: Some(commit_sha),
+                    branch,
+                    pull_request: None,
+                    error_kind: Some(kind),
+                    error: Some(msg),
+                };
+            }
+        };
+        if !push_res.ok && push_res.error_kind == Some(GitActionErrorKind::NoUpstream) {
+            match vcs::git_push(&root, true) {
+                Ok(retry) => push_res = retry,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let kind = vcs::classify_git_error(&msg);
+                    steps.push(GitStackedStepResult {
+                        step: "push".to_owned(),
+                        ok: false,
+                        summary: "Push with upstream failed.".to_owned(),
+                        stderr: Some(msg.clone()),
+                        error_kind: Some(kind),
+                    });
+                    return GitStackedActionResult {
+                        ok: false,
+                        steps,
+                        commit: Some(commit_sha),
+                        branch,
+                        pull_request: None,
+                        error_kind: Some(kind),
+                        error: Some(msg),
+                    };
+                }
+            }
+        }
+        steps.push(GitStackedStepResult {
+            step: "push".to_owned(),
+            ok: push_res.ok,
+            summary: push_res.summary.clone(),
+            stderr: if push_res.stderr.is_empty() {
+                None
+            } else {
+                Some(push_res.stderr.clone())
+            },
+            error_kind: push_res.error_kind,
+        });
+        if !push_res.ok {
+            let err_msg = if !push_res.stderr.is_empty() {
+                push_res.stderr
+            } else {
+                push_res.summary
+            };
+            return GitStackedActionResult {
+                ok: false,
+                steps,
+                commit: Some(commit_sha),
+                branch: push_res.branch.or(branch),
+                pull_request: None,
+                error_kind: push_res.error_kind,
+                error: Some(err_msg),
+            };
+        }
+
+        let current_branch = push_res.branch.or(branch);
+        if req.action == GitStackedAction::CommitPush {
+            return GitStackedActionResult {
+                ok: true,
+                steps,
+                commit: Some(commit_sha),
+                branch: current_branch,
+                pull_request: None,
+                error_kind: None,
+                error: None,
+            };
+        }
+
+        let pr_title = req
+            .pr_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                req.message
+                    .lines()
+                    .next()
+                    .unwrap_or("Pull request")
+                    .trim()
+                    .to_owned()
+            });
+        let pr_req = PullRequestCreateRequest {
+            title: pr_title,
+            body: req.pr_body,
+            base: req.pr_base,
+            head: current_branch.clone(),
+            draft: req.draft.unwrap_or(false),
+        };
+        match forge::create_pull_request(&root, &pr_req) {
+            Ok(pr) => {
+                steps.push(GitStackedStepResult {
+                    step: "pull_request".to_owned(),
+                    ok: true,
+                    summary: format!("Created PR #{}: {}", pr.number, pr.title),
+                    stderr: None,
+                    error_kind: None,
+                });
+                GitStackedActionResult {
+                    ok: true,
+                    steps,
+                    commit: Some(commit_sha),
+                    branch: current_branch,
+                    pull_request: Some(pr),
+                    error_kind: None,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                steps.push(GitStackedStepResult {
+                    step: "pull_request".to_owned(),
+                    ok: false,
+                    summary: "Failed to create pull request.".to_owned(),
+                    stderr: Some(msg.clone()),
+                    error_kind: Some(GitActionErrorKind::Other),
+                });
+                GitStackedActionResult {
+                    ok: false,
+                    steps,
+                    commit: Some(commit_sha),
+                    branch: current_branch,
+                    pull_request: None,
+                    error_kind: Some(GitActionErrorKind::Other),
+                    error: Some(msg),
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    if result.pull_request.is_some() {
+        state.pr_watcher.invalidate_workspace(&root_for_invalidate);
+    }
+    Ok(Json(result))
 }
 
 pub(crate) async fn post_vcs_stage(
@@ -296,12 +702,15 @@ pub(crate) async fn get_vcs_branches(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(thread_id): Path<String>,
+    Query(query): Query<BranchesQuery>,
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let include_remotes = query.include_remotes;
+    let filter_query = query.query;
     let snapshot = tokio::task::spawn_blocking(move || {
         let root = PathBuf::from(root);
-        vcs::git_list_branches(&root)
+        vcs::git_list_branches_filtered(&root, include_remotes, filter_query.as_deref())
     })
     .await
     .map_err(|err| ApiError::internal(err.to_string()))?
@@ -540,4 +949,78 @@ pub(crate) async fn post_thread_pull_request(
         .map_err(|err| map_workspace_err("forge_error", err))?;
     state.pr_watcher.invalidate_workspace(&root);
     Ok(Json(pr))
+}
+
+pub(crate) async fn get_thread_pr_ci_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<CiLogsQuery>,
+) -> ApiResult<CiLogsResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(forge::DEFAULT_MAX_CI_LOG_BYTES);
+    let res = tokio::task::spawn_blocking(move || {
+        forge::fetch_ci_logs(
+            root,
+            query.run_id.as_deref(),
+            query.check_name.as_deref(),
+            max_bytes,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("forge_error", err))?;
+
+    let mut label_parts = Vec::new();
+    if let Some(check) = res.check_name.as_deref().filter(|s| !s.is_empty()) {
+        label_parts.push(check.to_owned());
+    }
+    if let Some(run_id) = res.run_id.as_deref().filter(|s| !s.is_empty()) {
+        label_parts.push(format!("run {run_id}"));
+    }
+    let summary = if label_parts.is_empty() {
+        if res.truncated {
+            "Fetched CI logs (truncated).".to_owned()
+        } else {
+            "Fetched CI logs.".to_owned()
+        }
+    } else if res.truncated {
+        format!("Fetched CI logs for {} (truncated).", label_parts.join(" · "))
+    } else {
+        format!("Fetched CI logs for {}.", label_parts.join(" · "))
+    };
+    Ok(Json(CiLogsResponse {
+        ok: true,
+        output: res.logs,
+        summary,
+    }))
+}
+
+pub(crate) async fn post_thread_pr_ci_rerun(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<CiRerunResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let parsed: CiRerunBody = parse_optional_json(&body)?;
+    let tid = ThreadId::new(thread_id);
+    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let root_for_call = root.clone();
+    let failed_only = parsed.failed_only.unwrap_or(true);
+    let res = tokio::task::spawn_blocking(move || {
+        forge::rerun_ci(root_for_call, parsed.run_id.as_deref(), failed_only)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("forge_error", err))?;
+    state.pr_watcher.invalidate_workspace(&root);
+    Ok(Json(CiRerunResponse {
+        ok: res.triggered,
+        summary: res.message,
+    }))
 }

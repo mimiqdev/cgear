@@ -2035,3 +2035,230 @@ test("background thread activity marks unread and selection clears it", async ()
     globalThis.fetch = originalFetch;
   }
 });
+
+test("phase 1 git, diff, commits, stacked action, and PR CI runtime helpers", async () => {
+  await Storage.clear();
+  const requests: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    const body =
+      typeof init?.body === "string" && init.body !== "" ? JSON.parse(init.body) : undefined;
+    requests.push({ url, method, auth: headers.get("authorization"), body });
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        environment: envDescriptor,
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/vcs/init") || url.endsWith("/vcs/pull") || url.endsWith("/vcs/push")) {
+      return json({
+        ok: true,
+        summary: "ok",
+        stdout: "",
+        stderr: "",
+        branch: "feat/demo",
+      });
+    }
+    if (url.endsWith("/vcs/stacked-action")) {
+      return json({
+        ok: true,
+        steps: [{ step: "commit", ok: true, summary: "Committed" }],
+        commit: "abc123",
+        branch: "feat/demo",
+      });
+    }
+    if (url.includes("/vcs/commits")) {
+      return json({
+        branch: "feat/demo",
+        baseRef: "main",
+        commits: [
+          {
+            sha: "abc123",
+            shortSha: "abc123",
+            subject: "feat: demo",
+            author: "Dev",
+            committedAt: "2026-12-23T00:00:00Z",
+          },
+        ],
+      });
+    }
+    if (url.includes("/vcs/diff")) {
+      return json({
+        scope: "branch_base",
+        staged: false,
+        ignoreWhitespace: true,
+        patch: "diff --git a/a.ts b/a.ts\n",
+        truncated: false,
+        binary: false,
+      });
+    }
+    if (url.includes("/vcs/branches")) {
+      return json({
+        current: "feat/demo",
+        branches: [
+          { name: "feat/demo", current: true, isRemote: false },
+          {
+            name: "origin/feat/demo",
+            current: false,
+            isRemote: true,
+            remoteName: "origin",
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/pull-request/ci-logs") || url.includes("/pull-request/ci-logs?")) {
+      return json({ ok: true, output: "build failed", summary: "ci · run 42" });
+    }
+    if (url.endsWith("/pull-request/ci-rerun")) {
+      return json({ ok: true, summary: "Triggered rerun for run 42." });
+    }
+    if (url.endsWith("/pull-request")) {
+      return json({
+        forge: "github",
+        repo: "acme/demo",
+        number: 9,
+        title: "Demo PR",
+        url: "https://github.com/acme/demo/pull/9",
+        state: "open",
+        headBranch: "feat/demo",
+        baseBranch: "main",
+        reviewState: "none",
+        ciStatus: "pending",
+        checks: [],
+        checksPassed: 0,
+        checksFailed: 0,
+        checksPending: 0,
+      });
+    }
+    if (url.includes("/pull-request?refresh=true")) {
+      return json({
+        branch: "feat/demo",
+        forge: "github",
+        repo: "acme/demo",
+        fetchedAt: "2026-12-23T00:00:00Z",
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+    const lastRequest = () => requests[requests.length - 1];
+
+    const initRes = await registry.gitInit("env-1", "t1");
+    expect(initRes.ok).toBe(true);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/init");
+    expect(lastRequest()?.method).toBe("POST");
+
+    const pullRes = await registry.gitPull("env-1", "t1");
+    expect(pullRes.ok).toBe(true);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/pull");
+
+    const pushRes = await registry.gitPush("env-1", "t1", true);
+    expect(pushRes.ok).toBe(true);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/push");
+    expect(lastRequest()?.body).toEqual({ setUpstream: true });
+
+    const stacked = await registry.gitStackedAction("env-1", "t1", {
+      action: "commit_push_pr",
+      message: "feat: ship it",
+      stageAll: true,
+      prTitle: "Ship it",
+    });
+    expect(stacked.ok).toBe(true);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/stacked-action");
+    expect(lastRequest()?.body).toEqual({
+      action: "commit_push_pr",
+      message: "feat: ship it",
+      stageAll: true,
+      prTitle: "Ship it",
+    });
+
+    const commits = await registry.listVcsCommits("env-1", "t1", 15);
+    expect(commits.commits.length).toBe(1);
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/vcs/commits?limit=15");
+
+    await registry.fetchVcsDiff("env-1", "t1", "", false, undefined, {
+      scope: "branch_base",
+      baseRef: "main",
+      ignoreWhitespace: true,
+    });
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/vcs/diff?scope=branch_base&baseRef=main&ignoreWhitespace=true",
+    );
+
+    const branches = await registry.listVcsBranches("env-1", "t1", undefined, {
+      includeRemotes: true,
+      query: "demo",
+    });
+    expect(branches.branches[1]?.isRemote).toBe(true);
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/vcs/branches?includeRemotes=true&query=demo",
+    );
+
+    const pr = await registry.createPullRequest("env-1", "t1", {
+      title: "Demo PR",
+      body: "Summary",
+      base: "main",
+    });
+    expect(pr.number).toBe(9);
+    expect(
+      requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.url === "http://127.0.0.1:8080/api/threads/t1/pull-request",
+      ),
+    ).toBe(true);
+
+    const logs = await registry.fetchPullRequestCiLogs("env-1", "t1", { runId: "42" });
+    expect(logs.ok).toBe(true);
+    expect(logs.output).toBe("build failed");
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/pull-request/ci-logs?runId=42",
+    );
+
+    const rerun = await registry.rerunPullRequestCi("env-1", "t1", {
+      runId: "42",
+      failedOnly: true,
+    });
+    expect(rerun.ok).toBe(true);
+    expect(
+      requests.some(
+        (r) =>
+          r.method === "POST" &&
+          r.url === "http://127.0.0.1:8080/api/threads/t1/pull-request/ci-rerun",
+      ),
+    ).toBe(true);
+
+    await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

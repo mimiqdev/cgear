@@ -8,10 +8,11 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cgear_contracts::{
-    GitBranchInfo, GitBranchesSnapshot, GitChangeEntry, GitChangeStatus, GitCommitResult,
-    GitFilePatch, GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle,
-    HandoffWorkspaceSummary, ThreadId, WorkspaceBackendError, WorkspaceBackendKind,
-    WorkspaceBinding, WorkspaceMode,
+    GitActionErrorKind, GitBranchInfo, GitBranchesSnapshot, GitChangeEntry, GitChangeStatus,
+    GitCommitResult, GitCommitSummary, GitCommitsSnapshot, GitDiffScope, GitFilePatch,
+    GitOperationResult, GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle,
+    HandoffWorkspaceSummary, ThreadId, VcsDiffSnapshot, WorkspaceBackendError,
+    WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
 };
 
 use crate::filesystem::{
@@ -394,6 +395,12 @@ pub fn git_file_diff(
     untracked_preview(root, &normalized)
 }
 
+/// Stage all working-tree changes (`git add -A`).
+pub fn git_stage_all(root_path: impl AsRef<Path>) -> Result<()> {
+    let root = root_path.as_ref();
+    run_git_stdout(root, &["add", "-A"]).map(|_| ())
+}
+
 /// Stage one workspace-relative file.
 pub fn git_stage_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<()> {
     let normalized = normalized_slash_path(rel_path)?;
@@ -552,11 +559,23 @@ pub fn git_discard_file(
 
 /// List local Git branches with current/upstream/head information.
 pub fn git_list_branches(root: &Path) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
-    let args = [
+    git_list_branches_filtered(root, false, None)
+}
+
+/// List local (and optionally remote) Git branches, filtered by a case-insensitive substring.
+pub fn git_list_branches_filtered(
+    root: &Path,
+    include_remotes: bool,
+    query: Option<&str>,
+) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
+    let mut args = vec![
         "for-each-ref",
-        "--format=%(HEAD)%09%(refname:short)%09%(upstream:short)%09%(objectname:short)",
+        "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(upstream:short)%09%(objectname:short)",
         "refs/heads",
     ];
+    if include_remotes {
+        args.push("refs/remotes");
+    }
     let output = run_git_output(root, &args)
         .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
     if !output.status.success() {
@@ -565,6 +584,10 @@ pub fn git_list_branches(root: &Path) -> Result<GitBranchesSnapshot, WorkspaceBa
         ));
     }
 
+    let needle = query
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
     let mut current = current_branch(root);
     let mut branches = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -572,24 +595,39 @@ pub fn git_list_branches(root: &Path) -> Result<GitBranchesSnapshot, WorkspaceBa
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 2 {
+        if fields.len() < 3 {
             continue;
         }
-        let is_current = fields[0].trim() == "*";
-        let name = fields[1].trim().to_owned();
+        let full_ref = fields[1].trim();
+        let name = fields[2].trim().to_owned();
         if name.is_empty() {
             continue;
         }
+        let is_remote = full_ref.starts_with("refs/remotes/");
+        if is_remote && (name == "HEAD" || name.ends_with("/HEAD") || full_ref.ends_with("/HEAD")) {
+            continue;
+        }
+        let is_current = !is_remote && fields[0].trim() == "*";
         if is_current && current.is_none() {
             current = Some(name.clone());
         }
+        if let Some(ref q) = needle {
+            if !name.to_ascii_lowercase().contains(q) {
+                continue;
+            }
+        }
+        let remote_name = if is_remote {
+            name.split_once('/').map(|(remote, _)| remote.to_owned())
+        } else {
+            None
+        };
         let upstream = fields
-            .get(2)
+            .get(3)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
         let head_sha = fields
-            .get(3)
+            .get(4)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
@@ -598,10 +636,574 @@ pub fn git_list_branches(root: &Path) -> Result<GitBranchesSnapshot, WorkspaceBa
             current: is_current,
             upstream,
             head_sha,
+            is_remote,
+            remote_name,
         });
     }
 
     Ok(GitBranchesSnapshot { current, branches })
+}
+
+/// Classify a Git stderr message into a structured [`GitActionErrorKind`].
+pub fn classify_git_error(stderr: &str) -> GitActionErrorKind {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("not a git repository") {
+        GitActionErrorKind::NotAGitRepo
+    } else if lower.contains("pre-commit")
+        || lower.contains("pre-push")
+        || lower.contains("commit-msg")
+        || lower.contains("hook declined")
+        || lower.contains("hook failed")
+        || lower.contains("husky -")
+        || lower.contains("running hook")
+    {
+        GitActionErrorKind::HookFailed
+    } else if lower.contains("nothing to commit")
+        || lower.contains("nothing staged to commit")
+        || lower.contains("no changes added to commit")
+    {
+        GitActionErrorKind::NothingToCommit
+    } else if lower.contains("no upstream branch")
+        || lower.contains("has no upstream branch")
+        || lower.contains("no tracking information")
+        || lower.contains("does not have any upstream")
+        || lower.contains("no configured push destination")
+    {
+        GitActionErrorKind::NoUpstream
+    } else if lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("failed to push some refs")
+        || lower.contains("remote rejected")
+        || lower.contains("[rejected]")
+        || lower.contains("protected branch")
+        || lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("could not read from remote")
+        || lower.contains("repository not found")
+    {
+        GitActionErrorKind::RemoteRejected
+    } else {
+        GitActionErrorKind::Other
+    }
+}
+
+fn is_git_worktree(root: &Path) -> bool {
+    let Ok(output) = run_git_output(root, &["rev-parse", "--is-inside-work-tree"]) else {
+        return false;
+    };
+    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+}
+
+fn primary_remote(root: &Path) -> Option<String> {
+    if git_succeeds(root, &["remote", "get-url", "origin"]) {
+        return Some("origin".to_owned());
+    }
+    let output = run_git_output(root, &["remote"]).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+fn validate_git_ref_arg(reference: &str, label: &str) -> Result<String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        bail!("invalid {label}: {reference}");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Initialize a Git repository inside `root_path`.
+pub fn git_init(root_path: impl AsRef<Path>) -> Result<GitOperationResult> {
+    let root = root_path.as_ref();
+    let output = run_git_output(root, &["init"])?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = stderr_trim(&output.stderr);
+    let ok = output.status.success();
+    let branch = if ok { current_branch(root) } else { None };
+    let commit = if ok { current_head(root) } else { None };
+    let error_kind = if ok {
+        None
+    } else {
+        Some(classify_git_error(&stderr))
+    };
+    let summary = if ok {
+        if !stdout.is_empty() {
+            stdout.lines().next().unwrap_or("Initialized Git repository.").to_owned()
+        } else {
+            "Initialized Git repository.".to_owned()
+        }
+    } else if !stderr.is_empty() {
+        stderr.lines().next().unwrap_or("git init failed").to_owned()
+    } else {
+        "git init failed".to_owned()
+    };
+    Ok(GitOperationResult {
+        ok,
+        summary,
+        stdout,
+        stderr,
+        error_kind,
+        branch,
+        commit,
+    })
+}
+
+fn git_error_summary(stderr: &str, fallback: &str) -> String {
+    if let Some(line) = stderr.lines().find(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower.starts_with("fatal:") || lower.starts_with("error:") || lower.starts_with("! [")
+    }) {
+        return line.trim().to_owned();
+    }
+    stderr
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_owned())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Pull changes from the configured upstream branch.
+pub fn git_pull(root_path: impl AsRef<Path>) -> Result<GitOperationResult> {
+    let root = root_path.as_ref();
+    if !is_git_worktree(root) {
+        return Ok(GitOperationResult {
+            ok: false,
+            summary: format!("{} is not a git repository", root.display()),
+            stdout: String::new(),
+            stderr: format!("fatal: not a git repository: {}", root.display()),
+            error_kind: Some(GitActionErrorKind::NotAGitRepo),
+            branch: None,
+            commit: None,
+        });
+    }
+    let output = run_git_output(root, &["pull", "--no-rebase", "--no-edit"])?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = stderr_trim(&output.stderr);
+    let ok = output.status.success();
+    let branch = current_branch(root);
+    let commit = current_head(root);
+    let error_kind = if ok {
+        None
+    } else {
+        Some(classify_git_error(&stderr))
+    };
+    let summary = if ok {
+        if !stdout.is_empty() {
+            stdout.lines().next().unwrap_or("Pull completed.").to_owned()
+        } else {
+            "Already up to date.".to_owned()
+        }
+    } else {
+        git_error_summary(&stderr, "git pull failed")
+    };
+    Ok(GitOperationResult {
+        ok,
+        summary,
+        stdout,
+        stderr,
+        error_kind,
+        branch,
+        commit,
+    })
+}
+
+/// Push the current branch to its upstream (optionally setting upstream first).
+pub fn git_push(root_path: impl AsRef<Path>, set_upstream: bool) -> Result<GitOperationResult> {
+    let root = root_path.as_ref();
+    if !is_git_worktree(root) {
+        return Ok(GitOperationResult {
+            ok: false,
+            summary: format!("{} is not a git repository", root.display()),
+            stdout: String::new(),
+            stderr: format!("fatal: not a git repository: {}", root.display()),
+            error_kind: Some(GitActionErrorKind::NotAGitRepo),
+            branch: None,
+            commit: None,
+        });
+    }
+    let branch = current_branch(root);
+    let commit = current_head(root);
+    let owned_args: Vec<String> = if set_upstream {
+        let Some(ref branch_name) = branch else {
+            return Ok(GitOperationResult {
+                ok: false,
+                summary: "Cannot set upstream on a detached HEAD.".to_owned(),
+                stdout: String::new(),
+                stderr: "HEAD is detached; checkout a branch before pushing.".to_owned(),
+                error_kind: Some(GitActionErrorKind::NoUpstream),
+                branch: None,
+                commit,
+            });
+        };
+        let Some(remote) = primary_remote(root) else {
+            return Ok(GitOperationResult {
+                ok: false,
+                summary: "No configured git remote to push to.".to_owned(),
+                stdout: String::new(),
+                stderr: "No configured push destination.".to_owned(),
+                error_kind: Some(GitActionErrorKind::NoUpstream),
+                branch,
+                commit,
+            });
+        };
+        vec!["push".to_owned(), "--set-upstream".to_owned(), remote, branch_name.clone()]
+    } else {
+        vec!["push".to_owned()]
+    };
+    let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let output = run_git_output(root, &args)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = stderr_trim(&output.stderr);
+    let ok = output.status.success();
+    let error_kind = if ok {
+        None
+    } else {
+        Some(classify_git_error(&stderr))
+    };
+    let summary = if ok {
+        if set_upstream {
+            format!(
+                "Pushed and set upstream for {}.",
+                branch.as_deref().unwrap_or("branch")
+            )
+        } else if !stderr.is_empty() {
+            stderr
+                .lines()
+                .last()
+                .unwrap_or("Push completed.")
+                .to_owned()
+        } else if !stdout.is_empty() {
+            stdout.lines().last().unwrap_or("Push completed.").to_owned()
+        } else {
+            "Push completed.".to_owned()
+        }
+    } else {
+        git_error_summary(&stderr, "git push failed")
+    };
+    Ok(GitOperationResult {
+        ok,
+        summary,
+        stdout,
+        stderr,
+        error_kind,
+        branch,
+        commit,
+    })
+}
+
+fn detect_default_base_ref(root: &Path) -> Option<String> {
+    if let Ok(output) = run_git_output(root, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        && output.status.success()
+    {
+        let full = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if let Some(short) = full.strip_prefix("refs/remotes/") {
+            let spec = format!("{short}^{{commit}}");
+            if git_succeeds(root, &["rev-parse", "--verify", "--quiet", &spec]) {
+                return Some(short.to_owned());
+            }
+        }
+    }
+    for candidate in ["origin/main", "origin/master", "main", "master"] {
+        let spec = format!("{candidate}^{{commit}}");
+        if git_succeeds(root, &["rev-parse", "--verify", "--quiet", &spec]) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+/// List commits on the current branch relative to its detected base ref, falling back to recent
+/// HEAD commits when on (or not ahead of) the base branch.
+pub fn git_list_branch_commits(
+    root_path: impl AsRef<Path>,
+    limit: usize,
+) -> Result<GitCommitsSnapshot> {
+    let root = root_path.as_ref();
+    let limit = limit.clamp(1, 200);
+    let branch = current_branch(root);
+    let base_ref = detect_default_base_ref(root);
+    if current_head(root).is_none() {
+        return Ok(GitCommitsSnapshot {
+            branch,
+            base_ref,
+            commits: Vec::new(),
+        });
+    }
+
+    let range_arg = base_ref.as_deref().and_then(|base| {
+        let on_same_branch = branch
+            .as_deref()
+            .is_some_and(|b| base == b || base == format!("origin/{b}"));
+        if on_same_branch {
+            return None;
+        }
+        let range = format!("{base}..HEAD");
+        let count = run_git_stdout(root, &["rev-list", "--count", &range])
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        if count > 0 { Some(range) } else { None }
+    });
+
+    let limit_str = limit.to_string();
+    let mut args = vec![
+        "log",
+        "-n",
+        limit_str.as_str(),
+        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cI",
+    ];
+    if let Some(ref range) = range_arg {
+        args.push(range.as_str());
+    } else {
+        args.push("HEAD");
+    }
+
+    let output = run_git_output(root, &args)?;
+    if !output.status.success() {
+        return Err(command_failure(&args, &output));
+    }
+
+    let mut commits = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        commits.push(GitCommitSummary {
+            sha: parts[0].to_owned(),
+            short_sha: parts[1].to_owned(),
+            subject: parts[2].to_owned(),
+            author: parts[3].to_owned(),
+            committed_at: parts[4].to_owned(),
+        });
+    }
+
+    Ok(GitCommitsSnapshot {
+        branch,
+        base_ref,
+        commits,
+    })
+}
+
+/// Produce a unified diff for the requested [`GitDiffScope`], supporting optional whitespace
+/// ignoring (`-w`), file scoping, branch merge-base comparisons, commits (including root commits),
+/// and checkpoint refs.
+pub fn git_diff_scoped(
+    root_path: impl AsRef<Path>,
+    scope: GitDiffScope,
+    target_ref: Option<&str>,
+    base_ref: Option<&str>,
+    path: Option<&str>,
+    ignore_whitespace: bool,
+) -> Result<VcsDiffSnapshot> {
+    let root = root_path.as_ref();
+    let normalized_path = match path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(raw) => Some(normalized_slash_path(raw)?),
+        None => None,
+    };
+    let clean_target = match target_ref.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(raw) => Some(validate_git_ref_arg(raw, "target ref")?),
+        None => None,
+    };
+    let clean_base = match base_ref.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(raw) => Some(validate_git_ref_arg(raw, "base ref")?),
+        None => None,
+    };
+
+    let mut resolved_base_out = clean_base.clone();
+    let owned_args: Vec<String> = match scope {
+        GitDiffScope::Staged => {
+            let mut args = vec![
+                "diff".to_owned(),
+                "--cached".to_owned(),
+                "--no-color".to_owned(),
+                "--no-ext-diff".to_owned(),
+            ];
+            if ignore_whitespace {
+                args.push("-w".to_owned());
+            }
+            if let Some(ref p) = normalized_path {
+                args.push("--".to_owned());
+                args.push(p.clone());
+            }
+            args
+        }
+        GitDiffScope::Unstaged => {
+            let mut args = vec![
+                "diff".to_owned(),
+                "--no-color".to_owned(),
+                "--no-ext-diff".to_owned(),
+            ];
+            if ignore_whitespace {
+                args.push("-w".to_owned());
+            }
+            if let Some(ref p) = normalized_path {
+                args.push("--".to_owned());
+                args.push(p.clone());
+            }
+            args
+        }
+        GitDiffScope::Working => {
+            let has_head = current_head(root).is_some();
+            let mut args = vec!["diff".to_owned()];
+            if has_head {
+                args.push("HEAD".to_owned());
+            } else {
+                args.push("--cached".to_owned());
+            }
+            args.push("--no-color".to_owned());
+            args.push("--no-ext-diff".to_owned());
+            if ignore_whitespace {
+                args.push("-w".to_owned());
+            }
+            if let Some(ref p) = normalized_path {
+                args.push("--".to_owned());
+                args.push(p.clone());
+            }
+            args
+        }
+        GitDiffScope::BranchBase => {
+            let base = clean_base
+                .or_else(|| detect_default_base_ref(root))
+                .ok_or_else(|| anyhow::anyhow!("Could not determine base branch for diff."))?;
+            let merge_base = run_git_stdout(root, &["merge-base", &base, "HEAD"])
+                .with_context(|| format!("failed to compute merge-base between {base} and HEAD"))?;
+            resolved_base_out = Some(base);
+            let mut args = vec![
+                "diff".to_owned(),
+                "--no-color".to_owned(),
+                "--no-ext-diff".to_owned(),
+            ];
+            if ignore_whitespace {
+                args.push("-w".to_owned());
+            }
+            args.push(format!("{merge_base}..HEAD"));
+            if let Some(ref p) = normalized_path {
+                args.push("--".to_owned());
+                args.push(p.clone());
+            }
+            args
+        }
+        GitDiffScope::Commit => {
+            let target = clean_target
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Commit diff requires targetRef."))?;
+            let resolved_sha = commit_sha(root, target)?;
+            let parent_spec = format!("{resolved_sha}^");
+            let has_parent = git_succeeds(root, &["rev-parse", "--verify", "--quiet", &parent_spec]);
+            let mut args = if has_parent {
+                vec![
+                    "diff".to_owned(),
+                    "--no-color".to_owned(),
+                    "--no-ext-diff".to_owned(),
+                ]
+            } else {
+                vec![
+                    "show".to_owned(),
+                    "--format=".to_owned(),
+                    "--no-color".to_owned(),
+                    "--no-ext-diff".to_owned(),
+                ]
+            };
+            if ignore_whitespace {
+                args.push("-w".to_owned());
+            }
+            if has_parent {
+                args.push(format!("{resolved_sha}^..{resolved_sha}"));
+            } else {
+                args.push(resolved_sha);
+            }
+            if let Some(ref p) = normalized_path {
+                args.push("--".to_owned());
+                args.push(p.clone());
+            }
+            args
+        }
+        GitDiffScope::Checkpoint => {
+            let target = clean_target
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Checkpoint diff requires targetRef."))?;
+            let target_spec = format!("{target}^{{commit}}");
+            if !git_succeeds(root, &["rev-parse", "--verify", "--quiet", &target_spec]) {
+                bail!("checkpoint ref {target} does not exist");
+            }
+            let mut args = vec![
+                "diff".to_owned(),
+                "--no-color".to_owned(),
+                "--no-ext-diff".to_owned(),
+            ];
+            if ignore_whitespace {
+                args.push("-w".to_owned());
+            }
+            if let Some(ref base) = clean_base {
+                let base_spec = format!("{base}^{{commit}}");
+                if !git_succeeds(root, &["rev-parse", "--verify", "--quiet", &base_spec]) {
+                    bail!("base ref {base} does not exist");
+                }
+                args.push(base.clone());
+                args.push(target.to_owned());
+            } else {
+                args.push(target.to_owned());
+            }
+            if let Some(ref p) = normalized_path {
+                args.push("--".to_owned());
+                args.push(p.clone());
+            }
+            args
+        }
+    };
+
+    let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let output = run_git_output(root, &args)?;
+    if !output.status.success() {
+        return Err(command_failure(&args, &output));
+    }
+
+    let raw_patch = String::from_utf8_lossy(&output.stdout).into_owned();
+    if raw_patch.is_empty()
+        && matches!(scope, GitDiffScope::Unstaged | GitDiffScope::Working)
+        && let Some(ref rel) = normalized_path
+        && !git_succeeds(root, &["ls-files", "--error-unmatch", "--", rel])
+    {
+        let preview = untracked_preview(root, rel)?;
+        return Ok(VcsDiffSnapshot {
+            scope,
+            path: normalized_path,
+            staged: false,
+            target_ref: clean_target,
+            base_ref: resolved_base_out,
+            ignore_whitespace,
+            patch: preview.patch,
+            truncated: preview.truncated,
+            binary: preview.binary,
+        });
+    }
+
+    let binary = patch_is_binary(&raw_patch);
+    let (patch, truncated) = truncate_patch(raw_patch, false);
+    Ok(VcsDiffSnapshot {
+        scope,
+        path: normalized_path,
+        staged: matches!(scope, GitDiffScope::Staged),
+        target_ref: clean_target,
+        base_ref: resolved_base_out,
+        ignore_whitespace,
+        patch,
+        truncated,
+        binary,
+    })
 }
 
 fn validate_branch_name(root: &Path, branch: &str) -> Result<(), WorkspaceBackendError> {

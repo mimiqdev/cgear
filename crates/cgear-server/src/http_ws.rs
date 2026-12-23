@@ -976,9 +976,37 @@ pub fn build_router(state: AppState) -> Router {
             post(workspace_api::post_vcs_checkout),
         )
         .route(
+            "/api/threads/{thread_id}/vcs/init",
+            post(workspace_api::post_vcs_init),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/pull",
+            post(workspace_api::post_vcs_pull),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/push",
+            post(workspace_api::post_vcs_push),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/stacked-action",
+            post(workspace_api::post_vcs_stacked_action),
+        )
+        .route(
+            "/api/threads/{thread_id}/vcs/commits",
+            get(workspace_api::get_vcs_commits),
+        )
+        .route(
             "/api/threads/{thread_id}/pull-request",
             get(workspace_api::get_thread_pull_request)
                 .post(workspace_api::post_thread_pull_request),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request/ci-logs",
+            get(workspace_api::get_thread_pr_ci_logs),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request/ci-rerun",
+            post(workspace_api::post_thread_pr_ci_rerun),
         )
         .route(
             "/api/threads/{thread_id}/checkpoints",

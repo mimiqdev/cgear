@@ -185,6 +185,8 @@ export interface GitBranchInfo {
   current: boolean;
   upstream?: string;
   headSha?: string;
+  isRemote?: boolean;
+  remoteName?: string;
 }
 
 export interface GitBranchesSnapshot {
@@ -207,6 +209,88 @@ export interface GitCommitRequest {
 export interface GitCommitResult {
   commitSha: string;
   summary: string;
+}
+
+export type GitActionErrorKind =
+  | "hook_failed"
+  | "remote_rejected"
+  | "nothing_to_commit"
+  | "no_upstream"
+  | "not_a_git_repo"
+  | "other";
+
+export interface GitOperationResult {
+  ok: boolean;
+  summary: string;
+  stdout: string;
+  stderr: string;
+  errorKind?: GitActionErrorKind;
+  branch?: string;
+  commit?: string;
+}
+
+export type GitStackedAction = "commit" | "commit_push" | "commit_push_pr";
+
+export interface GitStackedActionRequest {
+  action: GitStackedAction;
+  message: string;
+  stageAll: boolean;
+  prTitle?: string;
+  prBody?: string;
+  prBase?: string;
+  draft?: boolean;
+}
+
+export interface GitStackedStepResult {
+  step: string;
+  ok: boolean;
+  summary: string;
+  stderr?: string;
+  errorKind?: GitActionErrorKind;
+}
+
+export interface GitStackedActionResult {
+  ok: boolean;
+  steps: GitStackedStepResult[];
+  commit?: string;
+  branch?: string;
+  pullRequest?: PullRequestInfo;
+  errorKind?: GitActionErrorKind;
+  error?: string;
+}
+
+export interface GitCommitSummary {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  author: string;
+  committedAt: string;
+}
+
+export interface GitCommitsSnapshot {
+  branch?: string;
+  baseRef?: string;
+  commits: GitCommitSummary[];
+}
+
+export type GitDiffScope =
+  | "working"
+  | "staged"
+  | "unstaged"
+  | "branch_base"
+  | "commit"
+  | "checkpoint";
+
+export interface VcsDiffSnapshot {
+  scope: GitDiffScope;
+  path?: string;
+  staged: boolean;
+  targetRef?: string;
+  baseRef?: string;
+  ignoreWhitespace: boolean;
+  patch: string;
+  truncated: boolean;
+  binary: boolean;
 }
 
 export type ForgeKind = "github" | "forgejo";
@@ -280,6 +364,17 @@ export interface CiRerunResult {
   runId?: string;
   triggered: boolean;
   message: string;
+}
+
+export interface CiLogsResponse {
+  ok: boolean;
+  output: string;
+  summary: string;
+}
+
+export interface CiRerunResponse {
+  ok: boolean;
+  summary: string;
 }
 
 export type CheckpointStatus = "pending" | "captured" | "failed";

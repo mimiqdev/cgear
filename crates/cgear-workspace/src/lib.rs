@@ -2,13 +2,16 @@
 //! VCS/diff inspection, filesystem access, checkpoints, handoff bundles, and PTY sessions.
 
 pub use cgear_contracts::{
-    CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiCheckStatus, CiLogsResult,
-    CiRerunResult, FileContent, FileEntry, FileSearchMatch, FileWriteRequest, FileWriteResult,
-    ForgeKind, GitBranchInfo, GitBranchesSnapshot, GitChangeEntry, GitChangeStatus,
-    GitCommitRequest, GitCommitResult, GitFilePatch, GitStatusSnapshot, HandoffUntrackedFile,
-    HandoffWorkspaceBundle, HandoffWorkspaceSummary, PullRequestCheck, PullRequestCreateRequest,
-    PullRequestInfo, PullRequestReviewState, PullRequestState, TerminalCreateRequest, TerminalId,
-    TerminalSessionInfo, ThreadPullRequestSnapshot, WorkspaceBackend, WorkspaceBackendError,
+    CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiCheckStatus, CiLogsResponse,
+    CiLogsResult, CiRerunResponse, CiRerunResult, FileContent, FileEntry, FileSearchMatch,
+    FileWriteRequest, FileWriteResult, ForgeKind, GitActionErrorKind, GitBranchInfo,
+    GitBranchesSnapshot, GitChangeEntry, GitChangeStatus, GitCommitRequest, GitCommitResult,
+    GitCommitSummary, GitCommitsSnapshot, GitDiffScope, GitFilePatch, GitOperationResult,
+    GitStackedAction, GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult,
+    GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary,
+    PullRequestCheck, PullRequestCreateRequest, PullRequestInfo, PullRequestReviewState,
+    PullRequestState, TerminalCreateRequest, TerminalId, TerminalSessionInfo,
+    ThreadPullRequestSnapshot, VcsDiffSnapshot, WorkspaceBackend, WorkspaceBackendError,
     WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
 };
 
@@ -32,9 +35,11 @@ pub use forge::{
 };
 pub use pty::{PTY_RING_BUFFER_BYTES, PtyEvent, PtyManager};
 pub use vcs::{
-    MAX_DIFF_PATCH_BYTES, MAX_HANDOFF_BUNDLE_BYTES, apply_handoff_bundle, export_handoff_bundle,
-    file_sha256, git_checkout_branch, git_commit, git_discard_file, git_file_diff,
-    git_list_branches, git_stage_file, git_status, git_unstage_file, summarize_handoff_workspace,
+    MAX_DIFF_PATCH_BYTES, MAX_HANDOFF_BUNDLE_BYTES, apply_handoff_bundle, classify_git_error,
+    export_handoff_bundle, file_sha256, git_checkout_branch, git_commit, git_diff_scoped,
+    git_discard_file, git_file_diff, git_init, git_list_branch_commits, git_list_branches,
+    git_list_branches_filtered, git_pull, git_push, git_stage_all, git_stage_file, git_status,
+    git_unstage_file, summarize_handoff_workspace,
 };
 pub use worktree::{
     GitWorktreeBackend, LayerFsStubBackend, branch_name_for_thread, worktree_path_for_thread,
