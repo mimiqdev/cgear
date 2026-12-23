@@ -1027,7 +1027,22 @@ export class EnvironmentSupervisor {
   ): RpcWebSocketHandlers {
     return {
       onShellMessage: (message) => {
-        if (isCurrent()) this.store.applyShellMessage(message);
+        if (!isCurrent()) return;
+        this.store.applyShellMessage(message);
+        if (message.type === "snapshot" || message.type === "threadRemoved"
+          || message.type === "projectRemoved"
+          || (message.type === "threadUpserted" && message.thread.archivedAt != null)) {
+          // Use the accepted projection so stale frames cannot drop a reopened shell.
+          for (const [id, owner] of this.activeTerminals) {
+            if (this.store.terminalOwnerInactive(owner)) void this.terminalDetach(id);
+          }
+          // A closed panel can still have a replay buffer without a subscription.
+          for (const buffer of Object.values(this.store.terminalBuffers())) {
+            if (buffer.ownerThreadId && this.store.terminalOwnerInactive(buffer.ownerThreadId)) {
+              this.store.clearTerminalBuffer(buffer.terminalId);
+            }
+          }
+        }
       },
       onVcsBranch: frame => {
         if (isCurrent()) this.store.vcsBranchStreams.apply(frame);
@@ -1056,12 +1071,13 @@ export class EnvironmentSupervisor {
       onTerminalOutput: (frame) => {
         if (!isCurrent()) return;
         const thread = this.activeTerminals.get(frame.terminalId);
-        if (thread && !this.store.applyTerminalOutput(frame)) {
+        if (thread && !this.store.applyTerminalOutput(frame, thread)) {
           void this.terminalAttach(thread, frame.terminalId);
         }
       },
       onTerminalExit: (terminalId, exitCode) => {
-        if (isCurrent() && this.activeTerminals.has(terminalId)) this.store.applyTerminalExit(terminalId, exitCode);
+        const owner = this.activeTerminals.get(terminalId);
+        if (isCurrent() && owner) this.store.applyTerminalExit(terminalId, exitCode, owner);
       },
       onPeerThreadEvent: (linkId, remoteThreadId, message) => {
         if (isCurrent() && this.peerThreadSubscriptions.has(peerThreadKey(linkId, remoteThreadId))) {

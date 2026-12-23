@@ -50,6 +50,7 @@ const TERMINAL_HISTORY_BYTES = 256 * 1024;
 const terminalEncoder = new TextEncoder();
 
 export interface TerminalBuffer {
+  ownerThreadId?: ThreadId;
   // Display cursor advances in JS string units, independent of transport bytes.
   replay: object;
   displayed: number;
@@ -816,6 +817,11 @@ export class EnvironmentStore {
 
   // --- terminal buffers ----------------------------------------------------
 
+  terminalOwnerInactive(threadId: ThreadId): boolean {
+    return this.removedThreadShellSeq.has(threadId)
+      || this.threads().some(thread => thread.id === threadId && thread.archivedAt != null);
+  }
+
   terminalReplayOptions(id: TerminalId): TerminalReplayOptions {
     const buffer = this.getTerminalBuffer(id);
     return {
@@ -827,7 +833,7 @@ export class EnvironmentStore {
   }
 
   // Return false on a gap. Reattach from the last contiguous byte.
-  applyTerminalOutput(frame: Extract<WsServerFrame, { type: "terminalOutput" }>): boolean {
+  applyTerminalOutput(frame: Extract<WsServerFrame, { type: "terminalOutput" }>, ownerThreadId?: ThreadId): boolean {
     const { terminalId, data, sequence, sessionGeneration, replace } = frame;
     const current = this.terminalBuffers();
     const existing = current[terminalId];
@@ -848,6 +854,7 @@ export class EnvironmentStore {
     );
     const next: TerminalBuffer = {
       ...base, chunks, retainedBytes, sequence, sessionGeneration, continuation,
+      ownerThreadId: ownerThreadId ?? existing?.ownerThreadId,
       displayed: base.displayed + (base.continuation || frame.continuation
         ? chunks.join("").length : data.length),
       output: retainedBytes === base.retainedBytes + bytes ? base.output + data : chunks.join(""),
@@ -856,12 +863,12 @@ export class EnvironmentStore {
     return true;
   }
 
-  applyTerminalExit(terminalId: TerminalId, exitCode: number | null): void {
+  applyTerminalExit(terminalId: TerminalId, exitCode: number | null, ownerThreadId?: ThreadId): void {
     const current = this.terminalBuffers();
     const existing = current[terminalId] ?? emptyTerminalBuffer(terminalId);
     this.terminalBuffers.set({
       ...current,
-      [terminalId]: { ...existing, exitCode, exited: true },
+      [terminalId]: { ...existing, ownerThreadId: ownerThreadId ?? existing.ownerThreadId, exitCode, exited: true },
     });
   }
 

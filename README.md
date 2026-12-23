@@ -57,6 +57,8 @@ Use `cgear invite --read-only-with-terminals` only for a trusted viewer. It gran
 
 Select a terminal by its pane label and confirm **Clear history** to discard buffered output for all viewers. This leaves the process running and preserves any excerpts already copied into drafts. It does not erase shell command history.
 
+**Archiving or deleting a thread stops its terminals and discards their replay history.** Deleting a project does this for all its threads. Save needed output first. After restoring an archived thread, open a new terminal.
+
 After a shell exits, choose **Restart** and confirm **Restart shell** to start a fresh shell in the thread workspace. All viewers stay on the same pane and prior output is discarded. Reconnecting never launches a shell. If the server has lost the terminal, choose **New terminal**. Deploy the server and Web UI together and reload open tabs because terminal operations now require the current session generation.
 
 Terminal reconnects resume from the last received UTF-8 byte while the session is retained. If the cursor expires, a snapshot replaces prior output with up to 256 KiB of history.

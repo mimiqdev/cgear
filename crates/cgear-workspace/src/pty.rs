@@ -25,6 +25,7 @@ const PTY_BROADCAST_CAPACITY: usize = 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
     Replaced,
+    Detached,
     Output { data: String, sequence: u64 },
     Exit(Option<i32>),
 }
@@ -338,11 +339,27 @@ impl PtyManager {
         cwd: impl AsRef<Path>,
         req: TerminalCreateRequest,
     ) -> Result<TerminalSessionInfo> {
+        self.create_session_if(thread_id, cwd, req, || Ok(true))?
+            .context("terminal owner unavailable")
+    }
+
+    /// Serialize the final owner check and insertion with lifecycle detachment.
+    pub fn create_session_if(
+        &self,
+        thread_id: &ThreadId,
+        cwd: impl AsRef<Path>,
+        req: TerminalCreateRequest,
+        active: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<TerminalSessionInfo>> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if !active()? {
+            return Ok(None);
+        }
         let id = TerminalId::generate();
         let session = Self::spawn_session(thread_id, cwd.as_ref(), req, id.clone(), id.to_string())?;
         let info = session.info();
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id, session);
-        Ok(info)
+        sessions.insert(id, session);
+        Ok(Some(info))
     }
 
     /// Only an explicit request for the observed, exited generation can start a shell.
@@ -637,15 +654,40 @@ impl PtyManager {
         let Some(session) = removed else {
             return Ok(());
         };
-        if lock_state(&session.state).running {
-            signal_child(session.child_pid, libc::SIGHUP);
-            signal_child(session.child_pid, libc::SIGTERM);
-            if !wait_until_exited(&session, Duration::from_millis(300)) {
-                signal_child(session.child_pid, libc::SIGKILL);
-                let _ = wait_until_exited(&session, Duration::from_millis(500));
-            }
+        if Self::begin_close(&session) {
+            Self::finish_close(&session);
         }
         Ok(())
+    }
+
+    pub fn detach_threads(&self, owners: &[ThreadId]) {
+        let owners: std::collections::HashSet<_> = owners.iter().collect();
+        let removed: Vec<_> = self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+            .extract_if(|_, session| owners.contains(&session.thread_id))
+            .map(|(_, session)| session)
+            .collect();
+        for session in removed {
+            if Self::begin_close(&session) {
+                tokio::task::spawn_blocking(move || Self::finish_close(&session));
+            }
+        }
+    }
+
+    fn begin_close(session: &PtySession) -> bool {
+        let _ = session.tx.send(PtyEvent::Detached);
+        if !lock_state(&session.state).running {
+            return false;
+        }
+        signal_child(session.child_pid, libc::SIGHUP);
+        signal_child(session.child_pid, libc::SIGTERM);
+        true
+    }
+
+    fn finish_close(session: &PtySession) {
+        if !wait_until_exited(session, Duration::from_millis(300)) {
+            signal_child(session.child_pid, libc::SIGKILL);
+            let _ = wait_until_exited(session, Duration::from_millis(500));
+        }
     }
 }
 

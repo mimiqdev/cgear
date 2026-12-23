@@ -2376,3 +2376,72 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
     assert_eq!(run_git(&repo_b, &["rev-parse", "HEAD"]), base_sha);
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_cleanup_follows_committed_owner_lifecycle() -> Result<()> {
+    use cgear_contracts::TerminalSessionInfo;
+    use cgear_workspace::PtyEvent;
+
+    let tmp = TempDir::new("cgear-pty-lifecycle");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let srv = spawn_test_server(&tmp.path().join("server"), "Terminal cleanup").await?;
+    let client = PeerHttpClient::default();
+    let project = create_project(&client, &srv, &repo, "Shells").await?;
+    let (first, _) = create_worktree_thread(&client, &srv, &project, "First").await?;
+    let (second, _) = create_worktree_thread(&client, &srv, &project, "Sibling").await?;
+    let first = ThreadId::new(first);
+    let second = ThreadId::new(second);
+    let create = |id: &ThreadId| {
+        client.post(&format!("{}/api/threads/{id}/terminals", srv.base_url))
+            .bearer_auth(&srv.admin_token)
+            .json(&json!({"cols":80,"rows":24,"shell":"/bin/sh"}))
+    };
+    let a: TerminalSessionInfo = create(&first).send().await?.json()?;
+    let b: TerminalSessionInfo = create(&first).send().await?.json()?;
+    let sibling: TerminalSessionInfo = create(&second).send().await?.json()?;
+    let pty = &srv.state.pty_manager;
+    let (_, mut events) = pty.attach(&a.id, None, 0)?;
+    let core = &srv.state.orchestrator;
+    let archive = OrchestrationCommand::ThreadArchive {
+        command_id: CommandId::generate(),
+        thread_id: first.clone(),
+    };
+    core.dispatch(archive.clone()).await?;
+    assert!(pty.list_sessions(&first).is_empty());
+    for id in [&a.id, &b.id] {
+        assert!(pty.attach(id, None, 0).is_err());
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(events.recv().await.unwrap(), PtyEvent::Detached) {}
+        while !matches!(events.recv().await.unwrap(), PtyEvent::Exit(_)) {}
+    }).await?;
+    assert_eq!(create(&first).send().await?.status(), 409);
+    assert!(pty.attach(&sibling.id, None, 0)?.0.running);
+
+    core.dispatch(OrchestrationCommand::ThreadUnarchive {
+        command_id: CommandId::generate(),
+        thread_id: first.clone(),
+    }).await?;
+    let new: TerminalSessionInfo = create(&first).send().await?.json()?;
+    assert!(core.dispatch(OrchestrationCommand::ThreadDelete {
+        command_id: archive.command_id().clone(),
+        thread_id: first.clone(),
+    }).await.is_err());
+    core.dispatch(archive).await?;
+    assert!(pty.attach(&new.id, None, 0)?.0.running);
+    core.dispatch(OrchestrationCommand::ThreadDelete {
+        command_id: CommandId::generate(),
+        thread_id: first.clone(),
+    }).await?;
+    assert!(pty.list_sessions(&first).is_empty());
+    assert!(pty.attach(&sibling.id, None, 0)?.0.running);
+
+    core.dispatch(OrchestrationCommand::ProjectDelete {
+        command_id: CommandId::generate(),
+        project_id: ProjectId::new(project),
+    }).await?;
+    assert!(pty.list_sessions(&second).is_empty());
+    assert!(pty.attach(&sibling.id, None, 0).is_err());
+    Ok(())
+}

@@ -93,6 +93,8 @@ struct ThreadLifecycleCleanup {
     force_close_any: bool,
 }
 
+type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
+
 /// Core orchestration engine that serializes commands, enforces unified permission
 /// narrowing, manages delegations and the notification mailbox, and commits every state
 /// transition atomically through `EventSink`.
@@ -110,6 +112,7 @@ pub struct Orchestrator {
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
     attachment_store: Arc<RwLock<Option<Arc<crate::attachments::AttachmentStore>>>>,
     mcp_sessions: Arc<RwLock<Option<std::sync::Weak<dyn crate::McpSessionFactory>>>>,
+    terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
 }
 
@@ -134,8 +137,14 @@ impl Orchestrator {
             checkpoint_engine: Arc::new(RwLock::new(None)),
             attachment_store: Arc::new(RwLock::new(None)),
             mcp_sessions: Arc::new(RwLock::new(None)),
+            terminal_cleanup: Arc::new(RwLock::new(None)),
             session_closer: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Called after commit under command serialization. Detach immediately, reap asynchronously.
+    pub fn set_terminal_cleanup(&self, cleanup: impl Fn(&[ThreadId]) + Send + Sync + 'static) {
+        *self.terminal_cleanup.write().expect("terminal cleanup poisoned") = Some(Arc::new(cleanup));
     }
 
     pub fn set_mcp_sessions(&self, factory: Arc<dyn crate::McpSessionFactory>) {
@@ -526,11 +535,19 @@ impl Orchestrator {
             }
         };
 
+        let mut terminal_owners = Vec::new();
         let mut lifecycle_cleanup: Option<ThreadLifecycleCleanup> = None;
         let outcome = self.sink.commit_command_checked(
             &command_id,
             |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
             |tx| {
+                // The projection cascades project deletion to threads in this transaction.
+                if let OrchestrationCommand::ProjectDelete { project_id, .. } = &command {
+                    let mut ids = tx.prepare("SELECT id FROM threads WHERE project_id = ?1")?;
+                    terminal_owners = ids.query_map([project_id.as_str()], |row| {
+                        Ok(ThreadId::new(row.get::<_, String>(0)?))
+                    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                }
                 // Check the failed run in the same transaction that would start its continuation.
                 if let Some(failed) = usage_limit_run {
                     let OrchestrationCommand::RunSendMessage { thread_id, .. } = &command else {
@@ -559,6 +576,15 @@ impl Orchestrator {
         let cleanup = if !outcome.already_applied
             && outcome.receipt.status == CommandReceiptStatus::Accepted
         {
+            if let Some(cleanup) = &lifecycle_cleanup {
+                terminal_owners.push(cleanup.thread_id.clone());
+            }
+            if !terminal_owners.is_empty() {
+                let callback = self.terminal_cleanup.read().expect("terminal cleanup poisoned").clone();
+                if let Some(callback) = callback {
+                    callback(&terminal_owners);
+                }
+            }
             lifecycle_cleanup
         } else {
             None

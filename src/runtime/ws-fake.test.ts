@@ -501,8 +501,28 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
     await waitFor(() => store.getTerminalBuffer("term-1")?.output === "hi!");
     expect(store.getTerminalBuffer("term-1")?.exitCode).toBe(0);
 
-    await supervisor.terminalDetach("term-1");
-    await waitFor(() => conn2.frames().some((frame) => frame.type === "terminalDetach"));
+    await supervisor.terminalAttach("t1", "hidden");
+    conn2.push({ type: "terminalOutput", terminalId: "hidden", sessionGeneration: "hidden", sequence: 2, replace: true, data: "hi" });
+    await waitFor(() => store.getTerminalBuffer("hidden")?.output === "hi");
+    await supervisor.terminalDetach("hidden");
+    await supervisor.terminalAttach("t2", "sibling");
+    const thread = { ...remoteThread, id: "t1" };
+    conn2.push({ type: "shellEvent", message: { type: "threadUpserted", seq: 10, thread } });
+    const archived = { ...thread, archivedAt: "2026-01-02T00:00:00Z" };
+    conn2.push({ type: "shellEvent", message: { type: "threadUpserted", seq: 9, thread: archived } });
+    await waitFor(() => store.shellSeq() === 10);
+    expect(store.getTerminalBuffer("term-1")?.output).toBe("hi!");
+    conn2.push({ type: "shellEvent", message: { type: "threadUpserted", seq: 11, thread: archived } });
+    await waitFor(() => store.getTerminalBuffer("term-1") === null);
+    expect(supervisor.snapshotSubscriptions().activeTerminals.has("term-1")).toBe(false);
+    expect(supervisor.snapshotSubscriptions().activeTerminals.has("sibling")).toBe(true);
+    expect(store.getTerminalBuffer("hidden")).toBeNull();
+    await waitFor(() => conn2.frames().some((frame) => frame.type === "terminalDetach" && frame.terminalId === "term-1"));
+    conn2.push({ type: "terminalOutput", terminalId: "term-1", sessionGeneration: "term-1", sequence: 2, replace: true, data: "hi" });
+    conn2.push({ type: "terminalOutput", terminalId: "sibling", sessionGeneration: "sibling", sequence: 2, replace: true, data: "ok" });
+    await waitFor(() => store.getTerminalBuffer("sibling")?.output === "ok");
+    expect(store.getTerminalBuffer("term-1")).toBeNull();
+    await supervisor.terminalDetach("sibling");
     await supervisor.stop();
     expect(store.connectionState()).toBe("disconnected");
   } finally {

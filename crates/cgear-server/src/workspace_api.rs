@@ -1505,10 +1505,18 @@ pub(crate) async fn post_terminal_create(
     let tid = ThreadId::new(thread_id);
     let (write, root) = writable_root(&state, &tid)?;
     let pty = state.pty_manager.clone();
-    let info = write.spawn(move || pty.create_session(&tid, PathBuf::from(root), req))
+    let orchestrator = state.orchestrator.clone();
+    let info = write.spawn(move || {
+        pty.create_session_if(&tid, root, req, || {
+            Ok(orchestrator.get_thread_shell(&tid)?.is_some_and(|thread| thread.archived_at.is_none()))
+        })
+    })
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
-        .map_err(|err| map_workspace_err("terminal_error", err))?;
+        .map_err(|err| map_workspace_err("terminal_error", err))?
+        .ok_or_else(|| ApiError::new(
+            StatusCode::CONFLICT, "terminal_owner_inactive", "Thread archived or deleted.", false,
+        ))?;
     Ok(Json(info))
 }
 

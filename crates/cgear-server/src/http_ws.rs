@@ -105,6 +105,10 @@ impl AppState {
         registry.set_mcp_session_factory(mcp_registry.clone());
         orchestrator.set_mcp_sessions(mcp_registry.clone());
 
+        let pty_manager = Arc::new(PtyManager::new());
+        let terminals = pty_manager.clone();
+        orchestrator.set_terminal_cleanup(move |owners| terminals.detach_threads(owners));
+
         let (session_revocations, _) = tokio::sync::broadcast::channel(64);
         Self {
             orchestrator,
@@ -113,7 +117,7 @@ impl AppState {
             tickets: Arc::new(WsTicketStore::new()),
             session_revocations,
             workspace_gates: Default::default(),
-            pty_manager: Arc::new(PtyManager::new()),
+            pty_manager,
             worktrees_root,
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,
@@ -1516,7 +1520,8 @@ async fn forward_terminal(
             && !send(&snapshot.generation, snapshot.data, snapshot.sequence, snapshot.replace, snapshot.continuation) {
             return;
         }
-        if !snapshot.running && !exit(snapshot.exit_code) { return; }
+        let mut running = snapshot.running;
+        if !running && !exit(snapshot.exit_code) { return; }
         loop {
             match rx.recv().await {
                 Ok(PtyEvent::Output { data, sequence: next }) => {
@@ -1524,7 +1529,12 @@ async fn forward_terminal(
                     sequence = next;
                 }
                 Ok(PtyEvent::Exit(code)) => {
+                    running = false;
                     if !exit(code) { return; }
+                }
+                Ok(PtyEvent::Detached) => {
+                    if running { exit(None); }
+                    return;
                 }
                 Ok(PtyEvent::Replaced) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,

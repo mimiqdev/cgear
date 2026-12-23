@@ -736,7 +736,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
         }
         match tokio::time::timeout(remaining, receiver.recv()).await {
             Ok(Ok(PtyEvent::Output { data: text, .. })) => live_output.push_str(&text),
-            Ok(Ok(PtyEvent::Exit(_) | PtyEvent::Replaced)) => continue,
+            Ok(Ok(PtyEvent::Exit(_) | PtyEvent::Replaced | PtyEvent::Detached)) => continue,
             Ok(Err(_)) => panic!("PTY broadcast closed before expected output"),
             Err(_) => panic!("timed out waiting for PTY output; got {live_output:?}"),
         }
