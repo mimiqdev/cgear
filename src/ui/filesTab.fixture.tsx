@@ -295,21 +295,34 @@ export function FilesTabFixture() {
 
   let revision = 0;
   let forceWriteOk = false;
-  registry.writeFile = async (_env, _tid, req) => {
+  let omitConflictContent = false;
+  registry.writeFile = async (envId, threadId, req) => {
     record(`save|${req.expectedSha256 ?? "unconditional"}`);
     revision += 1;
+    const dataset = datasetFor(envId, threadId);
     if (forceWriteOk) {
+      dataset.files[req.path] = req.content;
       return {
         path: req.path,
         sha256: `saved-${revision}`,
         conflict: false,
       };
     }
+    if (revision < 3) {
+      const diskContent = `external version ${revision}`;
+      dataset.files[req.path] = diskContent;
+      return {
+        path: req.path,
+        sha256: `revision-${revision}`,
+        conflict: true,
+        ...(omitConflictContent ? {} : { diskContent }),
+      };
+    }
+    dataset.files[req.path] = req.content;
     return {
       path: req.path,
       sha256: `revision-${revision}`,
-      conflict: revision < 3,
-      diskContent: `external version ${revision}`,
+      conflict: false,
     };
   };
 
@@ -501,6 +514,14 @@ export function FilesTabFixture() {
         </Button>
         <Button testID="fix-write-ok" onPress={() => { forceWriteOk = true; }}>
           <Text class="text-xs">Allow writes</Text>
+        </Button>
+        <Button
+          testID="fix-omit-conflict-content"
+          onPress={() => {
+            omitConflictContent = true;
+          }}
+        >
+          <Text class="text-xs">Omit conflict content</Text>
         </Button>
         <Button
           testID="fix-seed-quote-draft"
