@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use async_trait::async_trait;
 use cgear_contracts::{
@@ -90,6 +91,126 @@ impl GitWorktreeBackend {
     pub fn worktrees_root(&self) -> &Path {
         &self.worktrees_root
     }
+
+    /// Check out an existing local branch at a pinned full commit SHA into this
+    /// thread's worktree path without creating, moving or deleting any branch.
+    ///
+    /// The branch must be an unoccupied local branch (`refs/heads/<branch>`) whose
+    /// current commit is exactly `expected_sha`. The target directory must not exist.
+    /// On failure this method preserves whatever Git or a concurrent writer left behind.
+    pub fn prepare_existing_branch(
+        &self,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        branch: &str,
+        expected_sha: &str,
+    ) -> anyhow::Result<WorkspaceBinding> {
+        let repo = validate_repository(Path::new(repo_root))?;
+        let branch = requested_branch(&repo, thread_id, Some(branch)).map_err(|error| {
+            anyhow::anyhow!("invalid existing local branch '{branch}': {error}")
+        })?;
+        let expected = normalize_pinned_sha(expected_sha)?;
+        verify_pinned_commit(&repo, &expected)?;
+        let tip = local_branch_tip(&repo, &branch)?;
+        if tip != expected {
+            anyhow::bail!("local branch '{branch}' moved: expected {expected}, found {tip}");
+        }
+        if let Some(path) = worktree_using_branch(&repo, &branch)? {
+            if path.is_empty() {
+                anyhow::bail!("local branch '{branch}' is already checked out");
+            }
+            anyhow::bail!("local branch '{branch}' is already checked out at {path}");
+        }
+        let repo_common = git_common_dir(&repo)?;
+
+        fs::create_dir_all(&self.worktrees_root).map_err(|error| {
+            anyhow::anyhow!(
+                "failed to create worktrees root {}: {error}",
+                self.worktrees_root.display()
+            )
+        })?;
+        let canonical_worktrees = fs::canonicalize(&self.worktrees_root).map_err(|error| {
+            anyhow::anyhow!(
+                "failed to resolve worktrees root {}: {error}",
+                self.worktrees_root.display()
+            )
+        })?;
+        let target = worktree_path_for_thread(&canonical_worktrees, thread_id);
+        let target_string = target.to_string_lossy().into_owned();
+        match fs::symlink_metadata(&target) {
+            Ok(_) => anyhow::bail!("worktree path already exists: {}", target.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                anyhow::bail!(
+                    "failed to inspect worktree path {}: {error}",
+                    target.display()
+                );
+            }
+        }
+
+        // Never use --force: Git must refuse an occupied branch or concurrent target.
+        let output = match run_existing_branch_git(
+            &repo,
+            &["worktree", "add", "--", &target_string, &branch],
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                return Err(anyhow::anyhow!("git worktree add failed: {error}"));
+            }
+        };
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let mut message = if detail.is_empty() {
+                "git worktree add failed".to_owned()
+            } else {
+                format!("git worktree add failed: {detail}")
+            };
+            if fs::symlink_metadata(&target).is_ok() {
+                message.push_str(&format!("; preserved files at {}", target.display()));
+            }
+            anyhow::bail!(message);
+        }
+
+        // A hook, concurrent writer or branch update may have raced the checkout.
+        // Reject the mismatch but leave every file, worktree and branch untouched.
+        let tip = local_branch_tip(&repo, &branch).map_err(|error| {
+            anyhow::anyhow!(
+                "prepared worktree at {} lost its branch: {error}; preserved existing files",
+                target.display()
+            )
+        })?;
+        if tip != expected {
+            anyhow::bail!(
+                "prepared worktree at {} moved branch '{branch}' from {expected} to {tip}; preserved existing files",
+                target.display()
+            );
+        }
+        let created = inspect_linked_worktree(&target).ok_or_else(|| {
+            anyhow::anyhow!(
+                "prepared path {} is not a verified linked worktree; preserved existing files",
+                target.display()
+            )
+        })?;
+        if created.common_dir != repo_common
+            || !paths_equal(&created.root, &target)
+            || created.branch.as_deref() != Some(branch.as_str())
+            || created.head_commit.as_deref() != Some(expected.as_str())
+        {
+            anyhow::bail!(
+                "prepared worktree at {} changed repository, branch or HEAD during checkout; preserved existing files",
+                target.display()
+            );
+        }
+
+        Ok(WorkspaceBinding {
+            mode: WorkspaceMode::Worktree,
+            backend: WorkspaceBackendKind::GitWorktree,
+            root_path: target_string,
+            branch: Some(branch),
+            base_commit: Some(expected),
+            repositories: Vec::new(),
+        })
+    }
 }
 
 fn validate_repository(repo_root: &Path) -> Result<PathBuf, WorkspaceBackendError> {
@@ -156,6 +277,90 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
     }
+}
+
+fn run_existing_branch_git(cwd: &Path, args: &[&str]) -> anyhow::Result<Output> {
+    let mut command = crate::vcs::git_base_command(cwd);
+    command
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    command
+        .output()
+        .map_err(|error| anyhow::anyhow!("failed to run git {}: {error}", args.join(" ")))
+}
+
+fn normalize_pinned_sha(expected_sha: &str) -> anyhow::Result<String> {
+    if expected_sha.len() != 40 && expected_sha.len() != 64 {
+        anyhow::bail!("expected commit SHA must be a full 40- or 64-character hexadecimal SHA");
+    }
+    if !expected_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("expected commit SHA must contain only hexadecimal digits");
+    }
+    Ok(expected_sha.to_ascii_lowercase())
+}
+
+fn verify_pinned_commit(repo: &Path, expected: &str) -> anyhow::Result<()> {
+    let spec = format!("{expected}^{{commit}}");
+    let output = run_existing_branch_git(repo, &["rev-parse", "--verify", "--quiet", &spec])?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "expected commit {expected} is not available in {}",
+            repo.display()
+        );
+    }
+    let resolved = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if resolved != expected {
+        anyhow::bail!("expected commit {expected} resolved to different object {resolved}");
+    }
+    Ok(())
+}
+
+fn local_branch_tip(repo: &Path, branch: &str) -> anyhow::Result<String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    let exists = run_existing_branch_git(repo, &["show-ref", "--verify", "--quiet", &branch_ref])?;
+    if !exists.status.success() {
+        anyhow::bail!(
+            "local branch '{branch}' does not exist in {}",
+            repo.display()
+        );
+    }
+    let output = run_existing_branch_git(repo, &["rev-parse", "--verify", "--quiet", &branch_ref])?;
+    if !output.status.success() {
+        anyhow::bail!("local branch '{branch}' does not resolve to a commit");
+    }
+    let tip = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if tip.is_empty() {
+        anyhow::bail!("local branch '{branch}' does not resolve to a commit");
+    }
+    Ok(tip)
+}
+
+fn worktree_using_branch(repo: &Path, branch: &str) -> anyhow::Result<Option<String>> {
+    let output = run_existing_branch_git(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        anyhow::bail!("git worktree list failed: {detail}");
+    }
+    let wanted = format!("branch refs/heads/{branch}");
+    let mut current_path: Option<String> = None;
+    for field in output.stdout.split(|byte| *byte == 0) {
+        if field.is_empty() {
+            current_path = None;
+            continue;
+        }
+        let line = String::from_utf8_lossy(field);
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current_path = Some(path.to_owned());
+        } else if line == wanted {
+            return Ok(Some(current_path.unwrap_or_default()));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone)]
