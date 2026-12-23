@@ -264,7 +264,7 @@ export function BranchToolbarFixture() {
     const branches = refs.slice(start, end);
     const hasMore = end < total;
     return {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       ...(current !== undefined ? { current } : {}),
       branches,
       hasMore,

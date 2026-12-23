@@ -649,7 +649,7 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     entries: [{ path: "a.ts", staged: false, unstaged: true, status: "modified" }],
   };
   const vcsBranches: GitBranchesSnapshot = {
-    isRepo: true, hasPrimaryRemote: true,
+    isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
     current: "main",
     branches: [
       { name: "main", current: true, isDefault: false, worktreePath: null, upstreamRef: "origin/main", headSha: "abc123" },
@@ -985,7 +985,7 @@ test("Phase 4 VCS RPC helpers target exact routes and bodies", async () => {
     entries: [],
   };
   const branchesSnapshot: GitBranchesSnapshot = {
-    isRepo: true, hasPrimaryRemote: true,
+    isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
     current: "main",
     branches: [
       { name: "main", current: true, isDefault: false, worktreePath: null, upstreamRef: "origin/main", headSha: "abc" },

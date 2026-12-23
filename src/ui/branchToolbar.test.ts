@@ -38,7 +38,7 @@ function snapshot(
   overrides: Partial<GitBranchesSnapshot> = {},
 ): GitBranchesSnapshot {
   return {
-    isRepo: true, hasPrimaryRemote: true,
+    isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
     branches,
     ...overrides,
   };

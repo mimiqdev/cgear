@@ -146,3 +146,11 @@ nsh test src/ui/checkpointRollback.test.tsx
 - 与上游仍有差异。详细和轻量订阅同时存在时，各自保留一个目录观察器。没有对外暴露单调 revision 或 refsRevision，当前检出分支名称不变时不会主动刷新全部候选引用。实际远程网络和非 Linux 宿主未验证。
 
 隔离验收通过。只读 WebSocket 测试覆盖初始分支、过期退订、外部切换、分离 HEAD、退出分支流后单独订阅详细状态。运行时夹具覆盖重连、旧 ID 和末位监听者释放。隔离 Chromium 在关闭 Changes 后验证收到 main 分支帧、底栏显示 main，且未重启详细状态读取。Rust 离线全工作区 443 项通过，默认忽略 2 项，NSH 类型检查、674 项测试、Web 打包与 Chromium 147 项通过。
+
+### 2026-12-24 · A60/A62 引用变化
+
+核对 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 VcsStatusBroadcaster.ts、GitVcsDriverCore.ts、packages/client-runtime/src/state/vcs.ts 和 BranchToolbar.tsx。T3 用引用版本使分支查询失效。C-Gear 对已有 for-each-ref 全集（含完整提交、被遮蔽及页外引用）计算 52 位指纹，分支分页和详细 WS 的 branches.refsRevision 共用该值。只比较相等性，非仓库返回 0。
+
+打开中的分支菜单仅旁听已有详细订阅，保留筛选和查询。基点列表随引用变化重读，翻页遇到不同版本重置游标。仅打开分支菜单不会启动后台 fetch，未开详细订阅时仍需重新打开或刷新。后台不会自动重载大补丁。
+
+隔离 vcs_branch_refs 13 项、a47_command_output_integration 的 vcs_ 3 项通过。打包 Web 的 --pr-worktree 6 项通过，含远程跟踪引用本地增删后已打开的 Remote 列表随之增删，原检出仍为 main。未连接真实远端。

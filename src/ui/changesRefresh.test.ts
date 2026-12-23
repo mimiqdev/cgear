@@ -34,7 +34,7 @@ function makeStatus(overrides: Partial<GitStatusSnapshot> = {}): GitStatusSnapsh
 
 function makeBranches(overrides: Partial<GitBranchesSnapshot> = {}): GitBranchesSnapshot {
   return {
-    isRepo: true, hasPrimaryRemote: true,
+    isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
     current: "main",
     branches: [{ name: "main", current: true, isDefault: false, worktreePath: null, upstreamRef: "origin/main" }],
     ...overrides,

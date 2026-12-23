@@ -199,7 +199,7 @@ function makeNetwork() {
   };
   const defaultBranches: Record<string, GitBranchesSnapshot> = {
     "t-review": {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       current: "feature",
       branches: [
         { name: "feature", current: true, isDefault: false, worktreePath: null },
@@ -207,13 +207,13 @@ function makeNetwork() {
       ],
     },
     "t-other": {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       current: "other",
       branches: [{ name: "other", current: true, isDefault: false, worktreePath: null }],
     },
   };
   const allBranches: GitBranchesSnapshot = {
-    isRepo: true, hasPrimaryRemote: true,
+    isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
     current: "feature",
     branches: [
       { name: "feature", current: true, isDefault: false, worktreePath: null },

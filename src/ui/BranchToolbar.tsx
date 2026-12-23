@@ -237,8 +237,9 @@ export function BranchToolbar(props: BranchToolbarProps) {
         ...buildBranchListRequestOptions({ refKind: kind, query, cursor }),
       });
       if (mine !== generation || !isCurrentContext(env, tid, epoch)) return;
-      if (append && branches()?.current !== snap.current && snap.isRepo) {
-        // Switching HEAD changes the first page and invalidates positional cursors.
+      if (append && snap.isRepo &&
+          (branches()?.current !== snap.current || branches()?.refsRevision !== snap.refsRevision)) {
+        // A changed ref set or checkout invalidates positional cursors.
         loadingMore.set(false);
         await loadBranches(env, tid, { refKind: kind, query, showSpinner: true });
         return;
@@ -292,6 +293,22 @@ export function BranchToolbar(props: BranchToolbarProps) {
       showSpinner: false,
       refKind: "local",
       query: "",
+    });
+  });
+
+  effect(() => {
+    const env = environmentId();
+    const tid = threadId();
+    const current = store();
+    if (!env || !tid || !current || !open() || busy() || newBranchOpen()) return;
+    const epoch = contextEpoch;
+    return current.vcsStatusStreams.observeRefs(tid, revision => {
+      if (!isCurrentContext(env, tid, epoch) || current !== store() || !open() ||
+          busy() || newBranchOpen() || imeComposing() || branches()?.refsRevision === revision) return;
+      clearSearchTimer();
+      loadingMore.set(false);
+      highlightedIndex.set(null);
+      void loadBranches(env, tid, { showSpinner: loading() });
     });
   });
 

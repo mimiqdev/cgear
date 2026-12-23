@@ -152,6 +152,21 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await atHead.waitFor();
       record("pr-fast-forward", gitRead("rev-parse", "review/32") === reviewTip &&
         gitRead("branch", "--show-current") === "main", "only the selected local review branch fast-forwards");
+      await client.keyboard.press("Escape");
+      const changes = client.getByTestId("inspector-tab-changes");
+      if (!await changes.isVisible()) await client.getByTestId("toggle-inspector").click();
+      await changes.click();
+      await client.getByTestId("vcs-branch").waitFor();
+      git("update-ref", "refs/remotes/origin/first", reviewBase);
+      await client.getByTestId("branch-toolbar-trigger").click();
+      await client.getByTestId("branch-filter-remote").click();
+      await client.getByTestId("branch-toolbar-option-origin/first").waitFor();
+      git("update-ref", "refs/remotes/origin/second", reviewTip);
+      await client.getByTestId("branch-toolbar-option-origin/second").waitFor();
+      git("update-ref", "-d", "refs/remotes/origin/first");
+      await client.getByTestId("branch-toolbar-option-origin/first").waitFor({state: "detached"});
+      record("refs-revision", await client.getByTestId("branch-toolbar-option-origin/second").isVisible() &&
+        gitRead("branch", "--show-current") === "main", "open remote filter follows ref creation and deletion without checkout");
       return;
     }
     {

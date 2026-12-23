@@ -15,7 +15,7 @@ function frame(subscriptionId: string, threadId = "t") {
     type: "vcsStatus" as const, threadId, subscriptionId,
     snapshot: {
       status: { rootPath: "/repo", branch: "main", hasPrimaryRemote: false, isDefaultRef: true, hasUpstream: false, aheadOfDefaultCount: 0, ahead: 0, behind: 0, entries: [] },
-      branches: { current: "main", isRepo: true, hasPrimaryRemote: false, branches: [] },
+      branches: { current: "main", isRepo: true, refsRevision: 1, hasPrimaryRemote: false, branches: [] },
       checkpoints: [],
     },
   };
@@ -102,4 +102,33 @@ test("branch-only viewers ignore stale ids across reconnect and release the last
   send("2", "late");
   expect(seen).toEqual(["main", "offline", "detached"]);
   expect(socket.calls).toEqual(["+t/1", "+t/2", "-t/2"]);
+});
+
+test("passive refs observers deduplicate accepted revisions and never request remote polling", () => {
+  const stream = new VcsStatusStreams();
+  const socket = transport();
+  stream.connect(socket);
+  const seen: number[] = [];
+  const release = stream.observeRefs("t", revision => seen.push(revision));
+  expect(socket.calls).toEqual([]);
+  const stop = stream.watch("t", () => {});
+  const emit = (revision: number, id = "1") => {
+    const value = frame(id);
+    stream.apply({ ...value, snapshot: { ...value.snapshot,
+      branches: { ...value.snapshot.branches, refsRevision: revision } } });
+  };
+  emit(8, "expired");
+  emit(8);
+  emit(8);
+  stream.apply(frame("1"));
+  emit(8);
+  emit(3);
+  expect(seen).toEqual([8, 3]);
+  stop();
+  expect(socket.calls).toEqual(["+t/1", "-t/1"]);
+  emit(9);
+  release();
+  stream.watch("t", () => {});
+  emit(1, "2");
+  expect(seen).toEqual([8, 3]);
 });

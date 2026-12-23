@@ -894,3 +894,29 @@ async fn head_watch_tracks_linked_checkout_replacements_index_and_common_reftabl
     fs::remove_dir_all(&tables).unwrap();
     assert!(timeout(Duration::from_secs(2), table.changed()).await.unwrap().is_err());
 }
+
+#[test]
+fn remote_only_ref_updates_invalidate_filtered_local_pages() {
+    let temp = TestDir::new("revision");
+    let repo = temp.path();
+    init_repo(repo);
+    let base = commit_empty_at(repo, "2025-01-01T00:00:00Z", "base");
+    let first = commit_empty_at(repo, "2025-01-02T00:00:00Z", "first");
+    git(repo, &["remote", "add", "origin", "."]);
+    let list = |kind, query: Option<&str>| {
+        git_list_branches_paged(repo, kind, query, 0, 1, false, false).unwrap()
+    };
+    let initial = list(GitRefKind::Local, None);
+    git(repo, &["update-ref", "refs/remotes/origin/main", &base]);
+    let second = list(GitRefKind::Local, None);
+    assert_eq!(initial.branches, second.branches);
+    assert_ne!(initial.refs_revision, second.refs_revision);
+    assert_eq!(list(GitRefKind::All, Some("missing")).refs_revision, second.refs_revision);
+    assert_eq!(list(GitRefKind::Remote, None).refs_revision, second.refs_revision);
+    git(repo, &["update-ref", "refs/remotes/origin/main", &first]);
+    let third = list(GitRefKind::Local, None);
+    assert_ne!(second.refs_revision, third.refs_revision);
+    assert!(third.refs_revision < (1 << 52));
+    fs::write(repo.join("local"), "unstaged").unwrap();
+    assert_eq!(list(GitRefKind::Local, None).refs_revision, third.refs_revision);
+}

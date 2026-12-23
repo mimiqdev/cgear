@@ -1170,6 +1170,19 @@ async fn vcs_remote_fetch_requires_operator_and_preserves_checkout_and_fetch_hea
         let change = recv_raw_json(receiver, timeout).await?;
         assert_eq!(change["snapshot"]["status"]["behind"], 1, "{change}");
     }
+    // A new remote-only branch does not affect the current branch or its counts.
+    // Both sockets must still get the same invalidation without exposing remote rows.
+    git(&upstream, &["branch", "background-only"])?;
+    let mut revision = None;
+    for receiver in [&mut a, &mut b] {
+        let change = recv_raw_json(receiver, timeout).await?;
+        let branches = &change["snapshot"]["branches"];
+        let updated = branches["refsRevision"].as_u64().expect("missing refsRevision");
+        assert_eq!(change["snapshot"]["status"]["behind"], 1);
+        assert_eq!(branches["branches"].as_array().unwrap().len(), 1);
+        assert_eq!(revision.get_or_insert(updated), &updated);
+    }
+    assert_eq!(git(&root, &["rev-parse", "team/background-only"])?, new);
     assert_eq!(git(&root, &["rev-parse", "team/main"])?, new);
     assert_eq!(git(&root, &["rev-parse", "HEAD"])?, old);
     assert_eq!(git(&root, &["status", "--porcelain"])?, "A  local.txt");

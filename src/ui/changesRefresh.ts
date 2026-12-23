@@ -36,7 +36,7 @@ export function gitStatusFingerprint(snapshot: GitStatusSnapshot | null): string
 export function gitBranchesFingerprint(snapshot: GitBranchesSnapshot | null): string {
   if (snapshot === null) return "null";
   return JSON.stringify([
-    snapshot.isRepo, snapshot.hasPrimaryRemote, snapshot.isAtRepositoryRoot ?? null,
+    snapshot.refsRevision ?? null, snapshot.isRepo, snapshot.hasPrimaryRemote, snapshot.isAtRepositoryRoot ?? null,
     snapshot.current ?? null,
     snapshot.hasMore ?? null,
     snapshot.nextCursor ?? null,

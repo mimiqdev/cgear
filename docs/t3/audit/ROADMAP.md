@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-24 A60/A62 详细 Git 状态的 `branches.refsRevision` 变化会刷新已打开的分支菜单和对比基点列表。菜单本身不发起 fetch。隔离 Chromium 已验证 Remote 筛选下跟踪引用增删。
+
 2026-12-24 [A68 PR 头提交](a68-branch.md) 从 GitHub 或 Forgejo 快照读取可选 headSha。打开中的 PR 收到新提交提示后暂停提交翻页，主动刷新才替换列表。[来源仓库](a68-head.md) 已区分同仓、跨仓和未知，创建后按回执编号读回。新建隔离工作树支持按编号或链接预览 PR，创建前复查平台和取回的 Git 提交。已关联的单仓审阅分支可显式[快进工作树](a63-refresh.md)。仍缺原检出切换、已有分支复用和初始化脚本。
 
 2026-12-24 [A72 终端查找链接](a72-links.md) 通过隔离 Chromium 和真实 PTY 验证。查找结果中的工作区相对路径可打开文件并定位到行。当前以工作区根为基准，不跟随 shell 目录。

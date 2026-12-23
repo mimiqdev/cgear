@@ -290,6 +290,8 @@ pub enum WorkspaceFolderSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitBranchesSnapshot {
+    /// Opaque, JS-safe equality token for the complete local and remote ref set.
+    pub refs_revision: u64,
     pub is_repo: bool,
     pub has_primary_remote: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

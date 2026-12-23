@@ -120,7 +120,7 @@ export function WorktreeBaseDialog(props: {
         refKind: "all", includeMatchingRemoteRefs: true, query: query().trim(), limit: 40, cursor,
       });
       if (controller.signal.aborted) return;
-      if (cursor && incoming.current !== page()?.current) {
+      if (cursor && (incoming.current !== page()?.current || incoming.refsRevision !== page()?.refsRevision)) {
         page.set(null);
         selection.set(undefined);
         return void load();

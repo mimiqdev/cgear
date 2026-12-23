@@ -102,7 +102,7 @@ Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same brows
 
 ### PR review worktree
 
-Run `node .agents/skills/verify/scripts/drive.mjs --pr-worktree` with the isolated browser setup above. The test creates a temporary Git repository and uses a simulated GitHub response and local upload-pack for PR #32. Verify checkout, refusal with an untracked file, and explicit fast-forward after removing that fixture file. The original checkout must remain on main.
+Run `node .agents/skills/verify/scripts/drive.mjs --pr-worktree` with the isolated browser setup above. The test creates a temporary Git repository and uses a simulated GitHub response and local upload-pack for PR #32. Verify checkout, refusal with an untracked file, and explicit fast-forward after removing that fixture file. The original checkout must remain on main. Keep the Remote filter open while adding and deleting local tracking refs and verify the list follows both changes.
 
 ### Concurrent approval
 

@@ -1215,6 +1215,7 @@ pub fn git_list_branches_paged(
     if !probe.status.success() {
         if stderr_trim(&probe.stderr).starts_with("fatal: not a git repository") {
             return Ok(GitBranchesSnapshot {
+                refs_revision: 0,
                 is_repo: false, has_primary_remote: false, is_at_repository_root: None,
                 current: None, branches: Vec::new(), has_more: false, next_cursor: None, total_count: 0,
             });
@@ -1236,7 +1237,7 @@ pub fn git_list_branches_paged(
 
     let args = [
         "for-each-ref",
-        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname:short)",
+        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname:short)%09%(objectname)",
         "refs/heads",
         "refs/remotes",
     ];
@@ -1248,6 +1249,10 @@ pub fn git_list_branches_paged(
         ));
     }
 
+    // Include shadowed and off-page tracking refs. Reuse the existing read, even
+    // for local-only status, so an update need not change HEAD or ahead/behind.
+    let refs_revision = u64::from_str_radix(&sha256_hex(&output.stdout)[..13], 16)
+        .expect("13 hex digits fit in 52 bits");
     let current = current_branch(root);
     let mut locals = Vec::new();
     let mut remotes = Vec::new();
@@ -1256,7 +1261,7 @@ pub fn git_list_branches_paged(
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 5 {
+        if fields.len() != 6 {
             continue;
         }
         let full_ref = fields[0];
@@ -1420,6 +1425,7 @@ pub fn git_list_branches_paged(
     let branches = branches.into_iter().skip(start).take(end - start).collect();
 
     Ok(GitBranchesSnapshot {
+        refs_revision,
         is_repo: true,
         has_primary_remote: !remote_names_in_order.is_empty(),
         is_at_repository_root,

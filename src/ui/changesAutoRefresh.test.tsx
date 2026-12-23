@@ -54,7 +54,7 @@ function makeNetwork() {
   };
   const branches: Record<string, GitBranchesSnapshot> = {
     "t-a": {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       current: "main",
       branches: [
         { name: "main", current: true, isDefault: false, worktreePath: null },
@@ -62,7 +62,7 @@ function makeNetwork() {
       ],
     },
     "t-b": {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       current: "other",
       branches: [{ name: "other", current: true, isDefault: false, worktreePath: null }],
     },
@@ -169,7 +169,7 @@ test("background polling refreshes status and branches, pauses while hidden, and
       ],
     };
     net.branches["t-a"] = {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       current: "feature",
       branches: [
         { name: "main", current: false, isDefault: false, worktreePath: null },
@@ -203,7 +203,7 @@ test("background polling refreshes status and branches, pauses while hidden, and
     // Returning after the interval refreshes once immediately and resumes polling.
     net.statuses["t-a"] = { ...net.statuses["t-a"]!, branch: "resumed" };
     net.branches["t-a"] = {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       current: "resumed",
       branches: [{ name: "resumed", current: true, isDefault: false, worktreePath: null }],
     };
@@ -299,7 +299,7 @@ test("thread switches and late responses cannot overwrite newer state", async ()
     await app.waitUntil(() => app.texts().some((text) => text.includes("hold=0/1")));
     net.statuses["t-a"] = { ...net.statuses["t-a"]!, branch: "newer" };
     net.branches["t-a"] = {
-      isRepo: true, hasPrimaryRemote: true,
+      isRepo: true, refsRevision: 1, hasPrimaryRemote: true,
       current: "newer",
       branches: [{ name: "newer", current: true, isDefault: false, worktreePath: null }],
     };

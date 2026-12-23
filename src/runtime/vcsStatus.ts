@@ -64,8 +64,9 @@ class SnapshotStreams<Socket, Frame extends { threadId: string; subscriptionId: 
 
   apply(frame: Frame) {
     const target = this.targets.get(frame.threadId);
-    if (!this.socket || !target?.id || frame.subscriptionId !== target.id) return;
+    if (!this.socket || !target?.id || frame.subscriptionId !== target.id) return false;
     this.publish(target, frame.snapshot);
+    return true;
   }
 }
 
@@ -83,6 +84,39 @@ export class VcsStatusStreams extends SnapshotStreams<
   Pick<RpcWebSocket, "subscribeVcsStatus" | "unsubscribeVcsStatus">,
   Extract<WsServerFrame, { type: "vcsStatus" }>
 > {
+  private revisions = new Map<string, Set<(value: number) => void>>();
+
+  // Observers never start a detailed status subscription or a network fetch.
+  observeRefs(threadId: string, notify: (revision: number) => void) {
+    const listeners = this.revisions.get(threadId) ?? new Set<(value: number) => void>();
+    let seen: number | undefined;
+    const onRevision = (value: number) => {
+      if (seen === value) return;
+      seen = value;
+      notify(value);
+    };
+    listeners.add(onRevision);
+    this.revisions.set(threadId, listeners);
+    return () => {
+      listeners.delete(onRevision);
+      if (!listeners.size && this.revisions.get(threadId) === listeners) this.revisions.delete(threadId);
+    };
+  }
+
+  override apply(frame: Extract<WsServerFrame, { type: "vcsStatus" }>) {
+    if (!super.apply(frame)) return false;
+    const revision = frame.snapshot?.branches.refsRevision;
+    if (revision !== undefined) {
+      for (const notify of this.revisions.get(frame.threadId) ?? []) notify(revision);
+    }
+    return true;
+  }
+
+  override reset() {
+    this.revisions.clear();
+    super.reset();
+  }
+
   constructor() {
     super((socket, thread, id) => socket.subscribeVcsStatus(thread, id),
       (socket, thread, id) => socket.unsubscribeVcsStatus(thread, id));

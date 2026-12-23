@@ -225,6 +225,7 @@ export interface WorkspaceScanFoldersResult {
 }
 
 export interface GitBranchesSnapshot {
+  refsRevision: number;
   isRepo: boolean;
   hasPrimaryRemote: boolean;
   isAtRepositoryRoot?: boolean;

@@ -2386,6 +2386,8 @@ export function ChangesTab(props: ChangesTabProps) {
       if (wasNotAGitRepo || !sameGitStatus(previousStatus, nextStatus)) {
         status.set(nextStatus);
       }
+      const refsMoved = nextBranches?.refsRevision !== undefined &&
+        nextBranches.refsRevision !== branches()?.refsRevision;
       const checkpointsChanged = !sameCheckpoints(checkpoints(), nextCheckpoints);
       if (mode === "manual" || checkpointsChanged) {
         checkpoints.set(nextCheckpoints);
@@ -2412,6 +2414,8 @@ export function ChangesTab(props: ChangesTabProps) {
         if (mode === "manual") {
           void loadBranchBaseRefs();
           reloadActiveDiff();
+        } else if (refsMoved) {
+          void loadBranchBaseRefs();
         }
       } else if (diffScope() === "checkpoint") {
         const captured = nextCheckpoints.filter((entry) => entry.status === "captured");
