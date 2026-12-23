@@ -188,12 +188,6 @@ async fn send_transfer(
             "Close running terminals before handing off this thread.", true,
         ));
     }
-    let root = if req.mode == ThreadHandoffMode::WithWorkspace {
-        Some(resolve_thread_workspace_root(&state, &tid)?)
-    } else {
-        None
-    };
-
     // 1. Lock the source thread in Offered state before exporting/transferring.
     let offered = state
         .orchestrator
@@ -221,6 +215,18 @@ async fn send_transfer(
     // 2. Build portable transcript and optional workspace bundle. Cancel the Offered
     //    lock if local preparation fails so the thread stays usable.
     let prep: Result<HandoffTransferPayload, ApiError> = async {
+        if retrying {
+            let mut saved = state.orchestrator.pending_handoff_export(&offered)
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+            let ceiling = narrow_runtime_mode(link.max_runtime_mode, caller_ceiling);
+            saved.thread.runtime_mode = narrow_runtime_mode(saved.thread.runtime_mode, ceiling);
+            return Ok(saved);
+        }
+        let root = if req.mode == ThreadHandoffMode::WithWorkspace {
+            Some(resolve_thread_workspace_root(&state, &tid)?)
+        } else {
+            None
+        };
         let (transcript_items, portable_context) = state
             .orchestrator
             .build_portable_context(&tid)
@@ -290,13 +296,17 @@ async fn send_transfer(
     };
 
     // 3. Persist Released (read-only lock) durably BEFORE activating the target copy.
-    let released = state
-        .orchestrator
-        .mark_handoff_released(&offered.id)
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-
-    let summary = transfer_payload.thread.handoff.as_ref().and_then(|h| h.summary.clone());
+    let released = if retrying {
+        offered
+    } else {
+        match state.orchestrator.mark_handoff_released(&transfer_payload).await {
+            Ok(record) => record,
+            Err(err) => {
+                let _ = state.orchestrator.cancel_handoff(&offered.id).await;
+                return Err(ApiError::internal(err.to_string()));
+            }
+        }
+    };
 
     // 4. Push the payload to the target peer.
     //    - On deterministic 4xx peer rejection (e.g. missing target project), target did not
@@ -330,7 +340,7 @@ async fn send_transfer(
             ));
         }
         state.orchestrator
-            .record_handoff_delivery(&released.id, summary, Some(err_msg.clone()))
+            .record_handoff_delivery(&released.id, Some(err_msg.clone()))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
         return Err(ApiError::new(
@@ -342,7 +352,7 @@ async fn send_transfer(
     }
 
     let confirmed = state.orchestrator
-        .record_handoff_delivery(&released.id, summary, None)
+        .record_handoff_delivery(&released.id, None)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
     Ok(Json(confirmed))

@@ -137,7 +137,7 @@ Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authentica
 ./target/release/cgear peer-pair --host 192.168.1.20 --port 7319
 ```
 
-Close running terminals before starting a thread handoff. If delivery is uncertain, keep the source checkout intact and retry with the same destination server, project and mode. The source thread stays read-only. A retry reuses the original handoff ID and preserves edits on an already adopted target. See [handoff recovery](docs/t3/audit/a22-loopback-workspace.md).
+Close running terminals before starting a thread handoff. If delivery is uncertain, retry with the same destination server, project and mode. The source thread stays read-only. The local database stores the exported conversation and optional workspace bundle until confirmation or definitive refusal. A retry reuses the saved export and original handoff ID and preserves edits on an already adopted target. See [handoff recovery](docs/t3/audit/a22-loopback-workspace.md).
 
 Invite lifetimes (`invite --ttl-secs` and HTTP `ttlSecs`) range from 1 second to 30 days and default to 600 seconds. HTTP invites inherit the issuer’s scope and permission limits. Revoking a device through HTTP also closes its live WebSockets. CLI revocation is detected through database checks.
 

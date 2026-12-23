@@ -451,7 +451,14 @@ async fn adopt_handoff_with_authority_protects_target_env_and_existing_threads()
         )
         .await
         .unwrap();
-    source.mark_handoff_released(&offered.id).await.unwrap();
+    source.mark_handoff_released(&HandoffTransferPayload {
+        handoff_id: offered.id.clone(),
+        thread: source.get_thread_shell(&released_tid).unwrap().unwrap(),
+        transcript_items: Vec::new(),
+        portable_context: String::new(),
+        workspace_bundle: None,
+        target_project_id: Some(dst_project.clone()),
+    }).await.unwrap();
 
     let mut bad_hb_shell = source.get_thread_shell(&released_tid).unwrap().unwrap();
     bad_hb_shell.handoff = Some(active_handoff_record(

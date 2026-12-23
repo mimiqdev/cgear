@@ -1028,7 +1028,26 @@ async fn thread_handoff_state_machine_and_handback() {
         )
         .await
         .unwrap();
-    let released = source.mark_handoff_released(&offered2.id).await.unwrap();
+    // Build portable context (strips run_ids and keeps only user/assistant items).
+    let (items, portable_context) = source.build_portable_context(&thread_id).unwrap();
+    assert!(!items.is_empty());
+    assert!(portable_context.len() <= 32_000);
+    assert!(items.iter().all(|it| matches!(
+        it,
+        TurnItem::UserMessage { run_id: None, .. }
+            | TurnItem::AssistantMessage { run_id: None, .. }
+    )));
+
+    let src_shell = source.get_thread_shell(&thread_id).unwrap().unwrap();
+    let payload = HandoffTransferPayload {
+        handoff_id: offered2.id.clone(),
+        thread: src_shell,
+        transcript_items: items,
+        portable_context,
+        workspace_bundle: None,
+        target_project_id: Some(dst_project),
+    };
+    let released = source.mark_handoff_released(&payload).await.unwrap();
     assert_eq!(released.status, ThreadHandoffStatus::Released);
     assert!(source.cancel_handoff(&offered2.id).await.is_err());
 
@@ -1050,26 +1069,6 @@ async fn thread_handoff_state_machine_and_handback() {
     assert_eq!(blocked_send.status, CommandReceiptStatus::Rejected);
     assert!(blocked_send.error.unwrap().contains("read-only"));
 
-    // Build portable context (strips run_ids and keeps only user/assistant items).
-    let (items, portable_context) = source.build_portable_context(&thread_id).unwrap();
-    assert!(!items.is_empty());
-    assert!(portable_context.len() <= 32_000);
-    assert!(items.iter().all(|it| matches!(
-        it,
-        TurnItem::UserMessage { run_id: None, .. }
-            | TurnItem::AssistantMessage { run_id: None, .. }
-    )));
-
-    // Adopt on target host -> lands in approval-required, idle, no auto-run.
-    let src_shell = source.get_thread_shell(&thread_id).unwrap().unwrap();
-    let payload = HandoffTransferPayload {
-        handoff_id: offered2.id.clone(),
-        thread: src_shell,
-        transcript_items: items,
-        portable_context,
-        workspace_bundle: None,
-        target_project_id: Some(dst_project),
-    };
     let adopted_ws = WorkspaceBinding {
         mode: WorkspaceMode::Worktree,
         backend: WorkspaceBackendKind::GitWorktree,

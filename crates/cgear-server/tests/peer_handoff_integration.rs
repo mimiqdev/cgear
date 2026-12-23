@@ -2080,6 +2080,19 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
         assert_eq!(std::fs::read_to_string(wt_a.join("scratch.txt"))?, "untracked from A\n");
         assert!(run_git(&wt_a, &["diff", "--cached", "--name-only"]).is_empty());
     }
+    // The original checkout is no longer reachable after restarting the source.
+    drop(srv_a);
+    let moved = tmp.path().join("moved-source");
+    std::fs::rename(&wt_a, &moved)?;
+    let srv_a = spawn_test_server(&tmp.path().join("host-a"), "Host-A").await?;
+    let source = format!("{}/api/threads/{thread_id}", srv_a.base_url);
+    let start_url = format!("{source}/handoff/start");
+    let exports = || {
+        let db = srv_a.state.orchestrator.db().lock().unwrap();
+        db.connection().query_row("SELECT count(*) FROM pending_handoff_exports", [],
+            |row| row.get::<_, i64>(0)).unwrap()
+    };
+    assert_eq!(exports(), 1);
     // Import on B but drop the successful acknowledgement before A receives it.
     let listener = TcpListener::bind(addr).await?;
     let router = cgear_server::build_router(srv_b.state.clone()).layer(
@@ -2089,7 +2102,10 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
         }),
     );
     srv_b.task = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
-    let lost = attempt("with-workspace").await?;
+    let lost = client.post(&start_url).bearer_auth(&srv_a.admin_token)
+        .json(&json!({"linkId":link_id,"targetProjectId":project_b,"mode":"with-workspace"}))
+        .send().await?;
+    assert_eq!(exports(), 1);
     assert_eq!(lost.status(), 502);
     assert_eq!(lost.json::<Value>()?["code"], "handoff_transfer_failed");
     let adopted_root = std::fs::read_dir(&b_worktrees)?.next().unwrap()?.path();
@@ -2116,6 +2132,8 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
     let handoff_id = started["id"].as_str().unwrap().to_owned();
     assert_ne!(handoff_id, failed_handoff_id);
     assert_eq!(pending_id, handoff_id);
+    assert_eq!(exports(), 0);
+    std::fs::rename(&moved, &wt_a)?;
     assert_eq!(std::fs::read_to_string(adopted_root.join("after-import.txt"))?, "keep B changes");
     assert!(started["error"].is_null());
     let locked = client.post(&format!("{source}/files/write")).bearer_auth(&srv_a.admin_token)

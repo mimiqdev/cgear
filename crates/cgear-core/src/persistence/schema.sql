@@ -359,6 +359,12 @@ CREATE TABLE IF NOT EXISTS thread_handoffs (
     updated_at TEXT NOT NULL
 );
 
+-- Immutable outbound payload until adoption is confirmed or the initial offer is refused.
+CREATE TABLE IF NOT EXISTS pending_handoff_exports (
+    handoff_id TEXT PRIMARY KEY REFERENCES thread_handoffs(id) ON DELETE CASCADE,
+    payload BLOB NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_thread_handoffs_thread
     ON thread_handoffs(thread_id, created_at DESC);
 

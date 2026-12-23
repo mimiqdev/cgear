@@ -1062,12 +1062,24 @@ impl Orchestrator {
         created.context("failed to persist offered handoff")
     }
 
-    /// Atomically transitions the source thread's handoff to `Released` (making the
-    /// source copy read-only). Idempotent if already `Released`.
+    /// Read the original export without consulting the potentially missing checkout.
+    pub fn pending_handoff_export(&self, record: &ThreadHandoffRecord) -> Result<HandoffTransferPayload> {
+        let bytes: Vec<u8> = self.db.lock().expect("database mutex poisoned").connection()
+            .query_row("SELECT payload FROM pending_handoff_exports WHERE handoff_id = ?1",
+                [record.id.as_str()], |row| row.get(0))
+            .context("pending handoff export unavailable")?;
+        let payload: HandoffTransferPayload = serde_json::from_slice(&bytes)?;
+        validate_handoff_export(&payload, record)?;
+        Ok(payload)
+    }
+
+    /// Persist the export and release the source atomically before the first network attempt.
     pub async fn mark_handoff_released(
         &self,
-        handoff_id: &HandoffId,
+        payload: &HandoffTransferPayload,
     ) -> Result<ThreadHandoffRecord> {
+        let handoff_id = &payload.handoff_id;
+        let bytes = serde_json::to_vec(payload)?;
         let _guard = self.command_lock.lock().await;
         let now = IsoDateTime::now();
         let mut updated: Option<ThreadHandoffRecord> = None;
@@ -1091,6 +1103,10 @@ impl Orchestrator {
                     record.status
                 );
             }
+            let meta = validate_handoff_export(payload, &record)?;
+            tx.execute("INSERT INTO pending_handoff_exports (handoff_id, payload) VALUES (?1, ?2)",
+                params![handoff_id.as_str(), bytes])?;
+            record.summary = meta.summary.clone();
             record.status = ThreadHandoffStatus::Released;
             // A lost HTTP response or host restart must leave a resumable, read-only source.
             record.error = Some("Target confirmation pending.".into());
@@ -1120,7 +1136,6 @@ impl Orchestrator {
     pub async fn record_handoff_delivery(
         &self,
         handoff_id: &HandoffId,
-        summary: Option<HandoffWorkspaceSummary>,
         error: Option<String>,
     ) -> Result<ThreadHandoffRecord> {
         let _guard = self.command_lock.lock().await;
@@ -1139,7 +1154,9 @@ impl Orchestrator {
                 return Ok(InternalWrite::default());
             }
             record.error = error;
-            record.summary = summary;
+            if record.error.is_none() {
+                tx.execute("DELETE FROM pending_handoff_exports WHERE handoff_id = ?1", [handoff_id.as_str()])?;
+            }
             record.updated_at = IsoDateTime::now();
             PeerStore::save_handoff(tx, &record)?;
             thread.handoff = Some(record.clone());
@@ -1213,6 +1230,7 @@ impl Orchestrator {
             if record.status == ThreadHandoffStatus::Adopted {
                 anyhow::bail!("cannot fail handoff {handoff_id} after it has been adopted");
             }
+            tx.execute("DELETE FROM pending_handoff_exports WHERE handoff_id = ?1", [handoff_id.as_str()])?;
             record.status = ThreadHandoffStatus::Failed;
             record.error = Some(error.clone());
             record.updated_at = now.clone();
@@ -1536,6 +1554,10 @@ impl Orchestrator {
             if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &payload.thread.id)? {
                 check_handoff_existing_thread(&existing, caller_fencing.as_ref(), &source_env)?;
                 check_receive_project(&payload, &existing)?;
+                // A valid handback also settles a missing acknowledgement of the move out.
+                if let Some(previous) = &existing.handoff {
+                    tx.execute("DELETE FROM pending_handoff_exports WHERE handoff_id = ?1", [previous.id.as_str()])?;
+                }
 
                 let handoff_record = ThreadHandoffRecord {
                     id: payload.handoff_id.clone(),
@@ -8719,6 +8741,26 @@ impl std::fmt::Display for HandoffImportConflict {
 }
 
 impl std::error::Error for HandoffImportConflict {}
+
+fn validate_handoff_export<'a>(
+    payload: &'a HandoffTransferPayload,
+    record: &ThreadHandoffRecord,
+) -> Result<&'a ThreadHandoffRecord> {
+    let meta = payload.thread.handoff.as_ref().context("missing export metadata")?;
+    anyhow::ensure!(
+        payload.handoff_id == record.id
+            && meta.id == record.id
+            && meta.thread_id == record.thread_id
+            && payload.thread.id == record.thread_id
+            && meta.mode == record.mode
+            && meta.source_environment_id == record.source_environment_id
+            && meta.target_environment_id == record.target_environment_id
+            && meta.target_project_id == record.target_project_id
+            && payload.target_project_id == record.target_project_id,
+        "handoff export does not match offer"
+    );
+    Ok(meta)
+}
 
 fn check_receive_project(payload: &HandoffTransferPayload, existing: &ThreadShell) -> Result<()> {
     if payload.target_project_id.as_ref().is_some_and(|id| id != &existing.project_id) {
