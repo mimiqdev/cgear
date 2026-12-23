@@ -135,7 +135,11 @@ pub enum WsClientFrame {
     #[serde(rename_all = "camelCase")]
     SubscribeVcsStatus { thread_id: ThreadId, subscription_id: String },
     #[serde(rename_all = "camelCase")]
+    SubscribeVcsBranch { thread_id: ThreadId, subscription_id: String },
+    #[serde(rename_all = "camelCase")]
     UnsubscribeVcsStatus { thread_id: ThreadId, subscription_id: String },
+    #[serde(rename_all = "camelCase")]
+    UnsubscribeVcsBranch { thread_id: ThreadId, subscription_id: String },
     #[serde(rename_all = "camelCase")]
     SubscribePullRequest { thread_id: ThreadId, subscription_id: String },
     #[serde(rename_all = "camelCase")]
@@ -251,6 +255,12 @@ pub enum WsServerFrame {
         message: ThreadStreamMessage,
     },
     #[serde(rename_all = "camelCase")]
+    VcsBranch {
+        thread_id: ThreadId,
+        subscription_id: String,
+        snapshot: Option<VcsBranchSnapshot>,
+    },
+    #[serde(rename_all = "camelCase")]
     VcsStatus {
         thread_id: ThreadId,
         subscription_id: String,
@@ -323,4 +333,11 @@ pub struct VcsStatusSnapshot {
     pub status: crate::workspace::GitStatusSnapshot,
     pub branches: crate::workspace::GitBranchesSnapshot,
     pub checkpoints: Vec<crate::workspace::CheckpointRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsBranchSnapshot {
+    pub is_repo: bool,
+    pub current: Option<String>,
 }

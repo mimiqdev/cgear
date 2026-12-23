@@ -17,6 +17,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     let interrupts = 0;
     const outputSubscriptions = [];
     const vcsFrames = [];
+    const branchFrames = [];
     const prFrames = [];
     const progressFrames = [];
     const terminalArrows = [];
@@ -64,6 +65,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           const frame = JSON.parse(message.toString());
           if (frame.type === "gitActionProgress") progressFrames.push({ frame, page });
           if (page === pages[0] && frame.type === "pullRequestStatus") prFrames.push(frame);
+          if (page === pages[0] && frame.type === "vcsBranch") branchFrames.push(frame);
           if (page === pages[0] && frame.type === "vcsStatus") vcsFrames.push(frame);
           if (frame.type === "commandResult" && approvalRequests.has(frame.requestId)) {
             replies.push(frame.receipt.status);
@@ -1101,7 +1103,12 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await client.getByTestId("inspector-close").click();
       await changes.waitFor({ state: "detached" });
       const before = polls;
+      const beforeSwitch = branchFrames.length;
       git("switch", "main");
+      await footerBranch.filter({hasText: "main"}).waitFor({timeout:6500});
+      record("branch-only", branchFrames.slice(beforeSwitch).some(f =>
+        f.threadId === threadId && f.snapshot?.isRepo && f.snapshot.current === "main" && !f.snapshot.status),
+        "external checkout updates the footer without reopening Changes");
       await client.waitForTimeout(1800);
       const lastVcs = vcsFrames.filter(f => f.threadId === threadId && f.type !== "vcsStatus").at(-1);
       record("changes-pause", polls === before && lastVcs?.type === "unsubscribeVcsStatus",

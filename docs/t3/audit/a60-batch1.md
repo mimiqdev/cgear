@@ -136,3 +136,13 @@ nsh test src/ui/checkpointRollback.test.tsx
 - Linux 通过 rustix inotify 监视各检出目录的 HEAD、index、HEAD.lock 移除和本地及公共 reftable 的 tables.list。按目录监听以跨越原子替换，事件后等待 60 毫秒合并刷新。目录失效时释放监视器并限频重建。各平台都保留共享轮询，用于普通文件编辑和事件遗漏。
 - 远端刷新批次的全量回归通过 Rust 427 项、NSH 644 项、类型检查和隔离打包 Chromium `drive.mjs --approval` 137 项，含关闭抓取和恢复 30 秒的持久化。加入 Linux 监视后重跑 `vcs_branch_refs` 12 项和 `a47_command_output_integration` 的两个 `vcs_` 用例，均通过。临时仓库中上游提交改变两个订阅者看到的落后数，HEAD、暂存文件及 FETCH_HEAD 不变。结构和审计脚本通过。
 - 未覆盖公网 SSH、真实 reftable 仓库或非 Linux 原生监视。reftable 用例模拟元数据写入。未移植 T3 私有对象暂存目录、电池策略、独立分支订阅和 refsRevision。抓取对象使用本地 Git 对象库。
+
+## 2026-12-24 A60 / A62 独立分支订阅
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/ws.ts:4880`、`apps/server/src/vcs/VcsStatusBroadcaster.ts:readHeadBranch`、`refreshBranchStatusCore` 和 Web `BranchToolbarBranchSelector.tsx`。历史 RPC 初筛保留原基线，当前入口已从手动查询扩展到 WS。
+
+- `subscribeVcsBranch`、`unsubscribeVcsBranch` 与 `vcsBranch` 按 threadId 和 subscriptionId 管理。要求 orchestration:read，沿用单连接 32 个 VCS 订阅上限。分支、详细状态和 PR 退订互不影响。每次发送前复核工作区归属。非仓库与分离 HEAD 分别用 isRepo=false 和 isRepo=true 配合 current=null 表示。
+- 同目录的分支观察者共享读取。分支通道仅查询 symbolic-ref，必要时查询 rev-parse，避免列出文件、扫描全部引用或拉取远程。Linux 复用 HeadWatch 实现，事件合并 60ms，监视可用时每 5 秒兜底，其他平台每秒读取，异常时 3 秒重试。底栏在首次列表读取后监听，离开前台、切换线程或执行分支操作时释放，重连后重订，收到不同检出状态才重读分支列表。
+- 与上游仍有差异。详细和轻量订阅同时存在时，各自保留一个目录观察器。没有对外暴露单调 revision 或 refsRevision，当前检出分支名称不变时不会主动刷新全部候选引用。实际远程网络和非 Linux 宿主未验证。
+
+隔离验收通过。只读 WebSocket 测试覆盖初始分支、过期退订、外部切换、分离 HEAD、退出分支流后单独订阅详细状态。运行时夹具覆盖重连、旧 ID 和末位监听者释放。隔离 Chromium 在关闭 Changes 后验证收到 main 分支帧、底栏显示 main，且未重启详细状态读取。Rust 离线全工作区 443 项通过，默认忽略 2 项，NSH 类型检查、674 项测试、Web 打包与 Chromium 147 项通过。

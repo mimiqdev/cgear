@@ -678,7 +678,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
     let mut shell_task: Option<JoinHandle<()>> = None;
     let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
     let mut progress = state.git_progress.subscribe();
-    let mut vcs_tasks = HashMap::<(bool, ThreadId), (String, JoinHandle<()>)>::new();
+    #[derive(Clone, Copy, Eq, PartialEq, Hash)]
+    enum VcsChannel { Status, Branch, PullRequest }
+    let mut vcs_tasks = HashMap::<(VcsChannel, ThreadId), (String, JoinHandle<()>)>::new();
     let mut command_output_tasks: HashMap<(ThreadId, TurnItemId), JoinHandle<()>> = HashMap::new();
     let mut terminal_tasks: HashMap<TerminalId, JoinHandle<()>> = HashMap::new();
     let mut peer_thread_tasks: HashMap<(PeerLinkId, ThreadId), JoinHandle<()>> = HashMap::new();
@@ -769,7 +771,11 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                 close_inactive(&mut socket, req_id, &err).await;
                                 break 'connection;
                             }
-                            let remote = matches!(&frame, WsClientFrame::SubscribePullRequest { .. } | WsClientFrame::UnsubscribePullRequest { .. });
+                            let channel = match &frame {
+                                WsClientFrame::SubscribePullRequest { .. } | WsClientFrame::UnsubscribePullRequest { .. } => VcsChannel::PullRequest,
+                                WsClientFrame::SubscribeVcsBranch { .. } | WsClientFrame::UnsubscribeVcsBranch { .. } => VcsChannel::Branch,
+                                _ => VcsChannel::Status,
+                            };
                             let observing = matches!(&frame, WsClientFrame::TerminalObserve { .. });
                             match frame {
                                 WsClientFrame::Ping { ts } => {
@@ -841,8 +847,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                     }
                                 }
                                 WsClientFrame::SubscribeVcsStatus { thread_id, subscription_id }
+                                | WsClientFrame::SubscribeVcsBranch { thread_id, subscription_id }
                                 | WsClientFrame::SubscribePullRequest { thread_id, subscription_id } => {
-                                    let key = (remote, thread_id.clone());
+                                    let key = (channel, thread_id.clone());
                                     vcs_tasks.retain(|_, (_, handle)| !handle.is_finished());
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
@@ -856,7 +863,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                         }
                                         match workspace_api::resolve_thread_workspace_root(&state, &thread_id) {
                                             Ok(root) => {
-                                                let handle = if remote {
+                                                let handle = if channel == VcsChannel::Branch {
+                                                    state.vcs_streams.start_branch(&state, root, thread_id, subscription_id.clone(), out_tx.clone())
+                                                } else if channel == VcsChannel::PullRequest {
                                                     state.pr_watcher.stream(&state, root, thread_id, subscription_id.clone(), out_tx.clone())
                                                 } else {
                                                     state.vcs_streams.start(&state, root, thread_id, subscription_id.clone(), out_tx.clone(),
@@ -869,8 +878,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                     }
                                 }
                                 WsClientFrame::UnsubscribeVcsStatus { thread_id, subscription_id }
+                                | WsClientFrame::UnsubscribeVcsBranch { thread_id, subscription_id }
                                 | WsClientFrame::UnsubscribePullRequest { thread_id, subscription_id } => {
-                                    let key = (remote, thread_id.clone());
+                                    let key = (channel, thread_id.clone());
                                     if vcs_tasks.get(&key).is_some_and(|(id, _)| *id == subscription_id)
                                         && let Some((_, handle)) = vcs_tasks.remove(&key) {
                                         handle.abort();

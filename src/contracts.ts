@@ -1650,6 +1650,10 @@ export interface TerminalReplayOptions {
   maxHistoryBytes?: number;
 }
 
+export interface VcsBranchSnapshot {
+  isRepo: boolean;
+  current: string | null;
+}
 export interface VcsStatusSnapshot {
   status: GitStatusSnapshot;
   branches: GitBranchesSnapshot;
@@ -1657,8 +1661,10 @@ export interface VcsStatusSnapshot {
 }
 
 export type WsClientFrame =
+  | { type: "subscribeVcsBranch"; threadId: ThreadId; subscriptionId: string }
   | { type: "subscribeVcsStatus"; threadId: ThreadId; subscriptionId: string }
   | { type: "subscribePullRequest"; threadId: ThreadId; subscriptionId: string }
+  | { type: "unsubscribeVcsBranch"; threadId: ThreadId; subscriptionId: string }
   | { type: "unsubscribeVcsStatus"; threadId: ThreadId; subscriptionId: string }
   | { type: "unsubscribePullRequest"; threadId: ThreadId; subscriptionId: string }
   | { type: "subscribeShell"; afterSeq?: number }
@@ -1696,6 +1702,7 @@ export type WsClientFrame =
 
 export type WsServerFrame =
   | { type: "gitActionProgress"; threadId: ThreadId; actionId: string; phase: string; hook?: GitHookProgress }
+  | { type: "vcsBranch"; threadId: ThreadId; subscriptionId: string; snapshot: VcsBranchSnapshot | null }
   | { type: "vcsStatus"; threadId: ThreadId; subscriptionId: string; snapshot: VcsStatusSnapshot | null }
   | { type: "pullRequestStatus"; threadId: ThreadId; subscriptionId: string; snapshot: ThreadPullRequestSnapshot }
   | { type: "shellEvent"; message: ShellStreamMessage }

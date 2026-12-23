@@ -69,6 +69,16 @@ class SnapshotStreams<Socket, Frame extends { threadId: string; subscriptionId: 
   }
 }
 
+export class VcsBranchStreams extends SnapshotStreams<
+  Pick<RpcWebSocket, "subscribeVcsBranch" | "unsubscribeVcsBranch">,
+  Extract<WsServerFrame, { type: "vcsBranch" }>
+> {
+  constructor() {
+    super((socket, thread, id) => socket.subscribeVcsBranch(thread, id),
+      (socket, thread, id) => socket.unsubscribeVcsBranch(thread, id));
+  }
+}
+
 export class VcsStatusStreams extends SnapshotStreams<
   Pick<RpcWebSocket, "subscribeVcsStatus" | "unsubscribeVcsStatus">,
   Extract<WsServerFrame, { type: "vcsStatus" }>

@@ -25,11 +25,13 @@ use crate::{
 mod remote;
 
 type Local = (GitStatusSnapshot, GitBranchesSnapshot);
-type Feed = watch::Receiver<Option<Arc<Local>>>;
+type Feed<T = Local> = watch::Receiver<Option<Arc<T>>>;
+type Feeds<T> = Arc<Mutex<HashMap<String, Weak<Feed<T>>>>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Streams {
-    local: Arc<Mutex<HashMap<String, Weak<Feed>>>>,
+    local: Feeds<Local>,
+    branches: Feeds<cgear_contracts::VcsBranchSnapshot>,
     remote: remote::Polls,
 }
 
@@ -41,8 +43,13 @@ fn read_local(root: &str) -> Option<Local> {
 }
 
 impl Streams {
-    fn feed(&self, root: String) -> (Arc<Feed>, Feed) {
-        let mut feeds = self.local.lock().expect("VCS feeds mutex poisoned");
+    fn feed<T: Send + Sync + 'static>(
+        sources: &Feeds<T>,
+        root: String,
+        read: fn(&str) -> Option<T>,
+        branch_only: bool,
+    ) -> (Arc<Feed<T>>, Feed<T>) {
+        let mut feeds = sources.lock().expect("VCS feeds mutex poisoned");
         if let Some(feed) = feeds.get(&root).and_then(Weak::upgrade) {
             // A returning viewer may have just mutated the checkout. Wait for
             // the next read instead of replaying the previous viewer's snapshot.
@@ -68,9 +75,25 @@ impl Streams {
                 let path = root.clone();
                 let result = tokio::select! {
                     _ = tx.closed() => break,
-                    value = tokio::task::spawn_blocking(move || read_local(&path)) => value.ok().flatten(),
+                    value = tokio::task::spawn_blocking(move || read(&path)) => value.ok().flatten(),
                 };
-                let delay = if result.is_some() { 1000 } else { 3000 };
+                let watched = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        watch.is_some()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                };
+                let delay = if result.is_none() {
+                    3000
+                } else if branch_only && watched {
+                    5000
+                } else {
+                    1000
+                };
                 // Tick even for unchanged Git state so thread-specific changes are observable.
                 if tx.send(result.map(Arc::new)).is_err() {
                     break;
@@ -97,6 +120,46 @@ impl Streams {
         (feed, rx)
     }
 
+    pub(crate) fn start_branch(
+        &self,
+        state: &AppState,
+        root: String,
+        thread_id: ThreadId,
+        subscription_id: String,
+        out: mpsc::UnboundedSender<Message>,
+    ) -> JoinHandle<()> {
+        let state = state.clone();
+        let (feed, mut rx) = Self::feed(
+            &self.branches,
+            root.clone(),
+            |p| vcs::branch_snapshot(Path::new(p)),
+            true,
+        );
+        tokio::spawn(async move {
+            let mut last = None;
+            while rx.changed().await.is_ok() {
+                let bound =
+                    resolve_thread_workspace_root(&state, &thread_id).is_ok_and(|p| p == root);
+                let snapshot = rx.borrow_and_update().as_deref().cloned().filter(|_| bound);
+                if last.as_ref() != Some(&snapshot) || !bound {
+                    last = Some(snapshot.clone());
+                    if !queue_frame(
+                        &out,
+                        &WsServerFrame::VcsBranch {
+                            thread_id: thread_id.clone(),
+                            subscription_id: subscription_id.clone(),
+                            snapshot,
+                        },
+                    ) || !bound
+                    {
+                        break;
+                    }
+                }
+            }
+            drop(feed);
+        })
+    }
+
     pub(crate) fn start(
         &self,
         state: &AppState,
@@ -107,7 +170,7 @@ impl Streams {
         operator: Option<cgear_contracts::SessionId>,
     ) -> JoinHandle<()> {
         let state = state.clone();
-        let (feed, mut rx) = self.feed(root.clone());
+        let (feed, mut rx) = Self::feed(&self.local, root.clone(), read_local, false);
         let polls = self.remote.clone();
         tokio::spawn(async move {
             let mut previous = None;

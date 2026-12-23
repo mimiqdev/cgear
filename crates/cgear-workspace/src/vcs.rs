@@ -114,6 +114,22 @@ pub(crate) fn current_branch(root: &Path) -> Option<String> {
     if branch.is_empty() { None } else { Some(branch) }
 }
 
+/// A branch-only subscription must not enumerate files, refs or remotes.
+pub fn branch_snapshot(root: &Path) -> Option<cgear_contracts::VcsBranchSnapshot> {
+    let current = current_branch(root);
+    let is_repo = if current.is_some() {
+        true
+    } else {
+        let probe = git_base_command(root).env("LC_ALL", "C")
+            .args(["rev-parse", "--git-dir"]).output().ok()?;
+        if !probe.status.success() && !stderr_trim(&probe.stderr).starts_with("fatal: not a git repository") {
+            return None;
+        }
+        probe.status.success()
+    };
+    Some(cgear_contracts::VcsBranchSnapshot { is_repo, current })
+}
+
 pub(crate) fn current_head(root: &Path) -> Option<String> {
     let output = run_git_output(root, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?;
     if !output.status.success() {

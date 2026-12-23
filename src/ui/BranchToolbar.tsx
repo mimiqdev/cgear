@@ -3,6 +3,7 @@ import {
   computed,
   effect,
   keymap,
+  lifecycle,
   Scroll,
   signal,
   untracked,
@@ -294,19 +295,22 @@ export function BranchToolbar(props: BranchToolbarProps) {
     });
   });
 
-  // Reuse accepted status reads and Changes subscriptions. Observations
-  // invalidate the list only, never initiate checkout or keep a socket alive.
+  // Observe only the checkout while the inspector is closed. A fresh
+  // subscription after a mutation or foreground transition covers missed changes.
+  const initialized = computed(() => branches() !== null || loadError() !== null);
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const checkout = store()?.observedCheckout();
-    if (!env || !tid || checkout?.threadId !== tid) return;
-    untracked(() => {
-      if (busy() || currentBranch() === checkout.branch) return;
+    const current = store();
+    if (!env || !tid || !current || !initialized() || busy() || lifecycle() === "background") return;
+    const epoch = contextEpoch;
+    return untracked(() => current.vcsBranchStreams.watch(tid, snapshot => {
+      if (!snapshot || !isCurrentContext(env, tid, epoch) || current !== store() || busy()) return;
+      if (branches()?.isRepo === snapshot.isRepo && currentBranch() === snapshot.current) return;
       clearSearchTimer();
       loadingMore.set(false);
       void loadBranches(env, tid, { showSpinner: loading() });
-    });
+    }));
   });
 
   effect(() => {

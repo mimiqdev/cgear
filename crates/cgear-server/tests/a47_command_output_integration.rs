@@ -1193,3 +1193,56 @@ async fn vcs_remote_fetch_requires_operator_and_preserves_checkout_and_fetch_hea
     assert_eq!(git(&root, &["rev-parse", "team/main"])?, new);
     Ok(())
 }
+
+#[tokio::test]
+async fn vcs_branch_observes_checkout_without_file_updates_or_detailed_subscription() -> Result<()> {
+    let srv = TestServer::start().await?;
+    let (_, token) = srv.exchange_token(vec![AuthScope::OrchestrationRead], "branch reader")?;
+    let (_, thread_id) = srv.create_project_and_thread("branch-only").await?;
+    let root = srv._temp.path().join("branch-only");
+    let git = |args: &[&str]| -> Result<()> {
+        let result = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()?;
+        assert!(result.status.success(), "{result:?}");
+        Ok(())
+    };
+    git(&["init", "-b", "main"])?;
+    git(&["commit", "--allow-empty", "-m", "initial"])?;
+    let mut ws = srv.connect_ws(&token).await?;
+    let subscribe = WsClientFrame::SubscribeVcsBranch {
+        thread_id: thread_id.clone(),
+        subscription_id: "toolbar".into(),
+    };
+    let unsubscribe = |id: &str| WsClientFrame::UnsubscribeVcsBranch {
+        thread_id: thread_id.clone(),
+        subscription_id: id.into(),
+    };
+    let timeout = Duration::from_secs(7);
+    send_frame(&mut ws, &subscribe).await?;
+    let first = recv_raw_json(&mut ws, timeout).await?;
+    assert_eq!(first["type"], "vcsBranch");
+    assert_eq!(first["subscriptionId"], "toolbar");
+    assert_eq!(first["snapshot"], json!({"isRepo":true,"current":"main"}));
+    send_frame(&mut ws, &unsubscribe("expired")).await?;
+    git(&["switch", "-c", "feature"])?;
+    assert_eq!(recv_raw_json(&mut ws, timeout).await?["snapshot"]["current"], "feature");
+    std::fs::write(root.join("local.txt"), "untracked")?;
+    git(&["switch", "--detach"])?;
+    let detached = recv_raw_json(&mut ws, timeout).await?;
+    assert_eq!(detached["snapshot"], json!({"isRepo":true,"current":null}));
+    send_frame(&mut ws, &unsubscribe("toolbar")).await?;
+    send_frame(&mut ws, &WsClientFrame::SubscribeVcsStatus {
+        thread_id: thread_id.clone(),
+        subscription_id: "detail".into(),
+    }).await?;
+    assert_eq!(recv_raw_json(&mut ws, timeout).await?["type"], "vcsStatus");
+    git(&["switch", "main"])?;
+    let detail = recv_raw_json(&mut ws, timeout).await?;
+    assert_eq!(detail["type"], "vcsStatus");
+    assert_eq!(detail["snapshot"]["status"]["branch"], "main");
+    srv.shutdown().await;
+    Ok(())
+}

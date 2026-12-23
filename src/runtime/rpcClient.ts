@@ -1900,6 +1900,7 @@ export function normalizeTransportError(error: unknown): RpcWebSocketError {
 
 export interface RpcWebSocketHandlers {
   onShellMessage?: (message: ShellStreamMessage) => void;
+  onVcsBranch?: (frame: Extract<WsServerFrame, { type: "vcsBranch" }>) => void;
   onVcsStatus?: (frame: Extract<WsServerFrame, { type: "vcsStatus" }>) => void;
   onGitActionProgress?: (frame: Extract<WsServerFrame, { type: "gitActionProgress" }>) => void;
   onPullRequestStatus?: (frame: Extract<WsServerFrame, { type: "pullRequestStatus" }>) => void;
@@ -2008,6 +2009,9 @@ export class RpcWebSocket {
     await this.send(frame);
   }
 
+  async subscribeVcsBranch(threadId: ThreadId, subscriptionId: string): Promise<void> {
+    await this.send({ type: "subscribeVcsBranch", threadId, subscriptionId });
+  }
   async subscribeVcsStatus(threadId: ThreadId, subscriptionId: string): Promise<void> {
     await this.send({ type: "subscribeVcsStatus", threadId, subscriptionId });
   }
@@ -2015,6 +2019,9 @@ export class RpcWebSocket {
     await this.send({ type: "subscribePullRequest", threadId, subscriptionId });
   }
 
+  async unsubscribeVcsBranch(threadId: ThreadId, subscriptionId: string): Promise<void> {
+    await this.send({ type: "unsubscribeVcsBranch", threadId, subscriptionId });
+  }
   async unsubscribeVcsStatus(threadId: ThreadId, subscriptionId: string): Promise<void> {
     await this.send({ type: "unsubscribeVcsStatus", threadId, subscriptionId });
   }
@@ -2141,6 +2148,9 @@ export class RpcWebSocket {
     switch (frame.type) {
       case "shellEvent":
         this.handlers.onShellMessage?.(frame.message);
+        break;
+      case "vcsBranch":
+        this.handlers.onVcsBranch?.(frame);
         break;
       case "vcsStatus":
         this.handlers.onVcsStatus?.(frame);

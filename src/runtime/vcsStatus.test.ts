@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { PullRequestStreams, VcsStatusStreams } from "./vcsStatus";
+import { VcsBranchStreams, PullRequestStreams, VcsStatusStreams } from "./vcsStatus";
 
 function transport() {
   const calls: string[] = [];
@@ -82,4 +82,24 @@ test("PR reconnect rejects late frames and releases only the current subscriptio
   release();
   expect(events).toEqual(["main", "offline", "next"]);
   expect(calls).toEqual(["+t1", "+t2", "-t2"]);
+});
+
+test("branch-only viewers ignore stale ids across reconnect and release the last listener", () => {
+  const stream = new VcsBranchStreams();
+  const socket = transport();
+  const wire = { subscribeVcsBranch: socket.subscribeVcsStatus, unsubscribeVcsBranch: socket.unsubscribeVcsStatus };
+  const seen: string[] = [];
+  stream.connect(wire);
+  const release = stream.watch("t", value => seen.push(value ? value.current ?? "detached" : "offline"));
+  const send = (subscriptionId: string, current: string | null) =>
+    stream.apply({ type: "vcsBranch", threadId: "t", subscriptionId, snapshot: { isRepo: true, current } });
+  send("1", "main");
+  stream.disconnect(wire);
+  stream.connect(wire);
+  send("1", "stale");
+  send("2", null);
+  release();
+  send("2", "late");
+  expect(seen).toEqual(["main", "offline", "detached"]);
+  expect(socket.calls).toEqual(["+t/1", "+t/2", "-t/2"]);
 });

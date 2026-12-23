@@ -1,4 +1,4 @@
-import { PullRequestStreams, VcsStatusStreams } from "./vcsStatus";
+import { PullRequestStreams, VcsBranchStreams, VcsStatusStreams } from "./vcsStatus";
 import { trimTerminalChunks } from "./terminalHistory";
 import { CommandOutputStreams } from "./commandOutput";
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
@@ -119,7 +119,7 @@ export class EnvironmentStore {
     if (target && target.threadId === frame.threadId) target.report(frame.phase, frame.hook);
   }
 
-  readonly observedCheckout = signal<{ threadId: ThreadId; branch: string | null } | null>(null);
+  readonly vcsBranchStreams = new VcsBranchStreams();
   readonly vcsStatusStreams = new VcsStatusStreams();
   readonly pullRequestStreams = new PullRequestStreams();
   readonly commandOutputs = new CommandOutputStreams();
@@ -934,7 +934,7 @@ export class EnvironmentStore {
   /** Clears all cached server data (used when an environment is forgotten). */
   reset(): void {
     this.gitActions.clear();
-    this.observedCheckout.set(null);
+    this.vcsBranchStreams.reset();
     this.vcsStatusStreams.reset();
     this.pullRequestStreams.reset();
     this.commandOutputs.reset();

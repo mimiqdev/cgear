@@ -901,6 +901,7 @@ export class EnvironmentSupervisor {
       socketScope.active = false;
       if (this.socket === socket) {
         this.store.commandOutputs.disconnect(socket);
+        this.store.vcsBranchStreams.disconnect(socket);
         this.store.vcsStatusStreams.disconnect(socket);
         this.store.pullRequestStreams.disconnect(socket);
         this.clearPeerRetries();
@@ -978,6 +979,7 @@ export class EnvironmentSupervisor {
     try {
       if (!this.isSocketCurrent(socket, socketGeneration)) return;
       this.store.commandOutputs.connect(socket);
+      this.store.vcsBranchStreams.connect(socket);
       this.store.vcsStatusStreams.connect(socket);
       this.store.pullRequestStreams.connect(socket);
       const shellSeq = this.store.shellSeq();
@@ -1026,6 +1028,9 @@ export class EnvironmentSupervisor {
     return {
       onShellMessage: (message) => {
         if (isCurrent()) this.store.applyShellMessage(message);
+      },
+      onVcsBranch: frame => {
+        if (isCurrent()) this.store.vcsBranchStreams.apply(frame);
       },
       onVcsStatus: frame => {
         if (isCurrent()) this.store.vcsStatusStreams.apply(frame);
@@ -1150,6 +1155,7 @@ export class EnvironmentSupervisor {
     if (scope !== null) scope.active = false;
     const socket = this.socket;
     if (socket) this.store.commandOutputs.disconnect(socket);
+    if (socket) this.store.vcsBranchStreams.disconnect(socket);
     if (socket) this.store.vcsStatusStreams.disconnect(socket);
     if (socket) this.store.pullRequestStreams.disconnect(socket);
     this.socket = null;

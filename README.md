@@ -39,6 +39,8 @@ Edit a queued message and choose Undo to restore its previous text while it rema
 
 In the Web composer, a failed image upload keeps the preview and blocks sending until you retry or remove it. HTML code blocks offer a static preview. Mermaid and SVG blocks display source only. Use Open parent above a subagent’s composer to return to its parent thread.
 
+The branch picker follows external checkouts even when **Changes** is closed. Its foreground subscription reads the local branch name and repository state without fetching from a remote.
+
 While **Changes** is subscribed, the server can fetch the current branch’s upstream using the server’s Git configuration. This requires a subscriber with operation access and a writable thread. Under **Settings → General → Git fetch interval**, set the environment-wide interval in seconds (default 30, 0 disables background fetch). The first fetch can start immediately. Idle and failing repositories refresh less often. Fetch updates tracking refs and leaves your local branch, staged files and `FETCH_HEAD` alone.
 
 In **Changes**, choose **Review all** to page through the selected scope. Working Tree and Unstaged show tracked changes first, then include untracked files without staging them. The scan accepts up to 5,000 untracked files totaling at most 256 MiB. If the scan fails, review individual files or reduce the set and refresh.
