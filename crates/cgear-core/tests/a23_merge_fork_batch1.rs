@@ -38,6 +38,7 @@ struct FakeAdapter {
     native_prefix: String,
     supports_model_switch: bool,
     fail_next_open: Mutex<Option<String>>,
+    reject_next_start: Mutex<bool>,
     drop_next_turn_events: Mutex<bool>,
     open_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     state: Mutex<FakeState>,
@@ -56,6 +57,7 @@ impl FakeAdapter {
             native_prefix: native_prefix.to_owned(),
             supports_model_switch,
             fail_next_open: Mutex::new(None),
+            reject_next_start: Mutex::new(false),
             drop_next_turn_events: Mutex::new(false),
             open_gate: None,
             state: Mutex::new(FakeState::default()),
@@ -171,6 +173,9 @@ impl ProviderAdapter for FakeAdapter {
             st.started.push(input.clone());
             st.senders.get(&input.session_id).cloned()
         };
+        if std::mem::take(&mut *self.reject_next_start.lock().unwrap()) {
+            return Err(ProviderAdapterError::TurnStartFailed("start rejected".into()));
+        }
         let drop_events = {
             let mut flag = self.drop_next_turn_events.lock().expect("lock");
             let v = *flag;
@@ -1630,4 +1635,58 @@ async fn restart_preserves_idempotency_resumes_native_with_pending_merge_and_ded
 
         worker.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn imported_transcript_survives_failed_open_and_is_delivered_once() {
+    let source = make_orchestrator();
+    let (_, tid) = setup_project_and_thread(&source, "p1", "m1").await;
+    let run = send_msg(&source, &tid, "REMOTE REQUEST", false).await;
+    settle_run(&source, &tid, &run, "REMOTE ANSWER").await;
+    let (items, _) = source.build_portable_context(&tid).unwrap();
+    let dir = TempDirGuard::new("cgear-handoff-reopen");
+    let reopen = || Orchestrator::new(
+        Database::open(&dir.0.join("target.db")).unwrap(),
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let dest = reopen();
+    let pid = create_project(&dest, "target", "p1").await;
+    let payload = cgear_contracts::HandoffTransferPayload {
+        handoff_id: cgear_contracts::HandoffId::generate(),
+        thread: source.get_thread_shell(&tid).unwrap().unwrap(),
+        transcript_items: items,
+        portable_context: "UNTRUSTED".into(),
+        workspace_bundle: None,
+        target_project_id: Some(pid),
+    };
+    dest.adopt_handoff(payload.clone(), None).await.unwrap();
+    drop(dest);
+    let dest = reopen();
+    let adapter = Arc::new(FakeAdapter::new("p1", ProviderDriverKind::Pi, "nt", true));
+    adapter.fail_next_open("boom");
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Pi 1", true);
+    let worker = EffectWorker::start(dest.clone(), registry);
+    let failed = send_msg(&dest, &tid, "FAILED OPEN", false).await;
+    assert_eq!(wait_for_run_terminal(&dest, &failed).await, RunStatus::Failed);
+    *adapter.reject_next_start.lock().unwrap() = true;
+    let rejected = send_msg(&dest, &tid, "REJECTED", false).await;
+    assert_eq!(wait_for_run_terminal(&dest, &rejected).await, RunStatus::Failed);
+    assert!(adapter.started_inputs()[0].message.text.contains("REMOTE ANSWER"));
+    let retry = send_msg(&dest, &tid, "RETRY", false).await;
+    assert_eq!(wait_for_run_terminal(&dest, &retry).await, RunStatus::Completed);
+    let prompt = &adapter.started_inputs()[1].message.text;
+    assert_eq!(prompt.matches("REMOTE REQUEST").count(), 1, "{prompt}");
+    assert_eq!(prompt.matches("REMOTE ANSWER").count(), 1, "{prompt}");
+    assert!(prompt.ends_with("[Current request]\nRETRY"));
+    assert!(!prompt.contains("REJECTED") && !prompt.contains("FAILED OPEN") && !prompt.contains("UNTRUSTED"));
+
+    dest.adopt_handoff(payload, None).await.unwrap();
+    let next = send_msg(&dest, &tid, "NEXT", false).await;
+    assert_eq!(wait_for_run_terminal(&dest, &next).await, RunStatus::Completed);
+    assert_eq!(adapter.started_inputs()[2].message.text, "NEXT");
+    worker.shutdown().await;
 }

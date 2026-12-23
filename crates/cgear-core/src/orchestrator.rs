@@ -1516,14 +1516,14 @@ impl Orchestrator {
 
                 for mut item in portable_items {
                     let item_id = turn_item_id(&item).clone();
-                    if ProjectionStore::get_turn_item(tx, &item_id)?.is_some() {
+                    if ProjectionStore::get_turn_item_for_thread(tx, &existing.id, &item_id)?.is_some() {
                         continue;
                     }
                     set_turn_item_thread(&mut item, existing.id.clone());
                     if let Some(preview) = turn_item_preview(&item) {
                         existing.latest_message_preview = Some(preview);
                     }
-                    ProjectionStore::upsert_turn_item(tx, &item)?;
+                    ProjectionStore::insert_import_item(tx, &item)?;
                     events.push(thread_event(
                         &existing.id,
                         OrchestrationEvent::TurnItemUpserted { item },
@@ -1623,7 +1623,7 @@ impl Orchestrator {
                     if let Some(preview) = turn_item_preview(&item) {
                         thread.latest_message_preview = Some(preview);
                     }
-                    ProjectionStore::upsert_turn_item(tx, &item)?;
+                    ProjectionStore::insert_import_item(tx, &item)?;
                     events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::TurnItemUpserted { item },
@@ -8907,18 +8907,11 @@ fn bound_portable_items(items: &[TurnItem], max_bytes: usize) -> Vec<TurnItem> {
             _ => continue,
         };
 
-        let text_len = match &portable {
-            TurnItem::UserMessage { text, .. } => text.len() + "\n\nUser:\n".len(),
-            TurnItem::AssistantMessage { text, .. } => text.len() + "\n\nAssistant:\n".len(),
-            _ => 0,
-        };
+        let Some((label, text)) = portable_line(&portable) else { continue };
+        let overhead = label.len() + ":\n".len();
+        let text_len = text.len() + overhead + "\n\n".len();
         if used_bytes + text_len > max_bytes {
             if selected.is_empty() {
-                let overhead = match &portable {
-                    TurnItem::UserMessage { .. } => "User:\n".len(),
-                    TurnItem::AssistantMessage { .. } => "Assistant:\n".len(),
-                    _ => 0,
-                };
                 let budget = max_bytes.saturating_sub(overhead);
                 let truncated = truncate_utf8_suffix(
                     match &portable {
@@ -8970,14 +8963,25 @@ fn format_portable_context(items: &[TurnItem], max_bytes: usize) -> String {
     }
 }
 
+fn portable_line(item: &TurnItem) -> Option<(&'static str, &str)> {
+    match item {
+        TurnItem::UserMessage { created_by, text, .. } => {
+            let role = match created_by {
+                Actor::User => "User",
+                Actor::Agent => "Agent",
+                Actor::System => "System",
+            };
+            Some((role, text))
+        }
+        TurnItem::AssistantMessage { text, .. } => Some(("Assistant", text)),
+        _ => None,
+    }
+}
+
 fn format_portable_context_body(items: &[TurnItem], max_bytes: usize) -> String {
     let mut out = String::new();
     for item in items {
-        let (label, text) = match item {
-            TurnItem::UserMessage { text, .. } => ("User", text.as_str()),
-            TurnItem::AssistantMessage { text, .. } => ("Assistant", text.as_str()),
-            _ => continue,
-        };
+        let Some((label, text)) = portable_line(item) else { continue };
         let sep = if out.is_empty() { "" } else { "\n\n" };
         let chunk = format!("{sep}{label}:\n{text}");
         if out.len() + chunk.len() > max_bytes {

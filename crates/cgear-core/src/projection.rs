@@ -1228,6 +1228,39 @@ impl ProjectionStore {
         raw.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
     }
 
+    pub(crate) fn insert_import_item(tx: &Transaction<'_>, item: &TurnItem) -> Result<()> {
+        let (id, thread_id, ..) = turn_item_meta(item);
+        anyhow::ensure!(Self::get_turn_item(tx, id)?.is_none(), "duplicate handoff item");
+        Self::upsert_turn_item(tx, item)?;
+        tx.execute(
+            "INSERT INTO pending_import_items(thread_id, item_id) VALUES (?1, ?2)",
+            params![thread_id.as_str(), id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    // Starts are serialized per thread. A failed or skipped start leaves its rows
+    // available for the next attempt, including after a process restart.
+    pub(crate) fn bind_import_items(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        effect_id: &str,
+        history: &[TurnItem],
+    ) -> Result<Vec<TurnItem>> {
+        let mut stmt = conn.prepare(
+            "UPDATE pending_import_items SET effect_id=?2 WHERE thread_id=?1 RETURNING item_id",
+        )?;
+        let ids = stmt.query_map(params![thread_id.as_str(), effect_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(history.iter()
+            .filter(|item| ids.contains(turn_item_meta(item).0.as_str()))
+            .cloned()
+            .collect())
+    }
+
     pub fn upsert_turn_item(tx: &Transaction<'_>, item: &TurnItem) -> Result<()> {
         let (id, thread_id, run_id, item_type, created_at, updated_at) = turn_item_meta(item);
         let payload_json = serde_json::to_string(item)?;
@@ -2065,6 +2098,9 @@ impl ProjectionStore {
              WHERE effect_id = ?4",
             params![status, now.as_str(), error, effect_id],
         )?;
+        if succeeded {
+            tx.execute("DELETE FROM pending_import_items WHERE effect_id=?1", [effect_id])?;
+        }
         Ok(())
     }
 

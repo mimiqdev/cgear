@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS turn_items (
     UNIQUE (thread_id, ordinal)
 );
 
+-- Bind imported history to the attempted start, consuming only on successful settlement.
+CREATE TABLE IF NOT EXISTS pending_import_items (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES turn_items(id) ON DELETE CASCADE,
+    effect_id TEXT,
+    PRIMARY KEY (thread_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_import_effect ON pending_import_items(effect_id)
+    WHERE effect_id IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_turn_items_thread_ordinal
     ON turn_items(thread_id, ordinal ASC);
 

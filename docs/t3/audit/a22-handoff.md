@@ -95,3 +95,11 @@
 核对 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 ThreadImportService.ts 第 131–239 行。C-Gear 交接保留线程 ID。接收端使用按线程与交接 ID 有序获取的 64 槽互斥锁，覆盖预检、工作树准备和落库。已开始的接收任务独立于 HTTP 连接。预检和事务复用同一回执校验，检查源和目标环境、线程、项目、受限来源。合法的本机全权限重试仍可读取原回执。未指定项目的回交沿用现有绑定。
 
 两回环实例并发接收同一工作区包，得到相同回执，只新增一个工作树。改换项目、线程返回 409，再次重放保留本地新改动。a22_handoff_fencing 3 项、a22_handoff_integration 4 项、peer_handoff_integration 8 项通过。Chromium --handoff 6 项通过，证据 `2026-12-23T20-14-06-706Z-f7ea57fa-b5b2-4bc7-bafd-0aa1e84106d5`。锁限同一服务实例，未验证准备工作树后断电、物理双机与独立 MCP 导入。
+
+## 2026-12-24 导入后首次投递
+
+对照 T3 Code `739704f1` 的 `apps/server/src/orchestration-v2/ThreadImportService.ts` 与 `packages/contracts/src/orchestratorMcp.ts`。Direct-IP 交接继续保留线程 ID。首次接收和回交仅标记本次新增的历史条目，重复回执不追加。模型上下文从已保存的条目按序生成，最多 16,000 字节，区分用户、代理、系统和助手，忽略载荷中独立的 portable_context 字符串。分叉和切换模型服务已携带历史时只生成一份摘要。
+
+`pending_import_items` 只存条目引用和对应的 StartTurn 出箱 ID。成功结算与清理在同一事务内执行。失败或跳过后下次可重新绑定。适配器已接收但服务在成功落盘前硬退出的窗口仍存在，不能保证外部模型恰好执行一次。
+
+修复前假适配器只收到 RETRY。修复后临时 SQLite 重开、首次 open_session 失败、start_turn 拒绝、成功重试和回执重放连续通过。a22_handoff_fencing、a23_merge_fork_batch1、a50_transition_batch1、a22_handoff_integration、peer_handoff_integration 共 34 项通过。隔离 Chromium --handoff 6 项通过，证据 `2026-12-23T20-18-44-155Z-395df4cd-bc8a-47b7-b30b-c747334f4c8c`，浏览器覆盖接管权限。独立 MCP 导入、真实双机与真实供应商待验。

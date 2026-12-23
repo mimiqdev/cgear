@@ -2362,6 +2362,10 @@ async fn execute_effect(
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
                     let all_items = ProjectionStore::list_context_items(conn, thread_id)?;
+                    let imported = ProjectionStore::bind_import_items(
+                        conn, thread_id, &stored.effect_id, &all_items,
+                    )?;
+                    // Provider switches and first fork turns already include imported history.
                     let digest = if need_prior_items {
                         let prior_items: Vec<TurnItem> = all_items
                             .iter()
@@ -2373,7 +2377,10 @@ async fn execute_effect(
                             PORTABLE_HANDOFF_MAX_BYTES,
                         )
                     } else {
-                        None
+                        Orchestrator::format_portable_context_digest(
+                            &imported,
+                            PORTABLE_HANDOFF_MAX_BYTES,
+                        )
                     };
                     let pending_merge_fork_note = if all_items.iter().any(|item| {
                         matches!(
@@ -2402,8 +2409,10 @@ async fn execute_effect(
                 if let Some(digest) = digest {
                     let header = if acquisition.is_provider_switch {
                         "[Context handoff from previous provider session]"
-                    } else {
+                    } else if is_fork_first_turn {
                         "[Forked conversation history]"
+                    } else {
+                        "[Conversation from previous environment]"
                     };
                     sections.push(format!("{header}\n{digest}"));
                 }
