@@ -163,6 +163,17 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         await list.getByText(/Review sample 6000$/).first().waitFor();
         record("diff-" + mode, mounted < 200 && await list.getByText(/Review sample /).count() < 200,
           "reached last of 6000 changes, initially mounted " + mounted + " lines");
+        await list.getByText(/Review sample 5996$/).first().click();
+        const target = client.getByTestId("vcs-review-composer-target");
+        await target.waitFor();
+        const start = Number((await target.innerText()).split(":").pop());
+        await list.getByText(/Review sample 5998$/).first().click({ modifiers: ["Shift"] });
+        await target.filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
+        await client.getByTestId("vcs-review-comment-quote").click();
+        const notes = client.getByTestId("vcs-review-annotations");
+        await notes.filter({hasText: "+" + start + " to +" + (start + 2)}).waitFor();
+        record("review-range-" + mode, Number.isFinite(start), "Shift-click quotes three added lines");
+        await client.getByTestId("vcs-clear-review").click();
       }
       await splitToggle.click();
       fs.writeFileSync(readme, original);

@@ -225,7 +225,7 @@ const sampleEnvA: SavedEnvironment = {
   maxRuntimeMode: "auto",
 };
 
-test("NSH 0.10.1 credential capability reports unavailable and fails closed", async () => {
+test("NSH 0.11.0 credential capability reports unavailable and fails closed", async () => {
   await Storage.clear();
 
   const capability = detectNshCredentialStorageCapability();
@@ -233,7 +233,7 @@ test("NSH 0.10.1 credential capability reports unavailable and fails closed", as
   expect(capability.persistent).toBe(false);
   expect(capability.protection).toBe("unavailable");
   expect(capability.backend).toBe("none");
-  expect(capability.reason?.includes("NSH 0.10.1")).toBe(true);
+  expect(capability.reason?.includes("NSH 0.11.0")).toBe(true);
   expect(capability.reason?.includes("Storage")).toBe(true);
 
   const unavailable = createUnavailableCredentialStore();

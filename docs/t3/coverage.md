@@ -1,6 +1,15 @@
 # 移植差距与验收矩阵
 
-2026-12-24 [A65](audit/a65-ui-batch2.md) 同文件同侧范围批注、引用和重定位通过 18 项定向检查。真实 Shift 点击与持久化待验。
+## NSH 0.11.0 复核 · 2026-12-24
+
+在 A65 合入后执行 `nsh upgrade stable`，确认版本为 0.11.0（02c8f4f）。`nsh check` 通过，`nsh test` 479 项通过，`nsh package . --target web` 成功。以下复核以 T3 Code `739704f1` 为基准，详细复现与复测条件保留在各模块历史记录。
+
+- A27 组合输入、A31 浏览器回焦和 Ctrl+滚轮读数已解除对应限制。候选确认与跨环境恢复有无头回归。物理 IME 和触摸板仍待实测。
+- **DELAY A31 画布与图像剪贴板**。0.11.0 无头宿主创建 4×4 OffscreenCanvas，调用 fillRect 后 convertToBlob 仍报 “this platform renders no offscreen canvases”。test.d.ts 的 clipboard() 仍只返回字符串或 null。待宿主支持像素导出与图像断言后复测。
+- **DELAY A19、A29**。只读核对 0.11.0 生成的 index.d.ts 第 470 行与 base.d.ts 第 5729 行。Storage 仍无系统密钥环接口，TerminalRef.text() 仍返回全屏与滚动历史，缺少选区坐标。待宿主提供对应接口后按下方 A19 与 A29 用例复测。
+- **DELAY A38 动态预览**。0.11.0 的 WebViewHostProps 支持 javaScriptEnabled 和 allowNavigation，Web 宿主 nsh.js 第 10645 行的沙箱默认仍允许表单、弹窗和下载。尚无覆盖各宿主的禁外联及本地资源隔离验收，继续使用静态子集。
+
+2026-12-24 [A65](audit/a65-ui-batch2.md) 同文件同侧范围批注、引用和重定位通过 18 项定向检查。统一与并排视图的 Shift 点击已通过隔离 Chromium 验证，跨页面刷新持久化待补。
 
 2026-12-24 [A32](audit/a32-batch1.md) 排队输入仅在 Composer 显示，取消后隐藏，转引导只保留运行轮次中的消息。
 

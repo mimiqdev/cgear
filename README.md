@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  Direct-IP Rust + <a href="https://nsh.dev">NSH 0.10.1</a> port of <a href="https://github.com/pingdotgg/t3code">T3 Code</a> — self-hosted multi-agent orchestration without cloud relays.
+  Direct-IP Rust + <a href="https://nsh.dev">NSH 0.11.0</a> port of <a href="https://github.com/pingdotgg/t3code">T3 Code</a> — self-hosted multi-agent orchestration without cloud relays.
 </p>
 
 ## Highlights

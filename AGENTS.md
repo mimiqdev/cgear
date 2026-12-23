@@ -1,6 +1,6 @@
 # C-Gear (`cgear`) Agent Guide
 
-Direct-IP Rust + NSH 0.10.1 port of T3 Code (`/tmp/t3code`).
+Direct-IP Rust + NSH 0.11.0 port of T3 Code (`/tmp/t3code`).
 
 ## Development policy
 - Work autonomously in small batches. Audit the full port, prioritize blockers to everyday use, implement, verify, integrate and continue. Escalate major product decisions or genuine blockers.
