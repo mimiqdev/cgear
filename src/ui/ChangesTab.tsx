@@ -1,5 +1,6 @@
 import type { Accessor } from "nsh";
-import { cleanup, computed, effect, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
+import type { ViewRef } from "nsh";
 import { Button, Dialog, Input, Select, Switch } from "nsh/base";
 
 import type {
@@ -41,7 +42,6 @@ import {
 } from "./checkpointDiffRepositories";
 import {
   checkpointStatusMeta,
-  classifyDiffLines,
   describeError,
   dispatchChecked,
   formatClock,
@@ -50,6 +50,16 @@ import {
   type DiffDisplayLine,
   type VcsEntryRow,
 } from "./logic";
+import {
+  createReviewAnnotation,
+  formatReviewMessage,
+  parseReviewPatchSections,
+  resolveReviewAnnotations,
+  reviewLocationLabel,
+  type ReviewAnnotation,
+  type ReviewAnnotationContext,
+  type ReviewDiffLine,
+} from "./reviewDiff";
 import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChangesTabProps {
@@ -63,6 +73,8 @@ const SELECT_ITEM_CLASS =
   "h-7 flex-row items-center rounded-md px-2 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50";
 
 const WORKING_TREE_COMPARE_VALUE = "__working__";
+const AUTOMATIC_BASE_REF_VALUE = "__automatic__";
+const REVIEW_COMMITS_LIMIT = 100;
 
 type CheckpointDiffMode = "full_thread" | "turn_range" | "refs";
 
@@ -236,21 +248,6 @@ function diffLineClassList(
   };
 }
 
-type ReviewSide = "staged" | "unstaged";
-type ReviewLineKind = "add" | "del" | "context";
-
-interface ReviewDiffLine {
-  readonly text: string;
-  readonly kind: DiffDisplayLine["kind"];
-  readonly filePath: string;
-  readonly side: ReviewSide | null;
-  readonly lineNumber: number | null;
-  readonly oldLineNumber: number | null;
-  readonly newLineNumber: number | null;
-  readonly lineText: string;
-  readonly annotationKey: string | null;
-}
-
 type SplitDiffRow =
   | { readonly kind: "full"; readonly line: ReviewDiffLine }
   | {
@@ -259,23 +256,9 @@ type SplitDiffRow =
       readonly right: ReviewDiffLine | null;
     };
 
-interface ReviewAnnotation {
-  readonly id: string;
-  readonly filePath: string;
-  readonly side: ReviewSide;
-  readonly lineNumber: number;
-  readonly lineKind: ReviewLineKind;
-  readonly lineText: string;
-  readonly comment: string;
-}
-
 interface ReviewCommentTarget {
-  readonly annotationKey: string;
-  readonly filePath: string;
-  readonly side: ReviewSide;
-  readonly lineNumber: number;
-  readonly lineKind: ReviewLineKind;
-  readonly lineText: string;
+  readonly line: ReviewDiffLine;
+  readonly contextKey: string;
 }
 
 interface GitOpFeedback {
@@ -383,128 +366,6 @@ function describeRollbackError(error: unknown): string {
   return sanitizeGitMessage(describeError(error)) || "Checkpoint rollback failed.";
 }
 
-function isReviewLineKind(kind: DiffDisplayLine["kind"]): kind is ReviewLineKind {
-  return kind === "add" || kind === "del" || kind === "context";
-}
-
-function reviewAnnotationKey(
-  filePath: string,
-  side: ReviewSide,
-  lineNumber: number,
-  lineKind: ReviewLineKind,
-): string {
-  return JSON.stringify([side, filePath, lineNumber, lineKind]);
-}
-
-function annotationKeyOf(annotation: ReviewAnnotation): string {
-  return reviewAnnotationKey(
-    annotation.filePath,
-    annotation.side,
-    annotation.lineNumber,
-    annotation.lineKind,
-  );
-}
-
-function annotateDiffLines(
-  lines: readonly DiffDisplayLine[],
-  filePath: string,
-  side: ReviewSide | null,
-): ReviewDiffLine[] {
-  let oldLine = 1;
-  let newLine = 1;
-  let currentFile = filePath;
-  return lines.map((line) => {
-    if (line.kind === "meta") {
-      const gitMatch = /^diff --git a\/.+ b\/(.+)$/.exec(line.text);
-      if (gitMatch !== null && gitMatch[1] !== undefined) {
-        currentFile = gitMatch[1];
-      } else if (line.text.startsWith("+++ b/")) {
-        currentFile = line.text.slice(6);
-      }
-      return {
-        text: line.text,
-        kind: line.kind,
-        filePath: currentFile,
-        side: null,
-        lineNumber: null,
-        oldLineNumber: null,
-        newLineNumber: null,
-        lineText: line.text,
-        annotationKey: null,
-      };
-    }
-    if (line.kind === "hunk") {
-      const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line.text);
-      if (match !== null) {
-        oldLine = Number(match[1]);
-        newLine = Number(match[3]);
-      }
-      return {
-        text: line.text,
-        kind: line.kind,
-        filePath: currentFile,
-        side: null,
-        lineNumber: null,
-        oldLineNumber: null,
-        newLineNumber: null,
-        lineText: line.text,
-        annotationKey: null,
-      };
-    }
-    if (!isReviewLineKind(line.kind)) {
-      return {
-        text: line.text,
-        kind: line.kind,
-        filePath: currentFile,
-        side: null,
-        lineNumber: null,
-        oldLineNumber: null,
-        newLineNumber: null,
-        lineText: line.text,
-        annotationKey: null,
-      };
-    }
-    let lineNumber: number;
-    let oldLineNumber: number | null = null;
-    let newLineNumber: number | null = null;
-    let lineText: string;
-    if (line.kind === "del") {
-      lineNumber = oldLine;
-      oldLineNumber = oldLine;
-      oldLine += 1;
-      lineText = line.text.startsWith("-") ? line.text.slice(1) : line.text;
-    } else if (line.kind === "add") {
-      lineNumber = newLine;
-      newLineNumber = newLine;
-      newLine += 1;
-      lineText = line.text.startsWith("+") ? line.text.slice(1) : line.text;
-    } else {
-      lineNumber = newLine;
-      oldLineNumber = oldLine;
-      newLineNumber = newLine;
-      oldLine += 1;
-      newLine += 1;
-      lineText = line.text.startsWith(" ") ? line.text.slice(1) : line.text;
-    }
-    const effectiveSide = side;
-    const annotationKey =
-      effectiveSide !== null && currentFile !== ""
-        ? reviewAnnotationKey(currentFile, effectiveSide, lineNumber, line.kind)
-        : null;
-    return {
-      text: line.text,
-      kind: line.kind,
-      filePath: currentFile,
-      side: effectiveSide,
-      lineNumber,
-      oldLineNumber,
-      newLineNumber,
-      lineText,
-      annotationKey,
-    };
-  });
-}
-
 function buildSplitDiffRows(lines: readonly ReviewDiffLine[]): SplitDiffRow[] {
   const rows: SplitDiffRow[] = [];
   let dels: ReviewDiffLine[] = [];
@@ -551,33 +412,6 @@ function reviewLineHighlightClassList(
     "ring-1 ring-inset ring-primary/30": annotated && !commenting,
     "ring-1 ring-inset ring-primary/60": commenting,
   };
-}
-
-function markdownFence(contents: string): string {
-  let longest = 0;
-  for (const match of contents.matchAll(/`+/g)) {
-    longest = Math.max(longest, match[0].length);
-  }
-  return "`".repeat(Math.max(3, longest + 1));
-}
-
-function formatReviewMessage(annotations: readonly ReviewAnnotation[]): string {
-  const sections = annotations.map((annotation) => {
-    const fence = markdownFence(annotation.lineText);
-    const kindLabel =
-      annotation.lineKind === "add"
-        ? "added"
-        : annotation.lineKind === "del"
-          ? "deleted"
-          : "context";
-    const snippet = annotation.lineText === "" ? " " : annotation.lineText;
-    return [
-      `### \`${annotation.filePath}:${annotation.lineNumber}\` · ${annotation.side} · ${kindLabel}`,
-      `${fence}\n${snippet}\n${fence}`,
-      annotation.comment,
-    ].join("\n\n");
-  });
-  return ["## Review annotations", ...sections].join("\n\n");
 }
 
 interface VcsFileRowProps {
@@ -692,6 +526,16 @@ interface ReviewComposerProps {
 }
 
 function ReviewComposer(props: ReviewComposerProps) {
+  const targetLabel = computed(() => {
+    const target = props.target();
+    if (target === null) return "";
+    return reviewLocationLabel({
+      filePath: target.line.filePath ?? "",
+      lineNumber: target.line.lineNumber,
+      repositoryName: target.line.repositoryName,
+      repositoryRelativePath: target.line.repositoryRelativePath,
+    });
+  });
   return (
     <View
       class="gap-1.5 border-l-2 border-primary/60 bg-primary/5 px-2 py-2"
@@ -699,14 +543,23 @@ function ReviewComposer(props: ReviewComposerProps) {
     >
       <View class="flex-row items-center gap-1.5">
         <UiIcon name="quote" class="size-3 shrink-0 tint-primary" />
-        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground">
-          {`${props.target()?.filePath ?? ""}:${props.target()?.lineNumber ?? ""}`}
+        <Text
+          class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
+          testID="vcs-review-composer-target"
+        >
+          {targetLabel()}
         </Text>
       </View>
       <Input
         value={props.draft()}
         onChange={({ value }) => props.onDraftChange(value)}
         onSubmit={props.onSubmit}
+        onKeyDown={(event) => {
+          if (event.isComposing) return;
+          if (event.key === "Escape") {
+            props.onCancel();
+          }
+        }}
         placeholder="Add a review comment…"
         autoFocus
         autoCapitalize="none"
@@ -803,7 +656,11 @@ export function ChangesTab(props: ChangesTabProps) {
   const commits = signal<GitCommitSummary[]>([]);
   const commitsLoading = signal(false);
   const commitsError = signal<string | null>(null);
+  const commitsTruncated = signal(false);
   const selectedCommitSha = signal<string | null>(null);
+  const branchBaseRef = signal<string | null>(null);
+  const branchBaseRefs = signal<GitBranchesSnapshot | null>(null);
+  const branchBaseRefsLoading = signal(false);
 
   const checkpointMode = signal<CheckpointDiffMode>("full_thread");
   const checkpointFromTurn = signal<number>(0);
@@ -835,9 +692,15 @@ export function ChangesTab(props: ChangesTabProps) {
   let diffGeneration = 0;
   let activeDiffController: AbortController | null = null;
   let commitsGeneration = 0;
+  let activeCommitsController: AbortController | null = null;
+  let branchBaseRefsGeneration = 0;
   let reviewGeneration = 0;
   let rollbackGeneration = 0;
   let rollbackInFlight = false;
+  let commentOriginKey: string | null = null;
+  let reviewContextInitialized = false;
+  let lastReviewContextKey: string | null = null;
+  const lineRefs = new Map<string, ViewRef>();
 
   let mounted = true;
   let lifecycleState: ChangesLifecycleState = lifecycle();
@@ -896,11 +759,26 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     return base;
   });
-  const diffLines = computed(() => {
-    const patch = displayDiff();
-    if (patch === null) return [];
-    return classifyDiffLines(patch.patch);
+  const reviewPatchSections = computed(() => {
+    const base = diff();
+    if (base === null) return [];
+    if (diffScope() === "checkpoint" && checkpointMode() !== "refs") {
+      const turnDiff = checkpointTurnDiff();
+      if (turnDiff === null) {
+        return [{ patch: base.patch, fallbackPath: base.path ?? null }];
+      }
+      return checkpointRepositoryView().shownSections.map((section) => ({
+        patch: section.diff,
+        repositoryKey: section.key,
+        repositoryName: section.name,
+        repositoryRelativePath: section.relativePath,
+      }));
+    }
+    return [{ patch: base.patch, fallbackPath: base.path ?? null }];
   });
+  const reviewDiffLines = computed(() =>
+    parseReviewPatchSections(reviewPatchSections()),
+  );
   const showDiffStats = computed(() => {
     const current = displayDiff();
     if (current === null || current.binary) return false;
@@ -916,7 +794,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const diffStats = computed(() => {
     let additions = 0;
     let deletions = 0;
-    for (const line of diffLines()) {
+    for (const line of reviewDiffLines()) {
       if (line.kind === "add") additions += 1;
       else if (line.kind === "del") deletions += 1;
     }
@@ -939,30 +817,7 @@ export function ChangesTab(props: ChangesTabProps) {
       ? snapshot.baseRef
       : null;
   });
-  const reviewDiffLines = computed(() => {
-    const patch = displayDiff();
-    if (patch === null) return [];
-    const scope = diffScope();
-    const path = patch.path ?? "";
-    const canComment = isFileListScope(scope) && path !== "";
-    const side: ReviewSide | null = canComment
-      ? patch.staged
-        ? "staged"
-        : "unstaged"
-      : null;
-    return annotateDiffLines(diffLines(), path, side);
-  });
   const splitRows = computed(() => buildSplitDiffRows(reviewDiffLines()));
-  const annotationKeys = computed(
-    () => new Set(annotations().map(annotationKeyOf)),
-  );
-  const canSendReview = computed(
-    () =>
-      annotations().length > 0 &&
-      environmentId() !== null &&
-      threadId() !== null &&
-      !reviewBusy(),
-  );
   const currentBranch = computed(() => {
     const fromStatus = status()?.branch;
     if (fromStatus !== undefined && fromStatus !== "") return fromStatus;
@@ -979,6 +834,25 @@ export function ChangesTab(props: ChangesTabProps) {
     const current = currentBranch();
     if (current !== null && !items.some((item) => item.value === current)) {
       items.unshift({ value: current, title: current });
+    }
+    return items;
+  });
+  const branchBaseRefItems = computed(() => {
+    const snapshot = branchBaseRefs() ?? branches();
+    const current = currentBranch();
+    const items: Array<{ value: string; title: string }> = [
+      { value: AUTOMATIC_BASE_REF_VALUE, title: "Automatic" },
+    ];
+    const seen = new Set<string>();
+    for (const branch of snapshot?.branches ?? []) {
+      if (branch.name === "" || seen.has(branch.name)) continue;
+      if (branch.name === current && !branch.isRemote) continue;
+      seen.add(branch.name);
+      items.push({ value: branch.name, title: branch.name });
+    }
+    const selected = branchBaseRef();
+    if (selected !== null && !seen.has(selected)) {
+      items.push({ value: selected, title: selected });
     }
     return items;
   });
@@ -1083,11 +957,153 @@ export function ChangesTab(props: ChangesTabProps) {
     return diffScopeLabel(scope);
   });
 
+  const activeReviewContext = computed<ReviewAnnotationContext | null>(() => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return null;
+    const scope = diffScope();
+    const checkpointRepositoryFilterActive =
+      scope === "checkpoint" && checkpointMode() !== "refs";
+    const selectedSection = checkpointRepositoryFilterActive
+      ? checkpointRepositoryView().selectedSection
+      : null;
+    const repositoryKey = selectedSection?.key ?? null;
+    const repositoryName = selectedSection?.name ?? null;
+    const repositoryRelativePath = selectedSection?.relativePath ?? null;
+    const baseContext = {
+      environmentId: env,
+      threadId: tid,
+      scope,
+      repositoryKey,
+      repositoryName,
+      repositoryRelativePath,
+    };
+    if (scope === "working" || scope === "staged" || scope === "unstaged") {
+      return {
+        ...baseContext,
+        key: JSON.stringify(["review-v1", env, tid, scope]),
+        label: diffScopeLabel(scope),
+        targetRef: null,
+        baseRef: null,
+      };
+    }
+    if (scope === "branch_base") {
+      const branch = currentBranch() ?? "";
+      const chosenBase = branchBaseRef() ?? "";
+      const base = branchBaseRef() ?? diffBaseRef() ?? "";
+      return {
+        ...baseContext,
+        key: JSON.stringify(["review-v1", env, tid, scope, branch, chosenBase]),
+        label: base === "" ? "Branch vs Base" : `Branch vs Base · ${base}`,
+        targetRef: branch === "" ? null : branch,
+        baseRef: base === "" ? null : base,
+      };
+    }
+    if (scope === "commit") {
+      const sha = selectedCommitSha();
+      const commit = selectedCommit();
+      const label =
+        commit !== null
+          ? `Commit ${commit.shortSha} — ${commit.subject}`
+          : sha !== null
+            ? `Commit ${shortCommit(sha)}`
+            : "Commit";
+      return {
+        ...baseContext,
+        key: JSON.stringify(["review-v1", env, tid, scope, sha ?? ""]),
+        label,
+        targetRef: sha,
+        baseRef: null,
+      };
+    }
+    const mode = checkpointMode();
+    if (mode === "refs") {
+      const target = selectedCheckpointRef() ?? "";
+      const compare = checkpointCompareRef();
+      const compareLabel =
+        compare === WORKING_TREE_COMPARE_VALUE ? "Working Tree" : compare;
+      return {
+        ...baseContext,
+        key: JSON.stringify(["review-v1", env, tid, "checkpoint", "refs", target, compare]),
+        label: `Checkpoint · ${target === "" ? "None" : target} vs ${compareLabel}`,
+        targetRef: target === "" ? null : target,
+        baseRef: compare === WORKING_TREE_COMPARE_VALUE ? null : compare,
+      };
+    }
+    if (mode === "turn_range") {
+      const from = checkpointFromTurn();
+      const to = checkpointToTurn();
+      return {
+        ...baseContext,
+        key: JSON.stringify(["review-v1", env, tid, "checkpoint", "turn_range", from, to]),
+        label: `Checkpoint · Turns ${from} → ${to}`,
+        targetRef: `${from}..${to}`,
+        baseRef: null,
+      };
+    }
+    const to = checkpointTurnDiff()?.toTurnCount ?? lastCheckpointTurn();
+    return {
+      ...baseContext,
+      key: JSON.stringify(["review-v1", env, tid, "checkpoint", "full_thread", to]),
+      label: `Checkpoint · Full thread (turns 0 → ${to})`,
+      targetRef: null,
+      baseRef: null,
+    };
+  });
+  const activeReviewAnnotations = computed(() => {
+    const context = activeReviewContext();
+    if (context === null) return [];
+    const selectedRepository =
+      diffScope() === "checkpoint" && checkpointMode() !== "refs"
+        ? checkpointRepositoryView().selectedKey
+        : null;
+    return annotations().filter((annotation) => {
+      if (
+        annotation.contextKey !== context.key ||
+        annotation.context.environmentId !== context.environmentId ||
+        annotation.context.threadId !== context.threadId
+      ) {
+        return false;
+      }
+      if (selectedRepository !== null && annotation.repositoryKey !== selectedRepository) {
+        return false;
+      }
+      return true;
+    });
+  });
+  const resolvedActiveAnnotations = computed(() =>
+    resolveReviewAnnotations(activeReviewAnnotations(), reviewDiffLines()),
+  );
+  const annotationKeys = computed(() => {
+    const keys = new Set<string>();
+    for (const entry of resolvedActiveAnnotations()) {
+      if (entry.anchorKey !== null) keys.add(entry.anchorKey);
+    }
+    return keys;
+  });
+  const canSendReview = computed(
+    () =>
+      activeReviewAnnotations().length > 0 &&
+      environmentId() !== null &&
+      threadId() !== null &&
+      !reviewBusy(),
+  );
+  const reviewListKey = computed(
+    () =>
+      `${activeReviewContext()?.key ?? ""}\u0000${checkpointRepositoryKey() ?? ""}\u0000${selectedKey() ?? ""}`,
+  );
+
   const abortActiveDiffRequest = () => {
     if (activeDiffController !== null) {
       activeDiffController.abort();
       activeDiffController = null;
     }
+  };
+
+  const resetCommentTarget = () => {
+    commentTarget.set(null);
+    commentDraft.set("");
+    commentOriginKey = null;
   };
 
   const clearSelectedDiff = () => {
@@ -1097,10 +1113,49 @@ export function ChangesTab(props: ChangesTabProps) {
     checkpointTurnDiff.set(null);
     checkpointRepositoryKey.set(null);
     diffError.set(null);
-    commentTarget.set(null);
-    commentDraft.set("");
+    resetCommentTarget();
     diffGeneration += 1;
     diffLoading.set(false);
+  };
+
+  const resetCommits = () => {
+    if (activeCommitsController !== null) {
+      activeCommitsController.abort();
+      activeCommitsController = null;
+    }
+    commitsGeneration += 1;
+    commits.set([]);
+    commitsLoading.set(false);
+    commitsError.set(null);
+    commitsTruncated.set(false);
+    selectedCommitSha.set(null);
+  };
+
+  const loadBranchBaseRefs = async () => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    const mine = ++branchBaseRefsGeneration;
+    branchBaseRefsLoading.set(true);
+    try {
+      const snapshot = await props.registry.listVcsBranches(env, tid, undefined, {
+        refKind: "all",
+        limit: 500,
+      });
+      if (
+        mine !== branchBaseRefsGeneration ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
+      branchBaseRefs.set(snapshot);
+    } catch {
+      // Automatic base comparison remains usable when ref listing fails.
+    } finally {
+      if (mine === branchBaseRefsGeneration) branchBaseRefsLoading.set(false);
+    }
   };
 
   const loadScopedDiff = async (
@@ -1121,8 +1176,8 @@ export function ChangesTab(props: ChangesTabProps) {
     activeDiffController = controller;
     diff.set(null);
     diffError.set(null);
-    commentTarget.set(null);
-    commentDraft.set("");
+    lineRefs.clear();
+    resetCommentTarget();
     diffLoading.set(true);
     try {
       const patch = await props.registry.fetchVcsDiff(
@@ -1178,8 +1233,8 @@ export function ChangesTab(props: ChangesTabProps) {
     activeDiffController = controller;
     diff.set(null);
     diffError.set(null);
-    commentTarget.set(null);
-    commentDraft.set("");
+    lineRefs.clear();
+    resetCommentTarget();
     diffLoading.set(true);
     try {
       const turnDiff = await props.registry.fetchCheckpointTurnDiff(
@@ -1252,7 +1307,8 @@ export function ChangesTab(props: ChangesTabProps) {
       return;
     }
     if (scope === "branch_base") {
-      void loadScopedDiff("branch_base");
+      const base = branchBaseRef();
+      void loadScopedDiff("branch_base", base !== null ? { baseRef: base } : undefined);
       return;
     }
     if (scope === "commit") {
@@ -1290,34 +1346,71 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const loadCommits = async (autoLoadDiff: boolean) => {
+  const loadCommits = async (reloadDiff: boolean) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
+    if (activeCommitsController !== null) {
+      activeCommitsController.abort();
+      activeCommitsController = null;
+    }
     const mine = ++commitsGeneration;
+    const controller = new AbortController();
+    activeCommitsController = controller;
     commitsLoading.set(true);
     commitsError.set(null);
     try {
-      const snapshot = await props.registry.listVcsCommits(env, tid, 30);
-      if (mine !== commitsGeneration) return;
-      commits.set(snapshot.commits);
+      const snapshot = await props.registry.listVcsCommits(
+        env,
+        tid,
+        REVIEW_COMMITS_LIMIT + 1,
+        controller.signal,
+      );
+      if (
+        mine !== commitsGeneration ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
+      const truncated = snapshot.commits.length > REVIEW_COMMITS_LIMIT;
+      const visibleCommits = truncated
+        ? snapshot.commits.slice(0, REVIEW_COMMITS_LIMIT)
+        : snapshot.commits;
+      commitsTruncated.set(truncated);
+      commits.set(visibleCommits);
       const currentSha = selectedCommitSha();
       const stillValid =
-        currentSha !== null && snapshot.commits.some((entry) => entry.sha === currentSha);
-      const nextSha = stillValid ? currentSha : (snapshot.commits[0]?.sha ?? null);
+        currentSha !== null &&
+        visibleCommits.some((entry) => entry.sha === currentSha);
+      const nextSha = stillValid ? currentSha : (visibleCommits[0]?.sha ?? null);
       selectedCommitSha.set(nextSha);
-      if (autoLoadDiff && diffScope() === "commit") {
-        if (nextSha !== null) {
+      if (diffScope() === "commit") {
+        if (nextSha !== null && (reloadDiff || nextSha !== currentSha)) {
           void loadScopedDiff("commit", { targetRef: nextSha });
-        } else {
+        } else if (nextSha === null) {
+          abortActiveDiffRequest();
           diff.set(null);
           diffError.set(null);
+          diffGeneration += 1;
+          diffLoading.set(false);
         }
       }
     } catch (fetchError) {
-      if (mine !== commitsGeneration) return;
+      if (
+        mine !== commitsGeneration ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
       commitsError.set(sanitizeGitMessage(describeError(fetchError)));
     } finally {
+      if (activeCommitsController === controller) activeCommitsController = null;
       if (mine === commitsGeneration) commitsLoading.set(false);
     }
   };
@@ -1325,8 +1418,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const setScope = (next: GitDiffScope) => {
     if (diffScope() === next) return;
     diffScope.set(next);
-    commentTarget.set(null);
-    commentDraft.set("");
+    resetCommentTarget();
     diffError.set(null);
 
     if (isFileListScope(next)) {
@@ -1348,7 +1440,9 @@ export function ChangesTab(props: ChangesTabProps) {
     }
 
     if (next === "branch_base") {
-      void loadScopedDiff("branch_base");
+      void loadBranchBaseRefs();
+      const base = branchBaseRef();
+      void loadScopedDiff("branch_base", base !== null ? { baseRef: base } : undefined);
       return;
     }
 
@@ -1482,9 +1576,19 @@ export function ChangesTab(props: ChangesTabProps) {
 
   const selectCommit = (sha: string) => {
     if (selectedCommitSha() === sha) return;
+    if (!commits().some((entry) => entry.sha === sha)) return;
     selectedCommitSha.set(sha);
     if (diffScope() === "commit") {
       void loadScopedDiff("commit", { targetRef: sha });
+    }
+  };
+
+  const selectBranchBaseRef = (value: string) => {
+    const next = value === AUTOMATIC_BASE_REF_VALUE ? null : value;
+    if (branchBaseRef() === next) return;
+    branchBaseRef.set(next);
+    if (diffScope() === "branch_base") {
+      void loadScopedDiff("branch_base", next !== null ? { baseRef: next } : undefined);
     }
   };
 
@@ -1531,6 +1635,8 @@ export function ChangesTab(props: ChangesTabProps) {
       return;
     }
     checkpointRepositoryKey.set(next);
+    lineRefs.clear();
+    resetCommentTarget();
     diffError.set(null);
   };
 
@@ -1644,6 +1750,10 @@ export function ChangesTab(props: ChangesTabProps) {
       const wasNotAGitRepo = notAGitRepo();
       if (wasNotAGitRepo) notAGitRepo.set(false);
       const previousStatus = status();
+      const branchHeadChanged =
+        previousStatus !== null &&
+        (previousStatus.branch !== nextStatus.branch ||
+          previousStatus.headCommit !== nextStatus.headCommit);
       if (wasNotAGitRepo || !sameGitStatus(previousStatus, nextStatus)) {
         status.set(nextStatus);
       }
@@ -1665,6 +1775,14 @@ export function ChangesTab(props: ChangesTabProps) {
       if (diffScope() === "commit") {
         if (mode === "manual") {
           void loadCommits(true);
+        } else if (branchHeadChanged && !commitsLoading() && commits().length > 0) {
+          resetCommits();
+          clearSelectedDiff();
+        }
+      } else if (diffScope() === "branch_base") {
+        if (mode === "manual") {
+          void loadBranchBaseRefs();
+          reloadActiveDiff();
         }
       } else if (diffScope() === "checkpoint") {
         const captured = nextCheckpoints.filter((entry) => entry.status === "captured");
@@ -1741,13 +1859,22 @@ export function ChangesTab(props: ChangesTabProps) {
       activeRefresh.controller.abort();
       activeRefresh = null;
     }
+    if (activeCommitsController !== null) {
+      activeCommitsController.abort();
+      activeCommitsController = null;
+    }
     lastRefreshCompletedAt = 0;
     generation += 1;
     diffGeneration += 1;
     commitsGeneration += 1;
+    branchBaseRefsGeneration += 1;
     reviewGeneration += 1;
     rollbackGeneration += 1;
     rollbackInFlight = false;
+    lineRefs.clear();
+    reviewContextInitialized = false;
+    lastReviewContextKey = null;
+    commentOriginKey = null;
     status.set(null);
     notAGitRepo.set(false);
     checkpoints.set([]);
@@ -1772,7 +1899,11 @@ export function ChangesTab(props: ChangesTabProps) {
     commits.set([]);
     commitsLoading.set(false);
     commitsError.set(null);
+    commitsTruncated.set(false);
     selectedCommitSha.set(null);
+    branchBaseRef.set(null);
+    branchBaseRefs.set(null);
+    branchBaseRefsLoading.set(false);
     checkpointMode.set("full_thread");
     checkpointFromTurn.set(0);
     checkpointToTurn.set(0);
@@ -1805,15 +1936,36 @@ export function ChangesTab(props: ChangesTabProps) {
     mounted = false;
     clearAutoRefreshTimer();
     abortActiveDiffRequest();
+    if (activeCommitsController !== null) {
+      activeCommitsController.abort();
+      activeCommitsController = null;
+    }
     generation += 1;
     diffGeneration += 1;
     commitsGeneration += 1;
+    branchBaseRefsGeneration += 1;
     reviewGeneration += 1;
     rollbackGeneration += 1;
+    lineRefs.clear();
     if (activeRefresh !== null) {
       activeRefresh.controller.abort();
       activeRefresh = null;
     }
+  });
+
+  effect(() => {
+    const key = activeReviewContext()?.key ?? null;
+    if (!reviewContextInitialized) {
+      reviewContextInitialized = true;
+      lastReviewContextKey = key;
+      return;
+    }
+    if (lastReviewContextKey === key) return;
+    lastReviewContextKey = key;
+    untracked(() => {
+      lineRefs.clear();
+      resetCommentTarget();
+    });
   });
 
   // Polling fallback only: C-Gear has no server-pushed VCS status stream yet.
@@ -1995,6 +2147,7 @@ export function ChangesTab(props: ChangesTabProps) {
     try {
       const next = await props.registry.checkoutVcsBranch(env, tid, branch, false);
       status.set(next);
+      resetCommits();
       clearSelectedDiff();
       confirmDiscardKey.set(null);
       await refresh();
@@ -2022,6 +2175,7 @@ export function ChangesTab(props: ChangesTabProps) {
       status.set(next);
       newBranchOpen.set(false);
       newBranchName.set("");
+      resetCommits();
       clearSelectedDiff();
       confirmDiscardKey.set(null);
       await refresh();
@@ -2210,51 +2364,99 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
+  const registerLineRef = (
+    key: string | null,
+    node: ViewRef | null | undefined,
+  ) => {
+    if (key === null) return;
+    if (node === null || node === undefined) lineRefs.delete(key);
+    else lineRefs.set(key, node);
+  };
+
+  const focusLineKey = (key: string | null) => {
+    if (key === null) return;
+    queueMicrotask(() => {
+      if (!mounted) return;
+      lineRefs.get(key)?.focus();
+    });
+  };
+
+  const reviewLineAccessibilityLabel = (line: ReviewDiffLine): string => {
+    const kindLabel =
+      line.kind === "add" ? "added" : line.kind === "del" ? "deleted" : "context";
+    const location =
+      line.filePath === null
+        ? "unknown file"
+        : reviewLocationLabel({
+            filePath: line.filePath,
+            lineNumber: line.lineNumber,
+            repositoryName: line.repositoryName,
+            repositoryRelativePath: line.repositoryRelativePath,
+          });
+    return `Add review comment on ${kindLabel} line ${line.lineNumber ?? "?"} in ${location}`;
+  };
+
   const openCommentComposer = (line: ReviewDiffLine) => {
+    const context = activeReviewContext();
     if (
+      context === null ||
       line.annotationKey === null ||
+      !line.annotatable ||
+      line.filePath === null ||
       line.side === null ||
-      line.lineNumber === null ||
-      !isReviewLineKind(line.kind)
+      line.lineNumber === null
     ) {
       return;
     }
     const current = commentTarget();
-    if (current !== null && current.annotationKey === line.annotationKey) return;
+    if (
+      current !== null &&
+      current.contextKey === context.key &&
+      current.line.annotationKey === line.annotationKey
+    ) {
+      return;
+    }
+    commentOriginKey = line.annotationKey;
     commentTarget.set({
-      annotationKey: line.annotationKey,
-      filePath: line.filePath,
-      side: line.side,
-      lineNumber: line.lineNumber,
-      lineKind: line.kind,
-      lineText: line.lineText,
+      contextKey: context.key,
+      line: {
+        ...line,
+        contextBefore: [...line.contextBefore],
+        contextAfter: [...line.contextAfter],
+      },
     });
     commentDraft.set("");
   };
 
   const cancelComment = () => {
-    commentTarget.set(null);
-    commentDraft.set("");
+    const origin = commentOriginKey;
+    resetCommentTarget();
+    focusLineKey(origin);
   };
 
   const addAnnotation = () => {
     const target = commentTarget();
+    const context = activeReviewContext();
     const comment = commentDraft().trim();
-    if (target === null || comment === "") return;
-    annotations.update((list) => [
-      ...list,
-      {
-        id: crypto.randomUUID(),
-        filePath: target.filePath,
-        side: target.side,
-        lineNumber: target.lineNumber,
-        lineKind: target.lineKind,
-        lineText: target.lineText,
-        comment,
-      },
-    ]);
-    commentTarget.set(null);
-    commentDraft.set("");
+    if (
+      target === null ||
+      context === null ||
+      target.contextKey !== context.key ||
+      comment === ""
+    ) {
+      return;
+    }
+    const annotation = createReviewAnnotation({
+      id: crypto.randomUUID(),
+      context,
+      line: target.line,
+      comment,
+    });
+    if (annotation === null) return;
+    const origin = commentOriginKey;
+    annotations.update((list) => [...list, annotation]);
+    resetCommentTarget();
+    focusLineKey(origin);
   };
 
   const removeAnnotation = (id: string) => {
@@ -2262,16 +2464,33 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const clearAnnotations = () => {
-    annotations.set([]);
-    commentTarget.set(null);
-    commentDraft.set("");
+    if (activeReviewContext() === null) return;
+    const activeIds = new Set(
+      activeReviewAnnotations().map((annotation) => annotation.id),
+    );
+    annotations.update((list) =>
+      list.filter((annotation) => !activeIds.has(annotation.id)),
+    );
+    resetCommentTarget();
   };
 
   const sendReview = async () => {
     const env = environmentId();
     const tid = threadId();
-    const pending = annotations();
-    if (env === null || tid === null || pending.length === 0 || reviewBusy()) return;
+    const context = activeReviewContext();
+    const pending = activeReviewAnnotations();
+    if (
+      env === null ||
+      tid === null ||
+      context === null ||
+      pending.length === 0 ||
+      reviewBusy()
+    ) {
+      return;
+    }
+    const contextKey = context.key;
+    const pendingIds = new Set(pending.map((annotation) => annotation.id));
+    const resolvedPending = resolveReviewAnnotations(pending, reviewDiffLines());
     const mine = ++reviewGeneration;
     reviewBusy.set(true);
     actionError.set(null);
@@ -2280,18 +2499,33 @@ export function ChangesTab(props: ChangesTabProps) {
         type: "runSendMessage",
         threadId: tid,
         runId: crypto.randomUUID(),
-        text: formatReviewMessage(pending),
+        text: formatReviewMessage(resolvedPending),
         createdBy: "user",
         creationSource: "client",
         queueIfRunning: threadBusy(),
       });
-      if (mine === reviewGeneration) {
-        annotations.set([]);
-        commentTarget.set(null);
-        commentDraft.set("");
+      if (
+        mine !== reviewGeneration ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
+      annotations.update((list) =>
+        list.filter(
+          (annotation) =>
+            !(annotation.contextKey === contextKey && pendingIds.has(annotation.id)),
+        ),
+      );
+      if (activeReviewContext()?.key === contextKey) {
+        resetCommentTarget();
       }
     } catch (sendError) {
-      if (mine === reviewGeneration) {
+      if (
+        mine === reviewGeneration &&
+        environmentId() === env &&
+        threadId() === tid
+      ) {
         actionError.set(describeError(sendError));
       }
     } finally {
@@ -2299,22 +2533,31 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
+  effect(() => {
+    if (commentTarget() === null) return;
+    const unbind = keymap.bind(
+      "escape",
+      () => {
+        cancelComment();
+      },
+      { when: "always", overFocused: true, repeat: false },
+    );
+    cleanup(() => unbind());
+  });
+
   const renderSplitSide = (line: ReviewDiffLine | null, side: "old" | "new") => {
     if (line === null) {
       return <View class="flex-1 min-w-0 min-h-5 bg-muted/15 px-1.5" />;
     }
     const lineNum = side === "old" ? line.oldLineNumber : line.newLineNumber;
-    const clickable =
-      line.annotationKey !== null &&
-      line.side !== null &&
-      line.lineNumber !== null;
+    const clickable = line.annotatable && line.annotationKey !== null;
     const annotated =
       line.annotationKey !== null && annotationKeys().has(line.annotationKey);
     const target = commentTarget();
     const commenting =
       target !== null &&
       line.annotationKey !== null &&
-      target.annotationKey === line.annotationKey;
+      target.line.annotationKey === line.annotationKey;
     const highlighted = annotated || commenting;
     const colorClasses = {
       ...diffLineClassList(line.kind, highlighted),
@@ -2325,12 +2568,9 @@ export function ChangesTab(props: ChangesTabProps) {
     if (clickable) {
       return (
         <Button
+          ref={(node) => registerLineRef(line.annotationKey, node)}
           onPress={() => openCommentComposer(line)}
-          accessibilityLabel={
-            lineNum === null
-              ? "Add review comment"
-              : `Add review comment on ${side} line ${lineNum}`
-          }
+          accessibilityLabel={reviewLineAccessibilityLabel(line)}
           class="flex-1 min-w-0 min-h-5 flex-row items-start gap-1 px-1.5 active:opacity-80"
           classList={colorClasses}
         >
@@ -2608,6 +2848,49 @@ export function ChangesTab(props: ChangesTabProps) {
           />
         </View>
 
+        <If when={diffScope() === "branch_base"}>
+          <View
+            class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1"
+            testID="vcs-base-ref-row"
+          >
+            <View class="flex-row items-center gap-1.5">
+              <Text class="shrink-0 text-xs text-muted-foreground">Base</Text>
+              <View class="flex-1 min-w-0">
+                <Select
+                  items={[...branchBaseRefItems()]}
+                  value={branchBaseRef() ?? AUTOMATIC_BASE_REF_VALUE}
+                  onChange={({ value }) => {
+                    if (value !== null) selectBranchBaseRef(value);
+                  }}
+                  disabled={
+                    branchBaseRefsLoading() && branchBaseRefItems().length <= 1
+                  }
+                  accessibilityLabel={`Base reference: ${branchBaseRef() ?? "Automatic"}`}
+                  trigger={
+                    <SelectTrigger
+                      label={branchBaseRef() ?? "Automatic"}
+                      minWidth={110}
+                      maxWidth={260}
+                      mono={branchBaseRef() !== null}
+                    />
+                  }
+                  testID="vcs-base-ref-select"
+                  popupClass={SELECT_POPUP_CLASS}
+                  itemClass={SELECT_ITEM_CLASS}
+                />
+              </View>
+              <If when={diffBaseRef() !== null && branchBaseRef() === null}>
+                <Text
+                  class="shrink-0 text-xs font-mono text-muted-foreground/70"
+                  testID="vcs-base-ref-detected"
+                >
+                  {diffBaseRef() ?? ""}
+                </Text>
+              </If>
+            </View>
+          </View>
+        </If>
+
         <If when={diffScope() === "commit"}>
           <View class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1">
             <View class="flex-row items-center gap-1.5">
@@ -2624,7 +2907,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   trigger={
                     <SelectTrigger
                       label={
-                        commitsLoading()
+                        commitsLoading() && commitItems().length === 0
                           ? "Loading commits…"
                           : selectedCommit() !== null
                             ? `${selectedCommit()?.shortSha ?? ""} — ${selectedCommit()?.subject ?? ""}`
@@ -2641,6 +2924,14 @@ export function ChangesTab(props: ChangesTabProps) {
                 />
               </View>
             </View>
+            <If when={commitsTruncated()}>
+              <Text
+                class="text-xs text-muted-foreground/70"
+                testID="vcs-commits-truncated"
+              >
+                {`Showing the latest ${REVIEW_COMMITS_LIMIT} commits.`}
+              </Text>
+            </If>
             <If when={commitsError() !== null}>
               <UiErrorBanner message={commitsError()} />
             </If>
@@ -2996,7 +3287,7 @@ export function ChangesTab(props: ChangesTabProps) {
                 </If>
                 <If
                   when={
-                    diffLines().length === 0 ||
+                    reviewDiffLines().length === 0 ||
                     (diffScope() === "checkpoint" &&
                       checkpointMode() !== "refs" &&
                       checkpointRepositoryView().isEmpty)
@@ -3017,8 +3308,8 @@ export function ChangesTab(props: ChangesTabProps) {
                     </Text>
                   </View>
                 </If>
-                {/* Each repository has its own row identities and scroll position. */}
-                <Each of={reviewDiffLines().length ? [checkpointRepositoryKey() ?? ALL_REPOSITORIES_KEY] : []} key={(key) => key}>
+                {/* Each scope, file, and repository has its own row identities and scroll position. */}
+                <Each of={reviewDiffLines().length ? [reviewListKey()] : []} key={(key) => key}>
                   {() => (
                     <View class="flex-1 min-h-0">
                       <If when={!splitView()}>
@@ -3032,9 +3323,8 @@ export function ChangesTab(props: ChangesTabProps) {
                           {(line) => {
                             const clickable = computed(
                               () =>
-                                line().annotationKey !== null &&
-                                line().side !== null &&
-                                line().lineNumber !== null,
+                                line().annotatable &&
+                                line().annotationKey !== null,
                             );
                             const annotated = computed(() => {
                               const key = line().annotationKey;
@@ -3045,7 +3335,7 @@ export function ChangesTab(props: ChangesTabProps) {
                               return (
                                 target !== null &&
                                 line().annotationKey !== null &&
-                                target.annotationKey === line().annotationKey
+                                target.line.annotationKey === line().annotationKey
                               );
                             });
                             const highlighted = () => annotated() || commenting();
@@ -3057,12 +3347,11 @@ export function ChangesTab(props: ChangesTabProps) {
                               <View class="flex-col">
                                 <If when={clickable()}>
                                   <Button
-                                    onPress={() => openCommentComposer(line())}
-                                    accessibilityLabel={
-                                      line().lineNumber === null
-                                        ? "Add review comment"
-                                        : `Add review comment on line ${line().lineNumber}`
+                                    ref={(node) =>
+                                      registerLineRef(line().annotationKey, node)
                                     }
+                                    onPress={() => openCommentComposer(line())}
+                                    accessibilityLabel={reviewLineAccessibilityLabel(line())}
                                     testID={
                                       line().lineNumber === null
                                         ? `vcs-diff-line-${line().kind}`
@@ -3130,9 +3419,11 @@ export function ChangesTab(props: ChangesTabProps) {
                               if (current.kind !== "pair") return false;
                               return (
                                 (current.left !== null &&
-                                  current.left.annotationKey === target.annotationKey) ||
+                                  current.left.annotationKey ===
+                                    target.line.annotationKey) ||
                                 (current.right !== null &&
-                                  current.right.annotationKey === target.annotationKey)
+                                  current.right.annotationKey ===
+                                    target.line.annotationKey)
                               );
                             });
                             return (
@@ -3231,9 +3522,9 @@ export function ChangesTab(props: ChangesTabProps) {
             <View class="flex-row items-center gap-1.5">
               <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
               <Text class="flex-1 min-w-0 text-xs font-medium text-muted-foreground">
-                {`Review annotations (${annotations().length})`}
+                {`Review annotations (${activeReviewAnnotations().length})`}
               </Text>
-              <If when={annotations().length > 0}>
+              <If when={activeReviewAnnotations().length > 0}>
                 <UiButton
                   size="xs"
                   variant="ghost"
@@ -3252,26 +3543,41 @@ export function ChangesTab(props: ChangesTabProps) {
                 testID="vcs-send-review"
               />
             </View>
-            <If when={annotations().length === 0}>
+            <Text
+              class="px-0.5 text-xs text-muted-foreground/80"
+              testID="vcs-review-context"
+            >
+              {`Context: ${activeReviewContext()?.label ?? "No diff selected"}`}
+            </Text>
+            <If when={activeReviewAnnotations().length === 0}>
               <Text class="px-0.5 text-xs text-muted-foreground/70">
-                Click a line in a file diff to add a review comment.
+                Click a line in a working tree, branch, commit, or checkpoint diff to add a review comment.
               </Text>
             </If>
-            <If when={annotations().length > 0}>
+            <If when={activeReviewAnnotations().length > 0}>
               <View class="gap-1" testID="vcs-review-annotations">
-                <Each of={annotations()} key={(annotation) => annotation.id}>
-                  {(annotation) => (
-                    <View class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5">
+                <Each of={resolvedActiveAnnotations()} key={(entry) => entry.annotation.id}>
+                  {(entry) => (
+                    <View
+                      class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
+                      testID={`vcs-review-annotation-${entry().annotation.id}`}
+                    >
                       <View class="flex-row items-center gap-1.5">
                         <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
                         <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-                          {`${annotation().filePath}:${annotation().lineNumber}`}
+                          {reviewLocationLabel({
+                            filePath: entry().annotation.filePath,
+                            lineNumber: entry().lineNumber,
+                            repositoryName: entry().annotation.repositoryName,
+                            repositoryRelativePath:
+                              entry().annotation.repositoryRelativePath,
+                          })}
                         </Text>
                         <Text class="shrink-0 text-xs text-muted-foreground/60">
-                          {`${annotation().side} · ${
-                            annotation().lineKind === "add"
+                          {`${entry().annotation.side} · ${
+                            entry().annotation.lineKind === "add"
                               ? "added"
-                              : annotation().lineKind === "del"
+                              : entry().annotation.lineKind === "del"
                                 ? "deleted"
                                 : "context"
                           }`}
@@ -3280,16 +3586,32 @@ export function ChangesTab(props: ChangesTabProps) {
                           icon="trash"
                           size="xs"
                           tone="danger"
-                          accessibilityLabel={`Delete review comment on ${annotation().filePath}:${annotation().lineNumber}`}
-                          onPress={() => removeAnnotation(annotation().id)}
-                          testID={`vcs-review-annotation-delete-${annotation().id}`}
+                          accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
+                            filePath: entry().annotation.filePath,
+                            lineNumber: entry().lineNumber,
+                            repositoryName: entry().annotation.repositoryName,
+                            repositoryRelativePath:
+                              entry().annotation.repositoryRelativePath,
+                          })}`}
+                          onPress={() => removeAnnotation(entry().annotation.id)}
+                          testID={`vcs-review-annotation-delete-${entry().annotation.id}`}
                         />
                       </View>
+                      <If when={entry().statusLabel !== null}>
+                        <Text
+                          class="text-xs text-amber-700 dark:text-amber-300"
+                          testID={`vcs-review-annotation-status-${entry().annotation.id}`}
+                        >
+                          {entry().statusLabel ?? ""}
+                        </Text>
+                      </If>
                       <Text class="truncate text-xs font-mono text-muted-foreground">
-                        {annotation().lineText === "" ? " " : annotation().lineText}
+                        {entry().annotation.lineText === ""
+                          ? " "
+                          : entry().annotation.lineText}
                       </Text>
                       <Text class="text-xs text-foreground select-text">
-                        {annotation().comment}
+                        {entry().annotation.comment}
                       </Text>
                     </View>
                   )}

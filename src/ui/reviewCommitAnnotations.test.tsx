@@ -1,0 +1,650 @@
+import { expect, open, test } from "nsh/test";
+
+import type {
+  CheckpointRecord,
+  GitBranchesSnapshot,
+  GitCommitSummary,
+  GitStatusSnapshot,
+} from "../contracts";
+
+const BASE = "http://127.0.0.1:7621";
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const SHA_C = "c".repeat(40);
+
+function commit(sha: string, shortSha: string, subject: string): GitCommitSummary {
+  return {
+    sha,
+    shortSha,
+    subject,
+    author: "Reviewer",
+    committedAt: "2026-12-23T00:00:00Z",
+  };
+}
+
+const COMMIT_A_PATCH = `diff --git a/src/alpha.ts b/src/alpha.ts
+--- a/src/alpha.ts
++++ b/src/alpha.ts
+@@ -1,3 +1,3 @@
+ const a = 1;
+-const old = true;
++const addedA = 2;
+ const tail = 3;
+diff --git a/packages/web/app.ts b/packages/web/app.ts
+--- a/packages/web/app.ts
++++ b/packages/web/app.ts
+@@ -1,1 +1,2 @@
+ const base = 0;
++const webA = 1;
+`;
+
+const COMMIT_B_PATCH = `diff --git a/src/beta.ts b/src/beta.ts
+--- a/src/beta.ts
++++ b/src/beta.ts
+@@ -0,0 +1,2 @@
++const beta = true;
++const betaSecond = 2;
+`;
+
+const BRANCH_AUTO_PATCH = `diff --git a/src/base.ts b/src/base.ts
+--- a/src/base.ts
++++ b/src/base.ts
+@@ -1,1 +1,2 @@
+ const baseLine = 0;
++const autoBase = 1;
+diff --git a/packages/web/view.tsx b/packages/web/view.tsx
+--- a/packages/web/view.tsx
++++ b/packages/web/view.tsx
+@@ -0,0 +1,1 @@
++export const view = 1;
+`;
+
+const BRANCH_RELEASE_PATCH = `diff --git a/src/feature.ts b/src/feature.ts
+--- a/src/feature.ts
++++ b/src/feature.ts
+@@ -1,3 +1,4 @@
+ const f1 = 1;
+-const oldFeature = 2;
++const newFeature = 2;
++const extraFeature = 3;
+ const f3 = 4;
+`;
+
+const BRANCH_RELEASE_MOVED_PATCH = `diff --git a/src/feature.ts b/src/feature.ts
+--- a/src/feature.ts
++++ b/src/feature.ts
+@@ -1,2 +1,5 @@
+ const f1 = 1;
++const inserted = 1;
++const newFeature = 2;
++const extraFeature = 3;
+ const f3 = 4;
+`;
+
+const BRANCH_RELEASE_MISSING_PATCH = `diff --git a/src/feature.ts b/src/feature.ts
+--- a/src/feature.ts
++++ b/src/feature.ts
+@@ -1,3 +1,3 @@
+ const f1 = 1;
+-const newFeature = 2;
++const replacedFeature = 9;
+ const f3 = 4;
+`;
+
+interface NetState {
+  commits: GitCommitSummary[];
+  branchAutoPatch: string;
+  branchReleasePatch: string;
+}
+
+function makeNetwork() {
+  const net: NetState = {
+    commits: [
+      commit(SHA_A, "aaaaaaa", "First commit"),
+      commit(SHA_B, "bbbbbbb", "Second commit"),
+      commit(SHA_C, "ccccccc", "Third commit"),
+    ],
+    branchAutoPatch: BRANCH_AUTO_PATCH,
+    branchReleasePatch: BRANCH_RELEASE_PATCH,
+  };
+  const sent: Array<{ type?: string; threadId?: string; text?: string }> = [];
+  const descriptor = {
+    environmentId: "env-review",
+    name: "Review Host",
+    version: "0.1.0",
+    protocolVersion: 1,
+    listenAddr: "127.0.0.1:7621",
+    requiresPairing: true,
+    providers: [],
+  };
+  const statuses: Record<string, GitStatusSnapshot> = {
+    "t-review": {
+      rootPath: "/tmp/review-project",
+      branch: "feature",
+      headCommit: "aaa1111",
+      ahead: 0,
+      behind: 0,
+      entries: [],
+    },
+    "t-other": {
+      rootPath: "/tmp/other-project",
+      branch: "other",
+      headCommit: "bbb2222",
+      ahead: 0,
+      behind: 0,
+      entries: [],
+    },
+  };
+  const defaultBranches: Record<string, GitBranchesSnapshot> = {
+    "t-review": {
+      current: "feature",
+      branches: [
+        { name: "feature", current: true },
+        { name: "main", current: false },
+      ],
+    },
+    "t-other": {
+      current: "other",
+      branches: [{ name: "other", current: true }],
+    },
+  };
+  const allBranches: GitBranchesSnapshot = {
+    current: "feature",
+    branches: [
+      { name: "feature", current: true },
+      { name: "main", current: false },
+      { name: "release", current: false },
+      { name: "origin/main", current: false, isRemote: true, remoteName: "origin" },
+    ],
+  };
+  const checkpoints: Record<string, CheckpointRecord[]> = {
+    "t-review": [
+      {
+        id: "cp-m1",
+        threadId: "t-review",
+        runId: "run-m1",
+        gitRef: "refs/cgear/checkpoints/t-review/run-m1",
+        status: "captured",
+        createdAt: "2026-12-23T00:01:00Z",
+      },
+    ],
+    "t-other": [],
+  };
+  const diffBody = (
+    scope: string,
+    patch: string,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    scope,
+    staged: false,
+    ignoreWhitespace: false,
+    patch,
+    truncated: false,
+    binary: false,
+    ...extra,
+  });
+
+  const routes: Record<
+    string,
+    (request: { body?: string | null }) => { status: number; body: unknown }
+  > = {
+    [`POST ${BASE}/api/pairing/exchange`]: () => ({
+      status: 201,
+      body: {
+        sessionId: "sess-review",
+        accessToken: "token-review",
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+        scopes: ["orchestration:read", "orchestration:operate"],
+        environment: descriptor,
+      },
+    }),
+    [`POST ${BASE}/api/ws-ticket`]: () => ({
+      status: 401,
+      body: { code: "unauthorized", message: "no ws in fixture", retryable: false },
+    }),
+    [`POST ${BASE}/api/rpc/dispatch`]: (request: { body?: string | null }) => {
+      const raw =
+        typeof request.body === "string" && request.body.trim() !== ""
+          ? JSON.parse(request.body)
+          : {};
+      const cmd = (raw.command ?? raw) as {
+        commandId?: string;
+        type?: string;
+        threadId?: string;
+        text?: string;
+      };
+      if (cmd.type) sent.push(cmd);
+      return {
+        status: 200,
+        body: {
+          receipt: {
+            commandId: cmd.commandId ?? "cmd-review",
+            aggregateKind: "thread",
+            aggregateId: cmd.threadId ?? "t-review",
+            commandType: cmd.type ?? "runSendMessage",
+            acceptedAt: "2026-12-23T00:00:10Z",
+            resultSequence: 10,
+            status: "accepted",
+          },
+        },
+      };
+    },
+  };
+
+  for (const tid of ["t-review", "t-other"]) {
+    routes[`GET ${BASE}/api/threads/${tid}/vcs/status`] = () => ({
+      status: 200,
+      body: statuses[tid],
+    });
+    routes[`GET ${BASE}/api/threads/${tid}/vcs/branches`] = () => ({
+      status: 200,
+      body: defaultBranches[tid],
+    });
+    routes[`GET ${BASE}/api/threads/${tid}/checkpoints`] = () => ({
+      status: 200,
+      body: checkpoints[tid],
+    });
+  }
+  routes[`GET ${BASE}/api/threads/t-review/vcs/branches?refKind=all&limit=500`] = () => ({
+    status: 200,
+    body: allBranches,
+  });
+  routes[`GET ${BASE}/api/threads/t-review/vcs/commits?limit=101`] = () => ({
+    status: 200,
+    body: { branch: "feature", baseRef: "main", commits: net.commits },
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`
+  ] = () => ({
+    status: 200,
+    body: diffBody("commit", COMMIT_A_PATCH, { targetRef: SHA_A }),
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=commit&targetRef=${SHA_B}&ignoreWhitespace=false`
+  ] = () => ({
+    status: 200,
+    body: diffBody("commit", COMMIT_B_PATCH, { targetRef: SHA_B }),
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-other/vcs/diff?scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`
+  ] = () => ({
+    status: 200,
+    body: diffBody("commit", COMMIT_A_PATCH, { targetRef: SHA_A }),
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=branch_base&ignoreWhitespace=false`
+  ] = () => ({
+    status: 200,
+    body: diffBody("branch_base", net.branchAutoPatch, { baseRef: "main" }),
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=branch_base&baseRef=release&ignoreWhitespace=false`
+  ] = () => ({
+    status: 200,
+    body: diffBody("branch_base", net.branchReleasePatch, { baseRef: "release" }),
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=branch_base&baseRef=release&ignoreWhitespace=true`
+  ] = () => ({
+    status: 200,
+    body: diffBody("branch_base", net.branchReleasePatch, { baseRef: "release" }),
+  });
+  return { routes, sent, net };
+}
+
+async function setupApp(
+  routes: Record<
+    string,
+    (request: { body?: string | null }) => { status: number; body: unknown }
+  >,
+) {
+  const app = await open("./reviewCommitAnnotations.fixture.tsx", {
+    platform: "linux",
+    width: 980,
+    height: 820,
+    network: routes,
+  });
+  await app.waitFor("id:fix-setup");
+  await app.press("id:fix-setup");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("ready:t-review")));
+  await app.waitFor("id:vcs-scope-select");
+  return app;
+}
+
+async function selectScope(
+  app: Awaited<ReturnType<typeof open>>,
+  label: string,
+): Promise<void> {
+  const scopes = [
+    "Working Tree",
+    "Staged",
+    "Unstaged",
+    "Branch vs Base",
+    "Commit",
+    "Checkpoint",
+  ];
+  const index = scopes.indexOf(label);
+  await app.press("id:vcs-scope-select");
+  await app.keyboard.press("Home");
+  for (let step = 0; step < index; step += 1) {
+    await app.keyboard.press("ArrowDown");
+  }
+  await app.keyboard.press("Enter");
+}
+
+async function selectCommit(
+  app: Awaited<ReturnType<typeof open>>,
+  title: string,
+): Promise<void> {
+  await app.press("id:vcs-commit-select");
+  await app.waitFor(`text:${title}`);
+  await app.press(`text:${title}`);
+}
+
+async function addComment(
+  app: Awaited<ReturnType<typeof open>>,
+  label: string,
+  comment: string,
+): Promise<void> {
+  await app.press(`label:${label}`);
+  await app.waitFor("id:vcs-review-comment-input");
+  await app.type("id:vcs-review-comment-input", comment);
+  await app.press("id:vcs-review-comment-submit");
+  await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+  await app.waitFor("id:vcs-review-annotations");
+}
+
+function activeText(app: Awaited<ReturnType<typeof open>>): string {
+  return app.texts().find((text) => text.includes("diffCalls=")) ?? "";
+}
+
+test("commit review annotates real paths, switches commits, restores focus, and sends scoped context", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await app.waitFor("text:aaaaaaa — First commit");
+    await app.waitFor("text:+const addedA = 2;");
+    expect(app.texts()).toContain("Context: Commit aaaaaaa — First commit");
+
+    // Deleting old lines anchors to the old side with the real multi-file path.
+    await app.press("label:Add review comment on deleted line 2 in src/alpha.ts:2");
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.texts()).toContain("src/alpha.ts:2");
+    await app.type("id:vcs-review-comment-input", "Old value should stay documented");
+    await app.press("id:vcs-review-comment-submit");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts()).toContain("src/alpha.ts:2");
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+
+    // Adding restores focus to the annotated line; Enter reopens the composer on that line.
+    await app.keyboard.press("Enter");
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.texts()).toContain("src/alpha.ts:2");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    // Escape also returns focus to the same line.
+    await app.keyboard.press("Enter");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.press("id:vcs-review-comment-cancel");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+
+    await addComment(
+      app,
+      "Add review comment on added line 2 in packages/web/app.ts:2",
+      "Second file in the same commit diff",
+    );
+    expect(app.texts().some((text) => text.includes("Review annotations (2)"))).toBe(true);
+    expect(app.texts()).toContain("packages/web/app.ts:2");
+
+    // Switching commits hides commit A's annotations and attributes new lines to commit B.
+    await selectCommit(app, "bbbbbbb — Second commit");
+    await app.waitFor("text:+const beta = true;");
+    await app.waitFor("id:vcs-review-context");
+    expect(app.texts()).toContain("Context: Commit bbbbbbb — Second commit");
+    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+    expect(app.shows("id:vcs-review-annotations")).toBe(false);
+    expect(app.texts().some((text) => text.includes("Old value should stay documented"))).toBe(false);
+
+    await addComment(
+      app,
+      "Add review comment on added line 1 in src/beta.ts:1",
+      "Second commit note",
+    );
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+
+    // Returning to commit A restores only commit A's annotations.
+    await selectCommit(app, "aaaaaaa — First commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await app.waitFor("id:vcs-review-context");
+    expect(app.texts()).toContain("Context: Commit aaaaaaa — First commit");
+    expect(app.texts().some((text) => text.includes("Review annotations (2)"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Second commit note"))).toBe(false);
+
+    // Sending uses only the active commit's annotations and real paths.
+    await app.press("id:vcs-send-review");
+    await app.waitUntil(() => net.sent.length === 1);
+    const sent = net.sent[0]!;
+    expect(sent.type).toBe("runSendMessage");
+    expect(sent.threadId).toBe("t-review");
+    expect(sent.text).toContain("Context: Commit aaaaaaa — First commit");
+    expect(sent.text).toContain("src/alpha.ts:2");
+    expect(sent.text).toContain("old side");
+    expect(sent.text).toContain("Old value should stay documented");
+    expect(sent.text).toContain("packages/web/app.ts:2");
+    expect(sent.text).toContain("Second file in the same commit diff");
+    expect(sent.text).not.toContain("Second commit note");
+    expect(sent.text).not.toContain("bbbbbbb");
+
+    await app.waitFor("id:vcs-review-annotations", { state: "gone" });
+    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("branch base selection drives baseRef requests, keeps annotations per context, and handles moved/missing lines", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Branch vs Base");
+    await app.waitFor("id:vcs-base-ref-select");
+    await app.waitFor("text:+const autoBase = 1;");
+    expect(app.texts()).toContain("HEAD vs main");
+    expect(app.texts()).toContain("Context: Branch vs Base · main");
+    expect(activeText(app)).toContain('"scope":"branch_base"');
+    expect(activeText(app)).toContain('"baseRef":null');
+
+    await addComment(
+      app,
+      "Add review comment on added line 1 in packages/web/view.tsx:1",
+      "Automatic base note",
+    );
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    expect(app.texts()).toContain("packages/web/view.tsx:1");
+
+    // Choosing an explicit base ref issues a baseRef diff and starts a separate context.
+    await app.press("id:vcs-base-ref-select");
+    await app.waitFor("text:release");
+    await app.press("text:release");
+    await app.waitFor("text:+const newFeature = 2;");
+    expect(activeText(app)).toContain('"baseRef":"release"');
+    expect(app.texts()).toContain("HEAD vs release");
+    expect(app.texts()).toContain("Context: Branch vs Base · release");
+    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Automatic base note"))).toBe(false);
+
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/feature.ts:2",
+      "Release base note",
+    );
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+
+    // Manual refresh preserves the selected baseRef and relocates the unique quoted line.
+    net.net.branchReleasePatch = BRANCH_RELEASE_MOVED_PATCH;
+    const callsBeforeRefresh = activeText(app);
+    await app.press("id:vcs-refresh");
+    await app.waitUntil(() => activeText(app) !== callsBeforeRefresh);
+    await app.waitFor("text:Moved to L3");
+    expect(activeText(app)).toContain('"baseRef":"release"');
+    expect(activeText(app)).toContain('"scope":"branch_base"');
+    expect(app.texts()).toContain("src/feature.ts:3");
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+
+    // When the quoted line disappears, it is not guessed onto another line or dropped.
+    net.net.branchReleasePatch = BRANCH_RELEASE_MISSING_PATCH;
+    const callsBeforeMissing = activeText(app);
+    await app.press("id:vcs-refresh");
+    await app.waitUntil(() => activeText(app) !== callsBeforeMissing);
+    await app.waitFor("text:Line not found in current diff");
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    expect(app.texts()).toContain("src/feature.ts:2");
+
+    await app.press("id:vcs-send-review");
+    await app.waitUntil(() => net.sent.length === 1);
+    expect(net.sent[0]!.text).toContain("Context: Branch vs Base · release");
+    expect(net.sent[0]!.text).toContain("src/feature.ts:2");
+    expect(net.sent[0]!.text).toContain("Release base note");
+    expect(net.sent[0]!.text).toContain("Line not found in current diff");
+    expect(net.sent[0]!.text).not.toContain("Automatic base note");
+
+    // Returning to automatic restores its separate annotation context.
+    await app.press("id:vcs-base-ref-select");
+    await app.waitFor("text:Automatic");
+    await app.press("text:Automatic");
+    await app.waitFor("text:+const autoBase = 1;");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(activeText(app)).toContain('"baseRef":null');
+    expect(app.texts()).toContain("Context: Branch vs Base · main");
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Automatic base note"))).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("multi-repository checkpoint annotations keep repository identity and filter their send scope", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Checkpoint");
+    await app.waitFor("text:+root shared line");
+    await app.waitFor("text:+web shared line");
+    await app.waitFor("id:vcs-checkpoint-repository-select");
+    expect(app.texts()).toContain("Context: Checkpoint · Full thread (turns 0 → 1)");
+
+    await addComment(
+      app,
+      "Add review comment on added line 1 in api · src/shared.ts:1",
+      "Root repository note",
+    );
+    await addComment(
+      app,
+      "Add review comment on added line 1 in web (packages/web) · src/shared.ts:1",
+      "Web repository note",
+    );
+    expect(app.texts().some((text) => text.includes("Review annotations (2)"))).toBe(true);
+    expect(app.texts()).toContain("api · src/shared.ts:1");
+    expect(app.texts()).toContain("web (packages/web) · src/shared.ts:1");
+
+    // Filtering to web hides root annotations and sends only web's same-path comment.
+    await app.press("id:vcs-checkpoint-repository-select");
+    await app.waitFor("text:web (packages/web)");
+    await app.press("text:web (packages/web)");
+    await app.waitUntil(() => !app.texts().includes("+root shared line"));
+    expect(app.texts()).toContain("+web shared line");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Web repository note"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Root repository note"))).toBe(false);
+
+    await app.press("id:vcs-send-review");
+    await app.waitUntil(() => net.sent.length === 1);
+    expect(net.sent[0]!.text).toContain("Checkpoint · Full thread (turns 0 → 1)");
+    expect(net.sent[0]!.text).toContain("web (packages/web) · src/shared.ts:1");
+    expect(net.sent[0]!.text).toContain("Web repository note");
+    expect(net.sent[0]!.text).not.toContain("Root repository note");
+    expect(net.sent[0]!.text).not.toContain("api · src/shared.ts:1");
+
+    // Back to all repositories, the untouched root note is still available.
+    await app.press("id:vcs-checkpoint-repository-select");
+    await app.waitFor("text:All repositories");
+    await app.press("text:All repositories");
+    await app.waitUntil(() => app.texts().includes("+root shared line"));
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Root repository note"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Web repository note"))).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("late commit diffs and thread switches cannot leak annotations or overwrite newer state", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+
+    // Hold commit B's diff, move to commit A, then resolve B late: A must stay visible.
+    await app.press("id:fix-hold-diff");
+    await selectCommit(app, "bbbbbbb — Second commit");
+    await app.waitUntil(() => activeText(app).includes("hold=1"));
+    await selectCommit(app, "aaaaaaa — First commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await app.press("id:fix-resolve-diff");
+    await app.waitUntil(() => activeText(app).includes("hold=0"));
+    await app.waitFor("text:+const addedA = 2;");
+    expect(app.texts().some((text) => text.includes("const beta = true;"))).toBe(false);
+
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Thread A annotation",
+    );
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+
+    // Switching threads clears annotations and never attributes them to thread B.
+    await app.press("id:fix-thread-b");
+    await app.waitUntil(() => app.texts().some((text) => text.includes("ready:t-other")));
+    expect(app.texts().some((text) => text.includes("Thread A annotation"))).toBe(false);
+    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+
+    await app.press("id:fix-thread-a");
+    await app.waitUntil(() => app.texts().some((text) => text.includes("ready:t-review")));
+    await app.waitFor("id:vcs-scope-select");
+    expect(app.texts().some((text) => text.includes("Thread A annotation"))).toBe(false);
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("commit lists cap at 100 rows and mark truncation", async () => {
+  const net = makeNetwork();
+  net.net.commits = [
+    commit(SHA_A, "aaaaaaa", "First commit"),
+    ...Array.from({ length: 100 }, (_, index) =>
+      commit(
+        index.toString(16).padStart(40, "d"),
+        `extra${String(index).padStart(2, "0")}`,
+        `Extra commit ${index + 1}`,
+      ),
+    ),
+  ];
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await app.waitFor("id:vcs-commits-truncated");
+    expect(app.texts()).toContain("Showing the latest 100 commits.");
+  } finally {
+    app.dispose();
+  }
+});
