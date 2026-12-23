@@ -801,6 +801,49 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         }
     }
 
+    // An exited session is still observable. Clearing it must replace output
+    // for live observers and invalidate even a stale cursor at byte zero.
+    let clear_url = format!("{terminals_url}/{term_id}/clear");
+    assert_eq!(client.post(&clear_url).bearer_auth(observer_token).send().await?.status(), 403);
+    assert_eq!(client.post(&clear_url.replace(&thread_id, "other"))
+        .bearer_auth(&srv.admin_token).send().await?.status(), 404);
+    let mut watcher = connect_ws(&srv.ws_url, observer_token).await?;
+    let observe = json!({"type":"terminalObserve","threadId":thread_id,"terminalId":term_id,
+        "sessionGeneration":term_id,"afterSequence":0});
+    watcher.send(WsMessage::Text(observe.to_string().into())).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for phase in 0..3 {
+            if phase == 1 {
+                assert_eq!(client.post(&clear_url).bearer_auth(&srv.admin_token)
+                    .send().await.unwrap().status(), 200);
+            } else if phase == 2 {
+                watcher.send(WsMessage::Text(observe.to_string().into())).await.unwrap();
+            }
+            let mut seen = false;
+            loop {
+                let Some(Ok(WsMessage::Text(raw))) = watcher.next().await else { panic!("observer closed") };
+                match serde_json::from_str::<WsServerFrame>(&raw).unwrap() {
+                    WsServerFrame::TerminalOutput { session_generation, data, replace, sequence, .. } => {
+                        if phase == 0 {
+                            assert!(data.contains("RESULT:73"));
+                        } else {
+                            assert!(replace && data.is_empty());
+                            assert_eq!(sequence, 0);
+                            assert_ne!(session_generation, term_id);
+                        }
+                        seen = true;
+                    }
+                    WsServerFrame::TerminalExit { exit_code, .. } => {
+                        assert!(seen);
+                        assert_eq!(exit_code, Some(7));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }).await?;
+
     let del_res: Value = client
         .delete(&format!(
             "{}/api/threads/{thread_id}/terminals/{term_id}",

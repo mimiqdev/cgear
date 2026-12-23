@@ -560,7 +560,7 @@ test("observer sees output, cannot create, close, split or resize and loses the 
     await app.waitFor("id:terminal-surface-term-1");
     await app.press("id:fix-observe");
     await app.waitFor("id:terminal-access");
-    for (const id of ["terminal-close-active", "terminal-new", "terminal-split-horizontal", "terminal-split-vertical"]) {
+    for (const id of ["terminal-clear", "terminal-close-active", "terminal-new", "terminal-split-horizontal", "terminal-split-vertical"]) {
       expect(app.enabled("id:" + id)).toBe(false);
     }
     const log = app.texts("id:fix-log")[0];
@@ -573,6 +573,29 @@ test("observer sees output, cannot create, close, split or resize and loses the 
     await app.waitFor("id:terminal-context-preview", { state: "gone" });
     expect(app.shows("id:terminal-surface-term-1")).toBe(false);
     expect(app.enabled("id:terminal-refresh")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a new history generation discards the frozen excerpt and accepts fresh output", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-surface-term-1");
+    await app.press("id:fix-context-lines-1");
+    await app.waitUntil(() => app.texts().some(text => text.includes("alpha one")));
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-preview");
+    await app.press("id:fix-clear");
+    await app.waitFor("id:terminal-context-preview", { state: "gone" });
+    await app.press("id:fix-output-basic");
+    await app.waitUntil(() => app.texts().some(text => text.includes("hello red green")));
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-preview");
+    const excerpt = app.texts("id:terminal-context-preview").join("");
+    expect(excerpt.includes("hello red green")).toBe(true);
+    expect(excerpt.includes("alpha one")).toBe(false);
   } finally {
     app.dispose();
   }

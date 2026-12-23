@@ -907,10 +907,10 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                                 old.abort();
                                                 let _ = old.await;
                                             }
-                                            let after = after_sequence.filter(|_| session_generation.as_deref() == Some(terminal_id.as_str()));
+                                            let cursor = session_generation.zip(after_sequence);
                                             let handle = tokio::spawn(forward_terminal(
                                                 state.pty_manager.clone(), terminal_id.clone(), out_tx.clone(),
-                                                after, max_history_bytes.unwrap_or(u32::MAX) as usize,
+                                                cursor, max_history_bytes.unwrap_or(u32::MAX) as usize,
                                             ));
                                             terminal_tasks.insert(terminal_id, handle);
                                         }
@@ -1253,6 +1253,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/threads/{thread_id}/terminals/{terminal_id}",
             delete(workspace_api::delete_terminal),
         )
+        .route(
+            "/api/threads/{thread_id}/terminals/{terminal_id}/clear",
+            post(workspace_api::post_terminal_clear),
+        )
         // Phase 3 peer links & handoff routes
         .route("/api/peer-links", get(peer::get_peer_links))
         .route("/api/peer-links/pair", post(peer::post_peer_link_pair))
@@ -1395,18 +1399,19 @@ async fn forward_terminal(
     manager: Arc<PtyManager>,
     terminal_id: TerminalId,
     tx: mpsc::UnboundedSender<Message>,
-    mut after: Option<u64>,
+    mut cursor: Option<(String, u64)>,
     limit: usize,
 ) {
-    let send = |data, sequence, replace, continuation| queue_frame(&tx, &WsServerFrame::TerminalOutput {
+    let send = |generation: &str, data, sequence, replace, continuation| queue_frame(&tx, &WsServerFrame::TerminalOutput {
         terminal_id: terminal_id.clone(),
-        session_generation: terminal_id.to_string(),
+        session_generation: generation.to_owned(),
         data, sequence, replace, continuation,
     });
     let exit = |exit_code| queue_frame(&tx, &WsServerFrame::TerminalExit {
         terminal_id: terminal_id.clone(), exit_code,
     });
     loop {
+        let after = cursor.as_ref().map(|(generation, sequence)| (generation.as_str(), *sequence));
         let (snapshot, mut rx) = match manager.attach(&terminal_id, after, limit) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1414,25 +1419,26 @@ async fn forward_terminal(
                 return;
             }
         };
-        after = Some(snapshot.sequence);
+        let mut sequence = snapshot.sequence;
         if (snapshot.replace || !snapshot.data.is_empty())
-            && !send(snapshot.data, snapshot.sequence, snapshot.replace, snapshot.continuation) {
+            && !send(&snapshot.generation, snapshot.data, snapshot.sequence, snapshot.replace, snapshot.continuation) {
             return;
         }
-        if !snapshot.running {
-            exit(snapshot.exit_code);
-            return;
-        }
+        if !snapshot.running && !exit(snapshot.exit_code) { return; }
         loop {
             match rx.recv().await {
-                Ok(PtyEvent::Output { data, sequence }) => {
-                    if !send(data, sequence, false, None) { return; }
-                    after = Some(sequence);
+                Ok(PtyEvent::Output { data, sequence: next }) => {
+                    if !send(&snapshot.generation, data, next, false, None) { return; }
+                    sequence = next;
                 }
-                Ok(PtyEvent::Exit(code)) => { exit(code); return; }
+                Ok(PtyEvent::Exit(code)) => {
+                    if !exit(code) { return; }
+                }
+                Ok(PtyEvent::Cleared) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
         }
+        cursor = Some((snapshot.generation, sequence));
     }
 }

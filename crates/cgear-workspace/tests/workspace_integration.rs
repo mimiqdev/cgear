@@ -733,7 +733,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
         }
         match tokio::time::timeout(remaining, receiver.recv()).await {
             Ok(Ok(PtyEvent::Output { data: text, .. })) => live_output.push_str(&text),
-            Ok(Ok(PtyEvent::Exit(_))) => continue,
+            Ok(Ok(PtyEvent::Exit(_) | PtyEvent::Cleared)) => continue,
             Ok(Err(_)) => panic!("PTY broadcast closed before expected output"),
             Err(_) => panic!("timed out waiting for PTY output; got {live_output:?}"),
         }
@@ -748,6 +748,13 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
         "reattached snapshot did not contain buffered output: {snapshot:?}"
     );
     drop(receiver2);
+    manager.clear_history(&info.id).expect("clear retained output");
+    let (cleared, _) = manager.attach(&info.id, Some((&snapshot.generation, 0)), usize::MAX).unwrap();
+    assert!(cleared.running && cleared.replace && cleared.data.is_empty());
+    assert_ne!(cleared.generation, snapshot.generation);
+    assert_eq!(cleared.sequence, 0);
+    let (same, _) = manager.attach(&info.id, Some((&cleared.generation, 0)), usize::MAX).unwrap();
+    assert!(!same.replace);
 
     manager.resize(&info.id, 100, 40).expect("resize");
     let sessions = manager.list_sessions(&thread_id);

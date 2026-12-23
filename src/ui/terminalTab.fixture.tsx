@@ -247,7 +247,7 @@ export function TerminalTabFixture() {
     const store = currentStore();
     const previous = store?.getTerminalBuffer(terminalId);
     store?.applyTerminalOutput({
-      type: "terminalOutput", terminalId, data, sessionGeneration: terminalId,
+      type: "terminalOutput", terminalId, data, sessionGeneration: previous?.sessionGeneration ?? terminalId,
       sequence: (previous?.sequence ?? 0) + new TextEncoder().encode(data).length,
       replace: !previous,
     });
@@ -293,6 +293,10 @@ export function TerminalTabFixture() {
         <Button testID="fix-env-b" onPress={selectEnvB}>
           <Text class="text-xs">Env B</Text>
         </Button>
+        <Button testID="fix-clear" onPress={() => currentStore()?.applyTerminalOutput({
+          type: "terminalOutput", terminalId: "term-1", sessionGeneration: "cleared",
+          sequence: 0, replace: true, data: "",
+        })}>Clear replay</Button>
         <Button testID="fix-observe" onPress={() => currentStore()?.sessionScopes.set(["terminal:read"])}>Observe</Button>
         <Button testID="fix-no-pty" onPress={() => currentStore()?.sessionScopes.set(["orchestration:read"])}>No access</Button>
         <Button testID="fix-fail-save" onPress={() => {

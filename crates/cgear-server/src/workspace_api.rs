@@ -1239,14 +1239,9 @@ pub(crate) async fn get_terminals(
     Ok(Json(state.pty_manager.list_sessions(&tid)))
 }
 
-pub(crate) async fn delete_terminal(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((thread_id, terminal_id)): Path<(String, String)>,
-) -> ApiResult<Value> {
-    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+fn owned_terminal_id(state: &AppState, thread_id: String, terminal_id: String) -> Result<TerminalId, ApiError> {
     let tid = ThreadId::new(thread_id);
-    ensure_thread_exists(&state, &tid)?;
+    ensure_thread_exists(state, &tid)?;
     let term_id = TerminalId::new(terminal_id);
     let belongs = state
         .pty_manager
@@ -1258,6 +1253,28 @@ pub(crate) async fn delete_terminal(
             "Terminal {term_id} not found for thread {tid}."
         )));
     }
+    Ok(term_id)
+}
+
+pub(crate) async fn post_terminal_clear(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((thread_id, terminal_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let term_id = owned_terminal_id(&state, thread_id, terminal_id)?;
+    state.pty_manager.clear_history(&term_id)
+        .map_err(|err| map_workspace_err("terminal_error", err))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn delete_terminal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((thread_id, terminal_id)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let term_id = owned_terminal_id(&state, thread_id, terminal_id)?;
     let pty = state.pty_manager.clone();
     tokio::task::spawn_blocking(move || pty.close_session(&term_id))
         .await

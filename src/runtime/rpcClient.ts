@@ -1305,6 +1305,19 @@ export async function fetchTerminals(
   return expectArray<TerminalSessionInfo>(payload, "terminals");
 }
 
+export async function clearTerminalHistory(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  terminalId: TerminalId,
+): Promise<OkResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/terminals/${encodeURIComponent(terminalId)}/clear`),
+    { method: "POST", headers: authGetHeaders(token) },
+  );
+  return expectOk(payload, "terminal clear");
+}
+
 export async function deleteTerminal(
   baseUrl: string,
   token: string,

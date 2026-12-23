@@ -100,7 +100,7 @@
 | [A40 文件读取结果](review-ui.md#L52) | 对话 | [摘录部分已测](a40-read.md) | A70、A38 | 文件工具结果定位到行 |
 | [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [多选部分已测](a75-tabs.md) | A09 | 多选、成组移动、跨线程快捷键重开，真实拖放待验 |
 | [A72 终端交互](review-workspace.md#L26) | 工作区 | [双 PTY 已测](a72-panes.md) | A75 | 真实终端控制序列、输入与尺寸 |
-| [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出、控制序列截断与只读观察已测，清屏和重启待补 |
+| [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出、控制序列截断与只读观察、跨客户端清屏已测，按需重启待补 |
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [拆分部分已测](a72-panes.md) | A73 | 拆分窗格与焦点恢复 |
 | [A29 终端上下文](review-ui.md#L41) | 对话 | [快照范围已测](a29-terminal.md) | A72、A27 | 草稿隔离已测，原生选区与结构化引用待补 |
 | [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行已测](b03-scripts.md) | A72、A10 | 脚本地址可手动预览，编辑、自动执行与停止待补 |

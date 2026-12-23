@@ -25,3 +25,11 @@
 - 后续仍需清屏、按需重启和完整屏幕恢复。未将操作权限按 T3 单独拆分成 terminal:operate。
 
 本批全工作区 Rust 测试通过 358 项，忽略 1 项真实 CLI 探针，无编译警告。NSH 类型检查通过，全量 496 项通过。重配追加阻断输入和调整尺寸断言后，rePair 专项 7 项通过。
+
+## 2026-12-24 共享历史清屏
+
+对照 T3 Code `739704f1` 的 `apps/server/src/terminal/Manager.ts` 4988–5039 和 `apps/web/src/components/ThreadTerminalDrawer.tsx` 1233–1236。上游应用清屏按键发送 form feed。C-Gear 的 Clear 调用独立历史操作，不注入按键。
+
+- `POST /api/threads/{thread_id}/terminals/{terminal_id}/clear` 校验 operate 和归属。终端 ID 只用作初始代次。清除时在同一把锁内保留未完控制序列状态、换代、归零并通知所有订阅者。退出后仍可观察，旧代次游标必须接收替换快照。
+- NSH 二次确认后等 WS 更新。其他设备清除也撤下未插入的 A29 快照。已插入草稿、外部副本和 shell 历史不受影响。
+- 工作区单元与集成 27 项、服务端 peer_handoff_integration 2 项、NSH 全量 497 项和隔离 Chromium approval 89 项通过。首次以已退出的内容区切换窗格未可靠命中，复测用标签选择并断言请求终端 ID，观察端旧引用消失、重新读取为空、退出码保留。未验证物理触屏。

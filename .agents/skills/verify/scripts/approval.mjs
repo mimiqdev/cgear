@@ -350,9 +350,22 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           await observer.getByTestId("terminal-context-open").click();
           await observer.getByTestId("terminal-context-preview").filter({ hasText: /A29_pane[01]/ }).waitFor();
           record("terminal-observe", await observer.getByTestId("terminal-new").isDisabled() &&
+            await observer.getByTestId("terminal-clear").isDisabled() &&
             await observer.getByTestId("terminal-close-active").isDisabled() &&
             frames.includes("terminalObserve") && frames.every(type => ["terminalObserve", "terminalDetach"].includes(type)),
             "read-only pairing replays PTY output without attach, resize or input");
+          const excerpt = await observer.getByTestId("terminal-context-preview").innerText();
+          const index = excerpt.includes("A29_pane0") ? 0 : 1;
+          await client.getByTestId("terminal-select-" + ids[index]).click();
+          await client.getByTestId("terminal-clear").click();
+          const cleared = client.waitForResponse(response => response.url().endsWith("/terminals/" + ids[index] + "/clear"));
+          await client.getByText("Clear history", { exact: true }).click();
+          if (!(await cleared).ok()) throw new Error("Terminal history clear failed");
+          await observer.getByTestId("terminal-context-panel").waitFor({ state: "detached" });
+          await observer.getByTestId("terminal-context-open").click();
+          await observer.getByText("The active terminal has no output to add.", { exact: true }).waitFor();
+          record("terminal-clear", await observer.getByTestId("terminal-exited-" + ids[index]).isVisible(),
+            "clear invalidates the observer excerpt and retained history while preserving exit status");
         } finally {
           await observer.close();
         }

@@ -105,6 +105,7 @@ import {
   createThreadPullRequest as createThreadPullRequestHttp,
   deleteMcpServer as deleteMcpServerHttp,
   deleteScheduledTask as deleteScheduledTaskHttp,
+  clearTerminalHistory as clearTerminalHistoryHttp,
   deleteTerminal as deleteTerminalHttp,
   discardVcsFile as discardVcsFileHttp,
   ensureScratchProject as ensureScratchProjectHttp,
@@ -2220,6 +2221,20 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       signal,
+    );
+  }
+
+  async clearTerminalHistory(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    terminalId: TerminalId,
+  ): Promise<OkResponse> {
+    const connection = this.requireConnection(environmentId);
+    return clearTerminalHistoryHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      terminalId,
     );
   }
 

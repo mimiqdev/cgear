@@ -71,6 +71,7 @@ interface AttachedTerminal {
 
 interface TerminalContextPanelState {
   readonly token: number;
+  readonly sessionGeneration: string | null;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly epoch: number;
@@ -216,7 +217,7 @@ export function TerminalTab(props: TerminalTabProps) {
   const actionError = signal<string | null>(null);
   const creating = signal(false);
   const closingId = signal<TerminalId | null>(null);
-  const confirmingCloseId = signal<TerminalId | null>(null);
+  const confirmingActionId = signal<TerminalId | null>(null);
   const contextPanel = signal<TerminalContextPanelState | null>(null);
   const contextStartLine = signal("1");
   const contextEndLine = signal("1");
@@ -245,6 +246,8 @@ export function TerminalTab(props: TerminalTabProps) {
     };
   };
 
+  const generationOf = (id: TerminalId) =>
+    store()?.terminalBuffers()[id]?.sessionGeneration ?? null;
   const resetTerminalContextPanel = (clearStatus: boolean) => {
     contextToken += 1;
     activeAppendToken = null;
@@ -379,7 +382,7 @@ export function TerminalTab(props: TerminalTabProps) {
     actionError.set(null);
     creating.set(false);
     closingId.set(null);
-    confirmingCloseId.set(null);
+    confirmingActionId.set(null);
     resetTerminalContextPanel(true);
     terminalApis.clear();
     persistedLayoutForContext =
@@ -423,6 +426,7 @@ export function TerminalTab(props: TerminalTabProps) {
       env === panel.environmentId &&
       tid === panel.threadId &&
       contextEpoch === panel.epoch &&
+      generationOf(panel.terminalId) === panel.sessionGeneration &&
       layout().terminalIds.includes(panel.terminalId) &&
       terminals().some((entry) => entry.id === panel.terminalId);
     if (!present) resetTerminalContextPanel(false);
@@ -538,8 +542,10 @@ export function TerminalTab(props: TerminalTabProps) {
     contextAppending.set(false);
     contextCapturing.set(true);
     try {
+      const sessionGeneration = generationOf(terminalId);
       const raw = await api.text();
       if (
+        sessionGeneration !== generationOf(terminalId) ||
         token !== contextToken ||
         !isCurrentContext(env, tid, epoch) ||
         !layout().terminalIds.includes(terminalId) ||
@@ -555,6 +561,7 @@ export function TerminalTab(props: TerminalTabProps) {
       }
       contextPanel.set({
         token,
+        sessionGeneration,
         environmentId: env,
         threadId: tid,
         epoch,
@@ -599,6 +606,7 @@ export function TerminalTab(props: TerminalTabProps) {
       return;
     }
     if (
+      generationOf(panel.terminalId) !== panel.sessionGeneration ||
       !layout().terminalIds.includes(panel.terminalId) ||
       !terminals().some((entry) => entry.id === panel.terminalId)
     ) {
@@ -746,6 +754,37 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   };
 
+  const requestClearHistory = async () => {
+    const env = environmentId();
+    const tid = threadId();
+    const id = activeTerminal()?.id;
+    if (!env || !tid || !id || !canOperate() || closingId() || confirmingActionId()) return;
+    const epoch = contextEpoch;
+    const generation = generationOf(id);
+    confirmingActionId.set(id);
+    try {
+      const result = await AlertDialog.show({
+        title: `Clear history for ${labelFor(id)}?`,
+        description: "This clears terminal output for all viewers. The process will keep running if active.",
+        actions: [
+          { id: "cancel", label: "Cancel", role: "cancel" },
+          { id: "clear", label: "Clear history", role: "destructive" },
+        ],
+      });
+      if (result.action !== "clear" || !isCurrentContext(env, tid, epoch) ||
+          !canOperate() || activeTerminal()?.id !== id || generationOf(id) !== generation) return;
+      actionError.set(null);
+      // The server sends an authoritative replacement to every attached viewer.
+      await props.registry.clearTerminalHistory(env, tid, id);
+    } catch (err) {
+      if (isCurrentContext(env, tid, epoch) && activeTerminal()?.id === id) {
+        actionError.set(describeError(err));
+      }
+    } finally {
+      if (isCurrentContext(env, tid, epoch)) confirmingActionId.set(null);
+    }
+  };
+
   const requestCloseTerminal = async (terminalId: TerminalId) => {
     if (!canOperate()) return;
     const env = environmentId();
@@ -754,7 +793,7 @@ export function TerminalTab(props: TerminalTabProps) {
       env === null ||
       tid === null ||
       closingId() !== null ||
-      confirmingCloseId() !== null
+      confirmingActionId() !== null
     ) {
       return;
     }
@@ -765,7 +804,7 @@ export function TerminalTab(props: TerminalTabProps) {
       await closeTerminal(terminalId);
       return;
     }
-    confirmingCloseId.set(terminalId);
+    confirmingActionId.set(terminalId);
     const label = labelFor(terminalId);
     try {
       const result = await AlertDialog.show({
@@ -786,7 +825,7 @@ export function TerminalTab(props: TerminalTabProps) {
     } catch {
       // A dialog that cannot be shown leaves the terminal open.
     } finally {
-      if (confirmingCloseId() === terminalId) confirmingCloseId.set(null);
+      if (confirmingActionId() === terminalId) confirmingActionId.set(null);
     }
   };
 
@@ -859,6 +898,15 @@ export function TerminalTab(props: TerminalTabProps) {
           <UiButton
             size="xs"
             variant="secondary"
+            label="Clear"
+            accessibilityLabel="Clear terminal history for all viewers"
+            disabled={!canOperate() || !activeTerminal() || closingId() !== null || confirmingActionId() !== null}
+            onPress={() => void requestClearHistory()}
+            testID="terminal-clear"
+          />
+          <UiButton
+            size="xs"
+            variant="secondary"
             label={contextCapturing() ? "Reading…" : "Add to chat"}
             accessibilityLabel="Add terminal snapshot to composer draft"
             busy={contextCapturing()}
@@ -874,7 +922,7 @@ export function TerminalTab(props: TerminalTabProps) {
             label="Split right"
             accessibilityLabel={splitHorizontalLabel()}
             disabled={
-              !canOperate() || !canSplit() || creating() || closingId() !== null || confirmingCloseId() !== null
+              !canOperate() || !canSplit() || creating() || closingId() !== null || confirmingActionId() !== null
             }
             onPress={() => void createTerminalInLayout("split", "horizontal")}
             testID="terminal-split-horizontal"
@@ -885,7 +933,7 @@ export function TerminalTab(props: TerminalTabProps) {
             label="Split down"
             accessibilityLabel={splitVerticalLabel()}
             disabled={
-              !canOperate() || !canSplit() || creating() || closingId() !== null || confirmingCloseId() !== null
+              !canOperate() || !canSplit() || creating() || closingId() !== null || confirmingActionId() !== null
             }
             onPress={() => void createTerminalInLayout("split", "vertical")}
             testID="terminal-split-vertical"
@@ -907,7 +955,7 @@ export function TerminalTab(props: TerminalTabProps) {
             disabled={
               !canOperate() || activeTerminal() === null ||
               closingId() !== null ||
-              confirmingCloseId() !== null
+              confirmingActionId() !== null
             }
             onPress={() => {
               const active = activeTerminal();
@@ -1212,7 +1260,7 @@ export function TerminalTab(props: TerminalTabProps) {
                                   accessibilityLabel={`Close ${label()}`}
                                   busy={closingId() === terminalId()}
                                   disabled={
-                                    !canOperate() || closingId() !== null || confirmingCloseId() !== null
+                                    !canOperate() || closingId() !== null || confirmingActionId() !== null
                                   }
                                   onPress={() => void requestCloseTerminal(terminalId())}
                                   testID={`terminal-close-${terminalId()}`}

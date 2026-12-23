@@ -24,11 +24,13 @@ const PTY_BROADCAST_CAPACITY: usize = 1024;
 /// Event streamed to attached terminal clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
+    Cleared,
     Output { data: String, sequence: u64 },
     Exit(Option<i32>),
 }
 
 struct SessionState {
+    generation: String,
     running: bool,
     exit_code: Option<i32>,
     cols: u16,
@@ -36,6 +38,16 @@ struct SessionState {
     prefix: Option<TerminalContinuation>,
     ring: VecDeque<u8>,
     sequence: u64,
+}
+
+impl SessionState {
+    fn clear_history(&mut self) {
+        // The next PTY read can still start inside an escape sequence.
+        self.prefix = self.ring.iter().copied().fold(self.prefix, advance);
+        self.ring.clear();
+        self.generation = TerminalId::generate().to_string();
+        self.sequence = 0;
+    }
 }
 
 struct PtySession {
@@ -174,6 +186,7 @@ fn wait_until_exited(session: &PtySession, timeout: Duration) -> bool {
 /// Each terminal ID names exactly one child process for its entire lifetime.
 #[derive(Debug)]
 pub struct PtySnapshot {
+    pub generation: String,
     pub data: String,
     pub sequence: u64,
     pub replace: bool,
@@ -193,6 +206,7 @@ fn snapshot(state: &SessionState, after: Option<u64>, limit: usize) -> PtySnapsh
     }
     let bytes = state.ring.range(start..).copied().collect();
     PtySnapshot {
+        generation: state.generation.clone(),
         data: String::from_utf8(bytes).expect("ring contains decoded UTF-8"),
         continuation: if valid.is_none() {
             state.ring.range(..start).copied().fold(state.prefix, advance)
@@ -451,6 +465,7 @@ impl PtyManager {
             child_pid: pid,
             master: Mutex::new(master_file),
             state: Mutex::new(SessionState {
+                generation: id.to_string(),
                 running: true,
                 exit_code: None,
                 cols,
@@ -488,13 +503,27 @@ impl PtyManager {
     pub fn attach(
         &self,
         terminal_id: &TerminalId,
-        after: Option<u64>,
+        cursor: Option<(&str, u64)>,
         max_history_bytes: usize,
     ) -> Result<(PtySnapshot, broadcast::Receiver<PtyEvent>)> {
         let session = self.get_session(terminal_id)?;
         let state = lock_state(&session.state);
+        let after = cursor.and_then(|(generation, sequence)| {
+            (generation == state.generation).then_some(sequence)
+        });
         let receiver = session.tx.subscribe();
         Ok((snapshot(&state, after, max_history_bytes), receiver))
+    }
+
+    /// Drop retained output without writing to the shell or changing its dimensions.
+    pub fn clear_history(&self, terminal_id: &TerminalId) -> Result<()> {
+        let session = self.get_session(terminal_id)?;
+        let mut state = lock_state(&session.state);
+        state.clear_history();
+        // A subscriber reattaches under this same lock. Even if it misses the
+        // event due to lag, the old generation cannot resume into the new ring.
+        let _ = session.tx.send(PtyEvent::Cleared);
+        Ok(())
     }
 
     /// Send input bytes to the session's PTY master.
@@ -606,6 +635,7 @@ mod replay_tests {
     fn snapshot_continuation_survives_ring_eviction_and_smaller_budgets() {
         use TerminalContinuation::*;
         let mut state = SessionState {
+            generation: "test".into(),
             running: true, exit_code: None, cols: 80, rows: 24,
             prefix: None, ring: VecDeque::new(), sequence: 0,
         };
@@ -623,8 +653,29 @@ mod replay_tests {
     }
 
     #[test]
+    fn clear_keeps_unfinished_control_state_but_no_output() {
+        let mut state = SessionState {
+            generation: "initial".into(),
+            running: true, exit_code: None, cols: 80, rows: 24,
+            prefix: None, ring: VecDeque::new(), sequence: 10,
+        };
+        push_ring(&mut state, b"old\x1b]0;title");
+        state.clear_history();
+        let cleared = snapshot(&state, None, 100);
+        assert_eq!(cleared.continuation, Some(TerminalContinuation::Osc));
+        assert!(cleared.data.is_empty() && cleared.running);
+        assert_eq!(cleared.sequence, 0);
+        push_ring(&mut state, b"tail\x07new");
+        assert_eq!(snapshot(&state, None, 3).continuation, None);
+        state.clear_history();
+        assert_ne!(state.generation, cleared.generation);
+        assert_eq!(state.prefix, None);
+    }
+
+    #[test]
     fn history_limit_cursor_and_utf8_boundaries() {
         let mut state = SessionState {
+            generation: "test".into(),
             running: false, exit_code: Some(7), cols: 80, rows: 24,
             prefix: None, ring: VecDeque::new(), sequence: 100,
         };
