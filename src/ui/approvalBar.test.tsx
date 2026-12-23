@@ -425,3 +425,32 @@ test("question request retries idempotently on 500 and converges on requestUpdat
     app.dispose();
   }
 });
+
+test("Codex form honors offered scopes, optional fields and explicit cancellation", async () => {
+  const calls: Record<string, unknown>[] = [];
+  const app = await open("./approvalBar.fixture.tsx", {
+    platform: "linux", width: 1200, height: 1400,
+    network: makeNetwork({ onDispatchA: body => {
+      calls.push(body);
+      return acceptedReceipt(body);
+    } }),
+  });
+  try {
+    await app.press("id:setup-mcp");
+    await app.waitFor("id:approval-more-permission");
+    await app.press("id:approval-more-permission");
+    await app.waitUntil(() => app.texts().includes("Allow for this test session"));
+    expect(app.texts().includes("Always allow")).toBe(false);
+    await app.press("id:approval-accept-session-permission");
+    await app.press("id:submit-answer-optional");
+    await app.press("id:question-cancel-cancel");
+    await app.press("id:question-decline-decline");
+    await app.waitUntil(() => calls.length === 4);
+    expect(calls[0]?.decision).toBe("acceptForSession");
+    expect(calls[1]?.answers).toEqual({});
+    expect(calls[2]?.decision).toBe("cancel");
+    expect(calls[3]?.decision).toBe("decline");
+  } finally {
+    app.dispose();
+  }
+});

@@ -23,6 +23,12 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     page.setDefaultTimeout(15000);
     await page.route("**/*", (route) =>
       route.request().url().startsWith(baseUrl + "/") ? route.continue() : route.abort());
+    let sentMessages = 0;
+    page.on("websocket", socket => socket.on("framesent", ({ payload }) => {
+      if (typeof payload !== "string" || !payload.startsWith("{")) return;
+      const frame = JSON.parse(payload);
+      if (frame.type === "dispatchCommand" && frame.command?.type === "runSendMessage") sentMessages++;
+    }));
     await page.goto(baseUrl);
     await page.getByPlaceholder("127.0.0.1").fill("127.0.0.1");
     await page.getByPlaceholder("7319").fill(new URL(baseUrl).port);
@@ -100,6 +106,24 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
       dispatches++;
       return route.abort();
     });
+    // Chromium drives native composition events without a system input method.
+    const cdp = await page.context().newCDPSession(page);
+    await input.fill("");
+    await input.focus();
+    await cdp.send("Input.imeSetComposition", { text: "zhong", selectionStart: 5, selectionEnd: 5 });
+    await input.evaluate(element => element.dispatchEvent(new KeyboardEvent("keydown", {
+      bubbles: true, key: "Enter", code: "Enter", cancelable: true,
+    })));
+    await cdp.send("Input.insertText", { text: "中" });
+    await page.waitForFunction(() => document.querySelector("textarea")?.value === "中", null, { timeout: 3000 });
+    await page.waitForFunction(() => Object.values(localStorage).some(value => value.includes("中")),
+      null, { timeout: 3000 });
+    await cdp.detach();
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector("textarea")?.value === "中", null, { timeout: 5000 });
+    record("composer-ime-reload", sentMessages === 0 && dispatches === 0 && await input.inputValue() === "中",
+      "composition Enter ignored and committed draft restored after reload");
+    await input.fill(draft);
     // Fail the first document upload only. The image and retry use real storage.
     let failDocument = true;
     await page.route("**/api/attachments", route => {

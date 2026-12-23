@@ -338,7 +338,7 @@ test("storage persists environments, selection, and per-environment drafts", asy
   await setDraft("env-1", "t2", "another");
   await setDraft("env-2", "t1", "other env");
   expect(await getDraft("env-1", "t1")).toBe("unsent");
-  expect((await loadDrafts())["env-1:t2"]).toBe("another");
+  expect((await loadDrafts())[JSON.stringify(["env-1", "t2"])]).toBe("another");
 
   await clearDraftsForEnvironment("env-1");
   expect(await getDraft("env-1", "t1")).toBe("");
@@ -512,7 +512,7 @@ test("registry pairs, dispatches with generated commandId, and forgets", async (
     expect(registry.activeEnvironmentId()).toBeNull();
     expect(registry.getDraft("env-1", "t1")).toBe("");
     expect((await loadSavedEnvironments()).length).toBe(0);
-    expect((await loadDrafts())["env-1:t1"]).toBeUndefined();
+    expect((await loadDrafts())[JSON.stringify(["env-1", "t1"])]).toBeUndefined();
   } finally {
     globalThis.fetch = originalFetch;
   }

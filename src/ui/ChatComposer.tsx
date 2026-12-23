@@ -4,6 +4,7 @@ import { Button, Input } from "nsh/base";
 
 import type {
   ChatAttachment,
+  EnvironmentId,
   ModelSelection,
   ProviderInstanceId,
   RuntimeMode,
@@ -48,6 +49,19 @@ import {
   stripInlineBinary,
   validatePickedFile,
 } from "./composerAttachments";
+import {
+  MAX_SENT_HISTORY,
+  type SelectionRange,
+  appendSentHistory,
+  clampSelectionRange,
+  composerContextKey,
+  createImeCompositionTracker,
+  getComposerSnapshot,
+  hydrateComposerSnapshot,
+  isImeComposingKeyEvent,
+  persistComposerList,
+  persistComposerSelection,
+} from "./composerDraftState";
 import { UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
@@ -170,106 +184,11 @@ interface WebDocumentLike {
   body?: WebElementLike | null;
 }
 
-interface WebStorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
-}
-
 interface WebHostGlobals {
   addEventListener?: (type: string, fn: (event: unknown) => void) => void;
   removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
   document?: WebDocumentLike;
   FileReader?: WebFileReaderConstructor;
-  localStorage?: WebStorageLike | null;
-}
-
-const MAX_SENT_HISTORY = 50;
-const composerStashMemory = new Map<string, string[]>();
-const composerHistoryMemory = new Map<string, string[]>();
-
-function composerStorageKey(kind: "stash" | "history", contextKey: string): string {
-  return `cgear.composer.${kind}.${contextKey}`;
-}
-
-function resolveComposerStorage(globals: WebHostGlobals): WebStorageLike | undefined {
-  try {
-    const storage = globals.localStorage;
-    if (
-      storage !== undefined &&
-      storage !== null &&
-      typeof storage.getItem === "function" &&
-      typeof storage.setItem === "function"
-    ) {
-      return storage;
-    }
-  } catch {
-    // Storage can be blocked by browser privacy settings; fall back to memory.
-  }
-  return undefined;
-}
-
-function parseComposerList(raw: string | null): string[] {
-  if (raw === null) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const values: string[] = [];
-    for (const entry of parsed) {
-      if (typeof entry === "string" && entry !== "") values.push(entry);
-    }
-    return values;
-  } catch {
-    return [];
-  }
-}
-
-function loadComposerList(
-  globals: WebHostGlobals,
-  kind: "stash" | "history",
-  contextKey: string,
-  memory: Map<string, string[]>,
-  maxEntries?: number,
-): string[] {
-  const storage = resolveComposerStorage(globals);
-  let values: string[] | null = null;
-  if (storage !== undefined) {
-    try {
-      const raw = storage.getItem(composerStorageKey(kind, contextKey));
-      if (raw !== null) values = parseComposerList(raw);
-    } catch {
-      values = null;
-    }
-  }
-  if (values === null) values = memory.get(contextKey) ?? [];
-  if (maxEntries !== undefined && values.length > maxEntries) {
-    values = values.slice(-maxEntries);
-  }
-  memory.set(contextKey, values);
-  return values;
-}
-
-function persistComposerList(
-  globals: WebHostGlobals,
-  kind: "stash" | "history",
-  contextKey: string,
-  memory: Map<string, string[]>,
-  values: string[],
-): void {
-  memory.set(contextKey, values);
-  const storage = resolveComposerStorage(globals);
-  if (storage === undefined) return;
-  try {
-    const key = composerStorageKey(kind, contextKey);
-    if (values.length === 0) {
-      if (typeof storage.removeItem === "function") storage.removeItem(key);
-      else storage.setItem(key, "[]");
-    } else {
-      storage.setItem(key, JSON.stringify(values));
-    }
-  } catch {
-    // Quota or privacy errors leave the in-memory copy usable for this session.
-  }
 }
 
 function hasImagePreview(attachment: ChatAttachment): boolean {
@@ -351,7 +270,8 @@ function readFileAsDataUrl(
 
 export function ChatComposer(props: ChatComposerProps) {
   const draft = signal("");
-  const busyAction = signal<string | null>(null);
+  const draftKey = signal<string | null>(null);
+  const busyByContext = signal<Record<string, string | null>>({});
   const error = signal<string | null>(null);
   const stashedDrafts = signal<string[]>([]);
   const stashPanelOpen = signal(false);
@@ -360,6 +280,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const historyIndex = signal<number>(-1);
   const historyDraft = signal("");
   const composerFocusWithin = signal(false);
+  const imeComposing = signal(false);
+  const queuedEditIme = createImeCompositionTracker();
 
   // Attachments state
   const attachments = signal<ChatAttachment[]>([]);
@@ -375,6 +297,7 @@ export function ChatComposer(props: ChatComposerProps) {
     { file?: WebFileLike; dataBase64?: string; name: string; mimeType: string; sizeBytes?: number }
   >();
   let attachmentContextGeneration = 0;
+  let hydrationGeneration = 0;
   const pendingImages = signal(0);
   const trackImages = async (work: () => Promise<void>) => {
     const generation = attachmentContextGeneration;
@@ -401,9 +324,11 @@ export function ChatComposer(props: ChatComposerProps) {
   const dismissedMentionDraft = signal<string | null>(null);
   const cachedDirEntries = new Map<string, MentionSuggestion[]>();
   let mentionGeneration = 0;
-  let lastMentionContext = "";
+  let lastMentionContext: string | null = null;
   let historyKeyGate = false;
   let composerInput: InputRef | undefined;
+  let activeRowKey: string | null = null;
+  let activeRowSyncSelection: ((range: SelectionRange | null) => void) | null = null;
   const webHost = globalThis as unknown as WebHostGlobals;
   let filePickerInput: WebFileInputLike | null = null;
 
@@ -411,6 +336,42 @@ export function ChatComposer(props: ChatComposerProps) {
   const targetThreadId = computed<ThreadId | null>(() =>
     props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),
   );
+  const activeContextKey = computed<string | null>(() => {
+    const environmentId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    if (environmentId === null || threadId === null) return null;
+    return composerContextKey(environmentId, threadId);
+  });
+  const activeContextRows = computed<
+    Array<{ key: string; environmentId: EnvironmentId | null; threadId: ThreadId | null }>
+  >(() => {
+    const environmentId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    if (environmentId === null || threadId === null) {
+      return [{ key: "__none__", environmentId: null, threadId: null }];
+    }
+    return [
+      {
+        key: composerContextKey(environmentId, threadId),
+        environmentId,
+        threadId,
+      },
+    ];
+  });
+  const busyAction = computed<string | null>(() => {
+    const key = activeContextKey();
+    if (key === null) return null;
+    return busyByContext()[key] ?? null;
+  });
+  const setContextBusy = (contextKey: string, action: string | null) => {
+    busyByContext.update((current) => {
+      if ((current[contextKey] ?? null) === action) return current;
+      const next = { ...current };
+      if (action === null) delete next[contextKey];
+      else next[contextKey] = action;
+      return next;
+    });
+  };
   const detail = computed(() => {
     const id = targetThreadId();
     return id !== null ? (store()?.getThreadDetail(id) ?? null) : null;
@@ -430,15 +391,37 @@ export function ChatComposer(props: ChatComposerProps) {
     environmentById(environments(), props.registry.activeEnvironmentId()),
   );
 
+  const saveCurrentContextUiState = (contextKey: string) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    snapshot.historyIndex = untracked(() => historyIndex());
+    snapshot.historyDraft = untracked(() => historyDraft());
+    snapshot.attachPanelOpen = untracked(() => attachPanelOpen());
+    snapshot.attachTab = untracked(() => attachTab());
+    snapshot.attachFilePath = untracked(() => attachFilePath());
+    snapshot.attachImageName = untracked(() => attachImageName());
+    snapshot.attachImageData = untracked(() => attachImageData());
+    snapshot.stashPanelOpen = untracked(() => stashPanelOpen());
+    snapshot.runningSendMode = untracked(() => runningSendMode());
+  };
+
   effect(() => {
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
-    const contextKey = `${environmentId ?? ""}:${threadId ?? ""}`;
+    const contextKey =
+      environmentId !== null && threadId !== null
+        ? composerContextKey(environmentId, threadId)
+        : null;
     error.set(null);
     attachError.set(null);
     if (contextKey !== lastMentionContext) {
+      if (lastMentionContext !== null) {
+        saveCurrentContextUiState(lastMentionContext);
+      }
       lastMentionContext = contextKey;
+      hydrationGeneration += 1;
+      const myHydration = hydrationGeneration;
       cachedDirEntries.clear();
+      mentionIndex.set(0);
       mentionSuggestions.set([]);
       mentionLoading.set(false);
       dismissedMentionDraft.set(null);
@@ -449,35 +432,70 @@ export function ChatComposer(props: ChatComposerProps) {
       attachmentStatuses.set({});
       lastUploadErrorMessage = null;
       lastSendBlockError = null;
-      historyIndex.set(-1);
-      historyDraft.set("");
+      queuedEditIme.reset();
+      imeComposing.set(false);
+      composerFocusWithin.set(false);
       editingQueuedRunId.set(null);
       editingQueuedText.set("");
       busyQueuedRunId.set(null);
-      if (environmentId !== null && threadId !== null) {
-        const key = `${environmentId}:${threadId}`;
-        stashedDrafts.set(
-          loadComposerList(webHost, "stash", key, composerStashMemory),
-        );
-        sentHistory.set(
-          loadComposerList(
-            webHost,
-            "history",
-            key,
-            composerHistoryMemory,
-            MAX_SENT_HISTORY,
-          ),
-        );
+      if (contextKey !== null) {
+        const snapshot = getComposerSnapshot(props.registry, contextKey);
+        stashedDrafts.set(snapshot.stashedDrafts.slice());
+        sentHistory.set(snapshot.sentHistory.slice());
+        historyIndex.set(snapshot.historyIndex);
+        historyDraft.set(snapshot.historyDraft);
+        attachPanelOpen.set(snapshot.attachPanelOpen);
+        attachTab.set(snapshot.attachTab);
+        attachFilePath.set(snapshot.attachFilePath);
+        attachImageName.set(snapshot.attachImageName);
+        attachImageData.set(snapshot.attachImageData);
+        stashPanelOpen.set(snapshot.stashPanelOpen);
+        runningSendMode.set(snapshot.runningSendMode);
+        void hydrateComposerSnapshot(props.registry, contextKey, {
+          maxHistory: MAX_SENT_HISTORY,
+        }).then((result) => {
+          if (myHydration !== hydrationGeneration || lastMentionContext !== contextKey) {
+            return;
+          }
+          if (result.updatedStash && !result.snapshot.stashDirty) {
+            stashedDrafts.set(result.snapshot.stashedDrafts.slice());
+          }
+          if (result.updatedHistory && !result.snapshot.historyDirty) {
+            sentHistory.set(result.snapshot.sentHistory.slice());
+          }
+          if (result.updatedSelection && !result.snapshot.selectionDirty) {
+            if (activeRowKey === contextKey) {
+              activeRowSyncSelection?.(result.snapshot.selection);
+            }
+          }
+        });
       } else {
         stashedDrafts.set([]);
         sentHistory.set([]);
+        historyIndex.set(-1);
+        historyDraft.set("");
+        attachPanelOpen.set(false);
+        attachTab.set("file");
+        attachFilePath.set("");
+        attachImageName.set("");
+        attachImageData.set("");
+        stashPanelOpen.set(false);
+        runningSendMode.set("steer");
       }
     }
     if (environmentId === null || threadId === null) {
       draft.set("");
+      draftKey.set(null);
       return;
     }
     draft.set(props.registry.getDraft(environmentId, threadId));
+    draftKey.set(contextKey);
+  });
+
+  cleanup(() => {
+    if (lastMentionContext !== null) {
+      saveCurrentContextUiState(lastMentionContext);
+    }
   });
 
   effect(() => {
@@ -485,9 +503,12 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
     if (environmentId === null || threadId === null) return;
+    if (untracked(() => imeComposing())) return;
+    const key = composerContextKey(environmentId, threadId);
     const stored = props.registry.getDraft(environmentId, threadId);
-    if (stored !== untracked(() => draft())) {
+    if (untracked(() => draftKey()) !== key || stored !== untracked(() => draft())) {
       draft.set(stored);
+      draftKey.set(key);
     }
   });
 
@@ -713,9 +734,14 @@ export function ChatComposer(props: ChatComposerProps) {
   );
 
   const changeDraft = (value: string) => {
-    draft.set(value);
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
+    const key =
+      environmentId !== null && threadId !== null
+        ? composerContextKey(environmentId, threadId)
+        : null;
+    draft.set(value);
+    draftKey.set(key);
     if (environmentId !== null && threadId !== null) {
       void props.registry
         .setDraft(environmentId, threadId, value)
@@ -723,42 +749,30 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const handleDraftInput = (value: string) => {
-    dismissedMentionDraft.set(null);
-    if (historyIndex() !== -1) {
-      historyIndex.set(-1);
-      historyDraft.set("");
-    }
-    changeDraft(value);
+  const currentComposerKey = (): string | null => activeContextKey();
+
+  const persistStashedDrafts = (contextKey: string, values: string[]) => {
+    persistComposerList(props.registry, "stash", contextKey, values);
   };
 
-  const currentComposerKey = (): string | null => {
-    const environmentId = props.registry.activeEnvironmentId();
-    const threadId = targetThreadId();
-    if (environmentId === null || threadId === null) return null;
-    return `${environmentId}:${threadId}`;
-  };
-
-  const persistStashedDrafts = (values: string[]) => {
-    const key = currentComposerKey();
-    if (key === null) return;
-    persistComposerList(webHost, "stash", key, composerStashMemory, values);
-  };
-
-  const persistSentHistory = (values: string[]) => {
-    const key = currentComposerKey();
-    if (key === null) return;
-    persistComposerList(webHost, "history", key, composerHistoryMemory, values);
+  const persistSentHistoryForContext = (contextKey: string, values: string[]) => {
+    persistComposerList(props.registry, "history", contextKey, values);
   };
 
   const resetHistoryNavigation = () => {
     historyIndex.set(-1);
     historyDraft.set("");
+    const key = currentComposerKey();
+    if (key !== null) {
+      const snapshot = getComposerSnapshot(props.registry, key);
+      snapshot.historyIndex = -1;
+      snapshot.historyDraft = "";
+    }
   };
 
   const navigateHistory = (direction: "up" | "down"): boolean => {
     if (historyKeyGate) return true;
-    if (mentionMenuOpen()) return false;
+    if (imeComposing() || mentionMenuOpen()) return false;
     const list = sentHistory();
     const index = historyIndex();
     if (direction === "up") {
@@ -803,54 +817,70 @@ export function ChatComposer(props: ChatComposerProps) {
     return true;
   };
 
-  const recordSentHistory = (text: string) => {
+  const recordSentHistoryForContext = (contextKey: string, text: string) => {
     const trimmed = text.trim();
     if (trimmed === "") return;
-    const next = [...sentHistory(), trimmed];
-    if (next.length > MAX_SENT_HISTORY) {
-      next.splice(0, next.length - MAX_SENT_HISTORY);
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    const base = currentComposerKey() === contextKey ? sentHistory() : snapshot.sentHistory;
+    const next = appendSentHistory(base, trimmed, MAX_SENT_HISTORY);
+    persistSentHistoryForContext(contextKey, next);
+    if (currentComposerKey() === contextKey) {
+      sentHistory.set(next);
+      resetHistoryNavigation();
+    } else {
+      snapshot.historyIndex = -1;
+      snapshot.historyDraft = "";
     }
-    sentHistory.set(next);
-    persistSentHistory(next);
-    resetHistoryNavigation();
   };
 
   const stashDraft = () => {
+    const key = currentComposerKey();
+    if (key === null) return;
     const text = draft();
     if (text.trim() === "") return;
     resetHistoryNavigation();
     const next = [...stashedDrafts(), text];
     stashedDrafts.set(next);
-    persistStashedDrafts(next);
+    persistStashedDrafts(key, next);
     changeDraft("");
+    persistComposerSelection(props.registry, key, { start: 0, end: 0 });
     composerInput?.commitComposition();
   };
 
   const restoreStashedDraft = (index: number) => {
+    const key = currentComposerKey();
+    if (key === null) return;
     const list = stashedDrafts();
     const text = list[index];
     if (text === undefined) return;
     const next = list.filter((_, entryIndex) => entryIndex !== index);
     stashedDrafts.set(next);
-    persistStashedDrafts(next);
+    persistStashedDrafts(key, next);
     if (next.length === 0) stashPanelOpen.set(false);
     resetHistoryNavigation();
     const current = draft().trimEnd();
-    changeDraft(current ? `${current}\n\n${text}` : text);
+    const merged = current ? `${current}\n\n${text}` : text;
+    changeDraft(merged);
+    const endPos = merged.length;
+    persistComposerSelection(props.registry, key, { start: endPos, end: endPos });
+    composerInput?.setSelection(endPos, endPos);
   };
 
   const deleteStashedDraft = (index: number) => {
+    const key = currentComposerKey();
+    if (key === null) return;
     const list = stashedDrafts();
     if (index < 0 || index >= list.length) return;
     const next = list.filter((_, entryIndex) => entryIndex !== index);
     stashedDrafts.set(next);
-    persistStashedDrafts(next);
+    persistStashedDrafts(key, next);
     if (next.length === 0) stashPanelOpen.set(false);
   };
 
   effect(() => {
     if (!composerFocusWithin()) return;
     cleanup(keymap.bind("mod+s", () => {
+      if (imeComposing()) return;
       if (busyAction() !== null) return;
       if (draft().trim()) stashDraft();
       else if (stashedDrafts().length === 1) restoreStashedDraft(0);
@@ -859,13 +889,13 @@ export function ChatComposer(props: ChatComposerProps) {
   });
 
   const historyUpArmed = computed(() => {
-    if (!composerFocusWithin() || mentionMenuOpen()) return false;
+    if (!composerFocusWithin() || imeComposing() || mentionMenuOpen()) return false;
     const index = historyIndex();
     if (index >= 0) return true;
     return draft().trim() === "" && sentHistory().length > 0;
   });
   const historyDownArmed = computed(
-    () => composerFocusWithin() && !mentionMenuOpen() && historyIndex() >= 0,
+    () => composerFocusWithin() && !imeComposing() && !mentionMenuOpen() && historyIndex() >= 0,
   );
 
   effect(() => {
@@ -920,11 +950,26 @@ export function ChatComposer(props: ChatComposerProps) {
   effect(() => {
     if (!composerFocusWithin() || !mentionMenuOpen()) return;
     cleanup(keymap.bind({
-      up: () => moveMention(-1),
-      down: () => moveMention(1),
-      tab: acceptMention,
-      enter: acceptMention,
-      escape: () => dismissedMentionDraft.set(draft()),
+      up: () => {
+        if (imeComposing()) return;
+        moveMention(-1);
+      },
+      down: () => {
+        if (imeComposing()) return;
+        moveMention(1);
+      },
+      tab: () => {
+        if (imeComposing()) return;
+        acceptMention();
+      },
+      enter: () => {
+        if (imeComposing()) return;
+        acceptMention();
+      },
+      escape: () => {
+        if (imeComposing()) return;
+        dismissedMentionDraft.set(draft());
+      },
     }, { when: "always", overFocused: true }));
   });
 
@@ -1474,24 +1519,53 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const clearComposer = (clearAttachments: boolean) => {
-    draft.set("");
-    resetHistoryNavigation();
-    if (clearAttachments) {
-      attachmentContextGeneration += 1;
-      pendingImages.set(0);
-      pendingUploadSources.clear();
-      attachments.set([]);
-      attachmentStatuses.set({});
-      lastUploadErrorMessage = null;
-      lastSendBlockError = null;
-      attachPanelOpen.set(false);
+  const clearComposer = (clearAttachments: boolean, target?: {
+    environmentId: EnvironmentId;
+    threadId: ThreadId;
+    contextKey: string;
+    clearDraftText: boolean;
+  }) => {
+    const environmentId = target?.environmentId ?? props.registry.activeEnvironmentId();
+    const threadId = target?.threadId ?? targetThreadId();
+    const contextKey =
+      target?.contextKey ??
+      (environmentId !== null && threadId !== null
+        ? composerContextKey(environmentId, threadId)
+        : null);
+    const shouldClearDraftText = target?.clearDraftText ?? true;
+    const isCurrent = contextKey !== null && currentComposerKey() === contextKey;
+
+    if (isCurrent) {
+      if (shouldClearDraftText) {
+        draft.set("");
+        resetHistoryNavigation();
+        if (contextKey !== null) {
+          persistComposerSelection(props.registry, contextKey, { start: 0, end: 0 });
+        }
+      }
+      if (clearAttachments) {
+        attachmentContextGeneration += 1;
+        pendingImages.set(0);
+        pendingUploadSources.clear();
+        attachments.set([]);
+        attachmentStatuses.set({});
+        lastUploadErrorMessage = null;
+        lastSendBlockError = null;
+        attachPanelOpen.set(false);
+        if (contextKey !== null) {
+          getComposerSnapshot(props.registry, contextKey).attachPanelOpen = false;
+        }
+      }
+      composerInput?.commitComposition();
+      props.onClearQuote?.();
+    } else if (contextKey !== null && shouldClearDraftText) {
+      const snapshot = getComposerSnapshot(props.registry, contextKey);
+      snapshot.historyIndex = -1;
+      snapshot.historyDraft = "";
+      persistComposerSelection(props.registry, contextKey, { start: 0, end: 0 });
     }
-    composerInput?.commitComposition();
-    props.onClearQuote?.();
-    const environmentId = props.registry.activeEnvironmentId();
-    const threadId = targetThreadId();
-    if (environmentId !== null && threadId !== null) {
+
+    if (shouldClearDraftText && environmentId !== null && threadId !== null) {
       void props.registry.clearDraft(environmentId, threadId).catch(() => undefined);
     }
   };
@@ -1611,6 +1685,8 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
+    const originDraftRaw = draft();
     const pendingQuote = props.pendingQuote ?? null;
     const quotePrefix =
       pendingQuote !== null && pendingQuote.text.trim() !== ""
@@ -1618,7 +1694,7 @@ export function ChatComposer(props: ChatComposerProps) {
         : "";
     const outgoingText = `${quotePrefix}${text}`;
     error.set(null);
-    busyAction.set(kind);
+    setContextBusy(originKey, kind);
     try {
       if (kind === "send") {
         await dispatchChecked(props.registry, environmentId, {
@@ -1631,8 +1707,17 @@ export function ChatComposer(props: ChatComposerProps) {
           queueIfRunning: false,
           ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
         });
-        recordSentHistory(text);
-        clearComposer(true);
+        recordSentHistoryForContext(originKey, text);
+        const draftUnchanged =
+          (currentComposerKey() === originKey
+            ? draft()
+            : props.registry.getDraft(environmentId, thread.id)) === originDraftRaw;
+        clearComposer(true, {
+          environmentId,
+          threadId: thread.id,
+          contextKey: originKey,
+          clearDraftText: draftUnchanged,
+        });
       } else if (kind === "steer") {
         const targetRunId =
           thread.activeRunId ??
@@ -1649,8 +1734,17 @@ export function ChatComposer(props: ChatComposerProps) {
           createdBy: "user",
           creationSource: "client",
         });
-        recordSentHistory(text);
-        clearComposer(false);
+        recordSentHistoryForContext(originKey, text);
+        const draftUnchanged =
+          (currentComposerKey() === originKey
+            ? draft()
+            : props.registry.getDraft(environmentId, thread.id)) === originDraftRaw;
+        clearComposer(false, {
+          environmentId,
+          threadId: thread.id,
+          contextKey: originKey,
+          clearDraftText: draftUnchanged,
+        });
       } else {
         await dispatchChecked(props.registry, environmentId, {
           type: "runSendMessage",
@@ -1662,13 +1756,24 @@ export function ChatComposer(props: ChatComposerProps) {
           queueIfRunning: true,
           ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
         });
-        recordSentHistory(text);
-        clearComposer(true);
+        recordSentHistoryForContext(originKey, text);
+        const draftUnchanged =
+          (currentComposerKey() === originKey
+            ? draft()
+            : props.registry.getDraft(environmentId, thread.id)) === originDraftRaw;
+        clearComposer(true, {
+          environmentId,
+          threadId: thread.id,
+          contextKey: originKey,
+          clearDraftText: draftUnchanged,
+        });
       }
     } catch (actionError) {
-      error.set(describeError(actionError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(actionError));
+      }
     } finally {
-      busyAction.set(null);
+      setContextBusy(originKey, null);
     }
   };
 
@@ -1677,6 +1782,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
     error.set(null);
     busyQueuedRunId.set(runId);
     try {
@@ -1685,14 +1791,19 @@ export function ChatComposer(props: ChatComposerProps) {
         threadId: thread.id,
         runId,
       });
-      if (editingQueuedRunId() === runId) {
+      if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
         editingQueuedRunId.set(null);
         editingQueuedText.set("");
+        queuedEditIme.reset();
       }
     } catch (cancelError) {
-      error.set(describeError(cancelError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(cancelError));
+      }
     } finally {
-      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
+        busyQueuedRunId.set(null);
+      }
     }
   };
 
@@ -1701,6 +1812,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
     error.set(null);
     busyQueuedRunId.set("__resume__");
     try {
@@ -1709,9 +1821,13 @@ export function ChatComposer(props: ChatComposerProps) {
         throw new Error(receipt.error ?? "The server rejected resuming the queue.");
       }
     } catch (resumeError) {
-      error.set(describeError(resumeError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(resumeError));
+      }
     } finally {
-      if (busyQueuedRunId() === "__resume__") busyQueuedRunId.set(null);
+      if (currentComposerKey() === originKey && busyQueuedRunId() === "__resume__") {
+        busyQueuedRunId.set(null);
+      }
     }
   };
 
@@ -1720,6 +1836,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
     error.set(null);
     busyQueuedRunId.set(runId);
     try {
@@ -1731,14 +1848,19 @@ export function ChatComposer(props: ChatComposerProps) {
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected starting the queued message.");
       }
-      if (editingQueuedRunId() === runId) {
+      if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
         editingQueuedRunId.set(null);
         editingQueuedText.set("");
+        queuedEditIme.reset();
       }
     } catch (startError) {
-      error.set(describeError(startError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(startError));
+      }
     } finally {
-      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
+        busyQueuedRunId.set(null);
+      }
     }
   };
 
@@ -1747,6 +1869,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
     error.set(null);
     busyQueuedRunId.set(runId);
     try {
@@ -1758,37 +1881,46 @@ export function ChatComposer(props: ChatComposerProps) {
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected promoting the queued message.");
       }
-      if (editingQueuedRunId() === runId) {
+      if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
         editingQueuedRunId.set(null);
         editingQueuedText.set("");
+        queuedEditIme.reset();
       }
     } catch (steerError) {
-      error.set(describeError(steerError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(steerError));
+      }
     } finally {
-      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
+        busyQueuedRunId.set(null);
+      }
     }
   };
 
   const startEditQueuedRun = (runId: string, rawText: string) => {
     if (busyQueuedRunId() !== null) return;
     error.set(null);
+    queuedEditIme.reset();
     editingQueuedRunId.set(runId);
     editingQueuedText.set(rawText);
   };
 
   const cancelEditQueuedRun = () => {
     if (busyQueuedRunId() !== null) return;
+    queuedEditIme.reset();
     editingQueuedRunId.set(null);
     editingQueuedText.set("");
   };
 
   const saveEditQueuedRun = async (runId: string) => {
     if (busyQueuedRunId() !== null) return;
+    if (queuedEditIme.isComposing()) return;
     const trimmed = editingQueuedText().trim();
     if (trimmed === "") return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
     error.set(null);
     busyQueuedRunId.set(runId);
     try {
@@ -1801,12 +1933,19 @@ export function ChatComposer(props: ChatComposerProps) {
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected editing the queued message.");
       }
-      editingQueuedRunId.set(null);
-      editingQueuedText.set("");
+      if (currentComposerKey() === originKey) {
+        editingQueuedRunId.set(null);
+        editingQueuedText.set("");
+        queuedEditIme.reset();
+      }
     } catch (editError) {
-      error.set(describeError(editError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(editError));
+      }
     } finally {
-      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
+        busyQueuedRunId.set(null);
+      }
     }
   };
 
@@ -1815,6 +1954,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
     const ids = queuedEntries().map((entry) => entry.run.id);
     const fromIndex = ids.indexOf(runId);
     if (fromIndex === -1) return;
@@ -1836,9 +1976,13 @@ export function ChatComposer(props: ChatComposerProps) {
         throw new Error(receipt.error ?? "The server rejected reordering queued messages.");
       }
     } catch (reorderError) {
-      error.set(describeError(reorderError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(reorderError));
+      }
     } finally {
-      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
+        busyQueuedRunId.set(null);
+      }
     }
   };
 
@@ -1849,8 +1993,9 @@ export function ChatComposer(props: ChatComposerProps) {
     if (environmentId === null || thread === null) return;
     const runId = activeRunningRunId();
     if (runId === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
     error.set(null);
-    busyAction.set("stop");
+    setContextBusy(originKey, "stop");
     try {
       await dispatchChecked(props.registry, environmentId, {
         type: "runInterrupt",
@@ -1859,13 +2004,17 @@ export function ChatComposer(props: ChatComposerProps) {
         reason: "Stopped by user.",
       });
     } catch (stopError) {
-      error.set(describeError(stopError));
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(stopError));
+      }
     } finally {
-      busyAction.set(null);
+      setContextBusy(originKey, null);
     }
   };
 
-  const submitFromKeyboard = () => {
+  const submitFromKeyboard = (originKey?: string | null) => {
+    if (originKey !== undefined && originKey !== currentComposerKey()) return;
+    if (imeComposing()) return;
     if (mentionMenuOpen()) return acceptMention();
     if (!canSend()) return;
     if (running()) {
@@ -2122,9 +2271,15 @@ export function ChatComposer(props: ChatComposerProps) {
                         <Input
                           value={editingQueuedText()}
                           onChange={({ value }) => editingQueuedText.set(value)}
-                          onSubmit={() => void saveEditQueuedRun(entry().run.id)}
+                          onCompositionChange={({ composing, text }) => {
+                            queuedEditIme.update({ composing, text });
+                          }}
+                          onSubmit={() => {
+                            if (queuedEditIme.isComposing()) return;
+                            void saveEditQueuedRun(entry().run.id);
+                          }}
                           onKeyDown={(event) => {
-                            if (event.isComposing) return;
+                            if (isImeComposingKeyEvent(event, queuedEditIme.isComposing())) return;
                             if (event.key === "Escape") cancelEditQueuedRun();
                           }}
                           autoFocus
@@ -2327,7 +2482,7 @@ export function ChatComposer(props: ChatComposerProps) {
           onFocusIn={() => composerFocusWithin.set(true)}
           onFocusOut={() => composerFocusWithin.set(false)}
           onKeyDown={(event) => {
-            if (event.isComposing) return;
+            if (isImeComposingKeyEvent(event, imeComposing())) return;
             if (event.key === "ArrowUp") navigateHistory("up");
             else if (event.key === "ArrowDown") navigateHistory("down");
           }}
@@ -2479,31 +2634,160 @@ export function ChatComposer(props: ChatComposerProps) {
             </View>
           </If>
 
-          <Input
-            ref={composerInput}
-            onFocus={() => composerFocusWithin.set(true)}
-            onBlur={() => composerFocusWithin.set(false)}
-            value={draft()}
-            onChange={({ value }) => handleDraftInput(value)}
-            onSubmit={() => submitFromKeyboard()}
-            onKeyDown={(event) => {
-              if (event.isComposing) return;
-              if (event.key === "ArrowUp") navigateHistory("up");
-              else if (event.key === "ArrowDown") navigateHistory("down");
+          <Each of={activeContextRows()} key={(row) => row.key}>
+            {(row) => {
+              const rowMeta = untracked(() => row());
+              const rowKey = rowMeta.key;
+              const rowEnvId = rowMeta.environmentId;
+              const rowThreadId = rowMeta.threadId;
+              const rowIme = createImeCompositionTracker();
+              let rowInput: InputRef | undefined;
+              let disposed = false;
+              let selectionReady = false;
+              let latestRowDraft =
+                rowEnvId !== null && rowThreadId !== null
+                  ? props.registry.getDraft(rowEnvId, rowThreadId)
+                  : "";
+              const rowSnapshot =
+                rowEnvId !== null && rowThreadId !== null
+                  ? getComposerSnapshot(props.registry, rowKey)
+                  : null;
+              let pendingRestoreFocus = rowSnapshot?.focused === true;
+              const applyRowSelection = (range: SelectionRange | null) => {
+                if (disposed || rowInput === undefined || range === null) return;
+                const currentText =
+                  currentComposerKey() === rowKey ? untracked(() => draft()) : latestRowDraft;
+                const clamped = clampSelectionRange(range, currentText.length);
+                rowInput.setSelection(clamped.start, clamped.end);
+              };
+              activeRowKey = rowKey;
+              activeRowSyncSelection = applyRowSelection;
+              queueMicrotask(() => {
+                if (disposed) return;
+                if (rowSnapshot !== null) {
+                  if (rowSnapshot.selection !== null) {
+                    applyRowSelection(rowSnapshot.selection);
+                  }
+                  if (pendingRestoreFocus && currentComposerKey() === rowKey) {
+                    pendingRestoreFocus = false;
+                    rowInput?.focus();
+                  }
+                }
+                selectionReady = true;
+              });
+              cleanup(() => {
+                disposed = true;
+                rowIme.reset();
+                if (composerInput === rowInput) {
+                  composerInput = undefined;
+                }
+                if (activeRowKey === rowKey) {
+                  activeRowKey = null;
+                  activeRowSyncSelection = null;
+                  imeComposing.set(false);
+                  composerFocusWithin.set(false);
+                }
+              });
+
+              return (
+                <Input
+                  ref={(el) => {
+                    rowInput = el;
+                    if (!disposed) composerInput = el;
+                  }}
+                  onFocus={() => {
+                    if (disposed) return;
+                    if (rowSnapshot !== null) rowSnapshot.focused = true;
+                    if (currentComposerKey() === rowKey) composerFocusWithin.set(true);
+                  }}
+                  onBlur={() => {
+                    if (!disposed && rowSnapshot !== null && currentComposerKey() === rowKey) {
+                      rowSnapshot.focused = false;
+                    }
+                    if (currentComposerKey() === rowKey) composerFocusWithin.set(false);
+                  }}
+                  onSelectionChange={({ start, end }) => {
+                    if (disposed || rowSnapshot === null) return;
+                    if (!selectionReady) return;
+                    if (
+                      !rowSnapshot.selectionLoaded &&
+                      !rowSnapshot.selectionDirty &&
+                      start === 0 &&
+                      end === 0
+                    ) {
+                      return;
+                    }
+                    persistComposerSelection(props.registry, rowKey, { start, end });
+                  }}
+                  value={
+                    rowEnvId === null || rowThreadId === null
+                      ? ""
+                      : currentComposerKey() === rowKey && draftKey() === rowKey
+                        ? draft()
+                        : latestRowDraft
+                  }
+                  onChange={({ value }) => {
+                    if (disposed || rowEnvId === null || rowThreadId === null) return;
+                    latestRowDraft = value;
+                    if (currentComposerKey() === rowKey) {
+                      dismissedMentionDraft.set(null);
+                      if (historyIndex() !== -1) {
+                        resetHistoryNavigation();
+                      }
+                      draft.set(value);
+                      draftKey.set(rowKey);
+                    }
+                    if (!rowIme.isComposing()) {
+                      void props.registry
+                        .setDraft(rowEnvId, rowThreadId, value)
+                        .catch((persistError) => {
+                          if (currentComposerKey() === rowKey) {
+                            error.set(describeError(persistError));
+                          }
+                        });
+                    }
+                  }}
+                  onCompositionChange={({ composing, text }) => {
+                    if (disposed) return;
+                    const { ended } = rowIme.update({ composing, text });
+                    if (currentComposerKey() === rowKey) {
+                      imeComposing.set(rowIme.isComposing());
+                    }
+                    if (ended && rowEnvId !== null && rowThreadId !== null) {
+                      void props.registry
+                        .setDraft(rowEnvId, rowThreadId, latestRowDraft)
+                        .catch((persistError) => {
+                          if (currentComposerKey() === rowKey) {
+                            error.set(describeError(persistError));
+                          }
+                        });
+                    }
+                  }}
+                  onSubmit={() => {
+                    if (disposed || rowIme.isComposing() || imeComposing()) return;
+                    submitFromKeyboard(rowKey);
+                  }}
+                  onKeyDown={(event) => {
+                    if (disposed || isImeComposingKeyEvent(event, rowIme.isComposing())) return;
+                    if (event.key === "ArrowUp") navigateHistory("up");
+                    else if (event.key === "ArrowDown") navigateHistory("down");
+                  }}
+                  placeholder={
+                    running()
+                      ? "Queue a follow-up, @ to mention files…"
+                      : "Ask anything, @ to mention files, /goal or /compact…"
+                  }
+                  multiline
+                  submitBehavior="submit"
+                  autoCapitalize="sentences"
+                  autoCorrect={false}
+                  testID="composer-input"
+                  class="w-full bg-transparent text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
+                  style={{ minHeight: 40, maxHeight: 160 }}
+                />
+              );
             }}
-            placeholder={
-              running()
-                ? "Queue a follow-up, @ to mention files…"
-                : "Ask anything, @ to mention files, /goal or /compact…"
-            }
-            multiline
-            submitBehavior="submit"
-            autoCapitalize="sentences"
-            autoCorrect={false}
-            testID="composer-input"
-            class="w-full bg-transparent text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
-            style={{ minHeight: 40, maxHeight: 160 }}
-          />
+          </Each>
 
           <View class="mt-2 flex-row items-center gap-1.5">
             <UiIconButton

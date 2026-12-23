@@ -5,6 +5,7 @@ import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { clientRegistry } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
+import { clearComposerCache } from "./composerDraftState";
 import { ChatComposer } from "./ChatComposer";
 import { ChatHeader } from "./ChatHeader";
 import { CommandPalette } from "./CommandPalette";
@@ -210,6 +211,19 @@ export function Workspace(props: WorkspaceProps) {
   const requestedSubagentId = signal<ThreadId | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
   const pendingQuote = signal<QuotedSnippet | null>(null);
+  effect(() => {
+    registry.activeEnvironmentId();
+    registry.activeThreadId();
+    pendingQuote.set(null);
+  });
+  let previousEnvironments = new Set<string>();
+  effect(() => {
+    const current = new Set(registry.environments().map(entry => entry.environmentId));
+    for (const id of previousEnvironments) {
+      if (!current.has(id)) clearComposerCache(registry, id);
+    }
+    previousEnvironments = current;
+  });
   const initError = signal<string | null>(null);
 
   const openAddProject = () => {

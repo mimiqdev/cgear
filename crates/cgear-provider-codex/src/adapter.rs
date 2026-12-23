@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, warn};
 
+use crate::elicitation::{PendingMcpElicitation, prepare_mcp_elicitation};
 use crate::models::{
     CODEX_DEFAULT_MODEL, build_catalog, codex_capabilities, default_model_entry,
     parse_model_list_response,
@@ -302,6 +303,7 @@ struct PendingServerRequest {
     native_request_id: String,
     method: String,
     question_ids: Vec<String>,
+    mcp_elicitation: Option<PendingMcpElicitation>,
 }
 
 struct ActiveTurnState {
@@ -439,6 +441,7 @@ impl CodexSessionHandle {
             for (rpc_id, method) in cancel_ids {
                 let payload = match method.as_str() {
                     "item/tool/requestUserInput" => json!({ "answers": {} }),
+                    "mcpServer/elicitation/request" => json!({ "action": "cancel" }),
                     _ => json!({ "decision": "cancel" }),
                 };
                 let _ = self.conn.respond(&rpc_id, payload).await;
@@ -944,50 +947,71 @@ impl ProviderAdapter for CodexProviderAdapter {
     ) -> Result<(), ProviderAdapterError> {
         let handle = self.get_session(&input.session_id).await?;
 
-        let pending = {
+        let (rpc_id, result) = {
             let mut st = handle.state.lock().await;
-            let entry = st.pending_requests.remove(&input.request_id);
-            if entry.is_some() {
-                entry
+            let matched_key = if st.pending_requests.contains_key(&input.request_id) {
+                Some(input.request_id.clone())
             } else if let Some(ref native_id) = input.native_request_id {
-                let matched_key = st
-                    .pending_requests
+                st.pending_requests
                     .iter()
                     .find(|(_, v)| v.native_request_id == *native_id)
-                    .map(|(k, _)| k.clone());
-                matched_key.and_then(|k| st.pending_requests.remove(&k))
+                    .map(|(k, _)| k.clone())
             } else {
                 None
             }
-        }
-        .ok_or_else(|| {
-            ProviderAdapterError::RequestResponseFailed(format!(
-                "no pending Codex request {}",
-                input.request_id
-            ))
-        })?;
+            .ok_or_else(|| {
+                ProviderAdapterError::RequestResponseFailed(format!(
+                    "no pending Codex request {}",
+                    input.request_id
+                ))
+            })?;
 
-        let result = match pending.method.as_str() {
-            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                json!({ "decision": map_approval_decision(input.decision) })
-            }
-            "item/tool/requestUserInput" => {
-                let answers = format_user_input_answers(
-                    input.answers.as_ref(),
-                    &pending.question_ids,
-                );
-                json!({ "answers": answers })
-            }
-            other => {
-                return Err(ProviderAdapterError::RequestResponseFailed(format!(
-                    "unsupported Codex server request method: {other}"
-                )));
-            }
+            let result = {
+                let pending = st
+                    .pending_requests
+                    .get(&matched_key)
+                    .expect("matched key exists");
+                match pending.method.as_str() {
+                    "item/commandExecution/requestApproval"
+                    | "item/fileChange/requestApproval" => {
+                        json!({ "decision": map_approval_decision(input.decision) })
+                    }
+                    "item/tool/requestUserInput" => {
+                        let answers = format_user_input_answers(
+                            input.answers.as_ref(),
+                            &pending.question_ids,
+                        );
+                        json!({ "answers": answers })
+                    }
+                    "mcpServer/elicitation/request" => {
+                        let Some(elicitation) = pending.mcp_elicitation.as_ref() else {
+                            return Err(ProviderAdapterError::RequestResponseFailed(
+                                "missing MCP elicitation state".to_owned(),
+                            ));
+                        };
+                        // Keep request pending on validation failure so callers can retry cleanly.
+                        elicitation
+                            .build_response(&input)
+                            .map_err(ProviderAdapterError::RequestResponseFailed)?
+                    }
+                    other => {
+                        return Err(ProviderAdapterError::RequestResponseFailed(format!(
+                            "unsupported Codex server request method: {other}"
+                        )));
+                    }
+                }
+            };
+
+            let pending = st
+                .pending_requests
+                .remove(&matched_key)
+                .expect("matched key exists");
+            (pending.rpc_id, result)
         };
 
         handle
             .conn
-            .respond(&pending.rpc_id, result)
+            .respond(&rpc_id, result)
             .await
             .map_err(|err| ProviderAdapterError::RequestResponseFailed(err.to_string()))
     }
@@ -1407,6 +1431,11 @@ async fn handle_server_request(
     method: &str,
     params: &Value,
 ) {
+    if method == "mcpServer/elicitation/request" {
+        handle_mcp_elicitation_request(handle, rpc_id, params).await;
+        return;
+    }
+
     let (kind, prompt, reason, tool_name, questions, question_ids) = match method {
         "item/commandExecution/requestApproval" => {
             let prompt = build_command_approval_prompt(params);
@@ -1481,6 +1510,7 @@ async fn handle_server_request(
                     native_request_id: native_request_id.clone(),
                     method: method.to_owned(),
                     question_ids,
+                    mcp_elicitation: None,
                 },
             );
             Some(ProviderEvent::RuntimeRequestOpened {
@@ -1511,6 +1541,93 @@ async fn handle_server_request(
             json!({ "decision": "cancel" })
         };
         let _ = handle.conn.respond(&rpc_id, payload).await;
+    }
+}
+
+async fn handle_mcp_elicitation_request(
+    handle: &CodexSessionHandle,
+    rpc_id: Value,
+    params: &Value,
+) {
+    let native_request_id = match &rpc_id {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let request_id = RequestId::generate();
+
+    let outcome = {
+        let mut st = handle.state.lock().await;
+        let native_thread_id = st.native_thread_id.clone();
+        let Some(turn) = st.active_turn.as_ref() else {
+            let mode = params.get("mode").and_then(Value::as_str).unwrap_or("unknown");
+            warn!(mode, "cancelled MCP elicitation without an active Codex turn");
+            drop(st);
+            let _ = handle
+                .conn
+                .respond(&rpc_id, json!({ "action": "cancel" }))
+                .await;
+            return;
+        };
+        let thread_id = turn.thread_id.clone();
+        let run_id = turn.run_id.clone();
+        let active_turn_id = turn.native_turn_id.as_deref();
+        match prepare_mcp_elicitation(params, &native_thread_id, active_turn_id) {
+            Ok(prepared) => {
+                st.pending_requests.insert(
+                    request_id.clone(),
+                    PendingServerRequest {
+                        rpc_id: rpc_id.clone(),
+                        native_request_id: native_request_id.clone(),
+                        method: "mcpServer/elicitation/request".to_owned(),
+                        question_ids: prepared.question_ids,
+                        mcp_elicitation: Some(prepared.pending),
+                    },
+                );
+                Ok(ProviderEvent::RuntimeRequestOpened {
+                    thread_id,
+                    run_id,
+                    request_id,
+                    native_request_id: Some(native_request_id),
+                    kind: prepared.kind,
+                    prompt: prepared.prompt,
+                    reason: prepared.reason,
+                    tool_name: prepared.tool_name,
+                    input: Some(prepared.sanitized_input),
+                    questions: prepared.questions,
+                    created_at: IsoDateTime::now(),
+                })
+            }
+            Err(rejection) => Err(rejection),
+        }
+    };
+
+    match outcome {
+        // Never auto-approve MCP elicitations, even in full-access mode.
+        Ok(event) => {
+            let _ = handle.events.send(event);
+        }
+        Err(rejection) => {
+            let mode = params
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let server_name = params
+                .get("serverName")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            // Intentionally omit raw params, _meta, message, and default values from logs.
+            warn!(
+                server_name,
+                mode,
+                code = rejection.code,
+                reason = %rejection.reason,
+                "cancelled unsupported or sensitive MCP elicitation"
+            );
+            let _ = handle
+                .conn
+                .respond(&rpc_id, json!({ "action": "cancel" }))
+                .await;
+        }
     }
 }
 

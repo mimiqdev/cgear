@@ -1,5 +1,7 @@
 # T3 Code 移植设计审查
 
+2026-12-23 [草稿](audit/a27-batch1.md)由 JSON 数组编码环境与线程 ID。输入法组合期间保留编辑态，结束后才保存。切换上下文时重建输入控件，工作区清除待引用片段。
+
 2026-12-23 [模型目录](audit/a26-batch1.md)按环境和实例隔离。全量刷新和单实例更新按请求顺序合并，重连复用同一路径。空模型列表清除对应缓存，输入框不借用其他实例的同名模型参数。
 
 2026-12-22 · [上游 64c0efd6](https://github.com/pingdotgg/t3code/tree/64c0efd6cbbda6866586c0c70b358f1208014f77) · [模块及接口索引](inventory.md) · [功能差距和验收](coverage.md) · [Agent 编排与 MCP](orchestration.md)

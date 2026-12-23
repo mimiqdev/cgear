@@ -653,7 +653,7 @@ async fn route_batch(
     }
 }
 
-fn summarize_pi_error(error: Option<&Value>) -> String {
+pub(crate) fn summarize_pi_error(error: Option<&Value>) -> String {
     let text = match error {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),

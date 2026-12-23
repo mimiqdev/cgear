@@ -164,6 +164,7 @@ import {
   dedupeSavedEnvironments,
   plaintextCredentialStore,
   draftKey,
+  draftPrefix,
   loadDrafts,
   loadEnvironmentProfiles,
   loadEnvironmentRecordsWithCredential,
@@ -817,7 +818,7 @@ export class ClientRegistry {
       this.missingCredentialEnvironmentIds.update((ids) =>
         ids.includes(environmentId) ? ids.filter((id) => id !== environmentId) : ids,
       );
-      const prefix = `${environmentId}:`;
+      const prefix = draftPrefix(environmentId);
       for (const key of [...this.drafts.keys()]) {
         if (key.startsWith(prefix)) this.drafts.delete(key);
       }

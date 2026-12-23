@@ -1,5 +1,9 @@
 # 移植差距与验收矩阵
 
+2026-12-23 阶段 2 第二批集成。[A27 输入与草稿](audit/a27-batch1.md)、[A53 Pi 原生会话](audit/a53-batch1.md)、[A55 Codex MCP 表单](audit/a55-batch1.md)局部实测通过。Rust 工作区 253 项通过，真实 Codex 探测 1 项按配置跳过。NSH 108 项通过。隔离 API 18 步、Chromium 输入框 18 步、交接 6 步、并发审批 6 步、重配 7 步均通过。重配首次因关闭动画残留输入框导致定位不唯一，驱动改为等待输入框从 DOM 移除，复测 3 次通过。旧格式草稿和暂存不迁移。
+
+**DELAY A27 · 原生输入法验收（2026-12-23）**　对照 T3 739704f1 的 ComposerPromptEditorTiptap.tsx 和 chat/ChatComposer.tsx。NSH 0.10.1 无头测试只能输入最终文本，无法依次生成组合开始、候选 Enter、组合结束。Web 宿主 keydown 未同时检查内部 _composing，应用层已拦截，Chromium 已用 CDP 复测。建议 NSH 增加测试组合事件及宿主提交保护，发布后复测中文候选确认、切线与重开。详见 [A27](audit/a27-batch1.md)。
+
 2026-12-23 阶段 2 [A36 审批栏](audit/a36-batch1.md)已验证双浏览器会话并发答复，服务端仅接受一次，两端状态一致。使用回环实例及模拟 Pi，物理双机仍待阶段 5。
 
 2026-12-23 阶段 2 首批集成。[A25 工具目录](audit/a25-batch1.md)服务端回归 49 项通过。[A26 模型目录](audit/a26-batch1.md) NSH 90 项、隔离 Chromium 输入框 17 步通过。按线程覆盖工具、自定义模型、模型隐藏与排序仍待交付。

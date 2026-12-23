@@ -1,11 +1,17 @@
 //! Codex `app-server` provider adapter for c-gear.
 
 pub mod adapter;
+pub mod elicitation;
 pub mod models;
 pub mod rpc;
 pub mod status;
 
 pub use adapter::{CodexAdapterConfig, CodexProviderAdapter};
+pub use elicitation::{
+    McpApprovalOption, McpElicitationDescription, McpElicitationRejection, PendingMcpElicitation,
+    PreparedMcpElicitation, describe_mcp_elicitation, mcp_elicitation_offers_session_approval,
+    persistable_codex_mcp_tool, prepare_mcp_elicitation, to_mcp_elicitation_response,
+};
 pub use models::{
     CODEX_DEFAULT_MODEL, build_catalog, codex_capabilities, default_model_entry,
     parse_model_list_response,

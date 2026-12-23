@@ -36,7 +36,7 @@ use crate::models::{
 };
 use crate::rpc::{
     DEFAULT_REQUEST_TIMEOUT, PiRpcConnection, PiRpcError, PiRpcSpawnOptions, pi_record_bool,
-    pi_record_i64, pi_record_str,
+    pi_record_i64, pi_record_str, summarize_pi_error,
 };
 use crate::status::probe_status;
 
@@ -398,6 +398,76 @@ impl ActiveTurnState {
     }
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir) | Some(Component::CurDir) => {
+                    normalized.push(component.as_os_str());
+                }
+            },
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+/// Resolves Pi's `sessionFile` relative to `cwd` without requiring the file to exist on disk.
+fn resolve_session_file(cwd: Option<&str>, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let resolved = if path.is_absolute() {
+        normalize_lexical_path(path)
+    } else if let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        normalize_lexical_path(&Path::new(cwd_str).join(path))
+    } else {
+        normalize_lexical_path(path)
+    };
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+fn session_files_match(cwd: Option<&str>, requested: &str, actual: &str) -> bool {
+    let Some(req_resolved) = resolve_session_file(cwd, requested) else {
+        return false;
+    };
+    let Some(act_resolved) = resolve_session_file(cwd, actual) else {
+        return false;
+    };
+    if req_resolved == act_resolved {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(&req_resolved),
+        std::fs::canonicalize(&act_resolved),
+    ) {
+        (Ok(req_canon), Ok(act_canon)) => req_canon == act_canon,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateTerminalExpectation {
+    ExpectNone,
+    ExpectSettled,
+    ExpectEndAndSettled,
+}
+
 struct SessionState {
     session_id: SessionId,
     thread_id: ThreadId,
@@ -405,9 +475,19 @@ struct SessionState {
     applied_thinking: Option<String>,
     next_prompt_id: u64,
     active_turn: Option<ActiveTurnState>,
+    pending_stale_end: bool,
+    pending_stale_settled: bool,
+    stale_prompt_ids: HashSet<String>,
     pending_requests: HashMap<RequestId, PendingUiRequest>,
     session_approvals: HashSet<String>,
     closed_emitted: bool,
+}
+
+impl SessionState {
+    fn mark_agent_activity(&mut self) {
+        self.pending_stale_end = false;
+        self.pending_stale_settled = false;
+    }
 }
 
 struct PiSessionHandle {
@@ -417,16 +497,41 @@ struct PiSessionHandle {
 }
 
 impl PiSessionHandle {
-    async fn settle_active_turn(
+    async fn settle_active_turn_for_run(
         &self,
+        expected_run_id: Option<&RunId>,
         override_failure: Option<String>,
         send_cancel_to_pi: bool,
-    ) {
+        late_terminals: LateTerminalExpectation,
+    ) -> bool {
         let (to_emit, cancel_ids) = {
             let mut st = self.state.lock().await;
+            if let Some(run_id) = expected_run_id
+                && st
+                    .active_turn
+                    .as_ref()
+                    .is_none_or(|turn| &turn.run_id != run_id)
+            {
+                return false;
+            }
             let Some(mut turn) = st.active_turn.take() else {
-                return;
+                return false;
             };
+            match late_terminals {
+                LateTerminalExpectation::ExpectNone => {
+                    st.pending_stale_end = false;
+                    st.pending_stale_settled = false;
+                }
+                LateTerminalExpectation::ExpectSettled => {
+                    st.pending_stale_end = false;
+                    st.pending_stale_settled = true;
+                }
+                LateTerminalExpectation::ExpectEndAndSettled => {
+                    st.pending_stale_end = true;
+                    st.pending_stale_settled = true;
+                    st.stale_prompt_ids.extend(turn.pending_prompt_ids.drain());
+                }
+            }
             let now = IsoDateTime::now();
             let failure = override_failure.or(turn.failure.take());
             let interrupted = turn.interrupted || turn.native_aborted;
@@ -502,6 +607,7 @@ impl PiSessionHandle {
         for event in to_emit {
             let _ = self.events.send(event);
         }
+        true
     }
 
     async fn emit_session_closed_once(&self, reason: Option<String>) {
@@ -511,6 +617,9 @@ impl PiSessionHandle {
                 None
             } else {
                 st.closed_emitted = true;
+                st.pending_stale_end = false;
+                st.pending_stale_settled = false;
+                st.stale_prompt_ids.clear();
                 Some(ProviderEvent::SessionClosed {
                     session_id: st.session_id.clone(),
                     thread_id: st.thread_id.clone(),
@@ -746,6 +855,26 @@ impl ProviderAdapter for PiProviderAdapter {
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<String, ProviderAdapterError> {
+        let cwd = input.runtime_policy.cwd.as_deref();
+        if self.sessions.lock().await.contains_key(&input.session_id) {
+            return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                "Pi session '{}' is already open",
+                input.session_id
+            )));
+        }
+
+        let requested_resume = match input.native_thread_id.as_deref() {
+            Some(raw) => {
+                let resolved = resolve_session_file(cwd, raw).ok_or_else(|| {
+                    ProviderAdapterError::SessionOpenFailed(
+                        "Pi resume session handle is empty or invalid".to_owned(),
+                    )
+                })?;
+                Some(resolved)
+            }
+            None => None,
+        };
+
         let mut base_env = self.config.env.clone();
         for (k, v) in &input.runtime_policy.env {
             base_env.insert(k.clone(), v.clone());
@@ -784,7 +913,7 @@ impl ProviderAdapter for PiProviderAdapter {
         let mut launch = build_pi_rpc_launch(
             &self.config.extra_args,
             &base_env,
-            input.native_thread_id.as_deref(),
+            requested_resume.as_deref(),
             extension_path.as_deref(),
             mcp.as_ref(),
             input.runtime_policy.runtime_mode,
@@ -801,7 +930,7 @@ impl ProviderAdapter for PiProviderAdapter {
         }
 
         let mut opts = PiRpcSpawnOptions::new(&self.config.binary_path, launch.args);
-        opts.cwd = input.runtime_policy.cwd.as_deref().map(PathBuf::from);
+        opts.cwd = cwd.map(PathBuf::from);
         opts.env = launch.env;
 
         let (conn, events_rx) = PiRpcConnection::spawn(opts)
@@ -809,30 +938,51 @@ impl ProviderAdapter for PiProviderAdapter {
             .map_err(|err| ProviderAdapterError::SessionOpenFailed(err.to_string()))?;
         let conn = Arc::new(conn);
 
-        let state_data = conn
+        let state_data = match conn
             .request_with_timeout(json!({ "type": "get_state" }), self.config.request_timeout)
             .await
-            .ok();
+        {
+            Ok(data) => data,
+            Err(err) => {
+                conn.terminate().await;
+                return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                    "Pi get_state failed while opening session: {err}"
+                )));
+            }
+        };
 
-        let native_thread_id = state_data
-            .as_ref()
-            .and_then(|s| {
-                pi_record_str(s, "sessionFile")
-                    .or_else(|| pi_record_str(s, "sessionId"))
-                    .map(ToOwned::to_owned)
-            })
-            .or_else(|| input.native_thread_id.clone())
-            .unwrap_or_else(|| input.session_id.as_str().to_owned());
+        let native_thread_id = match pi_record_str(&state_data, "sessionFile")
+            .and_then(|file| resolve_session_file(cwd, file))
+        {
+            Some(file) => file,
+            None => {
+                let has_display_id = pi_record_str(&state_data, "sessionId").is_some();
+                conn.terminate().await;
+                let detail = if has_display_id {
+                    "Pi get_state returned no persisted sessionFile (display sessionId cannot be used as a resume handle)"
+                } else {
+                    "Pi get_state returned no persisted sessionFile"
+                };
+                return Err(ProviderAdapterError::SessionOpenFailed(detail.to_owned()));
+            }
+        };
 
-        let applied_model = state_data.as_ref().and_then(|s| {
-            let model = s.as_object()?.get("model")?;
+        if let Some(ref requested) = requested_resume
+            && !session_files_match(cwd, requested, &native_thread_id)
+        {
+            conn.terminate().await;
+            return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                "Pi resumed session mismatch: requested '{requested}', got '{native_thread_id}'"
+            )));
+        }
+
+        let applied_model = (|| {
+            let model = state_data.as_object()?.get("model")?;
             let provider = pi_record_str(model, "provider")?;
             let id = pi_record_str(model, "id")?;
             Some(format!("{provider}/{id}"))
-        });
-        let applied_thinking = state_data
-            .as_ref()
-            .and_then(|s| pi_record_str(s, "thinkingLevel").map(ToOwned::to_owned));
+        })();
+        let applied_thinking = pi_record_str(&state_data, "thinkingLevel").map(ToOwned::to_owned);
 
         let session_state = Arc::new(Mutex::new(SessionState {
             session_id: input.session_id.clone(),
@@ -841,6 +991,9 @@ impl ProviderAdapter for PiProviderAdapter {
             applied_thinking,
             next_prompt_id: 0,
             active_turn: None,
+            pending_stale_end: false,
+            pending_stale_settled: false,
+            stale_prompt_ids: HashSet::new(),
             pending_requests: HashMap::new(),
             session_approvals: HashSet::new(),
             closed_emitted: false,
@@ -852,10 +1005,18 @@ impl ProviderAdapter for PiProviderAdapter {
             events,
         });
 
-        self.sessions
-            .lock()
-            .await
-            .insert(input.session_id, Arc::clone(&handle));
+        {
+            let mut sessions = self.sessions.lock().await;
+            if sessions.contains_key(&input.session_id) {
+                drop(sessions);
+                conn.terminate().await;
+                return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                    "Pi session '{}' is already open",
+                    input.session_id
+                )));
+            }
+            sessions.insert(input.session_id, Arc::clone(&handle));
+        }
 
         let pump_handle = Arc::clone(&handle);
         let sessions_ref = Arc::clone(&self.sessions);
@@ -868,6 +1029,27 @@ impl ProviderAdapter for PiProviderAdapter {
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
         let handle = self.get_session(&input.session_id).await?;
+
+        {
+            let st = handle.state.lock().await;
+            if st.closed_emitted {
+                return Err(ProviderAdapterError::SessionClosed(format!(
+                    "Pi session '{}' is closed",
+                    input.session_id
+                )));
+            }
+            if st.active_turn.is_some() {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "a Pi turn is already active on this session".to_owned(),
+                ));
+            }
+        }
+
+        let (prompt_message, prompt_images) = build_pi_prompt_payload(
+            &input.message.text,
+            &input.attachments,
+            input.runtime_policy.cwd.as_deref(),
+        )?;
 
         let thinking = input
             .model_selection
@@ -882,14 +1064,14 @@ impl ProviderAdapter for PiProviderAdapter {
         self.apply_selection(&handle, &input.model_selection.model, thinking)
             .await?;
 
-        let (prompt_message, prompt_images) = build_pi_prompt_payload(
-            &input.message.text,
-            &input.attachments,
-            input.runtime_policy.cwd.as_deref(),
-        )?;
-
         let prompt_id = {
             let mut st = handle.state.lock().await;
+            if st.closed_emitted {
+                return Err(ProviderAdapterError::SessionClosed(format!(
+                    "Pi session '{}' is closed",
+                    input.session_id
+                )));
+            }
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(
                     "a Pi turn is already active on this session".to_owned(),
@@ -903,6 +1085,7 @@ impl ProviderAdapter for PiProviderAdapter {
             pid
         };
 
+        let run_id = input.run_id.clone();
         let _ = handle.events.send(ProviderEvent::TurnStarted {
             thread_id: input.thread_id,
             run_id: input.run_id,
@@ -921,7 +1104,12 @@ impl ProviderAdapter for PiProviderAdapter {
 
         if let Err(err) = handle.conn.send(prompt_record).await {
             handle
-                .settle_active_turn(Some(err.to_string()), false)
+                .settle_active_turn_for_run(
+                    Some(&run_id),
+                    Some(err.to_string()),
+                    false,
+                    LateTerminalExpectation::ExpectNone,
+                )
                 .await;
             return Err(ProviderAdapterError::TurnStartFailed(err.to_string()));
         }
@@ -961,19 +1149,49 @@ impl ProviderAdapter for PiProviderAdapter {
         }
 
         // Best-effort clear queued steers/follow-ups so abort doesn't immediately start them.
-        let _ = handle
+        // Pi before 0.84.4 rejects clear_queue, so remote/timeout errors are non-fatal.
+        let clear_res = handle
             .conn
             .request_with_timeout(json!({ "type": "clear_queue" }), CONTROL_RPC_TIMEOUT)
             .await;
 
-        let abort_res = handle
-            .conn
-            .request_with_timeout(json!({ "type": "abort" }), CONTROL_RPC_TIMEOUT)
-            .await;
+        let abort_res = if matches!(
+            clear_res,
+            Err(PiRpcError::Closed(_) | PiRpcError::Write(_) | PiRpcError::Read(_))
+        ) {
+            clear_res
+        } else {
+            // Re-check turn ownership after awaiting clear_queue so a newly started turn is never aborted.
+            let still_active = {
+                let st = handle.state.lock().await;
+                st.active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.run_id == input.run_id)
+            };
+            if !still_active {
+                return Ok(());
+            }
+            handle
+                .conn
+                .request_with_timeout(json!({ "type": "abort" }), CONTROL_RPC_TIMEOUT)
+                .await
+        };
 
         if let Err(err) = abort_res {
+            let transport_alive = !matches!(
+                err,
+                PiRpcError::Closed(_) | PiRpcError::Write(_) | PiRpcError::Read(_)
+            );
             debug!("Pi abort RPC failed ({err}); settling active turn locally");
-            handle.settle_active_turn(None, false).await;
+            handle
+                .settle_active_turn_for_run(
+                    Some(&input.run_id),
+                    None,
+                    transport_alive,
+                    LateTerminalExpectation::ExpectEndAndSettled,
+                )
+                .await;
+            return Err(ProviderAdapterError::InterruptFailed(err.to_string()));
         }
 
         Ok(())
@@ -1046,7 +1264,12 @@ impl ProviderAdapter for PiProviderAdapter {
         };
         handle.conn.terminate().await;
         handle
-            .settle_active_turn(Some("Session closed".to_owned()), false)
+            .settle_active_turn_for_run(
+                None,
+                Some("Session closed".to_owned()),
+                false,
+                LateTerminalExpectation::ExpectNone,
+            )
             .await;
         handle
             .emit_session_closed_once(Some("closed".to_owned()))
@@ -1069,14 +1292,30 @@ async fn run_event_pump(
         Some(code) => format!("pi process exited with code {code}"),
         None => "pi process closed".to_owned(),
     };
-    handle.settle_active_turn(Some(reason.clone()), false).await;
+    handle
+        .settle_active_turn_for_run(
+            None,
+            Some(reason.clone()),
+            false,
+            LateTerminalExpectation::ExpectNone,
+        )
+        .await;
     handle.emit_session_closed_once(Some(reason)).await;
 
     let session_id = handle.state.lock().await.session_id.clone();
-    sessions.lock().await.remove(&session_id);
+    let mut map = sessions.lock().await;
+    if map
+        .get(&session_id)
+        .is_some_and(|current| Arc::ptr_eq(current, &handle))
+    {
+        map.remove(&session_id);
+    }
 }
 
 async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
+    if handle.state.lock().await.closed_emitted {
+        return;
+    }
     let record_type = match pi_record_str(&record, "type") {
         Some(t) => t,
         None => return,
@@ -1087,17 +1326,35 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
             let Some(id) = pi_record_str(&record, "id") else {
                 return;
             };
-            let is_pending_prompt = {
+            let matched_run_id = {
                 let mut st = handle.state.lock().await;
-                st.active_turn
-                    .as_mut()
-                    .is_some_and(|t| t.pending_prompt_ids.remove(id))
+                if st.stale_prompt_ids.remove(id) {
+                    debug!(response_id = id, "ignoring late Pi prompt response for settled turn");
+                    return;
+                }
+                st.active_turn.as_mut().and_then(|t| {
+                    if t.pending_prompt_ids.remove(id) {
+                        Some(t.run_id.clone())
+                    } else {
+                        None
+                    }
+                })
             };
-            if is_pending_prompt && pi_record_bool(&record, "success") != Some(true) {
-                let message = pi_record_str(&record, "error")
-                    .unwrap_or("Pi rejected the prompt.")
-                    .to_owned();
-                handle.settle_active_turn(Some(message), true).await;
+            if let Some(run_id) = matched_run_id
+                && pi_record_bool(&record, "success") != Some(true)
+            {
+                let message = match record.get("error") {
+                    Some(_) => summarize_pi_error(record.get("error")),
+                    None => "Pi rejected the prompt.".to_owned(),
+                };
+                handle
+                    .settle_active_turn_for_run(
+                        Some(&run_id),
+                        Some(message),
+                        true,
+                        LateTerminalExpectation::ExpectNone,
+                    )
+                    .await;
             }
         }
         "agent_start" => {
@@ -1105,12 +1362,14 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
             if let Some(turn) = st.active_turn.as_mut() {
                 turn.saw_agent_activity = true;
                 turn.native_aborted = false;
+                st.mark_agent_activity();
             }
         }
         "turn_start" => {
             let mut st = handle.state.lock().await;
             if let Some(turn) = st.active_turn.as_mut() {
                 turn.saw_agent_activity = true;
+                st.mark_agent_activity();
             }
         }
         "message_start" => {
@@ -1122,6 +1381,7 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 if let Some(turn) = st.active_turn.as_mut() {
                     turn.saw_agent_activity = true;
                     turn.message_ordinal += 1;
+                    st.mark_agent_activity();
                 }
             }
         }
@@ -1274,13 +1534,12 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 let Some(turn) = st.active_turn.as_mut() else {
                     return;
                 };
-                let item_id = turn
-                    .open_tools
-                    .remove(tool_call_id)
-                    .map(|open| open.item_id)
-                    .unwrap_or_else(TurnItemId::generate);
-                let status = if turn.interrupted || pi_record_bool(&record, "aborted") == Some(true)
-                {
+                let Some(open) = turn.open_tools.remove(tool_call_id) else {
+                    debug!(tool_call_id, "ignoring unknown or late Pi tool_execution_end");
+                    return;
+                };
+                let aborted = pi_record_bool(&record, "aborted") == Some(true);
+                let status = if turn.interrupted || aborted || (is_error && turn.native_aborted) {
                     ToolCallStatus::Cancelled
                 } else if is_error {
                     ToolCallStatus::Failed
@@ -1290,7 +1549,7 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 ProviderEvent::ToolCallCompleted {
                     thread_id: turn.thread_id.clone(),
                     run_id: turn.run_id.clone(),
-                    item_id,
+                    item_id: open.item_id,
                     output,
                     exit_code,
                     status,
@@ -1323,21 +1582,76 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
                 }
             }
         }
-        "agent_end" | "agent_settled" => {
-            {
+        "agent_end" => {
+            let aborted = pi_record_bool(&record, "aborted") == Some(true);
+            let will_retry = pi_record_bool(&record, "willRetry") == Some(true);
+            let run_id = {
                 let mut st = handle.state.lock().await;
-                if let Some(turn) = st.active_turn.as_mut() {
-                    if pi_record_bool(&record, "aborted") == Some(true) {
-                        turn.native_aborted = true;
-                    }
-                    if turn.usage.is_none()
-                        && let Some(usage) = extract_pi_agent_end_usage(&record)
-                    {
-                        turn.usage = Some(usage);
-                    }
+                let saw_activity = st.active_turn.as_ref().is_some_and(|t| t.saw_agent_activity);
+                if st.pending_stale_end && !saw_activity {
+                    st.pending_stale_end = false;
+                    debug!("ignoring late Pi agent_end from previous turn");
+                    return;
                 }
-            }
-            handle.settle_active_turn(None, true).await;
+                let Some(turn) = st.active_turn.as_mut() else {
+                    st.pending_stale_end = false;
+                    return;
+                };
+                if will_retry && !turn.interrupted && !aborted {
+                    debug!("deferring Pi turn settlement because agent_end signaled willRetry");
+                    return;
+                }
+                if aborted {
+                    turn.native_aborted = true;
+                }
+                if turn.usage.is_none()
+                    && let Some(usage) = extract_pi_agent_end_usage(&record)
+                {
+                    turn.usage = Some(usage);
+                }
+                turn.run_id.clone()
+            };
+            handle
+                .settle_active_turn_for_run(
+                    Some(&run_id),
+                    None,
+                    true,
+                    LateTerminalExpectation::ExpectSettled,
+                )
+                .await;
+        }
+        "agent_settled" => {
+            let aborted = pi_record_bool(&record, "aborted") == Some(true);
+            let run_id = {
+                let mut st = handle.state.lock().await;
+                let saw_activity = st.active_turn.as_ref().is_some_and(|t| t.saw_agent_activity);
+                if st.pending_stale_settled && !saw_activity {
+                    st.pending_stale_settled = false;
+                    debug!("ignoring late Pi agent_settled from previous turn");
+                    return;
+                }
+                let Some(turn) = st.active_turn.as_mut() else {
+                    st.pending_stale_settled = false;
+                    return;
+                };
+                if aborted {
+                    turn.native_aborted = true;
+                }
+                if turn.usage.is_none()
+                    && let Some(usage) = extract_pi_agent_end_usage(&record)
+                {
+                    turn.usage = Some(usage);
+                }
+                turn.run_id.clone()
+            };
+            handle
+                .settle_active_turn_for_run(
+                    Some(&run_id),
+                    None,
+                    true,
+                    LateTerminalExpectation::ExpectNone,
+                )
+                .await;
         }
         _ => {}
     }
@@ -1527,6 +1841,9 @@ async fn handle_extension_ui_request(handle: &PiSessionHandle, event: &Value) {
 
     let (thread_id, run_id) = {
         let mut st = handle.state.lock().await;
+        if st.closed_emitted {
+            return;
+        }
         let run_id = st
             .active_turn
             .as_ref()

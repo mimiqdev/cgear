@@ -377,7 +377,7 @@ function ApprovalBarFixture() {
     status.set(`ready:perm:${code}`);
   };
 
-  const setupQuestion = async () => {
+  const setupQuestion = async (mcp = false) => {
     await Storage.clear();
     const envA = await pairEnv(7341, "full", envADescriptor);
     const store = registry.getStore(envA.environmentId)!;
@@ -387,7 +387,16 @@ function ApprovalBarFixture() {
     store.applyThreadMessage(tQ.id, {
       type: "snapshot",
       seq: 2,
-      detail: makeDetail(tQ, [makeQuestionRequest("q-1", tQ.id)]),
+      detail: makeDetail(tQ, mcp ? [
+        { ...makeApprovalRequest("permission", tQ.id), kind: "permission",
+          input: { mode: "form", serverName: "test", options: [
+            { decision: "acceptForSession", label: "Allow for this test session" },
+          ] } },
+        ...["optional", "cancel", "decline"].map(id => ({
+          ...makeQuestionRequest(id, tQ.id),
+          input: { mode: "form", serverName: "test", fields: [{ key: "target", required: false }] },
+        })),
+      ] : [makeQuestionRequest("q-1", tQ.id)]),
     });
     registry.selectEnvironmentProjectThread(envA.environmentId, project.id, tQ.id);
     status.set("ready:question");
@@ -442,6 +451,7 @@ function ApprovalBarFixture() {
         <Button testID="setup-perm-approval" onPress={() => void setupPermissions("approval")}><Text>PermA</Text></Button>
         <Button testID="setup-perm-auto" onPress={() => void setupPermissions("auto")}><Text>PermAuto</Text></Button>
         <Button testID="setup-perm-full" onPress={() => void setupPermissions("full")}><Text>PermFull</Text></Button>
+        <Button testID="setup-mcp" onPress={() => void setupQuestion(true)}><Text>MCP</Text></Button>
         <Button testID="setup-question" onPress={() => void setupQuestion()}><Text>Question</Text></Button>
 
         <Button

@@ -347,6 +347,12 @@ async function checkApi(invite) {
     && after.runs[0].status === "interrupted" && !after.thread.activeRunId
     && prompts().join(",") === "ordinary,goal,goal", "provider calls=" + prompts().join(","));
 
+  const [first, goal, resumed] = fs.readFileSync(promptLog + ".sessions", "utf8")
+    .trim().split("\n").map(line => JSON.parse(line));
+  record("pi-session-resume", !first.resumed && !goal.resumed && resumed.resumed
+    && first.sessionFile !== goal.sessionFile && goal.sessionFile === resumed.sessionFile,
+    "only the goal reopened its original Pi session");
+
   const threadAfterRes = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(threadId)}`, {
     headers: authHeaders,
   });

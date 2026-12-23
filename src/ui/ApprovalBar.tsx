@@ -36,6 +36,34 @@ interface CardEntry {
   readonly taskId?: string;
 }
 
+// Codex emits only sanitized field and approval metadata in RuntimeRequest.input.
+function mcpForm(request: RuntimeRequest) {
+  const input = request.input;
+  if (!input || typeof input !== "object" || !("serverName" in input) ||
+      typeof input.serverName !== "string" || !("mode" in input) ||
+      !["form", "openai/form", "openaiForm"].includes(String(input.mode))) return null;
+  const options = new Map<string, string>();
+  const fields = new Map<string, { required: boolean; min: number; max: number }>();
+  if ("options" in input && Array.isArray(input.options)) {
+    for (const item of input.options) {
+      if (typeof item?.decision === "string" && typeof item.label === "string") {
+        options.set(item.decision, item.label);
+      }
+    }
+  }
+  if ("fields" in input && Array.isArray(input.fields)) {
+    for (const field of input.fields) {
+      if (typeof field?.key !== "string") continue;
+      fields.set(field.key, {
+        required: field.required !== false,
+        min: typeof field.minItems === "number" ? field.minItems : 0,
+        max: typeof field.maxItems === "number" ? field.maxItems : Infinity,
+      });
+    }
+  }
+  return { options, fields };
+}
+
 interface QuestionDraft {
   readonly selected: string[];
   readonly custom: string;
@@ -631,7 +659,9 @@ function RequestCard(props: RequestCardProps) {
   const modeCeilingExceeded = computed(
     () => !runtimeModeAllowed(requestRuntimeMode(), callerMaxMode()),
   );
-  const canGrantPersistent = computed(() => callerMaxMode() === "full-access");
+  const form = computed(() => mcpForm(props.request()));
+  const canGrantPersistent = (decision: ApprovalDecision) =>
+    callerMaxMode() === "full-access" && (form()?.options.has(decision) ?? true);
 
   const isPending = computed(() => props.request().status === "pending");
   const busy = computed(() => attemptState()?.inFlight === true);
@@ -742,7 +772,7 @@ function RequestCard(props: RequestCardProps) {
     if (
       attempt.kind === "approval" &&
       (attempt.decision === "acceptForSession" || attempt.decision === "acceptAlways") &&
-      !canGrantPersistent()
+      !canGrantPersistent(attempt.decision)
     ) {
       localError.set(
         `Persistent approval requires full-access (current session: ${runtimeModeLabel(callerMaxMode())}).`,
@@ -878,6 +908,14 @@ function RequestCard(props: RequestCardProps) {
         } else if (current.selected.length > 0) {
           answer = current.selected[0] ?? null;
         }
+        const field = form()?.fields.get(question.id);
+        if (answer === null && field?.required === false) continue;
+        if (field && Array.isArray(answer) && (answer.length < field.min || answer.length > field.max)) {
+          questionStep.set(idx);
+          localError.set(answer.length < field.min
+            ? `Choose at least ${field.min} options.` : `Choose at most ${field.max} options.`);
+          return;
+        }
         if (answer === null) {
           questionStep.set(idx);
           localError.set(`Answer "${question.header || question.question}" before submitting.`);
@@ -1006,7 +1044,7 @@ function RequestCard(props: RequestCardProps) {
                 <View class="gap-0.5">
                   <If when={question().header !== ""}>
                     <Text class="text-xs font-medium text-muted-foreground">
-                      {question().header}
+                      {question().header}{form()?.fields.get(question().id)?.required === false ? " (optional)" : ""}
                     </Text>
                   </If>
                   <View selectable>
@@ -1159,6 +1197,12 @@ function RequestCard(props: RequestCardProps) {
               </View>
             </If>
             <View class="flex-1" />
+            <If when={form() !== null}>
+              <UiButton variant="ghost" size="xs" label="Cancel" disabled={actionsDisabled()}
+                testID={`question-cancel-${targetRequestId}`} onPress={() => void respondApproval("cancel")} />
+              <UiButton variant="secondary" size="xs" label="Decline" disabled={actionsDisabled()}
+                testID={`question-decline-${targetRequestId}`} onPress={() => void respondApproval("decline")} />
+            </If>
             <If when={isLastStep()}>
               <UiButton
                 variant="primary"
@@ -1189,7 +1233,7 @@ function RequestCard(props: RequestCardProps) {
                 <Text class="text-xs text-muted-foreground select-text">{reason()}</Text>
               )}
             </If>
-            <If when={props.request().input !== undefined}>
+            <If when={form() === null && props.request().input !== undefined}>
               <View
                 class="rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5"
                 selectable
@@ -1282,23 +1326,27 @@ function RequestCard(props: RequestCardProps) {
                 </Button>
               }
             >
-              <If when={canGrantPersistent()}>
+              <If when={canGrantPersistent("acceptForSession")}>
                 <MenuItem
                   disabled={actionsDisabled()}
                   testID={`approval-accept-session-${targetRequestId}`}
                   onSelect={() => void respondApproval("acceptForSession")}
                   class="rounded-md px-2.5 py-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent"
                 >
-                  <Text class="text-xs text-foreground">Always allow this session</Text>
+                  <Text class="text-xs text-foreground">{form()?.options.get("acceptForSession") ?? "Always allow this session"}</Text>
                 </MenuItem>
+              </If>
+              <If when={canGrantPersistent("acceptAlways")}>
                 <MenuItem
                   disabled={actionsDisabled()}
                   testID={`approval-accept-always-${targetRequestId}`}
                   onSelect={() => void respondApproval("acceptAlways")}
                   class="rounded-md px-2.5 py-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent"
                 >
-                  <Text class="text-xs text-foreground">Always allow</Text>
+                  <Text class="text-xs text-foreground">{form()?.options.get("acceptAlways") ?? "Always allow"}</Text>
                 </MenuItem>
+              </If>
+              <If when={canGrantPersistent("acceptAlways") || canGrantPersistent("acceptForSession")}>
                 <MenuSeparator class="my-1 border-t border-border/60" />
               </If>
               <MenuItem

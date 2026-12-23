@@ -60,7 +60,7 @@ export async function checkRePair({ baseUrl, code, mintCode, record }) {
       const response = await exchange;
       if (response.request().headers().authorization) throw new Error("Unexpected authorization");
       if (!response.ok()) return null;
-      await saved.waitFor({ state: "hidden" });
+      await page.getByPlaceholder("127.0.0.1").waitFor({ state: "detached" });
       return response.json();
     };
     await page.goto(baseUrl);

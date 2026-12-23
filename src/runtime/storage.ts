@@ -126,8 +126,12 @@ const THEME_PREFERENCES: ReadonlySet<string> = new Set<ThemePreference>([
   "light",
 ]);
 
+export function draftPrefix(environmentId: EnvironmentId): string {
+  return `[${JSON.stringify(environmentId)},`;
+}
+
 export function draftKey(environmentId: EnvironmentId, threadId: ThreadId): string {
-  return `${environmentId}:${threadId}`;
+  return JSON.stringify([environmentId, threadId]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -759,7 +763,13 @@ export async function saveEnvironment(environment: SavedEnvironment): Promise<vo
 
 async function clearDraftsForEnvironmentUnlocked(environmentId: EnvironmentId): Promise<void> {
   const drafts = await readDrafts();
-  const prefix = `${environmentId}:`;
+  const prefix = draftPrefix(environmentId);
+  const composerPrefixes = ["stash", "history", "selection"].map(
+    kind => `cgear.composer.${kind}.${prefix}`,
+  );
+  const keys = await Storage.keys();
+  await Promise.all(keys.filter(key => composerPrefixes.some(start => key.startsWith(start)))
+    .map(key => Storage.removeItem(key)));
   let changed = false;
   for (const key of Object.keys(drafts)) {
     if (key.startsWith(prefix)) {

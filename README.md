@@ -84,6 +84,8 @@ Open `http://<HOST>:7319` in any browser (or run the native NSH client with `nsh
 
 ### 4. Zero-Downtime Rebuild & Restart (`systemd --user`)
 
+Before deploying the new composer, save any unsent drafts you need. Draft keys now encode the environment and thread as a JSON array. Previous draft and stash keys are not migrated.
+
 After restart, interrupted ordinary messages are not automatically resent. An unclaimed prompt stays in the held queue for explicit resume. Active goals and delegated tasks have separate recovery rules.
 
 When running under `cgear.service`, rebuild and cleanly restart with:

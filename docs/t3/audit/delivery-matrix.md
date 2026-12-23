@@ -39,10 +39,10 @@
 |---|---|---|---|---|
 | [A25 工具目录](review-runtime.md#L25) | 适配 | [部分已测](a25-batch1.md) | A52 | 工具目录按实例刷新 |
 | [A26 模型目录](review-runtime.md#L26) | 适配 | [部分已测](a26-batch1.md) | A52 | 模型能力与可选参数同步 |
-| [A53 Pi 原生会话](review-runtime.md#L38) | 适配 | 有基础 | A50 | Pi 会话原生续接与结束事件 |
+| [A53 Pi 原生会话](review-runtime.md#L38) | 适配 | [部分已测](a53-batch1.md) | A50 | Pi 会话原生续接与结束事件 |
 | [A54 Codex 回退](review-runtime.md#L39) | 适配 | 有基础 | A50 | Codex 原生回退与失败一致性 |
-| [A55 Codex MCP 交互](review-runtime.md#L40) | 适配 | 有基础 | A25 | Codex 工具请求和确认回送 |
-| [A27 输入编辑](review-ui.md#L39) | 对话 | 有基础 | A42 | 输入法、光标与线程草稿隔离 |
+| [A55 Codex MCP 交互](review-runtime.md#L40) | 适配 | [部分已测](a55-batch1.md) | A25 | Codex 工具请求和确认回送 |
+| [A27 输入编辑](review-ui.md#L39) | 对话 | [部分已测](a27-batch1.md) | A42 | 输入法、光标与线程草稿隔离 |
 | [A28 补全](review-ui.md#L40) | 对话 | Web 部分已测 | A27、A25、A26 | 文件与技能补全、命令和键盘选择 |
 | [A30 暂存](review-ui.md#L42) | 对话 | Web 部分已测 | A27、A56 | 多条暂存、混合附件与恢复焦点 |
 | [A31 图片](review-ui.md#L43) | 对话 | 有基础 | A56 | 粘贴、上传失败保留与预览 |

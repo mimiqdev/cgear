@@ -1236,7 +1236,7 @@ rl.on('line', (line) => {{
       id: msg.id,
       command: 'get_state',
       success: true,
-      data: {{ sessionId: 'pi-dev-inst' }},
+      data: {{ sessionId: 'pi-dev-inst', sessionFile: '/tmp/pi-dev-inst.jsonl' }},
     }}) + '\n');
   }}
 }});
