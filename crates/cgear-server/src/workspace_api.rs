@@ -574,6 +574,24 @@ pub(crate) async fn get_vcs_branches(
     list_branches_for_root(root, query).await
 }
 
+pub(crate) async fn get_project_folders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> ApiResult<cgear_contracts::WorkspaceScanFoldersResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let result = tokio::task::spawn_blocking(move || {
+        cgear_workspace::folders::scan_project_folders(&project.workspace_root)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("fs_error", err))?;
+    Ok(Json(result))
+}
+
 pub(crate) async fn get_project_branches(
     State(state): State<AppState>,
     headers: HeaderMap,

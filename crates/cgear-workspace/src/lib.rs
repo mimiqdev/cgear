@@ -20,6 +20,7 @@ pub use cgear_contracts::{
 
 pub mod checkpoint;
 pub mod filesystem;
+pub mod folders;
 pub mod forge;
 pub mod pty;
 pub mod stacked;

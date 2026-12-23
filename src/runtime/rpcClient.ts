@@ -24,6 +24,7 @@ import type {
   FileWriteResult,
   FsBrowseResult,
   GitBranchesSnapshot,
+  WorkspaceScanFoldersResult,
   GitCommitRequest,
   GitCommitResult,
   GitCommitsSnapshot,
@@ -995,6 +996,17 @@ export async function fetchVcsBranches(
   options?: VcsBranchesOptions,
 ): Promise<GitBranchesSnapshot> {
   return fetchBranchesAt(threadApiUrl(baseUrl, threadId, "/vcs/branches"), token, signal, options);
+}
+
+export async function fetchProjectFolders(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  signal?: AbortSignal,
+): Promise<WorkspaceScanFoldersResult> {
+  const url = joinUrl(baseUrl, `/api/projects/${encodeURIComponent(projectId)}/folders/scan`);
+  const payload = await requestJson<unknown>(url, getInit(token, signal));
+  return expectRecord<WorkspaceScanFoldersResult>(payload, "Project folders");
 }
 
 export async function fetchProjectBranches(

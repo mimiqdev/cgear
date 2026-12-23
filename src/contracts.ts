@@ -198,6 +198,20 @@ export interface GitBranchInfo {
   remoteName?: string;
 }
 
+export interface WorkspaceScannedFolder {
+  path: string;
+  name: string;
+  isGitRepository: boolean;
+  source: "child" | "code-workspace";
+}
+
+export interface WorkspaceScanFoldersResult {
+  workspaceRoot: string;
+  isGitRepository: boolean;
+  codeWorkspaceFile: string | null;
+  folders: WorkspaceScannedFolder[];
+}
+
 export interface GitBranchesSnapshot {
   isRepo: boolean;
   hasPrimaryRemote: boolean;

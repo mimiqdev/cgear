@@ -1145,6 +1145,16 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     await page.reload();
     await page.getByTestId("thread-" + created.threadId).waitFor();
     const reopened = await openProfile();
+    const scan = page.getByTestId("settings-project-scan");
+    await scan.click();
+    const scanned = page.getByTestId("settings-project-folders");
+    await scanned.filter({hasText: "0 nested folders"}).waitFor();
+    const folder = fs.mkdtempSync(path.join(project.workspaceRoot, "checkout-"));
+    execFileSync("git", ["init", "-q"], {cwd: folder});
+    await scan.click();
+    await scanned.filter({hasText: path.basename(folder)}).waitFor();
+    record("project-scan", (await scanned.innerText()).includes("Git repository"),
+      "refresh discovers a new repository in the selected scratch project");
     record("project-profile", persisted.find(p => p.id === project.id)?.title === "Isolated scratch" &&
       persisted.find(p => p.id === original.id)?.title === original.title &&
       await reopened.inputValue() === "Isolated scratch", "only the scratch title changes and survives reload");

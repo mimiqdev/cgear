@@ -1218,6 +1218,10 @@ pub fn build_router(state: AppState) -> Router {
             post(workspace_api::post_vcs_discard),
         )
         .route(
+            "/api/projects/{project_id}/folders/scan",
+            get(workspace_api::get_project_folders),
+        )
+        .route(
             "/api/projects/{project_id}/vcs/branches",
             get(workspace_api::get_project_branches),
         )

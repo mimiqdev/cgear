@@ -1476,3 +1476,42 @@ async fn worktree_project_base_before_first_thread() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn project_folder_discovery_is_scoped_and_read_only() -> Result<()> {
+    let tmp = TempDir::new("project-folders");
+    let root = tmp.path().join("project");
+    for dir in ["packages/api", "vendor", "z", "node_modules/lib", "nested/deep/ignored", "deps/lib", ".docs"] {
+        init_git_repo(&root.join(dir));
+    }
+    init_git_repo(&tmp.path().join("outside"));
+    std::fs::create_dir_all(root.join("docs"))?;
+    std::fs::write(root.join(".gitmodules"), "[submodule \"v\"]\n path = vendor\n")?;
+    std::fs::write(root.join("mix.exs"), "")?;
+    std::fs::write(root.join("a.code-workspace"), "invalid")?;
+    std::fs::write(root.join("b.code-workspace"), r#"{
+        // explicitly listed folders precede automatic candidates
+        "folders":[{"path":"packages/api","name":"API // server"},
+        {"path":"docs"}, {"path":"."}, {"path":"../outside"}, {"path":"missing"},
+        {"path":"vendor"}, {"path":"packages/api"}, /* end */ ],
+    }"#)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("outside-link"))?;
+    let srv = spawn_test_server(&tmp.path().join("server"), "Folder discovery").await?;
+    let client = PeerHttpClient::default();
+    let id = create_project(&client, &srv, &root, "Demo").await?;
+    let url = format!("{}/api/projects/{id}/folders/scan", srv.base_url);
+    assert_eq!(client.get(&url).send().await?.status(), 401);
+    let result: Value = client.get(&url).bearer_auth(&srv.admin_token).send().await?.json()?;
+    assert_eq!(result["isGitRepository"], false, "{result}");
+    assert!(result["codeWorkspaceFile"].as_str().unwrap().ends_with("b.code-workspace"));
+    let folders = result["folders"].as_array().unwrap();
+    assert_eq!(folders.iter().map(|v| v["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["API // server", "docs", ".docs", "z"]);
+    assert_eq!(folders[0]["source"], "code-workspace");
+    assert_eq!(folders[0]["isGitRepository"], true);
+    assert_eq!(folders[1]["isGitRepository"], false);
+    assert_eq!(folders[2]["source"], "child");
+    assert!(!root.join(".git").exists());
+    Ok(())
+}

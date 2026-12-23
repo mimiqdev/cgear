@@ -206,6 +206,31 @@ pub struct GitBranchInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceScanFoldersResult {
+    pub workspace_root: String,
+    pub is_git_repository: bool,
+    pub code_workspace_file: Option<String>,
+    pub folders: Vec<WorkspaceScannedFolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScannedFolder {
+    pub path: String,
+    pub name: String,
+    pub is_git_repository: bool,
+    pub source: WorkspaceFolderSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceFolderSource {
+    Child,
+    CodeWorkspace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitBranchesSnapshot {
     pub is_repo: bool,
     pub has_primary_remote: bool,

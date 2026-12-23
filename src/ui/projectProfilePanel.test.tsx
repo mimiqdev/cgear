@@ -471,3 +471,51 @@ test("handles failure retries (idempotent vs fresh commandId), delete cancel/ret
     await app.dispose();
   }
 });
+
+test("folder scans are explicit, retryable, and isolated by environment", async () => {
+  let calls = 0;
+  const recorded: RecordedCommand[] = [];
+  const folders = (name: string) => ({
+    status: 200,
+    body: {
+      workspaceRoot: "/work/repo",
+      isGitRepository: false,
+      codeWorkspaceFile: null,
+      folders: [{ name, path: "/work/repo/api", isGitRepository: true, source: "child" }],
+    },
+  });
+  const app = await open("./projectProfilePanel.fixture.tsx", {
+    platform: "linux", width: 1120, height: 900,
+    network: {
+      ...makeNetwork(recorded),
+      "GET http://127.0.0.1:7381/api/projects/shared-proj/folders/scan": () =>
+        ++calls === 1
+          ? { status: 500, body: { code: "fs_error", message: "scan failed", retryable: true } }
+          : folders("Alpha API"),
+      "GET http://127.0.0.1:7382/api/projects/shared-proj/folders/scan": () => folders("Beta API"),
+    },
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.press("id:fixture-open-shared");
+    await app.waitFor("id:settings-project-scan");
+    expect(calls).toBe(0);
+    await app.press("id:settings-project-scan");
+    await app.waitUntil(() => app.texts().includes("Retry"));
+    await app.press("id:settings-project-scan");
+    await app.waitUntil(() => app.texts().includes("Alpha API"));
+    await app.press("id:settings-scope-environment");
+    await app.waitUntil(() => app.texts().includes("Beta"));
+    await app.press("text:Beta");
+    await app.waitFor("id:settings-project-item-shared-proj");
+    await app.press("id:settings-project-item-shared-proj");
+    await app.waitFor("id:settings-project-scan");
+    expect(app.shows("id:settings-project-folders")).toBe(false);
+    await app.press("id:settings-project-scan");
+    await app.waitUntil(() => app.texts().includes("Beta API"));
+    expect(app.texts().includes("Alpha API")).toBe(false);
+    expect(recorded.length).toBe(0);
+  } finally {
+    await app.dispose();
+  }
+});

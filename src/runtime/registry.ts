@@ -27,6 +27,7 @@ import type {
   FileWriteResult,
   FsBrowseResult,
   GitBranchesSnapshot,
+  WorkspaceScanFoldersResult,
   GitCommitRequest,
   GitCommitResult,
   GitCommitsSnapshot,
@@ -135,6 +136,7 @@ import {
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
   fetchProjectBranches,
+  fetchProjectFolders,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
   fetchVcsStatus as fetchVcsStatusHttp,
@@ -1977,6 +1979,20 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       path,
+    );
+  }
+
+  async scanProjectFolders(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceScanFoldersResult> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectFolders(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+      signal,
     );
   }
 

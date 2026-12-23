@@ -8,6 +8,7 @@ import type {
   ProjectId,
   ProjectShell,
   ThreadShell,
+  WorkspaceScanFoldersResult,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
 import { CommandRejectedError, RpcHttpError } from "../runtime";
@@ -239,6 +240,77 @@ function sameModelSelection(
   if (a === null && b === null) return true;
   if (a === null || b === null) return false;
   return a.instanceId === b.instanceId && a.model === b.model;
+}
+
+function ProjectFolders(props: {
+  registry: ClientRegistry;
+  environmentId: EnvironmentId | null;
+  project: ProjectShell;
+  open: boolean;
+}) {
+  const result = signal<WorkspaceScanFoldersResult | null>(null);
+  const error = signal<string | null>(null);
+  const busy = signal(false);
+  let request: AbortController | null = null;
+  const scope = computed(() => JSON.stringify([
+    props.open, props.environmentId, props.project.id, props.project.workspaceRoot,
+  ]));
+  effect(() => {
+    scope();
+    request?.abort();
+    result.set(null);
+    error.set(null);
+    busy.set(false);
+  });
+  cleanup(() => request?.abort());
+
+  async function scan() {
+    const env = props.environmentId;
+    if (!props.open || !env || busy()) return;
+    const key = scope();
+    const controller = new AbortController();
+    request = controller;
+    const current = () => !controller.signal.aborted && scope() === key;
+    busy.set(true);
+    error.set(null);
+    try {
+      const data = await props.registry.scanProjectFolders(env, props.project.id, controller.signal);
+      if (current()) result.set(data);
+    } catch (err) {
+      if (current()) error.set(describeError(err));
+    } finally {
+      if (current()) busy.set(false);
+    }
+  }
+
+  return (
+    <ProfileGroup
+      label="Repositories"
+      description="Scan this checkout for repositories and folders listed in a .code-workspace file. Scanning does not change agent access."
+      action={<UiButton label={busy() ? "Scanning…" : error() ? "Retry" : result() ? "Refresh" : "Scan"}
+        variant="secondary" size="xs" disabled={busy()} onPress={() => void scan()}
+        testID="settings-project-scan" />}
+    >
+      <If when={error()}>{(message) => (
+        <View role="alert" class="p-3"><Text class="text-xs text-red-700 dark:text-red-300">{message()}</Text></View>
+      )}</If>
+      <If when={result()}>{(data) => (
+        <View class="gap-2 p-3" testID="settings-project-folders">
+          <Text class="text-xs text-muted-foreground">
+            {`${data().isGitRepository ? "Git repository" : "Folder"} · ${data().folders.length} nested folders${data().folders.length === 128 ? " (scan limit)" : ""}`}
+          </Text>
+          <Each of={data().folders} key={(folder) => folder.path}>{(folder) => (
+            <View class="gap-1">
+              <Text class="text-xs font-medium">{folder().name}</Text>
+              <Text class="text-xs text-muted-foreground select-text">
+                {`${folder().isGitRepository ? "Git repository" : "Folder"} · ${folder().source} · ${folder().path}`}
+              </Text>
+            </View>
+          )}</Each>
+        </View>
+      )}</If>
+    </ProfileGroup>
+  );
 }
 
 function ProfileGroup(props: {
@@ -1310,6 +1382,8 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                         </ProfileRow>
                       </ProfileGroup>
 
+                      <ProjectFolders registry={props.registry} project={project()}
+                        environmentId={props.environmentId} open={props.open} />
                       <ProfileGroup label="Metadata">
                         <MetadataReadonlyRow
                           label="Status"
