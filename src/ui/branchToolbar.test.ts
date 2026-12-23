@@ -38,6 +38,7 @@ function snapshot(
   overrides: Partial<GitBranchesSnapshot> = {},
 ): GitBranchesSnapshot {
   return {
+    isRepo: true, hasPrimaryRemote: true,
     branches,
     ...overrides,
   };
@@ -140,24 +141,21 @@ describe("branch toolbar ordering", () => {
     expect(
       resolveCurrentBranchName({
         snapshot: snapshot([branch("main", { current: true })]),
-        lastKnownBranch: "stale",
         threadBranch: "thread-branch",
       }),
     ).toBe("main");
     expect(
       resolveCurrentBranchName({
         snapshot: null,
-        lastKnownBranch: "known",
-        threadBranch: "thread-branch",
-      }),
-    ).toBe("known");
-    expect(
-      resolveCurrentBranchName({
-        snapshot: snapshot([], { current: "  " }),
-        lastKnownBranch: null,
         threadBranch: "thread-branch",
       }),
     ).toBe("thread-branch");
+    expect(
+      resolveCurrentBranchName({
+        snapshot: snapshot([]),
+        threadBranch: "thread-branch",
+      }),
+    ).toBeNull();
   });
 });
 
@@ -178,7 +176,7 @@ describe("branch toolbar pagination", () => {
         branch("origin/feature/a", { isRemote: true, remoteName: "origin" }),
         branch("origin/main", { isRemote: true, remoteName: "origin" }),
       ],
-      { hasMore: false, nextCursor: undefined, totalCount: 5 },
+      { current: "main", hasMore: false, nextCursor: undefined, totalCount: 5 },
     );
     const merged = mergeBranchSnapshot(first, second);
     expect(merged.branches.map(branchRefKey)).toEqual([

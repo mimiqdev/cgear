@@ -194,6 +194,9 @@ export interface GitBranchInfo {
 }
 
 export interface GitBranchesSnapshot {
+  isRepo: boolean;
+  hasPrimaryRemote: boolean;
+  isAtRepositoryRoot?: boolean;
   current?: string;
   branches: GitBranchInfo[];
   hasMore?: boolean;

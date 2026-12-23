@@ -736,3 +736,51 @@ fn branch_metadata_survives_pagination_and_linked_worktree_path_separators() {
     git(&repo, &["worktree", "remove", other.to_str().unwrap()]);
     assert!(page(&repo, 1).worktree_path.is_none());
 }
+
+#[test]
+fn distinguish_non_repo_unborn_root_and_nested_checkout() {
+    let dir = TestDir::new("repo-flags");
+    let list = |cwd| git_list_branches_paged(cwd, GitRefKind::Local, None, 0, 0, false, false).unwrap();
+    let outside = list(dir.path());
+    assert!(!outside.is_repo && !outside.has_primary_remote && outside.branches.is_empty());
+    assert_eq!(outside.is_at_repository_root, None);
+    init_repo(dir.path());
+    let root = list(dir.path());
+    assert!(root.is_repo && !root.has_primary_remote && root.branches.is_empty());
+    assert_eq!(root.is_at_repository_root, Some(true));
+    git(dir.path(), &["remote", "add", "other", "../remote"]);
+    let nested = dir.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let sub = list(&nested);
+    assert!(sub.is_repo && sub.has_primary_remote);
+    assert_eq!(sub.is_at_repository_root, Some(false));
+}
+
+#[test]
+fn detached_linked_checkout_reserves_only_the_operation_branch() {
+    let dir = TestDir::new("detached");
+    let repo = dir.join("repo");
+    let other = dir.join("linked");
+    init_repo(&repo);
+    commit_empty_at(&repo, "2026-01-01T00:00:00Z", "base");
+    git(&repo, &["worktree", "add", "-b", "side", other.to_str().unwrap()]);
+    git(&other, &["switch", "--detach"]);
+    let private = PathBuf::from(git(&other, &["rev-parse", "--absolute-git-dir"]));
+    for (file, text) in [
+        ("rebase-merge/head-name", "refs/heads/side\n"),
+        ("rebase-apply/head-name", "refs/heads/side\n"),
+        ("BISECT_START", "side\n"),
+    ] {
+        let marker = private.join(file);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, text).unwrap();
+        for path in [&repo, &other] {
+            let view = git_list_branches_paged(path, GitRefKind::Local, Some("side"), 0, 1, false, false).unwrap();
+            assert!(!view.branches[0].current);
+            assert_eq!(view.branches[0].worktree_path.as_deref(), other.canonicalize().unwrap().to_str());
+        }
+        fs::remove_file(marker).unwrap();
+    }
+    let detached = git_list_branches_paged(&other, GitRefKind::Local, Some("side"), 0, 1, false, false).unwrap();
+    assert!(detached.current.is_none() && detached.branches[0].worktree_path.is_none());
+}

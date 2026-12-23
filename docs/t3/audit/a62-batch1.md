@@ -102,3 +102,11 @@
    - 未实现上游 `worktreeBranchPathsCache`、分离 HEAD 下 rebase/bisect 仍在占用分支的 `readOperationBranch` 回退、以及外部 worktree 路径与 `isAtRepositoryRoot` 返回；相关字段与读取链路涉及契约及仓库路径解析，留待后续批次。
 5. **未运行的验证**：
    - 未运行全 workspace `cargo test`、未运行真实网络远端/真实 provider CLI、未运行 Web 打包或 Chromium 实测（本批未改服务端、UI 或共享契约）；NSH 仅运行 `nsh check` 与 A62 相关 smoke 过滤用例。
+
+## 2026-12-24 仓库判定与分离 HEAD
+
+复核 `739704f1` 的 `GitVcsDriverCore.ts` 2225–2305、10170–10272。Git 2.53 在 detached HEAD 的 bisect 和 rebase 中返回空的 `%(worktreepath)`。改用 `git worktree list --porcelain -z`，对 detached 工作树读取其私有 gitdir 的 rebase-merge、rebase-apply 或 BISECT_START，避免将正常分离状态当成分支占用。工作树路径仍按 NUL 分隔。
+
+分支快照返回 isRepo、hasPrimaryRemote 与可判定时的 isAtRepositoryRoot。空仓库、非仓库和嵌套目录分开处理。NSH 成功读取到分离状态后不再沿用线程初始分支。分页间当前分支变化时从第一页重读。
+
+真实临时仓库分支测试 9 项通过，含两个变基标记、二分查找标记与普通分离状态。工作区与服务集成 23 项通过。NSH 全量 499 项通过，此后增加分页切换测试并复跑 branchToolbar.test.tsx 9 项通过。release 与打包 Web 的隔离 approval 92 项通过，实际执行关联工作树的 git bisect start 和 reset。变基仅验证状态文件，未执行真实冲突解决。未验证独立 git-dir 的特殊工作目录映射、重复强制检出及非 UTF-8 路径。

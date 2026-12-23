@@ -36,7 +36,6 @@ import {
   resolveBranchHighlightIndex,
   resolveCurrentBranchName,
   shouldRestoreBranchTriggerFocus,
-  snapshotCurrentBranchName,
   sortBranchesForDisplay,
 } from "./branchToolbar";
 import { UiIcon, UiIconButton } from "./icons";
@@ -64,7 +63,6 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const branches = signal<GitBranchesSnapshot | null>(null);
   const loadedKey = signal<string | null>(null);
   const hasGitRepo = signal(false);
-  const lastKnownBranch = signal<string | null>(null);
   const loading = signal(false);
   const loadingMore = signal(false);
   const busy = signal(false);
@@ -141,7 +139,6 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const currentBranch = computed(() =>
     resolveCurrentBranchName({
       snapshot: branches(),
-      lastKnownBranch: lastKnownBranch(),
       threadBranch: activeThread()?.workspace?.branch,
     }),
   );
@@ -215,7 +212,6 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const query = (opts?.query ?? searchQuery()).trim();
     const cursor = opts?.cursor ?? 0;
     const key = branchListQueryKey(kind, query);
-    const isUnfiltered = !append && kind === "local" && query === "";
     if (append) {
       loadingMore.set(true);
     } else if (showSpinner) {
@@ -226,29 +222,15 @@ export function BranchToolbar(props: BranchToolbarProps) {
         ...buildBranchListRequestOptions({ refKind: kind, query, cursor }),
       });
       if (mine !== generation || !isCurrentContext(env, tid, epoch)) return;
-      const detectedCurrent = snapshotCurrentBranchName(snap);
-      if (detectedCurrent !== null) {
-        lastKnownBranch.set(detectedCurrent);
-      } else if (!append) {
-        lastKnownBranch.set(null);
-      }
-      if (isUnfiltered && detectedCurrent === null && snap.branches.length === 0) {
-        branches.set(null);
-        loadedKey.set(null);
-        hasGitRepo.set(false);
-        loadError.set(null);
-        failedLoad.set(null);
+      if (append && branches()?.current !== snap.current && snap.isRepo) {
+        // Switching HEAD changes the first page and invalidates positional cursors.
+        loadingMore.set(false);
+        await loadBranches(env, tid, { refKind: kind, query, showSpinner: true });
         return;
       }
-      if (append) {
-        branches.set(mergeBranchSnapshot(branches(), snap));
-      } else {
-        branches.set(snap);
-      }
+      branches.set(append && snap.isRepo ? mergeBranchSnapshot(branches(), snap) : snap);
       loadedKey.set(key);
-      if (detectedCurrent !== null || snap.branches.length > 0) {
-        hasGitRepo.set(true);
-      }
+      hasGitRepo.set(snap.isRepo);
       loadError.set(null);
       failedLoad.set(null);
     } catch (loadFailure) {
@@ -285,7 +267,6 @@ export function BranchToolbar(props: BranchToolbarProps) {
     loadedKey.set(null);
     branches.set(null);
     hasGitRepo.set(false);
-    lastKnownBranch.set(null);
     busy.set(false);
     branchRowRefs.clear();
     if (env === null || tid === null) {

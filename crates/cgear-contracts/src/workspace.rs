@@ -201,6 +201,10 @@ pub struct GitBranchInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitBranchesSnapshot {
+    pub is_repo: bool,
+    pub has_primary_remote: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_at_repository_root: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
     #[serde(default)]

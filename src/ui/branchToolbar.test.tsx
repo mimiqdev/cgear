@@ -516,3 +516,23 @@ test("linked worktree branch reports its checkout path without switching the act
     app.dispose();
   }
 });
+
+test("switching HEAD between branch pages restarts pagination at the first page", async () => {
+  const app = await openFixture();
+  try {
+    await app.press("id:fixture-select-a1");
+    await app.waitUntil(() => lastRequestText(app).startsWith("env-a|t-a1|"));
+    await app.press("id:branch-toolbar-trigger");
+    await app.waitFor("id:branch-load-more");
+    await app.keyboard.press("mod+alt+9");
+    await app.press("id:branch-load-more");
+    await app.waitFor("id:branch-current-badge-feature/003");
+    expect(lastRequestText(app)).toContain('"cursor":0');
+    expect(app.shows("id:branch-toolbar-option-release/v1")).toBe(false);
+    await app.press("id:branch-load-more");
+    await app.waitFor("id:branch-toolbar-option-release/v1");
+    expect(app.shows("id:branch-current-badge-main")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

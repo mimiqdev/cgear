@@ -91,16 +91,12 @@ export function snapshotCurrentBranchName(snapshot: GitBranchesSnapshot): string
 
 export function resolveCurrentBranchName(input: {
   readonly snapshot: GitBranchesSnapshot | null;
-  readonly lastKnownBranch: string | null;
   readonly threadBranch: string | undefined;
 }): string | null {
-  if (input.snapshot !== null) {
-    const fromSnapshot = snapshotCurrentBranchName(input.snapshot);
-    if (fromSnapshot !== null) return fromSnapshot;
-  }
-  return (
-    normalizeBranchName(input.lastKnownBranch) ?? normalizeBranchName(input.threadBranch)
-  );
+  // A successful detached-HEAD snapshot overrides historical thread metadata.
+  return input.snapshot === null
+    ? normalizeBranchName(input.threadBranch)
+    : snapshotCurrentBranchName(input.snapshot);
 }
 
 export interface MergedBranchSnapshot extends GitBranchesSnapshot {
@@ -122,16 +118,7 @@ export function mergeBranchSnapshot(
     seen.add(key);
     branches.push(branch);
   }
-  const current =
-    normalizeBranchName(incoming.current) ?? normalizeBranchName(existing.current);
-  const totalCount = incoming.totalCount ?? existing.totalCount;
-  return {
-    ...(current !== null ? { current } : {}),
-    branches,
-    hasMore: incoming.hasMore === true,
-    ...(incoming.nextCursor !== undefined ? { nextCursor: incoming.nextCursor } : {}),
-    ...(totalCount !== undefined ? { totalCount } : {}),
-  };
+  return { ...incoming, branches };
 }
 
 export function branchListQueryKey(refKind: GitRefKind, query: string): string {

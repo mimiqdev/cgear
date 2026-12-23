@@ -262,6 +262,7 @@ export function BranchToolbarFixture() {
     const branches = refs.slice(start, end);
     const hasMore = end < total;
     return {
+      isRepo: true, hasPrimaryRemote: true,
       ...(current !== undefined ? { current } : {}),
       branches,
       hasMore,
@@ -511,6 +512,13 @@ export function BranchToolbarFixture() {
   );
   cleanup(keymap.bind("mod+alt+7", resolveHeldCheckouts, { when: "always", repeat: false }));
   cleanup(keymap.bind("mod+alt+8", rejectHeldCheckouts, { when: "always", repeat: false }));
+  cleanup(keymap.bind("mod+alt+9", () => {
+    const key = "env-a:t-a1";
+    datasets.set(key, datasets.get(key)!.map(branch => ({
+      ...branch,
+      current: branch.name === "feature/003",
+    })));
+  }, { when: "always", repeat: false }));
   cleanup(keymap.bind("mod+alt+0", addLocalBranch, { when: "always", repeat: false }));
 
   return (

@@ -1,6 +1,6 @@
 //! Git inspection, staging, diffing, commits, checkpoints helpers, and handoff bundles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -1022,6 +1022,58 @@ fn sort_branch_entries(entries: &mut [BranchEntry]) {
     });
 }
 
+// A detached checkout owns no branch except while Git is rebasing or
+// bisecting. Resolve its private administrative directory, including linked
+// worktrees, without interpreting the operation's start ref as a revision.
+fn operation_branch(path: &Path) -> Option<String> {
+    let dot_git = path.join(".git");
+    let dir = if dot_git.is_file() {
+        let pointer = fs::read_to_string(dot_git).ok()?;
+        path.join(pointer.trim_end_matches(['\r', '\n']).strip_prefix("gitdir: ")?)
+    } else {
+        dot_git
+    };
+    for state in ["rebase-merge", "rebase-apply"] {
+        if let Ok(name) = fs::read_to_string(dir.join(state).join("head-name"))
+            && let Some(branch) = name.trim().strip_prefix("refs/heads/")
+        {
+            return Some(branch.to_owned());
+        }
+    }
+    let start = fs::read_to_string(dir.join("BISECT_START")).ok()?;
+    let branch = start.trim();
+    (!branch.is_empty()).then(|| branch.to_owned())
+}
+
+fn branch_worktrees(root: &Path) -> Result<HashMap<String, String>, WorkspaceBackendError> {
+    let args = ["worktree", "list", "--porcelain", "-z"];
+    let output = run_git_output(root, &args)
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+    if !output.status.success() {
+        return Err(WorkspaceBackendError::CommandFailed(command_failure(&args, &output).to_string()));
+    }
+    let mut paths = HashMap::new();
+    let mut checkout = None;
+    for field in String::from_utf8_lossy(&output.stdout).split('\0') {
+        if let Some(path) = field.strip_prefix("worktree ") {
+            checkout = Some(path);
+        } else if field.is_empty() {
+            checkout = None;
+        } else if let Some(path) = checkout {
+            if let Some(name) = field.strip_prefix("branch refs/heads/") {
+                if Path::new(path).is_dir() {
+                    paths.insert(name.to_owned(), path.to_owned());
+                }
+            } else if field == "detached"
+                && let Some(name) = operation_branch(Path::new(path))
+            {
+                paths.insert(name, path.to_owned());
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// List local Git branches with current/upstream/head information.
 pub fn git_list_branches(root: &Path) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
     git_list_branches_paged(root, GitRefKind::Local, None, 0, 0, false, false)
@@ -1066,6 +1118,24 @@ pub fn git_list_branches_paged(
         GitRefKind::All | GitRefKind::Remote => true,
     };
 
+    let probe_args = ["rev-parse", "--show-prefix", "--is-inside-work-tree"];
+    let probe = git_base_command(root).env("LC_ALL", "C").args(probe_args).output()
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+    if !probe.status.success() {
+        if stderr_trim(&probe.stderr).starts_with("fatal: not a git repository") {
+            return Ok(GitBranchesSnapshot {
+                is_repo: false, has_primary_remote: false, is_at_repository_root: None,
+                current: None, branches: Vec::new(), has_more: false, next_cursor: None, total_count: 0,
+            });
+        }
+        return Err(WorkspaceBackendError::CommandFailed(command_failure(&probe_args, &probe).to_string()));
+    }
+    let is_at_repository_root = probe.stdout.strip_suffix(b"true\n").map(|prefix| prefix == b"\n");
+    let worktrees = if ref_kind == GitRefKind::Remote {
+        HashMap::new()
+    } else {
+        branch_worktrees(root)?
+    };
     let remote_names_in_order = list_remote_names(root);
     let mut remote_names_by_length = remote_names_in_order.clone();
     remote_names_by_length
@@ -1075,7 +1145,7 @@ pub fn git_list_branches_paged(
 
     let args = [
         "for-each-ref",
-        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname:short)%09%(worktreepath)%00",
+        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname:short)",
         "refs/heads",
         "refs/remotes",
     ];
@@ -1093,14 +1163,11 @@ pub fn git_list_branches_paged(
     let mut seen_locals = HashSet::new();
     let mut seen_remotes = HashSet::new();
 
-    // Worktree paths can contain tabs and newlines. Git adds one LF after
-    // each NUL-terminated record. Only the first five tabs are separators.
-    for record in output.stdout.split(|byte| *byte == 0) {
-        let record = record.strip_prefix(b"\n").unwrap_or(record);
-        if record.is_empty() { continue; }
-        let line = String::from_utf8_lossy(record);
-        let fields: Vec<&str> = line.splitn(6, '\t').collect();
-        if fields.len() != 6 { continue; }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 5 {
+            continue;
+        }
         let full_ref = fields[0];
         if full_ref.is_empty() || !fields[2].trim().is_empty() {
             continue;
@@ -1127,7 +1194,7 @@ pub fn git_list_branches_paged(
                     current: current.as_deref() == Some(name),
                     upstream_ref: upstream,
                     is_default: default_branch.as_deref() == Some(name),
-                    worktree_path: (!fields[5].is_empty()).then(|| fields[5].to_owned()),
+                    worktree_path: worktrees.get(name).cloned(),
                     head_sha,
                     is_remote: false,
                     remote_name: None,
@@ -1262,6 +1329,9 @@ pub fn git_list_branches_paged(
     let branches = branches.into_iter().skip(start).take(end - start).collect();
 
     Ok(GitBranchesSnapshot {
+        is_repo: true,
+        has_primary_remote: !remote_names_in_order.is_empty(),
+        is_at_repository_root,
         current,
         branches,
         has_more,

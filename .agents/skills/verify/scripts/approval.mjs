@@ -434,6 +434,14 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await client.getByText(/Already checked out at .*verify linked/).waitFor();
       record("branch-ownership", gitRead("branch", "--show-current") === "main",
         "default and linked checkout badges survive pagination and preserve the current workspace");
+      git("-C", linked, "commit", "--allow-empty", "-m", "bisect middle");
+      git("-C", linked, "commit", "--allow-empty", "-m", "bisect tip");
+      git("-C", linked, "bisect", "start", "HEAD", "HEAD~2");
+      const duringBisect = await request("threads/" + threadId + "/vcs/branches?query=page-52");
+      record("branch-bisect", gitRead("-C", linked, "branch", "--show-current") === "" &&
+        duringBisect.isRepo && duringBisect.isAtRepositoryRoot && !duringBisect.hasPrimaryRemote &&
+        duringBisect.branches[0]?.worktreePath === linked, "detached bisect retains ownership without a configured remote");
+      git("-C", linked, "bisect", "reset");
       git("worktree", "remove", linked);
       git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD");
       git("update-ref", "-d", "refs/remotes/origin/page-00");
