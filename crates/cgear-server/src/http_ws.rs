@@ -1118,6 +1118,10 @@ pub fn build_router(state: AppState) -> Router {
             get(workspace_api::get_file_search),
         )
         .route(
+            "/api/threads/{thread_id}/files/ignored",
+            get(workspace_api::get_ignored_files),
+        )
+        .route(
             "/api/threads/{thread_id}/scripts",
             get(workspace_api::get_project_scripts),
         )

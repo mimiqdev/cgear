@@ -445,10 +445,31 @@ export interface FileWriteResult {
   diskContent?: string;
 }
 
+export interface FileSearchMatchRange {
+  start: number;
+  end: number;
+}
+
 export interface FileSearchMatch {
   path: string;
   line: number;
   preview: string;
+  matchRanges?: FileSearchMatchRange[];
+}
+
+export interface FileContentSearchResult {
+  matches: FileSearchMatch[];
+  truncated: boolean;
+}
+
+export interface IgnoredFileEntry {
+  path: string;
+  byteLength: number;
+}
+
+export interface IgnoredFilesResult {
+  files: IgnoredFileEntry[];
+  truncated: boolean;
 }
 
 export interface FsBrowseEntry {

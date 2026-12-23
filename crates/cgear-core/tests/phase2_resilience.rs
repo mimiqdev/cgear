@@ -2241,4 +2241,22 @@ async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_it
         "expected deep_0005 in jump page"
     );
     assert!(jumped.has_earlier_items, "items 0..4 still remain earlier");
+
+    // P3 A46: When an unmatched turn is truncated to `max_items`, `encoded_bytes` must equal
+    // the exact sum of the retained items' serialized byte lengths.
+    let mut tight_policy = INITIAL_THREAD_HISTORY_POLICY;
+    tight_policy.max_items = 5;
+    tight_policy.max_turn_items = 20;
+    tight_policy.trim_unmatched_turn = true;
+    let truncated_page = orch
+        .get_thread_items_page_with_policy(&deep_thread, None, tight_policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(truncated_page.items.len(), 5);
+    let actual_bytes: usize = truncated_page
+        .items
+        .iter()
+        .map(|it| serde_json::to_string(it).unwrap().len())
+        .sum();
+    assert_eq!(truncated_page.encoded_bytes, actual_bytes);
 }

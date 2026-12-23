@@ -236,49 +236,78 @@ fn capture_single_repo_ref(
 /// Idempotently capture the pre-thread baseline working tree of `root_path` (and any nested Git
 /// repositories) at `baseline_checkpoint_ref(thread_id)`. Skips any repo where the baseline ref
 /// already exists so subsequent turns never overwrite the original thread starting point.
+/// Also supports non-Git container directories that hold one or more nested Git repositories.
 pub fn capture_baseline_checkpoint(
     root_path: impl AsRef<Path>,
     thread_id: &ThreadId,
 ) -> Result<(String, String)> {
-    let root = ensure_git_worktree(root_path.as_ref())?;
+    let canonical_root = fs::canonicalize(root_path.as_ref())
+        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
     let git_ref = baseline_checkpoint_ref(thread_id);
     let message = format!("cgear baseline {thread_id}");
     let tree_spec = format!("{git_ref}^{{tree}}");
+    let nested = discover_nested_git_repositories(&canonical_root);
 
-    let root_result = if git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &tree_spec]) {
-        let tree_sha = run_git_stdout(&root, &["rev-parse", "--verify", &tree_spec])?;
-        (git_ref.clone(), tree_sha)
-    } else {
-        capture_single_repo_ref(&root, &git_ref, &message)?
-    };
+    let mut primary_result: Option<(String, String)> = None;
+    if let Ok(root) = ensure_git_worktree(&canonical_root) {
+        let res = if git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &tree_spec]) {
+            let tree_sha = run_git_stdout(&root, &["rev-parse", "--verify", &tree_spec])?;
+            (git_ref.clone(), tree_sha)
+        } else {
+            capture_single_repo_ref(&root, &git_ref, &message)?
+        };
+        primary_result = Some(res);
+    }
 
-    for (nested_root, _) in discover_nested_git_repositories(&root) {
-        if !git_succeeds(&nested_root, &["rev-parse", "--verify", "--quiet", &tree_spec]) {
-            let _ = capture_single_repo_ref(&nested_root, &git_ref, &message);
+    for (nested_root, _) in nested {
+        let res = if git_succeeds(&nested_root, &["rev-parse", "--verify", "--quiet", &tree_spec]) {
+            run_git_stdout(&nested_root, &["rev-parse", "--verify", &tree_spec])
+                .map(|sha| (git_ref.clone(), sha))
+        } else {
+            capture_single_repo_ref(&nested_root, &git_ref, &message)
+        };
+        if primary_result.is_none()
+            && let Ok(pair) = res
+        {
+            primary_result = Some(pair);
         }
     }
 
-    Ok(root_result)
+    primary_result.ok_or_else(|| {
+        anyhow::anyhow!("{} is not a Git repository", root_path.as_ref().display())
+    })
 }
 
 /// Capture the entire working tree of `root_path` (and any nested Git repositories) as a hidden
 /// checkpoint commit. Returns `(git_ref, tree_sha)`. The real Git index and branch history stay
-/// untouched.
+/// untouched. Also supports non-Git container directories that hold nested Git repositories.
 pub fn capture_checkpoint(
     root_path: impl AsRef<Path>,
     thread_id: &ThreadId,
     run_id: &RunId,
 ) -> Result<(String, String)> {
-    let root = ensure_git_worktree(root_path.as_ref())?;
+    let canonical_root = fs::canonicalize(root_path.as_ref())
+        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
     let git_ref = checkpoint_ref(thread_id, run_id);
     let message = format!("cgear checkpoint {}/{}", thread_id, run_id);
-    let root_result = capture_single_repo_ref(&root, &git_ref, &message)?;
+    let nested = discover_nested_git_repositories(&canonical_root);
 
-    for (nested_root, _) in discover_nested_git_repositories(&root) {
-        let _ = capture_single_repo_ref(&nested_root, &git_ref, &message);
+    let mut primary_result: Option<(String, String)> = None;
+    if let Ok(root) = ensure_git_worktree(&canonical_root) {
+        primary_result = Some(capture_single_repo_ref(&root, &git_ref, &message)?);
     }
 
-    Ok(root_result)
+    for (nested_root, _) in nested {
+        if let Ok(pair) = capture_single_repo_ref(&nested_root, &git_ref, &message)
+            && primary_result.is_none()
+        {
+            primary_result = Some(pair);
+        }
+    }
+
+    primary_result.ok_or_else(|| {
+        anyhow::anyhow!("{} is not a Git repository", root_path.as_ref().display())
+    })
 }
 
 /// Verify that `git_ref` exists and list any currently dirty files in the checkout.
@@ -471,8 +500,10 @@ fn resolve_repo_from_ref(
     checkpoint_base_ref(repo_root, first_ref)
 }
 
-/// Diff a thread's workspace across the root Git repository and any nested Git repositories,
-/// using each repository's pre-thread baseline checkpoint when `explicit_from_ref` is `None`.
+/// Diff a thread's workspace across the root Git repository (when present) and any nested Git
+/// repositories, using each repository's pre-thread baseline checkpoint when `explicit_from_ref`
+/// is `None`. Works both when `root_path` is a Git repository and when `root_path` is a plain
+/// directory containing multiple independent Git repositories.
 pub fn diff_thread_repositories(
     root_path: impl AsRef<Path>,
     thread_id: &ThreadId,
@@ -481,39 +512,48 @@ pub fn diff_thread_repositories(
     first_ref: &str,
     ignore_whitespace: bool,
 ) -> Result<(String, bool, Vec<ThreadTurnRepositoryDiff>)> {
-    let root = ensure_git_worktree(root_path.as_ref())?;
-    let nested = discover_nested_git_repositories(&root);
+    let canonical_root = fs::canonicalize(root_path.as_ref())
+        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
+    let root_is_git = ensure_git_worktree(&canonical_root).ok();
+    let nested = discover_nested_git_repositories(&canonical_root);
+    if root_is_git.is_none() && nested.is_empty() {
+        bail!("{} is not a Git repository", root_path.as_ref().display());
+    }
     let exclude_paths: Vec<String> = nested.iter().map(|(_, rel)| rel.clone()).collect();
-
-    let root_from = resolve_repo_from_ref(&root, thread_id, explicit_from_ref, first_ref)?;
-    let (root_diff, mut truncated) = diff_checkpoint_refs_with_excludes(
-        &root,
-        &root_from,
-        Some(to_ref),
-        ignore_whitespace,
-        &exclude_paths,
-    )?;
-
-    let root_name = root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("workspace")
-        .to_owned();
 
     let mut repositories = Vec::new();
     let mut combined = String::new();
     let mut remaining_bytes = MAX_DIFF_PATCH_BYTES;
+    let mut truncated = false;
 
-    if !root_diff.is_empty() || nested.is_empty() {
-        remaining_bytes = remaining_bytes.saturating_sub(root_diff.len());
-        combined.push_str(&root_diff);
-        repositories.push(ThreadTurnRepositoryDiff {
-            name: root_name,
-            repository_path: root.to_string_lossy().into_owned(),
-            relative_path: ".".to_owned(),
-            diff: root_diff,
-        });
+    if let Some(root) = root_is_git {
+        let root_from = resolve_repo_from_ref(&root, thread_id, explicit_from_ref, first_ref)?;
+        let (root_diff, root_truncated) = diff_checkpoint_refs_with_excludes(
+            &root,
+            &root_from,
+            Some(to_ref),
+            ignore_whitespace,
+            &exclude_paths,
+        )?;
+        truncated = root_truncated;
+
+        let root_name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_owned();
+
+        if !root_diff.is_empty() || nested.is_empty() {
+            remaining_bytes = remaining_bytes.saturating_sub(root_diff.len());
+            combined.push_str(&root_diff);
+            repositories.push(ThreadTurnRepositoryDiff {
+                name: root_name,
+                repository_path: root.to_string_lossy().into_owned(),
+                relative_path: ".".to_owned(),
+                diff: root_diff,
+            });
+        }
     }
 
     let to_tree_spec = format!("{to_ref}^{{tree}}");

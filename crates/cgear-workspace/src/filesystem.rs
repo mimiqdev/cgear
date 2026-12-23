@@ -7,9 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use cgear_contracts::{
-    FileContent, FileEntry, FileEntryMatch, FileEntrySearchResult, FileSearchMatch,
-    FileWriteRequest, FileWriteResult, FsBrowseEntry, FsBrowseResult, ProjectScript,
-    ProjectScriptsSnapshot,
+    FileContent, FileContentSearchResult, FileEntry, FileEntryMatch, FileEntrySearchResult,
+    FileSearchMatch, FileSearchMatchRange, FileWriteRequest, FileWriteResult, FsBrowseEntry,
+    FsBrowseResult, IgnoredFileEntry, IgnoredFilesResult, ProjectScript, ProjectScriptsSnapshot,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -318,8 +318,32 @@ pub fn search_files_advanced(
     whole_word: bool,
     use_regex: bool,
 ) -> Result<Vec<FileSearchMatch>> {
+    Ok(search_files_content(
+        root_path,
+        query,
+        max_results,
+        case_sensitive,
+        whole_word,
+        use_regex,
+    )?
+    .matches)
+}
+
+/// Full content search returning match ranges, match-centered previews, and `truncated` flag
+/// (aligned with T3 Code's `ProjectSearchContentsResult`).
+pub fn search_files_content(
+    root_path: impl AsRef<Path>,
+    query: &str,
+    max_results: usize,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+) -> Result<FileContentSearchResult> {
     if query.is_empty() || max_results == 0 {
-        return Ok(Vec::new());
+        return Ok(FileContentSearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
     }
     let root = fs::canonicalize(root_path.as_ref())
         .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
@@ -337,16 +361,95 @@ pub fn search_files_advanced(
     };
     let mut matches = Vec::new();
     let mut rel_prefix = PathBuf::new();
+    let scan_limit = max_results.saturating_add(1);
     walk_search(
         &root,
         &mut rel_prefix,
         &matcher,
         case_sensitive,
         whole_word,
-        max_results,
+        scan_limit,
         &mut matches,
     )?;
-    Ok(matches)
+    let truncated = matches.len() > max_results;
+    matches.truncate(max_results);
+    Ok(FileContentSearchResult { matches, truncated })
+}
+
+/// Lists untracked files ignored by Git (excluding wholly ignored directories such as
+/// `node_modules/`), matching T3 Code's `ProjectListIgnoredFilesResult`.
+pub fn list_ignored_files(
+    root_path: impl AsRef<Path>,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<IgnoredFilesResult> {
+    let root = fs::canonicalize(root_path.as_ref())
+        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
+    if !root.is_dir() {
+        bail!("workspace root is not a directory: {}", root.display());
+    }
+    let cap = if limit == 0 { 200 } else { limit.min(1_000) };
+    let output = crate::vcs::run_git_output(
+        &root,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ],
+    );
+    let Ok(out) = output else {
+        return Ok(IgnoredFilesResult {
+            files: Vec::new(),
+            truncated: false,
+        });
+    };
+    if !out.status.success() {
+        return Ok(IgnoredFilesResult {
+            files: Vec::new(),
+            truncated: false,
+        });
+    }
+    let needle = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for raw in out.stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(raw).into_owned();
+        // Skip wholly ignored directories (trailing `/`), matching T3 Code's ProjectListIgnoredFiles.
+        if path.ends_with('/') {
+            continue;
+        }
+        if let Some(ref q) = needle
+            && !path.to_lowercase().contains(q)
+        {
+            continue;
+        }
+        let full = root.join(&path);
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if files.len() >= cap {
+            truncated = true;
+            break;
+        }
+        files.push(IgnoredFileEntry {
+            path,
+            byte_length: meta.len(),
+        });
+    }
+    Ok(IgnoredFilesResult { files, truncated })
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -359,39 +462,140 @@ enum SearchMatcher {
 }
 
 impl SearchMatcher {
-    fn matches(&self, line: &str, case_sensitive: bool, whole_word: bool) -> bool {
+    fn find_ranges(
+        &self,
+        line: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+    ) -> Vec<(usize, usize)> {
         match self {
-            Self::Literal(needle) => literal_line_matches(line, needle, case_sensitive, whole_word),
-            Self::Regex(regex) => regex.is_match(line, whole_word),
+            Self::Literal(needle) => literal_find_ranges(line, needle, case_sensitive, whole_word),
+            Self::Regex(regex) => regex.find_ranges(line, whole_word),
         }
     }
 }
 
-fn literal_line_matches(line: &str, needle: &str, case_sensitive: bool, whole_word: bool) -> bool {
-    let owned_lower;
-    let haystack = if case_sensitive {
-        line
-    } else {
-        owned_lower = line.to_lowercase();
-        owned_lower.as_str()
-    };
-    if !whole_word {
-        return haystack.contains(needle);
+fn literal_find_ranges(
+    line: &str,
+    needle: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
     }
-    for (idx, matched) in haystack.match_indices(needle) {
-        let before_ok = haystack[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|ch| !is_word_char(ch));
-        let after_ok = haystack[idx + matched.len()..]
-            .chars()
-            .next()
-            .is_none_or(|ch| !is_word_char(ch));
-        if before_ok && after_ok {
-            return true;
+    let line_chars: Vec<char> = line.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.len() > line_chars.len() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut idx = 0usize;
+    while idx + needle_chars.len() <= line_chars.len() {
+        let matched = if case_sensitive {
+            line_chars[idx..idx + needle_chars.len()] == needle_chars[..]
+        } else {
+            line_chars[idx..idx + needle_chars.len()]
+                .iter()
+                .zip(needle_chars.iter())
+                .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+        };
+        if matched {
+            let end = idx + needle_chars.len();
+            let before_ok = !whole_word || idx == 0 || !is_word_char(line_chars[idx - 1]);
+            let after_ok =
+                !whole_word || end == line_chars.len() || !is_word_char(line_chars[end]);
+            if before_ok && after_ok {
+                ranges.push((idx, end));
+                idx = end;
+                continue;
+            }
         }
+        idx += 1;
     }
-    false
+    ranges
+}
+
+fn build_match_centered_preview(
+    line: &str,
+    raw_ranges: &[(usize, usize)],
+) -> (String, Vec<FileSearchMatchRange>) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut trim_start = 0usize;
+    while trim_start < chars.len() && chars[trim_start].is_whitespace() {
+        trim_start += 1;
+    }
+    let mut trim_end = chars.len();
+    while trim_end > trim_start && chars[trim_end - 1].is_whitespace() {
+        trim_end -= 1;
+    }
+    let trimmed = &chars[trim_start..trim_end];
+    let shifted: Vec<(usize, usize)> = raw_ranges
+        .iter()
+        .filter_map(|&(s, e)| {
+            if e <= trim_start || s >= trim_end {
+                return None;
+            }
+            Some((
+                s.saturating_sub(trim_start),
+                e.min(trim_end).saturating_sub(trim_start),
+            ))
+        })
+        .collect();
+
+    if trimmed.len() <= MAX_SEARCH_PREVIEW_CHARS {
+        let preview: String = trimmed.iter().collect();
+        let ranges = shifted
+            .into_iter()
+            .map(|(start, end)| FileSearchMatchRange { start, end })
+            .collect();
+        return (preview, ranges);
+    }
+
+    // Center the preview window around the first match so hits past char 240 are always visible.
+    let anchor = shifted.first().map(|(s, _)| *s).unwrap_or(0);
+    let lead_context = 60usize;
+    let mut win_start = anchor.saturating_sub(lead_context);
+    let prefix_ellipsis = win_start > 0;
+    let body_budget = MAX_SEARCH_PREVIEW_CHARS
+        .saturating_sub(usize::from(prefix_ellipsis))
+        .saturating_sub(1);
+    let mut win_end = (win_start + body_budget).min(trimmed.len());
+    if win_end == trimmed.len() && win_start > 0 {
+        win_start = trimmed.len().saturating_sub(body_budget);
+    }
+    let suffix_ellipsis = win_end < trimmed.len();
+    if !suffix_ellipsis {
+        win_end = trimmed.len();
+    }
+
+    let mut preview = String::new();
+    let offset_shift = if prefix_ellipsis {
+        preview.push('…');
+        1usize
+    } else {
+        0usize
+    };
+    preview.extend(trimmed[win_start..win_end].iter());
+    if suffix_ellipsis {
+        preview.push('…');
+    }
+
+    let ranges = shifted
+        .into_iter()
+        .filter_map(|(s, e)| {
+            if e <= win_start || s >= win_end {
+                return None;
+            }
+            let clamped_s = s.max(win_start) - win_start + offset_shift;
+            let clamped_e = e.min(win_end) - win_start + offset_shift;
+            Some(FileSearchMatchRange {
+                start: clamped_s,
+                end: clamped_e,
+            })
+        })
+        .collect();
+    (preview, ranges)
 }
 
 #[derive(Debug, Clone)]
@@ -848,7 +1052,7 @@ impl Regex {
         }
     }
 
-    fn is_match(&self, line: &str, whole_word: bool) -> bool {
+    fn find_ranges(&self, line: &str, whole_word: bool) -> Vec<(usize, usize)> {
         let chars: Vec<char> = line.chars().collect();
         let mut visited = vec![0u32; self.states.len()];
         let mut stamp = 0u32;
@@ -856,9 +1060,12 @@ impl Regex {
         let mut next = Vec::new();
         let mut seeds = Vec::new();
         let mut stack = Vec::new();
+        let mut ranges = Vec::new();
 
-        for start_pos in 0..=chars.len() {
+        let mut start_pos = 0usize;
+        while start_pos <= chars.len() {
             if whole_word && start_pos > 0 && is_word_char(chars[start_pos - 1]) {
+                start_pos += 1;
                 continue;
             }
             seeds.clear();
@@ -878,11 +1085,12 @@ impl Regex {
                 &mut stack,
             );
 
+            let mut best_end: Option<usize> = None;
             for pos in start_pos..=chars.len() {
                 let end_word_ok = !whole_word || pos == chars.len() || !is_word_char(chars[pos]);
                 if end_word_ok && current.iter().any(|&s| matches!(self.states[s], NfaState::Match))
                 {
-                    return true;
+                    best_end = Some(pos);
                 }
                 if pos == chars.len() {
                     break;
@@ -915,8 +1123,19 @@ impl Regex {
                 );
                 std::mem::swap(&mut current, &mut next);
             }
+
+            if let Some(end_pos) = best_end {
+                ranges.push((start_pos, end_pos));
+                start_pos = if end_pos > start_pos {
+                    end_pos
+                } else {
+                    start_pos + 1
+                };
+            } else {
+                start_pos += 1;
+            }
         }
-        false
+        ranges
     }
 }
 
@@ -1057,12 +1276,14 @@ fn walk_search(
                 break;
             }
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if matcher.matches(line, case_sensitive, whole_word) {
-                let preview: String = line.trim().chars().take(MAX_SEARCH_PREVIEW_CHARS).collect();
+            let raw_ranges = matcher.find_ranges(line, case_sensitive, whole_word);
+            if !raw_ranges.is_empty() {
+                let (preview, match_ranges) = build_match_centered_preview(line, &raw_ranges);
                 matches.push(FileSearchMatch {
                     path: rel.clone(),
                     line: u32::try_from(index + 1).unwrap_or(u32::MAX),
                     preview,
+                    match_ranges,
                 });
             }
         }

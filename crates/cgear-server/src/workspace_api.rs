@@ -13,11 +13,12 @@ use cgear_contracts::{
     AuthScope, CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiLogsResponse,
     CiRerunResponse, CommandId, CommandReceiptStatus, CreateProjectFromThreadRequest,
     CreateProjectFromThreadResponse, EnsureScratchProjectRequest, EnsureScratchProjectResponse,
-    FileContent, FileEntry, FileEntrySearchResult, FileSearchMatch, FileWriteRequest,
+    FileContent, FileContentSearchResult, FileEntry, FileEntrySearchResult, FileWriteRequest,
     FileWriteResult, FsBrowseResult, GitActionErrorKind, GitBranchesSnapshot, GitCommitRequest,
     GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitRefKind,
     GitStackedAction, GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult,
-    GitStatusSnapshot, OrchestrationCommand, ProjectId, ProjectScriptsSnapshot,
+    GitStatusSnapshot, IgnoredFilesResult, OrchestrationCommand, ProjectId,
+    ProjectScriptsSnapshot,
     PullRequestCreateRequest, PullRequestInfo, RunId, TerminalCreateRequest, TerminalId,
     TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot, ThreadSearchResult, ThreadTurnDiff,
     ThreadTurnRepositoryDiff, VcsDiffSnapshot,
@@ -1032,20 +1033,47 @@ pub(crate) async fn get_file_search(
     headers: HeaderMap,
     Path(thread_id): Path<String>,
     Query(query): Query<FileSearchQuery>,
-) -> ApiResult<Vec<FileSearchMatch>> {
+) -> ApiResult<FileContentSearchResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let q = query.q;
     let case_sensitive = query.case_sensitive;
     let whole_word = query.whole_word;
     let use_regex = query.regex;
-    let matches = tokio::task::spawn_blocking(move || {
-        filesystem::search_files_advanced(root, &q, 100, case_sensitive, whole_word, use_regex)
+    let result = tokio::task::spawn_blocking(move || {
+        filesystem::search_files_content(root, &q, 100, case_sensitive, whole_word, use_regex)
     })
     .await
     .map_err(|err| ApiError::internal(err.to_string()))?
     .map_err(|err| map_workspace_err("fs_error", err))?;
-    Ok(Json(matches))
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct IgnoredFilesQuery {
+    #[serde(default)]
+    pub(crate) q: Option<String>,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) async fn get_ignored_files(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<IgnoredFilesQuery>,
+) -> ApiResult<IgnoredFilesResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let q = query.q;
+    let limit = query.limit.unwrap_or(200);
+    let result = tokio::task::spawn_blocking(move || {
+        filesystem::list_ignored_files(root, q.as_deref(), limit)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("fs_error", err))?;
+    Ok(Json(result))
 }
 
 pub(crate) async fn get_fs_browse(

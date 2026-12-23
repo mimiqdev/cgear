@@ -556,9 +556,9 @@ export function ChatComposer(props: ChatComposerProps) {
         tasks.push(
           props.registry
             .searchFiles(environmentId, threadId, rawQuery)
-            .then((matches) => {
+            .then((result) => {
               if (mine !== mentionGeneration) return;
-              foundSearchPaths = matches.map((m) => m.path);
+              foundSearchPaths = result.matches.map((m) => m.path);
             })
             .catch(() => undefined),
         );

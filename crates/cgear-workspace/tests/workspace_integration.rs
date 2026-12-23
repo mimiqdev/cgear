@@ -16,9 +16,9 @@ use cgear_workspace::{
     export_handoff_bundle, git_checkout_branch, git_commit, git_diff_scoped, git_discard_file,
     git_file_diff, git_init, git_list_branch_commits, git_list_branches,
     git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_file,
-    git_status, git_unstage_file, list_entries, read_file, resolve_safe_path,
+    git_status, git_unstage_file, list_entries, list_ignored_files, read_file, resolve_safe_path,
     rollback_to_checkpoint, search_file_entries, search_files, search_files_advanced,
-    search_files_with_options, summarize_handoff_workspace, write_file,
+    search_files_content, search_files_with_options, summarize_handoff_workspace, write_file,
 };
 
 struct TestDir {
@@ -1443,4 +1443,78 @@ fn checkpoint_baseline_excludes_preexisting_dirty_changes_and_aggregates_nested_
     assert!(repos[0].diff.contains("authored by turn in root"));
     assert_eq!(repos[1].relative_path, "packages/sub");
     assert!(repos[1].diff.contains("authored by turn in nested"));
+
+    // Plain non-Git container directory holding two independent Git repos works end-to-end.
+    let container = dir.join("multi-root-plain");
+    let repo_a = container.join("svc-a");
+    let repo_b = container.join("svc-b");
+    init_repo(&repo_a);
+    init_repo(&repo_b);
+    write_and_commit(&repo_a, &[("a.txt", "a0\n")], "init a");
+    write_and_commit(&repo_b, &[("b.txt", "b0\n")], "init b");
+    fs::write(repo_a.join("a.txt"), "dirty before thread\n").unwrap();
+
+    let plain_tid = ThreadId::new("thread_plain_multi");
+    let plain_r1 = RunId::new("run_plain_1");
+    capture_baseline_checkpoint(&container, &plain_tid).expect("plain container baseline");
+    fs::write(repo_a.join("turn_a.txt"), "turn edit a\n").unwrap();
+    fs::write(repo_b.join("turn_b.txt"), "turn edit b\n").unwrap();
+    let (plain_cp, _) = capture_checkpoint(&container, &plain_tid, &plain_r1)
+        .expect("plain container checkpoint");
+    let (plain_diff, plain_trunc, plain_repos) =
+        diff_thread_repositories(&container, &plain_tid, None, &plain_cp, &plain_cp, false)
+            .expect("plain container diff");
+    assert!(!plain_trunc);
+    assert!(!plain_diff.contains("dirty before thread"));
+    assert!(plain_diff.contains("turn edit a"));
+    assert!(plain_diff.contains("turn edit b"));
+    assert_eq!(plain_repos.len(), 2);
+    assert_eq!(plain_repos[0].relative_path, "svc-a");
+    assert_eq!(plain_repos[1].relative_path, "svc-b");
+}
+
+#[test]
+fn search_content_centers_long_line_preview_returns_ranges_truncated_and_ignored_files() {
+    let dir = TestDir::new("search-contract-a69");
+    let root = dir.path();
+    init_repo(root);
+    fs::write(root.join(".gitignore"), "*.log\nnode_modules/\n").unwrap();
+    fs::write(root.join("secret.log"), "ignored log bytes").unwrap();
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::write(root.join("node_modules/pkg/index.js"), "ignored dir").unwrap();
+
+    // Long line (> 300 chars) where the match is far past char 240.
+    let prefix = "x".repeat(320);
+    let long_line = format!("{prefix}TARGET_NEEDLE_42{prefix}\n");
+    fs::write(root.join("long.txt"), &long_line).unwrap();
+    fs::write(root.join("multi.txt"), "hit1\nhit2\nhit3\n").unwrap();
+
+    let res = search_files_content(root, "TARGET_NEEDLE_42", 10, true, false, false).unwrap();
+    assert!(!res.truncated);
+    assert_eq!(res.matches.len(), 1);
+    let m = &res.matches[0];
+    assert!(
+        m.preview.contains("TARGET_NEEDLE_42"),
+        "preview did not center on match past char 240: {}",
+        m.preview
+    );
+    assert_eq!(m.match_ranges.len(), 1);
+    let r = &m.match_ranges[0];
+    let slice: String = m.preview.chars().skip(r.start).take(r.end - r.start).collect();
+    assert_eq!(slice, "TARGET_NEEDLE_42");
+
+    // Truncation flag is true when more matches exist than max_results.
+    let trunc_res = search_files_content(root, "hit", 2, true, false, false).unwrap();
+    assert!(trunc_res.truncated);
+    assert_eq!(trunc_res.matches.len(), 2);
+
+    // list_ignored_files includes ignored files (`secret.log`) and omits wholly ignored dirs (`node_modules/`).
+    let ignored = list_ignored_files(root, None, 50).unwrap();
+    assert!(!ignored.truncated);
+    assert!(ignored.files.iter().any(|f| f.path == "secret.log" && f.byte_length > 0));
+    assert!(
+        !ignored.files.iter().any(|f| f.path.starts_with("node_modules")),
+        "wholly ignored directory should be excluded: {:?}",
+        ignored.files
+    );
 }

@@ -15,9 +15,9 @@ import type {
   EnvironmentDescriptor,
   EnvironmentId,
   FileContent,
+  FileContentSearchResult,
   FileEntry,
   FileEntrySearchResult,
-  FileSearchMatch,
   FileWriteRequest,
   FileWriteResult,
   FsBrowseResult,
@@ -34,6 +34,7 @@ import type {
   GitStatusSnapshot,
   HandoffId,
   HandoffWorkspaceSummary,
+  IgnoredFilesResult,
   IsoDateTime,
   McpServerConfig,
   McpTransport,
@@ -1056,7 +1057,7 @@ export async function searchRemoteFiles(
   query: string,
   signal?: AbortSignal,
   options?: FileSearchOptions,
-): Promise<FileSearchMatch[]> {
+): Promise<FileContentSearchResult> {
   const suffix = encodeQuery([
     ["q", query],
     [
@@ -1076,7 +1077,26 @@ export async function searchRemoteFiles(
     threadApiUrl(baseUrl, threadId, "/files/search") + suffix,
     getInit(token, signal),
   );
-  return expectArray<FileSearchMatch>(payload, "file search");
+  return expectRecord<FileContentSearchResult>(payload, "file search");
+}
+
+export async function fetchIgnoredFiles(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  query?: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<IgnoredFilesResult> {
+  const suffix = encodeQuery([
+    ["q", query],
+    ["limit", limit !== undefined ? String(limit) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/files/ignored") + suffix,
+    getInit(token, signal),
+  );
+  return expectRecord<IgnoredFilesResult>(payload, "ignored files");
 }
 
 export async function searchThreads(

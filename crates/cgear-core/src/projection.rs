@@ -954,7 +954,7 @@ impl ProjectionStore {
             policy.max_items
         };
 
-        let mut selected: Vec<(String, TurnItem)> = Vec::new();
+        let mut selected: Vec<(String, TurnItem, usize)> = Vec::new();
         let mut encoded_bytes: usize = 0;
         let mut user_turn_count: usize = 0;
 
@@ -978,23 +978,25 @@ impl ProjectionStore {
                 user_turn_count = user_turn_count.saturating_add(1);
             }
             encoded_bytes = encoded_bytes.saturating_add(item_bytes);
-            selected.push((id, item));
+            selected.push((id, item, item_bytes));
         }
 
         // Inside a single turn longer than the cold-open window (e.g. byte budget hit before
-        // reaching the opening UserMessage), trim to `max_items` to match T3 cold-open selection.
+        // reaching the opening UserMessage), trim to `max_items` to match T3 cold-open selection
+        // and recompute `encoded_bytes` for the retained slice.
         if user_turn_count == 0
             && policy.trim_unmatched_turn
             && selected.len() > policy.max_items
         {
             selected.truncate(policy.max_items);
+            encoded_bytes = selected.iter().map(|(_, _, bytes)| *bytes).sum();
         }
 
         let has_earlier_items = raw_rows.len() > selected.len();
         selected.reverse();
 
-        let earliest_loaded_item_id = selected.first().map(|(id, _)| TurnItemId::new(id.clone()));
-        let items = selected.into_iter().map(|(_, item)| item).collect();
+        let earliest_loaded_item_id = selected.first().map(|(id, _, _)| TurnItemId::new(id.clone()));
+        let items = selected.into_iter().map(|(_, item, _)| item).collect();
 
         Ok(ThreadItemsPage {
             items,

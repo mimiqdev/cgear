@@ -269,7 +269,14 @@ async fn phase3_ergonomics_http_routes() {
     )
     .await;
     assert_eq!(status, 200, "{cs_hits}");
-    assert_eq!(cs_hits.as_array().unwrap().len(), 1);
+    assert_eq!(cs_hits["truncated"], false);
+    assert_eq!(cs_hits["matches"].as_array().unwrap().len(), 1);
+    assert!(
+        !cs_hits["matches"][0]["matchRanges"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // GET /api/threads/{id}/files/search with regex=true and invalid regex
     let (status, regex_hits) = http_request(
@@ -281,7 +288,8 @@ async fn phase3_ergonomics_http_routes() {
     )
     .await;
     assert_eq!(status, 200, "{regex_hits}");
-    assert_eq!(regex_hits.as_array().unwrap().len(), 1);
+    assert_eq!(regex_hits["truncated"], false);
+    assert_eq!(regex_hits["matches"].as_array().unwrap().len(), 1);
 
     let (status, regex_err) = http_request(
         addr,

@@ -3,13 +3,14 @@
 
 pub use cgear_contracts::{
     CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiCheckStatus, CiLogsResponse,
-    CiLogsResult, CiRerunResponse, CiRerunResult, FileContent, FileEntry, FileEntryMatch,
-    FileEntrySearchResult, FileSearchMatch, FileWriteRequest, FileWriteResult, ForgeKind,
-    FsBrowseEntry, FsBrowseResult, GitActionErrorKind, GitBranchInfo, GitBranchesSnapshot,
-    GitChangeEntry, GitChangeStatus, GitCommitRequest, GitCommitResult, GitCommitSummary,
-    GitCommitsSnapshot, GitDiffScope, GitFilePatch, GitOperationResult, GitRefKind,
-    GitStackedAction, GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult,
-    GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary,
+    CiLogsResult, CiRerunResponse, CiRerunResult, FileContent, FileContentSearchResult, FileEntry,
+    FileEntryMatch, FileEntrySearchResult, FileSearchMatch, FileSearchMatchRange,
+    FileWriteRequest, FileWriteResult, ForgeKind, FsBrowseEntry, FsBrowseResult,
+    GitActionErrorKind, GitBranchInfo, GitBranchesSnapshot, GitChangeEntry, GitChangeStatus,
+    GitCommitRequest, GitCommitResult, GitCommitSummary, GitCommitsSnapshot, GitDiffScope,
+    GitFilePatch, GitOperationResult, GitRefKind, GitStackedAction, GitStackedActionRequest,
+    GitStackedActionResult, GitStackedStepResult, GitStatusSnapshot, HandoffUntrackedFile,
+    HandoffWorkspaceBundle, HandoffWorkspaceSummary, IgnoredFileEntry, IgnoredFilesResult,
     ProjectScript, ProjectScriptsSnapshot, PullRequestCheck, PullRequestCreateRequest,
     PullRequestInfo, PullRequestReviewState, PullRequestState, TerminalCreateRequest, TerminalId,
     TerminalSessionInfo, ThreadPullRequestSnapshot, ThreadTurnDiff, ThreadTurnRepositoryDiff,
@@ -31,9 +32,9 @@ pub use checkpoint::{
     discover_nested_git_repositories, rollback_to_checkpoint,
 };
 pub use filesystem::{
-    browse_directory, discover_project_scripts, list_entries, read_file, resolve_safe_path,
-    search_file_entries, search_files, search_files_advanced, search_files_with_options,
-    write_file,
+    browse_directory, discover_project_scripts, list_entries, list_ignored_files, read_file,
+    resolve_safe_path, search_file_entries, search_files, search_files_advanced,
+    search_files_content, search_files_with_options, write_file,
 };
 pub use forge::{
     DEFAULT_MAX_CI_LOG_BYTES, ForgeRemote, create_pull_request, current_branch,

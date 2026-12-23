@@ -759,7 +759,7 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     if (url.includes("/checkpoints") && url.endsWith("/rollback")) return json({ ok: true });
     if (url.endsWith("/checkpoints")) return json(checkpoints);
     if (url.includes("/files/read")) return json(fileContent);
-    if (url.includes("/files/search")) return json([searchMatch]);
+    if (url.includes("/files/search")) return json({ matches: [searchMatch], truncated: false });
     if (url.endsWith("/files/write")) return json(writeResult);
     if (url.includes("/files?")) return json([fileEntry]);
     if (url.endsWith("/terminals") && method === "GET") return json([terminalInfo]);
@@ -869,8 +869,9 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
       expectedSha256: "abc123",
     });
 
-    const matches = await registry.searchFiles("env-1", "t1", "needle &");
-    expect(matches[0]?.line).toBe(1);
+    const searchResult = await registry.searchFiles("env-1", "t1", "needle &");
+    expect(searchResult.matches[0]?.line).toBe(1);
+    expect(searchResult.truncated).toBe(false);
     expect(lastRequest()?.url).toBe(
       "http://127.0.0.1:8080/api/threads/t1/files/search?q=needle%20%26",
     );
@@ -2517,7 +2518,12 @@ test("phase 3 ergonomics HTTP routes and navigation history", async () => {
       });
     }
     if (url.includes("/api/threads/t1/files/search")) {
-      return json([{ path: "src/main.rs", line: 1, preview: "fn main()" }]);
+      return json({
+        matches: [
+          { path: "src/main.rs", line: 1, preview: "fn main()", matchRanges: [{ start: 3, end: 7 }] },
+        ],
+        truncated: false,
+      });
     }
     if (url.endsWith("/api/threads/t1/scripts")) {
       return json({
@@ -2546,7 +2552,9 @@ test("phase 3 ergonomics HTTP routes and navigation history", async () => {
       caseSensitive: true,
       wholeWord: true,
     });
-    expect(fileHits.length).toBe(1);
+    expect(fileHits.matches.length).toBe(1);
+    expect(fileHits.truncated).toBe(false);
+    expect(fileHits.matches[0]?.matchRanges).toEqual([{ start: 3, end: 7 }]);
     expect(requests[3]?.url).toBe(
       "http://127.0.0.1:8080/api/threads/t1/files/search?q=main&caseSensitive=true&wholeWord=true",
     );
@@ -2846,7 +2854,12 @@ test("Slice 4: createProjectFromThread, regex file search param, and draftRevisi
       return json({ project });
     }
     if (url.includes("/api/threads/t1/files/search")) {
-      return json([{ path: "src/app.ts", line: 12, preview: "fn main() {}" }]);
+      return json({
+        matches: [
+          { path: "src/app.ts", line: 12, preview: "fn main() {}", matchRanges: [{ start: 0, end: 7 }] },
+        ],
+        truncated: false,
+      });
     }
     if (url.endsWith("/api/ws-ticket")) {
       return new Response(
@@ -2877,7 +2890,8 @@ test("Slice 4: createProjectFromThread, regex file search param, and draftRevisi
       undefined,
       { caseSensitive: true, wholeWord: false, regex: true },
     );
-    expect(regexHits.length).toBe(1);
+    expect(regexHits.matches.length).toBe(1);
+    expect(regexHits.truncated).toBe(false);
     expect(requests[1]?.url).toBe(
       "http://127.0.0.1:8080/api/threads/t1/files/search?q=fn%5Cs%2Bmain&caseSensitive=true&wholeWord=false&regex=true",
     );

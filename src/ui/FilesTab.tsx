@@ -363,15 +363,15 @@ export function FilesTab(props: FilesTabProps) {
         entryResultsTruncated.set(result.truncated);
         activeSearchLabel.set(query);
       } else {
-        const results = await props.registry.searchFiles(env, tid, query, undefined, {
+        const result = await props.registry.searchFiles(env, tid, query, undefined, {
           caseSensitive: searchCaseSensitive(),
           wholeWord: searchWholeWord(),
           regex: searchRegex(),
         });
         if (mine !== searchGeneration) return;
         entryResults.set(null);
-        entryResultsTruncated.set(false);
-        searchResults.set(results);
+        entryResultsTruncated.set(result.truncated);
+        searchResults.set(result.matches);
         activeSearchLabel.set(query);
       }
     } catch (searchFailure) {

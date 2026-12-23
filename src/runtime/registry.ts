@@ -17,9 +17,9 @@ import type {
   EnsureScratchProjectResponse,
   EnvironmentId,
   FileContent,
+  FileContentSearchResult,
   FileEntry,
   FileEntrySearchResult,
-  FileSearchMatch,
   FileWriteRequest,
   FileWriteResult,
   FsBrowseResult,
@@ -33,6 +33,7 @@ import type {
   GitStackedActionResult,
   GitStatusSnapshot,
   HandoffId,
+  IgnoredFilesResult,
   McpServerConfig,
   ModelSelection,
   OrchestrationCommand,
@@ -88,6 +89,7 @@ import {
   fetchCheckpoints as fetchCheckpointsHttp,
   fetchCheckpointTurnDiff as fetchCheckpointTurnDiffHttp,
   fetchFiles as fetchFilesHttp,
+  fetchIgnoredFiles as fetchIgnoredFilesHttp,
   fetchMcpServers as fetchMcpServersHttp,
   fetchModels,
   fetchPeerLinks as fetchPeerLinksHttp,
@@ -1273,7 +1275,7 @@ export class ClientRegistry {
     query: string,
     signal?: AbortSignal,
     options?: FileSearchOptions,
-  ): Promise<FileSearchMatch[]> {
+  ): Promise<FileContentSearchResult> {
     const connection = this.requireConnection(environmentId);
     return searchRemoteFilesHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
@@ -1282,6 +1284,24 @@ export class ClientRegistry {
       query,
       signal,
       options,
+    );
+  }
+
+  async listIgnoredFiles(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    query?: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<IgnoredFilesResult> {
+    const connection = this.requireConnection(environmentId);
+    return fetchIgnoredFilesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      query,
+      limit,
+      signal,
     );
   }
 

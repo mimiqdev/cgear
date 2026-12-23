@@ -349,7 +349,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         .await?
         .json()?;
     assert!(
-        search_resp
+        search_resp["matches"]
             .as_array()
             .unwrap()
             .iter()

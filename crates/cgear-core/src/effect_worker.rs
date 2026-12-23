@@ -1421,7 +1421,15 @@ async fn execute_effect(
                     .checkpoint_engine()
                     .or_else(|| orchestrator.checkpoint_engine())
             {
-                let _ = engine.capture_baseline(root_path, thread_id).await;
+                let has_existing_checkpoints = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    ProjectionStore::list_checkpoints(db.connection(), thread_id)
+                        .map(|cps| !cps.is_empty())
+                        .unwrap_or(false)
+                };
+                if !has_existing_checkpoints {
+                    let _ = engine.capture_baseline(root_path, thread_id).await;
+                }
             }
 
             let open_input = ProviderOpenSessionInput {
