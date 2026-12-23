@@ -137,17 +137,29 @@ function readWindowInnerWidth(): number | null {
 }
 
 const INSPECTOR_NARROW_BREAKPOINT = 1000;
+const SIDEBAR_NARROW_BREAKPOINT = 768;
 
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
   const sidebarWidth = signal(readInitialSidebarWidth());
-  const sidebarOpen = signal(true);
+  const desktopSidebarOpen = signal(true);
+  const mobileSidebarOpen = signal(false);
+  const compact = computed(() => windowSize().width < SIDEBAR_NARROW_BREAKPOINT);
+  const sidebarOpen = computed(() => compact() ? mobileSidebarOpen() : desktopSidebarOpen());
+  const setSidebarOpen = (open: boolean) => {
+    if (compact()) mobileSidebarOpen.set(open);
+    else desktopSidebarOpen.set(open);
+  };
   const resetSidebarWidth = () => {
     clearSidebarWidth();
     sidebarWidth.set(SIDEBAR_DEFAULT_WIDTH);
   };
   const inspectorWidth = signal(readInitialRightPanelWidth());
-  const inspectorOpen = signal(windowSize().width >= INSPECTOR_NARROW_BREAKPOINT);
+  const inspectorFits = () => windowSize().width >= Math.max(
+    INSPECTOR_NARROW_BREAKPOINT,
+    (sidebarOpen() ? sidebarWidth() : 0) + inspectorWidth() + SIBLING_COLUMN_MIN_WIDTH,
+  );
+  const inspectorOpen = signal(inspectorFits());
   const inspectorMaximized = signal(false);
   const viewportWidth = signal<number | null>(readWindowInnerWidth());
   const browserWindow = (
@@ -242,9 +254,15 @@ export function Workspace(props: WorkspaceProps) {
     inspectorOpen.set(true);
   };
 
-  let lastNarrow = windowSize().width < INSPECTOR_NARROW_BREAKPOINT;
   effect(() => {
-    const narrow = windowSize().width < INSPECTOR_NARROW_BREAKPOINT;
+    registry.activeThreadId();
+    compact();
+    mobileSidebarOpen.set(false);
+  });
+
+  let lastNarrow = !inspectorFits();
+  effect(() => {
+    const narrow = !inspectorFits();
     if (narrow && !lastNarrow) inspectorOpen.set(false);
     lastNarrow = narrow;
   });
@@ -292,7 +310,7 @@ export function Workspace(props: WorkspaceProps) {
       }
       if (mod && key === "b") {
         event.preventDefault?.();
-        sidebarOpen.update((open) => !open);
+        setSidebarOpen(!sidebarOpen());
         return;
       }
       if (
@@ -394,7 +412,7 @@ export function Workspace(props: WorkspaceProps) {
             onOpenSettings={openGeneralSettings}
             onOpenProjectSettings={openProjectSettings}
             openAddProjectSignal={openAddProjectCounter}
-            onCollapseSidebar={() => sidebarOpen.set(false)}
+            onCollapseSidebar={() => setSidebarOpen(false)}
             onResetSidebarWidth={resetSidebarWidth}
           />
         </ResizablePanel>
@@ -410,7 +428,7 @@ export function Workspace(props: WorkspaceProps) {
                   icon="panelLeft"
                   size="sm"
                   accessibilityLabel="Show sidebar"
-                  onPress={() => sidebarOpen.set(true)}
+                  onPress={() => setSidebarOpen(true)}
                   testID="workspace-show-sidebar"
                 />
               </View>

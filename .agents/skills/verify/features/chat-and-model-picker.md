@@ -12,7 +12,7 @@
 
 ## Driving it with scripts/drive.mjs
 - `scripts/drive.mjs` exercises `threadCreate`, `threadUpdate` (rename + pin), and `runSendMessage` with a `/goal` prompt via `POST /api/rpc/dispatch`.
-- `scripts/drive.mjs --composer` checks the packaged browser composer, first stash, single-entry restore and Send hit testing on resize. See [browser setup](../SKILL.md#composer-browser-check).
+- `scripts/drive.mjs --composer` checks the packaged browser composer, first stash, single and multiple draft restore, mention keyboard navigation and Send hit testing on resize. See [browser setup](../SKILL.md#composer-browser-check).
 - `nsh test` verifies NSH UI pairing, model/effort helpers, and runtime stream reducers.
 - `node scripts/check-repo.mjs` guards against `<Dialog>` + `<Scroll class="flex-1">` 0px collapse regressions.
 

@@ -92,6 +92,9 @@ fs.mkdirSync(projectDir, { recursive: true });
 execFileSync("git", ["init", "-b", "main"], { cwd: projectDir, stdio: "ignore" });
 execFileSync("git", ["config", "user.name", "Verify Bot"], { cwd: projectDir, stdio: "ignore" });
 execFileSync("git", ["config", "user.email", "verify@local"], { cwd: projectDir, stdio: "ignore" });
+if (process.argv.includes("--composer")) {
+  for (let i = 0; i < 8; i++) fs.writeFileSync(path.join(projectDir, `probe${i}.txt`), "");
+}
 fs.writeFileSync(path.join(projectDir, "README.md"), "# Sample Verify Repo\n");
 execFileSync("git", ["add", "README.md"], { cwd: projectDir, stdio: "ignore" });
 execFileSync("git", ["commit", "-m", "init"], { cwd: projectDir, stdio: "ignore" });

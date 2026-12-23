@@ -55,6 +55,43 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record }) {
       await input.fill(draft);
     }
 
+    if (stashed) {
+      const first = await shortcutChangesDraftTo("");
+      await input.fill("second draft");
+      const second = await shortcutChangesDraftTo("");
+      await input.press("ControlOrMeta+s");
+      await page.getByLabel("Restore stashed draft: second draft", { exact: true }).click();
+      await page.getByLabel("Restore stashed draft: " + draft, { exact: true }).click();
+      await page.waitForFunction(expected => document.querySelector("textarea")?.value === expected,
+        "second draft\n\n" + draft);
+      record("composer-restore-multiple", first && second, "selected drafts append without overwriting");
+      await input.fill(draft);
+    }
+
+    let dispatches = 0;
+    await page.route("**/api/rpc/dispatch", route => {
+      dispatches++;
+      return route.abort();
+    });
+    const dismiss = page.getByLabel("Dismiss mention suggestions");
+    for (const [key, accept, expected] of [
+      ["ArrowUp", "Tab", "@probe7.txt "],
+      ["ArrowDown", "Enter", "@probe1.txt "],
+      ["ArrowDown", "Escape", "@probe"],
+    ]) {
+      await input.fill("@probe");
+      await page.getByTestId("composer-mention-list").getByRole("button", { name: "probe7.txt" }).waitFor();
+      await input.press(key);
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: path.join(evidenceDir, "mention-" + accept + ".png") });
+      await input.press(accept);
+      await page.waitForTimeout(200);
+      const value = await input.inputValue();
+      record("mention-" + accept, value === expected && !(await dismiss.isVisible())
+        && await input.evaluate(el => document.activeElement === el) && dispatches === 0,
+        JSON.stringify({ value, dispatches }));
+      await input.fill(draft);
+    }
     // Do not click or scroll controls into view. A bounding box alone misses occlusion.
     for (const [index, width] of [1440, 1024, 768, 390, 1024, 1440].entries()) {
       await page.setViewportSize({ width, height: 820 });

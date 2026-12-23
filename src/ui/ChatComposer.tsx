@@ -1,4 +1,4 @@
-import type { InputRef } from "nsh";
+import type { InputRef, ScrollRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
@@ -379,6 +379,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const busyQueuedRunId = signal<string | null>(null);
 
   // @ file mention autocomplete state
+  let mentionScroll: ScrollRef | undefined;
+  const mentionIndex = signal(0);
   const mentionSuggestions = signal<MentionSuggestion[]>([]);
   const mentionLoading = signal(false);
   const dismissedMentionDraft = signal<string | null>(null);
@@ -485,6 +487,9 @@ export function ChatComposer(props: ChatComposerProps) {
       return;
     }
 
+    mentionIndex.set(0);
+    mentionScroll?.scrollTo({ y: 0 });
+    mentionSuggestions.set([]);
     const mine = ++mentionGeneration;
     const rawQuery = mention.query;
     const lowerQuery = rawQuery.toLowerCase();
@@ -698,6 +703,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const handleDraftInput = (value: string) => {
+    dismissedMentionDraft.set(null);
     if (historyIndex() !== -1) {
       historyIndex.set(-1);
       historyDraft.set("");
@@ -808,7 +814,8 @@ export function ChatComposer(props: ChatComposerProps) {
     persistStashedDrafts(next);
     if (next.length === 0) stashPanelOpen.set(false);
     resetHistoryNavigation();
-    changeDraft(text);
+    const current = draft().trimEnd();
+    changeDraft(current ? `${current}\n\n${text}` : text);
   };
 
   const deleteStashedDraft = (index: number) => {
@@ -819,6 +826,16 @@ export function ChatComposer(props: ChatComposerProps) {
     persistStashedDrafts(next);
     if (next.length === 0) stashPanelOpen.set(false);
   };
+
+  effect(() => {
+    if (!composerFocusWithin()) return;
+    cleanup(keymap.bind("mod+s", () => {
+      if (busyAction() !== null) return;
+      if (draft().trim()) stashDraft();
+      else if (stashedDrafts().length === 1) restoreStashedDraft(0);
+      else stashPanelOpen.update((open) => !open);
+    }, { when: "always", repeat: false }));
+  });
 
   const historyUpArmed = computed(() => {
     if (!composerFocusWithin() || mentionMenuOpen()) return false;
@@ -864,6 +881,31 @@ export function ChatComposer(props: ChatComposerProps) {
       mentionSuggestions.set([]);
     }
   };
+
+  const acceptMention = () => {
+    const item = mentionSuggestions()[mentionIndex()];
+    if (item) applyMention(item);
+  };
+
+  const moveMention = (delta: number) => {
+    const count = mentionSuggestions().length;
+    if (!count) return;
+    const next = (mentionIndex() + delta + count) % count;
+    mentionIndex.set(next);
+    // Rows are 28px with a 2px gap. Keep the selected row within the 176px menu.
+    mentionScroll?.scrollTo({ y: Math.max(0, next * 30 + 28 - 176) });
+  };
+
+  effect(() => {
+    if (!composerFocusWithin() || !mentionMenuOpen()) return;
+    cleanup(keymap.bind({
+      up: () => moveMention(-1),
+      down: () => moveMention(1),
+      tab: acceptMention,
+      enter: acceptMention,
+      escape: () => dismissedMentionDraft.set(draft()),
+    }, { when: "always", overFocused: true }));
+  });
 
   const addFileAttachment = () => {
     const path = attachFilePath().trim();
@@ -1434,6 +1476,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const submitFromKeyboard = () => {
+    if (mentionMenuOpen()) return acceptMention();
     if (!canSend()) return;
     if (running()) {
       const mode = effectiveRunningMode();
@@ -1476,13 +1519,14 @@ export function ChatComposer(props: ChatComposerProps) {
                 onPress={() => dismissedMentionDraft.set(draft())}
               />
             </View>
-            <Scroll style={{ maxHeight: 176 }} contentClass="gap-0.5">
+            <Scroll ref={mentionScroll} style={{ maxHeight: 176 }} contentClass="gap-0.5">
               <Each of={mentionSuggestions()} key={(item) => `${item.source}:${item.path}`}>
-                {(item) => (
+                {(item, index) => (
                   <View
                     role="button"
+                    accessibilityLabel={item().path}
                     onPress={() => applyMention(item())}
-                    class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-accent/70 active:opacity-80"
+                    class={`h-7 flex-row items-center gap-2 rounded-lg px-2 hover:bg-accent/70 active:opacity-80 ${mentionIndex() === index() ? "bg-accent" : ""}`}
                   >
                     <UiIcon
                       name={item().source === "dir" ? "folder" : "fileCode"}
@@ -1982,6 +2026,8 @@ export function ChatComposer(props: ChatComposerProps) {
 
           <Input
             ref={composerInput}
+            onFocus={() => composerFocusWithin.set(true)}
+            onBlur={() => composerFocusWithin.set(false)}
             value={draft()}
             onChange={({ value }) => handleDraftInput(value)}
             onSubmit={() => submitFromKeyboard()}

@@ -61,3 +61,9 @@
 ## 2026-12-23 双向缩放复测
 
 执行 `node .agents/skills/verify/scripts/drive.mjs --composer`，依赖见[验证说明](../../../.agents/skills/verify/SKILL.md#composer-browser-check)。全新 Chromium 会话通过真实页面配对，检查控件中心点命中与草稿保持，未点击发送。初始 1440 → 1024 时发送按钮被遮挡，768 时恢复，390 时超出视口。由 390 → 1024 放大后输入框宽 681px，发送按钮左边界 961px，命中通过。相同宽度的不同结果与检查器收起后未自动展开一致。六次缩放均保留输入文字。首次 Ctrl+S 未清空草稿，故单条恢复未执行。浏览器脚本按预期报告三项失败，独立运行默认 API 检查 12 项通过。证据分别在本机 `.agents/skills/verify/.evidence/` 下的 `2026-12-23T09-34-19-077Z` 和 `2026-12-23T09-34-11-681Z`。
+
+## 2026-12-23 输入区收尾复测
+
+对照 `739704f1` 的 `ChatComposer.tsx`、`useComposerStash.ts` 与 `Sidebar.tsx`。NSH 0.10.1 使用编辑区焦点下的 keymap 绑定。A09 收窄窗口时按可用空间收起检查器，小屏侧栏与桌面开关分离。A30 恢复时在已有文字后附加暂存内容。A28 文件补全支持方向键循环、Tab/Enter 选择与 Escape 关闭。
+
+`nsh check` 和 38 项 NSH 测试通过。重新打包后运行 `node .agents/skills/verify/scripts/drive.mjs --composer`，隔离 Chromium 14 项通过（本机证据 `2026-12-23T10-19-58-211Z`）。覆盖首次暂存、单条恢复、逆序恢复两条文本、8 文件候选列表、键盘选择与关闭时零消息分派，以及 6 次窗口尺寸检查。未覆盖 Linux 原生窗口、中文输入法、混合附件暂存和审批按钮。
