@@ -20,6 +20,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const prFrames = [];
     const progressFrames = [];
     const terminalArrows = [];
+    const terminalSizes = [];
     const creations = [];
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -37,6 +38,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
             outputSubscriptions.push(frame);
           }
+          if (frame.type === "terminalResize") terminalSizes.push(frame);
           if (frame.type === "terminalInput" && ["\x1b[1;5D", "\x1b[D"].includes(frame.data)) {
             terminalArrows.push(frame);
           }
@@ -540,6 +542,20 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await address.press("Enter");
         await nextPreview;
         await pageFixture.waitFor();
+        const setDimension = async (axis, value) => {
+          const field = client.locator(`input[data-testid="preview-viewport-${axis}"], [data-testid="preview-viewport-${axis}"] input`);
+          await field.fill(String(value));
+          await field.press("Enter");
+        };
+        await setDimension("width", 320);
+        await setDimension("height", 480);
+        const readViewport = () => pageFixture.evaluate(el => [el.ownerDocument.defaultView.innerWidth, el.ownerDocument.defaultView.innerHeight]);
+        const portrait = await readViewport();
+        await client.getByTestId("preview-viewport-rotate").click();
+        const landscape = await readViewport();
+        await client.getByTestId("preview-viewport-fit").click();
+        record("preview-viewport", portrait.join() === "320,480" && landscape.join() === "480,320",
+          JSON.stringify({portrait, landscape}));
         await client.getByTestId("preview-close").click();
         await client.getByTestId("preview-page").waitFor({ state: "detached" });
         record("preview-direct", previewRequests.length === 2 && previewRequests[1].url() === previewOrigin + "/second" &&
@@ -552,6 +568,21 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await surfaces.first().waitFor();
         const mobileKeys = client.getByTestId("terminal-mobile-keys");
         const activeId = (await surfaces.first().getAttribute("data-testid")).slice("terminal-surface-".length);
+        const measureTerminal = async (action, previous = []) => {
+          const before = action ? terminalSizes.length : 0;
+          if (action) await client.getByTestId("terminal-font-" + action).click();
+          for (let n = 0; n < 75; n++) {
+            const frame = terminalSizes.slice(before).findLast(item => item.terminalId === activeId);
+            if (frame && frame.cols !== previous[0]) return [frame.cols, frame.rows];
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          return [];
+        };
+        const initialSize = await measureTerminal();
+        const largerFont = await measureTerminal("increase", initialSize);
+        const restoredSize = await measureTerminal("reset", largerFont);
+        record("terminal-font", largerFont[0] < initialSize[0] && restoredSize.join() === initialSize.join(),
+          JSON.stringify({initialSize, largerFont, restoredSize}));
         const desktop = client.viewportSize();
         await client.setViewportSize({width: 390, height: 844});
         await client.getByTestId("inspector-tab-terminal").waitFor({state: "hidden"});

@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-24 [A72 终端字号](a72-font.md) 与 [B50 预览视口](b50-viewport.md) 已在隔离 Chromium 验证。字号偏好仅保存在本机，预览旋转只改变页面布局尺寸。移动设备 UA、DPR 和物理触屏待测。
+
 2026-12-24 [A70 可选读取](a70-batch1.md) 已接入计划保存。GET files/read 仅在 allowMissing=true 时将文件缺失返回为 exists=false。普通读取、越界路径和失效链接继续报错。
 
 2026-12-24 [A70/A71 文件保存](a71-save.md) 使用 ifRevisions 指定可替换版本。同内容重试保留文件，外部删除保留草稿，明确重建时用 createOnly 保护同名文件。发布时服务端和 Web 客户端需同步更新。

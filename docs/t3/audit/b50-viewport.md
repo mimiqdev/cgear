@@ -74,3 +74,7 @@
 3. **设备工具栏入口映射**：上游在 fill 模式隐藏设备工具栏，通过 `PreviewMoreMenu` 的 Show device toolbar 打开；本批把 `Responsive` 直接映射为 fill 并在页面打开时始终显示工具栏，额外提供 `Custom size` 项作为 freeform 入口。未实现更多菜单中的缩放、查找、截图、录制、清理缓存/资料或独立预览窗口。
 4. **焦点边界**：共享 `keybindings.ts` 不在本批范围，因此 `mod+l` 是面板聚焦时的本地绑定，不会出现在设置页快捷键列表；`mod+r`、`mod+f`、缩放快捷键与命令面板动作未接入。导航后的 WebView 聚焦与真实浏览器/原生宿主里的 `document.activeElement` 落点无法由 NSH 无头测试验证；关闭右栏标签或切换线程后的面板级回焦继续依赖现有 Workspace/RightPanel 路径。
 5. **验证边界**：只运行类型检查、定向无头测试、结构检查与空白检查；未运行完整 `nsh test`、Web 打包、Chromium `--approval`、真实服务或原生设备验证。真实 iframe 中 CSS 缩放后的指针命中、滚轮/触摸输入、嵌套滚动条与截屏外观仍需在主线集成阶段用隔离服务/Chromium 复验。
+
+### 2026-12-24 主线集成验证
+
+NSH 0.11.0 全量 602 项通过，Web 打包和隔离 Chromium drive.mjs --approval 127 项通过。直接读取 iframe 内的 innerWidth 与 innerHeight，确认自定义 320×480 旋转至 480×320，Fit 后仍只有两次用户发起的地址导航。
