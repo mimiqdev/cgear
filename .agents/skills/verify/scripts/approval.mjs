@@ -141,12 +141,23 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       record("branch-focus", true, "accented branch found and Escape restored trigger focus");
       if (initiallyOpen) await toggle.click();
     }
+    const nested = path.join(projectDir, "nested-check");
+    fs.mkdirSync(nested);
+    const nestedGit = (...args) => execFileSync("git", args, { cwd: nested, stdio: "ignore" });
+    nestedGit("init", "-b", "main");
+    nestedGit("config", "user.name", "Verify Bot");
+    nestedGit("config", "user.email", "verify@local");
+    fs.writeFileSync(path.join(nested, "README.md"), "Nested sample\n");
+    nestedGit("add", "README.md");
+    nestedGit("commit", "-m", "Nested baseline");
     await request("rpc/dispatch", {
       ...command, type: "runSendMessage", commandId: crypto.randomUUID(), runId: crypto.randomUUID(),
       text: "verify shared approval", queueIfRunning: false,
     });
     const controls = pages.map(page => page.getByTestId(/^approve-/));
     await Promise.all(controls.map(control => control.waitFor()));
+    fs.appendFileSync(path.join(projectDir, "README.md"), "Root change A64\n");
+    fs.appendFileSync(path.join(nested, "README.md"), "Nested change A64\n");
     record("approval-two-sessions", sessions[0].sessionId !== sessions[1].sessionId, "both controls visible");
     await pages[0].screenshot({ path: path.join(evidenceDir, "approval-pending.png") });
     // Trigger together without Playwright retrying a click on a card already removed by its peer.
@@ -165,6 +176,30 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
     record("approval-convergence", final.thread.status === "idle" && final.pendingRequests.length === 0,
       "both cards dismissed, thread=" + final.thread.status);
     const page = pages[0];
+    {
+      const tab = page.getByTestId("inspector-tab-changes");
+      const toggle = page.getByTestId("toggle-inspector");
+      const wasOpen = await tab.isVisible();
+      if (wasOpen) await toggle.click();
+      await toggle.click();
+      await tab.click();
+      await page.getByTestId("vcs-scope-select").click();
+      await page.getByText("Checkpoint", {exact:true}).filter({ visible: true }).first().click();
+      const picker = page.getByTestId("vcs-checkpoint-repository-select");
+      await picker.waitFor();
+      const rootRow = page.getByText("+Root change A64", {exact:true});
+      const nestedRow = page.getByText("+Nested change A64", {exact:true});
+      await rootRow.waitFor();
+      await nestedRow.waitFor();
+      record("checkpoint-all", await rootRow.count() === 1 && await nestedRow.count() === 1,
+        "same README path in root and nested repositories appears once per change");
+      await picker.click();
+      await page.getByText("nested-check", {exact:true}).filter({ visible: true }).first().click();
+      await rootRow.waitFor({state:"detached"});
+      record("checkpoint-filter", await nestedRow.isVisible(), "only the selected nested patch remains");
+      await toggle.click();
+      if (wasOpen) await toggle.click();
+    }
     const rail = page.getByTestId("timeline-minimap-rail");
     record("timeline-single", await rail.count() === 0, "single turn has no rail");
     for (let i = 2; i <= 18; i++) {

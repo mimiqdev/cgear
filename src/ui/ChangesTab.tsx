@@ -31,6 +31,15 @@ import {
   type ChangesRefreshMode,
 } from "./changesRefresh";
 import {
+  ALL_REPOSITORIES_KEY,
+  checkpointRepositoryDiffView,
+  checkpointRepositoryItems,
+  checkpointRepositoryTriggerLabel,
+  checkpointRepositoryTruncationMessage,
+  checkpointRootFolderName,
+  reconcileCheckpointRepositoryKey,
+} from "./checkpointDiffRepositories";
+import {
   checkpointStatusMeta,
   classifyDiffLines,
   describeError,
@@ -802,6 +811,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const selectedCheckpointRef = signal<string | null>(null);
   const checkpointCompareRef = signal<string>(WORKING_TREE_COMPARE_VALUE);
   const checkpointTurnDiff = signal<ThreadTurnDiff | null>(null);
+  const checkpointRepositoryKey = signal<string | null>(null);
 
   const selectedKey = signal<string | null>(null);
   const diff = signal<GitFilePatch | VcsDiffSnapshot | null>(null);
@@ -823,6 +833,7 @@ export function ChangesTab(props: ChangesTabProps) {
 
   let generation = 0;
   let diffGeneration = 0;
+  let activeDiffController: AbortController | null = null;
   let commitsGeneration = 0;
   let reviewGeneration = 0;
   let rollbackGeneration = 0;
@@ -854,10 +865,53 @@ export function ChangesTab(props: ChangesTabProps) {
         : rows(),
   );
   const showingFileList = computed(() => isFileListScope(diffScope()));
+  const checkpointRepositoryView = computed(() =>
+    checkpointRepositoryDiffView(
+      checkpointTurnDiff(),
+      checkpointRepositoryKey(),
+      checkpointRootFolderName(status()?.rootPath ?? null),
+    ),
+  );
+  const checkpointRepositoryOptions = computed(() =>
+    checkpointRepositoryItems(checkpointRepositoryView()),
+  );
+  const checkpointRepositoryLabel = computed(() =>
+    checkpointRepositoryTriggerLabel(checkpointRepositoryView()),
+  );
+  const displayDiff = computed<GitFilePatch | VcsDiffSnapshot | null>(() => {
+    const base = diff();
+    if (base === null) return null;
+    if (diffScope() === "checkpoint" && checkpointMode() !== "refs") {
+      const turnDiff = checkpointTurnDiff();
+      if (turnDiff === null) return base;
+      const view = checkpointRepositoryView();
+      return {
+        scope: "checkpoint",
+        staged: false,
+        ignoreWhitespace: ignoreWhitespace(),
+        patch: view.patch,
+        truncated: view.truncated,
+        binary: false,
+      };
+    }
+    return base;
+  });
   const diffLines = computed(() => {
-    const patch = diff();
+    const patch = displayDiff();
     if (patch === null) return [];
     return classifyDiffLines(patch.patch);
+  });
+  const showDiffStats = computed(() => {
+    const current = displayDiff();
+    if (current === null || current.binary) return false;
+    if (
+      diffScope() === "checkpoint" &&
+      checkpointMode() !== "refs" &&
+      checkpointRepositoryView().isEmpty
+    ) {
+      return false;
+    }
+    return true;
   });
   const diffStats = computed(() => {
     let additions = 0;
@@ -886,7 +940,7 @@ export function ChangesTab(props: ChangesTabProps) {
       : null;
   });
   const reviewDiffLines = computed(() => {
-    const patch = diff();
+    const patch = displayDiff();
     if (patch === null) return [];
     const scope = diffScope();
     const path = patch.path ?? "";
@@ -1020,9 +1074,19 @@ export function ChangesTab(props: ChangesTabProps) {
     return diffScopeLabel(scope);
   });
 
+  const abortActiveDiffRequest = () => {
+    if (activeDiffController !== null) {
+      activeDiffController.abort();
+      activeDiffController = null;
+    }
+  };
+
   const clearSelectedDiff = () => {
+    abortActiveDiffRequest();
     selectedKey.set(null);
     diff.set(null);
+    checkpointTurnDiff.set(null);
+    checkpointRepositoryKey.set(null);
     diffError.set(null);
     commentTarget.set(null);
     commentDraft.set("");
@@ -1042,7 +1106,10 @@ export function ChangesTab(props: ChangesTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
+    abortActiveDiffRequest();
     const mine = ++diffGeneration;
+    const controller = new AbortController();
+    activeDiffController = controller;
     diff.set(null);
     diffError.set(null);
     commentTarget.set(null);
@@ -1054,7 +1121,7 @@ export function ChangesTab(props: ChangesTabProps) {
         tid,
         options?.path ?? "",
         options?.staged ?? false,
-        undefined,
+        controller.signal,
         {
           scope,
           ...(options?.targetRef !== undefined ? { targetRef: options.targetRef } : {}),
@@ -1062,12 +1129,29 @@ export function ChangesTab(props: ChangesTabProps) {
           ignoreWhitespace: ignoreWhitespace(),
         },
       );
-      if (mine !== diffGeneration) return;
+      if (
+        mine !== diffGeneration ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
       diff.set(patch);
     } catch (fetchError) {
-      if (mine !== diffGeneration) return;
+      if (
+        mine !== diffGeneration ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
       diffError.set(sanitizeGitMessage(describeError(fetchError)));
     } finally {
+      if (activeDiffController === controller) activeDiffController = null;
       if (mine === diffGeneration) diffLoading.set(false);
     }
   };
@@ -1079,9 +1163,11 @@ export function ChangesTab(props: ChangesTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
+    abortActiveDiffRequest();
     const mine = ++diffGeneration;
+    const controller = new AbortController();
+    activeDiffController = controller;
     diff.set(null);
-    checkpointTurnDiff.set(null);
     diffError.set(null);
     commentTarget.set(null);
     commentDraft.set("");
@@ -1097,9 +1183,25 @@ export function ChangesTab(props: ChangesTabProps) {
               toTurnCount: range?.toTurnCount ?? checkpointToTurn(),
               ignoreWhitespace: ignoreWhitespace(),
             },
+        controller.signal,
       );
-      if (mine !== diffGeneration) return;
+      if (
+        mine !== diffGeneration ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
       checkpointTurnDiff.set(turnDiff);
+      checkpointRepositoryKey.set(
+        reconcileCheckpointRepositoryKey(
+          turnDiff,
+          checkpointRepositoryKey(),
+          checkpointRootFolderName(status()?.rootPath ?? null),
+        ),
+      );
       diff.set({
         scope: "checkpoint",
         staged: false,
@@ -1109,9 +1211,20 @@ export function ChangesTab(props: ChangesTabProps) {
         binary: false,
       });
     } catch (fetchError) {
-      if (mine !== diffGeneration) return;
+      if (
+        mine !== diffGeneration ||
+        controller.signal.aborted ||
+        !mounted ||
+        environmentId() !== env ||
+        threadId() !== tid
+      ) {
+        return;
+      }
+      checkpointTurnDiff.set(null);
+      checkpointRepositoryKey.set(null);
       diffError.set(sanitizeGitMessage(describeError(fetchError)));
     } finally {
+      if (activeDiffController === controller) activeDiffController = null;
       if (mine === diffGeneration) diffLoading.set(false);
     }
   };
@@ -1261,6 +1374,7 @@ export function ChangesTab(props: ChangesTabProps) {
     if (count === 0) {
       diff.set(null);
       checkpointTurnDiff.set(null);
+      checkpointRepositoryKey.set(null);
       return;
     }
     const mode = checkpointMode();
@@ -1293,6 +1407,7 @@ export function ChangesTab(props: ChangesTabProps) {
     if (available.length === 0) {
       diff.set(null);
       checkpointTurnDiff.set(null);
+      checkpointRepositoryKey.set(null);
       return;
     }
     if (next === "full_thread") {
@@ -1393,6 +1508,21 @@ export function ChangesTab(props: ChangesTabProps) {
           : {}),
       });
     }
+  };
+
+  const selectCheckpointRepository = (value: string) => {
+    const next = value === ALL_REPOSITORIES_KEY ? null : value;
+    if (checkpointRepositoryKey() === next) return;
+    if (
+      next !== null &&
+      !checkpointRepositoryView().repositorySections.some(
+        (section) => section.key === next,
+      )
+    ) {
+      return;
+    }
+    checkpointRepositoryKey.set(next);
+    diffError.set(null);
   };
 
   const refreshKeyOf = (env: string, tid: string) => `${env}\u0000${tid}`;
@@ -1597,6 +1727,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const env = environmentId();
     const tid = threadId();
     clearAutoRefreshTimer();
+    abortActiveDiffRequest();
     if (activeRefresh !== null) {
       activeRefresh.controller.abort();
       activeRefresh = null;
@@ -1639,6 +1770,7 @@ export function ChangesTab(props: ChangesTabProps) {
     selectedCheckpointRef.set(null);
     checkpointCompareRef.set(WORKING_TREE_COMPARE_VALUE);
     checkpointTurnDiff.set(null);
+    checkpointRepositoryKey.set(null);
     filesOpen.set(true);
     selectedKey.set(null);
     diff.set(null);
@@ -1663,6 +1795,7 @@ export function ChangesTab(props: ChangesTabProps) {
   cleanup(() => {
     mounted = false;
     clearAutoRefreshTimer();
+    abortActiveDiffRequest();
     generation += 1;
     diffGeneration += 1;
     commitsGeneration += 1;
@@ -2408,7 +2541,7 @@ export function ChangesTab(props: ChangesTabProps) {
             itemClass={SELECT_ITEM_CLASS}
           />
           <View class="flex-1" />
-          <If when={diff() !== null && diff()?.binary !== true}>
+          <If when={showDiffStats()}>
             <View
               class="flex-row items-center gap-1 pr-0.5"
               testID="vcs-diff-stats"
@@ -2529,6 +2662,41 @@ export function ChangesTab(props: ChangesTabProps) {
                 }}
               </Each>
             </View>
+            <If
+              when={
+                checkpointMode() !== "refs" &&
+                checkpointRepositoryView().selectorVisible
+              }
+            >
+              <View
+                class="flex-row items-center gap-1.5"
+                testID="vcs-checkpoint-repository-row"
+              >
+                <Text class="shrink-0 text-xs text-muted-foreground">Repository</Text>
+                <View class="flex-1 min-w-0">
+                  <Select
+                    items={[...checkpointRepositoryOptions()]}
+                    value={
+                      checkpointRepositoryView().selectedKey ?? ALL_REPOSITORIES_KEY
+                    }
+                    onChange={({ value }) => {
+                      if (value !== null) selectCheckpointRepository(value);
+                    }}
+                    accessibilityLabel={`Repository: ${checkpointRepositoryLabel()}`}
+                    trigger={
+                      <SelectTrigger
+                        label={checkpointRepositoryLabel()}
+                        minWidth={110}
+                        maxWidth={320}
+                      />
+                    }
+                    testID="vcs-checkpoint-repository-select"
+                    popupClass={SELECT_POPUP_CLASS}
+                    itemClass={SELECT_ITEM_CLASS}
+                  />
+                </View>
+              </View>
+            </If>
             <If when={checkpointMode() === "full_thread"}>
               <Text class="text-xs text-muted-foreground" testID="checkpoint-full-thread-summary">
                 {capturedCheckpoints().length === 0
@@ -2794,26 +2962,50 @@ export function ChangesTab(props: ChangesTabProps) {
                 <Text class="text-xs text-muted-foreground">Loading diff…</Text>
               </View>
             </If>
-            <If when={!diffLoading() && diff() !== null}>
-              <If when={diff()?.binary === true}>
+            <If when={!diffLoading() && displayDiff() !== null}>
+              <If when={displayDiff()?.binary === true}>
                 <View class="flex-1 items-center justify-center px-4">
                   <Text class="text-center text-xs text-muted-foreground">
                     Binary file cannot be shown as text.
                   </Text>
                 </View>
               </If>
-              <If when={diff()?.binary !== true}>
-                <If when={diff()?.truncated === true}>
-                  <View class="shrink-0 px-2 pt-1.5">
+              <If when={displayDiff()?.binary !== true}>
+                <If when={displayDiff()?.truncated === true}>
+                  <View class="shrink-0 px-2 pt-1.5" testID="vcs-diff-truncated">
                     <UiErrorBanner
                       tone="warning"
-                      message="This diff is truncated by the server."
+                      message={
+                        diffScope() === "checkpoint" && checkpointMode() !== "refs"
+                          ? (checkpointRepositoryTruncationMessage(
+                              checkpointRepositoryView(),
+                            ) ?? "This diff is truncated by the server.")
+                          : "This diff is truncated by the server."
+                      }
                     />
                   </View>
                 </If>
-                <If when={diffLines().length === 0}>
+                <If
+                  when={
+                    diffLines().length === 0 ||
+                    (diffScope() === "checkpoint" &&
+                      checkpointMode() !== "refs" &&
+                      checkpointRepositoryView().isEmpty)
+                  }
+                >
                   <View class="flex-1 items-center justify-center px-4">
-                    <Text class="text-center text-xs text-muted-foreground">No diff output.</Text>
+                    <Text
+                      class="text-center text-xs text-muted-foreground"
+                      testID={
+                        diffScope() === "checkpoint" && checkpointMode() !== "refs"
+                          ? "vcs-checkpoint-empty"
+                          : undefined
+                      }
+                    >
+                      {diffScope() === "checkpoint" && checkpointMode() !== "refs"
+                        ? "No net changes in this selection."
+                        : "No diff output."}
+                    </Text>
                   </View>
                 </If>
                 <If when={reviewDiffLines().length > 0 && !splitView()}>

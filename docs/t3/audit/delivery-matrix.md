@@ -88,7 +88,7 @@
 | [A62 分支选择](review-workspace.md#L16) | 工作区 | [Web 部分已测](a62-ui-batch1.md) | A60 | 本地远程分支筛选和分页 |
 | [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [后端部分已测](a63-batch1.md) | A62 | 基准、分支与隔离目录选择 |
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | 待建 | A63 | 多仓绑定、任务目录和清理 |
-| [A64 检查点对比](review-workspace.md#L18) | 工作区 | 有基础 | B44 | 检查点按轮分仓比较与原子恢复 |
+| [A64 检查点对比](review-workspace.md#L18) | 工作区 | [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | 有基础 | A64 | 大差异分组按需读取 |
 | [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | 有基础 | A66 | 逐提交审阅与批注 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
