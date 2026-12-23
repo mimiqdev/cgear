@@ -58,12 +58,15 @@ Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authentica
 ./target/release/cgear invite --max-permission full-access
 
 # Inspect or revoke active sessions
-./target/release/cgear status
+./target/release/cgear status --json
+./target/release/cgear doctor --json --strict
 ./target/release/cgear revoke <SESSION_ID>
 
 # Pair with another cgear server for cross-machine delegation & handoff
 ./target/release/cgear peer-pair --host 192.168.1.20 --port 7319
 ```
+
+Headless `status` and `doctor` inspect an existing database read-only. Exit codes are 0 for success, 1 for failure (including warnings with `doctor --strict`), and 2 for invalid arguments.
 
 Open `http://<HOST>:7319` in any browser (or run the native NSH client with `nsh run . --target linux`), enter the host, port, and one-time pairing code, and start working.
 

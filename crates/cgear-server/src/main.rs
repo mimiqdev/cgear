@@ -1,5 +1,8 @@
+mod cli;
+
 use std::io::Read as _;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -16,16 +19,18 @@ use cgear_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAd
 use cgear_provider_codex::{CodexAdapterConfig, CodexProviderAdapter};
 use cgear_provider_pi::{PI_INHERIT_MODEL_SLUG, PiAdapterConfig, PiProviderAdapter};
 use cgear_server::auth::{
-    auth_scope_to_str, create_invite, default_scopes, list_sessions, revoke_session,
-    runtime_mode_from_str, runtime_mode_to_str,
+    create_invite, default_scopes, revoke_session, runtime_mode_from_str, runtime_mode_to_str,
 };
 use cgear_server::{AppState, start_server_with_shutdown};
+
+use crate::cli::CliOutcome;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "cgear",
     version,
-    about = "Headless direct-IP c-gear server"
+    about = "Headless direct-IP c-gear server",
+    after_help = "Exit codes:\n  0  Success (for `doctor`, no failing checks; warnings also fail with --strict)\n  1  Runtime error, missing/invalid database, or failed diagnostic check\n  2  Invalid CLI arguments or usage error"
 )]
 struct Cli {
     /// Directory containing cgear.db and server-local state.
@@ -42,8 +47,10 @@ enum Commands {
     Serve(ServeArgs),
     /// Create a single-use pairing invite code.
     Invite(InviteArgs),
-    /// Print environment, projects, and pairing sessions.
+    /// Print environment, projects, and pairing sessions (read-only).
     Status(StatusArgs),
+    /// Inspect local data directory, database integrity, schema, and headless readiness (read-only).
+    Doctor(DoctorArgs),
     /// Revoke a paired session.
     Revoke(RevokeArgs),
     /// Pair this server with a remote peer using a single-use invite code.
@@ -96,8 +103,22 @@ struct InviteArgs {
 
 #[derive(Debug, Args)]
 struct StatusArgs {
+    /// Emit machine-readable JSON to stdout (including on errors).
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Exit codes:\n  0  No failing checks (warnings allowed unless --strict is passed)\n  1  One or more checks failed (or warnings present with --strict)\n  2  Invalid CLI arguments"
+)]
+struct DoctorArgs {
+    /// Emit a structured JSON diagnostic report to stdout (never prints secrets).
+    #[arg(long)]
+    json: bool,
+    /// Treat warnings as failures (exit code 1).
+    #[arg(long)]
+    strict: bool,
 }
 
 #[derive(Debug, Args)]
@@ -145,16 +166,36 @@ fn default_data_dir() -> PathBuf {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+async fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = if err.use_stderr() {
+                cli::EXIT_USAGE
+            } else {
+                cli::EXIT_OK
+            };
+            let _ = err.print();
+            return ExitCode::from(u8::try_from(code).unwrap_or(2));
+        }
+    };
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
-    match cli.command {
-        Commands::Serve(args) => run_serve(data_dir, args).await,
-        Commands::Invite(args) => run_invite(data_dir, args),
-        Commands::Status(args) => run_status(data_dir, args),
-        Commands::Revoke(args) => run_revoke(data_dir, args),
-        Commands::PeerPair(args) => run_peer_pair(data_dir, args).await,
+    let outcome = match cli.command {
+        Commands::Serve(args) => from_result(run_serve(data_dir, args).await),
+        Commands::Invite(args) => from_result(run_invite(data_dir, args)),
+        Commands::Status(args) => cli::run_status(&data_dir, args.json),
+        Commands::Doctor(args) => cli::doctor::run_doctor(&data_dir, args.json, args.strict),
+        Commands::Revoke(args) => from_result(run_revoke(data_dir, args)),
+        Commands::PeerPair(args) => from_result(run_peer_pair(data_dir, args).await),
+    };
+    outcome.into_exit_code()
+}
+
+fn from_result(result: anyhow::Result<()>) -> CliOutcome {
+    match result {
+        Ok(()) => CliOutcome::ok(),
+        Err(err) => CliOutcome::error(format!("{err:#}")),
     }
 }
 
@@ -308,71 +349,11 @@ fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_status(data_dir: PathBuf, args: StatusArgs) -> anyhow::Result<()> {
-    let db_path = data_dir.join("cgear.db");
-    let db = Database::open(&db_path)?;
-    let meta = ProjectionStore::get_or_init_environment_meta(db.connection(), "c-gear")?;
-    let projects = ProjectionStore::list_projects(db.connection(), true)?;
-    let sessions = list_sessions(&db)?;
-
-    if args.json {
-        let payload = serde_json::json!({
-            "environment": {
-                "environmentId": meta.environment_id,
-                "name": meta.display_name,
-            },
-            "projects": projects,
-            "sessions": sessions,
-        });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-        return Ok(());
-    }
-
-    println!(
-        "Environment: {} ({})",
-        meta.display_name, meta.environment_id
-    );
-    println!("Projects ({}):", projects.len());
-    for project in &projects {
-        println!(
-            "  {}  {}  {}",
-            project.id, project.title, project.workspace_root
-        );
-    }
-    println!("Sessions ({}):", sessions.len());
-    for session in &sessions {
-        let state = if session.revoked_at.is_some() {
-            "revoked"
-        } else {
-            "active"
-        };
-        let scopes = session
-            .scopes
-            .iter()
-            .map(|scope| auth_scope_to_str(*scope))
-            .collect::<Vec<_>>()
-            .join(",");
-        println!(
-            "  {}  {}  scopes=[{}]  max={}  issued={}  expires={}  lastConnected={}  {}",
-            session.session_id,
-            session.device_label,
-            scopes,
-            runtime_mode_to_str(session.max_runtime_mode),
-            session.issued_at,
-            session.expires_at,
-            session
-                .last_connected_at
-                .as_ref()
-                .map(|value| value.as_str())
-                .unwrap_or("-"),
-            state,
-        );
-    }
-    Ok(())
-}
-
 fn run_revoke(data_dir: PathBuf, args: RevokeArgs) -> anyhow::Result<()> {
     let db_path = data_dir.join("cgear.db");
+    if !db_path.is_file() {
+        anyhow::bail!("database file not found: {}", db_path.display());
+    }
     let db = Database::open(&db_path)?;
     let session_id = SessionId::new(args.session_id);
     if revoke_session(&db, &session_id)? {

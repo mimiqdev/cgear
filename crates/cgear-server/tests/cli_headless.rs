@@ -1,0 +1,920 @@
+//! End-to-end tests for the real `cgear` CLI binary in headless mode.
+//!
+//! All tests use isolated temporary directories, fake provider executables,
+//! and self-started loopback server PIDs only. No live service or database is touched.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use cgear_contracts::{
+    EnvironmentDescriptor, IsoDateTime, McpServerConfig, McpTransport, PairingExchangeRequest,
+    ProjectId, RuntimeMode, ServerSettings, WorkspaceMode,
+};
+use cgear_core::{Database, ProjectionStore, SettingsStore};
+use cgear_server::auth::{create_invite, default_scopes, exchange_invite};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+const CGEAR_BIN: &str = env!("CARGO_BIN_EXE_cgear");
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("cgear-cli-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        restore_writable_recursive(&self.path);
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn restore_writable_recursive(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.is_dir() {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(dir, perms);
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    restore_writable_recursive(&entry.path());
+                }
+            }
+        } else if meta.is_file() {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o644);
+            let _ = std::fs::set_permissions(dir, perms);
+        }
+    }
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("child present").id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.as_mut().expect("child present").try_wait()
+    }
+
+    /// Sends SIGTERM strictly to this self-started child PID and waits for exit.
+    fn terminate_gracefully(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let Some(mut child) = self.child.take() else {
+            panic!("child already terminated");
+        };
+        let pid = child.id();
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                return child.wait().expect("wait killed child");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Ok(None) = child.try_wait() {
+                let pid = child.id();
+                #[cfg(unix)]
+                {
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn base_cmd(home: &Path) -> Command {
+    let mut cmd = Command::new(CGEAR_BIN);
+    cmd.env("HOME", home)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("CGEAR_AGY_GEMINI_DIR");
+    cmd
+}
+
+fn run_cli(home: &Path, args: &[&str], path_override: Option<&Path>) -> Output {
+    let mut cmd = base_cmd(home);
+    cmd.args(args);
+    if let Some(path_dir) = path_override {
+        cmd.env("PATH", path_dir);
+    }
+    cmd.output().expect("execute cgear CLI")
+}
+
+fn write_fake_executable(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, "#!/bin/sh\necho \"fake-$0 0.0.0\"\n").expect("write fake cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&path).expect("stat fake cli").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod fake cli");
+    }
+    path
+}
+
+fn sha256_file(path: &Path) -> String {
+    let bytes = std::fs::read(path).expect("read file for sha256");
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn list_dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn checkpoint_and_close(db: Database) {
+    let _ = db
+        .connection()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    drop(db);
+}
+
+fn parse_json(bytes: &[u8], label: &str) -> Value {
+    let text = String::from_utf8_lossy(bytes);
+    serde_json::from_str(&text)
+        .unwrap_or_else(|err| panic!("{label} stdout was not valid JSON ({err}):\n{text}"))
+}
+
+fn pick_free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+fn wait_for_environment_http(guard: &mut ChildGuard, port: u16, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = guard.try_wait().expect("poll child status") {
+            panic!("cgear serve exited prematurely (pid={}) with {status}", guard.id());
+        }
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = format!(
+                "GET /api/environment HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut resp = String::new();
+                if stream.read_to_string(&mut resp).is_ok()
+                    && resp.starts_with("HTTP/1.1 200")
+                    && let Some((_, body)) = resp.split_once("\r\n\r\n")
+                    && let Ok(json) = serde_json::from_str::<Value>(body)
+                {
+                    return json;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for headless cgear serve on 127.0.0.1:{port}");
+}
+
+#[test]
+fn cli_help_and_argument_errors_exit_2() {
+    let home = TempDir::new("help-args");
+
+    let root_help = run_cli(home.path(), &["--help"], None);
+    assert_eq!(root_help.status.code(), Some(0));
+    let root_stdout = String::from_utf8_lossy(&root_help.stdout);
+    assert!(root_stdout.contains("doctor"), "root help must list doctor:\n{root_stdout}");
+    assert!(root_stdout.contains("Exit codes:"), "root help must document exit codes:\n{root_stdout}");
+
+    let doctor_help = run_cli(home.path(), &["doctor", "--help"], None);
+    assert_eq!(doctor_help.status.code(), Some(0));
+    let doctor_stdout = String::from_utf8_lossy(&doctor_help.stdout);
+    assert!(doctor_stdout.contains("--json"));
+    assert!(doctor_stdout.contains("--strict"));
+
+    let status_help = run_cli(home.path(), &["status", "--help"], None);
+    assert_eq!(status_help.status.code(), Some(0));
+
+    for bad_args in [
+        &["no-such-command"][..],
+        &["doctor", "--fix"][..],
+        &["doctor", "--bogus-flag"][..],
+        &["invite", "--max-permission", "root-everything"][..],
+        &["revoke"][..],
+    ] {
+        let out = run_cli(home.path(), bad_args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit code 2 for args {bad_args:?}, got {:?}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "usage errors must not pollute stdout for {bad_args:?}");
+        assert!(!out.stderr.is_empty(), "usage errors must explain failure on stderr for {bad_args:?}");
+    }
+}
+
+#[test]
+fn missing_data_dir_and_db_are_not_created_by_status_doctor_or_revoke() {
+    let root = TempDir::new("missing");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home");
+    let missing_data_dir = root.path().join("does-not-exist");
+    let missing_str = missing_data_dir.to_str().expect("utf8 path");
+    let empty_bin = root.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).expect("create empty bin");
+
+    let status_text = run_cli(&home, &["--data-dir", missing_str, "status"], Some(&empty_bin));
+    assert_eq!(status_text.status.code(), Some(1));
+    assert!(!status_text.stderr.is_empty());
+    assert!(!missing_data_dir.exists(), "status must not create missing data_dir");
+
+    let status_json_out = run_cli(
+        &home,
+        &["--data-dir", missing_str, "status", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(status_json_out.status.code(), Some(1));
+    assert!(status_json_out.stderr.is_empty());
+    let status_json = parse_json(&status_json_out.stdout, "status --json missing");
+    assert_eq!(status_json["ok"], false);
+    assert_eq!(status_json["exitCode"], 1);
+    assert_eq!(status_json["error"]["code"], "database_missing");
+    assert!(!missing_data_dir.exists(), "status --json must not create missing data_dir");
+
+    let doctor_text = run_cli(&home, &["--data-dir", missing_str, "doctor"], Some(&empty_bin));
+    assert_eq!(doctor_text.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&doctor_text.stdout).contains("FAIL"));
+    assert!(!missing_data_dir.exists(), "doctor must not create missing data_dir");
+
+    let doctor_json_out = run_cli(
+        &home,
+        &["--data-dir", missing_str, "doctor", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(doctor_json_out.status.code(), Some(1));
+    assert!(doctor_json_out.stderr.is_empty());
+    let doctor_json = parse_json(&doctor_json_out.stdout, "doctor --json missing");
+    assert_eq!(doctor_json["ok"], false);
+    assert_eq!(doctor_json["status"], "fail");
+    assert_eq!(doctor_json["readOnly"], true);
+    assert_eq!(doctor_json["exitCode"], 1);
+    assert_eq!(doctor_json["runtime"]["headless"], true);
+    assert_eq!(doctor_json["runtime"]["displayPresent"], false);
+    assert_eq!(doctor_json["runtime"]["waylandDisplayPresent"], false);
+    assert!(
+        doctor_json["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .any(|c| c["id"] == "data_dir" && c["status"] == "fail")
+    );
+    assert!(!missing_data_dir.exists(), "doctor --json must not create missing data_dir");
+
+    let revoke_out = run_cli(
+        &home,
+        &["--data-dir", missing_str, "revoke", "sess_missing"],
+        Some(&empty_bin),
+    );
+    assert_eq!(revoke_out.status.code(), Some(1));
+    assert!(!missing_data_dir.exists(), "revoke must not create missing data_dir");
+}
+
+#[test]
+fn headless_serve_starts_without_display_and_responds_to_doctor_and_status() {
+    let root = TempDir::new("serve-headless");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    let project_dir = root.path().join("project");
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&project_dir).expect("create project");
+    std::fs::create_dir_all(&bin_dir).expect("create bin");
+
+    let fake_pi = write_fake_executable(&bin_dir, "pi");
+    let fake_codex = write_fake_executable(&bin_dir, "codex");
+    let fake_agy = write_fake_executable(&bin_dir, "agy");
+
+    let port = pick_free_port();
+    let mut cmd = base_cmd(&home);
+    cmd.args([
+        "--data-dir",
+        data_dir.to_str().expect("data dir"),
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--name",
+        "Headless CLI Test",
+        "--project",
+        project_dir.to_str().expect("project dir"),
+        "--pi-bin",
+        fake_pi.to_str().expect("pi bin"),
+        "--codex-bin",
+        fake_codex.to_str().expect("codex bin"),
+        "--agy-bin",
+        fake_agy.to_str().expect("agy bin"),
+    ])
+    .env("PATH", &bin_dir)
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let mut guard = ChildGuard::new(cmd.spawn().expect("spawn headless cgear serve"));
+    let env_descriptor = wait_for_environment_http(&mut guard, port, Duration::from_secs(10));
+    assert_eq!(env_descriptor["name"], "Headless CLI Test");
+
+    let status_out = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().expect("data dir"),
+            "status",
+            "--json",
+        ],
+        Some(&bin_dir),
+    );
+    assert_eq!(
+        status_out.status.code(),
+        Some(0),
+        "status stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json = parse_json(&status_out.stdout, "status --json live");
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["environment"]["initialized"], true);
+    assert_eq!(status_json["environment"]["name"], "Headless CLI Test");
+    assert_eq!(status_json["database"]["readOnly"], true);
+    assert_eq!(status_json["projects"].as_array().expect("projects").len(), 1);
+
+    let doctor_out = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().expect("data dir"),
+            "doctor",
+            "--json",
+            "--strict",
+        ],
+        Some(&bin_dir),
+    );
+    assert_eq!(
+        doctor_out.status.code(),
+        Some(0),
+        "doctor --strict output:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&doctor_out.stdout),
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_json = parse_json(&doctor_out.stdout, "doctor --json --strict live");
+    assert_eq!(doctor_json["ok"], true);
+    assert_eq!(doctor_json["status"], "ok");
+    assert_eq!(doctor_json["readOnly"], true);
+    assert_eq!(doctor_json["runtime"]["headless"], true);
+    assert_eq!(doctor_json["summary"]["warnings"], 0);
+    assert_eq!(doctor_json["summary"]["failures"], 0);
+
+    let exit = guard.terminate_gracefully(Duration::from_secs(5));
+    assert!(
+        exit.success(),
+        "expected graceful exit on SIGTERM for self-started server, got {exit}"
+    );
+}
+
+#[test]
+fn doctor_and_status_do_not_modify_db_and_redact_secrets() {
+    let root = TempDir::new("secrets-ro");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    let project_dir = root.path().join("project");
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&project_dir).expect("create project");
+    std::fs::create_dir_all(&bin_dir).expect("create bin");
+    write_fake_executable(&bin_dir, "pi");
+    write_fake_executable(&bin_dir, "codex");
+    write_fake_executable(&bin_dir, "agy");
+
+    let db_path = data_dir.join("cgear.db");
+    let mut db = Database::open(&db_path).expect("open db");
+    let meta = ProjectionStore::get_or_init_environment_meta(db.connection(), "Secret Redact Env")
+        .expect("init env meta");
+
+    // Seed project.
+    db.connection()
+        .execute(
+            "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params![
+                ProjectId::generate().as_str(),
+                "Proj",
+                project_dir.to_str().expect("project str"),
+                IsoDateTime::now().as_str(),
+            ],
+        )
+        .expect("insert project");
+
+    // Seed pairing invite + exchanged session (token and hashes must never leak).
+    let invite = create_invite(
+        &mut db,
+        Some("test-invite".to_owned()),
+        default_scopes(),
+        RuntimeMode::FullAccess,
+        600,
+    )
+    .expect("create invite");
+    let exchanged = exchange_invite(
+        &mut db,
+        &PairingExchangeRequest {
+            code: invite.code.clone(),
+            device_label: "test-device".to_owned(),
+            device_os: None,
+            device_type: None,
+        },
+        EnvironmentDescriptor {
+            environment_id: meta.environment_id,
+            name: meta.display_name,
+            version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            listen_addr: "127.0.0.1:0".to_owned(),
+            requires_pairing: true,
+            providers: Vec::new(),
+        },
+    )
+    .expect("exchange invite");
+    let stored_token_hash: String = db
+        .connection()
+        .query_row("SELECT token_hash FROM auth_sessions LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read token hash");
+    let stored_code_hash: String = db
+        .connection()
+        .query_row("SELECT code_hash FROM pairing_links LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read code hash");
+
+    // Seed peer link with token, hint, and URL containing credentials.
+    let secret_peer_token = "SECRET_PEER_TOKEN_98765";
+    let secret_peer_hint = "SECRET_PEER_HINT_54321";
+    let secret_peer_url_pass = "SECRET_PEER_URL_PASS_88888";
+    let secret_peer_query = "SECRET_PEER_QUERY_77777";
+    db.connection()
+        .execute(
+            "INSERT INTO peer_links (id, peer_environment_id, peer_name, peer_base_url, max_runtime_mode, access_token_hint, peer_access_token, created_at)
+             VALUES ('peer_1', 'env_remote', 'Remote', ?1, 'full-access', ?2, ?3, ?4)",
+            rusqlite::params![
+                format!("https://user:{secret_peer_url_pass}@peer.example:7319/?token={secret_peer_query}"),
+                secret_peer_hint,
+                secret_peer_token,
+                IsoDateTime::now().as_str(),
+            ],
+        )
+        .expect("insert peer link");
+
+    // Seed MCP servers with env, args, URL userinfo/query, and Authorization header secrets.
+    let secret_mcp_env = "SECRET_MCP_ENV_11111";
+    let secret_mcp_arg = "SECRET_MCP_ARG_22222";
+    let secret_mcp_header = "SECRET_MCP_HEADER_33333";
+    let secret_mcp_http_pass = "SECRET_MCP_HTTP_PASS_44444";
+    let secret_mcp_http_query = "SECRET_MCP_HTTP_QUERY_55555";
+    let now = IsoDateTime::now();
+    let mut env_map = BTreeMap::new();
+    env_map.insert("API_KEY".to_owned(), secret_mcp_env.to_owned());
+    SettingsStore::upsert_mcp_server(
+        db.connection(),
+        &McpServerConfig {
+            id: "mcp_stdio".to_owned(),
+            name: "Local Stdio".to_owned(),
+            transport: McpTransport::Stdio {
+                command: "/usr/bin/env".to_owned(),
+                args: vec!["--token".to_owned(), secret_mcp_arg.to_owned()],
+                env: env_map,
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .expect("insert stdio mcp");
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_owned(),
+        format!("Bearer {secret_mcp_header}"),
+    );
+    SettingsStore::upsert_mcp_server(
+        db.connection(),
+        &McpServerConfig {
+            id: "mcp_http".to_owned(),
+            name: "Remote HTTP".to_owned(),
+            transport: McpTransport::Http {
+                url: format!("https://svc:{secret_mcp_http_pass}@mcp.example/sse?key={secret_mcp_http_query}"),
+                headers,
+            },
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .expect("insert http mcp");
+
+    // Seed ServerSettings with private custom instructions.
+    let secret_instructions = "SECRET_CUSTOM_INSTR_66666";
+    SettingsStore::save_server_settings(
+        db.connection(),
+        &ServerSettings {
+            default_runtime_mode: RuntimeMode::FullAccess,
+            default_workspace_mode: WorkspaceMode::Shared,
+            auto_title_enabled: true,
+            custom_instructions: Some(secret_instructions.to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("save settings");
+
+    checkpoint_and_close(db);
+
+    let before_sha = sha256_file(&db_path);
+    let before_entries = list_dir_names(&data_dir);
+    let secret_env_val = "SECRET_ENV_VAR_99999";
+
+    let forbidden: Vec<&str> = vec![
+        &invite.code,
+        &exchanged.access_token,
+        &stored_token_hash,
+        &stored_code_hash,
+        secret_peer_token,
+        secret_peer_hint,
+        secret_peer_url_pass,
+        secret_peer_query,
+        secret_mcp_env,
+        secret_mcp_arg,
+        secret_mcp_header,
+        secret_mcp_http_pass,
+        secret_mcp_http_query,
+        secret_instructions,
+        secret_env_val,
+    ];
+
+    for args in [
+        &["--data-dir", data_dir.to_str().unwrap(), "doctor"][..],
+        &["--data-dir", data_dir.to_str().unwrap(), "doctor", "--json", "--strict"][..],
+        &["--data-dir", data_dir.to_str().unwrap(), "status"][..],
+        &["--data-dir", data_dir.to_str().unwrap(), "status", "--json"][..],
+    ] {
+        let out = base_cmd(&home)
+            .args(args)
+            .env("PATH", &bin_dir)
+            .env("CGEAR_TEST_SECRET", secret_env_val)
+            .env("OPENAI_API_KEY", secret_env_val)
+            .output()
+            .expect("run command");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for secret in &forbidden {
+            assert!(
+                !combined.contains(secret),
+                "command {args:?} leaked secret marker `{secret}`:\n{combined}"
+            );
+        }
+    }
+
+    assert_eq!(sha256_file(&db_path), before_sha, "cgear.db bytes must not change");
+    assert_eq!(
+        list_dir_names(&data_dir),
+        before_entries,
+        "data_dir contents must not change"
+    );
+
+    // Corrupt settings + invalid MCP transport JSON containing secret markers:
+    // doctor must fail cleanly without echoing either secret.
+    let bad_settings_secret = "SECRET_BAD_SETTINGS_12345";
+    let bad_mcp_secret = "SECRET_BAD_MCP_67890";
+    let db = Database::open(&db_path).expect("reopen db");
+    db.connection()
+        .execute(
+            "UPDATE server_settings SET value_json = ?1 WHERE key = 'server'",
+            [format!("{{\"defaultRuntimeMode\": \"{bad_settings_secret}\"}}")],
+        )
+        .expect("corrupt settings");
+    db.connection()
+        .execute(
+            "INSERT INTO mcp_servers (id, name, transport_json, enabled, created_at, updated_at)
+             VALUES ('mcp_bad', 'Broken', ?1, 1, ?2, ?2)",
+            rusqlite::params![format!("not-json-{bad_mcp_secret}"), now.as_str()],
+        )
+        .expect("insert invalid mcp");
+    checkpoint_and_close(db);
+
+    let bad_sha = sha256_file(&db_path);
+    let doctor_bad = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ],
+        Some(&bin_dir),
+    );
+    assert_eq!(doctor_bad.status.code(), Some(1));
+    let bad_text = String::from_utf8_lossy(&doctor_bad.stdout);
+    assert!(!bad_text.contains(bad_settings_secret));
+    assert!(!bad_text.contains(bad_mcp_secret));
+    let bad_json = parse_json(&doctor_bad.stdout, "doctor --json corrupt config");
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["status"], "fail");
+    assert!(
+        bad_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "settings_config" && c["status"] == "fail")
+    );
+    assert!(
+        bad_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "mcp_servers" && c["status"] == "fail")
+    );
+    assert_eq!(sha256_file(&db_path), bad_sha, "doctor must not modify corrupt DB");
+}
+
+#[test]
+fn doctor_detects_corrupt_db_empty_db_and_strict_warnings() {
+    let root = TempDir::new("states");
+    let home = root.path().join("home");
+    let empty_bin = root.path().join("empty-bin");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&empty_bin).expect("create empty bin");
+
+    // 1. Corrupt non-SQLite file.
+    let corrupt_dir = root.path().join("corrupt");
+    std::fs::create_dir_all(&corrupt_dir).expect("create corrupt dir");
+    let corrupt_db = corrupt_dir.join("cgear.db");
+    std::fs::write(&corrupt_db, b"this is definitely not a sqlite database").expect("write corrupt");
+    let corrupt_sha = sha256_file(&corrupt_db);
+
+    let out = run_cli(
+        &home,
+        &["--data-dir", corrupt_dir.to_str().unwrap(), "doctor", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let doc = parse_json(&out.stdout, "doctor corrupt");
+    assert_eq!(doc["status"], "fail");
+    assert!(
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "database_file" && c["status"] == "fail")
+    );
+    assert_eq!(sha256_file(&corrupt_db), corrupt_sha);
+
+    let status_out = run_cli(
+        &home,
+        &["--data-dir", corrupt_dir.to_str().unwrap(), "status", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(status_out.status.code(), Some(1));
+    let status_doc = parse_json(&status_out.stdout, "status corrupt");
+    assert_eq!(status_doc["error"]["code"], "database_unreadable");
+    assert_eq!(sha256_file(&corrupt_db), corrupt_sha);
+
+    // 2. Empty 0-byte file.
+    let zero_dir = root.path().join("zero");
+    std::fs::create_dir_all(&zero_dir).expect("create zero dir");
+    let zero_db = zero_dir.join("cgear.db");
+    std::fs::write(&zero_db, b"").expect("write empty file");
+
+    let zero_doctor = run_cli(
+        &home,
+        &["--data-dir", zero_dir.to_str().unwrap(), "doctor", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(zero_doctor.status.code(), Some(1));
+    let zero_doc = parse_json(&zero_doctor.stdout, "doctor zero");
+    assert!(
+        zero_doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "schema_tables" && c["status"] == "fail")
+    );
+    assert_eq!(std::fs::metadata(&zero_db).unwrap().len(), 0);
+
+    let zero_status = run_cli(
+        &home,
+        &["--data-dir", zero_dir.to_str().unwrap(), "status", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(zero_status.status.code(), Some(1));
+    let zero_status_doc = parse_json(&zero_status.stdout, "status zero");
+    assert_eq!(zero_status_doc["error"]["code"], "schema_incomplete");
+
+    // 3. Valid schema, uninitialized environment_meta, missing project path, missing providers.
+    let warn_dir = root.path().join("warn");
+    std::fs::create_dir_all(&warn_dir).expect("create warn dir");
+    let warn_db_path = warn_dir.join("cgear.db");
+    let db = Database::open(&warn_db_path).expect("open warn db");
+    db.connection()
+        .execute(
+            "INSERT INTO projects (id, title, workspace_root, created_at, updated_at)
+             VALUES (?1, 'Gone', ?2, ?3, ?3)",
+            rusqlite::params![
+                ProjectId::generate().as_str(),
+                root.path().join("removed-workspace").to_str().unwrap(),
+                IsoDateTime::now().as_str(),
+            ],
+        )
+        .expect("insert stale project");
+    checkpoint_and_close(db);
+    let warn_sha = sha256_file(&warn_db_path);
+
+    let warn_out = run_cli(
+        &home,
+        &["--data-dir", warn_dir.to_str().unwrap(), "doctor", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(warn_out.status.code(), Some(0));
+    let warn_doc = parse_json(&warn_out.stdout, "doctor warn");
+    assert_eq!(warn_doc["ok"], true);
+    assert_eq!(warn_doc["status"], "warn");
+    assert!(warn_doc["summary"]["warnings"].as_u64().unwrap() >= 3);
+    assert_eq!(warn_doc["summary"]["failures"], 0);
+
+    let strict_out = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            warn_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+            "--strict",
+        ],
+        Some(&empty_bin),
+    );
+    assert_eq!(strict_out.status.code(), Some(1));
+    let strict_doc = parse_json(&strict_out.stdout, "doctor strict warn");
+    assert_eq!(strict_doc["ok"], false);
+    assert_eq!(strict_doc["status"], "warn");
+
+    // status on uninitialized environment_meta succeeds without inserting rows.
+    let uninit_status = run_cli(
+        &home,
+        &["--data-dir", warn_dir.to_str().unwrap(), "status", "--json"],
+        Some(&empty_bin),
+    );
+    assert_eq!(uninit_status.status.code(), Some(0));
+    let uninit_doc = parse_json(&uninit_status.stdout, "status uninit");
+    assert_eq!(uninit_doc["environment"]["initialized"], false);
+    assert!(uninit_doc["environment"]["environmentId"].is_null());
+    assert_eq!(sha256_file(&warn_db_path), warn_sha, "status must not init environment_meta");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_and_status_handle_readonly_db_and_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new("readonly-fs");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&bin_dir).expect("create bin");
+    write_fake_executable(&bin_dir, "pi");
+    write_fake_executable(&bin_dir, "codex");
+    write_fake_executable(&bin_dir, "agy");
+
+    let db_path = data_dir.join("cgear.db");
+    let db = Database::open(&db_path).expect("open db");
+    ProjectionStore::get_or_init_environment_meta(db.connection(), "RO Env")
+        .expect("init env meta");
+    checkpoint_and_close(db);
+
+    let before_sha = sha256_file(&db_path);
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).expect("chmod db");
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o555)).expect("chmod dir");
+
+    let status_out = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "status", "--json"],
+        Some(&bin_dir),
+    );
+    assert_eq!(
+        status_out.status.code(),
+        Some(0),
+        "status on read-only dir failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&status_out.stdout),
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_doc = parse_json(&status_out.stdout, "status ro dir");
+    assert_eq!(status_doc["environment"]["name"], "RO Env");
+
+    let doctor_out = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "doctor", "--json"],
+        Some(&bin_dir),
+    );
+    assert_eq!(
+        doctor_out.status.code(),
+        Some(0),
+        "doctor on read-only dir failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doctor_out.stdout),
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_doc = parse_json(&doctor_out.stdout, "doctor ro dir");
+    assert_eq!(doctor_doc["ok"], true);
+    assert_eq!(doctor_doc["readOnly"], true);
+    assert_eq!(sha256_file(&db_path), before_sha);
+}
+
+#[test]
+fn inspection_rejects_incomplete_wal_without_creating_sidecars() {
+    let root = TempDir::new("partial-wal");
+    let data = root.path().to_str().unwrap();
+    checkpoint_and_close(Database::open(root.path().join("cgear.db")).unwrap());
+    for name in ["cgear.db-wal", "cgear.db-shm"] {
+        let path = root.path().join(name);
+        std::fs::write(&path, [1; 32]).unwrap();
+        let before = list_dir_names(root.path());
+        for command in ["status", "doctor"] {
+            let output = run_cli(root.path(), &["--data-dir", data, command, "--json"], None);
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(parse_json(&output.stdout, command)["ok"], false);
+            assert_eq!(list_dir_names(root.path()), before);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
