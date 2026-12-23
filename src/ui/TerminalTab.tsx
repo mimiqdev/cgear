@@ -1,9 +1,11 @@
 import {
+  Clipboard,
   cleanup,
   colorScheme,
   computed,
   effect,
   keymap,
+  platform,
   Scroll,
   setColorScheme,
   signal,
@@ -11,6 +13,7 @@ import {
   token,
   untracked,
   View,
+  windowSize,
   type InputRef,
   type KeyEvent,
   type ViewRef,
@@ -86,6 +89,17 @@ import {
   stepTerminalFindResult,
   type TerminalFindResult,
 } from "./terminalFind";
+import {
+  encodeTerminalPaste,
+  inferTerminalHostPlatform,
+  isTerminalDeviceReply,
+  resolveTerminalModifiedInput,
+  shouldShowTerminalMobileKeys,
+  terminalMobileKeyActions,
+  type TerminalHostPlatform,
+  type TerminalMobileKeyAction,
+  type TerminalPendingModifier,
+} from "./terminalMobileKeys";
 import { terminalPaletteForScheme } from "./terminalTheme";
 import {
   TERMINAL_CONTEXT_TEXT_MAX_CHARS,
@@ -161,6 +175,7 @@ function TerminalPane(props: {
   let terminalApi: TerminalRef | null = null;
   let unregisterApi: (() => void) | null = null;
   let unregisterPane: (() => void) | null = null;
+  let disposed = false;
   let cursor: TerminalOutputCursor = EMPTY_TERMINAL_OUTPUT_CURSOR;
   let lastSentCols = 0;
   let lastSentRows = 0;
@@ -219,6 +234,7 @@ function TerminalPane(props: {
   };
 
   cleanup(() => {
+    disposed = true;
     unregisterApi?.();
     unregisterApi = null;
     unregisterPane?.();
@@ -273,10 +289,11 @@ function TerminalPane(props: {
           palette={palette()}
           class="flex-1 min-h-0 min-w-0"
           onData={(event) => {
-            if (event.data !== "") props.onData(event.data);
+            if (disposed || event.data === "") return;
+            props.onData(event.data);
           }}
           onResize={(event) => {
-            if (event.cols < 1 || event.rows < 1) return;
+            if (disposed || event.cols < 1 || event.rows < 1) return;
             if (event.cols === lastSentCols && event.rows === lastSentRows) return;
             lastSentCols = event.cols;
             lastSentRows = event.rows;
@@ -330,6 +347,8 @@ export function TerminalTab(props: TerminalTabProps) {
   const findError = signal<string | null>(null);
   const findInputFocused = signal(false);
   const findBarFocused = signal(false);
+  const pendingMobileModifier = signal<TerminalPendingModifier | null>(null);
+  const mobilePasting = signal(false);
   const declaredPaneState = signal<{
     readonly key: string;
     readonly fractions: number[];
@@ -363,6 +382,7 @@ export function TerminalTab(props: TerminalTabProps) {
   let activeAppendToken: number | null = null;
   let findInputRef: InputRef | null = null;
   let findToken = 0;
+  let mobilePasteToken = 0;
   let ignoreFindSubmitFromShiftEnter = false;
   let ignoreFindSubmitTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -456,6 +476,14 @@ export function TerminalTab(props: TerminalTabProps) {
       clearTimeout(ignoreFindSubmitTimer);
       ignoreFindSubmitTimer = null;
     }
+  };
+  const cancelPendingMobilePaste = () => {
+    mobilePasteToken += 1;
+    if (mobilePasting()) mobilePasting.set(false);
+  };
+  const resetMobileKeyIntent = () => {
+    if (pendingMobileModifier() !== null) pendingMobileModifier.set(null);
+    cancelPendingMobilePaste();
   };
   const resetTerminalFind = (clearError = true) => {
     findToken += 1;
@@ -629,6 +657,7 @@ export function TerminalTab(props: TerminalTabProps) {
     confirmingActionId.set(null);
     resetTerminalContextPanel(true);
     resetTerminalFind(true);
+    resetMobileKeyIntent();
     terminalApis.clear();
     paneRefs.clear();
     sidebarSelectRefs.clear();
@@ -707,6 +736,7 @@ export function TerminalTab(props: TerminalTabProps) {
     contextToken += 1;
     activeAppendToken = null;
     findToken += 1;
+    mobilePasteToken += 1;
     clearFindSubmitGuard();
     terminalApis.clear();
     paneRefs.clear();
@@ -845,6 +875,7 @@ export function TerminalTab(props: TerminalTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || contextCapturing()) return;
+    resetMobileKeyIntent();
     const terminalId = layout().activeTerminalId;
     const info =
       terminalId === ""
@@ -1043,6 +1074,7 @@ export function TerminalTab(props: TerminalTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || !canRead()) return;
+    resetMobileKeyIntent();
     if (findTarget() !== null) {
       findInputRef?.focus();
       if (findQuery() !== "") findInputRef?.setSelection(0, findQuery().length);
@@ -1187,6 +1219,7 @@ export function TerminalTab(props: TerminalTabProps) {
     if (env === null || tid === null) return;
     const state = layout();
     if (!state.terminalIds.includes(terminalId)) return;
+    if (state.activeTerminalId !== terminalId) resetMobileKeyIntent();
     focusedSidebarKey.set(null);
     const next = activateTerminalInLayout(state, terminalId);
     if (!terminalLayoutsEqual(next, state)) {
@@ -1203,6 +1236,9 @@ export function TerminalTab(props: TerminalTabProps) {
     if (env === null || tid === null) return;
     const state = layout();
     const next = activateGroupInLayout(state, groupId);
+    if (next.activeTerminalId !== state.activeTerminalId || next.activeTerminalGroupId !== state.activeTerminalGroupId) {
+      resetMobileKeyIntent();
+    }
     if (!terminalLayoutsEqual(next, state)) {
       commitLayout(env, tid, contextEpoch, next);
     }
@@ -1223,6 +1259,7 @@ export function TerminalTab(props: TerminalTabProps) {
     if (mode === "split" && !canSplitActiveGroup(layout())) return;
     const epoch = contextEpoch;
     const active = activeTerminal();
+    resetMobileKeyIntent();
     creating.set(true);
     actionError.set(null);
     try {
@@ -1269,6 +1306,7 @@ export function TerminalTab(props: TerminalTabProps) {
     const tid = threadId();
     if (env === null || tid === null || closingId() !== null) return;
     const epoch = contextEpoch;
+    resetMobileKeyIntent();
     closingId.set(terminalId);
     actionError.set(null);
     try {
@@ -1299,6 +1337,193 @@ export function TerminalTab(props: TerminalTabProps) {
   const activeExited = computed(() => {
     const active = activeTerminal();
     return active !== null && terminalExited(active.id);
+  });
+
+  const terminalHostPlatform = computed<TerminalHostPlatform>(() => {
+    const env = environmentId();
+    const descriptorName = store()?.descriptor()?.name ?? null;
+    const savedName = env === null
+      ? null
+      : (props.registry.environments().find((entry) => entry.environmentId === env)?.displayName ?? null);
+    return inferTerminalHostPlatform(descriptorName ?? savedName);
+  });
+  const mobileKeyActions = computed(() => terminalMobileKeyActions(terminalHostPlatform()));
+  const isMobileKeyActionSelected = (action: TerminalMobileKeyAction): boolean =>
+    action.kind === "modifier" && pendingMobileModifier() === action.modifier;
+  const mobileKeyBarVisible = computed(() =>
+    shouldShowTerminalMobileKeys({
+      viewportWidth: windowSize().width,
+      idiom: platform.idiom,
+      canOperate: canOperate(),
+      hasActiveTerminal: activeTerminal() !== null && layout().activeTerminalId !== "",
+      activeExited: activeExited(),
+    }) &&
+    store() !== null &&
+    layout().terminalIds.length > 0,
+  );
+  const mobileKeysDisabled = computed(() =>
+    !canOperate() ||
+    activeExited() ||
+    closingId() !== null ||
+    confirmingActionId() !== null ||
+    mobilePasting(),
+  );
+  const pendingMobileModifierLabel = computed(() => {
+    const pending = pendingMobileModifier();
+    if (pending === null) return "";
+    const action = mobileKeyActions().find(
+      (entry) => entry.kind === "modifier" && entry.modifier === pending,
+    );
+    return action?.label ?? pending;
+  });
+
+  interface MobileKeyTarget {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly epoch: number;
+    readonly terminalId: TerminalId;
+    readonly sessionGeneration: string | null;
+  }
+
+  const captureMobileKeyTarget = (): MobileKeyTarget | null => {
+    if (!canOperate()) return null;
+    const env = environmentId();
+    const tid = threadId();
+    const terminalId = layout().activeTerminalId;
+    if (env === null || tid === null || terminalId === "") return null;
+    if (!layout().terminalIds.includes(terminalId)) return null;
+    if (!terminals().some((entry) => entry.id === terminalId)) return null;
+    if (terminalExited(terminalId)) return null;
+    return {
+      environmentId: env,
+      threadId: tid,
+      epoch: contextEpoch,
+      terminalId,
+      sessionGeneration: generationOf(terminalId),
+    };
+  };
+
+  const isCurrentMobileKeyTarget = (target: MobileKeyTarget): boolean =>
+    canOperate() &&
+    environmentId() === target.environmentId &&
+    threadId() === target.threadId &&
+    contextEpoch === target.epoch &&
+    layout().activeTerminalId === target.terminalId &&
+    layout().terminalIds.includes(target.terminalId) &&
+    terminals().some((entry) => entry.id === target.terminalId) &&
+    generationOf(target.terminalId) === target.sessionGeneration &&
+    !terminalExited(target.terminalId);
+
+  const sendTerminalInputNow = (terminalId: TerminalId, data: string): boolean => {
+    if (data.length === 0 || !canOperate()) return false;
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return false;
+    if (!layout().terminalIds.includes(terminalId) || terminalExited(terminalId)) return false;
+    const epoch = contextEpoch;
+    void props.registry.sendTerminalInput(env, terminalId, data).catch((sendError) => {
+      if (tid !== null && isCurrentContext(env, tid, epoch)) {
+        actionError.set(describeError(sendError));
+      }
+    });
+    return true;
+  };
+
+  const focusActiveTerminalForMobile = (terminalId: TerminalId) => {
+    if (!canOperate() || terminalExited(terminalId)) return;
+    if (findTarget() !== null || contextPanel() !== null) return;
+    if (layout().activeTerminalId !== terminalId) return;
+    terminalApis.get(terminalId)?.focus();
+  };
+
+  const pasteTerminalClipboard = async () => {
+    const target = captureMobileKeyTarget();
+    if (target === null || mobilePasting()) return;
+    const token = ++mobilePasteToken;
+    pendingMobileModifier.set(null);
+    mobilePasting.set(true);
+    terminalApis.get(target.terminalId)?.clearInput();
+    focusActiveTerminalForMobile(target.terminalId);
+    try {
+      const text = await Clipboard.readText();
+      if (token !== mobilePasteToken || !isCurrentMobileKeyTarget(target)) return;
+      const encoded = encodeTerminalPaste(text);
+      if (encoded !== "") sendTerminalInputNow(target.terminalId, encoded);
+    } catch (pasteError) {
+      if (token === mobilePasteToken && isCurrentMobileKeyTarget(target)) {
+        actionError.set(`Could not read the clipboard: ${describeError(pasteError)}`);
+      }
+    } finally {
+      if (token === mobilePasteToken) mobilePasting.set(false);
+    }
+  };
+
+  const handleMobileKeyAction = (action: TerminalMobileKeyAction) => {
+    if (mobileKeysDisabled()) return;
+    if (action.kind === "modifier") {
+      cancelPendingMobilePaste();
+      pendingMobileModifier.update((current) =>
+        current === action.modifier ? null : action.modifier,
+      );
+      const activeId = layout().activeTerminalId;
+      if (activeId !== "") focusActiveTerminalForMobile(activeId);
+      return;
+    }
+    const target = captureMobileKeyTarget();
+    if (target === null) {
+      resetMobileKeyIntent();
+      return;
+    }
+    const api = terminalApis.get(target.terminalId);
+    if (action.kind === "clear") {
+      if (pendingMobileModifier() !== null) pendingMobileModifier.set(null);
+      cancelPendingMobilePaste();
+      api?.clearInput();
+      void requestHistoryAction("clear");
+      return;
+    }
+    const pending = pendingMobileModifier();
+    if (pending !== null) pendingMobileModifier.set(null);
+    cancelPendingMobilePaste();
+    api?.clearInput();
+    const resolved = pending === null
+      ? { kind: "write" as const, data: action.data }
+      : resolveTerminalModifiedInput({
+          data: action.data,
+          modifier: pending,
+          hostPlatform: terminalHostPlatform(),
+        });
+    if (resolved.kind === "paste") {
+      void pasteTerminalClipboard();
+      return;
+    }
+    sendTerminalInputNow(target.terminalId, resolved.data);
+    focusActiveTerminalForMobile(target.terminalId);
+  };
+
+  let lastMobileKeyContext = "";
+  effect(() => {
+    const env = environmentId();
+    const tid = threadId();
+    const activeId = layout().activeTerminalId;
+    const activeGeneration = activeId === "" ? null : generationOf(activeId);
+    const visible = mobileKeyBarVisible();
+    const operable = canOperate();
+    const exited = activeExited();
+    const closing = closingId() !== null || confirmingActionId() !== null;
+    const next = [
+      env ?? "",
+      tid ?? "",
+      activeId,
+      activeGeneration ?? "",
+      visible ? "1" : "0",
+      operable ? "1" : "0",
+      exited ? "1" : "0",
+      closing ? "1" : "0",
+    ].join("\u0000");
+    if (next === lastMobileKeyContext) return;
+    lastMobileKeyContext = next;
+    resetMobileKeyIntent();
   });
 
   effect(() => {
@@ -1401,6 +1626,7 @@ export function TerminalTab(props: TerminalTabProps) {
       nextId = adjacentVisibleTerminalId(state, terminalId, target);
     }
     if (nextId === null) return;
+    if (nextId !== state.activeTerminalId) resetMobileKeyIntent();
     const next = activateTerminalInLayout(state, nextId);
     if (!terminalLayoutsEqual(next, state)) {
       commitLayout(env, tid, contextEpoch, next);
@@ -1414,6 +1640,7 @@ export function TerminalTab(props: TerminalTabProps) {
     if (env === null || tid === null || !canOperate()) return;
     const state = layout();
     if (!state.terminalIds.includes(terminalId)) return;
+    if (state.activeTerminalId !== terminalId) resetMobileKeyIntent();
     const next = activateTerminalInLayout(state, terminalId);
     if (!terminalLayoutsEqual(next, state)) {
       commitLayout(env, tid, contextEpoch, next);
@@ -1430,6 +1657,7 @@ export function TerminalTab(props: TerminalTabProps) {
     if (state.activeTerminalId === "") return;
     const nextId = cycleTerminalInLayout(state, state.activeTerminalId, direction);
     if (nextId === null) return;
+    if (nextId !== state.activeTerminalId) resetMobileKeyIntent();
     const next = activateTerminalInLayout(state, nextId);
     if (!terminalLayoutsEqual(next, state)) {
       commitLayout(env, tid, contextEpoch, next);
@@ -1447,6 +1675,7 @@ export function TerminalTab(props: TerminalTabProps) {
     const generation = generationOf(id);
     const restart = action === "restart";
     if (!generation || (restart && !terminalExited(id))) return;
+    resetMobileKeyIntent();
     confirmingActionId.set(id);
     try {
       const result = await AlertDialog.show({
@@ -1526,6 +1755,7 @@ export function TerminalTab(props: TerminalTabProps) {
       return;
     }
     const epoch = contextEpoch;
+    resetMobileKeyIntent();
     const info = terminals().find((entry) => entry.id === terminalId) ?? null;
     if (info === null || terminalExited(terminalId)) {
       await closeTerminal(terminalId);
@@ -1561,16 +1791,26 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const handleInput = (terminalId: TerminalId, data: string) => {
-    if (!canOperate()) return;
-    const env = environmentId();
-    if (env === null) return;
-    const epoch = contextEpoch;
-    const tid = threadId();
-    void props.registry.sendTerminalInput(env, terminalId, data).catch((sendError) => {
-      if (tid !== null && isCurrentContext(env, tid, epoch)) {
-        actionError.set(describeError(sendError));
-      }
+    if (!canOperate() || data.length === 0) return;
+    if (!layout().terminalIds.includes(terminalId) || terminalExited(terminalId)) return;
+    const pending = pendingMobileModifier();
+    if (pending === null || layout().activeTerminalId !== terminalId || isTerminalDeviceReply(data)) {
+      sendTerminalInputNow(terminalId, data);
+      return;
+    }
+    pendingMobileModifier.set(null);
+    cancelPendingMobilePaste();
+    const resolved = resolveTerminalModifiedInput({
+      data,
+      modifier: pending,
+      hostPlatform: terminalHostPlatform(),
     });
+    terminalApis.get(terminalId)?.clearInput();
+    if (resolved.kind === "paste") {
+      void pasteTerminalClipboard();
+      return;
+    }
+    sendTerminalInputNow(terminalId, resolved.data);
   };
 
   const handleResize = (terminalId: TerminalId, cols: number, rows: number) => {
@@ -2345,6 +2585,63 @@ export function TerminalTab(props: TerminalTabProps) {
           </View>
         </If>
       </View>
+
+      <If when={mobileKeyBarVisible()}>
+        <View
+          testID="terminal-mobile-keys"
+          role="toolbar"
+          accessibilityLabel="Terminal touch keys"
+          class="shrink-0 border-t border-border bg-background px-2 py-1.5"
+        >
+          <View class="flex-row flex-wrap items-center gap-1">
+            <Each of={mobileKeyActions()} key={(action) => action.key}>
+              {(action) => (
+                <Button
+                  testID={`terminal-mobile-key-${action().key}`}
+                  accessibilityLabel={action().accessibilityLabel}
+                  selected={isMobileKeyActionSelected(action())}
+                  disabled={mobileKeysDisabled()}
+                  hitSlop={2}
+                  onPress={() => handleMobileKeyAction(action())}
+                  class="h-10 min-w-10 flex-row items-center justify-center rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium text-foreground transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 selected:border-primary selected:bg-primary selected:text-primary-foreground"
+                >
+                  <Text
+                    class="text-xs font-medium"
+                    classList={{
+                      "uppercase":
+                        action().kind === "modifier" || action().kind === "clear",
+                    }}
+                  >
+                    {action().label}
+                  </Text>
+                </Button>
+              )}
+            </Each>
+            <Button
+              testID="terminal-mobile-paste"
+              accessibilityLabel="Paste clipboard into terminal"
+              disabled={mobileKeysDisabled()}
+              busy={mobilePasting()}
+              hitSlop={2}
+              onPress={() => void pasteTerminalClipboard()}
+              class="h-10 min-w-10 flex-row items-center justify-center rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium text-foreground transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
+            >
+              <Text class="text-xs font-medium uppercase">
+                {mobilePasting() ? "Pasting…" : "Paste"}
+              </Text>
+            </Button>
+          </View>
+          <If when={pendingMobileModifier() !== null}>
+            <Text
+              testID="terminal-mobile-modifier-status"
+              role="status"
+              class="mt-1 text-[10px] text-muted-foreground"
+            >
+              {`${pendingMobileModifierLabel()} armed — tap a key or use the keyboard to combine`}
+            </Text>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }
