@@ -351,6 +351,42 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     record("project-profile", persisted.find(p => p.id === project.id)?.title === "Isolated scratch" &&
       persisted.find(p => p.id === original.id)?.title === original.title &&
       await reopened.inputValue() === "Isolated scratch", "only the scratch title changes and survives reload");
+
+    await page.getByTestId("settings-close").click();
+    await page.getByTestId("settings-dialog").waitFor({ state: "detached" });
+    await page.setViewportSize({ width: 390, height: 760 });
+    await page.getByTestId("workspace-show-sidebar").click();
+    await page.getByTestId("sidebar-project-scope").click();
+    const manual = page.getByTestId("sidebar-project-sort-manual");
+    await manual.click();
+    await page.getByTestId("sidebar-sort-manual-badge").waitFor();
+    await page.mouse.move(10, 10);
+    await page.screenshot({ path: path.join(evidenceDir, "sidebar-mobile.png"), animations: "disabled" });
+    const previous = page.getByTestId("sidebar-project-sort-updated_at");
+    const background = control => control.evaluate(el => getComputedStyle(el).backgroundColor);
+    const distinct = await background(manual) !== await background(previous);
+    record("sidebar-order-selection", distinct && await manual.getAttribute("aria-selected") === "true",
+      "manual order has a distinct highlight and selected state");
+    await page.keyboard.press("Escape");
+    await manual.waitFor({ state: "hidden" });
+    record("sidebar-order-menu", await page.getByTestId("mobile-sidebar-overlay").isVisible(),
+      "Escape closes only the order menu at 390px");
+    const firstAbove = async (id, other) => {
+      const row = page.getByTestId("project-" + id);
+      const sibling = page.getByTestId("project-" + other);
+      await row.waitFor();
+      await sibling.waitFor();
+      return (await row.boundingBox()).y < (await sibling.boundingBox()).y;
+    };
+    const [topId, bottomId] = await firstAbove(project.id, original.id)
+      ? [project.id, original.id] : [original.id, project.id];
+    await page.getByTestId("project-move-up-" + bottomId).click();
+    const reordered = await firstAbove(bottomId, topId);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload();
+    await page.getByTestId("sidebar-sort-manual-badge").waitFor();
+    record("sidebar-order-reload", reordered && await firstAbove(bottomId, topId),
+      "mobile manual order survives desktop reload");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

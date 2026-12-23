@@ -32,6 +32,30 @@ import {
   type ThreadTreeRow,
 } from "./logic";
 import { UiButton, UiErrorBanner, UiField } from "./primitives";
+import {
+  buildCrossGroupSameTitleHints,
+  buildGroupedThreadRows,
+  buildSidebarProjectGroups,
+  buildSidebarThreadRows,
+  ensureManualOrderSeeded,
+  isPinnedThread,
+  loadSidebarOrganizationPreferences,
+  makeSidebarProjectEntry,
+  moveProjectInOrder,
+  projectIdentityKey,
+  safeDomToken,
+  saveSidebarOrganizationPreferences,
+  sortSidebarProjectEntries,
+  threadIdentityKey,
+  withProjectGroupingOverride,
+  type SidebarOrganizationPreferences,
+  type SidebarProjectEntry,
+  type SidebarProjectGroup,
+  type SidebarProjectGroupingMode,
+  type SidebarProjectSortOrder,
+  type SidebarThreadFilter,
+  type WebStorageLike,
+} from "./sidebarOrganization";
 
 export interface SidebarProps {
   registry: ClientRegistry;
@@ -42,14 +66,8 @@ export interface SidebarProps {
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
+  organizationStorage?: WebStorageLike;
 }
-
-interface SidebarThreadTreeNode {
-  readonly thread: ThreadShell;
-  readonly children: SidebarThreadTreeNode[];
-}
-
-type SidebarThreadFilter = "all" | "running" | "pinned" | "archived";
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
 const DEFAULT_BRANCH_NAMES = new Set(["main", "master"]);
@@ -85,6 +103,33 @@ const FILTER_OPTIONS: readonly { id: SidebarThreadFilter; label: string; shortLa
   { id: "running", label: "Running", shortLabel: "Running" },
   { id: "pinned", label: "Pinned", shortLabel: "Pinned" },
   { id: "archived", label: "Archived", shortLabel: "Archived" },
+];
+
+const GROUPING_MODE_OPTIONS: readonly {
+  id: Extract<SidebarProjectGroupingMode, "separate" | "repository_path">;
+  label: string;
+  accessibilityLabel: string;
+}[] = [
+  {
+    id: "separate",
+    label: "By env",
+    accessibilityLabel: "Group projects by environment (keep separate)",
+  },
+  {
+    id: "repository_path",
+    label: "By path",
+    accessibilityLabel: "Group projects with the same workspace path",
+  },
+];
+
+const PROJECT_SORT_OPTIONS: readonly {
+  id: SidebarProjectSortOrder;
+  label: string;
+  accessibilityLabel: string;
+}[] = [
+  { id: "updated_at", label: "Recent", accessibilityLabel: "Sort projects by recent activity" },
+  { id: "created_at", label: "Created", accessibilityLabel: "Sort projects by creation time" },
+  { id: "manual", label: "Manual", accessibilityLabel: "Sort projects manually" },
 ];
 
 function filterShortLabel(filter: SidebarThreadFilter): string {
@@ -207,103 +252,12 @@ function notifyBackgroundThread(
   }
 }
 
-function isPinnedThread(thread: ThreadShell): boolean {
-  return thread.pinnedAt !== undefined && thread.pinnedAt !== null;
-}
-
-function matchesThreadFilter(thread: ThreadShell, filter: SidebarThreadFilter): boolean {
-  switch (filter) {
-    case "all":
-      return thread.archivedAt === null;
-    case "running":
-      return thread.archivedAt === null && thread.status === "running";
-    case "pinned":
-      return thread.archivedAt === null && isPinnedThread(thread);
-    case "archived":
-      return thread.archivedAt !== null;
-  }
-}
-
-function compareSidebarThreads(a: ThreadShell, b: ThreadShell): number {
-  const aPinned = isPinnedThread(a);
-  const bPinned = isPinnedThread(b);
-  if (aPinned !== bPinned) return aPinned ? -1 : 1;
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
-  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-/**
- * Flattens threads into parent/child delegation rows with pinned threads
- * first within every project, live-filtering by title, preview, branch, or project.
- */
-function buildSidebarThreadRows(
-  threads: readonly ThreadShell[],
-  query: string,
-  filter: SidebarThreadFilter,
-  projectTitle: string,
-): ThreadTreeRow[] {
-  const visible = threads.filter(
-    (thread) =>
-      thread.lineage.relationshipToParent !== "subagent" &&
-      matchesThreadFilter(thread, filter),
-  );
-  const nodeById = new Map<string, SidebarThreadTreeNode>();
-  for (const thread of visible) {
-    nodeById.set(thread.id, { thread, children: [] });
-  }
-  const roots: SidebarThreadTreeNode[] = [];
-  for (const thread of visible) {
-    const node = nodeById.get(thread.id);
-    if (node === undefined) continue;
-    const parentId = thread.lineage.parentThreadId;
-    const parent = parentId !== null ? nodeById.get(parentId) : undefined;
-    if (parent !== undefined) parent.children.push(node);
-    else roots.push(node);
-  }
-  const sortNodes = (nodes: SidebarThreadTreeNode[]): void => {
-    nodes.sort((a, b) => compareSidebarThreads(a.thread, b.thread));
-    for (const node of nodes) sortNodes(node.children);
-  };
-  sortNodes(roots);
-
-  const normalizedQuery = query.trim().toLowerCase();
-  const projectMatches =
-    normalizedQuery !== "" && projectTitle.toLowerCase().includes(normalizedQuery);
-  const matches = (thread: ThreadShell): boolean => {
-    if (normalizedQuery === "" || projectMatches) return true;
-    if (thread.title.toLowerCase().includes(normalizedQuery)) return true;
-    if ((thread.latestMessagePreview ?? "").toLowerCase().includes(normalizedQuery)) return true;
-    if ((thread.workspace?.branch ?? "").toLowerCase().includes(normalizedQuery)) return true;
-    return false;
-  };
-
-  const included = new Map<SidebarThreadTreeNode, boolean>();
-  const computeIncluded = (node: SidebarThreadTreeNode): boolean => {
-    let childIncluded = false;
-    for (const child of node.children) {
-      if (computeIncluded(child)) childIncluded = true;
-    }
-    const value = matches(node.thread) || childIncluded;
-    included.set(node, value);
-    return value;
-  };
-  for (const root of roots) computeIncluded(root);
-
-  const rows: ThreadTreeRow[] = [];
-  const walk = (node: SidebarThreadTreeNode, depth: number): void => {
-    if (included.get(node) !== true) return;
-    const children = node.children.filter((child) => included.get(child) === true);
-    rows.push({ thread: node.thread, depth, childCount: children.length });
-    for (const child of children) walk(child, depth + 1);
-  };
-  for (const root of roots) walk(root, 0);
-  return rows;
-}
-
 export function Sidebar(props: SidebarProps) {
   const searchQuery = signal("");
   const threadFilter = signal<SidebarThreadFilter>("all");
+  const orgPrefs = signal<SidebarOrganizationPreferences>(
+    loadSidebarOrganizationPreferences(props.organizationStorage),
+  );
   const scopeMenuOpen = signal(false);
   const projectScopeQuery = signal("");
   const scopedProjectTarget = signal<{ environmentId: EnvironmentId; projectId: ProjectId } | null>(null);
@@ -330,39 +284,69 @@ export function Sidebar(props: SidebarProps) {
   const notificationsEnabled = signal(false);
   const previousThreadStatuses = new Map<string, ThreadStatus>();
 
+  const updateOrgPrefs = (
+    updater: (current: SidebarOrganizationPreferences) => SidebarOrganizationPreferences,
+  ) => {
+    const next = updater(orgPrefs());
+    orgPrefs.set(next);
+    saveSidebarOrganizationPreferences(next, props.organizationStorage);
+  };
+
   const entries = computed(() => props.registry.allEnvironmentEntries());
   const defaultEnvId = computed<EnvironmentId | null>(
     () => props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null,
   );
-  const allScopeProjects = computed(() => {
-    const list: Array<{
-      environmentId: EnvironmentId;
-      environmentName: string;
-      project: ProjectShell;
-      pathHint: string | null;
-      sameTitleCount: number;
-    }> = [];
-    const titleCounts = new Map<string, number>();
+  const threadsByEnv = computed(() => {
+    const map = new Map<EnvironmentId, readonly ThreadShell[]>();
     for (const entry of entries()) {
-      for (const project of entry.store.projects()) {
-        const key = project.title.trim().toLowerCase();
-        titleCounts.set(key, (titleCounts.get(key) ?? 0) + 1);
-      }
+      map.set(entry.environmentId, entry.store.threads());
     }
+    return map;
+  });
+  const allProjectEntries = computed<SidebarProjectEntry[]>(() => {
+    const list: SidebarProjectEntry[] = [];
     for (const entry of entries()) {
-      const sameTitleMap = buildSameTitleProjectMap(entry.store.projects());
+      const connectionState = entry.store.connectionState();
       for (const project of entry.store.projects()) {
-        const key = project.title.trim().toLowerCase();
-        list.push({
-          environmentId: entry.environmentId,
-          environmentName: entry.saved.displayName,
-          project,
-          pathHint: sameTitleMap.get(project.id) ?? null,
-          sameTitleCount: titleCounts.get(key) ?? 1,
-        });
+        list.push(
+          makeSidebarProjectEntry(
+            entry.environmentId,
+            entry.saved.displayName,
+            connectionState,
+            project,
+          ),
+        );
       }
     }
     return list;
+  });
+  const groupedProjects = computed(() =>
+    buildSidebarProjectGroups({
+      entries: allProjectEntries(),
+      threadsByEnv: threadsByEnv(),
+      preferences: orgPrefs(),
+      activeEnvironmentId: props.registry.activeEnvironmentId(),
+    }),
+  );
+  const allScopeProjects = computed(() => {
+    const rawItems = allProjectEntries().map((item) => ({
+      groupKey: item.identityKey,
+      displayName: item.project.title,
+      representative: item,
+      spansEnvironments: false,
+    }));
+    const crossHints = buildCrossGroupSameTitleHints(rawItems);
+    return allProjectEntries().map((item) => {
+      const hintInfo = crossHints.get(item.identityKey);
+      return {
+        environmentId: item.environmentId,
+        environmentName: item.environmentName,
+        project: item.project,
+        identityKey: item.identityKey,
+        pathHint: hintInfo?.hint ?? null,
+        sameTitleCount: hintInfo?.count ?? 1,
+      };
+    });
   });
   const effectiveScopedProject = computed(() => {
     const target = scopedProjectTarget();
@@ -375,6 +359,37 @@ export function Sidebar(props: SidebarProps) {
       ) ?? null
     );
   });
+  const visibleProjectGroups = computed(() => {
+    const scoped = effectiveScopedProject();
+    const q = searchQuery().trim();
+    const filter = threadFilter();
+    const envThreads = threadsByEnv();
+    return groupedProjects().filter((group) => {
+      if (
+        scoped !== null &&
+        !group.members.some(
+          (member) =>
+            member.environmentId === scoped.environmentId &&
+            member.project.id === scoped.project.id,
+        )
+      ) {
+        return false;
+      }
+      if (q === "") return true;
+      return (
+        buildGroupedThreadRows(
+          group.members,
+          envThreads,
+          q,
+          filter,
+          group.displayName,
+        ).length > 0
+      );
+    });
+  });
+  const visibleGroupKeyRows = computed(() =>
+    visibleProjectGroups().map((group) => group.members.map((member) => member.identityKey)),
+  );
   const filteredScopeProjects = computed(() => {
     const q = projectScopeQuery().trim().toLowerCase();
     const list = allScopeProjects();
@@ -387,7 +402,11 @@ export function Sidebar(props: SidebarProps) {
     );
   });
   const hasActiveScopeOrFilter = computed(
-    () => threadFilter() !== "all" || effectiveScopedProject() !== null,
+    () =>
+      threadFilter() !== "all" ||
+      effectiveScopedProject() !== null ||
+      orgPrefs().projectGroupingMode !== "separate" ||
+      orgPrefs().projectSortOrder === "manual",
   );
   const singleEnvEntry = computed(() => {
     const list = entries();
@@ -484,7 +503,7 @@ export function Sidebar(props: SidebarProps) {
     const nextStatuses = new Map<string, ThreadStatus>();
     for (const entry of currentEntries) {
       for (const thread of entry.store.threads()) {
-        const key = `${entry.environmentId}:${thread.id}`;
+        const key = threadIdentityKey(entry.environmentId, thread.id);
         nextStatuses.set(key, thread.status);
         const previous = previousThreadStatuses.get(key);
         const isBackground =
@@ -522,6 +541,96 @@ export function Sidebar(props: SidebarProps) {
     collapsedProjects.set(next);
     void saveCollapsedProjects(next).catch((error) => {
       sidebarError.set(describeError(error));
+    });
+  };
+
+  const toggleGroupCollapsed = (groupKey: string) => {
+    updateOrgPrefs((current) => {
+      const nextCollapsed = { ...current.collapsedGroups };
+      if (nextCollapsed[groupKey] === true) {
+        delete nextCollapsed[groupKey];
+      } else {
+        nextCollapsed[groupKey] = true;
+      }
+      return { ...current, collapsedGroups: nextCollapsed };
+    });
+  };
+
+  const setGroupingMode = (mode: SidebarProjectGroupingMode) => {
+    updateOrgPrefs((current) => ({ ...current, projectGroupingMode: mode }));
+  };
+
+  const setProjectSortOrder = (sortOrder: SidebarProjectSortOrder) => {
+    updateOrgPrefs((current) => {
+      if (sortOrder !== "manual") {
+        return { ...current, projectSortOrder: sortOrder };
+      }
+      const seedKeys =
+        current.projectGroupingMode === "separate"
+          ? entries().flatMap((entry) =>
+              sortSidebarProjectEntries(
+                entry.store
+                  .projects()
+                  .map((project) =>
+                    makeSidebarProjectEntry(
+                      entry.environmentId,
+                      entry.saved.displayName,
+                      entry.store.connectionState(),
+                      project,
+                    ),
+                  ),
+                threadsByEnv(),
+                current.projectSortOrder,
+                current.manualProjectOrder,
+              ).map((item) => item.identityKey),
+            )
+          : groupedProjects().flatMap((group) => group.members.map((m) => m.identityKey));
+      return {
+        ...current,
+        projectSortOrder: "manual",
+        manualProjectOrder: ensureManualOrderSeeded(current.manualProjectOrder, seedKeys),
+      };
+    });
+  };
+
+  const resetManualProjectOrder = () => {
+    updateOrgPrefs((current) => ({
+      ...current,
+      manualProjectOrder: [],
+    }));
+  };
+
+  const setProjectGroupingOverride = (
+    overrideKey: string,
+    selection: SidebarProjectGroupingMode | "inherit",
+  ) => {
+    updateOrgPrefs((current) => ({
+      ...current,
+      projectGroupingOverrides: withProjectGroupingOverride(
+        current.projectGroupingOverrides,
+        overrideKey,
+        selection,
+      ),
+    }));
+  };
+
+  const moveProjectRows = (
+    visibleKeyRows: ReadonlyArray<readonly string[]>,
+    fromIndex: number,
+    direction: "up" | "down",
+  ) => {
+    updateOrgPrefs((current) => {
+      const seeded = ensureManualOrderSeeded(
+        current.manualProjectOrder,
+        visibleKeyRows.flat(),
+      );
+      const moved = moveProjectInOrder(seeded, visibleKeyRows, fromIndex, direction);
+      if (moved === null) return current;
+      return {
+        ...current,
+        projectSortOrder: "manual",
+        manualProjectOrder: moved,
+      };
     });
   };
 
@@ -766,6 +875,7 @@ export function Sidebar(props: SidebarProps) {
           align="start"
           offset={6}
           popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
+          style={{ maxWidth: 268 }}
           trigger={
             <Button
               ref={(el) => {
@@ -931,6 +1041,7 @@ export function Sidebar(props: SidebarProps) {
                     <Button
                       accessibilityLabel={`Filter threads: ${option().label}`}
                       onPress={() => threadFilter.set(option().id)}
+                      accessibilityState={{ selected: threadFilter() === option().id }}
                       testID={`sidebar-scope-filter-${option().id}`}
                       class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
                       classList={{
@@ -944,6 +1055,81 @@ export function Sidebar(props: SidebarProps) {
                     </Button>
                   )}
                 </Each>
+              </View>
+            </View>
+
+            <View class="h-px bg-border/60" />
+
+            <View class="gap-1.5 px-1">
+              <View class="gap-1">
+                <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Project grouping
+                </Text>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Each of={GROUPING_MODE_OPTIONS} key={(option) => option.id}>
+                    {(option) => (
+                      <Button
+                        accessibilityLabel={option().accessibilityLabel}
+                        onPress={() => setGroupingMode(option().id)}
+                        accessibilityState={{ selected: orgPrefs().projectGroupingMode === option().id }}
+                        testID={`sidebar-grouping-${option().id}`}
+                        class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
+                        classList={{
+                          "border-border bg-accent text-accent-foreground":
+                            orgPrefs().projectGroupingMode === option().id,
+                          "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                            orgPrefs().projectGroupingMode !== option().id,
+                        }}
+                      >
+                        <Text class="text-xs font-medium">{option().label}</Text>
+                      </Button>
+                    )}
+                  </Each>
+                </View>
+              </View>
+
+              <View class="gap-1">
+                <View class="flex-row items-center justify-between px-1">
+                  <Text class="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Project order
+                  </Text>
+                  <If
+                    when={
+                      orgPrefs().projectSortOrder === "manual" &&
+                      orgPrefs().manualProjectOrder.length > 0
+                    }
+                  >
+                    <Button
+                      accessibilityLabel="Reset manual project order"
+                      onPress={resetManualProjectOrder}
+                      testID="sidebar-project-order-reset"
+                      class="rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                    >
+                      <Text class="text-[10px]">Reset</Text>
+                    </Button>
+                  </If>
+                </View>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Each of={PROJECT_SORT_OPTIONS} key={(option) => option.id}>
+                    {(option) => (
+                      <Button
+                        accessibilityLabel={option().accessibilityLabel}
+                        onPress={() => setProjectSortOrder(option().id)}
+                        accessibilityState={{ selected: orgPrefs().projectSortOrder === option().id }}
+                        testID={`sidebar-project-sort-${option().id}`}
+                        class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
+                        classList={{
+                          "border-border bg-accent text-accent-foreground":
+                            orgPrefs().projectSortOrder === option().id,
+                          "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                            orgPrefs().projectSortOrder !== option().id,
+                        }}
+                      >
+                        <Text class="text-xs font-medium">{option().label}</Text>
+                      </Button>
+                    )}
+                  </Each>
+                </View>
               </View>
             </View>
 
@@ -997,13 +1183,19 @@ export function Sidebar(props: SidebarProps) {
             {(scoped) => (
               <Button
                 onPress={() => scopedProjectTarget.set(null)}
-                accessibilityLabel={`Clear project scope ${scoped().project.title}`}
+                accessibilityLabel={
+                  scoped().sameTitleCount > 1
+                    ? `Clear project scope ${scoped().project.title} (${scoped().pathHint ?? scoped().environmentName})`
+                    : `Clear project scope ${scoped().project.title}`
+                }
                 testID="sidebar-scope-clear"
                 class="h-5 max-w-full flex-row items-center gap-1 rounded-full bg-sidebar-accent px-2 transition hover:bg-sidebar-accent/80 active:opacity-80"
               >
                 <UiIcon name="folder" class="size-2.5 shrink-0 tint-muted-foreground" />
                 <Text class="truncate text-[11px] font-medium text-sidebar-accent-foreground">
-                  {scoped().project.title}
+                  {scoped().sameTitleCount > 1 && scoped().pathHint !== null
+                    ? `${scoped().project.title} · ${scoped().pathHint}`
+                    : scoped().project.title}
                 </Text>
                 <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
               </Button>
@@ -1018,6 +1210,32 @@ export function Sidebar(props: SidebarProps) {
             >
               <Text class="text-[11px] font-medium text-sidebar-accent-foreground">
                 {`Filtering: ${filterShortLabel(threadFilter())}`}
+              </Text>
+              <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
+            </Button>
+          </If>
+          <If when={orgPrefs().projectGroupingMode !== "separate"}>
+            <Button
+              onPress={() => setGroupingMode("separate")}
+              accessibilityLabel="Switch back to grouping projects by environment"
+              testID="sidebar-grouping-clear"
+              class="h-5 flex-row items-center gap-1 rounded-full bg-sidebar-accent px-2 transition hover:bg-sidebar-accent/80 active:opacity-80"
+            >
+              <Text class="text-[11px] font-medium text-sidebar-accent-foreground">
+                Grouped by path
+              </Text>
+              <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
+            </Button>
+          </If>
+          <If when={orgPrefs().projectSortOrder === "manual"}>
+            <Button
+              onPress={() => setProjectSortOrder("updated_at")}
+              accessibilityLabel="Switch back to sorting projects by recent activity"
+              testID="sidebar-sort-manual-badge"
+              class="h-5 flex-row items-center gap-1 rounded-full bg-sidebar-accent px-2 transition hover:bg-sidebar-accent/80 active:opacity-80"
+            >
+              <Text class="text-[11px] font-medium text-sidebar-accent-foreground">
+                Manual order
               </Text>
               <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
             </Button>
@@ -1037,42 +1255,106 @@ export function Sidebar(props: SidebarProps) {
           </View>
         </If>
 
-        <Each of={visibleEntries()} key={(entry) => entry.environmentId}>
-          {(entry) => (
-            <EnvironmentSection
-              registry={props.registry}
-              environmentId={entry().environmentId}
-              isSingleEnvironment={entries().length === 1}
-              searchQuery={searchQuery()}
-              threadFilter={threadFilter()}
-              scopedProjectId={
-                effectiveScopedProject()?.environmentId === entry().environmentId
-                  ? effectiveScopedProject()!.project.id
-                  : null
-              }
-              addProjectOpen={addProjectEnvId() === entry().environmentId}
-              onToggleAddProject={(triggerRef) => {
-                if (addProjectEnvId() === entry().environmentId) {
-                  addProjectEnvId.set(null);
-                  return;
+        <If when={orgPrefs().projectGroupingMode === "separate"}>
+          <Each of={visibleEntries()} key={(entry) => entry.environmentId}>
+            {(entry) => (
+              <EnvironmentSection
+                registry={props.registry}
+                environmentId={entry().environmentId}
+                isSingleEnvironment={entries().length === 1}
+                searchQuery={searchQuery}
+                threadFilter={threadFilter}
+                scopedProjectId={computed(() =>
+                  effectiveScopedProject()?.environmentId === entry().environmentId
+                    ? effectiveScopedProject()!.project.id
+                    : null,
+                )}
+                orgPrefs={orgPrefs}
+                threadsByEnv={threadsByEnv}
+                addProjectOpen={computed(() => addProjectEnvId() === entry().environmentId)}
+                onToggleAddProject={(triggerRef) => {
+                  if (addProjectEnvId() === entry().environmentId) {
+                    addProjectEnvId.set(null);
+                    return;
+                  }
+                  lastAddProjectTrigger = triggerRef ?? headerAddProjectRef;
+                  addProjectInitialMode.set("path");
+                  addProjectEnvId.set(entry().environmentId);
+                }}
+                onCloseAddProject={() => addProjectEnvId.set(null)}
+                onCreateThread={(environmentId, projectId, mode) =>
+                  void createThread(environmentId, projectId, mode)
                 }
-                lastAddProjectTrigger = triggerRef ?? headerAddProjectRef;
-                addProjectInitialMode.set("path");
-                addProjectEnvId.set(entry().environmentId);
-              }}
-              onCloseAddProject={() => addProjectEnvId.set(null)}
-              onCreateThread={(environmentId, projectId, mode) =>
-                void createThread(environmentId, projectId, mode)
-              }
-              onOpenProjectSettings={openProjectSettingsFor}
-              onRequestDeleteProject={(environmentId, project, threadCount) =>
-                deleteProjectTarget.set({ environmentId, project, threadCount })
-              }
-              collapsedProjects={collapsedProjects}
-              onToggleProjectCollapsed={toggleProjectCollapsed}
-            />
-          )}
-        </Each>
+                onOpenProjectSettings={openProjectSettingsFor}
+                onRequestDeleteProject={(environmentId, project, threadCount) =>
+                  deleteProjectTarget.set({ environmentId, project, threadCount })
+                }
+                collapsedProjects={collapsedProjects}
+                onToggleProjectCollapsed={toggleProjectCollapsed}
+                onMoveProject={moveProjectRows}
+                onSetProjectGroupingOverride={setProjectGroupingOverride}
+              />
+            )}
+          </Each>
+        </If>
+
+        <If when={orgPrefs().projectGroupingMode !== "separate" && entries().length > 0}>
+          <If when={allProjectEntries().length === 0}>
+            <View class="gap-1 px-2 py-1">
+              <Text class="text-xs text-muted-foreground">No projects yet</Text>
+              <Text class="text-xs text-muted-foreground/60">
+                Add a workspace directory to start a thread.
+              </Text>
+            </View>
+          </If>
+          <If
+            when={
+              allProjectEntries().length > 0 &&
+              searchQuery().trim() !== "" &&
+              visibleProjectGroups().length === 0
+            }
+          >
+            <Text class="px-2.5 py-1 text-xs text-muted-foreground/70">No matching threads.</Text>
+          </If>
+          <If when={visibleProjectGroups().length > 0}>
+            <View class="gap-1.5" testID="sidebar-grouped-projects">
+              <Each of={visibleProjectGroups()} key={(group) => group.groupKey}>
+                {(group, index) => (
+                  <GroupedProjectSection
+                    registry={props.registry}
+                    group={group}
+                    threadsByEnv={threadsByEnv}
+                    searchQuery={searchQuery}
+                    threadFilter={threadFilter}
+                    showEnvironmentLabels={computed(() => entries().length > 1)}
+                    collapsed={computed(
+                      () =>
+                        searchQuery().trim() === "" &&
+                        orgPrefs().collapsedGroups[group().groupKey] === true,
+                    )}
+                    orgPrefs={orgPrefs}
+                    canMoveUp={computed(() => index() > 0)}
+                    canMoveDown={computed(
+                      () => index() < visibleProjectGroups().length - 1,
+                    )}
+                    onToggleCollapsed={() => toggleGroupCollapsed(group().groupKey)}
+                    onCreateThread={(environmentId, projectId, mode) =>
+                      void createThread(environmentId, projectId, mode)
+                    }
+                    onOpenProjectSettings={openProjectSettingsFor}
+                    onRequestDeleteProject={(environmentId, project, threadCount) =>
+                      deleteProjectTarget.set({ environmentId, project, threadCount })
+                    }
+                    onMove={(direction) =>
+                      moveProjectRows(visibleGroupKeyRows(), index(), direction)
+                    }
+                    onSetGroupingOverride={setProjectGroupingOverride}
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
+        </If>
       </Scroll>
 
       <View
@@ -1152,10 +1434,12 @@ interface EnvironmentSectionProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
   isSingleEnvironment: boolean;
-  searchQuery: string;
-  threadFilter: SidebarThreadFilter;
-  scopedProjectId: ProjectId | null;
-  addProjectOpen: boolean;
+  searchQuery: Accessor<string>;
+  threadFilter: Accessor<SidebarThreadFilter>;
+  scopedProjectId: Accessor<ProjectId | null>;
+  orgPrefs: Accessor<SidebarOrganizationPreferences>;
+  threadsByEnv: Accessor<ReadonlyMap<EnvironmentId, readonly ThreadShell[]>>;
+  addProjectOpen: Accessor<boolean>;
   onToggleAddProject: (triggerRef?: ViewRef | null) => void;
   onCloseAddProject: () => void;
   onCreateThread: (
@@ -1171,6 +1455,15 @@ interface EnvironmentSectionProps {
   ) => void;
   collapsedProjects: Accessor<Record<string, boolean>>;
   onToggleProjectCollapsed: (environmentId: EnvironmentId, projectId: ProjectId) => void;
+  onMoveProject: (
+    visibleKeyRows: ReadonlyArray<readonly string[]>,
+    fromIndex: number,
+    direction: "up" | "down",
+  ) => void;
+  onSetProjectGroupingOverride: (
+    overrideKey: string,
+    selection: SidebarProjectGroupingMode | "inherit",
+  ) => void;
 }
 
 function EnvironmentSection(props: EnvironmentSectionProps) {
@@ -1195,24 +1488,45 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
   const isActiveEnvironment = computed(
     () => props.registry.activeEnvironmentId() === props.environmentId,
   );
-  const searching = computed(() => props.searchQuery.trim() !== "");
+  const searching = computed(() => props.searchQuery().trim() !== "");
   const visibleProjects = computed(() => {
-    const scopedId = props.scopedProjectId;
+    const scopedId = props.scopedProjectId();
     const base =
       scopedId !== null ? projects().filter((project) => project.id === scopedId) : projects();
-    if (!searching()) return base;
-    const currentStore = store();
-    const threads = currentStore?.threads() ?? [];
-    return base.filter(
-      (project) =>
-        buildSidebarThreadRows(
-          threads.filter((thread) => thread.projectId === project.id),
-          props.searchQuery,
-          props.threadFilter,
-          project.title,
-        ).length > 0,
+    const threadsMap = props.threadsByEnv();
+    const prefs = props.orgPrefs();
+    const filtered = !searching()
+      ? base
+      : (() => {
+          const threads = threadsMap.get(props.environmentId) ?? [];
+          return base.filter(
+            (project) =>
+              buildSidebarThreadRows(
+                threads.filter((thread) => thread.projectId === project.id),
+                props.searchQuery(),
+                props.threadFilter(),
+                project.title,
+              ).length > 0,
+          );
+        })();
+    const wrapped = filtered.map((project) =>
+      makeSidebarProjectEntry(
+        props.environmentId,
+        displayName(),
+        connectionState(),
+        project,
+      ),
     );
+    return sortSidebarProjectEntries(
+      wrapped,
+      threadsMap,
+      prefs.projectSortOrder,
+      prefs.manualProjectOrder,
+    ).map((item) => item.project);
   });
+  const visibleKeyRows = computed(() =>
+    visibleProjects().map((project) => [projectIdentityKey(props.environmentId, project.id)]),
+  );
 
   const showMachineHeader = computed(
     () => !props.isSingleEnvironment || projects().length === 0,
@@ -1257,14 +1571,14 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
             }
             class="size-6 items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             classList={{
-              "bg-accent text-foreground": props.addProjectOpen,
-              "bg-transparent hover:bg-accent/80": !props.addProjectOpen,
+              "bg-accent text-foreground": props.addProjectOpen(),
+              "bg-transparent hover:bg-accent/80": !props.addProjectOpen(),
             }}
           >
             <UiIcon
               name="plus"
               class={
-                props.addProjectOpen
+                props.addProjectOpen()
                   ? "size-3 shrink-0 tint-foreground"
                   : "size-3 shrink-0 tint-muted-foreground"
               }
@@ -1307,14 +1621,23 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
       <If when={visibleProjects().length > 0}>
         <View class="gap-1.5">
           <Each of={visibleProjects()} key={(project) => project.id}>
-            {(project) => (
+            {(project, index) => (
               <ProjectSection
                 registry={props.registry}
                 environmentId={props.environmentId}
                 project={project}
-                pathHint={sameTitleHints().get(project().id) ?? null}
+                pathHint={computed(() => sameTitleHints().get(project().id) ?? null)}
                 searchQuery={props.searchQuery}
                 threadFilter={props.threadFilter}
+                projectSortOrder={computed(() => props.orgPrefs().projectSortOrder)}
+                groupingOverride={computed(
+                  () =>
+                    props.orgPrefs().projectGroupingOverrides[
+                      projectIdentityKey(props.environmentId, project().id)
+                    ],
+                )}
+                canMoveUp={computed(() => index() > 0)}
+                canMoveDown={computed(() => index() < visibleProjects().length - 1)}
                 onCreateThread={(projectId, mode) =>
                   props.onCreateThread(props.environmentId, projectId, mode)
                 }
@@ -1327,6 +1650,15 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 collapsedProjects={props.collapsedProjects}
                 onToggleCollapsed={() =>
                   props.onToggleProjectCollapsed(props.environmentId, project().id)
+                }
+                onMove={(direction) =>
+                  props.onMoveProject(visibleKeyRows(), index(), direction)
+                }
+                onSetGroupingOverride={(selection) =>
+                  props.onSetProjectGroupingOverride(
+                    projectIdentityKey(props.environmentId, project().id),
+                    selection,
+                  )
                 }
               />
             )}
@@ -1341,14 +1673,20 @@ interface ProjectSectionProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
   project: Accessor<ProjectShell>;
-  pathHint: string | null;
-  searchQuery: string;
-  threadFilter: SidebarThreadFilter;
+  pathHint: Accessor<string | null>;
+  searchQuery: Accessor<string>;
+  threadFilter: Accessor<SidebarThreadFilter>;
+  projectSortOrder: Accessor<SidebarProjectSortOrder>;
+  groupingOverride: Accessor<SidebarProjectGroupingMode | undefined>;
+  canMoveUp: Accessor<boolean>;
+  canMoveDown: Accessor<boolean>;
   onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
   onOpenProjectSettings: (projectId: ProjectId) => void;
   onRequestDeleteProject: (project: ProjectShell, threadCount: number) => void;
   collapsedProjects: Accessor<Record<string, boolean>>;
   onToggleCollapsed: () => void;
+  onMove: (direction: "up" | "down") => void;
+  onSetGroupingOverride: (selection: SidebarProjectGroupingMode | "inherit") => void;
 }
 
 function ProjectSection(props: ProjectSectionProps) {
@@ -1368,8 +1706,8 @@ function ProjectSection(props: ProjectSectionProps) {
   const rows = computed(() =>
     buildSidebarThreadRows(
       projectThreads(),
-      props.searchQuery,
-      props.threadFilter,
+      props.searchQuery(),
+      props.threadFilter(),
       props.project().title,
     ),
   );
@@ -1392,14 +1730,14 @@ function ProjectSection(props: ProjectSectionProps) {
       (thread) => thread.lineage.relationshipToParent !== "subagent",
     );
     if (!hasTopLevelThreads) return "No threads yet.";
-    if (props.threadFilter === "running") return "No running threads.";
-    if (props.threadFilter === "pinned") return "No pinned threads.";
-    if (props.threadFilter === "archived") return "No archived threads.";
+    if (props.threadFilter() === "running") return "No running threads.";
+    if (props.threadFilter() === "pinned") return "No pinned threads.";
+    if (props.threadFilter() === "archived") return "No archived threads.";
     return "No threads yet.";
   });
   const collapsed = computed(
     () =>
-      props.searchQuery.trim() === "" &&
+      props.searchQuery().trim() === "" &&
       props.collapsedProjects()[`${props.environmentId}:${props.project().id}`] === true,
   );
   const showCollapsedCount = computed(
@@ -1409,8 +1747,9 @@ function ProjectSection(props: ProjectSectionProps) {
   const openProjectMenu = (event?: ContextMenuEvent) => {
     const project = props.project();
     const threadCount = projectThreads().length;
+    const currentOverride = props.groupingOverride();
     const items: Array<
-      | { label: string; onSelect: () => void }
+      | { label: string; disabled?: boolean; onSelect: () => void }
       | { type: "separator" }
     > = [
       {
@@ -1427,6 +1766,36 @@ function ProjectSection(props: ProjectSectionProps) {
           void copyTextToClipboard(project.workspaceRoot)?.catch(() => undefined);
         },
       },
+      { type: "separator" },
+      {
+        label: "Move project up",
+        disabled: !props.canMoveUp(),
+        onSelect: () => props.onMove("up"),
+      },
+      {
+        label: "Move project down",
+        disabled: !props.canMoveDown(),
+        onSelect: () => props.onMove("down"),
+      },
+      { type: "separator" },
+      {
+        label:
+          currentOverride === "repository_path"
+            ? "Use default grouping"
+            : "Always group by path",
+        onSelect: () =>
+          props.onSetGroupingOverride(
+            currentOverride === "repository_path" ? "inherit" : "repository_path",
+          ),
+      },
+      ...(currentOverride === "separate"
+        ? [
+            {
+              label: "Use default grouping",
+              onSelect: () => props.onSetGroupingOverride("inherit"),
+            },
+          ]
+        : []),
       { type: "separator" },
       {
         label: "Project settings…",
@@ -1457,10 +1826,10 @@ function ProjectSection(props: ProjectSectionProps) {
         <Button
           onPress={props.onToggleCollapsed}
           accessibilityLabel={
-            props.pathHint !== null
+            props.pathHint() !== null
               ? collapsed()
-                ? `Expand project ${props.project().title} (${props.pathHint})`
-                : `Collapse project ${props.project().title} (${props.pathHint})`
+                ? `Expand project ${props.project().title} (${props.pathHint()})`
+                : `Collapse project ${props.project().title} (${props.pathHint()})`
               : collapsed()
                 ? `Expand project ${props.project().title}`
                 : `Collapse project ${props.project().title}`
@@ -1479,12 +1848,12 @@ function ProjectSection(props: ProjectSectionProps) {
             <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
               {props.project().title}
             </Text>
-            <If when={props.pathHint !== null}>
+            <If when={props.pathHint() !== null}>
               <Text
                 class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
                 style={{ maxWidth: 92 }}
               >
-                {props.pathHint!}
+                {props.pathHint()!}
               </Text>
             </If>
           </View>
@@ -1501,13 +1870,37 @@ function ProjectSection(props: ProjectSectionProps) {
           </View>
         </Button>
 
+        <If when={props.projectSortOrder() === "manual"}>
+          <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
+            <UiIconButton
+              icon="chevronUp"
+              size="xs"
+              disabled={!props.canMoveUp()}
+              accessibilityLabel={`Move project ${props.project().title} up`}
+              onPress={() => props.onMove("up")}
+              testID={`project-move-up-${props.project().id}`}
+            />
+            <UiIconButton
+              icon="chevronDown"
+              size="xs"
+              disabled={!props.canMoveDown()}
+              accessibilityLabel={`Move project ${props.project().title} down`}
+              onPress={() => props.onMove("down")}
+              testID={`project-move-down-${props.project().id}`}
+            />
+          </View>
+        </If>
+
         <View
-          class="absolute inset-y-0 right-7 flex-row items-center gap-0.5 transition-opacity"
+          class="absolute inset-y-0 flex-row items-center gap-0.5 transition-opacity"
           classList={{
             "opacity-100": hovered(),
             "opacity-0": !hovered(),
           }}
-          style={{ pointerEvents: hovered() ? "auto" : "none" }}
+          style={{
+            right: props.projectSortOrder() === "manual" ? 84 : 28,
+            pointerEvents: hovered() ? "auto" : "none",
+          }}
         >
           <UiIconButton
             icon="plus"
@@ -1548,9 +1941,391 @@ function ProjectSection(props: ProjectSectionProps) {
   );
 }
 
+interface GroupedProjectSectionProps {
+  registry: ClientRegistry;
+  group: Accessor<SidebarProjectGroup>;
+  threadsByEnv: Accessor<ReadonlyMap<EnvironmentId, readonly ThreadShell[]>>;
+  searchQuery: Accessor<string>;
+  threadFilter: Accessor<SidebarThreadFilter>;
+  showEnvironmentLabels: Accessor<boolean>;
+  collapsed: Accessor<boolean>;
+  orgPrefs: Accessor<SidebarOrganizationPreferences>;
+  canMoveUp: Accessor<boolean>;
+  canMoveDown: Accessor<boolean>;
+  onToggleCollapsed: () => void;
+  onCreateThread: (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    mode: WorkspaceMode,
+  ) => void;
+  onOpenProjectSettings: (environmentId: EnvironmentId, projectId: ProjectId) => void;
+  onRequestDeleteProject: (
+    environmentId: EnvironmentId,
+    project: ProjectShell,
+    threadCount: number,
+  ) => void;
+  onMove: (direction: "up" | "down") => void;
+  onSetGroupingOverride: (
+    overrideKey: string,
+    selection: SidebarProjectGroupingMode | "inherit",
+  ) => void;
+}
+
+function GroupedProjectSection(props: GroupedProjectSectionProps) {
+  const hovered = signal(false);
+  const rows = computed(() =>
+    buildGroupedThreadRows(
+      props.group().members,
+      props.threadsByEnv(),
+      props.searchQuery(),
+      props.threadFilter(),
+      props.group().displayName,
+    ),
+  );
+  const runningSubagentsByThreadKey = computed(() => {
+    const counts = new Map<string, number>();
+    const envThreads = props.threadsByEnv();
+    for (const member of props.group().members) {
+      const threads = envThreads.get(member.environmentId) ?? [];
+      for (const thread of threads) {
+        const parentId = thread.lineage.parentThreadId;
+        if (
+          thread.projectId === member.project.id &&
+          parentId !== null &&
+          thread.lineage.relationshipToParent === "subagent" &&
+          thread.status === "running"
+        ) {
+          const parentKey = threadIdentityKey(member.environmentId, parentId);
+          counts.set(parentKey, (counts.get(parentKey) ?? 0) + 1);
+        }
+      }
+    }
+    return counts;
+  });
+  const totalThreadCount = computed(() => {
+    let count = 0;
+    const envThreads = props.threadsByEnv();
+    for (const member of props.group().members) {
+      const threads = envThreads.get(member.environmentId) ?? [];
+      for (const thread of threads) {
+        if (thread.projectId === member.project.id) count += 1;
+      }
+    }
+    return count;
+  });
+  const emptyText = computed(() => {
+    if (props.threadFilter() === "running") return "No running threads.";
+    if (props.threadFilter() === "pinned") return "No pinned threads.";
+    if (props.threadFilter() === "archived") return "No archived threads.";
+    return "No threads yet.";
+  });
+  const showCollapsedCount = computed(
+    () => props.collapsed() && !hovered() && rows().length > 0,
+  );
+  const singleEnvBadge = computed(() => {
+    const group = props.group();
+    if (!props.showEnvironmentLabels() || group.members.length !== 1) return null;
+    return group.representative.environmentName;
+  });
+  const memberChips = computed(() => {
+    const group = props.group();
+    if (group.members.length <= 1) return [];
+    const envCounts = new Map<EnvironmentId, number>();
+    for (const member of group.members) {
+      envCounts.set(member.environmentId, (envCounts.get(member.environmentId) ?? 0) + 1);
+    }
+    return group.members.map((member) => {
+      const dupInEnv = (envCounts.get(member.environmentId) ?? 0) > 1;
+      const label = dupInEnv
+        ? `${member.environmentName} #${member.project.id.slice(0, 6)}`
+        : member.environmentName;
+      return {
+        member,
+        label,
+        domId: safeDomToken(member.identityKey),
+      };
+    });
+  });
+
+  const openGroupMenu = (event?: ContextMenuEvent) => {
+    const group = props.group();
+    const rep = group.representative;
+    const repThreadCount = (props.threadsByEnv().get(rep.environmentId) ?? []).filter(
+      (t) => t.projectId === rep.project.id,
+    ).length;
+    const items: Array<
+      | { label: string; disabled?: boolean; onSelect: () => void }
+      | { type: "separator" }
+    > = [
+      {
+        label: "New thread",
+        onSelect: () => props.onCreateThread(rep.environmentId, rep.project.id, "shared"),
+      },
+      {
+        label: "New worktree thread",
+        onSelect: () => props.onCreateThread(rep.environmentId, rep.project.id, "worktree"),
+      },
+      {
+        label: "Copy path",
+        onSelect: () => {
+          void copyTextToClipboard(rep.project.workspaceRoot)?.catch(() => undefined);
+        },
+      },
+      { type: "separator" },
+      {
+        label: "Move project up",
+        disabled: !props.canMoveUp(),
+        onSelect: () => props.onMove("up"),
+      },
+      {
+        label: "Move project down",
+        disabled: !props.canMoveDown(),
+        onSelect: () => props.onMove("down"),
+      },
+      { type: "separator" },
+      ...(group.members.length > 1
+        ? group.members.map((member) => ({
+            label: `Keep ${member.environmentName} (${member.project.id.slice(0, 6)}) separate`,
+            onSelect: () => props.onSetGroupingOverride(member.identityKey, "separate"),
+          }))
+        : [
+            {
+              label: "Keep separate",
+              onSelect: () => props.onSetGroupingOverride(rep.identityKey, "separate"),
+            },
+          ]),
+      ...(group.hasOverride
+        ? [
+            {
+              label: "Use default grouping",
+              onSelect: () => {
+                for (const member of group.members) {
+                  props.onSetGroupingOverride(member.identityKey, "inherit");
+                }
+              },
+            },
+          ]
+        : []),
+      { type: "separator" },
+      {
+        label:
+          group.members.length > 1
+            ? `Project settings (${rep.environmentName})…`
+            : "Project settings…",
+        onSelect: () => props.onOpenProjectSettings(rep.environmentId, rep.project.id),
+      },
+      {
+        label:
+          group.members.length > 1
+            ? `Delete ${rep.environmentName} project…`
+            : "Delete project…",
+        onSelect: () =>
+          props.onRequestDeleteProject(
+            rep.environmentId,
+            rep.project,
+            group.members.length > 1 ? repThreadCount : totalThreadCount(),
+          ),
+      },
+    ];
+    try {
+      void Menu.popup(items, event?.pagePosition).catch(() => undefined);
+    } catch {
+      // Ignore popup failures on non-menu hosts.
+    }
+  };
+
+  return (
+    <View class="gap-0.5" testID={`project-group-wrapper-${props.group().domId}`}>
+      <View
+        class="relative h-8 flex-row items-center rounded-lg transition hover:bg-sidebar-accent/60"
+        onMouseEnter={() => hovered.set(true)}
+        onMouseLeave={() => hovered.set(false)}
+        onFocusIn={() => hovered.set(true)}
+        onFocusOut={() => hovered.set(false)}
+        onContextMenu={openGroupMenu}
+      >
+        <Button
+          onPress={props.onToggleCollapsed}
+          accessibilityLabel={
+            props.group().pathHint !== null
+              ? props.collapsed()
+                ? `Expand project group ${props.group().displayName} (${props.group().pathHint})`
+                : `Collapse project group ${props.group().displayName} (${props.group().pathHint})`
+              : props.collapsed()
+                ? `Expand project group ${props.group().displayName}`
+                : `Collapse project group ${props.group().displayName}`
+          }
+          testID={`project-group-${props.group().domId}`}
+          class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-lg px-2.5 active:opacity-80"
+        >
+          <UiIcon
+            name={props.collapsed() ? "folder" : "folderOpen"}
+            class="size-4 shrink-0 tint-muted-foreground"
+          />
+          <View
+            class="flex-1 min-w-0 flex-row items-center gap-1.5"
+            classList={{ "pr-14": hovered() }}
+          >
+            <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
+              {props.group().displayName}
+            </Text>
+            <If when={props.group().pathHint !== null}>
+              <Text
+                class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                style={{ maxWidth: 88 }}
+              >
+                {props.group().pathHint!}
+              </Text>
+            </If>
+            <If when={props.group().members.length > 1}>
+              <Text
+                testID={`project-group-count-${props.group().domId}`}
+                class="shrink-0 rounded-sm bg-muted px-1 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground"
+              >
+                {String(props.group().members.length)}
+              </Text>
+            </If>
+            <If when={singleEnvBadge() !== null && !hovered()}>
+              <Text
+                class="shrink-0 truncate text-[10px] text-muted-foreground/70"
+                style={{ maxWidth: 64 }}
+              >
+                {singleEnvBadge()!}
+              </Text>
+            </If>
+          </View>
+          <If when={showCollapsedCount()}>
+            <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
+              {String(rows().length)}
+            </Text>
+          </If>
+          <View class="shrink-0">
+            <UiIcon
+              name={props.collapsed() ? "chevronRight" : "chevronDown"}
+              class="size-3 shrink-0 tint-muted-foreground"
+            />
+          </View>
+        </Button>
+
+        <If when={props.orgPrefs().projectSortOrder === "manual"}>
+          <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
+            <UiIconButton
+              icon="chevronUp"
+              size="xs"
+              disabled={!props.canMoveUp()}
+              accessibilityLabel={`Move project group ${props.group().displayName} up`}
+              onPress={() => props.onMove("up")}
+              testID={`project-group-move-up-${props.group().domId}`}
+            />
+            <UiIconButton
+              icon="chevronDown"
+              size="xs"
+              disabled={!props.canMoveDown()}
+              accessibilityLabel={`Move project group ${props.group().displayName} down`}
+              onPress={() => props.onMove("down")}
+              testID={`project-group-move-down-${props.group().domId}`}
+            />
+          </View>
+        </If>
+
+        <View
+          class="absolute inset-y-0 flex-row items-center gap-0.5 transition-opacity"
+          classList={{
+            "opacity-100": hovered(),
+            "opacity-0": !hovered(),
+          }}
+          style={{
+            right: props.orgPrefs().projectSortOrder === "manual" ? 84 : 28,
+            pointerEvents: hovered() ? "auto" : "none",
+          }}
+        >
+          <UiIconButton
+            icon="plus"
+            size="xs"
+            accessibilityLabel={`New thread in ${props.group().displayName}`}
+            onPress={() =>
+              props.onCreateThread(
+                props.group().representative.environmentId,
+                props.group().representative.project.id,
+                "shared",
+              )
+            }
+            testID={`project-group-new-thread-${props.group().domId}`}
+          />
+          <UiIconButton
+            icon="gitBranch"
+            size="xs"
+            accessibilityLabel={`New worktree thread in ${props.group().displayName}`}
+            onPress={() =>
+              props.onCreateThread(
+                props.group().representative.environmentId,
+                props.group().representative.project.id,
+                "worktree",
+              )
+            }
+            testID={`project-group-new-worktree-${props.group().domId}`}
+          />
+        </View>
+      </View>
+
+      <If when={!props.collapsed() && memberChips().length > 1}>
+        <View class="pl-8 pr-2 pb-0.5 flex-row flex-wrap items-center gap-1">
+          <Each of={memberChips()} key={(chip) => chip.member.identityKey}>
+            {(chip) => (
+              <Button
+                testID={`project-group-member-${chip().domId}`}
+                accessibilityLabel={`Select ${chip().member.project.title} on ${chip().label}`}
+                onPress={() =>
+                  props.registry.selectEnvironmentProjectThread(
+                    chip().member.environmentId,
+                    chip().member.project.id,
+                    null,
+                  )
+                }
+                class="h-5 flex-row items-center gap-1 rounded bg-muted/60 px-1.5 hover:bg-sidebar-accent active:opacity-80"
+              >
+                <View
+                  class="size-1.5 shrink-0 rounded-full"
+                  classList={connectionDotClass(chip().member.connectionState)}
+                />
+                <Text class="text-[10px] text-muted-foreground">{chip().label}</Text>
+              </Button>
+            )}
+          </Each>
+        </View>
+      </If>
+
+      <If when={!props.collapsed() && rows().length === 0}>
+        <Text class="pl-8 pr-2.5 py-0.5 text-xs text-muted-foreground/60">{emptyText()}</Text>
+      </If>
+
+      <If when={!props.collapsed() && rows().length > 0}>
+        <View class="gap-0.5">
+          <Each of={rows()} key={(row) => row.threadKey}>
+            {(row) => (
+              <ThreadRow
+                registry={props.registry}
+                environmentId={row().environmentId}
+                environmentLabel={
+                  props.group().spansEnvironments ? row().environmentName : undefined
+                }
+                row={row}
+                runningSubagentCount={
+                  runningSubagentsByThreadKey().get(row().threadKey) ?? 0
+                }
+              />
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
 interface ThreadRowProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
+  environmentLabel?: string;
   row: Accessor<ThreadTreeRow>;
   runningSubagentCount: number;
 }
@@ -1748,8 +2523,22 @@ function ThreadRow(props: ThreadRowProps) {
               </If>
             </View>
 
-            <If when={branchLabel() !== null || props.runningSubagentCount > 0}>
+            <If
+              when={
+                branchLabel() !== null ||
+                props.runningSubagentCount > 0 ||
+                props.environmentLabel !== undefined
+              }
+            >
               <View class="flex-row items-center gap-2 min-w-0">
+                <If when={props.environmentLabel !== undefined}>
+                  <Text
+                    class="shrink-0 truncate text-[10px] text-muted-foreground/75"
+                    style={{ maxWidth: 72 }}
+                  >
+                    {props.environmentLabel!}
+                  </Text>
+                </If>
                 <If when={branchLabel()}>
                   {(branch) => (
                     <View class="min-w-0 flex-row items-center gap-1">
