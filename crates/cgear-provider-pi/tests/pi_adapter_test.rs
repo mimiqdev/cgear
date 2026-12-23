@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cgear_contracts::adapter::{
-    ProviderAdapter, ProviderEvent, ProviderInterruptTurnInput, ProviderOpenSessionInput,
-    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
-    ProviderTurnMessage,
+    ProviderAdapter, ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput,
+    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
+    ProviderStartTurnInput, ProviderTurnMessage,
 };
 use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId, ThreadId};
 use cgear_contracts::orchestration::{
@@ -553,7 +553,16 @@ async fn adapter_passes_attachments_to_prompt_payload() {
 
     let image_path = dir.path().join("from-disk.png");
     fs::write(&image_path, b"hello").expect("write image");
-    let image_path = image_path.to_string_lossy().into_owned();
+    let image_path = fs::canonicalize(&image_path)
+        .expect("canonical image")
+        .to_string_lossy()
+        .into_owned();
+    let notes_path = dir.path().join("notes.txt");
+    fs::write(&notes_path, b"notes").expect("write notes");
+    let notes_path = fs::canonicalize(&notes_path)
+        .expect("canonical notes")
+        .to_string_lossy()
+        .into_owned();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session_id = SessionId::new("sess-attachments");
@@ -631,8 +640,8 @@ async fn adapter_passes_attachments_to_prompt_payload() {
                     name: "notes.txt".to_owned(),
                     mime_type: "text/plain".to_owned(),
                     data_base64: None,
-                    file_path: Some("/tmp/notes.txt".to_owned()),
-                    size_bytes: None,
+                    file_path: Some(notes_path.clone()),
+                    size_bytes: Some(5),
                 },
             ],
         })
@@ -653,7 +662,9 @@ async fn adapter_passes_attachments_to_prompt_payload() {
         .expect("prompt record");
     assert_eq!(
         prompt.get("message"),
-        Some(&json!("ATTACHMENTS\n\n[Attached file: notes.txt (/tmp/notes.txt)]"))
+        Some(&json!(format!(
+            "ATTACHMENTS\n\n[Attached file: notes.txt ({notes_path})]"
+        )))
     );
     assert_eq!(
         prompt.get("images"),
@@ -662,6 +673,169 @@ async fn adapter_passes_attachments_to_prompt_payload() {
             { "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" },
         ]))
     );
+
+    adapter.close_session(&session_id).await.expect("close session");
+}
+
+#[tokio::test]
+async fn rejects_unhydrated_inline_doc_missing_and_oversized_attachments() {
+    let dir = TempDir::new("cgear-pi-att-reject");
+    let fake_pi = write_fake_pi_script(dir.path());
+    let adapter = PiProviderAdapter::new(
+        PiAdapterConfig::new(ProviderInstanceId::new("pi-test"))
+            .with_binary_path(fake_pi.to_str().unwrap())
+            .with_extension_cache_dir(dir.path().join("ext")),
+    );
+
+    let oversized_path = dir.path().join("huge.png");
+    let file = fs::File::create(&oversized_path).expect("create huge");
+    file.set_len(10 * 1024 * 1024 + 1).expect("set_len huge");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::new("sess-att-reject");
+    let thread_id = ThreadId::new("thread-att-reject");
+
+    adapter
+        .open_or_resume_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-test"),
+                    model: "default".to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: None,
+                    max_runtime_mode: None,
+                    env: BTreeMap::new(),
+                },
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    let cases = vec![
+        (
+            "unhydrated pdf",
+            ChatAttachment {
+                id: "att-missing-pdf".to_owned(),
+                name: "missing.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: None,
+                file_path: None,
+                size_bytes: Some(10),
+            },
+        ),
+        (
+            "inline-only pdf",
+            ChatAttachment {
+                id: "att-inline-pdf".to_owned(),
+                name: "inline.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: Some("JVBERi0xLjc=".to_owned()),
+                file_path: None,
+                size_bytes: Some(8),
+            },
+        ),
+        (
+            "missing path",
+            ChatAttachment {
+                id: "att-ghost".to_owned(),
+                name: "ghost.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                data_base64: None,
+                file_path: Some(dir.path().join("nope.txt").to_string_lossy().into_owned()),
+                size_bytes: None,
+            },
+        ),
+        (
+            "oversized image",
+            ChatAttachment {
+                id: "att-huge".to_owned(),
+                name: "huge.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                data_base64: None,
+                file_path: Some(oversized_path.to_string_lossy().into_owned()),
+                size_bytes: Some(10 * 1024 * 1024 + 1),
+            },
+        ),
+    ];
+
+    for (label, attachment) in cases {
+        let err = adapter
+            .start_turn(ProviderStartTurnInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                run_id: RunId::generate(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-test"),
+                    model: "default".to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: None,
+                    max_runtime_mode: None,
+                    env: BTreeMap::new(),
+                },
+                message: ProviderTurnMessage {
+                    text: "check".to_owned(),
+                    sender_thread_id: None,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                },
+                attachments: vec![attachment],
+            })
+            .await
+            .expect_err(&format!("{label} must fail"));
+        assert!(
+            matches!(err, ProviderAdapterError::TurnStartFailed(_)),
+            "expected TurnStartFailed for {label}, got {err:?}"
+        );
+    }
+
+    // Session must remain usable after rejected turns.
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi-test"),
+                model: "default".to_owned(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                cwd: None,
+                max_runtime_mode: None,
+                env: BTreeMap::new(),
+            },
+            message: ProviderTurnMessage {
+                text: "ATTACHMENTS".to_owned(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("follow-up turn after rejections");
+
+    loop {
+        if let ProviderEvent::TurnSettled { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
 
     adapter.close_session(&session_id).await.expect("close session");
 }

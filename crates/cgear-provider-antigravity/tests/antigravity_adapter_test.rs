@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use cgear_contracts::adapter::{
-    ProviderAdapter, ProviderEvent, ProviderInterruptTurnInput, ProviderOpenSessionInput,
-    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
-    ProviderTurnMessage,
+    ProviderAdapter, ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput,
+    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
+    ProviderStartTurnInput, ProviderTurnMessage,
 };
 use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId, ThreadId};
 use cgear_contracts::orchestration::{
@@ -94,13 +94,20 @@ while True:
     params = msg.get("params") or {}
 
     if method == "initialize":
+        raw_caps = os.environ.get("FAKE_AGY_PROMPT_CAPABILITIES")
+        if raw_caps is None:
+            agent_caps = {"promptCapabilities": {"image": True, "embeddedContext": True}}
+        elif raw_caps == "none":
+            agent_caps = {}
+        else:
+            agent_caps = {"promptCapabilities": json.loads(raw_caps)}
         send({
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
                 "protocolVersion": 1,
                 "agentInfo": {"name": "fake-agy", "version": "1.6.1"},
-                "agentCapabilities": {},
+                "agentCapabilities": agent_caps,
             },
         })
     elif method == "session/new":
@@ -949,6 +956,27 @@ async fn interrupt_turn_sends_session_cancel_and_cancels_open_tools() {
 #[tokio::test]
 async fn session_prompt_includes_attachment_blocks() {
     let (script, log) = write_fake_agy("attachments");
+    let att_dir = log.parent().unwrap().join("files");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    let notes_path = att_dir.join("my notes #1.txt");
+    std::fs::write(&notes_path, "hello doc").unwrap();
+    let notes_path = std::fs::canonicalize(&notes_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let pdf_path = att_dir.join("spec.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.7\n").unwrap();
+    let pdf_path = std::fs::canonicalize(&pdf_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let bin_path = att_dir.join("binary.txt");
+    std::fs::write(&bin_path, [0x61, 0x00, 0x62]).unwrap();
+    let bin_path = std::fs::canonicalize(&bin_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
     let mut env = BTreeMap::new();
     env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
 
@@ -1006,11 +1034,27 @@ async fn session_prompt_includes_attachment_blocks() {
                 },
                 ChatAttachment {
                     id: "att-note".to_owned(),
-                    name: "notes.txt".to_owned(),
+                    name: "my notes #1.txt".to_owned(),
+                    mime_type: "text/plain; charset=utf-8".to_owned(),
+                    data_base64: None,
+                    file_path: Some(notes_path.clone()),
+                    size_bytes: Some(9),
+                },
+                ChatAttachment {
+                    id: "att-pdf".to_owned(),
+                    name: "spec.pdf".to_owned(),
+                    mime_type: "application/pdf".to_owned(),
+                    data_base64: None,
+                    file_path: Some(pdf_path.clone()),
+                    size_bytes: Some(9),
+                },
+                ChatAttachment {
+                    id: "att-bin".to_owned(),
+                    name: "binary.txt".to_owned(),
                     mime_type: "text/plain".to_owned(),
                     data_base64: None,
-                    file_path: Some("/tmp/notes.txt".to_owned()),
-                    size_bytes: None,
+                    file_path: Some(bin_path.clone()),
+                    size_bytes: Some(3),
                 },
             ],
         })
@@ -1029,14 +1073,236 @@ async fn session_prompt_includes_attachment_blocks() {
         .rev()
         .find(|entry| entry.pointer("/in/method") == Some(&json!("session/prompt")))
         .expect("session/prompt request");
+    let expected_notes_uri = format!(
+        "file://{}",
+        notes_path.replace(' ', "%20").replace('#', "%23")
+    );
+    let expected_pdf_uri = format!("file://{pdf_path}");
     assert_eq!(
         prompt.pointer("/in/params/prompt"),
         Some(&json!([
             {
                 "type": "text",
-                "text": "ATTACHMENTS\n\n[Attached file: notes.txt (/tmp/notes.txt)]"
+                "text": format!(
+                    "ATTACHMENTS\n\n[Attached file: my notes #1.txt ({notes_path})]\n\n[Attached file: spec.pdf ({pdf_path})]\n\n[Attached file: binary.txt ({bin_path})]"
+                )
             },
             { "type": "image", "data": "AQID", "mimeType": "image/png" },
+            {
+                "type": "resource",
+                "resource": {
+                    "uri": expected_notes_uri,
+                    "mimeType": "text/plain",
+                    "text": "hello doc",
+                }
+            },
+            {
+                "type": "resource_link",
+                "uri": expected_pdf_uri,
+                "name": "spec.pdf",
+                "mimeType": "application/pdf",
+                "size": 9,
+            },
+        ]))
+    );
+
+    adapter.close_session(&session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn respects_absent_prompt_capabilities_and_rejects_unreliable_attachments() {
+    let (script, log) = write_fake_agy("attachments-nocaps");
+    let att_dir = log.parent().unwrap().join("files");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    let notes_path = att_dir.join("notes.txt");
+    std::fs::write(&notes_path, "plain text").unwrap();
+    let notes_path = std::fs::canonicalize(&notes_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let pdf_path = att_dir.join("doc.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.7").unwrap();
+    let pdf_path = std::fs::canonicalize(&pdf_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let img_path = att_dir.join("shot.png");
+    std::fs::write(&img_path, b"PNG").unwrap();
+    let img_path = std::fs::canonicalize(&img_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_PROMPT_CAPABILITIES".to_owned(), "none".to_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-att-nocaps");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    // Unnegotiated inline-only image, inline-only PDF, unhydrated PDF, and missing file must fail.
+    let bad_cases = vec![
+        (
+            "inline-only image without cap",
+            ChatAttachment {
+                id: "att-inline-img".to_owned(),
+                name: "inline.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                data_base64: Some("AQID".to_owned()),
+                file_path: None,
+                size_bytes: Some(3),
+            },
+        ),
+        (
+            "inline-only pdf",
+            ChatAttachment {
+                id: "att-inline-pdf".to_owned(),
+                name: "inline.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: Some("JVBERi0xLjc=".to_owned()),
+                file_path: None,
+                size_bytes: Some(8),
+            },
+        ),
+        (
+            "unhydrated pdf",
+            ChatAttachment {
+                id: "att-unhydrated".to_owned(),
+                name: "missing.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: None,
+                file_path: None,
+                size_bytes: Some(8),
+            },
+        ),
+        (
+            "missing file_path",
+            ChatAttachment {
+                id: "att-ghost".to_owned(),
+                name: "ghost.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                data_base64: None,
+                file_path: Some(att_dir.join("absent.txt").to_string_lossy().into_owned()),
+                size_bytes: None,
+            },
+        ),
+    ];
+
+    for (label, att) in bad_cases {
+        let err = adapter
+            .start_turn(ProviderStartTurnInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                run_id: RunId::generate(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                message: test_message("CHECK"),
+                attachments: vec![att],
+            })
+            .await
+            .expect_err(&format!("{label} must fail"));
+        assert!(
+            matches!(err, ProviderAdapterError::TurnStartFailed(_)),
+            "expected TurnStartFailed for {label}, got {err:?}"
+        );
+    }
+
+    // Session must not be wedged: path-backed attachments stay path-only without native blocks.
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("PATH_ONLY"),
+            attachments: vec![
+                ChatAttachment {
+                    id: "att-img".to_owned(),
+                    name: "shot.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    data_base64: None,
+                    file_path: Some(img_path.clone()),
+                    size_bytes: Some(3),
+                },
+                ChatAttachment {
+                    id: "att-note".to_owned(),
+                    name: "notes.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    data_base64: None,
+                    file_path: Some(notes_path.clone()),
+                    size_bytes: Some(10),
+                },
+                ChatAttachment {
+                    id: "att-pdf".to_owned(),
+                    name: "doc.pdf".to_owned(),
+                    mime_type: "application/pdf".to_owned(),
+                    data_base64: None,
+                    file_path: Some(pdf_path.clone()),
+                    size_bytes: Some(8),
+                },
+            ],
+        })
+        .await
+        .expect("follow-up path-only turn must succeed");
+
+    loop {
+        if let ProviderEvent::TurnSettled { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
+
+    let entries = read_log(&log);
+    let prompt = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.pointer("/in/method") == Some(&json!("session/prompt")))
+        .expect("session/prompt request");
+    assert_eq!(
+        prompt.pointer("/in/params/prompt"),
+        Some(&json!([
+            {
+                "type": "text",
+                "text": format!(
+                    "PATH_ONLY\n\n[Attached file: shot.png ({img_path})]\n\n[Attached file: notes.txt ({notes_path})]\n\n[Attached file: doc.pdf ({pdf_path})]"
+                )
+            },
         ]))
     );
 

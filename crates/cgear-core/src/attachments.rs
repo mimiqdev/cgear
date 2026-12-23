@@ -30,12 +30,7 @@ impl AttachmentStore {
 
     /// Saves raw bytes atomically to disk and returns a lightweight `ChatAttachment`
     /// without `data_base64`.
-    pub fn save_bytes(
-        &self,
-        name: &str,
-        mime_type: &str,
-        bytes: &[u8],
-    ) -> Result<ChatAttachment> {
+    pub fn save_bytes(&self, name: &str, mime_type: &str, bytes: &[u8]) -> Result<ChatAttachment> {
         if bytes.is_empty() {
             bail!("attachment payload is empty");
         }
@@ -62,7 +57,10 @@ impl AttachmentStore {
         let temp_path = self.root_dir.join(format!("{id}.part"));
 
         fs::write(&temp_path, bytes).with_context(|| {
-            format!("failed to write temporary attachment {}", temp_path.display())
+            format!(
+                "failed to write temporary attachment {}",
+                temp_path.display()
+            )
         })?;
         if let Err(err) = fs::rename(&temp_path, &final_path) {
             let _ = fs::remove_file(&temp_path);
@@ -141,26 +139,75 @@ impl AttachmentStore {
         Ok(out)
     }
 
-    /// Re-hydrates disk-backed attachments with `data_base64` in memory right before
-    /// handing a turn to a provider adapter (Pi, Codex, Antigravity).
-    pub fn hydrate_attachments(&self, attachments: &[ChatAttachment]) -> Vec<ChatAttachment> {
+    /// Resolve client paths inside the workspace. Only the server's own store
+    /// can supply uploaded files outside that root, via an attachment ID.
+    pub(crate) fn hydrate_attachments(
+        store: Option<&Self>,
+        cwd: Option<&str>,
+        attachments: &[ChatAttachment],
+    ) -> Result<Vec<ChatAttachment>> {
         attachments
             .iter()
-            .map(|attachment| {
-                if attachment.data_base64.is_some() || attachment.file_path.is_some() {
-                    return attachment.clone();
-                }
-                if !is_valid_attachment_id(&attachment.id) {
-                    return attachment.clone();
-                }
-                match self.read_base64(&attachment.id) {
-                    Ok(Some(data_base64)) => {
-                        let mut hydrated = attachment.clone();
-                        hydrated.data_base64 = Some(data_base64);
-                        hydrated
+            .map(|item| {
+                let mut ready = item.clone();
+                let (path, uploaded) = if let Some(raw) = &item.file_path {
+                    let root = fs::canonicalize(
+                        cwd.filter(|path| !path.is_empty())
+                            .context("workspace attachment requires a working directory")?,
+                    )?;
+                    let path = fs::canonicalize(root.join(raw)).with_context(|| {
+                        format!("workspace attachment unavailable: {}", item.name)
+                    })?;
+                    if !path.starts_with(&root) {
+                        bail!("attachment outside workspace: {}", item.name);
                     }
-                    _ => attachment.clone(),
+                    (path, false)
+                } else if item.data_base64.is_some() {
+                    return Ok(ready);
+                } else {
+                    if !is_valid_attachment_id(&item.id) {
+                        bail!("invalid attachment ID for {}", item.name);
+                    }
+                    let (path, ext) = store
+                        .context("attachment storage unavailable")?
+                        .resolve_existing_path(&item.id)?
+                        .with_context(|| format!("stored attachment unavailable: {}", item.name))?;
+                    if ready.mime_type.trim().is_empty() {
+                        ready.mime_type = mime_type_for_extension(&ext).to_owned();
+                    }
+                    (path, true)
+                };
+                let meta = fs::metadata(&path)?;
+                if !meta.is_file() {
+                    bail!("attachment is not a regular file: {}", item.name);
                 }
+                fs::File::open(&path)
+                    .with_context(|| format!("cannot read attachment: {}", item.name))?;
+                ready.file_path = Some(
+                    path.to_str()
+                        .context("non-UTF-8 attachment path")?
+                        .to_owned(),
+                );
+                ready.size_bytes = Some(meta.len());
+                let mime = ready
+                    .mime_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if uploaded
+                    && matches!(
+                        mime.as_str(),
+                        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+                    )
+                {
+                    if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+                        bail!("stored attachment too large: {}", item.name);
+                    }
+                    ready.data_base64 = Some(base64_encode(&fs::read(&path)?));
+                }
+                Ok(ready)
             })
             .collect()
     }
@@ -309,11 +356,7 @@ fn sanitize_display_name(name: &str, ext: &str) -> String {
     if trimmed.is_empty() {
         return format!("attachment.{ext}");
     }
-    let basename = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
     if basename.is_empty() {
         format!("attachment.{ext}")
     } else {
@@ -325,7 +368,11 @@ fn strip_data_url_prefix(raw: &str) -> (Option<&str>, &str) {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("data:") {
         if let Some((meta, payload)) = rest.split_once(',') {
-            let mime = meta.split(';').next().map(str::trim).filter(|m| !m.is_empty());
+            let mime = meta
+                .split(';')
+                .next()
+                .map(str::trim)
+                .filter(|m| !m.is_empty());
             return (mime, payload);
         }
     }
@@ -333,8 +380,7 @@ fn strip_data_url_prefix(raw: &str) -> (Option<&str>, &str) {
 }
 
 pub fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -358,10 +404,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 }
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         bail!("base64 payload is empty");
     }
@@ -439,11 +482,130 @@ mod tests {
         assert_eq!(read_bytes, png_bytes);
         assert_eq!(read_mime, "image/png");
 
-        let hydrated = store.hydrate_attachments(&[saved.clone()]);
+        let hydrated =
+            AttachmentStore::hydrate_attachments(Some(&store), None, &[saved.clone()]).unwrap();
         assert_eq!(hydrated.len(), 1);
         assert_eq!(hydrated[0].data_base64.as_deref(), Some(raw_b64.as_str()));
+        let hydrated_path = hydrated[0]
+            .file_path
+            .as_deref()
+            .expect("hydrated image should include verified file_path");
+        assert!(Path::new(hydrated_path).is_file());
+        assert!(
+            Path::new(hydrated_path).starts_with(fs::canonicalize(&dir).expect("canonical dir"))
+        );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hydrate_non_image_populates_verified_path_without_base64() {
+        let (store, dir) = temp_store("hydrate-doc");
+        let pdf_bytes = b"%PDF-1.7\nhello world\n";
+        let md_bytes = b"# Title\n\nSome notes.\n";
+
+        let pdf = store
+            .save_bytes("spec.pdf", "application/pdf", pdf_bytes)
+            .expect("save pdf");
+        let md = store
+            .save_bytes("notes.md", "text/markdown", md_bytes)
+            .expect("save md");
+
+        let hydrated =
+            AttachmentStore::hydrate_attachments(Some(&store), None, &[pdf.clone(), md.clone()])
+                .unwrap();
+        assert_eq!(hydrated.len(), 2);
+        let canonical_dir = fs::canonicalize(&dir).expect("canonical dir");
+
+        for (item, expected_bytes) in hydrated
+            .iter()
+            .zip([pdf_bytes.as_slice(), md_bytes.as_slice()])
+        {
+            assert_eq!(item.data_base64, None);
+            let path = item.file_path.as_deref().expect("verified file_path");
+            let p = Path::new(path);
+            assert!(p.is_file());
+            assert!(p.starts_with(&canonical_dir));
+            assert_eq!(fs::read(p).expect("read hydrated file"), expected_bytes);
+            assert_eq!(item.size_bytes, Some(expected_bytes.len() as u64));
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hydrate_rejects_missing_invalid_or_escaped_files() {
+        let (store, dir) = temp_store("hydrate-missing");
+        let (outside_dir, outside_file) = {
+            let d = std::env::temp_dir().join(format!("cgear-att-outside-{}", Uuid::new_v4()));
+            fs::create_dir_all(&d).expect("mkdir outside");
+            let f = d.join("secret.pdf");
+            fs::write(&f, b"%PDF-secret").expect("write secret");
+            (d, f)
+        };
+
+        let deleted = store
+            .save_bytes("deleted.pdf", "application/pdf", b"%PDF-gone")
+            .expect("save deleted");
+        let deleted_path = dir.join(format!("{}.pdf", deleted.id));
+        fs::remove_file(&deleted_path).expect("remove deleted");
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(&dir).expect("mkdir root");
+            let link_path = dir.join("att-escaped-pdf.pdf");
+            std::os::unix::fs::symlink(&outside_file, &link_path).expect("symlink");
+        }
+
+        let inputs = vec![
+            deleted,
+            ChatAttachment {
+                id: "att-missing-pdf".to_owned(),
+                name: "missing.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: None,
+                file_path: None,
+                size_bytes: Some(12),
+            },
+            ChatAttachment {
+                id: "../escape".to_owned(),
+                name: "escape.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: None,
+                file_path: None,
+                size_bytes: Some(12),
+            },
+            ChatAttachment {
+                id: "att-escaped-pdf".to_owned(),
+                name: "symlink.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: None,
+                file_path: None,
+                size_bytes: Some(11),
+            },
+        ];
+
+        for item in &inputs {
+            assert!(
+                AttachmentStore::hydrate_attachments(
+                    Some(&store),
+                    None,
+                    std::slice::from_ref(item)
+                )
+                .is_err()
+            );
+        }
+        let mut reference = inputs[0].clone();
+        for path in [outside_file.to_str().unwrap(), "att-escaped-pdf.pdf", "."] {
+            reference.file_path = Some(path.to_owned());
+            assert!(
+                AttachmentStore::hydrate_attachments(None, dir.to_str(), &[reference.clone()])
+                    .is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(outside_dir);
     }
 
     #[test]
@@ -476,7 +638,13 @@ mod tests {
         assert_eq!(offloaded[0].size_bytes, Some(11));
         assert_eq!(offloaded[1].file_path.as_deref(), Some("src/App.tsx"));
 
-        let hydrated = store.hydrate_attachments(&offloaded);
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/App.tsx"), "hello").unwrap();
+        let hydrated =
+            AttachmentStore::hydrate_attachments(Some(&store), workspace.to_str(), &offloaded)
+                .unwrap();
+        assert_eq!(hydrated[1].size_bytes, Some(5));
         assert_eq!(hydrated[0].data_base64.as_deref(), Some(raw_b64.as_str()));
         assert!(hydrated[1].data_base64.is_none());
 

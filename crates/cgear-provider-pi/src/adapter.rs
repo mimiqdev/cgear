@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,56 +87,210 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn normalize_mime_type(mime_type: &str) -> String {
+    mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_supported_native_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn sanitize_attachment_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\0' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn estimated_decoded_base64_bytes(payload: &str) -> u64 {
+    let len = payload.bytes().filter(|b| !b.is_ascii_whitespace()).count() as u64;
+    if len == 0 {
+        return 0;
+    }
+    let padding = payload
+        .bytes()
+        .rev()
+        .filter(|b| !b.is_ascii_whitespace())
+        .take_while(|&b| b == b'=')
+        .count() as u64;
+    ((len / 4) * 3).saturating_sub(padding)
+}
+
+fn resolve_verified_attachment_path(
+    raw_path: &str,
+    cwd: Option<&str>,
+    name: &str,
+) -> Result<String, ProviderAdapterError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` has an invalid file path"
+        )));
+    }
+    let raw = Path::new(raw_path);
+    let (candidate, root_guard) = if raw.is_absolute() {
+        (raw.to_path_buf(), None)
+    } else {
+        let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{name}` uses relative path `{trimmed}` without a working directory"
+            )));
+        };
+        let cwd_path = Path::new(cwd_str);
+        let canonical_cwd = std::fs::canonicalize(cwd_path).map_err(|err| {
+            ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{name}` could not resolve working directory `{cwd_str}`: {err}"
+            ))
+        })?;
+        (cwd_path.join(raw), Some(canonical_cwd))
+    };
+    let canonical = std::fs::canonicalize(&candidate).map_err(|err| {
+        ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` is unavailable at `{trimmed}`: {err}"
+        ))
+    })?;
+    if let Some(root) = root_guard
+        && !canonical.starts_with(&root)
+    {
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` path `{trimmed}` escapes the workspace directory"
+        )));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|err| {
+        ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` could not be inspected at `{trimmed}`: {err}"
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` path `{trimmed}` is not a regular file"
+        )));
+    }
+    canonical
+        .to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{name}` path is not valid UTF-8"
+            ))
+        })
+}
+
 fn append_attachment_note(text: &mut String, name: &str, path: &str) {
     if !text.is_empty() {
         text.push_str("\n\n");
     }
     text.push_str("[Attached file: ");
-    text.push_str(name);
+    text.push_str(&sanitize_attachment_name(name));
     text.push_str(" (");
     text.push_str(path);
     text.push_str(")]");
 }
 
-fn read_image_file_base64(path: &str) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
+fn read_image_file_base64(path: &str, name: &str) -> Result<String, ProviderAdapterError> {
+    let file = std::fs::File::open(path).map_err(|err| {
+        ProviderAdapterError::TurnStartFailed(format!(
+            "image attachment `{name}` could not be opened at `{path}`: {err}"
+        ))
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|err| {
+            ProviderAdapterError::TurnStartFailed(format!(
+                "image attachment `{name}` could not be inspected at `{path}`: {err}"
+            ))
+        })?
+        .len();
     if size > MAX_PI_IMAGE_ATTACHMENT_BYTES {
-        return None;
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "image attachment `{name}` exceeds Pi's {} byte limit",
+            MAX_PI_IMAGE_ATTACHMENT_BYTES
+        )));
     }
     let mut bytes = Vec::with_capacity(size as usize);
     let mut limited = file.take(MAX_PI_IMAGE_ATTACHMENT_BYTES + 1);
-    limited.read_to_end(&mut bytes).ok()?;
+    limited.read_to_end(&mut bytes).map_err(|err| {
+        ProviderAdapterError::TurnStartFailed(format!(
+            "image attachment `{name}` could not be read at `{path}`: {err}"
+        ))
+    })?;
     if bytes.len() as u64 > MAX_PI_IMAGE_ATTACHMENT_BYTES {
-        return None;
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "image attachment `{name}` exceeds Pi's {} byte limit",
+            MAX_PI_IMAGE_ATTACHMENT_BYTES
+        )));
     }
-    Some(base64_encode(&bytes))
+    Ok(base64_encode(&bytes))
 }
 
-fn build_pi_prompt_payload(text: &str, attachments: &[ChatAttachment]) -> (String, Vec<Value>) {
+fn build_pi_prompt_payload(
+    text: &str,
+    attachments: &[ChatAttachment],
+    cwd: Option<&str>,
+) -> Result<(String, Vec<Value>), ProviderAdapterError> {
     let mut message = text.to_owned();
     let mut images = Vec::new();
     for attachment in attachments {
-        if attachment.mime_type.starts_with("image/") {
-            let data = match attachment.data_base64.as_deref() {
-                Some(raw) => Some(clean_base64_payload(raw).to_owned()),
-                None => attachment
-                    .file_path
-                    .as_deref()
-                    .and_then(read_image_file_base64),
+        let mime = normalize_mime_type(&attachment.mime_type);
+        let inline_b64 = attachment
+            .data_base64
+            .as_deref()
+            .map(clean_base64_payload)
+            .filter(|s| !s.is_empty());
+        if is_supported_native_image_mime(&mime) {
+            let data = if let Some(payload) = inline_b64 {
+                if estimated_decoded_base64_bytes(payload) > MAX_PI_IMAGE_ATTACHMENT_BYTES {
+                    return Err(ProviderAdapterError::TurnStartFailed(format!(
+                        "image attachment `{}` exceeds Pi's {} byte limit",
+                        attachment.name, MAX_PI_IMAGE_ATTACHMENT_BYTES
+                    )));
+                }
+                payload.to_owned()
+            } else if let Some(path) = attachment.file_path.as_deref() {
+                let verified = resolve_verified_attachment_path(path, cwd, &attachment.name)?;
+                read_image_file_base64(&verified, &attachment.name)?
+            } else {
+                return Err(ProviderAdapterError::TurnStartFailed(format!(
+                    "image attachment `{}` is unavailable: no file path or image payload",
+                    attachment.name
+                )));
             };
-            if let Some(data) = data {
-                images.push(json!({
-                    "type": "image",
-                    "data": data,
-                    "mimeType": attachment.mime_type,
-                }));
-            }
+            images.push(json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime,
+            }));
         } else if let Some(path) = attachment.file_path.as_deref() {
-            append_attachment_note(&mut message, &attachment.name, path);
+            let verified = resolve_verified_attachment_path(path, cwd, &attachment.name)?;
+            append_attachment_note(&mut message, &attachment.name, &verified);
+        } else if inline_b64.is_some() {
+            let kind = if mime.is_empty() {
+                "unknown"
+            } else {
+                mime.as_str()
+            };
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "Pi does not support inline `{kind}` attachment `{}` without a verified file path",
+                attachment.name
+            )));
+        } else {
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{}` is unavailable: no file path or inline payload",
+                attachment.name
+            )));
         }
     }
-    (message, images)
+    Ok((message, images))
 }
 
 #[derive(Debug, Clone)]
@@ -728,8 +882,11 @@ impl ProviderAdapter for PiProviderAdapter {
         self.apply_selection(&handle, &input.model_selection.model, thinking)
             .await?;
 
-        let (prompt_message, prompt_images) =
-            build_pi_prompt_payload(&input.message.text, &input.attachments);
+        let (prompt_message, prompt_images) = build_pi_prompt_payload(
+            &input.message.text,
+            &input.attachments,
+            input.runtime_policy.cwd.as_deref(),
+        )?;
 
         let prompt_id = {
             let mut st = handle.state.lock().await;

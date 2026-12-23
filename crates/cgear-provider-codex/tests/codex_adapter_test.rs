@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cgear_contracts::adapter::{
-    ProviderAdapter, ProviderEvent, ProviderInterruptTurnInput, ProviderOpenSessionInput,
-    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput,
-    ProviderSteerTurnInput, ProviderTurnMessage,
+    ProviderAdapter, ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput,
+    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
+    ProviderStartTurnInput, ProviderSteerTurnInput, ProviderTurnMessage,
 };
 use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId, ThreadId};
 use cgear_contracts::orchestration::{
@@ -906,7 +906,22 @@ async fn turn_start_passes_attachments_in_input() {
 
     let image_path = tmp.path().join("local.png");
     fs::write(&image_path, b"hello").expect("write image");
-    let image_path = image_path.to_string_lossy().into_owned();
+    let image_path = fs::canonicalize(&image_path)
+        .expect("canonical image")
+        .to_string_lossy()
+        .into_owned();
+    let notes_path = tmp.path().join("notes.txt");
+    fs::write(&notes_path, b"notes").expect("write notes");
+    let notes_path = fs::canonicalize(&notes_path)
+        .expect("canonical notes")
+        .to_string_lossy()
+        .into_owned();
+    let svg_path = tmp.path().join("diagram.svg");
+    fs::write(&svg_path, b"<svg/>").expect("write svg");
+    let svg_path = fs::canonicalize(&svg_path)
+        .expect("canonical svg")
+        .to_string_lossy()
+        .into_owned();
 
     let session_id = SessionId::generate();
     let thread_id = ThreadId::generate();
@@ -965,8 +980,16 @@ async fn turn_start_passes_attachments_in_input() {
                     name: "notes.txt".to_owned(),
                     mime_type: "text/plain".to_owned(),
                     data_base64: None,
-                    file_path: Some("/tmp/notes.txt".to_owned()),
-                    size_bytes: None,
+                    file_path: Some(notes_path.clone()),
+                    size_bytes: Some(5),
+                },
+                ChatAttachment {
+                    id: "att-svg".to_owned(),
+                    name: "diagram.svg".to_owned(),
+                    mime_type: "image/svg+xml".to_owned(),
+                    data_base64: None,
+                    file_path: Some(svg_path.clone()),
+                    size_bytes: Some(6),
                 },
             ],
         })
@@ -990,12 +1013,157 @@ async fn turn_start_passes_attachments_in_input() {
         Some(&json!([
             {
                 "type": "text",
-                "text": "ATTACHMENTS\n\n[Attached file: notes.txt (/tmp/notes.txt)]"
+                "text": format!(
+                    "ATTACHMENTS\n\n[Attached file: notes.txt ({notes_path})]\n\n[Attached file: diagram.svg ({svg_path})]"
+                )
             },
             { "type": "image", "url": "data:image/png;base64,AQID" },
             { "type": "localImage", "path": image_path },
         ]))
     );
+
+    adapter.close_session(&session_id).await.expect("close");
+}
+
+#[tokio::test]
+async fn rejects_unhydrated_inline_doc_missing_and_escaped_attachments() {
+    let tmp = TempDir::new("codex-att-reject");
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("mkdir workspace");
+    let outside = tmp.path().join("secret.txt");
+    fs::write(&outside, b"secret").expect("write outside");
+    let (binary, rpc_log) = write_fake_codex(tmp.path());
+    let adapter = test_adapter(binary, &rpc_log);
+
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut policy = base_policy(RuntimeMode::Auto);
+    policy.cwd = Some(workspace.to_string_lossy().into_owned());
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: policy.clone(),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open_session");
+
+    let cases = vec![
+        (
+            "unhydrated doc",
+            ChatAttachment {
+                id: "att-missing-pdf".to_owned(),
+                name: "missing.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: None,
+                file_path: None,
+                size_bytes: Some(10),
+            },
+        ),
+        (
+            "inline-only pdf",
+            ChatAttachment {
+                id: "att-inline-pdf".to_owned(),
+                name: "inline.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                data_base64: Some("JVBERi0xLjc=".to_owned()),
+                file_path: None,
+                size_bytes: Some(8),
+            },
+        ),
+        (
+            "inline-only svg",
+            ChatAttachment {
+                id: "att-inline-svg".to_owned(),
+                name: "inline.svg".to_owned(),
+                mime_type: "image/svg+xml".to_owned(),
+                data_base64: Some("PHN2Zy8+".to_owned()),
+                file_path: None,
+                size_bytes: Some(6),
+            },
+        ),
+        (
+            "missing file_path",
+            ChatAttachment {
+                id: "att-ghost".to_owned(),
+                name: "ghost.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                data_base64: None,
+                file_path: Some(tmp.path().join("does-not-exist.txt").to_string_lossy().into_owned()),
+                size_bytes: None,
+            },
+        ),
+        (
+            "relative escape",
+            ChatAttachment {
+                id: "att-escape".to_owned(),
+                name: "secret.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                data_base64: None,
+                file_path: Some("../secret.txt".to_owned()),
+                size_bytes: None,
+            },
+        ),
+    ];
+
+    for (label, attachment) in cases {
+        let err = adapter
+            .start_turn(ProviderStartTurnInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                run_id: RunId::generate(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: policy.clone(),
+                message: turn_message("check"),
+                attachments: vec![attachment],
+            })
+            .await
+            .expect_err(&format!("{label} must fail"));
+        assert!(
+            matches!(err, ProviderAdapterError::TurnStartFailed(_)),
+            "expected TurnStartFailed for {label}, got {err:?}"
+        );
+    }
+
+    // Session must remain usable after rejected turns (no stuck active_turn).
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: CODEX_DEFAULT_MODEL.to_owned(),
+                options: vec![],
+            },
+            runtime_policy: policy,
+            message: turn_message("ATTACHMENTS"),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("follow-up turn after rejections");
+
+    loop {
+        if let ProviderEvent::TurnSettled { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
 
     adapter.close_session(&session_id).await.expect("close");
 }

@@ -1443,6 +1443,11 @@ async fn execute_effect(
             };
 
             let start_result = async {
+                let attachments = crate::attachments::AttachmentStore::hydrate_attachments(
+                    orchestrator.attachment_store().as_deref(),
+                    policy.cwd.as_deref(),
+                    &run.attachments,
+                )?;
                 let (session_id, adapter) = session_manager
                     .ensure_session(thread_id, &run.provider_instance_id, open_input)
                     .await?;
@@ -1458,10 +1463,6 @@ async fn execute_effect(
                     return Ok::<(), anyhow::Error>(());
                 }
 
-                let attachments = match orchestrator.attachment_store() {
-                    Some(store) => store.hydrate_attachments(&run.attachments),
-                    None => run.attachments.clone(),
-                };
                 let start_input = ProviderStartTurnInput {
                     session_id,
                     thread_id: thread_id.clone(),

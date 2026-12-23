@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,44 +49,157 @@ fn clean_base64_payload(raw: &str) -> &str {
     trimmed
 }
 
+fn normalize_mime_type(mime_type: &str) -> String {
+    mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_supported_native_image_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn sanitize_attachment_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\0' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn resolve_verified_attachment_path(
+    raw_path: &str,
+    cwd: Option<&str>,
+    name: &str,
+) -> Result<String, ProviderAdapterError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` has an invalid file path"
+        )));
+    }
+    let raw = Path::new(raw_path);
+    let (candidate, root_guard) = if raw.is_absolute() {
+        (raw.to_path_buf(), None)
+    } else {
+        let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{name}` uses relative path `{trimmed}` without a working directory"
+            )));
+        };
+        let cwd_path = Path::new(cwd_str);
+        let canonical_cwd = std::fs::canonicalize(cwd_path).map_err(|err| {
+            ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{name}` could not resolve working directory `{cwd_str}`: {err}"
+            ))
+        })?;
+        (cwd_path.join(raw), Some(canonical_cwd))
+    };
+    let canonical = std::fs::canonicalize(&candidate).map_err(|err| {
+        ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` is unavailable at `{trimmed}`: {err}"
+        ))
+    })?;
+    if let Some(root) = root_guard
+        && !canonical.starts_with(&root)
+    {
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` path `{trimmed}` escapes the workspace directory"
+        )));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|err| {
+        ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` could not be inspected at `{trimmed}`: {err}"
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(ProviderAdapterError::TurnStartFailed(format!(
+            "attachment `{name}` path `{trimmed}` is not a regular file"
+        )));
+    }
+    canonical
+        .to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{name}` path is not valid UTF-8"
+            ))
+        })
+}
+
 fn append_attachment_note(text: &mut String, name: &str, path: &str) {
     if !text.is_empty() {
         text.push_str("\n\n");
     }
     text.push_str("[Attached file: ");
-    text.push_str(name);
+    text.push_str(&sanitize_attachment_name(name));
     text.push_str(" (");
     text.push_str(path);
     text.push_str(")]");
 }
 
-fn build_codex_turn_input(text: &str, attachments: &[ChatAttachment]) -> Vec<Value> {
+fn build_codex_turn_input(
+    text: &str,
+    attachments: &[ChatAttachment],
+    cwd: Option<&str>,
+) -> Result<Vec<Value>, ProviderAdapterError> {
     let mut prompt_text = text.to_owned();
     let mut images = Vec::new();
     for attachment in attachments {
-        if attachment.mime_type.starts_with("image/") {
-            if let Some(raw) = attachment.data_base64.as_deref() {
+        let mime = normalize_mime_type(&attachment.mime_type);
+        let inline_b64 = attachment
+            .data_base64
+            .as_deref()
+            .map(clean_base64_payload)
+            .filter(|s| !s.is_empty());
+        if is_supported_native_image_mime(&mime) {
+            if let Some(payload) = inline_b64 {
                 images.push(json!({
                     "type": "image",
-                    "url": format!(
-                        "data:{};base64,{}",
-                        attachment.mime_type,
-                        clean_base64_payload(raw)
-                    ),
+                    "url": format!("data:{mime};base64,{payload}"),
                 }));
             } else if let Some(path) = attachment.file_path.as_deref() {
+                let verified = resolve_verified_attachment_path(path, cwd, &attachment.name)?;
                 images.push(json!({
                     "type": "localImage",
-                    "path": path,
+                    "path": verified,
                 }));
+            } else {
+                return Err(ProviderAdapterError::TurnStartFailed(format!(
+                    "image attachment `{}` is unavailable: no file path or image payload",
+                    attachment.name
+                )));
             }
         } else if let Some(path) = attachment.file_path.as_deref() {
-            append_attachment_note(&mut prompt_text, &attachment.name, path);
+            let verified = resolve_verified_attachment_path(path, cwd, &attachment.name)?;
+            append_attachment_note(&mut prompt_text, &attachment.name, &verified);
+        } else if inline_b64.is_some() {
+            let kind = if mime.is_empty() {
+                "unknown"
+            } else {
+                mime.as_str()
+            };
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "Codex does not support inline `{kind}` attachment `{}` without a verified file path",
+                attachment.name
+            )));
+        } else {
+            return Err(ProviderAdapterError::TurnStartFailed(format!(
+                "attachment `{}` is unavailable: no file path or inline payload",
+                attachment.name
+            )));
         }
     }
     let mut input = vec![json!({ "type": "text", "text": prompt_text })];
     input.extend(images);
-    input
+    Ok(input)
 }
 
 #[derive(Debug, Clone)]
@@ -643,6 +756,12 @@ impl ProviderAdapter for CodexProviderAdapter {
                 _ => None,
             });
 
+        let turn_input = build_codex_turn_input(
+            &input.message.text,
+            &input.attachments,
+            input.runtime_policy.cwd.as_deref(),
+        )?;
+
         let native_thread_id = {
             let mut st = handle.state.lock().await;
             if st.active_turn.is_some() {
@@ -662,13 +781,7 @@ impl ProviderAdapter for CodexProviderAdapter {
 
         let mut params = Map::new();
         params.insert("threadId".to_owned(), json!(native_thread_id));
-        params.insert(
-            "input".to_owned(),
-            Value::Array(build_codex_turn_input(
-                &input.message.text,
-                &input.attachments,
-            )),
-        );
+        params.insert("input".to_owned(), Value::Array(turn_input));
         params.insert("approvalPolicy".to_owned(), json!(approval_policy));
         params.insert("sandboxPolicy".to_owned(), sandbox_policy);
         if let Some(cwd) = &input.runtime_policy.cwd {
