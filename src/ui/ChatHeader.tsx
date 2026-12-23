@@ -2,11 +2,13 @@ import { PullRequestDiscussions } from "./PullRequestDiscussions";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import type { PressEvent } from "nsh";
 import { cleanup, computed, effect, lifecycle, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Button, Dialog, Input, Select, Menu, MenuItem } from "nsh/base";
+import { Button, Dialog, Input, Select, Menu, MenuItem, MenuSeparator } from "nsh/base";
 
 import type {
   CiCheckStatus,
+  EnvironmentId,
   ProjectScript,
+  ProjectScriptsSnapshot,
   PullRequestCheck,
   PullRequestInfo,
   PullRequestActivityKind,
@@ -26,6 +28,26 @@ import { ThreadRelationshipsControl } from "./ThreadRelationshipsControl";
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked, type Tone } from "./logic";
 import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
+import {
+  EMPTY_PROJECT_SCRIPT_DRAFT,
+  PROJECT_SCRIPT_CONFLICT_MESSAGE,
+  ProjectScriptEditorDialog,
+  ScriptIcon,
+  buildSaveProjectScriptsPayload,
+  buildSettingsProjectScript,
+  importRepositoryProjectScript,
+  isProjectScriptsConflict,
+  nextSettingsProjectScriptId,
+  projectScriptDraftFrom,
+  removeSettingsProjectScript,
+  replaceSettingsProjectScript,
+  repositoryProjectScripts,
+  settingsProjectScripts,
+  upsertSettingsProjectScriptByName,
+  type ProjectScriptDraft,
+  type ProjectScriptEditorRequest,
+  type ProjectScriptEditorResult,
+} from "./ProjectScriptEditor";
 
 export interface ChatHeaderProps {
   registry: ClientRegistry;
@@ -229,13 +251,20 @@ export function ChatHeader(props: ChatHeaderProps) {
   const mergeForkError = signal<string | null>(null);
 
   const projectScripts = signal<ProjectScript[]>([]);
+  const scriptsRevision = signal("");
+  const scriptsLoading = signal(false);
   const scriptsBusy = signal(false);
+  const scriptsSaving = signal(false);
+  const scriptEditor = signal<ProjectScriptEditorRequest | null>(null);
   const scriptNotice = signal<{ ok: boolean; message: string } | null>(null);
 
   let lastThreadScope = "";
+  let lastScriptScope = "";
   let prGeneration = 0;
   const scriptsRefresh = signal(0);
   let scriptsGeneration = 0;
+  let scriptsSaveGeneration = 0;
+  let scriptEditorToken = 0;
   const scriptWarnings = signal<string[]>([]);
   let scriptNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   let renameDismissed = false;
@@ -268,6 +297,8 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   cleanup(() => {
     scriptsGeneration++;
+    scriptsSaveGeneration++;
+    scriptEditorToken++;
     clearTitleClickTimer();
     clearScriptNoticeTimer();
   });
@@ -659,10 +690,57 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   });
 
-  const scriptsScope = computed(() => JSON.stringify([
-    props.registry.activeEnvironmentId(), props.registry.activeThreadId(),
-    activeThread()?.workspace?.rootPath, scriptsRefresh(),
+  const scriptThreadScope = computed(() => JSON.stringify([
+    props.registry.activeEnvironmentId(),
+    props.registry.activeThreadId(),
+    activeThread()?.workspace?.rootPath ?? null,
   ]));
+  const scriptsScope = computed(() => JSON.stringify([scriptThreadScope(), scriptsRefresh()]));
+  const settingsScripts = computed(() => settingsProjectScripts(projectScripts()));
+  const repositoryScripts = computed(() => repositoryProjectScripts(projectScripts()));
+  const settingsScriptNames = computed(
+    () => new Set(settingsScripts().map((script) => script.name.trim().toLowerCase())),
+  );
+  const showScriptMenu = computed(
+    () =>
+      props.registry.activeEnvironmentId() !== null &&
+      props.registry.activeThreadId() !== null &&
+      activeThread() !== null,
+  );
+
+  const applyScriptsSnapshot = (snapshot: ProjectScriptsSnapshot, fallbackRevision = "") => {
+    projectScripts.set(snapshot.scripts ?? []);
+    scriptWarnings.set(snapshot.warnings ?? []);
+    scriptsRevision.set(snapshot.revision || fallbackRevision);
+    scriptsLoading.set(false);
+  };
+
+  const isCurrentScriptThread = (
+    envId: EnvironmentId,
+    threadId: ThreadId,
+    scopeKey: string,
+  ) =>
+    scriptThreadScope() === scopeKey &&
+    props.registry.activeEnvironmentId() === envId &&
+    props.registry.activeThreadId() === threadId;
+
+  const isCurrentEditorRequest = (request: ProjectScriptEditorRequest) => {
+    const current = scriptEditor();
+    return current !== null && current.token === request.token &&
+      isCurrentScriptThread(request.environmentId, request.threadId, request.scopeKey);
+  };
+
+  effect(() => {
+    const scope = scriptThreadScope();
+    if (scope === lastScriptScope) return;
+    lastScriptScope = scope;
+    scriptsSaveGeneration += 1;
+    scriptEditorToken += 1;
+    scriptsSaving.set(false);
+    scriptsBusy.set(false);
+    scriptEditor.set(null);
+  });
+
   effect(() => {
     scriptsScope();
     const envId = props.registry.activeEnvironmentId();
@@ -670,21 +748,30 @@ export function ChatHeader(props: ChatHeaderProps) {
     const mine = ++scriptsGeneration;
     projectScripts.set([]);
     scriptWarnings.set([]);
+    scriptsRevision.set("");
+    scriptsLoading.set(true);
     scriptsBusy.set(false);
-    if (envId === null || threadId === null) return;
+    if (envId === null || threadId === null) {
+      scriptsLoading.set(false);
+      return;
+    }
     void props.registry.listProjectScripts(envId, threadId).then(snapshot => {
       if (mine !== scriptsGeneration) return;
-      projectScripts.set(snapshot.scripts);
-      scriptWarnings.set(snapshot.warnings);
+      applyScriptsSnapshot(snapshot);
+      scriptsLoading.set(false);
     }).catch(() => {
-      if (mine === scriptsGeneration) scriptWarnings.set(["Unable to load project scripts."]);
+      if (mine === scriptsGeneration) {
+        scriptWarnings.set(["Unable to load project scripts."]);
+        scriptsLoading.set(false);
+      }
     });
   });
 
   const runProjectScript = async (script: ProjectScript) => {
     const env = props.registry.activeEnvironmentId();
     const tid = props.registry.activeThreadId();
-    if (env === null || tid === null || scriptsBusy() || !projectScripts().includes(script)) return;
+    if (env === null || tid === null || scriptsBusy() || scriptsSaving() ||
+        !projectScripts().includes(script)) return;
     const generation = scriptsGeneration;
     const current = () => generation === scriptsGeneration &&
       env === props.registry.activeEnvironmentId() && tid === props.registry.activeThreadId();
@@ -692,8 +779,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     try {
       const snapshot = await props.registry.listProjectScripts(env, tid);
       if (!current()) return;
-      projectScripts.set(snapshot.scripts);
-      scriptWarnings.set(snapshot.warnings);
+      applyScriptsSnapshot(snapshot);
       const fresh = snapshot.scripts.find(entry => entry.id === script.id);
       if (!fresh || fresh.name !== script.name || fresh.command !== script.command) {
         showScriptNotice(false, "Project scripts changed. Review the updated menu before running.");
@@ -712,6 +798,279 @@ export function ChatHeader(props: ChatHeaderProps) {
     } finally {
       if (current()) scriptsBusy.set(false);
     }
+  };
+
+  const openScriptEditor = (request: Omit<ProjectScriptEditorRequest, "token">) => {
+    scriptEditorToken += 1;
+    scriptEditor.set({ ...request, token: scriptEditorToken });
+  };
+
+  const closeScriptEditor = () => {
+    scriptEditorToken += 1;
+    scriptEditor.set(null);
+  };
+
+  const openAddScriptEditor = () => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null || scriptsSaving()) return;
+    openScriptEditor({
+      mode: "add",
+      scriptId: null,
+      initial: EMPTY_PROJECT_SCRIPT_DRAFT,
+      environmentId: envId,
+      threadId,
+      scopeKey: scriptThreadScope(),
+    });
+  };
+
+  const openEditScriptEditor = (script: ProjectScript) => {
+    if (script.source !== "settings" || scriptsSaving()) return;
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null) return;
+    openScriptEditor({
+      mode: "edit",
+      scriptId: script.id,
+      initial: projectScriptDraftFrom(script),
+      environmentId: envId,
+      threadId,
+      scopeKey: scriptThreadScope(),
+    });
+  };
+
+  const persistSettingsScripts = async (
+    envId: EnvironmentId,
+    threadId: ThreadId,
+    scopeKey: string,
+    nextSettings: ProjectScript[],
+    successMessage: string,
+  ): Promise<ProjectScriptEditorResult> => {
+    if (scriptsSaving()) {
+      return { ok: false, message: "Another project script change is saving. Try again." };
+    }
+    if (!isCurrentScriptThread(envId, threadId, scopeKey)) {
+      return {
+        ok: false,
+        message: "The active thread changed. Reopen project scripts from the active thread.",
+      };
+    }
+    const saveToken = ++scriptsSaveGeneration;
+    const expectedRevision = scriptsRevision();
+    scriptsSaving.set(true);
+    scriptsGeneration += 1;
+    scriptsLoading.set(false);
+    try {
+      const saved = await props.registry.saveProjectScripts(
+        envId,
+        threadId,
+        buildSaveProjectScriptsPayload(expectedRevision, nextSettings),
+      );
+      if (!isCurrentScriptThread(envId, threadId, scopeKey)) {
+        return {
+          ok: false,
+          message: "The active thread changed. Reopen project scripts from the active thread.",
+        };
+      }
+      let snapshot: ProjectScriptsSnapshot;
+      try {
+        snapshot = await props.registry.listProjectScripts(envId, threadId);
+      } catch (reloadError) {
+        if (!isCurrentScriptThread(envId, threadId, scopeKey)) {
+          return {
+            ok: false,
+            message: "The active thread changed. Reopen project scripts from the active thread.",
+          };
+        }
+        scriptsGeneration += 1;
+        scriptsRevision.set(saved.revision || expectedRevision);
+        projectScripts.set([
+          ...repositoryProjectScripts(projectScripts()),
+          ...(saved.scripts ?? []).map((script) => ({ ...script, source: "settings" as const })),
+        ]);
+        scriptWarnings.set([`Could not reload project scripts: ${describeError(reloadError)}`]);
+        showScriptNotice(false, "Project scripts were saved, but the updated list could not be loaded.");
+        return { ok: true };
+      }
+      if (!isCurrentScriptThread(envId, threadId, scopeKey)) {
+        return {
+          ok: false,
+          message: "The active thread changed. Reopen project scripts from the active thread.",
+        };
+      }
+      scriptsGeneration += 1;
+      applyScriptsSnapshot(snapshot, saved.revision || "");
+      if (successMessage !== "") showScriptNotice(true, successMessage);
+      return { ok: true };
+    } catch (error) {
+      if (!isCurrentScriptThread(envId, threadId, scopeKey)) {
+        return {
+          ok: false,
+          message: "The active thread changed. Reopen project scripts from the active thread.",
+        };
+      }
+      if (isProjectScriptsConflict(error)) {
+        return { ok: false, conflict: true, message: PROJECT_SCRIPT_CONFLICT_MESSAGE };
+      }
+      return { ok: false, message: describeError(error) };
+    } finally {
+      if (saveToken === scriptsSaveGeneration) scriptsSaving.set(false);
+    }
+  };
+
+  const saveScriptFromEditor = async (
+    draft: ProjectScriptDraft,
+    request: ProjectScriptEditorRequest,
+  ): Promise<ProjectScriptEditorResult> => {
+    if (!isCurrentEditorRequest(request)) {
+      return {
+        ok: false,
+        message: "The active thread changed. Reopen project scripts from the active thread.",
+      };
+    }
+    if (scriptsSaving()) {
+      return { ok: false, message: "Another project script change is saving. Try again." };
+    }
+    const currentSettings = settingsScripts();
+    let built: ProjectScript;
+    let nextSettings: ProjectScript[] | null;
+    try {
+      if (request.mode === "edit") {
+        const scriptId = request.scriptId;
+        if (scriptId === null) return { ok: false, message: "Script not found." };
+        built = buildSettingsProjectScript(scriptId, draft);
+        nextSettings = replaceSettingsProjectScript(currentSettings, scriptId, built);
+        if (nextSettings === null) return { ok: false, message: "Script not found." };
+      } else if (request.importFromRepository === true) {
+        const imported = upsertSettingsProjectScriptByName(projectScripts(), currentSettings, draft);
+        if (!imported.ok) return { ok: false, message: imported.error };
+        built = imported.script;
+        nextSettings = imported.scripts;
+      } else {
+        const scriptId = nextSettingsProjectScriptId(
+          draft.name,
+          projectScripts().map((script) => script.id),
+        );
+        built = buildSettingsProjectScript(scriptId, draft);
+        nextSettings = [...currentSettings, built];
+      }
+    } catch (error) {
+      return { ok: false, message: describeError(error) };
+    }
+    return persistSettingsScripts(
+      request.environmentId,
+      request.threadId,
+      request.scopeKey,
+      nextSettings,
+      request.mode === "edit" ? `Saved “${built.name}”.` : `Added “${built.name}”.`,
+    );
+  };
+
+  const deleteScriptFromEditor = async (
+    request: ProjectScriptEditorRequest,
+  ): Promise<ProjectScriptEditorResult> => {
+    if (!isCurrentEditorRequest(request)) {
+      return {
+        ok: false,
+        message: "The active thread changed. Reopen project scripts from the active thread.",
+      };
+    }
+    if (request.scriptId === null) return { ok: false, message: "Script not found." };
+    if (scriptsSaving()) {
+      return { ok: false, message: "Another project script change is saving. Try again." };
+    }
+    const currentSettings = settingsScripts();
+    const deletedName =
+      currentSettings.find((script) => script.id === request.scriptId)?.name ??
+      request.initial.name;
+    const nextSettings = removeSettingsProjectScript(currentSettings, request.scriptId);
+    if (nextSettings === null) return { ok: false, message: "Script not found." };
+    return persistSettingsScripts(
+      request.environmentId,
+      request.threadId,
+      request.scopeKey,
+      nextSettings,
+      `Deleted “${deletedName}”.`,
+    );
+  };
+
+  const reloadScriptsFromEditor = async (
+    request: ProjectScriptEditorRequest,
+  ): Promise<ProjectScriptEditorResult> => {
+    if (!isCurrentEditorRequest(request)) {
+      return {
+        ok: false,
+        message: "The active thread changed. Reopen project scripts from the active thread.",
+      };
+    }
+    try {
+      const snapshot = await props.registry.listProjectScripts(
+        request.environmentId,
+        request.threadId,
+      );
+      if (!isCurrentEditorRequest(request)) {
+        return {
+          ok: false,
+          message: "The active thread changed. Reopen project scripts from the active thread.",
+        };
+      }
+      scriptsGeneration += 1;
+      applyScriptsSnapshot(snapshot);
+      return { ok: true };
+    } catch (error) {
+      if (!isCurrentEditorRequest(request)) {
+        return {
+          ok: false,
+          message: "The active thread changed. Reopen project scripts from the active thread.",
+        };
+      }
+      return { ok: false, message: describeError(error) };
+    }
+  };
+
+  const importRepositoryScript = async (repositoryScript: ProjectScript) => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null || scriptsSaving()) return;
+    const scopeKey = scriptThreadScope();
+    const initial = projectScriptDraftFrom(repositoryScript);
+    const imported = importRepositoryProjectScript(
+      projectScripts(),
+      settingsScripts(),
+      repositoryScript,
+    );
+    if (!imported.ok) {
+      openScriptEditor({
+        mode: "add",
+        scriptId: null,
+        initial,
+        environmentId: envId,
+        threadId,
+        scopeKey,
+        initialError: imported.error,
+        importFromRepository: true,
+      });
+      return;
+    }
+    const result = await persistSettingsScripts(
+      envId,
+      threadId,
+      scopeKey,
+      imported.scripts,
+      `Imported “${imported.script.name}”.`,
+    );
+    if (result.ok || !isCurrentScriptThread(envId, threadId, scopeKey)) return;
+    openScriptEditor({
+      mode: "add",
+      scriptId: null,
+      initial,
+      environmentId: envId,
+      threadId,
+      scopeKey,
+      initialError: result.message,
+      initialConflict: result.conflict === true,
+      importFromRepository: true,
+    });
   };
 
   const goToParent = () => {
@@ -1146,21 +1505,23 @@ export function ChatHeader(props: ChatHeaderProps) {
             )}
           </If>
 
-          <If when={projectScripts().length > 0 || scriptWarnings().length > 0}>
+          <If when={showScriptMenu()}>
             <Menu align="end" popupClass="w-72 rounded-lg border border-border bg-popover p-1 shadow-lg"
               trigger={
                 <Button class="size-7 items-center justify-center rounded-md hover:bg-accent"
-                  disabled={scriptsBusy()} accessibilityLabel="Run project script" testID="header-project-scripts">
+                  disabled={scriptsBusy() || scriptsSaving()} accessibilityLabel="Run project script"
+                  testID="header-project-scripts">
                   <UiIcon name="play" class="size-4 tint-foreground" />
                 </Button>
               }>
+              <If when={scriptsLoading() && projectScripts().length === 0}>
+                <Text class="px-2 py-1.5 text-xs text-muted-foreground">Loading project scripts…</Text>
+              </If>
               <Each of={projectScripts()} key={script => script.id}>
                 {script => (
                   <MenuItem testID={`project-script-${script().id}`} onSelect={() => void runProjectScript(script())}
                     class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent">
-                    <UiIcon name={script().icon === "configure" ? "settings" : script().icon === "build" ? "wrench" :
-                      script().icon === "debug" ? "terminal" : script().icon === "play" ? "play" : "check"}
-                      class="size-4 tint-muted-foreground" />
+                    <ScriptIcon icon={script().icon} class="size-4 tint-muted-foreground" />
                     <View class="flex-1 min-w-0">
                       <Text class="text-sm truncate text-foreground">{script().name}</Text>
                       <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
@@ -1169,8 +1530,59 @@ export function ChatHeader(props: ChatHeaderProps) {
                   </MenuItem>
                 )}
               </Each>
+              <If when={settingsScripts().length > 0}>
+                <MenuSeparator class="my-1 h-px bg-border" />
+                <Each of={settingsScripts()} key={script => script.id}>
+                  {script => (
+                    <MenuItem testID={`project-script-edit-${script().id}`}
+                      accessibilityLabel={`Edit ${script().name}`}
+                      disabled={scriptsSaving()}
+                      onSelect={() => openEditScriptEditor(script())}
+                      class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent disabled:opacity-50">
+                      <UiIcon name="pencil" class="size-4 tint-muted-foreground" />
+                      <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
+                        {`Edit ${script().name}`}
+                      </Text>
+                    </MenuItem>
+                  )}
+                </Each>
+              </If>
+              <If when={repositoryScripts().length > 0}>
+                <MenuSeparator class="my-1 h-px bg-border" />
+                <Text class="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                  From repository
+                </Text>
+                <Each of={repositoryScripts()} key={script => script.id}>
+                  {script => (
+                    <MenuItem testID={`project-script-import-${script().id}`}
+                      accessibilityLabel={`Import ${script().name}`}
+                      disabled={scriptsSaving()}
+                      onSelect={() => void importRepositoryScript(script())}
+                      class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent disabled:opacity-50">
+                      <ScriptIcon icon={script().icon} class="size-4 tint-muted-foreground" />
+                      <View class="flex-1 min-w-0">
+                        <Text class="text-sm truncate text-foreground">{script().name}</Text>
+                        <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
+                      </View>
+                      <Text class="text-xs text-muted-foreground">
+                        {settingsScriptNames().has(script().name.trim().toLowerCase())
+                          ? "Overwrite"
+                          : "Import"}
+                      </Text>
+                    </MenuItem>
+                  )}
+                </Each>
+              </If>
+              <MenuSeparator class="my-1 h-px bg-border" />
+              <MenuItem testID="project-script-add" accessibilityLabel="Add project script"
+                disabled={scriptsSaving()} onSelect={openAddScriptEditor}
+                class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent disabled:opacity-50">
+                <UiIcon name="plus" class="size-4 tint-muted-foreground" />
+                <Text class="flex-1 text-sm text-foreground">Add project script</Text>
+              </MenuItem>
               <If when={scriptWarnings().length > 0}>
                 <View>
+                  <MenuSeparator class="my-1 h-px bg-border" />
                   <Text role="alert" class="p-2 text-xs text-destructive">{scriptWarnings().join("\n")}</Text>
                   <MenuItem testID="project-script-retry" onSelect={() => scriptsRefresh.update(n => n + 1)}
                     class="px-2 py-1.5 rounded-md hover:bg-accent">
@@ -1791,6 +2203,16 @@ export function ChatHeader(props: ChatHeaderProps) {
           </View>
         </View>
       </Dialog>
+
+      <ProjectScriptEditorDialog
+        request={scriptEditor()}
+        scripts={projectScripts()}
+        busy={scriptsSaving()}
+        onSubmit={(draft, request) => saveScriptFromEditor(draft, request)}
+        onDelete={(request) => deleteScriptFromEditor(request)}
+        onReload={(request) => reloadScriptsFromEditor(request)}
+        onClose={closeScriptEditor}
+      />
     </View>
   );
 }
