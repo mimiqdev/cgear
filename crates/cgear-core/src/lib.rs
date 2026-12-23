@@ -15,7 +15,7 @@ pub use effect_worker::{
     McpEnvInjection, McpSessionFactory, ProviderContinuationIdentity, ProviderEventIngestor,
     ProviderRegistry, ProviderRuntimeRecoveryService, ProviderSessionManager,
     ProviderSessionTransition, ProviderSessionTransitionInput, ProviderSessionTransitionState,
-    RecoverySummary, RegisteredProvider, USAGE_LIMIT_RETRY_NOTE_PREFIX,
+    RecoverySummary, RegisteredProvider, SessionAcquisition, USAGE_LIMIT_RETRY_NOTE_PREFIX,
     build_orchestration_instructions, classify_usage_limit_retry_secs, decide_session_transition,
     model_selections_equal,
 };

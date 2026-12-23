@@ -24,7 +24,7 @@
 | [A46 历史读取](review-runtime.md#L31) | 运行 | [部分已测](a46-batch1.md) | A42 | 分页保留完整轮次与定位 |
 | [A48 事件存储维护](review-runtime.md#L33) | 运行 | [部分已测](a48-batch1.md) | A46 | 裁剪后旧游标重取快照 |
 | [A52 服务商实例](review-runtime.md#L37) | 适配 | [部分已测](a52-batch1.md) | - | 实例配置、状态、能力隔离 |
-| [A50 会话切换](review-runtime.md#L35) | 适配 | 模拟已测 | A52 | 原生句柄重建与选项转换决策 |
+| [A50 会话切换](review-runtime.md#L35) | 适配 | [部分已测](a50-transition-batch1.md) | A52 | 原生句柄重建与选项转换决策 |
 | [A45 消息调度](review-runtime.md#L30) | 运行 | 有基础 | A50、A42 | 显式与跟随选择、转引导和重启队列 |
 | [A24 委派回执](review-runtime.md#L24) | 运行 | 部分已测 | A42、A18 | 父轮切换、观察确认、合并与处置 |
 | [A56 文档附件](review-runtime.md#L41) | 适配 | 部分已测 | A52 | 上传文件、正文提取与适配器实际可读性 |

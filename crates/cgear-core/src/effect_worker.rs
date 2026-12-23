@@ -247,8 +247,16 @@ fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
     }
 }
 
-fn resolve_resume_native_thread_id(
-    latest_session: Option<&ProviderSessionRecord>,
+fn normalize_native_thread_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_resume_native_thread_id_from_parts(
+    session_driver: ProviderDriverKind,
+    session_instance_id: &ProviderInstanceId,
+    session_native_thread_id: Option<&str>,
     target_driver: ProviderDriverKind,
     target_instance_id: &ProviderInstanceId,
     transition: &ProviderSessionTransition,
@@ -262,16 +270,48 @@ fn resolve_resume_native_thread_id(
         | ProviderSessionTransition::Reject { .. } => None,
         ProviderSessionTransition::Reuse
         | ProviderSessionTransition::SwitchModelInSession
-        | ProviderSessionTransition::RestartAndResume => latest_session
-            .filter(|session| {
-                session.driver == target_driver
-                    && session.provider_instance_id == *target_instance_id
-            })
-            .and_then(|session| session.native_thread_id.as_deref())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(ToOwned::to_owned),
+        | ProviderSessionTransition::RestartAndResume => {
+            if session_driver == target_driver && session_instance_id == target_instance_id {
+                normalize_native_thread_id(session_native_thread_id)
+            } else {
+                None
+            }
+        }
     }
+}
+
+fn resolve_resume_native_thread_id(
+    latest_session: Option<&ProviderSessionRecord>,
+    target_driver: ProviderDriverKind,
+    target_instance_id: &ProviderInstanceId,
+    transition: &ProviderSessionTransition,
+    has_pending_compaction: bool,
+) -> Option<String> {
+    let session = latest_session?;
+    resolve_resume_native_thread_id_from_parts(
+        session.driver,
+        &session.provider_instance_id,
+        session.native_thread_id.as_deref(),
+        target_driver,
+        target_instance_id,
+        transition,
+        has_pending_compaction,
+    )
+}
+
+fn active_session_matches_request(
+    active: &ActiveSession,
+    target_driver: ProviderDriverKind,
+    target_instance_id: &ProviderInstanceId,
+    model_selection: &ModelSelection,
+    runtime_mode: RuntimeMode,
+    cwd: Option<&str>,
+) -> bool {
+    active.driver == target_driver
+        && active.provider_instance_id == *target_instance_id
+        && model_selections_equal(&active.model_selection, model_selection)
+        && active.runtime_mode == runtime_mode
+        && active.cwd.as_deref() == cwd
 }
 
 fn find_pending_compaction_note(items: &[TurnItem], current_run_id: &RunId) -> Option<String> {
@@ -671,11 +711,34 @@ struct ActiveSession {
     session_id: SessionId,
     driver: ProviderDriverKind,
     provider_instance_id: ProviderInstanceId,
+    native_thread_id: Option<String>,
     model_selection: ModelSelection,
     runtime_mode: RuntimeMode,
     cwd: Option<String>,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
+}
+
+/// Outcome of resolving and ensuring a provider session via a single transition decision.
+#[derive(Clone)]
+pub struct SessionAcquisition {
+    pub session_id: SessionId,
+    pub adapter: Arc<dyn ProviderAdapter>,
+    pub transition: ProviderSessionTransition,
+    pub is_provider_switch: bool,
+    pub resume_native_thread_id: Option<String>,
+    pub pending_compaction_note: Option<String>,
+    pub reused_existing: bool,
+}
+
+struct TurnTransitionContext<'a> {
+    run_id: &'a RunId,
+    fallback_model_selection: &'a ModelSelection,
+}
+
+enum PersistSessionOutcome {
+    Persisted,
+    RunNoLongerActive,
 }
 
 /// Weakly-held handle allowing `Orchestrator` to interrupt and close live provider
@@ -807,109 +870,292 @@ impl ProviderSessionManager {
         &self,
         thread_id: &ThreadId,
         provider_instance_id: &ProviderInstanceId,
-        mut input: ProviderOpenSessionInput,
+        input: ProviderOpenSessionInput,
     ) -> Result<(SessionId, Arc<dyn ProviderAdapter>)> {
+        let target_registered = self.registry.get(provider_instance_id);
+        let acq = self
+            .ensure_session_internal(
+                thread_id,
+                provider_instance_id,
+                target_registered,
+                input,
+                None,
+            )
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session setup skipped for thread {thread_id}"))?;
+        Ok((acq.session_id, acq.adapter))
+    }
+
+    /// Resolves the session transition once against the actual live session (falling back
+    /// to the latest persisted session when no live session exists) and the caller's single
+    /// registered target snapshot, then reuses, switches in place, or opens a session.
+    ///
+    /// Returns `Ok(None)` when the run became missing/terminal before session activation.
+    pub async fn ensure_session_for_turn(
+        &self,
+        thread_id: &ThreadId,
+        provider_instance_id: &ProviderInstanceId,
+        run_id: &RunId,
+        fallback_model_selection: &ModelSelection,
+        target_registered: Option<RegisteredProvider>,
+        input: ProviderOpenSessionInput,
+    ) -> Result<Option<SessionAcquisition>> {
+        self.ensure_session_internal(
+            thread_id,
+            provider_instance_id,
+            target_registered,
+            input,
+            Some(TurnTransitionContext {
+                run_id,
+                fallback_model_selection,
+            }),
+        )
+        .await
+    }
+
+    async fn ensure_session_internal(
+        &self,
+        thread_id: &ThreadId,
+        provider_instance_id: &ProviderInstanceId,
+        target_registered: Option<RegisteredProvider>,
+        mut input: ProviderOpenSessionInput,
+        turn_context: Option<TurnTransitionContext<'_>>,
+    ) -> Result<Option<SessionAcquisition>> {
+        anyhow::ensure!(
+            &input.thread_id == thread_id
+                && &input.model_selection.instance_id == provider_instance_id
+                && target_registered.as_ref().is_none_or(|reg| reg.adapter.instance_id() == provider_instance_id),
+            "session request does not match thread or registered provider"
+        );
         let requested_runtime_mode = input.runtime_policy.runtime_mode;
         let requested_cwd = input.runtime_policy.cwd.clone();
         let requested_model_selection = input.model_selection.clone();
-        let target_registered = self.registry.get(provider_instance_id);
         let target_available = target_registered.as_ref().is_some_and(|r| r.enabled);
-        let target_driver = target_registered.as_ref().map(|r| r.adapter.driver());
+        let target_driver_hint = target_registered.as_ref().map(|r| r.adapter.driver());
 
-        let stale = {
+        let (stale, stale_session_id, transition, is_provider_switch, resume_native_thread_id, pending_compaction_note, has_pending_compaction, target_driver) = {
             let mut map = self.sessions.lock().await;
-            if let Err(err) = ensure_thread_accepts_session(&self.orchestrator, thread_id) {
+            let live_exists = map.contains_key(thread_id);
+            let (thread_check, run_active, latest_db_session, pending_compaction_note) = {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .expect("database mutex poisoned");
+                let conn = db.connection();
+                let thread_check = check_thread_accepts_session(conn, thread_id);
+                let run_active = match (&thread_check, turn_context.as_ref()) {
+                    (Ok(active), Some(ctx)) => active.as_ref() == Some(ctx.run_id)
+                        && ProjectionStore::get_run(conn, ctx.run_id)?
+                            .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active()),
+                    _ => true,
+                };
+                let latest_db_session = if thread_check.is_ok() && run_active && !live_exists {
+                    ProjectionStore::get_latest_provider_session(conn, thread_id)?
+                } else {
+                    None
+                };
+                let pending_compaction_note = match (&thread_check, turn_context.as_ref()) {
+                    (Ok(_), Some(ctx)) if run_active => {
+                        let items = ProjectionStore::list_turn_items(conn, thread_id)?;
+                        find_pending_compaction_note(&items, ctx.run_id)
+                    }
+                    _ => None,
+                };
+                (thread_check, run_active, latest_db_session, pending_compaction_note)
+            };
+            if let Err(err) = thread_check {
                 let stale = map.remove(thread_id);
                 drop(map);
                 if let Some(stale) = stale {
-                    let _ = tokio::time::timeout(
-                        INTERRUPT_TIMEOUT,
-                        stale.adapter.close_session(&stale.session_id),
-                    )
-                    .await;
-                    stale.ingestor.abort();
-                    mark_session_stopped(&self.orchestrator, &stale.session_id);
+                    close_and_stop_active_session(&self.orchestrator, stale).await;
                 }
                 return Err(err);
             }
-            if let Some(existing) = map.get(thread_id) {
-                let driver_for_target = target_driver.unwrap_or(existing.driver);
-                let transition = decide_session_transition(&ProviderSessionTransitionInput {
-                    current: Some(ProviderSessionTransitionState {
-                        driver: existing.driver,
-                        continuation_identity: ProviderContinuationIdentity::new(
-                            existing.driver,
-                            existing.provider_instance_id.as_str(),
-                        ),
-                        model_selection: &existing.model_selection,
-                        runtime_mode: existing.runtime_mode,
-                        cwd: existing.cwd.as_deref(),
-                    }),
-                    target: ProviderSessionTransitionState {
-                        driver: driver_for_target,
-                        continuation_identity: ProviderContinuationIdentity::new(
-                            driver_for_target,
-                            provider_instance_id.as_str(),
-                        ),
-                        model_selection: &requested_model_selection,
-                        runtime_mode: requested_runtime_mode,
-                        cwd: requested_cwd.as_deref(),
-                    },
-                    target_available,
-                    supports_model_switch_in_session: existing
-                        .adapter
-                        .capabilities()
-                        .sessions
-                        .supports_model_switch_in_session,
-                });
-                match transition {
-                    ProviderSessionTransition::Reuse => {
-                        return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
-                    }
-                    ProviderSessionTransition::SwitchModelInSession => {
-                        let session_id = existing.session_id.clone();
-                        let adapter = Arc::clone(&existing.adapter);
-                        if let Some(existing_mut) = map.get_mut(thread_id) {
-                            existing_mut.model_selection = requested_model_selection.clone();
-                        }
+            if !run_active {
+                return Ok(None);
+            }
+
+            let has_pending_compaction = pending_compaction_note.is_some();
+            let (transition, is_provider_switch, resume_native_thread_id, target_driver) =
+                if let Some(existing) = map.get(thread_id) {
+                    let driver_for_target = target_driver_hint.unwrap_or(existing.driver);
+                    let transition = decide_session_transition(&ProviderSessionTransitionInput {
+                        current: Some(ProviderSessionTransitionState {
+                            driver: existing.driver,
+                            continuation_identity: ProviderContinuationIdentity::new(
+                                existing.driver,
+                                existing.provider_instance_id.as_str(),
+                            ),
+                            model_selection: &existing.model_selection,
+                            runtime_mode: existing.runtime_mode,
+                            cwd: existing.cwd.as_deref(),
+                        }),
+                        target: ProviderSessionTransitionState {
+                            driver: driver_for_target,
+                            continuation_identity: ProviderContinuationIdentity::new(
+                                driver_for_target,
+                                provider_instance_id.as_str(),
+                            ),
+                            model_selection: &requested_model_selection,
+                            runtime_mode: requested_runtime_mode,
+                            cwd: requested_cwd.as_deref(),
+                        },
+                        target_available,
+                        supports_model_switch_in_session: existing
+                            .adapter
+                            .capabilities()
+                            .sessions
+                            .supports_model_switch_in_session,
+                    });
+                    let is_provider_switch = transition == ProviderSessionTransition::CreateWithHandoff;
+                    let resume_native_thread_id = resolve_resume_native_thread_id_from_parts(
+                        existing.driver,
+                        &existing.provider_instance_id,
+                        existing.native_thread_id.as_deref(),
+                        driver_for_target,
+                        provider_instance_id,
+                        &transition,
+                        has_pending_compaction,
+                    );
+                    (
+                        transition,
+                        is_provider_switch,
+                        resume_native_thread_id,
+                        driver_for_target,
+                    )
+                } else {
+                    let driver_for_target = target_driver_hint
+                        .or_else(|| latest_db_session.as_ref().map(|s| s.driver))
+                        .unwrap_or(ProviderDriverKind::Pi);
+                    let supports_model_switch = target_registered.as_ref().is_some_and(|reg| {
+                        reg.adapter
+                            .capabilities()
+                            .sessions
+                            .supports_model_switch_in_session
+                    });
+                    let current_state = match (turn_context.as_ref(), latest_db_session.as_ref()) {
+                        (Some(ctx), Some(session)) => Some(ProviderSessionTransitionState {
+                            driver: session.driver,
+                            continuation_identity: ProviderContinuationIdentity::new(
+                                session.driver,
+                                session.provider_instance_id.as_str(),
+                            ),
+                            model_selection: session
+                                .model_selection
+                                .as_ref()
+                                .unwrap_or(ctx.fallback_model_selection),
+                            runtime_mode: session.runtime_mode,
+                            cwd: session.cwd.as_deref(),
+                        }),
+                        _ => None,
+                    };
+                    let transition = decide_session_transition(&ProviderSessionTransitionInput {
+                        current: current_state,
+                        target: ProviderSessionTransitionState {
+                            driver: driver_for_target,
+                            continuation_identity: ProviderContinuationIdentity::new(
+                                driver_for_target,
+                                provider_instance_id.as_str(),
+                            ),
+                            model_selection: &requested_model_selection,
+                            runtime_mode: requested_runtime_mode,
+                            cwd: requested_cwd.as_deref(),
+                        },
+                        target_available,
+                        supports_model_switch_in_session: supports_model_switch,
+                    });
+                    let is_provider_switch = latest_db_session.is_some()
+                        && transition == ProviderSessionTransition::CreateWithHandoff;
+                    let resume_native_thread_id = resolve_resume_native_thread_id(
+                        latest_db_session.as_ref(),
+                        driver_for_target,
+                        provider_instance_id,
+                        &transition,
+                        has_pending_compaction,
+                    );
+                    (
+                        transition,
+                        is_provider_switch,
+                        resume_native_thread_id,
+                        driver_for_target,
+                    )
+                };
+
+            match &transition {
+                ProviderSessionTransition::Reject { reason } => {
+                    anyhow::bail!("{reason}");
+                }
+                ProviderSessionTransition::Reuse if live_exists && !has_pending_compaction => {
+                    let existing = map.get(thread_id).expect("live session checked above");
+                    return Ok(Some(SessionAcquisition {
+                        session_id: existing.session_id.clone(),
+                        adapter: Arc::clone(&existing.adapter),
+                        transition,
+                        is_provider_switch: false,
+                        resume_native_thread_id,
+                        pending_compaction_note: None,
+                        reused_existing: true,
+                    }));
+                }
+                ProviderSessionTransition::SwitchModelInSession
+                    if live_exists && !has_pending_compaction =>
+                {
+                    let (session_id, adapter) = {
+                        let existing = map.get(thread_id).expect("live session checked above");
+                        (existing.session_id.clone(), Arc::clone(&existing.adapter))
+                    };
+                    {
                         let mut db = self
                             .orchestrator
                             .db()
                             .lock()
                             .expect("database mutex poisoned");
-                        let _ = db.transaction(|tx| -> Result<()> {
+                        db.transaction(|tx| -> Result<()> {
                             ProjectionStore::update_provider_session_model(
                                 tx,
                                 &session_id,
                                 &requested_model_selection,
                             )
-                        });
-                        return Ok((session_id, adapter));
+                        })?;
                     }
-                    ProviderSessionTransition::RestartAndResume => {
-                        // Close live process and resume native_thread_id.
+                    if let Some(existing_mut) = map.get_mut(thread_id) {
+                        existing_mut.model_selection = requested_model_selection.clone();
                     }
-                    ProviderSessionTransition::CreateWithHandoff => {
-                        input.native_thread_id = None;
-                    }
-                    ProviderSessionTransition::Reject { reason } => {
-                        anyhow::bail!("{reason}");
-                    }
+                    return Ok(Some(SessionAcquisition {
+                        session_id,
+                        adapter,
+                        transition,
+                        is_provider_switch: false,
+                        resume_native_thread_id,
+                        pending_compaction_note: None,
+                        reused_existing: true,
+                    }));
                 }
+                ProviderSessionTransition::Reuse
+                | ProviderSessionTransition::SwitchModelInSession
+                | ProviderSessionTransition::RestartAndResume
+                | ProviderSessionTransition::CreateWithHandoff => {}
             }
-            map.remove(thread_id)
+
+            let stale = map.remove(thread_id);
+            let stale_session_id = stale.as_ref().map(|s| s.session_id.clone());
+            (
+                stale,
+                stale_session_id,
+                transition,
+                is_provider_switch,
+                resume_native_thread_id,
+                pending_compaction_note,
+                has_pending_compaction,
+                target_driver,
+            )
         };
 
         // Close stale session and open the new session without holding self.sessions so
         // concurrent ThreadDelete/ThreadArchive and other threads never block on slow CLIs.
         if let Some(stale) = stale {
-            let _ = tokio::time::timeout(
-                INTERRUPT_TIMEOUT,
-                stale.adapter.close_session(&stale.session_id),
-            )
-            .await;
-            stale.ingestor.abort();
-            mark_session_stopped(&self.orchestrator, &stale.session_id);
+            close_and_stop_active_session(&self.orchestrator, stale).await;
         }
 
         let registered = target_registered
@@ -918,41 +1164,87 @@ impl ProviderSessionManager {
             anyhow::bail!("provider instance {provider_instance_id} is disabled");
         }
 
+        let force_fresh_session = has_pending_compaction
+            || matches!(transition, ProviderSessionTransition::CreateWithHandoff);
+        if force_fresh_session {
+            input.native_thread_id = None;
+        } else if turn_context.is_some() {
+            input.native_thread_id = resume_native_thread_id.clone();
+        }
+
         let adapter = registered.adapter;
         let session_id = input.session_id.clone();
         let runtime_mode = input.runtime_policy.runtime_mode;
         let interaction_mode = input.runtime_policy.interaction_mode;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let native_thread_id = Some(adapter.open_session(input, tx).await?)
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty());
+        let native_thread_id = normalize_native_thread_id(Some(
+            adapter.open_session(input, tx).await?.as_str(),
+        ));
 
         let mut map = self.sessions.lock().await;
         if let Some(existing) = map.get(thread_id) {
-            let existing_pair = (existing.session_id.clone(), Arc::clone(&existing.adapter));
+            let can_adopt = !has_pending_compaction
+                && stale_session_id.as_ref() != Some(&existing.session_id)
+                && active_session_matches_request(
+                    existing,
+                    target_driver,
+                    provider_instance_id,
+                    &requested_model_selection,
+                    runtime_mode,
+                    requested_cwd.as_deref(),
+                );
+            if can_adopt {
+                let adopted = SessionAcquisition {
+                    session_id: existing.session_id.clone(),
+                    adapter: Arc::clone(&existing.adapter),
+                    transition,
+                    is_provider_switch: false,
+                    resume_native_thread_id: existing.native_thread_id.clone(),
+                    pending_compaction_note: None,
+                    reused_existing: true,
+                };
+                drop(map);
+                let _ = tokio::time::timeout(
+                    INTERRUPT_TIMEOUT,
+                    adapter.close_session(&session_id),
+                )
+                .await;
+                return Ok(Some(adopted));
+            }
             drop(map);
             let _ = tokio::time::timeout(
                 INTERRUPT_TIMEOUT,
                 adapter.close_session(&session_id),
             )
             .await;
-            return Ok(existing_pair);
+            anyhow::bail!(
+                "concurrent session transition replaced session for thread {thread_id}"
+            );
         }
 
         let now = IsoDateTime::now();
+        let run_id_for_check = turn_context.as_ref().map(|ctx| ctx.run_id);
         let persist_res = {
             let mut db = self
                 .orchestrator
                 .db()
                 .lock()
                 .expect("database mutex poisoned");
-            db.transaction(|tx| -> Result<()> {
+            db.transaction(|tx| -> Result<PersistSessionOutcome> {
                 let Some(thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
                     anyhow::bail!("thread {thread_id} was deleted while opening session");
                 };
                 if thread.archived_at.is_some() {
                     anyhow::bail!("thread {thread_id} was archived while opening session");
+                }
+                if let Some(run_id) = run_id_for_check {
+                    let run_active = thread.active_run_id.as_ref() == Some(run_id)
+                        && ProjectionStore::get_run(tx, run_id)?
+                            .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active());
+                    if !run_active {
+                        return Ok(PersistSessionOutcome::RunNoLongerActive);
+                    }
                 }
                 ProjectionStore::upsert_provider_session(
                     tx,
@@ -961,7 +1253,7 @@ impl ProviderSessionManager {
                         thread_id: thread_id.clone(),
                         provider_instance_id: provider_instance_id.clone(),
                         driver: adapter.driver(),
-                        native_thread_id,
+                        native_thread_id: native_thread_id.clone(),
                         status: "ready".to_owned(),
                         runtime_mode,
                         interaction_mode,
@@ -971,17 +1263,30 @@ impl ProviderSessionManager {
                         updated_at: now.clone(),
                         closed_at: None,
                     },
-                )
+                )?;
+                Ok(PersistSessionOutcome::Persisted)
             })
         };
-        if let Err(err) = persist_res {
-            drop(map);
-            let _ = tokio::time::timeout(
-                INTERRUPT_TIMEOUT,
-                adapter.close_session(&session_id),
-            )
-            .await;
-            return Err(err);
+        match persist_res {
+            Ok(PersistSessionOutcome::Persisted) => {}
+            Ok(PersistSessionOutcome::RunNoLongerActive) => {
+                drop(map);
+                let _ = tokio::time::timeout(
+                    INTERRUPT_TIMEOUT,
+                    adapter.close_session(&session_id),
+                )
+                .await;
+                return Ok(None);
+            }
+            Err(err) => {
+                drop(map);
+                let _ = tokio::time::timeout(
+                    INTERRUPT_TIMEOUT,
+                    adapter.close_session(&session_id),
+                )
+                .await;
+                return Err(err);
+            }
         }
 
         let ingestor = ProviderEventIngestor::spawn(
@@ -999,6 +1304,7 @@ impl ProviderSessionManager {
                 session_id: session_id.clone(),
                 driver: adapter.driver(),
                 provider_instance_id: provider_instance_id.clone(),
+                native_thread_id,
                 model_selection: requested_model_selection,
                 runtime_mode,
                 cwd: requested_cwd,
@@ -1007,7 +1313,15 @@ impl ProviderSessionManager {
             },
         );
 
-        Ok((session_id, adapter))
+        Ok(Some(SessionAcquisition {
+            session_id,
+            adapter,
+            transition,
+            is_provider_switch,
+            resume_native_thread_id,
+            pending_compaction_note,
+            reused_existing: false,
+        }))
     }
 
     pub async fn close_session(&self, thread_id: &ThreadId, session_id: &SessionId) -> Result<()> {
@@ -1039,15 +1353,24 @@ impl ProviderSessionManager {
     }
 }
 
-fn ensure_thread_accepts_session(orchestrator: &Orchestrator, thread_id: &ThreadId) -> Result<()> {
-    let db = orchestrator.db().lock().expect("database mutex poisoned");
-    let Some(thread) = ProjectionStore::get_thread_shell(db.connection(), thread_id)? else {
+async fn close_and_stop_active_session(orchestrator: &Orchestrator, active: ActiveSession) {
+    let _ = tokio::time::timeout(
+        INTERRUPT_TIMEOUT,
+        active.adapter.close_session(&active.session_id),
+    )
+    .await;
+    active.ingestor.abort();
+    mark_session_stopped(orchestrator, &active.session_id);
+}
+
+fn check_thread_accepts_session(conn: &rusqlite::Connection, thread_id: &ThreadId) -> Result<Option<RunId>> {
+    let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
         anyhow::bail!("thread {thread_id} not found");
     };
     if thread.archived_at.is_some() {
         anyhow::bail!("thread {thread_id} is archived");
     }
-    Ok(())
+    Ok(thread.active_run_id)
 }
 
 fn mark_session_stopped(orchestrator: &Orchestrator, session_id: &SessionId) {
@@ -1640,7 +1963,7 @@ async fn execute_effect(
             run_id,
             prompt,
         } => {
-            let (thread, run, project, latest_session, prior_runs, turn_items, custom_instructions, extra_mcp_servers) = {
+            let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
@@ -1650,9 +1973,7 @@ async fn execute_effect(
                     return Ok(());
                 };
                 let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
-                let latest_session = ProjectionStore::get_latest_provider_session(conn, thread_id)?;
                 let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
-                let turn_items = ProjectionStore::list_turn_items(conn, thread_id)?;
                 let custom_instructions = SettingsStore::get_server_settings(conn)
                     .ok()
                     .and_then(|s| s.custom_instructions);
@@ -1668,20 +1989,27 @@ async fn execute_effect(
                     thread,
                     run,
                     project,
-                    latest_session,
                     prior_runs,
-                    turn_items,
                     custom_instructions,
                     extra_mcp_servers,
                 )
             };
 
-            if thread.archived_at.is_some() || run.status.is_terminal() {
+            if thread.archived_at.is_some() || thread.active_run_id.as_ref() != Some(run_id)
+                || &run.thread_id != thread_id || run.status.is_terminal()
+            {
                 return Ok(());
             }
 
+            // Capture the target registry snapshot once so decision, open_session, and
+            // start_turn cannot observe conflicting provider refreshes.
+            let target_registered = registry.get(&run.provider_instance_id);
+            let target_enabled = target_registered.as_ref().is_some_and(|reg| reg.enabled);
+
             let mut env = BTreeMap::new();
-            if let Some(factory) = registry.mcp_session_factory() {
+            if target_enabled
+                && let Some(factory) = registry.mcp_session_factory()
+            {
                 match factory.prepare_run(thread_id, run_id).await {
                     Ok(injection) => {
                         env.extend(injection.env);
@@ -1707,103 +2035,6 @@ async fn execute_effect(
                 env,
             };
 
-            let target_reg = registry.get(&run.provider_instance_id);
-            let target_available = target_reg.as_ref().is_some_and(|reg| reg.enabled);
-            let supports_model_switch = target_reg.as_ref().is_some_and(|reg| {
-                reg.adapter
-                    .capabilities()
-                    .sessions
-                    .supports_model_switch_in_session
-            });
-            let target_driver = target_reg
-                .as_ref()
-                .map(|reg| reg.adapter.driver())
-                .or_else(|| latest_session.as_ref().map(|s| s.driver))
-                .unwrap_or(ProviderDriverKind::Pi);
-            let current_state = latest_session.as_ref().map(|session| {
-                ProviderSessionTransitionState {
-                    driver: session.driver,
-                    continuation_identity: ProviderContinuationIdentity::new(
-                        session.driver,
-                        session.provider_instance_id.as_str(),
-                    ),
-                    model_selection: session
-                        .model_selection
-                        .as_ref()
-                        .unwrap_or(&thread.model_selection),
-                    runtime_mode: session.runtime_mode,
-                    cwd: session.cwd.as_deref(),
-                }
-            });
-            let transition = decide_session_transition(&ProviderSessionTransitionInput {
-                current: current_state,
-                target: ProviderSessionTransitionState {
-                    driver: target_driver,
-                    continuation_identity: ProviderContinuationIdentity::new(
-                        target_driver,
-                        run.provider_instance_id.as_str(),
-                    ),
-                    model_selection: &run.model_selection,
-                    runtime_mode: run.runtime_mode,
-                    cwd: policy.cwd.as_deref(),
-                },
-                target_available,
-                supports_model_switch_in_session: supports_model_switch,
-            });
-            let is_provider_switch = latest_session.is_some()
-                && transition == ProviderSessionTransition::CreateWithHandoff;
-            let pending_compaction_note = find_pending_compaction_note(&turn_items, run_id);
-            let resume_native_thread_id = resolve_resume_native_thread_id(
-                latest_session.as_ref(),
-                target_driver,
-                &run.provider_instance_id,
-                &transition,
-                pending_compaction_note.is_some(),
-            );
-
-            let is_fork_first_turn = thread.lineage.relationship_to_parent
-                == Some(ThreadRelationship::Fork)
-                && resume_native_thread_id.is_none()
-                && !prior_runs
-                    .iter()
-                    .any(|r| r.id != *run_id && r.status == RunStatus::Completed);
-
-            let prior_items: Vec<TurnItem> = turn_items
-                .iter()
-                .filter(|item| turn_item_run_id(item) != Some(run_id))
-                .cloned()
-                .collect();
-
-            let effective_prompt = if is_provider_switch {
-                match Orchestrator::format_portable_context_digest(
-                    &prior_items,
-                    PORTABLE_HANDOFF_MAX_BYTES,
-                ) {
-                    Some(digest) => format!(
-                        "[Context handoff from previous provider session]\n{digest}\n\n[Current request]\n{prompt}"
-                    ),
-                    None => prompt.clone(),
-                }
-            } else if is_fork_first_turn {
-                match Orchestrator::format_portable_context_digest(
-                    &prior_items,
-                    PORTABLE_HANDOFF_MAX_BYTES,
-                ) {
-                    Some(digest) => format!(
-                        "[Forked conversation history]\n{digest}\n\n[New request]\n{prompt}"
-                    ),
-                    None => prompt.clone(),
-                }
-            } else if resume_native_thread_id.is_none()
-                && let Some(compaction_note) = pending_compaction_note
-            {
-                format!(
-                    "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
-                )
-            } else {
-                prompt.clone()
-            };
-
             let is_child_thread = thread.lineage.parent_thread_id.is_some()
                 && thread.lineage.relationship_to_parent != Some(ThreadRelationship::Fork);
             let developer_instructions = Some(build_orchestration_instructions(
@@ -1811,7 +2042,8 @@ async fn execute_effect(
                 custom_instructions.as_deref(),
             ));
 
-            if let Some(ref root_path) = policy.cwd
+            if target_enabled
+                && let Some(ref root_path) = policy.cwd
                 && let Some(engine) = registry
                     .checkpoint_engine()
                     .or_else(|| orchestrator.checkpoint_engine())
@@ -1832,7 +2064,7 @@ async fn execute_effect(
                 thread_id: thread_id.clone(),
                 model_selection: run.model_selection.clone(),
                 runtime_policy: policy.clone(),
-                native_thread_id: resume_native_thread_id,
+                native_thread_id: None,
                 extra_mcp_servers,
                 developer_instructions,
             };
@@ -1843,23 +2075,73 @@ async fn execute_effect(
                     policy.cwd.as_deref(),
                     &run.attachments,
                 )?;
-                let (session_id, adapter) = session_manager
-                    .ensure_session(thread_id, &run.provider_instance_id, open_input)
-                    .await?;
+                let Some(acquisition) = session_manager
+                    .ensure_session_for_turn(
+                        thread_id,
+                        &run.provider_instance_id,
+                        run_id,
+                        &thread.model_selection,
+                        target_registered,
+                        open_input,
+                    )
+                    .await?
+                else {
+                    return Ok::<(), anyhow::Error>(());
+                };
+
+                let is_fork_first_turn = thread.lineage.relationship_to_parent
+                    == Some(ThreadRelationship::Fork)
+                    && acquisition.resume_native_thread_id.is_none()
+                    && !prior_runs
+                        .iter()
+                        .any(|r| r.id != *run_id && r.status == RunStatus::Completed);
+
+                let effective_prompt = if acquisition.is_provider_switch || is_fork_first_turn {
+                    let prior_items: Vec<TurnItem> = {
+                        let db = orchestrator.db().lock().expect("database mutex poisoned");
+                        ProjectionStore::list_turn_items(db.connection(), thread_id)?
+                            .into_iter()
+                            .filter(|item| turn_item_run_id(item) != Some(run_id))
+                            .collect()
+                    };
+                    match Orchestrator::format_portable_context_digest(
+                        &prior_items,
+                        PORTABLE_HANDOFF_MAX_BYTES,
+                    ) {
+                        Some(digest) if acquisition.is_provider_switch => format!(
+                            "[Context handoff from previous provider session]\n{digest}\n\n[Current request]\n{prompt}"
+                        ),
+                        Some(digest) => format!(
+                            "[Forked conversation history]\n{digest}\n\n[New request]\n{prompt}"
+                        ),
+                        None => prompt.clone(),
+                    }
+                } else if acquisition.resume_native_thread_id.is_none()
+                    && let Some(compaction_note) = acquisition.pending_compaction_note
+                {
+                    format!(
+                        "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
+                    )
+                } else {
+                    prompt.clone()
+                };
 
                 // Re-check thread & run state after async session startup so a delete,
                 // archive, or interrupt arriving during open_session cannot be bypassed.
                 let (thread_open, run_active) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
-                    let thread_open = ProjectionStore::get_thread_shell(conn, thread_id)?
-                        .is_some_and(|t| t.archived_at.is_none());
-                    let run_active = ProjectionStore::get_run(conn, run_id)?
-                        .is_some_and(|current| !current.status.is_terminal());
+                    let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
+                    let thread_open = thread.as_ref().is_some_and(|t| t.archived_at.is_none());
+                    let run_active = thread.and_then(|t| t.active_run_id).as_ref() == Some(run_id)
+                        && ProjectionStore::get_run(conn, run_id)?
+                            .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active());
                     (thread_open, run_active)
                 };
                 if !thread_open {
-                    let _ = session_manager.close_session(thread_id, &session_id).await;
+                    let _ = session_manager
+                        .close_session(thread_id, &acquisition.session_id)
+                        .await;
                     return Ok::<(), anyhow::Error>(());
                 }
                 if !run_active {
@@ -1867,7 +2149,7 @@ async fn execute_effect(
                 }
 
                 let start_input = ProviderStartTurnInput {
-                    session_id,
+                    session_id: acquisition.session_id,
                     thread_id: thread_id.clone(),
                     run_id: run_id.clone(),
                     model_selection: run.model_selection.clone(),
@@ -1880,7 +2162,7 @@ async fn execute_effect(
                     },
                     attachments,
                 };
-                adapter.start_turn(start_input).await?;
+                acquisition.adapter.start_turn(start_input).await?;
                 Ok::<(), anyhow::Error>(())
             }
             .await;
