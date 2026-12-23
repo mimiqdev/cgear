@@ -737,3 +737,44 @@ async fn prepare_task_folder_rejects_occupied_nested_target_and_rolls_back_proje
     );
     assert_eq!(git(&project, &["rev-parse", "HEAD"]), project_base);
 }
+
+#[tokio::test]
+async fn failed_child_checkout_protects_its_parent_but_not_clean_siblings() {
+    let temp = TestDir::new("keep-parent");
+    let project = temp.join("project");
+    init_repo(&project);
+    write_and_commit(&project, &[(".gitignore", "repos/\n")], "project");
+    let sibling = project.join("repos/sibling");
+    let child = project.join("repos/child");
+    for repo in [&sibling, &child] {
+        init_repo(repo);
+        write_and_commit(repo, &[("tracked", "base\n")], "base");
+    }
+    write_hook(&child, &temp.join("hooks"), "echo keep > tracked\nexit 1\n");
+    let (backend, root) = backend_with_root(&temp);
+    let id = ThreadId::new("thread_keep_parent");
+    let branch = branch_name_for_thread(&id);
+    let target = worktree_path_for_thread(&root, &id);
+    let error = backend
+        .prepare_task_folder(
+            project.to_str().unwrap(),
+            &id,
+            None,
+            &["repos/sibling".to_owned(), "repos/child".to_owned()],
+        )
+        .await
+        .expect_err("child hook rejected checkout")
+        .to_string();
+
+    assert!(error.contains("holds a retained checkout"), "{error}");
+    assert!(error.contains(target.join("repos/child").to_str().unwrap()));
+    assert_eq!(fs::read_to_string(target.join("repos/child/tracked")).unwrap(), "keep\n");
+    assert_eq!(fs::read_to_string(child.join("tracked")).unwrap(), "base\n");
+    assert!(!target.join("repos/sibling").exists());
+    for repo in [&project, &child] {
+        assert!(branch_exists(repo, &branch));
+        assert_eq!(worktree_count(repo), 2);
+    }
+    assert!(!branch_exists(&sibling, &branch));
+    assert_eq!(worktree_count(&sibling), 1);
+}

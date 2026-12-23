@@ -31,3 +31,14 @@
 - Rust 离线全套 389 项通过，1 项真实 Codex CLI 探针忽略。随后扩展 peer_handoff_integration 并重跑 5 项通过。两类项目根均验证 HTTP 重放、双仓捕获、分仓差异和回退，原仓库未提交内容保留。两个隔离服务验证普通容器的对话移交，预览仍列出目标项目且 source 为 null，传输不附带本地工作区绑定。单仓 Git bundle 往返仍通过。
 - NSH 0.11.0 类型检查、574 项测试、Web 打包通过。隔离 Chromium drive.mjs --approval 首次通过 task-folder 与 task-folder-handoff，但 stacked-progress 失败。分开等待进度条卸载及独立 WebSocket 末帧后重跑 119 项通过，保留原有严格阶段顺序与会话隔离断言。
 - 仍缺线程结束后的多仓回收、已有任务增删仓库、外部目录跟踪、布局命令审批与执行、多仓文件交接。检查点预检通过后仍可能出现并发写入或 I/O 故障，跨仓恢复没有事务保证。
+
+## 2026-12-24 回滚时保留子仓的上层工作树
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/workspace/TaskFolders.ts:1065–1207` 和 `apps/server/src/storageCleanup.ts:2097–2158`。本批限创建失败后的回滚。子仓无法安全移除，且目标仍存在或无法确认已消失时，记录其路径，直接跳过上层 Git 工作树和容器目录。路径按组件判断。其他分支的干净检出仍独立回收。
+
+临时 Git 仓库的 `post-checkout` 钩子改写子仓受跟踪文件后退出失败。修复前父仓依赖自身的状态检查保留，测试因缺少明确的子仓保护原因失败。修复后验证错误指向保留项，父子工作树与分支仍在，兄弟工作树及其新分支已移除，原检出内容不变。
+
+- `cargo test --offline -p cgear-workspace --test task_folder --test worktree_isolation -- --test-threads=1` 通过 10 + 7 项。
+- `cargo test --offline -p cgear-server --test peer_handoff_integration explicit_task_folder -- --test-threads=1` 通过 1 项。
+
+没有启用线程归档或删除后的自动工作树回收。此类清理还需核实共享占用、未推送提交、工作区租约和清理策略。

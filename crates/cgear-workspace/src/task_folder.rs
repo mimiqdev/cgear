@@ -505,13 +505,31 @@ fn rollback_task_folder(
     created_dirs: &mut Vec<PathBuf>,
 ) -> Vec<String> {
     let mut hints = Vec::new();
+    // A parent status check cannot decide the fate of a retained child checkout.
+    // Creation is parent-first. Roll back siblings independently before their parent.
+    let mut retained: Vec<&Path> = Vec::new();
     for worktree in started.iter().rev() {
+        if let Some(child) = retained.iter().find(|path| path.starts_with(&worktree.target)) {
+            hints.push(format!(
+                "preserved {} (branch {}): holds a retained checkout at {}",
+                worktree.target.display(),
+                worktree.branch,
+                child.display()
+            ));
+            continue;
+        }
         if let Some(hint) = cleanup_failed_worktree(
             &worktree.repo,
             &worktree.target,
             &worktree.branch,
             &worktree.base_commit,
         ) {
+            if !matches!(
+                fs::symlink_metadata(&worktree.target),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ) {
+                retained.push(&worktree.target);
+            }
             hints.push(format!(
                 "{} (repository {}, branch {}): {}",
                 worktree.target.display(),
@@ -522,6 +540,9 @@ fn rollback_task_folder(
         }
     }
     for dir in created_dirs.iter().rev() {
+        if retained.iter().any(|path| path.starts_with(dir)) {
+            continue;
+        }
         match fs::remove_dir(dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
