@@ -330,4 +330,26 @@ async function checkApi(invite) {
   }
   record("history-after-restart", seen.size > 0 && seen.size === ids.length - 1,
     seen.size + " distinct earlier items in order");
+
+  // Exercise the resumed thread through the same command endpoint as the UI.
+  const detailUrl = baseUrl + "/api/threads/" + encodeURIComponent(threadId);
+  const dispatch = async (type, commandId = crypto.randomUUID()) => {
+    const response = await fetch(baseUrl + "/api/rpc/dispatch", {
+      method: "POST", headers: authHeaders,
+      body: JSON.stringify({ type, commandId, threadId }),
+    });
+    return (await response.json()).status;
+  };
+  const archived = await dispatch("threadArchive");
+  const archivedDetail = await (await fetch(detailUrl, { headers: authHeaders })).json();
+  record("thread-archive", archived === "accepted" && Boolean(archivedDetail.thread?.archivedAt)
+    && await dispatch("threadArchive") === "rejected", "repeat archive refused");
+  const restored = await dispatch("threadUnarchive");
+  const restoredDetail = await (await fetch(detailUrl, { headers: authHeaders })).json();
+  record("thread-restore", restored === "accepted" && restoredDetail.thread?.id === threadId
+    && !restoredDetail.thread.archivedAt && !restoredDetail.thread.activeRunId, "no stale active run");
+  const deletion = crypto.randomUUID();
+  record("thread-delete", await dispatch("threadDelete", deletion) === "accepted"
+    && await dispatch("threadDelete", deletion) === "accepted"
+    && (await fetch(detailUrl, { headers: authHeaders })).status === 404, "receipt replay and removal");
 }

@@ -96,6 +96,7 @@ impl AppState {
         let endpoint = mcp::mcp_endpoint(listen_addr);
         let mcp_registry = Arc::new(McpSessionRegistry::new(orchestrator.clone(), endpoint));
         registry.set_mcp_session_factory(mcp_registry.clone());
+        orchestrator.set_mcp_sessions(mcp_registry.clone());
 
         Self {
             orchestrator,

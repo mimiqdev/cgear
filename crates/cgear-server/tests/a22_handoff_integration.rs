@@ -722,3 +722,58 @@ async fn handoff_start_narrows_exported_runtime_mode_to_link_and_caller_ceiling(
     stub_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn lifecycle_releases_thread_authorization_even_without_worker() -> Result<()> {
+    use cgear_contracts::{CommandReceiptStatus, RunId};
+    use cgear_core::McpSessionFactory;
+
+    let dir = TempDir::new("thread-auth-lifecycle");
+    let server = spawn_test_server(dir.path(), "local").await?;
+    create_project_and_thread(&server, "p", &dir.path().join("project"), "t", RuntimeMode::FullAccess).await?;
+    let thread_id = ThreadId::new("t");
+    let orch = &server.state.orchestrator;
+    let sessions = &server.state.mcp_registry;
+    let mut previous: Option<String> = None;
+    for archive in [true, false] {
+        let run_id = RunId::generate();
+        let receipt = orch.dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            text: "test".into(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: vec![],
+        }).await?;
+        assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+        let env = sessions.prepare_run(&thread_id, &run_id).await?;
+        let current = env.env["CGEAR_MCP_BEARER_TOKEN"].clone();
+        assert!(sessions.resolve(&current).is_some());
+        if let Some(ref old) = previous {
+            assert!(sessions.resolve(old).is_none());
+        }
+        let command = if archive {
+            OrchestrationCommand::ThreadArchive {
+                command_id: CommandId::generate(), thread_id: thread_id.clone(),
+            }
+        } else {
+            OrchestrationCommand::ThreadDelete {
+                command_id: CommandId::generate(), thread_id: thread_id.clone(),
+            }
+        };
+        assert_eq!(orch.dispatch(command).await?.status, CommandReceiptStatus::Accepted);
+        assert_eq!(sessions.active_count(), 0);
+        assert!(sessions.prepare_run(&thread_id, &run_id).await.is_err());
+        if archive {
+            orch.dispatch(OrchestrationCommand::ThreadUnarchive {
+                command_id: CommandId::generate(), thread_id: thread_id.clone(),
+            }).await?;
+        }
+        previous = Some(current);
+    }
+    Ok(())
+}

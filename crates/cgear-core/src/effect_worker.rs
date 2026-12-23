@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -309,6 +309,9 @@ pub struct McpEnvInjection {
 #[async_trait]
 pub trait McpSessionFactory: Send + Sync {
     async fn prepare_run(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<McpEnvInjection>;
+
+    /// Drop the thread-scoped authorization before another run can be dispatched.
+    fn revoke_thread(&self, _thread_id: &ThreadId) {}
 
     async fn revoke_run(&self, run_id: &RunId) {
         let _ = run_id;
@@ -675,6 +678,98 @@ struct ActiveSession {
     ingestor: JoinHandle<()>,
 }
 
+/// Weakly-held handle allowing `Orchestrator` to interrupt and close live provider
+/// sessions during `ThreadDelete` / `ThreadArchive` without creating an `Arc` cycle
+/// or enqueuing FK-invalid `effect_outbox` rows for deleted threads.
+#[derive(Clone)]
+pub(crate) struct ThreadSessionCloser {
+    sessions: Weak<AsyncMutex<HashMap<ThreadId, ActiveSession>>>,
+}
+
+impl ThreadSessionCloser {
+    pub(crate) async fn interrupt_and_close_thread(
+        &self,
+        thread_id: &ThreadId,
+        interrupt_run_id: Option<&RunId>,
+        session_ids: &[SessionId],
+        force_close_any: bool,
+    ) {
+        if !force_close_any && session_ids.is_empty() {
+            return;
+        }
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let removed = {
+            let mut map = sessions.lock().await;
+            let matches = map.get(thread_id).is_some_and(|active| {
+                force_close_any || session_ids.iter().any(|id| id == &active.session_id)
+            });
+            if matches { map.remove(thread_id) } else { None }
+        };
+        let Some(active) = removed else {
+            return;
+        };
+        if let Some(run_id) = interrupt_run_id {
+            match tokio::time::timeout(
+                INTERRUPT_TIMEOUT,
+                active.adapter.interrupt_turn(ProviderInterruptTurnInput {
+                    session_id: active.session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                }),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(
+                        thread_id = %thread_id,
+                        run_id = %run_id,
+                        session_id = %active.session_id,
+                        error = %err,
+                        "interrupt_turn failed during thread lifecycle cleanup"
+                    );
+                }
+                Err(_elapsed) => {
+                    warn!(
+                        thread_id = %thread_id,
+                        run_id = %run_id,
+                        session_id = %active.session_id,
+                        timeout_secs = INTERRUPT_TIMEOUT.as_secs(),
+                        "interrupt_turn timed out during thread lifecycle cleanup"
+                    );
+                }
+            }
+        }
+        match tokio::time::timeout(
+            INTERRUPT_TIMEOUT,
+            active.adapter.close_session(&active.session_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    thread_id = %thread_id,
+                    session_id = %active.session_id,
+                    error = %err,
+                    "close_session failed during thread lifecycle cleanup"
+                );
+            }
+            Err(_elapsed) => {
+                warn!(
+                    thread_id = %thread_id,
+                    session_id = %active.session_id,
+                    timeout_secs = INTERRUPT_TIMEOUT.as_secs(),
+                    "close_session timed out during thread lifecycle cleanup"
+                );
+            }
+        }
+        active.ingestor.abort();
+    }
+}
+
 /// Manages active provider sessions per thread and spawns `ProviderEventIngestor`
 /// tasks that stream normalized `ProviderEvent`s back into `Orchestrator`.
 #[derive(Clone)]
@@ -693,6 +788,12 @@ impl ProviderSessionManager {
         }
     }
 
+    pub(crate) fn thread_closer(&self) -> ThreadSessionCloser {
+        ThreadSessionCloser {
+            sessions: Arc::downgrade(&self.sessions),
+        }
+    }
+
     pub async fn get_active(
         &self,
         thread_id: &ThreadId,
@@ -708,83 +809,105 @@ impl ProviderSessionManager {
         provider_instance_id: &ProviderInstanceId,
         mut input: ProviderOpenSessionInput,
     ) -> Result<(SessionId, Arc<dyn ProviderAdapter>)> {
-        let mut map = self.sessions.lock().await;
         let requested_runtime_mode = input.runtime_policy.runtime_mode;
         let requested_cwd = input.runtime_policy.cwd.clone();
         let requested_model_selection = input.model_selection.clone();
         let target_registered = self.registry.get(provider_instance_id);
         let target_available = target_registered.as_ref().is_some_and(|r| r.enabled);
-        let target_driver = target_registered
-            .as_ref()
-            .map(|r| r.adapter.driver());
-        if let Some(existing) = map.get(thread_id) {
-            let driver_for_target = target_driver.unwrap_or(existing.driver);
-            let transition = decide_session_transition(&ProviderSessionTransitionInput {
-                current: Some(ProviderSessionTransitionState {
-                    driver: existing.driver,
-                    continuation_identity: ProviderContinuationIdentity::new(
-                        existing.driver,
-                        existing.provider_instance_id.as_str(),
-                    ),
-                    model_selection: &existing.model_selection,
-                    runtime_mode: existing.runtime_mode,
-                    cwd: existing.cwd.as_deref(),
-                }),
-                target: ProviderSessionTransitionState {
-                    driver: driver_for_target,
-                    continuation_identity: ProviderContinuationIdentity::new(
-                        driver_for_target,
-                        provider_instance_id.as_str(),
-                    ),
-                    model_selection: &requested_model_selection,
-                    runtime_mode: requested_runtime_mode,
-                    cwd: requested_cwd.as_deref(),
-                },
-                target_available,
-                supports_model_switch_in_session: existing
-                    .adapter
-                    .capabilities()
-                    .sessions
-                    .supports_model_switch_in_session,
-            });
-            match transition {
-                ProviderSessionTransition::Reuse => {
-                    return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
+        let target_driver = target_registered.as_ref().map(|r| r.adapter.driver());
+
+        let stale = {
+            let mut map = self.sessions.lock().await;
+            if let Err(err) = ensure_thread_accepts_session(&self.orchestrator, thread_id) {
+                let stale = map.remove(thread_id);
+                drop(map);
+                if let Some(stale) = stale {
+                    let _ = tokio::time::timeout(
+                        INTERRUPT_TIMEOUT,
+                        stale.adapter.close_session(&stale.session_id),
+                    )
+                    .await;
+                    stale.ingestor.abort();
+                    mark_session_stopped(&self.orchestrator, &stale.session_id);
                 }
-                ProviderSessionTransition::SwitchModelInSession => {
-                    let session_id = existing.session_id.clone();
-                    let adapter = Arc::clone(&existing.adapter);
-                    if let Some(existing_mut) = map.get_mut(thread_id) {
-                        existing_mut.model_selection = requested_model_selection.clone();
+                return Err(err);
+            }
+            if let Some(existing) = map.get(thread_id) {
+                let driver_for_target = target_driver.unwrap_or(existing.driver);
+                let transition = decide_session_transition(&ProviderSessionTransitionInput {
+                    current: Some(ProviderSessionTransitionState {
+                        driver: existing.driver,
+                        continuation_identity: ProviderContinuationIdentity::new(
+                            existing.driver,
+                            existing.provider_instance_id.as_str(),
+                        ),
+                        model_selection: &existing.model_selection,
+                        runtime_mode: existing.runtime_mode,
+                        cwd: existing.cwd.as_deref(),
+                    }),
+                    target: ProviderSessionTransitionState {
+                        driver: driver_for_target,
+                        continuation_identity: ProviderContinuationIdentity::new(
+                            driver_for_target,
+                            provider_instance_id.as_str(),
+                        ),
+                        model_selection: &requested_model_selection,
+                        runtime_mode: requested_runtime_mode,
+                        cwd: requested_cwd.as_deref(),
+                    },
+                    target_available,
+                    supports_model_switch_in_session: existing
+                        .adapter
+                        .capabilities()
+                        .sessions
+                        .supports_model_switch_in_session,
+                });
+                match transition {
+                    ProviderSessionTransition::Reuse => {
+                        return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
                     }
-                    let mut db = self
-                        .orchestrator
-                        .db()
-                        .lock()
-                        .expect("database mutex poisoned");
-                    let _ = db.transaction(|tx| -> Result<()> {
-                        ProjectionStore::update_provider_session_model(
-                            tx,
-                            &session_id,
-                            &requested_model_selection,
-                        )
-                    });
-                    return Ok((session_id, adapter));
-                }
-                ProviderSessionTransition::RestartAndResume => {
-                    // Close live process and resume native_thread_id.
-                }
-                ProviderSessionTransition::CreateWithHandoff => {
-                    input.native_thread_id = None;
-                }
-                ProviderSessionTransition::Reject { reason } => {
-                    anyhow::bail!("{reason}");
+                    ProviderSessionTransition::SwitchModelInSession => {
+                        let session_id = existing.session_id.clone();
+                        let adapter = Arc::clone(&existing.adapter);
+                        if let Some(existing_mut) = map.get_mut(thread_id) {
+                            existing_mut.model_selection = requested_model_selection.clone();
+                        }
+                        let mut db = self
+                            .orchestrator
+                            .db()
+                            .lock()
+                            .expect("database mutex poisoned");
+                        let _ = db.transaction(|tx| -> Result<()> {
+                            ProjectionStore::update_provider_session_model(
+                                tx,
+                                &session_id,
+                                &requested_model_selection,
+                            )
+                        });
+                        return Ok((session_id, adapter));
+                    }
+                    ProviderSessionTransition::RestartAndResume => {
+                        // Close live process and resume native_thread_id.
+                    }
+                    ProviderSessionTransition::CreateWithHandoff => {
+                        input.native_thread_id = None;
+                    }
+                    ProviderSessionTransition::Reject { reason } => {
+                        anyhow::bail!("{reason}");
+                    }
                 }
             }
-        }
+            map.remove(thread_id)
+        };
 
-        if let Some(stale) = map.remove(thread_id) {
-            let _ = stale.adapter.close_session(&stale.session_id).await;
+        // Close stale session and open the new session without holding self.sessions so
+        // concurrent ThreadDelete/ThreadArchive and other threads never block on slow CLIs.
+        if let Some(stale) = stale {
+            let _ = tokio::time::timeout(
+                INTERRUPT_TIMEOUT,
+                stale.adapter.close_session(&stale.session_id),
+            )
+            .await;
             stale.ingestor.abort();
             mark_session_stopped(&self.orchestrator, &stale.session_id);
         }
@@ -805,14 +928,32 @@ impl ProviderSessionManager {
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
 
+        let mut map = self.sessions.lock().await;
+        if let Some(existing) = map.get(thread_id) {
+            let existing_pair = (existing.session_id.clone(), Arc::clone(&existing.adapter));
+            drop(map);
+            let _ = tokio::time::timeout(
+                INTERRUPT_TIMEOUT,
+                adapter.close_session(&session_id),
+            )
+            .await;
+            return Ok(existing_pair);
+        }
+
         let now = IsoDateTime::now();
-        {
+        let persist_res = {
             let mut db = self
                 .orchestrator
                 .db()
                 .lock()
                 .expect("database mutex poisoned");
             db.transaction(|tx| -> Result<()> {
+                let Some(thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
+                    anyhow::bail!("thread {thread_id} was deleted while opening session");
+                };
+                if thread.archived_at.is_some() {
+                    anyhow::bail!("thread {thread_id} was archived while opening session");
+                }
                 ProjectionStore::upsert_provider_session(
                     tx,
                     &ProviderSessionRecord {
@@ -831,7 +972,16 @@ impl ProviderSessionManager {
                         closed_at: None,
                     },
                 )
-            })?;
+            })
+        };
+        if let Err(err) = persist_res {
+            drop(map);
+            let _ = tokio::time::timeout(
+                INTERRUPT_TIMEOUT,
+                adapter.close_session(&session_id),
+            )
+            .await;
+            return Err(err);
         }
 
         let ingestor = ProviderEventIngestor::spawn(
@@ -887,6 +1037,17 @@ impl ProviderSessionManager {
             mark_session_stopped(&self.orchestrator, &active.session_id);
         }
     }
+}
+
+fn ensure_thread_accepts_session(orchestrator: &Orchestrator, thread_id: &ThreadId) -> Result<()> {
+    let db = orchestrator.db().lock().expect("database mutex poisoned");
+    let Some(thread) = ProjectionStore::get_thread_shell(db.connection(), thread_id)? else {
+        anyhow::bail!("thread {thread_id} not found");
+    };
+    if thread.archived_at.is_some() {
+        anyhow::bail!("thread {thread_id} is archived");
+    }
+    Ok(())
 }
 
 fn mark_session_stopped(orchestrator: &Orchestrator, session_id: &SessionId) {
@@ -1310,6 +1471,7 @@ pub struct EffectWorker {
 impl EffectWorker {
     pub fn start(orchestrator: Orchestrator, registry: ProviderRegistry) -> Self {
         let session_manager = ProviderSessionManager::new(registry.clone(), orchestrator.clone());
+        orchestrator.set_session_closer(session_manager.thread_closer());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let busy_threads = Arc::new(StdMutex::new(HashMap::<EffectLane, Vec<ThreadId>>::new()));
 
@@ -1514,7 +1676,7 @@ async fn execute_effect(
                 )
             };
 
-            if run.status.is_terminal() {
+            if thread.archived_at.is_some() || run.status.is_terminal() {
                 return Ok(());
             }
 
@@ -1685,14 +1847,22 @@ async fn execute_effect(
                     .ensure_session(thread_id, &run.provider_instance_id, open_input)
                     .await?;
 
-                // Re-check run status after async session startup so an interrupt
-                // arriving during open_session cannot be bypassed by start_turn.
-                let still_active = {
+                // Re-check thread & run state after async session startup so a delete,
+                // archive, or interrupt arriving during open_session cannot be bypassed.
+                let (thread_open, run_active) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
-                    ProjectionStore::get_run(db.connection(), run_id)?
-                        .is_some_and(|current| !current.status.is_terminal())
+                    let conn = db.connection();
+                    let thread_open = ProjectionStore::get_thread_shell(conn, thread_id)?
+                        .is_some_and(|t| t.archived_at.is_none());
+                    let run_active = ProjectionStore::get_run(conn, run_id)?
+                        .is_some_and(|current| !current.status.is_terminal());
+                    (thread_open, run_active)
                 };
-                if !still_active {
+                if !thread_open {
+                    let _ = session_manager.close_session(thread_id, &session_id).await;
+                    return Ok::<(), anyhow::Error>(());
+                }
+                if !run_active {
                     return Ok::<(), anyhow::Error>(());
                 }
 
@@ -1716,6 +1886,22 @@ async fn execute_effect(
             .await;
 
             if let Err(err) = start_result {
+                let still_eligible = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    let conn = db.connection();
+                    let thread_open = ProjectionStore::get_thread_shell(conn, thread_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|t| t.archived_at.is_none());
+                    let run_active = ProjectionStore::get_run(conn, run_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| !r.status.is_terminal());
+                    thread_open && run_active
+                };
+                if !still_eligible {
+                    return Ok(());
+                }
                 let _ = orchestrator
                     .ingest_provider_event(ProviderEvent::TurnFailed {
                         thread_id: thread_id.clone(),

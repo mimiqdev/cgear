@@ -182,18 +182,23 @@ impl McpSessionRegistry {
 
 #[async_trait]
 impl McpSessionFactory for McpSessionRegistry {
-    async fn prepare_run(&self, _thread_id: &ThreadId, run_id: &RunId) -> Result<McpEnvInjection> {
-        let run = {
-            let db = self
-                .orchestrator
-                .db()
-                .lock()
-                .expect("database mutex poisoned");
-            ProjectionStore::get_run(db.connection(), run_id)?
-                .with_context(|| format!("run {run_id} not found while issuing MCP credential"))?
-        };
+    fn revoke_thread(&self, thread_id: &ThreadId) {
+        McpSessionRegistry::revoke_thread(self, thread_id);
+    }
 
-        let token = {
+    async fn prepare_run(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<McpEnvInjection> {
+        // Keep validation and publication ordered with the archive/delete transaction.
+        let (run, token) = {
+            let db = self.orchestrator.db().lock().expect("database mutex poisoned");
+            let thread = ProjectionStore::get_thread_shell(db.connection(), thread_id)?
+                .context("thread missing while preparing MCP session")?;
+            let run = ProjectionStore::get_run(db.connection(), run_id)?
+                .context("run missing while preparing MCP session")?;
+            anyhow::ensure!(
+                thread.archived_at.is_none() && thread.active_run_id.as_ref() == Some(run_id)
+                    && &run.thread_id == thread_id && run.status.is_active(),
+                "MCP session requires the active run of an unarchived thread"
+            );
             let mut state = self.state.lock().expect("mcp sessions mutex poisoned");
             let token = state
                 .thread_tokens
@@ -210,7 +215,7 @@ impl McpSessionFactory for McpSessionRegistry {
                     active: true,
                 },
             );
-            token
+            (run, token)
         };
 
         let mut env = BTreeMap::new();
