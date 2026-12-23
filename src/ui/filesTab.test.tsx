@@ -606,6 +606,106 @@ test("groups content results by file with counts, collapses groups, and resets f
   }
 });
 
+test("pins content group headers while scrolling and keeps them interactive", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "sticky");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-alpha.ts");
+    await app.waitFor("id:files-search-result-gamma.ts:15");
+
+    const scroll = app.layout("id:files-scroll")!;
+    const alphaBefore = app.layout("id:files-search-group-alpha.ts")!;
+    const style = app.viewStyle("id:files-search-group-alpha.ts")!;
+    expect(alphaBefore.y).toBeGreaterThan(scroll.y);
+    expect(style.backgroundColor).toBeTruthy();
+    expect(parseInt(style.backgroundColor!.slice(-2), 16)).toBeGreaterThanOrEqual(240);
+
+    // Scrolling through a group pins its header at the top of the scroll view.
+    await app.wheel("id:files-scroll", { y: 120 });
+    await app.wait(50);
+    const scrollMid = app.layout("id:files-scroll")!;
+    const alphaMid = app.layout("id:files-search-group-alpha.ts")!;
+    expect(alphaMid.hidden).toBe(false);
+    expect(alphaMid.clipped).toBe(false);
+    expect(Math.abs(alphaMid.y - scrollMid.y)).toBeLessThanOrEqual(0.5);
+
+    // The pinned header stays activatable and its keyboard focus is linked.
+    await app.press("id:files-search-group-alpha.ts");
+    await app.waitFor("id:files-search-result-alpha.ts:1", { state: "gone" });
+    expect(app.accessibility("id:files-search-group-alpha.ts")?.expanded).toBe(false);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:files-search-result-alpha.ts:1");
+    expect(app.accessibility("id:files-search-group-alpha.ts")?.expanded).toBe(true);
+
+    // Scrolling to the next group pushes the previous header out and pins the
+    // next one at the viewport top.
+    const scrollNow = app.layout("id:files-scroll")!;
+    const betaNow = app.layout("id:files-search-group-beta.ts")!;
+    await app.wheel("id:files-scroll", {
+      y: Math.max(1, betaNow.y - scrollNow.y + 4),
+    });
+    await app.wait(50);
+    const scrollBeta = app.layout("id:files-scroll")!;
+    const alphaAfter = app.layout("id:files-search-group-alpha.ts")!;
+    const betaAfter = app.layout("id:files-search-group-beta.ts")!;
+    expect(alphaAfter.y + alphaAfter.height).toBeLessThanOrEqual(
+      scrollBeta.y + 0.5,
+    );
+    expect(Math.abs(betaAfter.y - scrollBeta.y)).toBeLessThanOrEqual(0.5);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("links keyboard focus with collapsible group headers", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "groups");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-src/app.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:1");
+
+    // Pointer activation focuses the disclosure so Enter and Space keep
+    // toggling it without losing keyboard focus.
+    await app.press("id:files-search-group-src/app.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:1", { state: "gone" });
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(false);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:files-search-result-src/app.ts:1");
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(true);
+    await app.keyboard.press("space");
+    await app.waitFor("id:files-search-result-src/app.ts:1", { state: "gone" });
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(false);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:files-search-result-src/app.ts:1");
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(true);
+
+    // Arrow navigation from a focused collapsed group header expands and
+    // focuses the next visible match while keeping other groups folded.
+    await app.press("id:files-search-group-src/app.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:1", { state: "gone" });
+    await app.keyboard.press("down");
+    await app.waitFor("id:files-search-result-README.md:2");
+    expect(app.accessibility("id:files-search-result-README.md:2")?.selected).toBe(true);
+    expect(app.accessibility("id:files-search-group-README.md")?.expanded).toBe(true);
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(false);
+
+    // Collapsing the focused row's group transfers focus to its header.
+    await app.press("id:files-search-group-README.md");
+    await app.waitFor("id:files-search-result-README.md:2", { state: "gone" });
+    expect(app.accessibility("id:files-search-group-README.md")?.expanded).toBe(false);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:files-search-result-README.md:2");
+    expect(app.accessibility("id:files-search-group-README.md")?.expanded).toBe(true);
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
 test("keyboard navigation expands collapsed groups, reveals the selected match, and opens its line", async () => {
   const app = await openFilesFixture();
   try {
