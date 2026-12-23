@@ -18,7 +18,7 @@ import {
   saveCollapsedProjects,
   saveNotificationsEnabled,
 } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
+import { CGearMark, UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
   dispatchChecked,
@@ -546,9 +546,12 @@ export function Sidebar(props: SidebarProps) {
           }
         }}
       >
-        <Text class="truncate text-sm font-medium tracking-tight text-sidebar-foreground">
-          C-Gear
-        </Text>
+        <View class="min-w-0 flex-1 flex-row items-center gap-2">
+          <CGearMark class="size-[18px] shrink-0" dark={theme() === "dark"} />
+          <Text class="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
+            C-Gear
+          </Text>
+        </View>
         <View class="shrink-0 flex-row items-center gap-0.5">
           <If when={props.onCollapseSidebar !== undefined}>
             <UiIconButton

@@ -1,51 +1,87 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/c-gear-icon-kit/brand/c-gear-logo-on-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/c-gear-icon-kit/brand/c-gear-logo.svg">
+    <img src="assets/c-gear-icon-kit/brand/c-gear-logo.svg" height="56" alt="C-Gear">
+  </picture>
+</p>
 
-# c-gear
+<p align="center">
+  Direct-IP Rust + <a href="https://nsh.dev">NSH 0.10.1</a> port of <a href="https://github.com/pingdotgg/t3code">T3 Code</a> — self-hosted multi-agent orchestration without cloud relays.
+</p>
 
-A Native Shell (NSH) + Rust port of [T3 Code](https://github.com/pingdotgg/t3code) (without T3 Connect), built around a headless Rust daemon (`cgear-server`) and an NSH 0.10.1 desktop client.
+## Highlights
 
-## Architecture (MVP)
+- **Direct-IP & Peer-to-Peer**: Single-use pairing invites, scoped bearer sessions, server-to-server `PeerLinks`, cross-machine `delegate_task`, and workspace `ThreadHandoff` (no T3 Connect / cloud relay).
+- **Multi-Provider Support**: First-class Rust adapters for **Pi** (`pi --mode rpc`), **Codex** (`codex app-server`), and **Antigravity** (`agy acp`), with dynamic model discovery, reasoning/thinking effort controls, image/file attachments, custom stdio/HTTP MCP server injection, and token usage tracking.
+- **Orchestration-v2 Alignment**: Serialized `Orchestrator`, single-transaction SQLite `EventSink` (`command_receipts` + `effect_outbox`), parent/child delegation with optional Git worktree isolation, inline completion wakeups, `/goal` auto-continuation, `/compact` context carry-over, 429 retry, and cross-restart active-thread recovery.
+- **T3-Parity Workspace UI**: NSH Web + Desktop client with T3 Light/Dark theme tokens, collapsible `WorkGroups`, floating polymorphic composer (`Send` / `Stop` / `Steer` / `Queue`), searchable `ModelPicker` with favorites and docked effort panel, `BranchToolbar`, dynamic multi-surface right panel (`Changes`, `Files`, `Subagents` side-thread panes, `Terminal`, `Peers`), `CommandPalette`, and instant-apply `Settings`.
+- **Workspace & Automation**: Git worktrees, branch switching/discard, hidden-ref checkpoints & safe rollback, GitHub/Forgejo PR detection & CI watcher, jailed filesystem API, Unix PTY terminals, and a built-in 5-field cron `TaskScheduler`.
 
-- `crates/cgear-contracts`: Shared domain IDs, unified `RuntimeMode` permissions, orchestration commands/events/projections, `ProviderAdapter` trait, and HTTP/WS wire types.
-- `crates/cgear-core`: Serialized `Orchestrator`, single-transaction `EventSink` (SQLite events + projections + idempotent `command_receipts` + `effect_outbox`), lane-separated `EffectWorker`, `ShellStream`/`ThreadStream`, `NotificationMailbox`, and startup recovery.
-- `crates/cgear-provider-pi`: First-class Pi RPC adapter (LF-delimited JSONL framing, model/thinking discovery, runtime mode gating, and runtime MCP extension injection).
-- `crates/cgear-server`: Headless Axum HTTP + WebSocket server (`/api/*`, `/ws`, `/api/ws`), direct-IP single-use pairing and scoped bearer sessions, embedded `/mcp` JSON-RPC 2.0 orchestrator (`orchestrator_capabilities`, `delegate_task`, `task_status`, `task_cancel`, `t3_thread_*`), and CLI (`serve`, `invite`, `status`, `revoke`).
-- `src/runtime/`: NSH client runtime (`Storage`, direct-IP HTTP + native `websocket.connect`, `ConnectionSupervisor`, reactive `ShellStream`/`ThreadStream` signal stores, multi-environment `ClientRegistry`).
-- `src/ui/` & `src/App.tsx`: NSH desktop workspace (`Sidebar`, `ChatHeader`, `Timeline`, `ApprovalBar`, `ChatComposer`, `PairingDialog`).
+## Repository Layout
+
+- `crates/cgear-contracts` — Shared domain IDs, `RuntimeMode` permissions, orchestration commands/events/projections, `ProviderAdapter` trait, and wire types (`src/contracts.ts` mirrors these verbatim).
+- `crates/cgear-core` — SQLite persistence (`schema.sql`), `EventSink`, `Orchestrator`, `EffectWorker`, `SettingsStore`, `ShellStream`/`ThreadStream`, and startup recovery.
+- `crates/cgear-workspace` — Git worktrees, VCS/Diff/Branches, hidden-ref checkpoints (`refs/cgear/checkpoints/*`), Forgejo/GitHub PR integration, jailed FS, and Unix PTY.
+- `crates/cgear-provider-{pi,codex,antigravity}` — Provider adapters for Pi, Codex, and Antigravity.
+- `crates/cgear-server` — Axum HTTP/WS server (`cgear` binary), direct-IP pairing auth, `/mcp` JSON-RPC 2.0 orchestrator (`orchestrator_capabilities`, `delegate_task`, `task_status`, `tool_search`, `tool_call`, deferred `cgear_thread_*` & forge tools), cron scheduler, and `--web-dir` static hosting.
+- `src/runtime/` — NSH client runtime (`rpcClient`, `environmentStore`, `supervisor`, `registry`, `storage`).
+- `src/ui/` — NSH workspace UI (`Workspace`, `Sidebar`, `ChatHeader`, `Timeline`, `ChatComposer`, `ModelPicker`, `BranchToolbar`, `ApprovalBar`, `RightPanel`, `SubagentsTab`, `ChangesTab`, `FilesTab`, `TerminalTab`, `CommandPalette`, `SettingsDialog`).
+- `assets/c-gear-icon-kit/` — Brand SVGs, web/PWA favicons, and iOS/App Store icon assets.
 
 ## Quick Start
 
-### 1. Build & Run Headless `cgear-server`
+### 1. Build `cgear` & Package the Web UI
 
 ```sh
-cargo build --release --bin cgear
-./target/release/cgear serve --host 127.0.0.1 --port 7319 --project /abs/path/to/repo
+cargo build --release --offline --bin cgear
+nsh package . --target web -o .nsh/out/web
 ```
 
-Use `--host <LAN_IP>` to accept connections from other machines, and `--max-permission full-access` (or `auto-accept-edits` / `auto` / `approval-required`) to set the host permission ceiling.
-
-In another terminal, manage paired devices:
+### 2. Start the Headless Server
 
 ```sh
-./target/release/cgear invite
+./target/release/cgear serve \
+  --host 0.0.0.0 \
+  --port 7319 \
+  --web-dir .nsh/out/web/c-gear \
+  --project /abs/path/to/repo \
+  --max-permission full-access
+```
+
+Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authenticated Antigravity profile.
+
+### 3. Pair a Browser or Peer Machine
+
+```sh
+# Mint a one-time pairing code for a browser or desktop client
+./target/release/cgear invite --max-permission full-access
+
+# Inspect or revoke active sessions
 ./target/release/cgear status
 ./target/release/cgear revoke <SESSION_ID>
+
+# Pair with another cgear server for cross-machine delegation & handoff
+./target/release/cgear peer-pair --host 192.168.1.20 --port 7319
 ```
 
-### 2. Run NSH Desktop Client
+Open `http://<HOST>:7319` in any browser (or run the native NSH client with `nsh run . --target linux`), enter the host, port, and one-time pairing code, and start working.
+
+### 4. Zero-Downtime Rebuild & Restart (`systemd --user`)
+
+When running under `cgear.service`, rebuild and cleanly restart with:
 
 ```sh
-nsh run . --target linux
+./scripts/restart-server.sh
 ```
 
-Click **Pair server** (or **Use loopback** for `127.0.0.1:7319`), paste the one-time invite code, and start working with Pi threads and delegations.
-
-## Verify
+## Verification
 
 ```sh
-cargo test --workspace -- --test-threads=1
-node scripts/verify-mvp.mjs target/release/cgear
-nsh check && nsh test && nsh build
+node scripts/check-repo.mjs
+cargo test --offline --workspace -- --test-threads=1
+nsh check && nsh test
+node .agents/skills/verify/scripts/drive.mjs
 ```
 
 ## License
