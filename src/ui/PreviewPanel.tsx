@@ -3,6 +3,8 @@
 // - apps/web/src/components/preview/PreviewChromeRow.tsx
 // - apps/web/src/browser/BrowserDeviceToolbar.tsx
 // - apps/web/src/browser/browserDeviceToolbarState.ts
+// - apps/web/src/browser/BrowserViewportResizeHandles.tsx
+// - apps/web/src/browser/useBrowserViewportResize.ts
 // - apps/web/src/lib/previewFocus.ts
 import {
   cleanup,
@@ -15,7 +17,10 @@ import {
   WebView,
   windowSize,
   type Accessor,
+  type GestureResponderEvent,
   type InputRef,
+  type KeyEvent,
+  type ViewStyle,
   type WebViewRef,
 } from "nsh";
 import { Input, Select } from "nsh/base";
@@ -28,6 +33,7 @@ import {
   PREVIEW_VIEWPORT_MAX_DIMENSION,
   PREVIEW_VIEWPORT_MIN_DIMENSION,
   PREVIEW_VIEWPORT_PRESETS,
+  PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE,
   PREVIEW_VIEWPORT_SELECTED_CUSTOM,
   PREVIEW_VIEWPORT_SELECTED_RESPONSIVE,
   isStackedPreviewToolbar,
@@ -37,13 +43,238 @@ import {
   resolvePreviewViewport,
   resolvePreviewViewportDraft,
   resolvePreviewViewportLayout,
+  resolvePreviewViewportResizeArea,
   resizePreviewFreeformViewport,
+  resizePreviewViewportByKey,
+  resizePreviewViewportFromRail,
   rotatePreviewViewport,
   showPreviewToolbarDimensionsLabel,
   type FixedPreviewViewportSetting,
+  type PreviewViewportLayout,
   type PreviewViewportPresetId,
+  type PreviewViewportResizeDirection,
   type PreviewViewportSetting,
+  type PreviewViewportSize,
 } from "./previewViewport";
+
+type PreviewViewportResizeHandleKind = "horizontal" | "vertical" | "corner";
+
+interface PreviewViewportResizeHandleDefinition {
+  readonly direction: PreviewViewportResizeDirection;
+  readonly label: string;
+  readonly kind: PreviewViewportResizeHandleKind;
+}
+
+const PREVIEW_VIEWPORT_RESIZE_HANDLE_DEFINITIONS: readonly PreviewViewportResizeHandleDefinition[] = [
+  { direction: "north", label: "Resize browser viewport from top edge", kind: "horizontal" },
+  {
+    direction: "northeast",
+    label: "Resize browser viewport from top-right corner",
+    kind: "corner",
+  },
+  { direction: "east", label: "Resize browser viewport from right edge", kind: "vertical" },
+  {
+    direction: "southeast",
+    label: "Resize browser viewport from bottom-right corner",
+    kind: "corner",
+  },
+  { direction: "south", label: "Resize browser viewport from bottom edge", kind: "horizontal" },
+  {
+    direction: "southwest",
+    label: "Resize browser viewport from bottom-left corner",
+    kind: "corner",
+  },
+  { direction: "west", label: "Resize browser viewport from left edge", kind: "vertical" },
+  {
+    direction: "northwest",
+    label: "Resize browser viewport from top-left corner",
+    kind: "corner",
+  },
+];
+
+interface PreviewViewportDragState {
+  readonly direction: PreviewViewportResizeDirection;
+  readonly identifier: number;
+  readonly startX: number;
+  readonly startY: number;
+  readonly startWidth: number;
+  readonly startHeight: number;
+  readonly width: number;
+  readonly height: number;
+  readonly available: PreviewViewportSize;
+  readonly dragZoomFactor: number;
+}
+
+const PREVIEW_VIEWPORT_RESIZE_CAPTURE_KEYS: readonly string[] = [
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "shift+ArrowLeft",
+  "shift+ArrowRight",
+  "shift+ArrowUp",
+  "shift+ArrowDown",
+];
+
+function previewViewportResizeHandleStyle(
+  direction: PreviewViewportResizeDirection,
+  layout: PreviewViewportLayout,
+): ViewStyle {
+  const rail = PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE;
+  const north = direction.includes("north");
+  const south = direction.includes("south");
+  const west = direction.includes("west");
+  const east = direction.includes("east");
+  const horizontalEdge = direction === "north" || direction === "south";
+  const verticalEdge = direction === "east" || direction === "west";
+  const width = horizontalEdge ? layout.width : rail;
+  const height = verticalEdge ? layout.height : rail;
+  const left = west ? -rail : east ? layout.width : 0;
+  const top = north ? -rail : south ? layout.height : 0;
+  const cursor = horizontalEdge
+    ? "ns-resize"
+    : verticalEdge
+      ? "ew-resize"
+      : (north && west) || (south && east)
+        ? "nwse-resize"
+        : "nesw-resize";
+  return {
+    position: "absolute",
+    left,
+    top,
+    width,
+    height,
+    cursor,
+    zIndex: horizontalEdge || verticalEdge ? 20 : 30,
+  };
+}
+
+interface PreviewViewportResizeHandleCallbacks {
+  readonly onKeyDown: (direction: PreviewViewportResizeDirection, event: KeyEvent) => void;
+  readonly onStartShouldSetResponder: (
+    direction: PreviewViewportResizeDirection,
+    event: GestureResponderEvent,
+  ) => boolean;
+  readonly onResponderGrant: (
+    direction: PreviewViewportResizeDirection,
+    event: GestureResponderEvent,
+  ) => boolean;
+  readonly onResponderMove: (
+    direction: PreviewViewportResizeDirection,
+    event: GestureResponderEvent,
+  ) => void;
+  readonly onResponderRelease: (
+    direction: PreviewViewportResizeDirection,
+    event: GestureResponderEvent,
+  ) => void;
+  readonly onResponderTerminate: (
+    direction: PreviewViewportResizeDirection,
+    event: GestureResponderEvent,
+  ) => void;
+}
+
+function PreviewViewportResizeHandle(
+  props: PreviewViewportResizeHandleDefinition &
+    PreviewViewportResizeHandleCallbacks & {
+      readonly layout: Accessor<PreviewViewportLayout>;
+      readonly activeDirection: Accessor<PreviewViewportResizeDirection | null>;
+    },
+) {
+  const active = () => props.activeDirection() === props.direction;
+  return (
+    <View
+      testID={`preview-viewport-resize-${props.direction}`}
+      role="button"
+      focusable={true}
+      captureKeys={PREVIEW_VIEWPORT_RESIZE_CAPTURE_KEYS}
+      accessibilityLabel={`${props.label}. Use arrow keys to resize.`}
+      accessibilityHint="Use arrow keys to resize"
+      class="absolute items-center justify-center border-0 bg-transparent p-0 outline-none hover:bg-foreground/5 focus-visible:bg-foreground/5"
+      classList={{ "bg-foreground/10": active() }}
+      style={previewViewportResizeHandleStyle(props.direction, props.layout())}
+      onKeyDown={(event) => props.onKeyDown(props.direction, event)}
+      onStartShouldSetResponder={(event) =>
+        props.onStartShouldSetResponder(props.direction, event)
+      }
+      onResponderGrant={(event) => props.onResponderGrant(props.direction, event)}
+      onResponderMove={(event) => props.onResponderMove(props.direction, event)}
+      onResponderRelease={(event) => props.onResponderRelease(props.direction, event)}
+      onResponderTerminate={(event) => props.onResponderTerminate(props.direction, event)}
+      onResponderTerminationRequest={() => false}
+    >
+      <View class="items-center justify-center" style={{ pointerEvents: "none" }}>
+        <If when={props.kind === "vertical"}>
+          <View class="flex-row gap-px">
+            <View
+              class="h-6 w-px rounded-full bg-muted-foreground/55"
+              classList={{ "bg-foreground": active() }}
+            />
+            <View
+              class="h-6 w-px rounded-full bg-muted-foreground/55"
+              classList={{ "bg-foreground": active() }}
+            />
+          </View>
+        </If>
+        <If when={props.kind === "horizontal"}>
+          <View class="flex-col gap-px">
+            <View
+              class="h-px w-6 rounded-full bg-muted-foreground/55"
+              classList={{ "bg-foreground": active() }}
+            />
+            <View
+              class="h-px w-6 rounded-full bg-muted-foreground/55"
+              classList={{ "bg-foreground": active() }}
+            />
+          </View>
+        </If>
+        <If when={props.kind === "corner"}>
+          <View class="relative size-3">
+            <View
+              class="absolute h-px w-3 rounded-full bg-muted-foreground/55"
+              style={{ left: 0, bottom: 3, transform: [{ rotate: "-45deg" }] }}
+              classList={{ "bg-foreground": active() }}
+            />
+            <View
+              class="absolute h-px w-2 rounded-full bg-muted-foreground/55"
+              style={{ left: 5, bottom: 0, transform: [{ rotate: "-45deg" }] }}
+              classList={{ "bg-foreground": active() }}
+            />
+          </View>
+        </If>
+      </View>
+    </View>
+  );
+}
+
+function PreviewViewportResizeHandles(
+  props: PreviewViewportResizeHandleCallbacks & {
+    readonly layout: Accessor<PreviewViewportLayout>;
+    readonly activeDirection: Accessor<PreviewViewportResizeDirection | null>;
+  },
+) {
+  return (
+    <Each
+      of={PREVIEW_VIEWPORT_RESIZE_HANDLE_DEFINITIONS}
+      key={(handle) => handle.direction}
+    >
+      {(handle) => (
+        <PreviewViewportResizeHandle
+          direction={handle().direction}
+          label={handle().label}
+          kind={handle().kind}
+          layout={props.layout}
+          activeDirection={props.activeDirection}
+          onKeyDown={props.onKeyDown}
+          onStartShouldSetResponder={props.onStartShouldSetResponder}
+          onResponderGrant={props.onResponderGrant}
+          onResponderMove={props.onResponderMove}
+          onResponderRelease={props.onResponderRelease}
+          onResponderTerminate={props.onResponderTerminate}
+        />
+      )}
+    </Each>
+  );
+}
 
 const PREVIEW_VIEWPORT_SELECT_ITEMS = [
   {
@@ -303,6 +534,7 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
           const frames = signal<Array<PreviewTarget & { id: number }>>([]);
           const viewport = signal<PreviewViewportSetting>(FILL_PREVIEW_VIEWPORT);
           const aspectRatio = signal<number | null>(null);
+          const drag = signal<PreviewViewportDragState | null>(null);
           const draft = signal<{ width: string; height: string; axis: "width" | "height" } | null>(null);
           const viewportArea = signal({ width: 0, height: 0 });
           const panelWidth = signal(0);
@@ -310,7 +542,17 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
           let addressInputRef: InputRef | null = null;
           let webViewRef: WebViewRef | null = null;
           let generation = 0;
+          cleanup(() => drag.set(null));
           const resolve = (raw: string) => resolvePreviewTarget(raw, host, port);
+          const effectiveViewport = computed<PreviewViewportSetting>(() => {
+            const activeDrag = drag();
+            if (!activeDrag) return viewport();
+            return {
+              _tag: "freeform",
+              width: activeDrag.width,
+              height: activeDrag.height,
+            };
+          });
           const stackedToolbar = computed(() =>
             isStackedPreviewToolbar(panelWidth() > 0 ? panelWidth() : windowSize().width),
           );
@@ -318,7 +560,7 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
             showPreviewToolbarDimensionsLabel(panelWidth() > 0 ? panelWidth() : windowSize().width),
           );
           const effectiveFixedSize = computed(() => {
-            const current = viewport();
+            const current = effectiveViewport();
             if (current._tag !== "fill") return { width: current.width, height: current.height };
             const area = viewportArea();
             const width = Math.round(area.width);
@@ -351,10 +593,24 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
             );
           });
           const viewportLayout = computed(() =>
-            resolvePreviewViewportLayout(viewportArea(), viewport()),
+            resolvePreviewViewportLayout(viewportArea(), effectiveViewport()),
           );
+          const hostStyle = computed(() => ({
+            padding: viewportLayout().fillsPanel ? 0 : PREVIEW_VIEWPORT_RESIZE_RAIL_SIZE,
+          }));
+          const stageClass = computed(() =>
+            viewportLayout().fillsPanel
+              ? "relative flex-1 w-full min-h-0"
+              : "relative shrink-0",
+          );
+          const stageStyle = computed(() => {
+            const layout = viewportLayout();
+            return layout.fillsPanel
+              ? undefined
+              : { width: layout.width, height: layout.height };
+          });
           const frameClass = computed(() =>
-            viewportLayout().fillsPanel ? "flex-1 w-full min-h-0" : "shrink-0 overflow-hidden",
+            viewportLayout().fillsPanel ? "flex-1 w-full min-h-0" : "overflow-hidden",
           );
           const frameStyle = computed(() => {
             const layout = viewportLayout();
@@ -366,7 +622,7 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
             viewportLayout().fillsPanel ? "flex-1 w-full" : "shrink-0",
           );
           const pageStyle = computed(() => {
-            const current = viewport();
+            const current = effectiveViewport();
             if (current._tag === "fill") return undefined;
             const layout = viewportLayout();
             return {
@@ -376,11 +632,16 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
               transformOrigin: "top left",
             };
           });
-          const selectedViewportValue = computed(() => previewViewportSelectedValue(viewport()));
-          const viewportLabel = computed(() => previewViewportTriggerLabel(viewport()));
+          const selectedViewportValue = computed(() =>
+            previewViewportSelectedValue(effectiveViewport()),
+          );
+          const viewportLabel = computed(() => previewViewportTriggerLabel(effectiveViewport()));
           const locked = computed(() => aspectRatio() !== null);
           const draftInvalid = computed(() => draft() !== null && !draftResolution().valid);
-          const viewportFillsPanel = computed(() => viewport()._tag === "fill");
+          const viewportFillsPanel = computed(() => effectiveViewport()._tag === "fill");
+          const activeResizeDirection = computed<PreviewViewportResizeDirection | null>(
+            () => drag()?.direction ?? null,
+          );
 
           effect(() => {
             if (!panelFocused()) return;
@@ -407,15 +668,17 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
           ) {
             viewport.set(next);
             aspectRatio.set(nextAspectRatio);
+            drag.set(null);
             clearDraft();
           }
           function applyFill() {
             viewport.set(FILL_PREVIEW_VIEWPORT);
             aspectRatio.set(null);
+            drag.set(null);
             clearDraft();
           }
           function currentFixedSize() {
-            const current = viewport();
+            const current = effectiveViewport();
             if (current._tag === "fill") return effectiveFixedSize();
             return { width: current.width, height: current.height };
           }
@@ -519,6 +782,117 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
             const ratio = aspectRatio();
             applyFixed(rotated, ratio === null ? null : 1 / ratio);
           }
+          function shouldStartResize(event: GestureResponderEvent): boolean {
+            if (controller.signal.aborted) return false;
+            if (event.touches.length > 1) return false;
+            return effectiveViewport()._tag !== "fill";
+          }
+          function startResize(
+            direction: PreviewViewportResizeDirection,
+            event: GestureResponderEvent,
+          ): boolean {
+            if (controller.signal.aborted) return false;
+            if (event.touches.length > 1) return false;
+            commitDraft();
+            const current = effectiveViewport();
+            if (current._tag === "fill") return false;
+            const area = viewportArea();
+            if (area.width <= 0 || area.height <= 0) return false;
+            const layout = viewportLayout();
+            const dragZoomFactor =
+              Number.isFinite(layout.scale) && layout.scale > 0 ? layout.scale : 1;
+            drag.set({
+              direction,
+              identifier: event.identifier,
+              startX: event.pageX,
+              startY: event.pageY,
+              startWidth: current.width,
+              startHeight: current.height,
+              width: current.width,
+              height: current.height,
+              available: resolvePreviewViewportResizeArea(area),
+              dragZoomFactor,
+            });
+            return true;
+          }
+          function moveResize(
+            direction: PreviewViewportResizeDirection,
+            event: GestureResponderEvent,
+          ) {
+            if (controller.signal.aborted) return;
+            const activeDrag = drag();
+            if (!activeDrag || activeDrag.direction !== direction) return;
+            if (event.identifier !== activeDrag.identifier) return;
+            const next = resizePreviewViewportFromRail(
+              { width: activeDrag.startWidth, height: activeDrag.startHeight },
+              { x: event.pageX - activeDrag.startX, y: event.pageY - activeDrag.startY },
+              activeDrag.available,
+              activeDrag.dragZoomFactor,
+              direction,
+              aspectRatio() ?? undefined,
+            );
+            if (next.width === activeDrag.width && next.height === activeDrag.height) return;
+            drag.set({ ...activeDrag, width: next.width, height: next.height });
+          }
+          function releaseResize(
+            direction: PreviewViewportResizeDirection,
+            event: GestureResponderEvent,
+          ) {
+            if (controller.signal.aborted) {
+              drag.set(null);
+              return;
+            }
+            const activeDrag = drag();
+            if (!activeDrag || activeDrag.direction !== direction) return;
+            if (event.identifier !== activeDrag.identifier) return;
+            drag.set(null);
+            if (
+              activeDrag.width === activeDrag.startWidth &&
+              activeDrag.height === activeDrag.startHeight
+            ) {
+              return;
+            }
+            applyFixed(
+              { _tag: "freeform", width: activeDrag.width, height: activeDrag.height },
+              aspectRatio(),
+            );
+          }
+          function cancelResize(
+            direction: PreviewViewportResizeDirection,
+            _event: GestureResponderEvent,
+          ) {
+            const activeDrag = drag();
+            if (!activeDrag || activeDrag.direction !== direction) return;
+            drag.set(null);
+          }
+          function handleResizeKeyDown(
+            direction: PreviewViewportResizeDirection,
+            event: KeyEvent,
+          ) {
+            if (controller.signal.aborted) return;
+            if (drag() !== null) return;
+            if (event.isComposing) return;
+            const modifiers = event.modifiers;
+            if (modifiers.control || modifiers.alt || modifiers.platform || modifiers.altGraph) {
+              return;
+            }
+            commitDraft();
+            const current = effectiveViewport();
+            if (current._tag === "fill") return;
+            const next = resizePreviewViewportByKey(
+              { width: current.width, height: current.height },
+              direction,
+              event.key,
+              modifiers.shift,
+              aspectRatio() ?? undefined,
+            );
+            if (!next) return;
+            if (next.width === current.width && next.height === current.height) return;
+            applyFixed(
+              { _tag: "freeform", width: next.width, height: next.height },
+              aspectRatio(),
+            );
+          }
           function navigate(position: number) {
             const target = history()[position];
             if (!target || controller.signal.aborted) return;
@@ -552,6 +926,7 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
             loading.set(false);
             address.set("");
             error.set("");
+            drag.set(null);
             clearDraft();
             queueMicrotask(() => {
               if (controller.signal.aborted) return;
@@ -617,6 +992,7 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
                     <View
                       testID="preview-viewport-host"
                       class="flex-1 min-h-0 w-full items-center justify-center overflow-hidden"
+                      style={hostStyle()}
                       onLayout={({ bounds }) => {
                         const width = Math.max(0, bounds.size.width);
                         const height = Math.max(0, bounds.size.height);
@@ -631,26 +1007,62 @@ export function PreviewPanel(props: { registry: ClientRegistry }) {
                       }}
                     >
                       <View
-                        testID="preview-viewport-frame"
-                        class={frameClass()}
-                        style={frameStyle()}
+                        testID="preview-viewport-stage"
+                        class={stageClass()}
+                        style={stageStyle()}
                       >
-                        <WebView
-                          ref={(el) => { webViewRef = el ?? null; }}
-                          testID="preview-page"
-                          class={pageClass()}
-                          style={pageStyle()}
-                          incognito
-                          allowOrigin={target.origin}
-                          src={target.url}
-                          onFocus={() => panelFocused.set(true)}
-                          onLoad={() => { if (target.id === generation) loading.set(false); }}
-                          onError={() => {
-                            if (target.id !== generation) return;
-                            loading.set(false);
-                            error.set("Page unavailable. Check the server and browser permissions.");
-                          }}
-                        />
+                        <If when={!viewportLayout().fillsPanel}>
+                          <PreviewViewportResizeHandles
+                            layout={viewportLayout}
+                            activeDirection={activeResizeDirection}
+                            onKeyDown={handleResizeKeyDown}
+                            onStartShouldSetResponder={(_direction, event) =>
+                              shouldStartResize(event)
+                            }
+                            onResponderGrant={startResize}
+                            onResponderMove={moveResize}
+                            onResponderRelease={releaseResize}
+                            onResponderTerminate={cancelResize}
+                          />
+                          <If when={drag() !== null}>
+                            <View
+                              testID="preview-viewport-resize-badge-layer"
+                              class="absolute left-0 right-0 top-2 items-center"
+                              style={{ pointerEvents: "none" }}
+                            >
+                              <View
+                                testID="preview-viewport-resize-badge"
+                                class="rounded-md border border-border/80 bg-background/95 px-2 py-1 shadow-md"
+                              >
+                                <Text class="text-xs font-medium text-foreground">
+                                  {`${effectiveFixedSize().width} × ${effectiveFixedSize().height}`}
+                                </Text>
+                              </View>
+                            </View>
+                          </If>
+                        </If>
+                        <View
+                          testID="preview-viewport-frame"
+                          class={frameClass()}
+                          style={frameStyle()}
+                        >
+                          <WebView
+                            ref={(el) => { webViewRef = el ?? null; }}
+                            testID="preview-page"
+                            class={pageClass()}
+                            style={pageStyle()}
+                            incognito
+                            allowOrigin={target.origin}
+                            src={target.url}
+                            onFocus={() => panelFocused.set(true)}
+                            onLoad={() => { if (target.id === generation) loading.set(false); }}
+                            onError={() => {
+                              if (target.id !== generation) return;
+                              loading.set(false);
+                              error.set("Page unavailable. Check the server and browser permissions.");
+                            }}
+                          />
+                        </View>
                       </View>
                     </View>
                   );
