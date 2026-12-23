@@ -837,6 +837,10 @@ async fn execute_effect(
                     return Ok::<(), anyhow::Error>(());
                 }
 
+                let attachments = match orchestrator.attachment_store() {
+                    Some(store) => store.hydrate_attachments(&run.attachments),
+                    None => run.attachments.clone(),
+                };
                 let start_input = ProviderStartTurnInput {
                     session_id,
                     thread_id: thread_id.clone(),
@@ -849,7 +853,7 @@ async fn execute_effect(
                         created_by: run.created_by,
                         creation_source: run.creation_source,
                     },
-                    attachments: run.attachments.clone(),
+                    attachments,
                 };
                 adapter.start_turn(start_input).await?;
                 Ok::<(), anyhow::Error>(())

@@ -91,6 +91,7 @@ pub struct Orchestrator {
     streaming_buffers: Arc<StdMutex<HashMap<(ThreadId, TurnItemId), StreamingBuffer>>>,
     workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
+    attachment_store: Arc<RwLock<Option<Arc<crate::attachments::AttachmentStore>>>>,
 }
 
 impl Orchestrator {
@@ -112,6 +113,7 @@ impl Orchestrator {
             streaming_buffers: Arc::new(StdMutex::new(HashMap::new())),
             workspace_backend: Arc::new(RwLock::new(None)),
             checkpoint_engine: Arc::new(RwLock::new(None)),
+            attachment_store: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -144,6 +146,22 @@ impl Orchestrator {
             .checkpoint_engine
             .read()
             .expect("checkpoint_engine lock poisoned");
+        slot.clone()
+    }
+
+    pub fn set_attachment_store(&self, store: Arc<crate::attachments::AttachmentStore>) {
+        let mut slot = self
+            .attachment_store
+            .write()
+            .expect("attachment_store lock poisoned");
+        *slot = Some(store);
+    }
+
+    pub fn attachment_store(&self) -> Option<Arc<crate::attachments::AttachmentStore>> {
+        let slot = self
+            .attachment_store
+            .read()
+            .expect("attachment_store lock poisoned");
         slot.clone()
     }
 
@@ -240,10 +258,22 @@ impl Orchestrator {
     /// delegated children are stamped with that origin.
     pub async fn dispatch_with_origin(
         &self,
-        command: OrchestrationCommand,
+        mut command: OrchestrationCommand,
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
     ) -> Result<CommandReceipt> {
+        if let OrchestrationCommand::RunSendMessage {
+            ref mut attachments,
+            ..
+        } = command
+        {
+            if !attachments.is_empty() {
+                if let Some(store) = self.attachment_store() {
+                    let offloaded = store.offload_attachments(std::mem::take(attachments))?;
+                    *attachments = offloaded;
+                }
+            }
+        }
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
             thread_id,

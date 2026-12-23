@@ -14,12 +14,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use mmq_contracts::{
-    AuthScope, EnvironmentDescriptor, EnvironmentId, LinkOrigin, OrchestrationCommand,
-    PairingExchangeRequest, PairingExchangeResponse, PeerLinkId, ProjectShell,
-    ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail, ThreadId,
-    WsClientFrame, WsServerFrame, narrow_runtime_mode,
+    AuthScope, ChatAttachment, EnvironmentDescriptor, EnvironmentId, LinkOrigin,
+    OrchestrationCommand, PairingExchangeRequest, PairingExchangeResponse, PeerLinkId,
+    ProjectShell, ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail,
+    ThreadId, WsClientFrame, WsServerFrame, narrow_runtime_mode,
 };
-use mmq_core::{Orchestrator, ProjectionStore, ProviderRegistry};
+use mmq_core::{
+    AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, is_valid_attachment_id,
+};
 use mmq_workspace::{GitWorktreeBackend, PtyEvent, PtyManager};
 use serde::Deserialize;
 use serde_json::json;
@@ -47,6 +49,7 @@ pub struct AppState {
     pub tickets: Arc<WsTicketStore>,
     pub pty_manager: Arc<PtyManager>,
     pub worktrees_root: PathBuf,
+    pub attachment_store: Arc<AttachmentStore>,
     pub web_dir: Option<PathBuf>,
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
@@ -81,6 +84,13 @@ impl AppState {
         orchestrator.set_checkpoint_engine(checkpoint_engine.clone());
         registry.set_checkpoint_engine(checkpoint_engine);
 
+        let attachments_dir = worktrees_root
+            .parent()
+            .unwrap_or(&worktrees_root)
+            .join("attachments");
+        let attachment_store = Arc::new(AttachmentStore::new(attachments_dir));
+        orchestrator.set_attachment_store(attachment_store.clone());
+
         let endpoint = mcp::mcp_endpoint(listen_addr);
         let mcp_registry = Arc::new(McpSessionRegistry::new(orchestrator.clone(), endpoint));
         registry.set_mcp_session_factory(mcp_registry.clone());
@@ -92,11 +102,19 @@ impl AppState {
             tickets: Arc::new(WsTicketStore::new()),
             pty_manager: Arc::new(PtyManager::new()),
             worktrees_root,
+            attachment_store,
             web_dir: None,
             http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
+    }
+
+    pub fn with_attachments_dir(mut self, attachments_dir: PathBuf) -> Self {
+        let store = Arc::new(AttachmentStore::new(attachments_dir));
+        self.orchestrator.set_attachment_store(store.clone());
+        self.attachment_store = store;
+        self
     }
 
     pub fn with_web_dir(mut self, web_dir: Option<PathBuf>) -> Self {
@@ -816,6 +834,87 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadAttachmentRequest {
+    name: String,
+    #[serde(default)]
+    mime_type: String,
+    data_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AttachmentQuery {
+    token: Option<String>,
+}
+
+async fn post_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<UploadAttachmentRequest>, JsonRejection>,
+) -> ApiResult<ChatAttachment> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let store = state.attachment_store.clone();
+    let attachment = tokio::task::spawn_blocking(move || {
+        store.save_base64(&req.name, &req.mime_type, &req.data_base64)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
+    .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(Json(attachment))
+}
+
+async fn get_attachment(
+    State(state): State<AppState>,
+    Query(query): Query<AttachmentQuery>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let token = extract_bearer_token(&headers)
+        .or_else(|| {
+            query
+                .token
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+        })
+        .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
+    let session = {
+        let db = state.db();
+        authenticate_bearer(&db, &token).map_err(ApiError::from_auth)?
+    };
+    require_scope(&session, AuthScope::OrchestrationRead).map_err(ApiError::from_auth)?;
+
+    if !is_valid_attachment_id(&id) {
+        return Err(ApiError::bad_request(format!("Invalid attachment id `{id}`.")));
+    }
+    let store = state.attachment_store.clone();
+    let id_clone = id.clone();
+    let found = tokio::task::spawn_blocking(move || store.read(&id_clone))
+        .await
+        .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let Some((bytes, mime)) = found else {
+        return Err(ApiError::not_found(format!("Attachment `{id}` not found.")));
+    };
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable".to_owned(),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".to_owned(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     mcp::handle_mcp(&state, &headers, &body).await
 }
@@ -829,6 +928,12 @@ pub fn build_router(state: AppState) -> Router {
             post(post_rpc_dispatch)
                 .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
+        .route(
+            "/api/attachments",
+            post(post_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route("/api/attachments/{id}", get(get_attachment))
         .route("/api/projects", get(get_projects))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
         .route("/api/providers", get(get_providers))

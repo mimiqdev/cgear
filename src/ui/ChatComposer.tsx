@@ -512,6 +512,39 @@ export function ChatComposer(props: ChatComposerProps) {
     attachFilePath.set("");
   };
 
+  const attachmentImageSrc = (attachment: ChatAttachment): string | null => {
+    if (!isImageMimeType(attachment.mimeType)) return null;
+    if (attachment.dataBase64 !== undefined && attachment.dataBase64.trim() !== "") {
+      return `data:${attachment.mimeType};base64,${attachment.dataBase64}`;
+    }
+    if (attachment.filePath !== undefined) return null;
+    const envId = props.registry.activeEnvironmentId();
+    if (envId === null) return null;
+    return props.registry.attachmentUrl(envId, attachment.id);
+  };
+
+  const persistImageAttachment = async (
+    attachment: ChatAttachment,
+  ): Promise<ChatAttachment> => {
+    const envId = props.registry.activeEnvironmentId();
+    if (
+      envId === null ||
+      attachment.dataBase64 === undefined ||
+      attachment.dataBase64.trim() === ""
+    ) {
+      return attachment;
+    }
+    try {
+      return await props.registry.uploadAttachment(envId, {
+        name: attachment.name,
+        mimeType: attachment.mimeType,
+        dataBase64: attachment.dataBase64,
+      });
+    } catch {
+      return attachment;
+    }
+  };
+
   const addImageAttachment = () => {
     const parsed = parseImageAttachmentInput(attachImageData(), attachImageName());
     if ("error" in parsed) {
@@ -519,9 +552,11 @@ export function ChatComposer(props: ChatComposerProps) {
       return;
     }
     attachError.set(null);
-    attachments.update((list) => [...list, parsed.attachment]);
     attachImageData.set("");
     attachImageName.set("");
+    void persistImageAttachment(parsed.attachment).then((stored) => {
+      attachments.update((list) => [...list, stored]);
+    });
   };
 
   const addImageFiles = async (files: readonly WebFileLike[]) => {
@@ -552,7 +587,7 @@ export function ChatComposer(props: ChatComposerProps) {
         ) {
           attachment.sizeBytes = file.size;
         }
-        accepted.push(attachment);
+        accepted.push(await persistImageAttachment(attachment));
       } catch {
         failedCount += 1;
       }
@@ -1065,13 +1100,15 @@ export function ChatComposer(props: ChatComposerProps) {
                   <Each of={attachments()} key={(item) => item.id}>
                     {(item) => (
                       <View class="h-6 flex-row items-center gap-1.5 rounded-full border border-border/70 bg-muted/50 pl-2 pr-0.5">
-                        <If when={hasImagePreview(item())}>
-                          <Image
-                            src={`data:${item().mimeType};base64,${item().dataBase64 ?? ""}`}
-                            class="size-4 shrink-0 rounded-sm object-cover"
-                          />
+                        <If when={attachmentImageSrc(item()) ?? (hasImagePreview(item()) ? `data:${item().mimeType};base64,${item().dataBase64 ?? ""}` : null)}>
+                          {(src) => (
+                            <Image
+                              src={src()}
+                              class="size-4 shrink-0 rounded-sm object-cover"
+                            />
+                          )}
                         </If>
-                        <If when={!hasImagePreview(item())}>
+                        <If when={attachmentImageSrc(item()) === null && !hasImagePreview(item())}>
                           <UiIcon
                             name={item().filePath !== undefined ? "fileCode" : "paperclip"}
                             class="size-3 shrink-0 tint-muted-foreground"

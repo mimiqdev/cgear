@@ -2,6 +2,7 @@ import { connect, type WebSocketConnection } from "websocket";
 
 import type {
   AuthorizedSessionInfo,
+  ChatAttachment,
   CheckpointRecord,
   CommandReceipt,
   CreateInviteResponse,
@@ -303,6 +304,43 @@ export async function exchangePairingCode(
     throw new Error("Invalid pairing exchange response.");
   }
   return payload as unknown as PairingExchangeResponse;
+}
+
+export interface UploadAttachmentInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export function buildAttachmentUrl(
+  baseUrl: string,
+  token: string,
+  attachmentId: string,
+): string {
+  const path = `/api/attachments/${encodeURIComponent(attachmentId)}`;
+  const query = token !== "" ? `?token=${encodeURIComponent(token)}` : "";
+  return joinUrl(baseUrl, `${path}${query}`);
+}
+
+export async function uploadAttachment(
+  baseUrl: string,
+  token: string,
+  input: UploadAttachmentInput,
+): Promise<ChatAttachment> {
+  const payload = await requestJson<unknown>(joinUrl(baseUrl, "/api/attachments"), {
+    method: "POST",
+    headers: authJsonHeaders(token),
+    body: JSON.stringify(input),
+  });
+  if (
+    !isRecord(payload) ||
+    typeof payload.id !== "string" ||
+    typeof payload.name !== "string" ||
+    typeof payload.mimeType !== "string"
+  ) {
+    throw new Error("Invalid attachment upload response.");
+  }
+  return payload as unknown as ChatAttachment;
 }
 
 export async function dispatchCommand(

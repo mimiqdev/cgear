@@ -1,3 +1,4 @@
+pub mod attachments;
 pub mod effect_worker;
 pub mod event_sink;
 pub mod orchestrator;
@@ -8,6 +9,7 @@ pub mod settings_store;
 pub mod streams;
 pub mod workspace_hooks;
 
+pub use attachments::{AttachmentStore, MAX_ATTACHMENT_BYTES, is_valid_attachment_id};
 pub use effect_worker::{
     EffectWorker, McpEnvInjection, McpSessionFactory, ProviderEventIngestor, ProviderRegistry,
     ProviderRuntimeRecoveryService, ProviderSessionManager, RecoverySummary, RegisteredProvider,

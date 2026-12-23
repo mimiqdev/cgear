@@ -129,7 +129,7 @@ function rel(file) {
       );
     }
     // 5. Ensure large payload routes raise Axum's 2 MiB default body limit (real fixes: b821e0c, c8ca201).
-    for (const route of ["/api/rpc/dispatch", "/api/peer/handoff/receive"]) {
+    for (const route of ["/api/rpc/dispatch", "/api/attachments", "/api/peer/handoff/receive"]) {
       const idx = content.indexOf(route);
       if (idx === -1) continue;
       const snippet = content.slice(idx, idx + 300);

@@ -3,6 +3,7 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 import { narrowRuntimeMode } from "../contracts";
 import type {
   AuthorizedSessionInfo,
+  ChatAttachment,
   CheckpointRecord,
   CommandId,
   CommandReceipt,
@@ -44,6 +45,7 @@ import type {
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
 import {
+  buildAttachmentUrl,
   buildHttpBaseUrl,
   cancelThreadHandoff as cancelThreadHandoffHttp,
   checkoutVcsBranch as checkoutVcsBranchHttp,
@@ -85,6 +87,7 @@ import {
   updateMcpServer as updateMcpServerHttp,
   updateScheduledTask as updateScheduledTaskHttp,
   updateServerSettings as updateServerSettingsHttp,
+  uploadAttachment as uploadAttachmentHttp,
   writeRemoteFile as writeRemoteFileHttp,
   type CreateInviteRequest,
   type DirectTarget,
@@ -98,6 +101,7 @@ import {
   type ScheduledTaskCreateRequest,
   type ScheduledTaskUpdateRequest,
   type StartHandoffRequest,
+  type UploadAttachmentInput,
 } from "./rpcClient";
 import {
   clearDraft as clearPersistedDraft,
@@ -1387,6 +1391,28 @@ export class ClientRegistry {
 
   getConnection(environmentId: EnvironmentId): EnvironmentConnection | null {
     return this.connections.get(environmentId) ?? null;
+  }
+
+  async uploadAttachment(
+    environmentId: EnvironmentId,
+    input: UploadAttachmentInput,
+  ): Promise<ChatAttachment> {
+    const connection = this.requireConnection(environmentId);
+    return uploadAttachmentHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      input,
+    );
+  }
+
+  attachmentUrl(environmentId: EnvironmentId, attachmentId: string): string | null {
+    const connection = this.connections.get(environmentId);
+    if (connection === undefined || attachmentId.trim() === "") return null;
+    return buildAttachmentUrl(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      attachmentId,
+    );
   }
 
   isThreadUnread(environmentId: EnvironmentId, threadId: ThreadId): boolean {

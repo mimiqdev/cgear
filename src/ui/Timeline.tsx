@@ -1,8 +1,15 @@
 import type { Accessor, ScrollEvent, ViewRef } from "nsh";
-import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Collapsible, TextView } from "nsh/base";
+import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { Button, Collapsible, Dialog, TextView } from "nsh/base";
 
-import type { DelegatedTaskRecord, RunId, RunRecord, ToolCallStatus, TurnItem } from "../contracts";
+import type {
+  ChatAttachment,
+  DelegatedTaskRecord,
+  RunId,
+  RunRecord,
+  ToolCallStatus,
+  TurnItem,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
@@ -169,6 +176,18 @@ export function Timeline(props: TimelineProps) {
   let lastThreadId: string | null = null;
 
   const store = computed(() => props.registry.activeStore());
+  const previewImage = signal<{ src: string; attachment: ChatAttachment } | null>(null);
+
+  const resolveAttachmentImageSrc = (attachment: ChatAttachment): string | null => {
+    if (!attachment.mimeType.toLowerCase().startsWith("image/")) return null;
+    if (attachment.dataBase64 !== undefined && attachment.dataBase64.trim() !== "") {
+      return `data:${attachment.mimeType};base64,${attachment.dataBase64}`;
+    }
+    if (attachment.filePath !== undefined) return null;
+    const envId = props.registry.activeEnvironmentId();
+    if (envId === null) return null;
+    return props.registry.attachmentUrl(envId, attachment.id);
+  };
   const detail = computed(() => store()?.activeThreadDetail() ?? null);
   const thread = computed(() => {
     const currentDetail = detail();
@@ -344,6 +363,8 @@ export function Timeline(props: TimelineProps) {
                   item={item}
                   onOpenFile={props.onOpenFile}
                   onQuoteText={props.onQuoteText}
+                  resolveImageSrc={resolveAttachmentImageSrc}
+                  onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
                   runsById={runsById}
                   showFork={canForkItem(item())}
                   forking={item().runId !== null && forkingRunId() === item().runId}
@@ -398,6 +419,53 @@ export function Timeline(props: TimelineProps) {
           </Button>
         </View>
       </If>
+
+      <Dialog
+        open={previewImage() !== null}
+        animation="fade"
+        role="dialog"
+        accessibilityLabel="Image attachment preview"
+        onOpenChange={({ open }) => {
+          if (!open) previewImage.set(null);
+        }}
+        backdropClass="bg-black/65"
+        testID="timeline-image-preview-dialog"
+        class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
+      >
+        <If when={previewImage()}>
+          {(preview) => (
+            <View class="gap-3 p-4">
+              <View class="flex-row items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <Text class="truncate text-sm font-medium text-foreground">
+                    {preview().attachment.name}
+                  </Text>
+                  <Text class="text-xs font-mono text-muted-foreground">
+                    {preview().attachment.sizeBytes !== undefined
+                      ? `${preview().attachment.mimeType} · ${formatBytes(preview().attachment.sizeBytes ?? 0)}`
+                      : preview().attachment.mimeType}
+                  </Text>
+                </View>
+                <UiIconButton
+                  icon="x"
+                  size="sm"
+                  accessibilityLabel="Close image preview"
+                  onPress={() => previewImage.set(null)}
+                  testID="timeline-image-preview-close"
+                />
+              </View>
+              <View class="items-center justify-center rounded-lg bg-muted/30 p-2">
+                <Image
+                  src={preview().src}
+                  style={{ width: 720, height: 500 }}
+                  class="rounded-md object-contain"
+                  testID="timeline-image-preview-img"
+                />
+              </View>
+            </View>
+          )}
+        </If>
+      </Dialog>
     </View>
   );
 }
@@ -406,6 +474,8 @@ function TimelineItem(props: {
   item: Accessor<TurnItem>;
   onOpenFile: ((path: string) => void) | undefined;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
+  resolveImageSrc: (attachment: ChatAttachment) => string | null;
+  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
   runsById: Accessor<Map<RunId, RunRecord>>;
   showFork: boolean;
   forking: boolean;
@@ -418,6 +488,8 @@ function TimelineItem(props: {
           item={props.item as Accessor<UserMessageItem>}
           onOpenFile={props.onOpenFile}
           onQuoteText={props.onQuoteText}
+          resolveImageSrc={props.resolveImageSrc}
+          onPreviewImage={props.onPreviewImage}
         />
       </If>
       <If when={props.item().type === "assistant_message"}>
@@ -456,8 +528,21 @@ function UserMessageRow(props: {
   item: Accessor<UserMessageItem>;
   onOpenFile: ((path: string) => void) | undefined;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
+  resolveImageSrc: (attachment: ChatAttachment) => string | null;
+  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
 }) {
   const attachments = computed(() => props.item().attachments ?? []);
+  const imageAttachments = computed(() =>
+    attachments()
+      .map((attachment) => {
+        const src = props.resolveImageSrc(attachment);
+        return src !== null ? { attachment, src } : null;
+      })
+      .filter((entry): entry is { attachment: ChatAttachment; src: string } => entry !== null),
+  );
+  const nonImageAttachments = computed(() =>
+    attachments().filter((attachment) => props.resolveImageSrc(attachment) === null),
+  );
   const author = computed(() => userMessageAuthor(props.item()));
   const isExternalAuthor = computed(() => props.item().createdBy !== "user");
 
@@ -474,9 +559,41 @@ function UserMessageRow(props: {
         <If when={props.item().text !== ""}>
           <Text class="text-sm leading-relaxed text-foreground">{props.item().text}</Text>
         </If>
-        <If when={attachments().length > 0}>
+        <If when={imageAttachments().length > 0}>
+          <View class="flex-row flex-wrap items-start gap-2" testID="timeline-image-attachments">
+            <Each of={imageAttachments()} key={(entry) => entry.attachment.id}>
+              {(entry) => (
+                <Button
+                  onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
+                  accessibilityLabel={`Preview ${entry().attachment.name}`}
+                  testID={`timeline-image-thumb-${entry().attachment.id}`}
+                  class="overflow-hidden rounded-lg border border-border/70 bg-background/85 hover:border-border active:opacity-85"
+                >
+                  <View class="gap-1 p-1">
+                    <Image
+                      src={entry().src}
+                      style={{ width: 136, height: 92 }}
+                      class="rounded-md bg-muted/40 object-cover"
+                    />
+                    <View class="flex-row items-center justify-between gap-1.5 px-1">
+                      <Text class="max-w-24 truncate text-xs font-mono text-foreground">
+                        {entry().attachment.name}
+                      </Text>
+                      <If when={entry().attachment.sizeBytes !== undefined}>
+                        <Text class="text-xs font-mono text-muted-foreground">
+                          {formatBytes(entry().attachment.sizeBytes ?? 0)}
+                        </Text>
+                      </If>
+                    </View>
+                  </View>
+                </Button>
+              )}
+            </Each>
+          </View>
+        </If>
+        <If when={nonImageAttachments().length > 0}>
           <View class="flex-row flex-wrap items-center gap-1.5">
-            <Each of={attachments()} key={(att) => att.id}>
+            <Each of={nonImageAttachments()} key={(att) => att.id}>
               {(att) => (
                 <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
                   <Button
@@ -494,7 +611,7 @@ function UserMessageRow(props: {
                 </If>
               )}
             </Each>
-            <Each of={attachments()} key={(att) => `static:${att.id}`}>
+            <Each of={nonImageAttachments()} key={(att) => `static:${att.id}`}>
               {(att) => (
                 <If when={att().filePath === undefined || props.onOpenFile === undefined}>
                   <View class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1">
