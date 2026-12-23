@@ -1,6 +1,6 @@
 import type { Accessor, ScrollEvent, ViewRef } from "nsh";
 import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
-import { Button, Collapsible, Dialog, TextView } from "nsh/base";
+import { Button, Collapsible, Dialog, Input, TextView } from "nsh/base";
 
 import type {
   ChatAttachment,
@@ -168,12 +168,67 @@ function writeTextToBrowserClipboard(text: string): Promise<unknown> | null {
   }
 }
 
+interface TimelineBrowserSelection {
+  toString?: () => string;
+  removeAllRanges?: () => void;
+}
+
+interface TimelineBrowserDocument {
+  addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  activeElement?: { tagName?: string } | null;
+}
+
+interface TimelineBrowserGlobal {
+  addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  getSelection?: () => TimelineBrowserSelection | string | null | undefined;
+  document?: TimelineBrowserDocument;
+}
+
+function turnItemSearchText(item: TurnItem): string {
+  switch (item.type) {
+    case "user_message":
+      return [item.text, ...(item.attachments ?? []).map((attachment) => attachment.name)].join("\n");
+    case "assistant_message":
+    case "reasoning":
+      return item.text;
+    case "tool_call":
+      return [
+        item.toolName,
+        formatPayload(item.input),
+        item.output === undefined ? "" : formatPayload(item.output),
+      ].join("\n");
+    case "runtime_request": {
+      const parts = [item.prompt ?? "", item.reason ?? ""];
+      for (const question of item.questions ?? []) {
+        parts.push(question.header, question.question);
+        for (const option of question.options) {
+          parts.push(option.label, option.description);
+        }
+      }
+      if (item.answers !== undefined) parts.push(formatPayload(item.answers));
+      return parts.join("\n");
+    }
+    case "error":
+      return `${item.message}\n${item.code ?? ""}`;
+    case "system_note":
+      return item.message;
+  }
+}
+
 export function Timeline(props: TimelineProps) {
   const stickToBottom = signal(true);
   const forkError = signal<string | null>(null);
   const forkingRunId = signal<RunId | null>(null);
+  const searchOpen = signal(false);
+  const searchQuery = signal("");
+  const activeMatchIndex = signal(0);
+  const selectionQuote = signal<string | null>(null);
   let bottomAnchor: ViewRef | undefined;
   let lastThreadId: string | null = null;
+  let ignoreSubmitFromShiftEnter = false;
+  let ignoreSubmitTimer: ReturnType<typeof setTimeout> | null = null;
 
   const store = computed(() => props.registry.activeStore());
   const previewImage = signal<{ src: string; attachment: ChatAttachment } | null>(null);
@@ -241,6 +296,162 @@ export function Timeline(props: TimelineProps) {
     return all.filter((task) => !lastIds.has(task.parentRunId));
   });
 
+  const searchMatchIds = computed(() => {
+    const query = searchQuery().trim().toLowerCase();
+    if (!searchOpen() || query === "") return [];
+    return items()
+      .filter((item) => turnItemSearchText(item).toLowerCase().includes(query))
+      .map((item) => item.id);
+  });
+
+  const searchMatchSet = computed(() => new Set(searchMatchIds()));
+  const searchMatchCount = computed(() => searchMatchIds().length);
+  const activeSearchMatchIndex = computed(() => {
+    const count = searchMatchCount();
+    if (count === 0) return 0;
+    return Math.min(Math.max(activeMatchIndex(), 0), count - 1);
+  });
+  const activeSearchMatchId = computed(() => {
+    const ids = searchMatchIds();
+    if (ids.length === 0) return null;
+    return ids[activeSearchMatchIndex()] ?? null;
+  });
+  const selectionPreview = computed(() => {
+    const text = selectionQuote();
+    if (text === null) return "";
+    const collapsed = text.replace(/\s+/g, " ").trim();
+    return collapsed.length > 72 ? `${collapsed.slice(0, 72)}…` : collapsed;
+  });
+
+  const openSearch = () => {
+    searchOpen.set(true);
+  };
+
+  const closeSearch = () => {
+    searchOpen.set(false);
+    searchQuery.set("");
+    activeMatchIndex.set(0);
+  };
+
+  const goToNextMatch = () => {
+    const count = searchMatchCount();
+    if (count === 0) return;
+    activeMatchIndex.set((activeSearchMatchIndex() + 1) % count);
+  };
+
+  const goToPreviousMatch = () => {
+    const count = searchMatchCount();
+    if (count === 0) return;
+    activeMatchIndex.set((activeSearchMatchIndex() - 1 + count) % count);
+  };
+
+  const browserGlobal = globalThis as unknown as TimelineBrowserGlobal;
+
+  const readSelectedText = (): string => {
+    try {
+      const activeTag = browserGlobal.document?.activeElement?.tagName?.toUpperCase() ?? "";
+      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return "";
+      const selection = browserGlobal.getSelection?.();
+      if (selection === null || selection === undefined) return "";
+      const raw =
+        typeof selection === "string"
+          ? selection
+          : typeof selection.toString === "function"
+            ? selection.toString()
+            : "";
+      return typeof raw === "string" ? raw.trim() : "";
+    } catch {
+      return "";
+    }
+  };
+
+  const refreshSelectionQuote = () => {
+    const text = readSelectedText();
+    selectionQuote.set(text === "" ? null : text);
+  };
+
+  const clearBrowserSelection = () => {
+    try {
+      const selection = browserGlobal.getSelection?.();
+      if (selection !== null && selection !== undefined && typeof selection !== "string") {
+        selection.removeAllRanges?.();
+      }
+    } catch {
+      // Hosts without a DOM selection API need no cleanup.
+    }
+  };
+
+  const dismissSelectionQuote = () => {
+    selectionQuote.set(null);
+    clearBrowserSelection();
+  };
+
+  const quoteSelection = () => {
+    const text = selectionQuote();
+    if (text === null || text === "") return;
+    props.onQuoteText?.({ text, author: "Selection" });
+    selectionQuote.set(null);
+    clearBrowserSelection();
+  };
+
+  const onGlobalKeyDown = (raw: unknown) => {
+    const event = raw as {
+      key?: string;
+      metaKey?: boolean;
+      ctrlKey?: boolean;
+      isComposing?: boolean;
+      preventDefault?: () => void;
+      stopPropagation?: () => void;
+      stopImmediatePropagation?: () => void;
+    };
+    if (event.isComposing === true) return;
+    const key = (event.key ?? "").toLowerCase();
+    const mod = event.metaKey === true || event.ctrlKey === true;
+    if (mod && key === "f") {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      openSearch();
+      return;
+    }
+    if (key === "escape") {
+      if (searchOpen()) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
+        closeSearch();
+        return;
+      }
+      if (selectionQuote() !== null) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
+        dismissSelectionQuote();
+      }
+    }
+  };
+
+  if (typeof browserGlobal.addEventListener === "function") {
+    browserGlobal.addEventListener("pointerup", refreshSelectionQuote);
+    browserGlobal.addEventListener("mouseup", refreshSelectionQuote);
+    browserGlobal.addEventListener("selectionchange", refreshSelectionQuote);
+    browserGlobal.addEventListener("keydown", onGlobalKeyDown);
+  }
+  const browserDocument = browserGlobal.document;
+  if (browserDocument !== undefined && typeof browserDocument.addEventListener === "function") {
+    browserDocument.addEventListener("selectionchange", refreshSelectionQuote);
+  }
+  cleanup(() => {
+    browserGlobal.removeEventListener?.("pointerup", refreshSelectionQuote);
+    browserGlobal.removeEventListener?.("mouseup", refreshSelectionQuote);
+    browserGlobal.removeEventListener?.("selectionchange", refreshSelectionQuote);
+    browserGlobal.removeEventListener?.("keydown", onGlobalKeyDown);
+    browserDocument?.removeEventListener?.("selectionchange", refreshSelectionQuote);
+    if (ignoreSubmitTimer !== null) {
+      clearTimeout(ignoreSubmitTimer);
+      ignoreSubmitTimer = null;
+    }
+  });
+
   effect(() => {
     const activeThreadId = props.registry.activeThreadId();
     if (activeThreadId !== lastThreadId) {
@@ -248,6 +459,10 @@ export function Timeline(props: TimelineProps) {
       stickToBottom.set(true);
       forkError.set(null);
       forkingRunId.set(null);
+      searchOpen.set(false);
+      searchQuery.set("");
+      activeMatchIndex.set(0);
+      selectionQuote.set(null);
     }
   });
 
@@ -303,7 +518,87 @@ export function Timeline(props: TimelineProps) {
   };
 
   return (
-    <View class="flex-1 min-h-0 relative bg-background">
+    <View class="flex-1 min-h-0 flex-col relative bg-background">
+      <If when={searchOpen()}>
+        <View
+          class="shrink-0 border-b border-border/60 bg-background/95 px-6 py-1.5"
+          testID="timeline-search-bar"
+        >
+          <View class="w-full self-center flex-row items-center gap-1.5" style={{ maxWidth: 780 }}>
+            <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+            <Input
+              value={searchQuery()}
+              onChange={({ value }) => {
+                searchQuery.set(value);
+                activeMatchIndex.set(0);
+              }}
+              onSubmit={() => {
+                if (ignoreSubmitFromShiftEnter) {
+                  ignoreSubmitFromShiftEnter = false;
+                  return;
+                }
+                goToNextMatch();
+              }}
+              onKeyDown={(event) => {
+                if (event.isComposing) return;
+                if (event.key === "Escape") {
+                  closeSearch();
+                  return;
+                }
+                if (event.key !== "Enter") return;
+                if (event.modifiers.shift) {
+                  ignoreSubmitFromShiftEnter = true;
+                  if (ignoreSubmitTimer !== null) clearTimeout(ignoreSubmitTimer);
+                  ignoreSubmitTimer = setTimeout(() => {
+                    ignoreSubmitTimer = null;
+                    ignoreSubmitFromShiftEnter = false;
+                  }, 0);
+                  goToPreviousMatch();
+                } else {
+                  ignoreSubmitFromShiftEnter = false;
+                }
+              }}
+              placeholder="Search in thread…"
+              autoFocus
+              autoCapitalize="none"
+              autoCorrect={false}
+              submitBehavior="submit"
+              testID="timeline-search-input"
+              class="h-7 flex-1 min-w-0 rounded-md border border-border/70 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+            />
+            <Text
+              testID="timeline-search-count"
+              class="shrink-0 px-1 text-xs font-mono text-muted-foreground"
+            >
+              {searchMatchCount() === 0
+                ? "0 / 0"
+                : `${activeSearchMatchIndex() + 1} / ${searchMatchCount()}`}
+            </Text>
+            <UiIconButton
+              icon="chevronUp"
+              size="xs"
+              accessibilityLabel="Previous match"
+              onPress={goToPreviousMatch}
+              testID="timeline-search-prev"
+            />
+            <UiIconButton
+              icon="chevronDown"
+              size="xs"
+              accessibilityLabel="Next match"
+              onPress={goToNextMatch}
+              testID="timeline-search-next"
+            />
+            <UiIconButton
+              icon="x"
+              size="xs"
+              accessibilityLabel="Close thread search"
+              onPress={closeSearch}
+              testID="timeline-search-close"
+            />
+          </View>
+        </View>
+      </If>
+
       <Scroll
         class="flex-1 min-h-0"
         contentClass="grow"
@@ -358,7 +653,14 @@ export function Timeline(props: TimelineProps) {
 
           <Each of={items()} key={(item) => item.id}>
             {(item) => (
-              <View class="gap-2">
+              <View
+                class="gap-2 rounded-lg"
+                classList={{
+                  "ring-1 ring-amber-500/50 bg-amber-500/5":
+                    searchMatchSet().has(item().id) && activeSearchMatchId() !== item().id,
+                  "ring-2 ring-primary/60 bg-amber-500/5": activeSearchMatchId() === item().id,
+                }}
+              >
                 <TimelineItem
                   item={item}
                   onOpenFile={props.onOpenFile}
@@ -406,6 +708,30 @@ export function Timeline(props: TimelineProps) {
           <View ref={bottomAnchor} style={{ height: 1 }} />
         </View>
       </Scroll>
+
+      <If when={selectionQuote() !== null}>
+        <View class="absolute bottom-14 self-center flex-row items-center gap-1.5 rounded-full border border-border/80 bg-background/95 py-1 pl-1.5 pr-1 shadow-sm">
+          <Button
+            onPress={quoteSelection}
+            accessibilityLabel="Quote selection"
+            testID="timeline-quote-selection"
+            class="flex-row items-center gap-1.5 rounded-full px-1.5 py-0.5 hover:bg-accent active:opacity-80"
+          >
+            <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="shrink-0 text-xs font-medium text-foreground">Quote selection</Text>
+            <Text class="max-w-64 truncate text-xs text-muted-foreground">
+              {selectionPreview()}
+            </Text>
+          </Button>
+          <UiIconButton
+            icon="x"
+            size="xs"
+            accessibilityLabel="Dismiss quote selection"
+            onPress={dismissSelectionQuote}
+            testID="timeline-quote-dismiss"
+          />
+        </View>
+      </If>
 
       <If when={!stickToBottom() && items().length > 0}>
         <View class="absolute bottom-3 self-center">

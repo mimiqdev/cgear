@@ -1,5 +1,5 @@
 import type { InputRef } from "nsh";
-import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
 import { Button, Input, Select } from "nsh/base";
 
 import type {
@@ -172,11 +172,106 @@ interface WebDocumentLike {
   body?: WebElementLike | null;
 }
 
+interface WebStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
 interface WebHostGlobals {
   addEventListener?: (type: string, fn: (event: unknown) => void) => void;
   removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
   document?: WebDocumentLike;
   FileReader?: WebFileReaderConstructor;
+  localStorage?: WebStorageLike | null;
+}
+
+const MAX_SENT_HISTORY = 50;
+const composerStashMemory = new Map<string, string[]>();
+const composerHistoryMemory = new Map<string, string[]>();
+
+function composerStorageKey(kind: "stash" | "history", contextKey: string): string {
+  return `mmq.composer.${kind}.${contextKey}`;
+}
+
+function resolveComposerStorage(globals: WebHostGlobals): WebStorageLike | undefined {
+  try {
+    const storage = globals.localStorage;
+    if (
+      storage !== undefined &&
+      storage !== null &&
+      typeof storage.getItem === "function" &&
+      typeof storage.setItem === "function"
+    ) {
+      return storage;
+    }
+  } catch {
+    // Storage can be blocked by browser privacy settings; fall back to memory.
+  }
+  return undefined;
+}
+
+function parseComposerList(raw: string | null): string[] {
+  if (raw === null) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const values: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry === "string" && entry !== "") values.push(entry);
+    }
+    return values;
+  } catch {
+    return [];
+  }
+}
+
+function loadComposerList(
+  globals: WebHostGlobals,
+  kind: "stash" | "history",
+  contextKey: string,
+  memory: Map<string, string[]>,
+  maxEntries?: number,
+): string[] {
+  const storage = resolveComposerStorage(globals);
+  let values: string[] | null = null;
+  if (storage !== undefined) {
+    try {
+      const raw = storage.getItem(composerStorageKey(kind, contextKey));
+      if (raw !== null) values = parseComposerList(raw);
+    } catch {
+      values = null;
+    }
+  }
+  if (values === null) values = memory.get(contextKey) ?? [];
+  if (maxEntries !== undefined && values.length > maxEntries) {
+    values = values.slice(-maxEntries);
+  }
+  memory.set(contextKey, values);
+  return values;
+}
+
+function persistComposerList(
+  globals: WebHostGlobals,
+  kind: "stash" | "history",
+  contextKey: string,
+  memory: Map<string, string[]>,
+  values: string[],
+): void {
+  memory.set(contextKey, values);
+  const storage = resolveComposerStorage(globals);
+  if (storage === undefined) return;
+  try {
+    const key = composerStorageKey(kind, contextKey);
+    if (values.length === 0) {
+      if (typeof storage.removeItem === "function") storage.removeItem(key);
+      else storage.setItem(key, "[]");
+    } else {
+      storage.setItem(key, JSON.stringify(values));
+    }
+  } catch {
+    // Quota or privacy errors leave the in-memory copy usable for this session.
+  }
 }
 
 function isImageMimeType(mimeType: string | undefined): boolean {
@@ -259,6 +354,11 @@ export function ChatComposer(props: ChatComposerProps) {
   const draft = signal("");
   const busyAction = signal<string | null>(null);
   const error = signal<string | null>(null);
+  const stashedDrafts = signal<string[]>([]);
+  const sentHistory = signal<string[]>([]);
+  const historyIndex = signal<number>(-1);
+  const historyDraft = signal("");
+  const composerFocusWithin = signal(false);
 
   // Attachments state
   const attachments = signal<ChatAttachment[]>([]);
@@ -276,6 +376,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const cachedDirEntries = new Map<string, MentionSuggestion[]>();
   let mentionGeneration = 0;
   let lastMentionContext = "";
+  let historyKeyGate = false;
   let composerInput: InputRef | undefined;
   const webHost = globalThis as unknown as WebHostGlobals;
   let imagePickerInput: WebFileInputLike | null = null;
@@ -310,6 +411,26 @@ export function ChatComposer(props: ChatComposerProps) {
       mentionLoading.set(false);
       dismissedMentionDraft.set(null);
       attachments.set([]);
+      historyIndex.set(-1);
+      historyDraft.set("");
+      if (environmentId !== null && threadId !== null) {
+        const key = `${environmentId}:${threadId}`;
+        stashedDrafts.set(
+          loadComposerList(webHost, "stash", key, composerStashMemory),
+        );
+        sentHistory.set(
+          loadComposerList(
+            webHost,
+            "history",
+            key,
+            composerHistoryMemory,
+            MAX_SENT_HISTORY,
+          ),
+        );
+      } else {
+        stashedDrafts.set([]);
+        sentHistory.set([]);
+      }
     }
     if (environmentId === null || threadId === null) {
       draft.set("");
@@ -470,6 +591,41 @@ export function ChatComposer(props: ChatComposerProps) {
   const canSend = computed(
     () => busyAction() === null && (draft().trim() !== "" || attachments().length > 0),
   );
+  const supportsActiveSteering = computed(() => {
+    const selection = activeThread()?.modelSelection ?? modelSelection();
+    if (selection === null) return false;
+    const provider = (store()?.providers() ?? []).find(
+      (entry) => entry.instanceId === selection.instanceId,
+    );
+    return provider?.capabilities?.turns?.supportsActiveSteering === true;
+  });
+  const queuedEntries = computed(() => {
+    const currentDetail = detail();
+    if (currentDetail === null) return [];
+    const items = currentDetail.items;
+    return currentDetail.runs
+      .filter((run) => run.status === "queued")
+      .slice()
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((run) => {
+        const message = items.find(
+          (item) => item.type === "user_message" && item.runId === run.id,
+        );
+        const rawText =
+          message !== undefined && message.type === "user_message" ? message.text : "";
+        const collapsed = rawText.replace(/\s+/g, " ").trim();
+        const preview =
+          collapsed === ""
+            ? "Queued message"
+            : collapsed.length > 120
+              ? `${collapsed.slice(0, 117)}…`
+              : collapsed;
+        return { run, preview };
+      });
+  });
+  const mentionMenuOpen = computed(
+    () => activeMention() !== null && (mentionSuggestions().length > 0 || mentionLoading()),
+  );
 
   const changeDraft = (value: string) => {
     draft.set(value);
@@ -481,6 +637,161 @@ export function ChatComposer(props: ChatComposerProps) {
         .catch((persistError) => error.set(describeError(persistError)));
     }
   };
+
+  const handleDraftInput = (value: string) => {
+    if (historyIndex() !== -1) {
+      historyIndex.set(-1);
+      historyDraft.set("");
+    }
+    changeDraft(value);
+  };
+
+  const currentComposerKey = (): string | null => {
+    const environmentId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (environmentId === null || threadId === null) return null;
+    return `${environmentId}:${threadId}`;
+  };
+
+  const persistStashedDrafts = (values: string[]) => {
+    const key = currentComposerKey();
+    if (key === null) return;
+    persistComposerList(webHost, "stash", key, composerStashMemory, values);
+  };
+
+  const persistSentHistory = (values: string[]) => {
+    const key = currentComposerKey();
+    if (key === null) return;
+    persistComposerList(webHost, "history", key, composerHistoryMemory, values);
+  };
+
+  const resetHistoryNavigation = () => {
+    historyIndex.set(-1);
+    historyDraft.set("");
+  };
+
+  const navigateHistory = (direction: "up" | "down"): boolean => {
+    if (historyKeyGate) return true;
+    if (mentionMenuOpen()) return false;
+    const list = sentHistory();
+    const index = historyIndex();
+    if (direction === "up") {
+      if (index === -1) {
+        if (draft().trim() !== "") return false;
+        if (list.length === 0) return false;
+        historyKeyGate = true;
+        queueMicrotask(() => {
+          historyKeyGate = false;
+        });
+        historyDraft.set(draft());
+        const nextIndex = list.length - 1;
+        historyIndex.set(nextIndex);
+        changeDraft(list[nextIndex] ?? "");
+        return true;
+      }
+      if (index <= 0) return true;
+      historyKeyGate = true;
+      queueMicrotask(() => {
+        historyKeyGate = false;
+      });
+      const nextIndex = index - 1;
+      historyIndex.set(nextIndex);
+      changeDraft(list[nextIndex] ?? "");
+      return true;
+    }
+    if (index === -1) return false;
+    historyKeyGate = true;
+    queueMicrotask(() => {
+      historyKeyGate = false;
+    });
+    if (index >= list.length - 1) {
+      const restored = historyDraft();
+      historyIndex.set(-1);
+      historyDraft.set("");
+      changeDraft(restored);
+      return true;
+    }
+    const nextIndex = index + 1;
+    historyIndex.set(nextIndex);
+    changeDraft(list[nextIndex] ?? "");
+    return true;
+  };
+
+  const recordSentHistory = (text: string) => {
+    const trimmed = text.trim();
+    if (trimmed === "") return;
+    const next = [...sentHistory(), trimmed];
+    if (next.length > MAX_SENT_HISTORY) {
+      next.splice(0, next.length - MAX_SENT_HISTORY);
+    }
+    sentHistory.set(next);
+    persistSentHistory(next);
+    resetHistoryNavigation();
+  };
+
+  const stashDraft = () => {
+    const text = draft();
+    if (text.trim() === "") return;
+    resetHistoryNavigation();
+    const next = [...stashedDrafts(), text];
+    stashedDrafts.set(next);
+    persistStashedDrafts(next);
+    changeDraft("");
+    composerInput?.commitComposition();
+  };
+
+  const restoreStashedDraft = (index: number) => {
+    const list = stashedDrafts();
+    const text = list[index];
+    if (text === undefined) return;
+    const next = list.filter((_, entryIndex) => entryIndex !== index);
+    stashedDrafts.set(next);
+    persistStashedDrafts(next);
+    resetHistoryNavigation();
+    changeDraft(text);
+  };
+
+  const deleteStashedDraft = (index: number) => {
+    const list = stashedDrafts();
+    if (index < 0 || index >= list.length) return;
+    const next = list.filter((_, entryIndex) => entryIndex !== index);
+    stashedDrafts.set(next);
+    persistStashedDrafts(next);
+  };
+
+  const historyUpArmed = computed(() => {
+    if (!composerFocusWithin() || mentionMenuOpen()) return false;
+    const index = historyIndex();
+    if (index >= 0) return true;
+    return draft().trim() === "" && sentHistory().length > 0;
+  });
+  const historyDownArmed = computed(
+    () => composerFocusWithin() && !mentionMenuOpen() && historyIndex() >= 0,
+  );
+
+  effect(() => {
+    if (!historyUpArmed()) return;
+    const unbind = keymap.bind(
+      "up",
+      () => {
+        navigateHistory("up");
+      },
+      { when: "always" },
+    );
+    cleanup(unbind);
+  });
+
+  effect(() => {
+    if (!historyDownArmed()) return;
+    const unbind = keymap.bind(
+      "down",
+      () => {
+        navigateHistory("down");
+      },
+      { when: "always" },
+    );
+    cleanup(unbind);
+  });
 
   const applyMention = (suggestion: MentionSuggestion) => {
     const mention = activeMention();
@@ -696,6 +1007,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const clearComposer = (clearAttachments: boolean) => {
     draft.set("");
+    resetHistoryNavigation();
     if (clearAttachments) {
       attachments.set([]);
       attachPanelOpen.set(false);
@@ -804,6 +1116,7 @@ export function ChatComposer(props: ChatComposerProps) {
           queueIfRunning: false,
           ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
         });
+        recordSentHistory(text);
         clearComposer(true);
       } else if (kind === "steer") {
         const targetRunId =
@@ -821,6 +1134,7 @@ export function ChatComposer(props: ChatComposerProps) {
           createdBy: "user",
           creationSource: "client",
         });
+        recordSentHistory(text);
         clearComposer(false);
       } else {
         await dispatchChecked(props.registry, environmentId, {
@@ -833,12 +1147,29 @@ export function ChatComposer(props: ChatComposerProps) {
           queueIfRunning: true,
           ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
         });
+        recordSentHistory(text);
         clearComposer(true);
       }
     } catch (actionError) {
       error.set(describeError(actionError));
     } finally {
       busyAction.set(null);
+    }
+  };
+
+  const cancelQueuedRun = async (runId: string) => {
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    error.set(null);
+    try {
+      await dispatchChecked(props.registry, environmentId, {
+        type: "runCancelQueued",
+        threadId: thread.id,
+        runId,
+      });
+    } catch (cancelError) {
+      error.set(describeError(cancelError));
     }
   };
 
@@ -1066,7 +1397,77 @@ export function ChatComposer(props: ChatComposerProps) {
 
         <UiErrorBanner message={error()} />
 
-        <View class="rounded-2xl border border-border/80 bg-card px-3.5 pb-2.5 pt-3 shadow-sm">
+        <If when={queuedEntries().length > 0}>
+          <View
+            testID="composer-queued-strip"
+            class="gap-1 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
+          >
+            <View class="flex-row items-center gap-1.5">
+              <UiIcon name="listPlus" class="size-3 shrink-0 tint-muted-foreground" />
+              <Text class="text-xs font-medium text-muted-foreground">
+                {`Queued (${queuedEntries().length})`}
+              </Text>
+            </View>
+            <View class="gap-0.5">
+              <Each of={queuedEntries()} key={(entry) => entry.run.id}>
+                {(entry) => (
+                  <View class="flex-row items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-accent/40">
+                    <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                      {entry().preview}
+                    </Text>
+                    <UiIconButton
+                      icon="x"
+                      size="xs"
+                      accessibilityLabel="Cancel queued message"
+                      testID={`composer-cancel-queued-${entry().run.id}`}
+                      onPress={() => void cancelQueuedRun(entry().run.id)}
+                    />
+                  </View>
+                )}
+              </Each>
+            </View>
+          </View>
+        </If>
+
+        <If when={stashedDrafts().length > 0}>
+          <View
+            testID="composer-stashed-drafts"
+            class="flex-row flex-wrap items-center gap-1.5"
+          >
+            <Each of={stashedDrafts()} key={(text, index) => `${index}:${text}`}>
+              {(text, index) => (
+                <View class="max-w-56 flex-row items-center gap-1 rounded-full border border-border/70 bg-muted/40 pl-2 pr-0.5">
+                  <Button
+                    onPress={() => restoreStashedDraft(index())}
+                    accessibilityLabel={`Restore stashed draft: ${text()}`}
+                    testID={`composer-stashed-draft-${index()}`}
+                    class="min-w-0 flex-1 rounded-sm py-0.5 hover:opacity-80"
+                  >
+                    <Text class="truncate text-xs text-foreground">{text()}</Text>
+                  </Button>
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
+                    accessibilityLabel="Delete stashed draft"
+                    testID={`composer-delete-stashed-${index()}`}
+                    onPress={() => deleteStashedDraft(index())}
+                  />
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+
+        <View
+          class="rounded-2xl border border-border/80 bg-card px-3.5 pb-2.5 pt-3 shadow-sm"
+          onFocusIn={() => composerFocusWithin.set(true)}
+          onFocusOut={() => composerFocusWithin.set(false)}
+          onKeyDown={(event) => {
+            if (event.isComposing) return;
+            if (event.key === "ArrowUp") navigateHistory("up");
+            else if (event.key === "ArrowDown") navigateHistory("down");
+          }}
+        >
           <If when={(props.pendingQuote ?? null) !== null || attachments().length > 0}>
             <View class="mb-2 gap-1.5">
               <If when={props.pendingQuote ?? null}>
@@ -1139,8 +1540,13 @@ export function ChatComposer(props: ChatComposerProps) {
           <Input
             ref={composerInput}
             value={draft()}
-            onChange={({ value }) => changeDraft(value)}
+            onChange={({ value }) => handleDraftInput(value)}
             onSubmit={() => submitFromKeyboard()}
+            onKeyDown={(event) => {
+              if (event.isComposing) return;
+              if (event.key === "ArrowUp") navigateHistory("up");
+              else if (event.key === "ArrowDown") navigateHistory("down");
+            }}
             placeholder={
               running()
                 ? "Queue a follow-up, @ to mention files…"
@@ -1168,6 +1574,15 @@ export function ChatComposer(props: ChatComposerProps) {
               onPress={() => attachPanelOpen.update((open) => !open)}
               testID="composer-attach"
             />
+            <If when={draft().trim() !== ""}>
+              <UiIconButton
+                icon="bookmark"
+                size="sm"
+                accessibilityLabel="Stash draft"
+                onPress={stashDraft}
+                testID="composer-stash-draft"
+              />
+            </If>
             <ModelPicker
               registry={props.registry}
               selection={modelSelection()}
@@ -1239,21 +1654,21 @@ export function ChatComposer(props: ChatComposerProps) {
 
             <If when={running()}>
               <View class="flex-row items-center gap-1">
-                <UiButton
-                  size="xs"
-                  variant="ghost"
-                  label="Steer"
-                  disabled={busyAction() !== null || draft().trim() === ""}
-                  busy={busyAction() === "steer"}
-                  onPress={() => void runAction("steer")}
-                  testID="composer-steer"
-                />
-                <UiButton
-                  size="xs"
-                  variant="secondary"
-                  label="Queue"
+                <If when={supportsActiveSteering()}>
+                  <UiIconButton
+                    icon="cornerUpRight"
+                    size="sm"
+                    accessibilityLabel="Steer active turn"
+                    disabled={busyAction() !== null || draft().trim() === ""}
+                    onPress={() => void runAction("steer")}
+                    testID="composer-steer"
+                  />
+                </If>
+                <UiIconButton
+                  icon="listPlus"
+                  size="sm"
+                  accessibilityLabel="Queue message"
                   disabled={!canSend()}
-                  busy={busyAction() === "queue"}
                   onPress={() => void runAction("queue")}
                   testID="composer-queue"
                 />

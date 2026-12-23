@@ -42,6 +42,8 @@ const ENVIRONMENTS_KEY = "mmq.environments";
 const LAST_SELECTION_KEY = "mmq.lastSelection";
 const DRAFTS_KEY = "mmq.drafts";
 const THEME_KEY = "mmq.theme";
+const COLLAPSED_PROJECTS_KEY = "mmq.collapsedProjects";
+const NOTIFICATIONS_ENABLED_KEY = "mmq.notificationsEnabled";
 const RECENT_MODELS_KEY_PREFIX = "mmq.recentModels.";
 const PROJECT_MODELS_KEY_PREFIX = "mmq.projectModels.";
 const RUNTIME_MODE_KEY_PREFIX = "mmq.runtimeMode.";
@@ -144,6 +146,21 @@ function parseTheme(value: unknown): ThemePreference {
     return value as ThemePreference;
   }
   return DEFAULT_THEME;
+}
+
+function parseCollapsedProjects(value: unknown): Record<string, boolean> {
+  if (!isRecord(value)) return {};
+  const collapsed: Record<string, boolean> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "boolean") {
+      collapsed[key] = entry;
+    }
+  }
+  return collapsed;
+}
+
+function parseNotificationsEnabled(value: unknown): boolean {
+  return value === true;
 }
 
 function parseOptionSelection(value: unknown): ProviderOptionSelection | null {
@@ -408,6 +425,26 @@ export async function saveTheme(theme: ThemePreference): Promise<void> {
   });
 }
 
+export async function loadCollapsedProjects(): Promise<Record<string, boolean>> {
+  return parseCollapsedProjects(await readStorageJson(COLLAPSED_PROJECTS_KEY));
+}
+
+export async function saveCollapsedProjects(map: Record<string, boolean>): Promise<void> {
+  return enqueueMutation(async () => {
+    await Storage.setItem(COLLAPSED_PROJECTS_KEY, JSON.stringify(map));
+  });
+}
+
+export async function loadNotificationsEnabled(): Promise<boolean> {
+  return parseNotificationsEnabled(await readStorageJson(NOTIFICATIONS_ENABLED_KEY));
+}
+
+export async function saveNotificationsEnabled(enabled: boolean): Promise<void> {
+  return enqueueMutation(async () => {
+    await Storage.setItem(NOTIFICATIONS_ENABLED_KEY, JSON.stringify(enabled));
+  });
+}
+
 /** Prepends a model usage record to an MRU list, deduping and capping at 8 entries. */
 export function mergeRecentModelEntry(
   entries: readonly RecentModelEntry[],
@@ -492,4 +529,6 @@ export const STORAGE_KEYS = {
   lastSelection: LAST_SELECTION_KEY,
   drafts: DRAFTS_KEY,
   theme: THEME_KEY,
+  collapsedProjects: COLLAPSED_PROJECTS_KEY,
+  notificationsEnabled: NOTIFICATIONS_ENABLED_KEY,
 } as const;

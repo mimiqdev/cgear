@@ -1,5 +1,6 @@
-import type { Accessor } from "nsh";
+import type { Accessor, ContextMenuEvent } from "nsh";
 import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { Menu } from "nsh/desktop";
 import { Button, Tab, Tabs } from "nsh/base";
 
 import type {
@@ -11,6 +12,12 @@ import type {
   WorkspaceMode,
 } from "../contracts";
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
+import {
+  loadCollapsedProjects,
+  loadNotificationsEnabled,
+  saveCollapsedProjects,
+  saveNotificationsEnabled,
+} from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
@@ -83,6 +90,84 @@ function threadDotClass(status: ThreadStatus): Record<string, boolean> {
     "bg-red-500": status === "error",
     "bg-muted-foreground/40": status === "idle",
   };
+}
+
+interface BrowserClipboardLike {
+  writeText?: (text: string) => Promise<unknown> | unknown;
+}
+
+interface BrowserNavigatorLike {
+  clipboard?: BrowserClipboardLike;
+}
+
+interface BrowserNotificationLike {
+  onclick: (() => void) | null;
+  close?: () => void;
+}
+
+interface BrowserNotificationConstructor {
+  new (title: string, options?: { body?: string }): BrowserNotificationLike;
+  readonly permission?: string;
+  requestPermission?: () => Promise<unknown> | unknown;
+}
+
+function browserNotificationConstructor(): BrowserNotificationConstructor | null {
+  const candidate = (globalThis as { Notification?: unknown }).Notification;
+  if (typeof candidate !== "function") return null;
+  return candidate as BrowserNotificationConstructor;
+}
+
+function copyTextToClipboard(text: string): Promise<unknown> | null {
+  const nav = (globalThis as { navigator?: BrowserNavigatorLike }).navigator;
+  const clipboard = nav?.clipboard;
+  const writeText = clipboard?.writeText;
+  if (clipboard === undefined || typeof writeText !== "function") return null;
+  try {
+    return Promise.resolve(writeText.call(clipboard, text));
+  } catch {
+    return null;
+  }
+}
+
+function focusBrowserWindow(): void {
+  const host = globalThis as {
+    focus?: () => void;
+    window?: { focus?: () => void };
+  };
+  try {
+    if (typeof host.window?.focus === "function") {
+      host.window.focus();
+    } else {
+      host.focus?.();
+    }
+  } catch {
+    // Non-DOM hosts may not implement window focus.
+  }
+}
+
+function notifyBackgroundThread(
+  thread: ThreadShell,
+  outcome: "Completed" | "Failed",
+  onClick: () => void,
+): void {
+  const NotificationCtor = browserNotificationConstructor();
+  if (NotificationCtor === null || NotificationCtor.permission !== "granted") return;
+  try {
+    const notification = new NotificationCtor(thread.title, { body: outcome });
+    notification.onclick = () => {
+      try {
+        onClick();
+      } finally {
+        try {
+          notification.close?.();
+        } catch {
+          // Closing is best effort.
+        }
+      }
+    };
+  } catch {
+    // Notifications are unavailable outside browser hosts.
+  }
 }
 
 function isPinnedThread(thread: ThreadShell): boolean {
@@ -174,6 +259,9 @@ export function Sidebar(props: SidebarProps) {
   const threadFilter = signal<SidebarThreadFilter>("all");
   const addProjectEnvId = signal<EnvironmentId | null>(null);
   const sidebarError = signal<string | null>(null);
+  const collapsedProjects = signal<Record<string, boolean>>({});
+  const notificationsEnabled = signal(false);
+  const previousThreadStatuses = new Map<string, ThreadStatus>();
 
   const environments = computed(() => props.registry.environments());
   const entries = computed(() => props.registry.allEnvironmentEntries());
@@ -183,6 +271,104 @@ export function Sidebar(props: SidebarProps) {
   effect(() => {
     setColorScheme(props.registry.theme());
   });
+
+  effect(() => {
+    let active = true;
+    void loadCollapsedProjects()
+      .then((loaded) => {
+        if (active) collapsedProjects.set(loaded);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  });
+
+  effect(() => {
+    let active = true;
+    void loadNotificationsEnabled()
+      .then((enabled) => {
+        if (active) notificationsEnabled.set(enabled);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  });
+
+  effect(() => {
+    const currentEntries = entries();
+    const enabled = notificationsEnabled();
+    const activeEnvironmentId = props.registry.activeEnvironmentId();
+    const activeThreadId = props.registry.activeThreadId();
+    const nextStatuses = new Map<string, ThreadStatus>();
+    for (const entry of currentEntries) {
+      for (const thread of entry.store.threads()) {
+        const key = `${entry.environmentId}:${thread.id}`;
+        nextStatuses.set(key, thread.status);
+        const previous = previousThreadStatuses.get(key);
+        const isBackground =
+          entry.environmentId !== activeEnvironmentId || thread.id !== activeThreadId;
+        if (
+          enabled &&
+          isBackground &&
+          previous === "running" &&
+          (thread.status === "idle" || thread.status === "error")
+        ) {
+          const outcome = thread.status === "idle" ? "Completed" : "Failed";
+          notifyBackgroundThread(thread, outcome, () => {
+            focusBrowserWindow();
+            props.registry.selectEnvironmentProjectThread(
+              entry.environmentId,
+              thread.projectId,
+              thread.id,
+            );
+          });
+        }
+      }
+    }
+    previousThreadStatuses.clear();
+    for (const [key, status] of nextStatuses) {
+      previousThreadStatuses.set(key, status);
+    }
+  });
+
+  const toggleProjectCollapsed = (environmentId: EnvironmentId, projectId: ProjectId) => {
+    const key = `${environmentId}:${projectId}`;
+    const next = {
+      ...collapsedProjects(),
+      [key]: collapsedProjects()[key] !== true,
+    };
+    collapsedProjects.set(next);
+    void saveCollapsedProjects(next).catch((error) => {
+      sidebarError.set(describeError(error));
+    });
+  };
+
+  const toggleNotifications = () => {
+    const next = !notificationsEnabled();
+    notificationsEnabled.set(next);
+    if (next) {
+      const NotificationCtor = browserNotificationConstructor();
+      const requestPermission = NotificationCtor?.requestPermission;
+      if (NotificationCtor !== null && typeof requestPermission === "function") {
+        try {
+          const pending = requestPermission.call(NotificationCtor);
+          if (
+            pending !== undefined &&
+            typeof (pending as Promise<unknown>).catch === "function"
+          ) {
+            (pending as Promise<unknown>).catch(() => undefined);
+          }
+        } catch {
+          // Permission requests may be unavailable outside browser hosts.
+        }
+      }
+    }
+    void saveNotificationsEnabled(next).catch((error) => {
+      sidebarError.set(describeError(error));
+    });
+  };
 
   const createThread = async (
     environmentId: EnvironmentId,
@@ -247,6 +433,18 @@ export function Sidebar(props: SidebarProps) {
             accessibilityLabel="Pair server"
             onPress={props.onOpenPairing}
             testID="open-pairing"
+          />
+          <UiIconButton
+            icon="bell"
+            size="sm"
+            active={notificationsEnabled()}
+            accessibilityLabel={
+              notificationsEnabled()
+                ? "Disable desktop notifications"
+                : "Enable desktop notifications"
+            }
+            onPress={toggleNotifications}
+            testID="sidebar-toggle-notifications"
           />
           <UiIconButton
             icon="archive"
@@ -335,6 +533,8 @@ export function Sidebar(props: SidebarProps) {
               onCreateThread={(environmentId, projectId, mode) =>
                 void createThread(environmentId, projectId, mode)
               }
+              collapsedProjects={collapsedProjects}
+              onToggleProjectCollapsed={toggleProjectCollapsed}
             />
           )}
         </Each>
@@ -379,6 +579,8 @@ interface EnvironmentSectionProps {
     projectId: ProjectId,
     mode: WorkspaceMode,
   ) => void;
+  collapsedProjects: Accessor<Record<string, boolean>>;
+  onToggleProjectCollapsed: (environmentId: EnvironmentId, projectId: ProjectId) => void;
 }
 
 function EnvironmentSection(props: EnvironmentSectionProps) {
@@ -474,6 +676,10 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 onCreateThread={(projectId, mode) =>
                   props.onCreateThread(props.environmentId, projectId, mode)
                 }
+                collapsedProjects={props.collapsedProjects}
+                onToggleCollapsed={() =>
+                  props.onToggleProjectCollapsed(props.environmentId, project().id)
+                }
               />
             )}
           </Each>
@@ -490,6 +696,8 @@ interface ProjectSectionProps {
   showArchived: boolean;
   threadFilter: SidebarThreadFilter;
   onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
+  collapsedProjects: Accessor<Record<string, boolean>>;
+  onToggleCollapsed: () => void;
 }
 
 function ProjectSection(props: ProjectSectionProps) {
@@ -522,6 +730,10 @@ function ProjectSection(props: ProjectSectionProps) {
       props.registry.activeEnvironmentId() === props.environmentId &&
       props.registry.activeProjectId() === props.project().id,
   );
+  const collapsed = computed(
+    () =>
+      props.collapsedProjects()[`${props.environmentId}:${props.project().id}`] === true,
+  );
 
   const openProject = () => {
     const currentThread = props.registry.activeThreadId();
@@ -547,6 +759,17 @@ function ProjectSection(props: ProjectSectionProps) {
   return (
     <View class="gap-0.5">
       <View class="h-7 px-1.5 flex-row items-center gap-1.5">
+        <UiIconButton
+          icon={collapsed() ? "chevronRight" : "chevronDown"}
+          size="xs"
+          accessibilityLabel={
+            collapsed()
+              ? `Expand project ${props.project().title}`
+              : `Collapse project ${props.project().title}`
+          }
+          onPress={props.onToggleCollapsed}
+          testID={`project-collapse-${props.project().id}`}
+        />
         <Button
           onPress={openProject}
           accessibilityLabel={`Select project ${props.project().title}`}
@@ -580,11 +803,11 @@ function ProjectSection(props: ProjectSectionProps) {
         />
       </View>
 
-      <If when={rows().length === 0}>
+      <If when={!collapsed() && rows().length === 0}>
         <Text class="px-2 py-0.5 text-xs text-muted-foreground/60">{emptyText()}</Text>
       </If>
 
-      <If when={rows().length > 0}>
+      <If when={!collapsed() && rows().length > 0}>
         <View class="gap-0.5">
           <Each of={rows()} key={(row) => row.thread.id}>
             {(row) => (
@@ -610,6 +833,7 @@ interface ThreadRowProps {
 function ThreadRow(props: ThreadRowProps) {
   const busy = signal(false);
   const rowError = signal<string | null>(null);
+  const threadMenuOpen = signal(false);
   const thread = computed(() => props.row().thread);
   const depth = computed(() => props.row().depth);
   const active = computed(
@@ -621,6 +845,10 @@ function ThreadRow(props: ThreadRowProps) {
   const pinned = computed(() => isPinnedThread(thread()));
   const unread = computed(() =>
     props.registry.isThreadUnread(props.environmentId, thread().id),
+  );
+  const pullRequest = computed(
+    () =>
+      props.registry.getThreadPullRequest(props.environmentId, thread().id)?.pullRequest ?? null,
   );
 
   const openThread = () => {
@@ -687,6 +915,48 @@ function ThreadRow(props: ThreadRowProps) {
     }
   };
 
+  const copyThreadId = async () => {
+    try {
+      const pending = copyTextToClipboard(thread().id);
+      if (pending !== null) await pending;
+    } catch (error) {
+      rowError.set(describeError(error));
+    }
+  };
+
+  const runThreadMenuAction = (action: () => void | Promise<void>) => {
+    threadMenuOpen.set(false);
+    void action();
+  };
+
+  const openThreadMenu = (event?: ContextMenuEvent) => {
+    threadMenuOpen.set(true);
+    const items = [
+      {
+        label: pinned() ? "Unpin" : "Pin",
+        onSelect: () => runThreadMenuAction(togglePin),
+      },
+      {
+        label: "Fork",
+        onSelect: () => runThreadMenuAction(forkThread),
+      },
+      {
+        label: archived() ? "Restore" : "Archive",
+        onSelect: () => runThreadMenuAction(toggleArchive),
+      },
+      {
+        label: "Copy Thread ID",
+        onSelect: () => runThreadMenuAction(copyThreadId),
+      },
+    ];
+    try {
+      const pending = Menu.popup(items, event?.pagePosition);
+      void pending.finally(() => threadMenuOpen.set(false));
+    } catch {
+      // The inline action menu remains available if the native popup cannot open.
+    }
+  };
+
   return (
     <View class="gap-0.5">
       <View
@@ -697,6 +967,7 @@ function ThreadRow(props: ThreadRowProps) {
           "bg-background text-foreground shadow-sm": active(),
           "hover:bg-accent/60": !active(),
         }}
+        onContextMenu={openThreadMenu}
       >
         <Button
           onPress={openThread}
@@ -731,6 +1002,28 @@ function ThreadRow(props: ThreadRowProps) {
           >
             {thread().title}
           </Text>
+          <If when={pullRequest()}>
+            {(pr) => (
+              <View
+                testID={`thread-pr-${thread().id}`}
+                class="shrink-0 flex-row items-center gap-1 rounded-sm bg-muted/70 px-1 py-0.5"
+              >
+                <View
+                  class="size-1.5 shrink-0 rounded-full"
+                  classList={{
+                    "bg-emerald-500": pr().ciStatus === "passing",
+                    "bg-red-500": pr().ciStatus === "failing",
+                    "bg-amber-500": pr().ciStatus === "pending",
+                    "bg-muted-foreground/40":
+                      pr().ciStatus === "neutral" || pr().ciStatus === "none",
+                  }}
+                />
+                <Text class="text-[10px] font-mono text-muted-foreground">
+                  {`#${pr().number}`}
+                </Text>
+              </View>
+            )}
+          </If>
         </Button>
 
         <If when={!active()}>
@@ -777,6 +1070,49 @@ function ThreadRow(props: ThreadRowProps) {
           </View>
         </If>
       </View>
+      <If when={threadMenuOpen()}>
+        <View
+          testID={`thread-menu-${thread().id}`}
+          class="mx-2 mb-1 rounded-md border border-border/60 bg-background p-1 gap-0.5 shadow-sm"
+        >
+          <Button
+            accessibilityLabel={pinned() ? "Unpin thread" : "Pin thread"}
+            testID={`thread-menu-pin-${thread().id}`}
+            onPress={() => runThreadMenuAction(togglePin)}
+            class="h-6 w-full flex-row items-center gap-1.5 rounded-sm px-1.5 transition hover:bg-accent/60 active:opacity-80"
+          >
+            <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="text-xs">{pinned() ? "Unpin" : "Pin"}</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Fork thread"
+            testID={`thread-menu-fork-${thread().id}`}
+            onPress={() => runThreadMenuAction(forkThread)}
+            class="h-6 w-full flex-row items-center gap-1.5 rounded-sm px-1.5 transition hover:bg-accent/60 active:opacity-80"
+          >
+            <UiIcon name="gitFork" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="text-xs">Fork</Text>
+          </Button>
+          <Button
+            accessibilityLabel={archived() ? "Restore thread" : "Archive thread"}
+            testID={`thread-menu-archive-${thread().id}`}
+            onPress={() => runThreadMenuAction(toggleArchive)}
+            class="h-6 w-full flex-row items-center gap-1.5 rounded-sm px-1.5 transition hover:bg-accent/60 active:opacity-80"
+          >
+            <UiIcon name="archive" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="text-xs">{archived() ? "Restore" : "Archive"}</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Copy Thread ID"
+            testID={`thread-menu-copy-${thread().id}`}
+            onPress={() => runThreadMenuAction(copyThreadId)}
+            class="h-6 w-full flex-row items-center gap-1.5 rounded-sm px-1.5 transition hover:bg-accent/60 active:opacity-80"
+          >
+            <UiIcon name="copy" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="text-xs">Copy Thread ID</Text>
+          </Button>
+        </View>
+      </If>
       <UiErrorBanner message={rowError()} />
     </View>
   );
