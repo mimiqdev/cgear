@@ -1,3 +1,4 @@
+import { onEnvironmentForgotten } from "../runtime/storage";
 import type { ReviewAnnotation } from "./reviewDiff";
 
 /**
@@ -186,8 +187,20 @@ export function removeReviewSessionDraft(key: ReviewSessionDraftKey): void {
   draftsByScope.delete(draftStoreKey(key));
 }
 
+export function forgetReviewEnvironment(environmentId: string): void {
+  for (const [key, entries] of annotationsByThread) {
+    if (entries[0]?.context.environmentId === environmentId) annotationsByThread.delete(key);
+  }
+  for (const [key, draft] of draftsByScope) {
+    if (draft.environmentId === environmentId) draftsByScope.delete(key);
+  }
+}
+
 /** Test-only reset of the in-session store. */
 export function resetReviewSessionStore(): void {
   annotationsByThread.clear();
   draftsByScope.clear();
 }
+
+// The session maps outlive the inspector and its tabs.
+onEnvironmentForgotten(forgetReviewEnvironment);

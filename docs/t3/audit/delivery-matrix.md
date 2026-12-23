@@ -90,7 +90,7 @@
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | 待建 | A63 | 多仓绑定、任务目录和清理 |
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
-| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [双视图范围已测](a65-ui-batch2.md) | A66 | 提交与基点对比、范围批注及重定位，持久化待补 |
+| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复已测](a65-recovery.md) | A66 | 提交与基点对比、范围批注及重定位，跨重载持久化待补 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 分支校验和分步恢复，流式进度待补 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离与活动分页部分已测](a68-branch.md) | A61 | PR 活动、评审、CI 更新与重试 |
@@ -101,7 +101,7 @@
 | [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [多选部分已测](a75-tabs.md) | A09 | 多选、成组移动、跨线程快捷键重开，真实拖放待验 |
 | [A72 终端交互](review-workspace.md#L26) | 工作区 | [双 PTY 已测](a72-panes.md) | A75 | 真实终端控制序列、输入与尺寸 |
 | [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出、控制序列截断与只读观察、跨客户端清屏和按需重启已测，跨服务重启历史待补 |
-| [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [拆分部分已测](a72-panes.md) | A73 | 拆分窗格与焦点恢复 |
+| [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [多窗格与焦点部分已测](a74-keyboard.md) | A73 | 拆分窗格与焦点恢复 |
 | [A29 终端上下文](review-ui.md#L41) | 对话 | [快照范围已测](a29-terminal.md) | A72、A27 | 草稿隔离已测，原生选区与结构化引用待补 |
 | [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行已测](b03-scripts.md) | A72、A10 | 脚本地址可手动预览，编辑、自动执行与停止待补 |
 | [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连部分已测](b50-direct.md) | A75、A17 | 断线卸载已测，进程归属和隧道待补 |

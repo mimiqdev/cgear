@@ -166,9 +166,19 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await list.getByText(/Review sample 5996$/).first().click();
         const target = client.getByTestId("vcs-review-composer-target");
         await target.waitFor();
-        const start = Number((await target.innerText()).split(":").pop());
+        let start = Number((await target.innerText()).split(":").pop());
         await list.getByText(/Review sample 5998$/).first().click({ modifiers: ["Shift"] });
         await target.filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
+        const draft = client.getByTestId("vcs-review-comment-input").locator("input, textarea");
+        await draft.fill("Keep range " + mode);
+        const beforeMove = fs.readFileSync(readme, "utf8");
+        fs.writeFileSync(readme, beforeMove.replace("Review sample 5000", "One more line\nReview sample 5000"));
+        await client.getByTestId("vcs-refresh").click();
+        start++;
+        await target.filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
+        record("review-draft-" + mode, await draft.inputValue() === "Keep range " + mode,
+          "the unsent comment follows the same three lines after insertion");
+        await draft.fill("");
         await client.getByTestId("vcs-review-comment-quote").click();
         const notes = client.getByTestId("vcs-review-annotations");
         await notes.filter({hasText: "+" + start + " to +" + (start + 2)}).waitFor();
@@ -316,12 +326,13 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await surfaces.nth(1).waitFor();
         const ids = await surfaces.evaluateAll(nodes => nodes.map(n => n.dataset.testid.slice("terminal-surface-".length)));
         for (const [index, id] of ids.entries()) {
-          await client.getByTestId("terminal-surface-" + id).click();
+          // Start on the newly split pane. Only use the toolbar to transfer focus.
+          await client.getByTestId(index === 0 ? "terminal-previous" : "terminal-next").click();
           await client.keyboard.type("printf '%s%s\\n' A29_ pane" + index + "; exit " + (index + 3));
           await client.keyboard.press("Enter");
           await client.getByTestId("terminal-exited-" + id).getByText("Process exited (code " + (index + 3) + ").", { exact: true }).waitFor();
         }
-        record("terminal-panes", ids.length === 2 && ids[0] !== ids[1], "two real PTYs accept keyboard input and show separate exit codes");
+        record("terminal-panes", ids.length === 2 && ids[0] !== ids[1], "Prev and Next transfer keyboard input to separate real PTYs with distinct exit codes");
         const draft = client.getByTestId("composer-input").locator("textarea");
         await draft.fill("keep my draft");
         await client.getByTestId("terminal-context-open").click();

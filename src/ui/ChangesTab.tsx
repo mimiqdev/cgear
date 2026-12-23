@@ -1,6 +1,6 @@
 import type { Accessor, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
-import type { ViewRef } from "nsh";
+import type { ListRef, ViewRef } from "nsh";
 import { Button, Dialog, Input, Select, Switch } from "nsh/base";
 
 import type {
@@ -1284,6 +1284,28 @@ export function ChangesTab(props: ChangesTabProps) {
       `${activeReviewContext()?.key ?? ""}\u0000${checkpointRepositoryKey() ?? ""}\u0000${selectedKey() ?? ""}`,
   );
 
+  // A refreshed virtual list may only mount the first few rows. Reveal the
+  // resolved endpoint so its editor can mount even thousands of lines down.
+  let reviewList: ListRef | null = null;
+  const revealDraft = () => {
+    const key = commentTarget()?.line.annotationKey;
+    if (!key) return;
+    const context = reviewListKey();
+    queueMicrotask(() => {
+      if (!mounted || !reviewList || context !== reviewListKey() ||
+          commentTarget()?.line.annotationKey !== key) return;
+      const index = splitView()
+        ? splitRows().findIndex((row) => row.kind === "pair" &&
+            (row.left?.annotationKey === key || row.right?.annotationKey === key))
+        : reviewDiffLines().findIndex((line) => line.annotationKey === key);
+      if (index >= 0) reviewList.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+    });
+  };
+  const attachReviewList = (list: ListRef | null) => {
+    reviewList = list;
+    if (list) untracked(revealDraft);
+  };
+
   const abortActiveDiffRequest = () => {
     if (activeDiffController !== null) {
       activeDiffController.abort();
@@ -2358,6 +2380,7 @@ export function ChangesTab(props: ChangesTabProps) {
           lines: resolved.resolvedLines.map(copyLine),
         });
         commentDraft.set(stored.text);
+        revealDraft();
         detachedDraft.set(null);
       } else {
         detachedDraft.set(stored);
@@ -3799,6 +3822,7 @@ export function ChangesTab(props: ChangesTabProps) {
                     <View class="flex-1 min-h-0">
                       <If when={!splitView()}>
                         <List
+                          ref={attachReviewList}
                           class="flex-1 min-h-0"
                           contentClass="py-1"
                           testID="vcs-diff-unified-rows"
@@ -3902,6 +3926,7 @@ export function ChangesTab(props: ChangesTabProps) {
                       </If>
                       <If when={splitView()}>
                         <List
+                          ref={attachReviewList}
                           class="flex-1 min-h-0"
                           contentClass="py-1"
                           testID="vcs-diff-split-rows"

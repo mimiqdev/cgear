@@ -7,6 +7,7 @@ import {
   type ReviewAnnotationContext,
 } from "./reviewDiff";
 import {
+  forgetReviewEnvironment,
   listReviewSessionAnnotations,
   loadReviewSessionDraft,
   removeReviewSessionAnnotations,
@@ -304,4 +305,18 @@ describe("reviewSession store", () => {
     expect(keys.size).toBe(variants.length);
     expect(reviewDiffSourceKey(base)).toBe(original);
   });
+});
+
+test("forgetting a paired environment clears its review state even with the inspector closed", () => {
+  resetReviewSessionStore();
+  for (const environmentId of ["env-a", "env-b"]) {
+    saveReviewSessionAnnotation(annotation("same", "note", context({ environmentId })));
+    saveReviewSessionDraft(draft("editing", { environmentId }));
+  }
+  forgetReviewEnvironment("env-a");
+  expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
+  expect(loadReviewSessionDraft(draft("editing"))).toBe(null);
+  expect(listReviewSessionAnnotations("env-b", "t-1")).toHaveLength(1);
+  expect(loadReviewSessionDraft(draft("editing", { environmentId: "env-b" }))?.text).toBe("editing");
+  resetReviewSessionStore();
 });
