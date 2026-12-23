@@ -1427,30 +1427,22 @@ impl Orchestrator {
                 .environment_id;
         let effective_ceiling =
             narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
-        let (effective_origin, source_env, caller_fencing) = resolve_handoff_origin(
+        let (_, source_env, caller_fencing) = resolve_handoff_origin(
             payload,
             &local_env,
             effective_ceiling,
             caller_link_origin,
         );
 
-        if let Some(existing_handoff) = PeerStore::get_handoff(conn, &payload.handoff_id)?
-            && existing_handoff.status == ThreadHandoffStatus::Adopted
-        {
-            if let Some(existing_thread) =
-                ProjectionStore::get_thread_shell(conn, &existing_handoff.thread_id)?
-                && let Some(err) = check_link_origin_for_thread(caller_fencing.as_ref(), &existing_thread)
-            {
-                anyhow::bail!("{err}");
-            }
-            return Ok(Some(existing_handoff));
+        if let Some((receipt, _)) = received_handoff(
+            conn, payload, &local_env, &source_env, caller_fencing.as_ref(),
+        )? {
+            return Ok(Some(receipt));
         }
-
-        check_handoff_target_env(payload, &local_env)?;
         if let Some(existing) = ProjectionStore::get_thread_shell(conn, &payload.thread.id)? {
             check_handoff_existing_thread(&existing, caller_fencing.as_ref(), &source_env)?;
+            check_receive_project(payload, &existing)?;
         }
-        let _ = effective_origin;
         Ok(None)
     }
 
@@ -1482,22 +1474,12 @@ impl Orchestrator {
             );
             let incoming_fencing = effective_origin.as_ref().filter(|o| o.fenced);
 
-            if let Some(existing_handoff) = PeerStore::get_handoff(tx, &payload.handoff_id)?
-                && existing_handoff.status == ThreadHandoffStatus::Adopted
-            {
-                let existing_thread =
-                    ProjectionStore::get_thread_shell(tx, &existing_handoff.thread_id)?;
-                if let Some(ref thread) = existing_thread
-                    && let Some(err) =
-                        check_link_origin_for_thread(caller_fencing.as_ref(), thread)
-                {
-                    anyhow::bail!("{err}");
-                }
-                result_thread = existing_thread;
+            if let Some((_, thread)) = received_handoff(
+                tx, &payload, &local_env, &source_env, caller_fencing.as_ref(),
+            )? {
+                result_thread = Some(thread);
                 return Ok(InternalWrite::default());
             }
-
-            check_handoff_target_env(&payload, &local_env)?;
 
             let portable_items = bound_portable_items(&payload.transcript_items, MAX_PORTABLE_BYTES);
             let mode = payload
@@ -1515,6 +1497,7 @@ impl Orchestrator {
             let mut events = Vec::new();
             if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &payload.thread.id)? {
                 check_handoff_existing_thread(&existing, caller_fencing.as_ref(), &source_env)?;
+                check_receive_project(&payload, &existing)?;
 
                 let handoff_record = ThreadHandoffRecord {
                     id: payload.handoff_id.clone(),
@@ -8664,6 +8647,56 @@ fn resolve_handoff_origin(
     };
     let caller_fencing = caller_is_fenced.then(|| effective_origin.clone()).flatten();
     (effective_origin, source_env, caller_fencing)
+}
+
+#[derive(Debug)]
+pub struct HandoffImportConflict(&'static str);
+
+impl std::fmt::Display for HandoffImportConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for HandoffImportConflict {}
+
+fn check_receive_project(payload: &HandoffTransferPayload, existing: &ThreadShell) -> Result<()> {
+    if payload.target_project_id.as_ref().is_some_and(|id| id != &existing.project_id) {
+        return Err(HandoffImportConflict("Handoff belongs to another project.").into());
+    }
+    Ok(())
+}
+
+// Both HTTP preflight and transactional adoption must agree on which receipt
+// can be replayed. A handback without a project keeps its original binding.
+fn received_handoff(
+    conn: &Connection,
+    payload: &HandoffTransferPayload,
+    local_env: &EnvironmentId,
+    source_env: &EnvironmentId,
+    caller_fencing: Option<&LinkOrigin>,
+) -> Result<Option<(ThreadHandoffRecord, ThreadShell)>> {
+    check_handoff_target_env(payload, local_env)?;
+    let Some(receipt) = PeerStore::get_handoff(conn, &payload.handoff_id)? else {
+        return Ok(None);
+    };
+    if receipt.status != ThreadHandoffStatus::Adopted {
+        return Err(HandoffImportConflict("Handoff ID already belongs to another transfer.").into());
+    }
+    let thread = ProjectionStore::get_thread_shell(conn, &receipt.thread_id)?
+        .ok_or(HandoffImportConflict("The imported thread no longer exists."))?;
+    if let Some(err) = check_link_origin_for_thread(caller_fencing, &thread) {
+        anyhow::bail!("{err}");
+    }
+    if receipt.thread_id != payload.thread.id
+        || &receipt.source_environment_id != source_env
+        || &receipt.target_environment_id != local_env
+        || receipt.target_project_id.as_ref() != Some(&thread.project_id)
+    {
+        return Err(HandoffImportConflict("Handoff retry does not match the original transfer.").into());
+    }
+    check_receive_project(payload, &thread)?;
+    Ok(Some((receipt, thread)))
 }
 
 fn check_handoff_target_env(payload: &HandoffTransferPayload, local_env: &EnvironmentId) -> Result<()> {

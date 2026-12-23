@@ -1790,3 +1790,53 @@ async fn peer_handshake_retry_distinguishes_denial_from_outage() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_workspace_import_reuses_checkout_and_rejects_changed_target() -> Result<()> {
+    let tmp = TempDir::new("handoff-replay");
+    let client = PeerHttpClient::default();
+    let source = spawn_test_server(&tmp.path().join("source"), "source").await?;
+    let target = spawn_test_server(&tmp.path().join("target"), "target").await?;
+    let repo = tmp.path().join("repo");
+    let destination = tmp.path().join("dest");
+    init_git_repo(&repo);
+    clone_repo_from(&repo, &destination);
+    let from = create_project(&client, &source, &repo, "source").await?;
+    let to = create_project(&client, &target, &destination, "target").await?;
+    let (tid, checkout) = create_worktree_thread(&client, &source, &from, "task").await?;
+    let id = ThreadId::new(tid);
+    let thread = source.state.orchestrator.get_thread_shell(&id)?.unwrap();
+    std::fs::write(Path::new(&checkout).join("README.md"), "transported\n")?;
+    let payload = HandoffTransferPayload {
+        handoff_id: cgear_contracts::HandoffId::generate(),
+        thread,
+        transcript_items: vec![],
+        portable_context: String::new(),
+        workspace_bundle: Some(cgear_workspace::vcs::export_handoff_bundle(&checkout)?),
+        target_project_id: Some(ProjectId::new(to)),
+    };
+    let post = |body: &HandoffTransferPayload| {
+        client.post(&format!("{}/api/peer/handoff/receive", target.base_url))
+            .bearer_auth(&target.admin_token).json(body).send()
+    };
+    let (a, b) = tokio::join!(post(&payload), post(&payload));
+    let first: Value = a?.error_for_status()?.json()?;
+    let second: Value = b?.error_for_status()?.json()?;
+    assert_eq!(first, second);
+    assert_eq!(first["status"], "adopted");
+    let landed = target.state.orchestrator.get_thread_shell(&id)?.unwrap();
+    let readme = Path::new(&landed.workspace.unwrap().root_path).join("README.md");
+    assert_eq!(std::fs::read_to_string(&readme)?, "transported\n");
+    std::fs::write(&readme, "edited after adoption\n")?;
+    let mut wrong_project = payload.clone();
+    wrong_project.target_project_id = Some(ProjectId::generate());
+    assert_eq!(post(&wrong_project).await?.status(), 409);
+    let mut wrong_thread = payload.clone();
+    wrong_thread.thread.id = ThreadId::generate();
+    assert_eq!(post(&wrong_thread).await?.status(), 409);
+    assert_eq!(post(&payload).await?.status(), 200);
+    assert_eq!(std::fs::read_to_string(readme)?, "edited after adoption\n");
+    assert_eq!(run_git(&destination, &["worktree", "list"]).lines().count(), 2);
+    assert_eq!(std::fs::read_to_string(destination.join("README.md"))?, "hello world\n");
+    Ok(())
+}

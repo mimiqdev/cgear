@@ -359,6 +359,9 @@ pub(crate) fn parse_optional_mode_limit(headers: &HeaderMap) -> Result<Option<Ru
 }
 
 fn map_handoff_receive_error(err: anyhow::Error) -> ApiError {
+    if err.is::<cgear_core::orchestrator::HandoffImportConflict>() {
+        return ApiError::new(StatusCode::CONFLICT, "handoff_import_conflict", err.to_string(), false);
+    }
     let msg = err.to_string();
     if msg.contains("fenced") || msg.contains("limited link") {
         ApiError::new(StatusCode::FORBIDDEN, "handoff_origin_fenced", msg, false)
@@ -396,6 +399,34 @@ pub(crate) async fn post_peer_handoff_receive(
         fenced: effective_ceiling != RuntimeMode::FullAccess,
     };
 
+    // Serialize both the receipt and the checkout, including when the sender
+    // loses its HTTP connection while Git is preparing the workspace.
+    tokio::spawn(receive_transfer(state, transfer, effective_ceiling, derived_origin))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+}
+
+async fn receive_transfer(
+    state: AppState,
+    transfer: HandoffTransferPayload,
+    effective_ceiling: RuntimeMode,
+    derived_origin: LinkOrigin,
+) -> ApiResult<ThreadHandoffRecord> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let slot = |id: &str| {
+        let mut hasher = DefaultHasher::new();
+        id.hash(&mut hasher);
+        hasher.finish() as usize % state.receive_locks.len()
+    };
+    let a = slot(transfer.thread.id.as_str());
+    let b = slot(transfer.handoff_id.as_str());
+    let _first = state.receive_locks[a.min(b)].lock().await;
+    let _second = if a != b {
+        Some(state.receive_locks[a.max(b)].lock().await)
+    } else {
+        None
+    };
+
     // Validate target environment, idempotency, and fencing rules BEFORE applying any git bundle.
     if let Some(record) = state
         .orchestrator
@@ -405,7 +436,7 @@ pub(crate) async fn post_peer_handoff_receive(
         return Ok(Json(record));
     }
 
-    let existing_workspace = {
+    let existing_thread = {
         let db = state
             .orchestrator
             .db()
@@ -413,7 +444,6 @@ pub(crate) async fn post_peer_handoff_receive(
             .expect("database mutex poisoned");
         ProjectionStore::get_thread_shell(db.connection(), &transfer.thread.id)
             .map_err(|err| ApiError::internal(err.to_string()))?
-            .and_then(|thread| thread.workspace)
     };
 
     // Always apply an incoming workspace bundle when present (including on handback
@@ -423,6 +453,7 @@ pub(crate) async fn post_peer_handoff_receive(
         let target_project_id = transfer
             .target_project_id
             .clone()
+            .or_else(|| existing_thread.as_ref().map(|thread| thread.project_id.clone()))
             .unwrap_or_else(|| transfer.thread.project_id.clone());
         let target_project = state
             .orchestrator
@@ -449,7 +480,7 @@ pub(crate) async fn post_peer_handoff_receive(
         })?;
         Some(binding)
     } else {
-        existing_workspace
+        existing_thread.and_then(|thread| thread.workspace)
     };
 
     let adopted_thread = state
