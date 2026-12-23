@@ -172,7 +172,12 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       const gitRead = (...args) => execFileSync("git", args, { cwd: projectDir, encoding: "utf8" }).trim();
       const baseSha = gitRead("rev-parse", "main");
       fs.appendFileSync(path.join(projectDir, "README.md"), "Feature-only edit\n");
-      git("add", "README.md");
+      fs.writeFileSync(path.join(projectDir, "later.txt"), "staged later\n");
+      git("add", "later.txt");
+      fs.appendFileSync(path.join(projectDir, "later.txt"), "unstaged later\n");
+      await client.getByTestId("vcs-commit-files-toggle").click();
+      await client.getByTestId("vcs-commit-file-later.txt").waitFor();
+      await client.getByTestId("vcs-commit-file-README.md").click();
       await client.getByTestId("vcs-commit-feature").waitFor();
       await message.fill("Verify isolation");
       await client.getByTestId("vcs-commit-submit").click();
@@ -189,12 +194,25 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         gitRead("rev-parse", "main") === baseSha && gitRead("rev-parse", "HEAD") === featureResult.commit &&
         gitRead("rev-parse", "HEAD^") === baseSha,
         "feature checkout protects main and leaves the failed push retryable on the created branch");
+      record("stacked-selected-files", gitRead("diff", "--name-only", "HEAD^", "HEAD") === "README.md" &&
+        gitRead("show", "HEAD:README.md").endsWith("Feature-only edit") &&
+        gitRead("show", ":later.txt") === "staged later" &&
+        fs.readFileSync(path.join(projectDir, "later.txt"), "utf8") === "staged later\nunstaged later\n",
+        "selected unstaged file committed, unrelated staged and working versions preserved");
+      git("restore", "--staged", "--", "later.txt");
+      fs.unlinkSync(path.join(projectDir, "later.txt"));
+      const beforeMain = vcsFrames.length;
       git("switch", "main");
       git("branch", "-D", "feature/verify-isolation");
       await footerBranch.filter({hasText: "main"}).waitFor();
       await branch.getByText("main", {exact: true}).waitFor();
       const row = client.getByTestId("vcs-file-unstaged-README.md");
-      for (let i = 0; i < 100 && !vcsFrames.some(f => f.threadId === threadId && f.snapshot); i++) await client.waitForTimeout(30);
+      // A manual read or an earlier subscription can already show main.
+      // Measure only after the post-commit stream reports that checkout.
+      const mainSnapshot = () => vcsFrames.slice(beforeMain).some(f =>
+        f.threadId === threadId && f.snapshot?.status.branch === "main");
+      for (let i = 0; i < 100 && !mainSnapshot(); i++) await client.waitForTimeout(30);
+      if (!mainSnapshot()) throw new Error("Missing post-commit main status subscription");
       const readsAtStart = polls;
       const editAt = Date.now();
       fs.appendFileSync(path.join(projectDir, "README.md"), "External edit\n");
@@ -208,7 +226,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       const commitMs = Date.now() - commitAt;
       record("changes-auto", editMs <= 2000 && commitMs <= 2000 && polls === readsAtStart &&
         vcsFrames.some(f => f.threadId === threadId && f.snapshot?.status.branch === "external-change"),
-        "external edit " + editMs + "ms, branch and commit " + commitMs + "ms");
+        "external edit " + editMs + "ms, branch and commit " + commitMs + "ms, HTTP reads " + (polls - readsAtStart));
       const tracking = client.getByTestId("vcs-tracking");
       record("changes-local-base", (await tracking.textContent()).includes("+1 vs base"),
         "unpublished branch compares against main without suggesting upstream sync");
