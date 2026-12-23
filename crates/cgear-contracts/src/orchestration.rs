@@ -531,8 +531,18 @@ pub struct ThreadItemsPage {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ThreadImportSource {
+    pub environment_id: crate::ids::EnvironmentId,
+    pub thread_id: ThreadId,
+    pub continuation_run_id: Option<RunId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadDetail {
     pub thread: ThreadShell,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<ThreadImportSource>,
     pub runs: Vec<RunRecord>,
     pub items: Vec<TurnItem>,
     pub pending_requests: Vec<RuntimeRequest>,

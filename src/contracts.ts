@@ -1041,8 +1041,15 @@ export interface ThreadItemsPage {
   userTurnCount?: number;
 }
 
+export interface ThreadImportSource {
+  environmentId: EnvironmentId;
+  threadId: ThreadId;
+  continuationRunId: RunId | null;
+}
+
 export interface ThreadDetail {
   thread: ThreadShell;
+  importSource?: ThreadImportSource;
   runs: RunRecord[];
   items: TurnItem[];
   pendingRequests: RuntimeRequest[];

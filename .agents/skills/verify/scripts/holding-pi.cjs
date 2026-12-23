@@ -33,6 +33,41 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     fs.appendFileSync(process.env.VERIFY_PROMPTS, message.includes("ordinary restart probe") ? "ordinary\n" : "goal\n");
     console.log(JSON.stringify({ type: "agent_start" }));
     console.log(JSON.stringify({ type: "turn_start" }));
+    if (message.startsWith("B41 source ")) {
+      const { environmentId, projectId, threadId } = JSON.parse(message.slice("B41 source ".length));
+      const endpoint = new URL(process.env.CGEAR_MCP_URL);
+      if (endpoint.hostname !== "127.0.0.1") throw new Error("Expected isolated MCP");
+      const now = new Date().toISOString();
+      fetch(endpoint, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + process.env.CGEAR_MCP_BEARER_TOKEN,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 41, method: "tools/call", params: {
+          name: "cgear_thread_import",
+          arguments: {
+            projectId, source: { environmentId, threadId, handoffId: "browser-import" },
+            title: "Imported review", modelSelection: { instanceId: "pi", model: "default" },
+            messages: [
+              { role: "user", text: "B41 question", createdAt: now },
+              { role: "assistant", text: "B41 answer", createdAt: now },
+            ],
+            continuationPrompt: "B41 continuation",
+          },
+        }}),
+      }).then(response => response.json()).then(({ result }) => {
+        if (!result?.structuredContent?.created) throw new Error("Import failed");
+        console.log(JSON.stringify({ type: "agent_end" }));
+      });
+    }
+    if (message.endsWith("B41 continuation")) {
+      const correct = message.split("B41 question").length === 2 && message.split("B41 answer").length === 2;
+      console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: {
+        type: "text_delta", contentIndex: 0, delta: correct ? "History delivered once" : "Unexpected history",
+      }}));
+      console.log(JSON.stringify({ type: "agent_end" }));
+    }
     if (message.includes("Report delegated result") || message.includes("A24 result probe")) {
       console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: {
         type: "text_delta", contentIndex: 0, delta: message.includes("A24 result probe")

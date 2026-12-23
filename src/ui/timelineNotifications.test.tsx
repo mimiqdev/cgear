@@ -214,3 +214,23 @@ test("search and requested-item jumps expand notifications, child opening keeps 
     app.dispose();
   }
 });
+
+test("import continuation links to its source without folding other input on the same run", async () => {
+  const app = await open("./timelineNotifications.fixture.tsx", {
+    platform: "linux", width: 1120, height: 760, network: makeNetwork(),
+  });
+  try {
+    await app.press("id:tn-init");
+    await app.waitUntil(() => app.texts().includes("status:ready"));
+    await app.press("id:tn-go-single");
+    await app.waitFor("id:timeline-import-divider");
+    expect(app.texts().join("\n")).toContain("Thread imported from");
+    expect(app.texts().join("\n")).not.toContain("Internal continuation");
+    await app.waitFor("id:timeline-user-message-same-run");
+    await app.press("id:timeline-import-open");
+    await app.waitUntil(() => app.texts().includes("active:t-parent"));
+    expect(app.shows("id:timeline-import-divider")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

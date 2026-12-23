@@ -1198,6 +1198,9 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     let detail = &read["structuredContent"];
     assert_eq!(detail["runs"], json!([]), "{read}");
     assert_eq!(detail["thread"]["itemCount"], 2);
+    assert_eq!(detail["importSource"], json!({
+        "environmentId":"remote", "threadId":"source", "continuationRunId":null
+    }));
     assert_eq!(detail["items"][0]["text"], "old");
     assert_eq!(detail["items"][1]["text"], "answer");
     assert!(detail["items"].as_array().unwrap().iter().all(|v| v["runId"].is_null()));
@@ -1215,6 +1218,23 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     changed["projectId"] = json!("other");
     let rejected = mcp_call_tool(addr,&mcp_token,303,"cgear_thread_import",changed).await;
     assert_eq!(rejected["isError"],true,"{rejected}");
+    let mut later = import.clone();
+    later["continuationPrompt"] = json!("later");
+    let (late_a, late_b) = tokio::join!(
+        mcp_call_tool(addr, &mcp_token, 309, "cgear_thread_import", later.clone()),
+        mcp_call_tool(addr, &mcp_token, 310, "cgear_thread_import", later)
+    );
+    let late_run = &late_a["structuredContent"]["runId"];
+    assert!(late_run.is_string(), "{late_a}");
+    assert_eq!(late_a["structuredContent"]["created"], false);
+    assert_eq!(late_run, &late_b["structuredContent"]["runId"]);
+    let late = mcp_call_tool(
+        addr, &mcp_token, 311, "cgear_thread_read", json!({"threadId":imported}),
+    ).await;
+    assert_eq!(late["structuredContent"]["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(late["structuredContent"]["importSource"]["continuationRunId"], *late_run);
+    assert_eq!(late["structuredContent"]["items"][2]["text"], "later");
+
     let mut continued = import.clone();
     continued["source"]["handoffId"] = json!("transfer2");
     continued["runtimeMode"] = json!("full-access");
@@ -1233,6 +1253,8 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     assert_eq!(continued_thread["runs"].as_array().unwrap().len(), 1);
     assert_ne!(continued_thread["thread"]["runtimeMode"], "full-access");
     assert_eq!(continued_thread["items"][2]["text"], "continue");
+    assert_eq!(continued_thread["importSource"]["continuationRunId"], first["structuredContent"]["runId"]);
+    assert_eq!(continued_thread["items"][2]["id"], format!("{}:continue", first["structuredContent"]["threadId"].as_str().unwrap()));
 
     // cgear_thread_send + cgear_thread_interrupt drive another thread over MCP.
     let sent = mcp_call_tool(

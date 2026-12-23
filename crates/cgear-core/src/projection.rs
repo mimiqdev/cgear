@@ -668,8 +668,19 @@ impl ProjectionStore {
         let delegated_tasks = Self::list_delegated_tasks(conn, thread_id)?;
         let checkpoints = Self::list_checkpoints(conn, thread_id)?;
         let seq = Self::latest_seq(conn)?;
+        let import_source = conn.query_row(
+            "SELECT source_environment, source_thread, continuation_run_id
+             FROM thread_imports WHERE thread_id=?1",
+            [thread_id.as_str()],
+            |row| Ok(cgear_contracts::ThreadImportSource {
+                environment_id: cgear_contracts::EnvironmentId::new(row.get::<_, String>(0)?),
+                thread_id: ThreadId::new(row.get::<_, String>(1)?),
+                continuation_run_id: row.get::<_, Option<String>>(2)?.map(RunId::new),
+            }),
+        ).optional()?;
         Ok(Some(cgear_contracts::ThreadDetail {
             thread,
+            import_source,
             runs,
             items: page.items,
             pending_requests,

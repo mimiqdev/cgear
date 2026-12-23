@@ -643,6 +643,36 @@ export function Timeline(props: TimelineProps) {
     }
     return props.registry.writeFile(envId, tid, request);
   };
+  const importSource = computed(() => detail()?.importSource);
+  const isImportContinuation = (item: TurnItem) => {
+    const source = importSource();
+    return source?.continuationRunId != null &&
+      item.type === "user_message" && item.createdBy === "agent" && item.creationSource === "mcp" &&
+      item.threadId === targetThreadId() && item.runId === source.continuationRunId &&
+      item.id === `${item.threadId}:continue`;
+  };
+  const importLabel = computed(() => {
+    const source = importSource();
+    if (!source) return "";
+    const envs = props.registry.environments();
+    const from = envs.find(env => env.environmentId === source.environmentId)?.displayName;
+    const destination = props.registry.activeEnvironmentId();
+    const to = envs.find(env => env.environmentId === destination)?.displayName;
+    return `Thread imported from ${from || "another machine"}${to && destination !== source.environmentId ? " → " + to : ""}`;
+  });
+  const originalThread = computed(() => {
+    const source = importSource();
+    if (!source || source.environmentId === props.registry.activeEnvironmentId() && source.threadId === targetThreadId()) return null;
+    const thread = props.registry.getStore(source.environmentId)?.threads().find(t => t.id === source.threadId);
+    return thread ? { environmentId: source.environmentId, thread } : null;
+  });
+  const openOriginalThread = () => {
+    const original = originalThread();
+    if (original) props.registry.selectEnvironmentProjectThread(
+      original.environmentId, original.thread.projectId, original.thread.id,
+    );
+  };
+
   const loadedItems = computed(() => detail()?.items ?? []);
   const hasEarlierItems = computed(() => detail()?.hasEarlierItems === true);
   const remainingEarlierCount = computed<number | null>(() => {
@@ -703,7 +733,7 @@ export function Timeline(props: TimelineProps) {
     const query = searchQuery().trim().toLowerCase();
     if (!searchOpen() || query === "") return [];
     return items()
-      .filter((item) => turnItemSearchText(item).toLowerCase().includes(query))
+      .filter((item) => (isImportContinuation(item) ? importLabel() : turnItemSearchText(item)).toLowerCase().includes(query))
       .map((item) => item.id);
   });
 
@@ -811,19 +841,19 @@ export function Timeline(props: TimelineProps) {
       }
 
       const isUser =
-        entry.item.type === "user_message" && !isSubagentReturnMessage(entry.item);
+        entry.item.type === "user_message" && !isSubagentReturnMessage(entry.item) && !isImportContinuation(entry.item);
       const groupedWithPrevious =
         isUser &&
         prev !== undefined &&
         prev.kind === "item" &&
         prev.item.type === "user_message" &&
-        !isSubagentReturnMessage(prev.item);
+        !isSubagentReturnMessage(prev.item) && !isImportContinuation(prev.item);
       const groupedWithNext =
         isUser &&
         next !== undefined &&
         next.kind === "item" &&
         next.item.type === "user_message" &&
-        !isSubagentReturnMessage(next.item);
+        !isSubagentReturnMessage(next.item) && !isImportContinuation(next.item);
       const continuation = next?.kind === "item" && next.item.type === "assistant_message" &&
         next.item.runId && entry.item.runId && folds.targetByRunId.has(next.item.runId) &&
         folds.targetByRunId.get(next.item.runId) === (folds.targetByRunId.get(entry.item.runId) ?? entry.item.runId);
@@ -1897,38 +1927,52 @@ export function Timeline(props: TimelineProps) {
                             highlightedItemId() === item().id,
                         }}
                       >
-                        <NonWorkTimelineItem
-                          item={item}
-                          environmentId={computed(() => props.registry.activeEnvironmentId())}
-                          threadId={targetThreadId}
-                          threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
-                          workspaceRoot={workspaceRoot}
-                          citationJumpKey={computed(() => {
-                            const active = activeCitationExpand();
-                            return active !== null && active.messageId === item().id
-                              ? active.key
-                              : null;
-                          })}
-                          groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
-                          groupedWithNext={computed(() => entry().groupedWithNext)}
-                          isLatestAssistant={computed(() => entry().isLatestAssistant)}
-                          onOpenFile={props.onOpenFile}
-                          onOpenHtmlPreview={(req) => htmlPreview.set(req)}
-                          onQuoteText={props.onQuoteText}
-                          onQuoteCitation={props.onQuoteCitation}
-                          onReadFile={readWorkspaceFile}
-                          onWriteFile={writeWorkspaceFile}
-                          onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
-                          resolveImageSrc={resolveAttachmentImageSrc}
-                          onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
-                          runsById={runsById}
-                          showFork={canForkItem(item())}
-                          forking={item().runId !== null && forkingRunId() === item().runId}
-                          onFork={() => {
-                            const runId = item().runId;
-                            if (runId !== null) void forkFromRun(runId);
-                          }}
-                        />
+                        <If when={isImportContinuation(item())}>
+                          <View testID="timeline-import-divider" class="flex-row items-center gap-2 py-2">
+                            <View class="h-px flex-1 bg-border" />
+                            <Text class="shrink truncate text-xs text-muted-foreground">{importLabel()}</Text>
+                            <If when={originalThread() !== null}>
+                              <Button testID="timeline-import-open" class="rounded px-2 py-1 hover:bg-muted focus-visible:ring-2" onPress={openOriginalThread}>
+                                <Text class="text-xs">Open original thread</Text>
+                              </Button>
+                            </If>
+                            <View class="h-px flex-1 bg-border" />
+                          </View>
+                        </If>
+                        <If when={!isImportContinuation(item())}>
+                          <NonWorkTimelineItem
+                            item={item}
+                            environmentId={computed(() => props.registry.activeEnvironmentId())}
+                            threadId={targetThreadId}
+                            threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
+                            workspaceRoot={workspaceRoot}
+                            citationJumpKey={computed(() => {
+                              const active = activeCitationExpand();
+                              return active !== null && active.messageId === item().id
+                                ? active.key
+                                : null;
+                            })}
+                            groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
+                            groupedWithNext={computed(() => entry().groupedWithNext)}
+                            isLatestAssistant={computed(() => entry().isLatestAssistant)}
+                            onOpenFile={props.onOpenFile}
+                            onOpenHtmlPreview={(req) => htmlPreview.set(req)}
+                            onQuoteText={props.onQuoteText}
+                            onQuoteCitation={props.onQuoteCitation}
+                            onReadFile={readWorkspaceFile}
+                            onWriteFile={writeWorkspaceFile}
+                            onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
+                            resolveImageSrc={resolveAttachmentImageSrc}
+                            onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
+                            runsById={runsById}
+                            showFork={canForkItem(item())}
+                            forking={item().runId !== null && forkingRunId() === item().runId}
+                            onFork={() => {
+                              const runId = item().runId;
+                              if (runId !== null) void forkFromRun(runId);
+                            }}
+                          />
+                        </If>
                       </View>
                     );
                   }}

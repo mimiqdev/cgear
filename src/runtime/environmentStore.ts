@@ -611,12 +611,20 @@ export class EnvironmentStore {
           seq: msg.seq,
         };
 
-      case "itemUpserted":
+      case "itemUpserted": {
+        const { item } = msg;
+        const source = detail.importSource;
+        const startsImport = source?.continuationRunId === null &&
+          item.type === "user_message" && item.createdBy === "agent" &&
+          item.creationSource === "mcp" && item.threadId === detail.thread.id &&
+          item.id === `${detail.thread.id}:continue` && item.runId !== null;
         return {
           ...detail,
-          items: upsertById(detail.items, msg.item, (item) => item.id),
+          ...(startsImport ? { importSource: { ...source, continuationRunId: item.runId } } : {}),
+          items: upsertById(detail.items, item, (entry) => entry.id),
           seq: msg.seq,
         };
+      }
 
       case "textDelta":
         return this.applyTextDelta(detail, msg);

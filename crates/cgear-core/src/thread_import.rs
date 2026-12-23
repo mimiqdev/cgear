@@ -62,8 +62,15 @@ impl Orchestrator {
                 !parent.workspace.as_ref().is_some_and(|w| w.mode == WorkspaceMode::Worktree),
                 "isolated callers cannot import into the shared checkout"
             );
+            let mode = narrow_runtime_mode(
+                self.config.host_max_runtime_mode,
+                narrow_runtime_mode(parent.runtime_mode, ceiling),
+            );
+            let project = ProjectionStore::get_project_shell(tx, &input.project_id)?
+                .context("missing import project")?;
+            let message_id = TurnItemId::new(format!("{id}:continue"));
             let source = input.source;
-            if let Some(existing) = ProjectionStore::get_thread_shell(tx, &id)? {
+            if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &id)? {
                 anyhow::ensure!(existing.project_id == input.project_id && existing.link_origin.is_none(), "import project or link mismatch");
                 let run: Option<String> = tx.query_row(
                     "SELECT continuation_run_id FROM thread_imports WHERE thread_id=?1 AND source_environment=?2 AND source_thread=?3 AND handoff_id=?4",
@@ -71,19 +78,46 @@ impl Orchestrator {
                     |row| row.get(0),
                 ).optional()?.context("thread is not the original import")?;
                 result.1 = run.map(RunId::new);
-                return Ok(InternalWrite::default());
+                let mut write = InternalWrite::default();
+                // A later retry may supply the first continuation. Never overwrite
+                // local work or start a second turn on behalf of an old import.
+                if result.1.is_none() && let Some(prompt) = input.continuation_prompt
+                    && project.archived_at.is_none()
+                    && existing.archived_at.is_none()
+                    && existing.status == ThreadStatus::Idle
+                    && existing.active_run_id.is_none()
+                    && existing.latest_run_id.is_none()
+                    && existing.pending_request_count == 0 && !existing.queue_held
+                    && existing.interaction_mode == input.interaction_mode
+                    && existing.model_selection == input.model_selection
+                    && check_handoff_mutation_lock(&existing).is_none()
+                    && checkpoint_recovery(tx, &id)?.is_none()
+                    && ProjectionStore::next_run_ordinal(tx, &id)? == 1
+                {
+                    existing.runtime_mode = narrow_runtime_mode(
+                        existing.runtime_mode, narrow_runtime_mode(mode, input.runtime_mode),
+                    );
+                    let run = append_initial_turn(
+                        existing, prompt, message_id, IsoDateTime::now(),
+                        &mut write.events, &mut write.effects,
+                    );
+                    tx.execute(
+                        "UPDATE thread_imports SET continuation_run_id=?2 WHERE thread_id=?1",
+                        params![id.as_str(), run.as_str()],
+                    )?;
+                    result.1 = Some(run);
+                }
+                return Ok(write);
             }
-            let project = ProjectionStore::get_project_shell(tx, &input.project_id)?.context("missing import project")?;
             anyhow::ensure!(project.archived_at.is_none(), "import project is archived");
             let create = OrchestrationCommand::ThreadCreate {
                 command_id: CommandId::generate(), thread_id: id.clone(), project_id: input.project_id,
                 title: input.title.trim().to_owned(), model_selection: input.model_selection,
                 runtime_mode: input.runtime_mode, interaction_mode: input.interaction_mode,
                 created_by: Actor::Agent, creation_source: CreationSource::Mcp,
-                initial_text: input.continuation_prompt, worktree_base_ref: None,
+                initial_text: None, worktree_base_ref: None,
                 worktree_repositories: Vec::new(), workspace_mode: Some(WorkspaceMode::Shared), link_origin: None,
             };
-            let mode = narrow_runtime_mode(self.config.host_max_runtime_mode, narrow_runtime_mode(parent.runtime_mode, ceiling));
             let mut commit = match build_command(tx, create, mode, None, None, &mut None, None)? {
                 CommandDecision::Commit(commit) => commit,
                 CommandDecision::Reject {error, ..} => anyhow::bail!("{error}"),
@@ -113,12 +147,12 @@ impl Orchestrator {
                 shell.latest_message_preview = turn_item_preview(&item);
                 history.push(thread_event(&id, OrchestrationEvent::TurnItemUpserted {item}));
             }
-            // Insert history between creation and the optional initial run. The
-            // outbox cannot see that run until the same transaction commits.
-            commit.events.splice(1..1, history);
-            if let Some(PendingEvent {event: OrchestrationEvent::ThreadUpdated {thread}, ..}) = commit.events.last_mut() {
-                thread.item_count += shell.item_count;
-                result.1 = thread.active_run_id.clone();
+            commit.events.extend(history);
+            if let Some(prompt) = input.continuation_prompt {
+                result.1 = Some(append_initial_turn(
+                    shell, prompt, message_id, IsoDateTime::now(),
+                    &mut commit.events, &mut commit.effects,
+                ));
             } else {
                 commit.events.push(thread_event(&id, OrchestrationEvent::ThreadUpdated {thread: shell}));
             }

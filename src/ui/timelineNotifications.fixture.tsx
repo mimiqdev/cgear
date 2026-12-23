@@ -330,6 +330,12 @@ export function TimelineNotificationsFixture() {
     ];
 
     const singleItems: TurnItem[] = [
+      makeUser("t-single:continue", "t-single", "Internal continuation", {
+        createdBy: "agent", creationSource: "mcp", runId: "run-import",
+      }),
+      makeUser("same-run", "t-single", "Real follow-up", {
+        createdBy: "agent", creationSource: "mcp", runId: "run-import",
+      }),
       makeUser("single-u1", "t-single", "Only manual turn", {
         createdAt: "2026-12-23T00:00:01Z",
       }),
@@ -369,9 +375,15 @@ export function TimelineNotificationsFixture() {
     store.applyThreadMessage("t-single", {
       type: "snapshot",
       seq: 2,
-      detail: makeDetail(single, singleItems),
+      detail: {
+        ...makeDetail(single, []),
+        importSource: { environmentId: saved.environmentId, threadId: parent.id, continuationRunId: null },
+      },
     });
 
+    singleItems.forEach((item, index) => {
+      store.applyThreadMessage("t-single", { type: "itemUpserted", item, seq: index + 3 });
+    });
     registry.activeEnvironmentId.set(saved.environmentId);
     registry.activeProjectId.set("proj-tn");
     registry.activeThreadId.set("t-parent");

@@ -4,7 +4,7 @@ use cgear_core::orchestrator::thread_import::Transcript;
 pub(super) fn definition() -> Value {
     json!({
         "name": "cgear_thread_import",
-        "description": "Import user and assistant history into a new shared thread in your local project. The source triple identifies an immutable import. Only the initial call may start a continuation.",
+        "description": "Import user and assistant history into a new shared thread in your local project. The source triple identifies an immutable import. A continuation may start once, before any local run.",
         "inputSchema": {
             "type":"object","additionalProperties":false,
             "required":["source","projectId","title","modelSelection","messages"],

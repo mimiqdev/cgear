@@ -4627,6 +4627,85 @@ fn find_recorded_runtime_request_id(
     Ok(None)
 }
 
+/// Only for a new thread or a history-only import with no previous runs.
+fn append_initial_turn(
+    mut thread: ThreadShell,
+    text: String,
+    message_id: TurnItemId,
+    now: IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+    effects: &mut Vec<PendingEffect>,
+) -> RunId {
+    let thread_id = thread.id.clone();
+    let model_selection = thread.model_selection.clone();
+    let effective_mode = thread.runtime_mode;
+    let interaction_mode = thread.interaction_mode;
+    let created_by = thread.created_by;
+    let creation_source = thread.creation_source;
+    let run_id = RunId::generate();
+    let run = RunRecord {
+        id: run_id.clone(),
+        thread_id: thread_id.clone(),
+        ordinal: 1,
+        status: RunStatus::Queued,
+        provider_instance_id: model_selection.instance_id.clone(),
+        model_selection,
+        runtime_mode: effective_mode,
+        interaction_mode,
+        created_by,
+        creation_source,
+        parent_run_id: None,
+        delegated_task_id: None,
+        requested_at: now.clone(),
+        started_at: None,
+        completed_at: None,
+        error: None,
+        attachments: Vec::new(),
+        usage: None,
+        queue_order: None,
+    };
+    let user_item = TurnItem::UserMessage {
+        id: message_id,
+        thread_id: thread_id.clone(),
+        run_id: Some(run_id.clone()),
+        created_by,
+        creation_source,
+        notification: None,
+        sender_thread_id: None,
+        text: text.clone(),
+        attachments: Vec::new(),
+        created_at: now.clone(),
+    };
+    thread.updated_at = now;
+    thread.status = ThreadStatus::Running;
+    thread.active_run_id = Some(run_id.clone());
+    thread.latest_run_id = Some(run_id.clone());
+    thread.item_count += 1;
+    thread.latest_message_preview = Some(preview_text(&text));
+
+    events.push(thread_event(
+        &thread_id,
+        OrchestrationEvent::RunUpdated { run },
+    ));
+    events.push(thread_event(
+        &thread_id,
+        OrchestrationEvent::TurnItemUpserted { item: user_item },
+    ));
+    events.push(thread_event(
+        &thread_id,
+        OrchestrationEvent::ThreadUpdated { thread },
+    ));
+    effects.push(PendingEffect::new(
+        thread_id.clone(),
+        OutboxEffect::StartTurn {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            prompt: text,
+        },
+    ));
+    run_id
+}
+
 fn build_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
@@ -4884,7 +4963,7 @@ fn build_command(
                     &now,
                 )?;
             }
-            let mut thread = ThreadShell {
+            let thread = ThreadShell {
                 id: thread_id.clone(),
                 project_id,
                 title: effective_title,
@@ -4923,66 +5002,9 @@ fn build_command(
             let mut effects = Vec::new();
 
             if let Some(text) = initial_text {
-                let run_id = RunId::generate();
-                let run = RunRecord {
-                    id: run_id.clone(),
-                    thread_id: thread_id.clone(),
-                    ordinal: 1,
-                    status: RunStatus::Queued,
-                    provider_instance_id: model_selection.instance_id.clone(),
-                    model_selection,
-                    runtime_mode: effective_mode,
-                    interaction_mode,
-                    created_by,
-                    creation_source,
-                    parent_run_id: None,
-                    delegated_task_id: None,
-                    requested_at: now.clone(),
-                    started_at: None,
-                    completed_at: None,
-                    error: None,
-                    attachments: Vec::new(),
-                    usage: None,
-                    queue_order: None,
-                };
-                let user_item = TurnItem::UserMessage {
-                    id: TurnItemId::generate(),
-                    thread_id: thread_id.clone(),
-                    run_id: Some(run_id.clone()),
-                    created_by,
-                    creation_source,
-                    notification: None,
-                    sender_thread_id: None,
-                    text: text.clone(),
-                    attachments: Vec::new(),
-                    created_at: now,
-                };
-                thread.status = ThreadStatus::Running;
-                thread.active_run_id = Some(run_id.clone());
-                thread.latest_run_id = Some(run_id.clone());
-                thread.item_count = 1;
-                thread.latest_message_preview = Some(preview_text(&text));
-
-                events.push(thread_event(
-                    &thread_id,
-                    OrchestrationEvent::RunUpdated { run },
-                ));
-                events.push(thread_event(
-                    &thread_id,
-                    OrchestrationEvent::TurnItemUpserted { item: user_item },
-                ));
-                events.push(thread_event(
-                    &thread_id,
-                    OrchestrationEvent::ThreadUpdated { thread },
-                ));
-                effects.push(PendingEffect::new(
-                    thread_id.clone(),
-                    OutboxEffect::StartTurn {
-                        thread_id: thread_id.clone(),
-                        run_id,
-                        prompt: text,
-                    },
-                ));
+                append_initial_turn(
+                    thread, text, TurnItemId::generate(), now, &mut events, &mut effects,
+                );
             }
 
             Ok(CommandDecision::Commit(CommandCommit {

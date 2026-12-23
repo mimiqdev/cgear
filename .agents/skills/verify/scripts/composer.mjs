@@ -319,6 +319,28 @@ async function checkHandoff(page, baseUrl, token, evidenceDir, record) {
     title: "Template", modelSelection: { instanceId: "pi", model: "default", options: [] },
     runtimeMode: "approval-required", interactionMode: "default", createdBy: "user", creationSource: "client",
   });
+  const origin = { environmentId, projectId, threadId: templateId };
+  const start = await request("/api/rpc/dispatch", {
+    type: "runSendMessage", threadId: templateId, commandId: crypto.randomUUID(),
+    runId: crypto.randomUUID(), createdBy: "user", creationSource: "client",
+    text: "B41 source " + JSON.stringify(origin), queueIfRunning: false, attachments: [],
+  });
+  record("import-source", start.status === "accepted", "isolated Pi fixture starts a local MCP import");
+  const imported = page.getByTestId(/^thread-thread:import:/);
+  await imported.waitFor();
+  // Let the sidebar’s 500 ms automatic reorder guard expire after both runs settle.
+  await page.waitForTimeout(600);
+  await imported.click();
+  await page.getByTestId("timeline-import-divider").waitFor();
+  await page.getByText("History delivered once", { exact: true }).first().waitFor();
+  record("import-divider", !(await page.getByText("B41 continuation", { exact: true }).count()),
+    "provider received the original Q&A and the continuation stays out of human bubbles");
+  await page.screenshot({ path: path.join(evidenceDir, "import-divider.png") });
+  await page.getByTestId("timeline-import-open").click();
+  await page.getByTestId("timeline-import-divider").waitFor({ state: "hidden" });
+  await page.getByText("B41 source " + JSON.stringify(origin), { exact: true }).first().waitFor();
+  record("import-origin", true, "returned to the source conversation");
+
   const { thread } = await request("/api/threads/" + templateId);
   const threadId = "thr_" + crypto.randomUUID();
   const handoffId = "ho_" + crypto.randomUUID();

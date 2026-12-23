@@ -71,7 +71,7 @@ In Settings, search for “theme”. Select an Auto, Light or Dark tile to previ
 
 Search Settings for “keyboard shortcuts” to record shortcuts for the palette, settings, sidebar and history navigation. Escape cancels recording. Use Outside inputs to protect editing, and reset either conflicting shortcut to restore its default.
 
-Use the deferred MCP tool `cgear_thread_import` to [import conversation history](docs/t3/audit/b41-import.md) into the current local project. A continuation is optional and runs only on initial creation.
+Use the deferred MCP tool `cgear_thread_import` to [import conversation history](docs/t3/audit/b41-import.md) into the current local project. Supply an optional continuation on creation or retry the same import with a prompt before the first local run. Open the original thread from the timeline divider when the source is available.
 
 Search Settings for “Add MCP server” to edit stdio commands or HTTP endpoints on the selected server. Verify the target server before saving. Some sensitive fields are masked in the editor. The current API can return environment variables and headers in plain text.
 
