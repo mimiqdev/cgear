@@ -322,10 +322,100 @@ pub struct RegisteredProvider {
     pub enabled: bool,
 }
 
+/// Error returned when refreshing a provider instance with saved `ServerSettings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderRefreshError {
+    NotFound(ProviderInstanceId),
+    ReconfigureUnavailable {
+        instance_id: ProviderInstanceId,
+        reason: String,
+    },
+    InvalidConfig {
+        instance_id: ProviderInstanceId,
+        reason: String,
+    },
+    ProbeFailed {
+        instance_id: ProviderInstanceId,
+        reason: String,
+    },
+    InstanceMismatch {
+        expected: ProviderInstanceId,
+        actual: ProviderInstanceId,
+    },
+    DriverMismatch {
+        instance_id: ProviderInstanceId,
+        expected: ProviderDriverKind,
+        actual: ProviderDriverKind,
+    },
+}
+
+impl std::fmt::Display for ProviderRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "provider instance `{id}` not found"),
+            Self::ReconfigureUnavailable {
+                instance_id,
+                reason,
+            } => write!(
+                f,
+                "provider instance `{instance_id}` cannot apply saved settings: {reason}"
+            ),
+            Self::InvalidConfig {
+                instance_id,
+                reason,
+            } => write!(f, "invalid config for provider instance `{instance_id}`: {reason}"),
+            Self::ProbeFailed {
+                instance_id,
+                reason,
+            } => write!(f, "probe failed for provider instance `{instance_id}`: {reason}"),
+            Self::InstanceMismatch { expected, actual } => write!(
+                f,
+                "rebuilt provider instance id mismatch: expected `{expected}`, got `{actual}`"
+            ),
+            Self::DriverMismatch {
+                instance_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "rebuilt provider driver mismatch for `{instance_id}`: expected `{expected:?}`, got `{actual:?}`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProviderRefreshError {}
+
+/// Validated, probed replacement instance returned by a [`ProviderInstanceRebuilder`].
+#[derive(Clone)]
+pub struct RebuiltProviderInstance {
+    pub adapter: Arc<dyn ProviderAdapter>,
+    pub display_name: String,
+    pub enabled: bool,
+    pub descriptor: ProviderInstanceDescriptor,
+}
+
+/// Optional server-supplied hook that rebuilds a single provider instance from saved
+/// [`cgear_contracts::ServerSettings`] without `cgear-core` depending on adapter crates.
+#[async_trait]
+pub trait ProviderInstanceRebuilder: Send + Sync {
+    /// Returns `true` when this rebuilder owns launch configuration for `instance_id`.
+    fn manages_instance(&self, instance_id: &ProviderInstanceId) -> bool;
+
+    /// Builds and probes a replacement adapter for `current` without mutating registry state.
+    async fn rebuild_instance(
+        &self,
+        current: &RegisteredProvider,
+        settings: &cgear_contracts::ServerSettings,
+    ) -> std::result::Result<RebuiltProviderInstance, ProviderRefreshError>;
+}
+
 /// Registry of active `ProviderAdapter` instances and optional runtime hooks.
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
     providers: Arc<RwLock<HashMap<ProviderInstanceId, RegisteredProvider>>>,
+    refresh_locks: Arc<RwLock<HashMap<ProviderInstanceId, Arc<AsyncMutex<()>>>>>,
+    instance_rebuilder: Arc<RwLock<Option<Arc<dyn ProviderInstanceRebuilder>>>>,
     mcp_factory: Arc<RwLock<Option<Arc<dyn McpSessionFactory>>>>,
     workspace_backend: Arc<RwLock<Option<Arc<dyn WorkspaceBackend>>>>,
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
@@ -354,9 +444,55 @@ impl ProviderRegistry {
         );
     }
 
+    /// Replaces one registered provider instance in place without affecting other instances
+    /// or active sessions that already hold an `Arc<dyn ProviderAdapter>` to the previous entry.
+    pub fn replace(
+        &self,
+        adapter: Arc<dyn ProviderAdapter>,
+        display_name: impl Into<String>,
+        enabled: bool,
+    ) -> Option<RegisteredProvider> {
+        let id = adapter.instance_id().clone();
+        let mut map = self.providers.write().expect("providers lock poisoned");
+        map.insert(
+            id,
+            RegisteredProvider {
+                adapter,
+                display_name: display_name.into(),
+                enabled,
+            },
+        )
+    }
+
     pub fn get(&self, instance_id: &ProviderInstanceId) -> Option<RegisteredProvider> {
         let map = self.providers.read().expect("providers lock poisoned");
         map.get(instance_id).cloned()
+    }
+
+    fn instance_refresh_lock(&self, instance_id: &ProviderInstanceId) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .refresh_locks
+            .write()
+            .expect("refresh_locks lock poisoned");
+        map.entry(instance_id.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    pub fn set_instance_rebuilder(&self, rebuilder: Arc<dyn ProviderInstanceRebuilder>) {
+        let mut slot = self
+            .instance_rebuilder
+            .write()
+            .expect("instance_rebuilder lock poisoned");
+        *slot = Some(rebuilder);
+    }
+
+    pub fn instance_rebuilder(&self) -> Option<Arc<dyn ProviderInstanceRebuilder>> {
+        let slot = self
+            .instance_rebuilder
+            .read()
+            .expect("instance_rebuilder lock poisoned");
+        slot.clone()
     }
 
     pub async fn list_descriptors(&self) -> Vec<ProviderInstanceDescriptor> {
@@ -376,8 +512,83 @@ impl ProviderRegistry {
         &self,
         instance_id: &ProviderInstanceId,
     ) -> Option<ProviderInstanceDescriptor> {
+        let lock = self.instance_refresh_lock(instance_id);
+        let _guard = lock.lock().await;
         let entry = self.get(instance_id)?;
         Some(descriptor_for_registered(entry).await)
+    }
+
+    /// Rebuilds and probes one provider instance from saved `ServerSettings`, committing the
+    /// swap only on success. Failure leaves the existing working instance intact. Other
+    /// instances and active sessions holding the previous adapter `Arc` are unaffected.
+    pub async fn refresh_instance_with_settings(
+        &self,
+        instance_id: &ProviderInstanceId,
+        settings: &cgear_contracts::ServerSettings,
+    ) -> std::result::Result<ProviderInstanceDescriptor, ProviderRefreshError> {
+        let lock = self.instance_refresh_lock(instance_id);
+        let _guard = lock.lock().await;
+        let current = self
+            .get(instance_id)
+            .ok_or_else(|| ProviderRefreshError::NotFound(instance_id.clone()))?;
+        let rebuilder = self.instance_rebuilder().ok_or_else(|| {
+            ProviderRefreshError::ReconfigureUnavailable {
+                instance_id: instance_id.clone(),
+                reason: "no provider instance rebuilder is registered".to_owned(),
+            }
+        })?;
+        let rebuilt = rebuilder.rebuild_instance(&current, settings).await?;
+        let actual_id = rebuilt.adapter.instance_id().clone();
+        if actual_id != *instance_id {
+            return Err(ProviderRefreshError::InstanceMismatch {
+                expected: instance_id.clone(),
+                actual: actual_id,
+            });
+        }
+        if rebuilt.descriptor.instance_id != *instance_id {
+            return Err(ProviderRefreshError::InstanceMismatch {
+                expected: instance_id.clone(),
+                actual: rebuilt.descriptor.instance_id,
+            });
+        }
+        let expected_driver = current.adapter.driver();
+        let actual_driver = rebuilt.adapter.driver();
+        if actual_driver != expected_driver {
+            return Err(ProviderRefreshError::DriverMismatch {
+                instance_id: instance_id.clone(),
+                expected: expected_driver,
+                actual: actual_driver,
+            });
+        }
+        if rebuilt.descriptor.driver != expected_driver {
+            return Err(ProviderRefreshError::DriverMismatch {
+                instance_id: instance_id.clone(),
+                expected: expected_driver,
+                actual: rebuilt.descriptor.driver,
+            });
+        }
+        {
+            let mut map = self.providers.write().expect("providers lock poisoned");
+            let Some(live) = map.get(instance_id) else {
+                return Err(ProviderRefreshError::NotFound(instance_id.clone()));
+            };
+            if live.adapter.driver() != expected_driver {
+                return Err(ProviderRefreshError::DriverMismatch {
+                    instance_id: instance_id.clone(),
+                    expected: expected_driver,
+                    actual: live.adapter.driver(),
+                });
+            }
+            map.insert(
+                instance_id.clone(),
+                RegisteredProvider {
+                    adapter: rebuilt.adapter,
+                    display_name: rebuilt.display_name,
+                    enabled: rebuilt.enabled,
+                },
+            );
+        }
+        Ok(rebuilt.descriptor)
     }
 
     pub fn set_mcp_session_factory(&self, factory: Arc<dyn McpSessionFactory>) {

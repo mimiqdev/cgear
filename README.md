@@ -68,6 +68,8 @@ Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authentica
 
 Headless `status` and `doctor` inspect an existing database read-only. Exit codes are 0 for success, 1 for failure (including warnings with `doctor --strict`), and 2 for invalid arguments.
 
+Provider executable paths are host-controlled by default. To let trusted full-access administrators apply saved paths, start a full-access host with `serve --allow-provider-path-refresh` and explicitly refresh the provider after reviewing its path. This permits running programs on the host. Startup flags and `CGEAR_AGY_GEMINI_DIR` take precedence. Startup alone never applies saved paths. A failed refresh keeps the previous adapter.
+
 Open `http://<HOST>:7319` in any browser (or run the native NSH client with `nsh run . --target linux`), enter the host, port, and one-time pairing code, and start working.
 
 ### 4. Zero-Downtime Rebuild & Restart (`systemd --user`)

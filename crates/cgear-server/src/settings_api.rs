@@ -10,17 +10,48 @@ use cgear_contracts::{
     RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, SessionId, ThreadId,
     WorkspaceMode, narrow_runtime_mode,
 };
+use cgear_core::effect_worker::ProviderRefreshError;
 use cgear_core::{ProjectionStore, SettingsStore};
 use serde_json::{Value, json};
 
 use crate::auth::{
-    DEFAULT_INVITE_TTL_SECS, create_invite, default_scopes, revoke_session, runtime_mode_from_str,
+    DEFAULT_INVITE_TTL_SECS, create_invite, default_scopes, require_scope, revoke_session,
+    runtime_mode_from_str,
 };
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
+use crate::provider_config;
 use crate::scheduler::{self, SchedulerError};
 
 fn storage_err(err: anyhow::Error) -> ApiError {
     ApiError::internal(err.to_string())
+}
+
+fn provider_refresh_err(err: ProviderRefreshError) -> ApiError {
+    match err {
+        ProviderRefreshError::NotFound(_) => ApiError::not_found(err.to_string()),
+        ProviderRefreshError::InvalidConfig { .. } => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_provider_config", err.to_string(), false)
+        }
+        ProviderRefreshError::ReconfigureUnavailable { .. } => ApiError::new(
+            StatusCode::CONFLICT,
+            "provider_reconfigure_unavailable",
+            err.to_string(),
+            false,
+        ),
+        ProviderRefreshError::ProbeFailed { .. } => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "provider_probe_failed",
+            err.to_string(),
+            true,
+        ),
+        ProviderRefreshError::InstanceMismatch { .. }
+        | ProviderRefreshError::DriverMismatch { .. } => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "provider_config_mismatch",
+            err.to_string(),
+            false,
+        ),
+    }
 }
 
 fn optional_string_field(
@@ -195,34 +226,54 @@ pub(crate) async fn get_settings(
     Ok(Json(settings))
 }
 
+fn require_path_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+    ceiling: RuntimeMode,
+) -> Result<(), ApiError> {
+    if ceiling != RuntimeMode::FullAccess
+        || state.orchestrator.config().host_max_runtime_mode != RuntimeMode::FullAccess
+        || crate::handoff::parse_optional_mode_limit(headers)?
+            .is_some_and(|mode| mode != RuntimeMode::FullAccess)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "provider_path_denied",
+            "Full access is required to configure provider paths.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn put_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<ServerSettings> {
-    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let session = authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let Some(obj) = body.as_object() else {
         return Err(ApiError::bad_request(
             "Settings body must be a JSON object.",
         ));
     };
-    let current = {
-        let db = state.db();
-        SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?
-    };
+    let db = state.db();
+    let current = SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?;
     let mut merged = serde_json::to_value(&current).map_err(|err| storage_err(err.into()))?;
     if let Value::Object(map) = &mut merged {
         for (key, value) in obj {
             map.insert(key.clone(), value.clone());
         }
     }
-    let next: ServerSettings = serde_json::from_value(merged)
+    let mut next: ServerSettings = serde_json::from_value(merged)
         .map_err(|err| ApiError::bad_request(format!("Invalid settings: {err}")))?;
-    {
-        let db = state.db();
-        SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
+    provider_config::sanitize_server_settings_paths(&mut next).map_err(ApiError::bad_request)?;
+    if provider_config::provider_settings_changed(&current, &next) {
+        require_scope(&session, AuthScope::ProvidersManage).map_err(ApiError::from_auth)?;
+        require_path_admin(&state, &headers, session.max_runtime_mode)?;
     }
+    SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
     Ok(Json(next))
 }
 
@@ -757,8 +808,38 @@ pub(crate) async fn post_provider_refresh(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<ProviderInstanceDescriptor> {
-    authenticate_with_scope(&state, &headers, AuthScope::ProvidersManage)?;
+    let session = authenticate_with_scope(&state, &headers, AuthScope::ProvidersManage)?;
     let instance_id = ProviderInstanceId::new(id.clone());
+    if state.registry.get(&instance_id).is_none() {
+        return Err(ApiError::not_found(format!(
+            "Provider instance {id} not found."
+        )));
+    }
+    let settings = {
+        let db = state.db();
+        SettingsStore::get_server_settings(db.connection()).map_err(storage_err)?
+    };
+    if let Some(rebuilder) = state.registry.instance_rebuilder()
+        && rebuilder.manages_instance(&instance_id)
+    {
+        require_path_admin(&state, &headers, session.max_runtime_mode)?;
+        let descriptor = state
+            .registry
+            .refresh_instance_with_settings(&instance_id, &settings)
+            .await
+            .map_err(provider_refresh_err)?;
+        return Ok(Json(descriptor));
+    }
+    if provider_config::has_builtin_settings_override(&instance_id, &settings) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "provider_reconfigure_unavailable",
+            format!(
+                "Provider instance `{id}` has saved path settings, but no launch-config rebuilder is registered on this server; existing instance preserved."
+            ),
+            false,
+        ));
+    }
     let descriptor = state
         .registry
         .refresh_descriptor(&instance_id)

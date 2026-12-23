@@ -72,6 +72,9 @@ struct ServeArgs {
     /// Host-wide runtime mode ceiling.
     #[arg(long = "max-permission", value_parser = parse_runtime_mode_arg, default_value = "full-access")]
     max_permission: RuntimeMode,
+    /// Allow full-access administrators to apply saved executable paths on explicit refresh.
+    #[arg(long)]
+    allow_provider_path_refresh: bool,
     /// Path to the `pi` executable.
     #[arg(long)]
     pi_bin: Option<String>,
@@ -244,18 +247,18 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let pi_adapter = Arc::new(PiProviderAdapter::new(pi_config));
 
     let codex_instance_id = ProviderInstanceId::new("codex");
-    let codex_config = CodexAdapterConfig::new(codex_instance_id)
+    let codex_config = CodexAdapterConfig::new(codex_instance_id.clone())
         .with_binary_path(args.codex_bin.clone().unwrap_or_else(|| "codex".to_owned()));
     let codex_adapter = Arc::new(CodexProviderAdapter::new(codex_config));
 
     let agy_instance_id = ProviderInstanceId::new("antigravity");
-    let mut agy_config = AntigravityAdapterConfig::new(agy_instance_id)
+    let mut agy_config = AntigravityAdapterConfig::new(agy_instance_id.clone())
         .with_binary_path(args.agy_bin.clone().unwrap_or_else(|| "agy".to_owned()));
-    if let Some(gemini_dir) = args
+    let agy_override = args
         .agy_gemini_dir
         .clone()
-        .or_else(|| std::env::var_os("CGEAR_AGY_GEMINI_DIR").map(PathBuf::from))
-    {
+        .or_else(|| std::env::var_os("CGEAR_AGY_GEMINI_DIR").map(PathBuf::from));
+    if let Some(gemini_dir) = agy_override.clone() {
         agy_config = agy_config.with_gemini_dir(gemini_dir);
     }
     let agy_adapter = Arc::new(AntigravityProviderAdapter::new(agy_config));
@@ -264,6 +267,28 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     registry.register(pi_adapter, "Pi", true);
     registry.register(codex_adapter, "Codex", true);
     registry.register(agy_adapter, "Antigravity", true);
+
+    // Never execute a previously stored path just because the host restarted.
+    if args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess {
+        use cgear_server::{
+            AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
+            ProviderLaunchSpec,
+        };
+        let rebuilder = ConfiguredProviderRebuilder::new()
+            .with_spec(ProviderLaunchSpec::Pi(PiLaunchSpec::from_startup(
+                pi_instance_id.clone(),
+                args.pi_bin,
+                data_dir.join("pi-extensions"),
+            )))
+            .with_spec(ProviderLaunchSpec::Codex(CodexLaunchSpec::from_startup(
+                codex_instance_id,
+                args.codex_bin,
+            )))
+            .with_spec(ProviderLaunchSpec::Antigravity(
+                AntigravityLaunchSpec::from_startup(agy_instance_id, args.agy_bin, agy_override),
+            ));
+        registry.set_instance_rebuilder(Arc::new(rebuilder));
+    }
 
     for project in &args.projects {
         let workspace_root = std::fs::canonicalize(project).unwrap_or_else(|_| project.clone());

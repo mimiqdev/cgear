@@ -20,6 +20,14 @@
 
 2026-12-23 · B 多模型与目标、B 委派。已修复父线程等待可唤醒子任务期间重复追加 Goal 提示的问题。[调度边界与测试](orchestration.md#goal-等待子任务2026-12-23)。Rust 集成测试覆盖结果回送，尚未验证真实多服务商长时间运行；后续 `7925b64` 新增跨轮迟到结果测试与 `settled_only` 原始轮次判断（[两组 Rust 集成测试共 23 项通过](orchestration.md#goal-等待子任务2026-12-23)）。
 
+### 2026-12-23 阶段 1 首批联调
+
+对照 T3 `739704f1`。集成 [A15](audit/a15-batch1.md)（`707c014`）、[A42](audit/a42-batch1.md)（`0523b0c`）和 [A52](audit/a52-batch1.md)（工作树 `6c25c13` 加启动接线与权限收紧）。隔离复测通过以下检查。
+
+- Rust 离线单线程测试共 20 项。服务端 `cli_headless` 7 项、`a52_provider_settings_integration` 4 项、`p5_settings_integration` 1 项，核心 `a50_resume_handle` 5 项、`p5_foundation_integration` 3 项。
+- `nsh check`、`nsh test` 49 项、Web 打包、release 编译通过。无桌面环境变量下运行 verify 的 `drive.mjs`，本地证据在 `.agents/skills/verify/.evidence/`。API 12 项（`2026-12-23T10-36-01-546Z`），Chromium `--handoff` 6 项（`2026-12-23T10-36-08-414Z`）、`--composer` 14 项（`2026-12-23T10-36-18-618Z`）。
+- 乱序与重复帧由 NSH 测试注入。未验证物理双机、原生宿主、真实服务商、运行中更换服务商配置后的完整会话。未运行 Rust 全工作区测试，未更新线上服务。
+
 ### 2026-12-23 已启动任务收尾
 
 | 项目 | 实施和实测 | 待验收 |

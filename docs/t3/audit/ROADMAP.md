@@ -35,6 +35,10 @@
 
 协调者负责 Rust 与 TypeScript 共享契约、schema 和服务启动接线。A15 与 A52 若同时涉及启动入口，先合入 CLI，再接实例配置。A42 独立验收。联合检查使用 [verify](../../../.agents/skills/verify/SKILL.md) 的临时实例，执行 `env -u DISPLAY -u WAYLAND_DISPLAY node .agents/skills/verify/scripts/drive.mjs`，并在最终 Web 包复验 `--handoff` 与 `--composer`。真实双机、真实服务商和原生宿主结果单列。
 
+#### 首批联调结果与下一批
+
+2026-12-23，A15、A42、A52 首批已集成。[覆盖记录](../coverage.md)列出隔离实测范围。第二批从 `0523b0c` 分出 A16（换址重配对，客户端连接管理）、A43（删除与归档，运行生命周期）、A46（长历史分页，服务端投影）。合并 A43 时保留 A52 的注册表变更。A17 待 A16 验证后再联调，A42 跨设备未读仍需单独设计。
+
 ### 共享架构与派工
 
 沿用[架构 A–D](../architecture.md)的状态所有权。工程阶段表示主要集成时间，依赖满足后可以并行准备。先跑通最小 Pi 个人控制面，再扩展到其他适配器。既有模块先复测，保留可用实现。

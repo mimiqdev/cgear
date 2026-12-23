@@ -324,7 +324,7 @@ pub(crate) async fn post_handoff_start(
     Ok(Json(released))
 }
 
-fn parse_optional_mode_limit(headers: &HeaderMap) -> Result<Option<RuntimeMode>, ApiError> {
+pub(crate) fn parse_optional_mode_limit(headers: &HeaderMap) -> Result<Option<RuntimeMode>, ApiError> {
     let Some(value) = headers.get(HEADER_MODE_LIMIT) else {
         return Ok(None);
     };

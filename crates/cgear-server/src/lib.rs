@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod peer;
 pub mod peer_http;
 pub mod pr_watcher;
+pub mod provider_config;
 pub mod scheduler;
 pub mod settings_api;
 pub mod workspace_api;
@@ -19,6 +20,10 @@ pub use auth::{
 pub use http_ws::{AppState, build_router, extract_bearer_token};
 pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
 pub use pr_watcher::{PrFingerprint, PrWatchRecord, PrWatcher, PrWatcherRunner};
+pub use provider_config::{
+    AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
+    ProviderLaunchSpec,
+};
 pub use scheduler::TaskScheduler;
 pub use workspace_api::WorkspaceCheckpointEngine;
 

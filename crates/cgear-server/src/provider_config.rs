@@ -1,0 +1,799 @@
+//! Per-instance provider configuration resolution, validation, and live rebuild (A52 batch 1).
+//!
+//! Launch arguments (e.g. `--pi-bin`, `--codex-bin`, `--agy-bin`, `--agy-gemini-dir`,
+//! `CGEAR_AGY_GEMINI_DIR`), extra args, and custom environment variables always take precedence
+//! over saved [`ServerSettings`]. Replacement adapters are validated and probed before
+//! [`cgear_core::ProviderRegistry`] swaps the single instance entry, so failures preserve the
+//! existing working instance and leave other instances and active sessions untouched.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use cgear_contracts::{
+    ProviderAdapter, ProviderDriverKind, ProviderInstanceDescriptor, ProviderInstanceId,
+    ProviderStatus, ServerSettings,
+};
+use cgear_core::effect_worker::{
+    ProviderInstanceRebuilder, ProviderRefreshError, RebuiltProviderInstance, RegisteredProvider,
+};
+use cgear_provider_antigravity::{AntigravityAdapterConfig, AntigravityProviderAdapter};
+use cgear_provider_codex::{CodexAdapterConfig, CodexProviderAdapter};
+use cgear_provider_pi::{PiAdapterConfig, PiMcpConfig, PiProviderAdapter};
+use tracing::warn;
+
+pub const PI_INSTANCE_ID: &str = "pi";
+pub const CODEX_INSTANCE_ID: &str = "codex";
+pub const ANTIGRAVITY_INSTANCE_ID: &str = "antigravity";
+
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const AGY_GEMINI_DIR_ENV: &str = "CGEAR_AGY_GEMINI_DIR";
+
+/// Returns `true` when `settings` specifies a non-empty binary or profile override
+/// targeting one of the built-in default provider instances.
+pub fn has_builtin_settings_override(
+    instance_id: &ProviderInstanceId,
+    settings: &ServerSettings,
+) -> bool {
+    match instance_id.as_str() {
+        PI_INSTANCE_ID => has_non_empty(&settings.pi_bin),
+        CODEX_INSTANCE_ID => has_non_empty(&settings.codex_bin),
+        ANTIGRAVITY_INSTANCE_ID => {
+            has_non_empty(&settings.agy_bin) || has_non_empty(&settings.agy_gemini_dir)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when any provider executable or profile path field changed.
+pub fn provider_settings_changed(current: &ServerSettings, next: &ServerSettings) -> bool {
+    current.pi_bin != next.pi_bin
+        || current.codex_bin != next.codex_bin
+        || current.agy_bin != next.agy_bin
+        || current.agy_gemini_dir != next.agy_gemini_dir
+}
+
+/// Validates and trims optional provider executable and profile directory fields on save.
+/// Empty or whitespace-only values are normalized to `None`.
+pub fn sanitize_server_settings_paths(settings: &mut ServerSettings) -> Result<(), String> {
+    settings.pi_bin = normalize_optional_setting_path("piBin", settings.pi_bin.take(), true)?;
+    settings.codex_bin =
+        normalize_optional_setting_path("codexBin", settings.codex_bin.take(), true)?;
+    settings.agy_bin = normalize_optional_setting_path("agyBin", settings.agy_bin.take(), true)?;
+    settings.agy_gemini_dir =
+        normalize_optional_setting_path("agyGeminiDir", settings.agy_gemini_dir.take(), false)?;
+    Ok(())
+}
+
+/// Validates a single optional path setting against NUL bytes, control characters,
+/// and (for executables) leading `-` option prefixes.
+pub fn normalize_optional_setting_path(
+    field: &str,
+    value: Option<String>,
+    reject_leading_dash: bool,
+) -> Result<Option<String>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(format!(
+            "`{field}` must not contain NUL or control characters."
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if reject_leading_dash && trimmed.starts_with('-') {
+        return Err(format!("`{field}` must not start with `-`."));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn has_non_empty(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn is_default_instance(instance_id: &ProviderInstanceId, expected: &str) -> bool {
+    instance_id.as_str() == expected
+}
+
+/// Startup launch specification for a Pi provider instance.
+#[derive(Debug, Clone)]
+pub struct PiLaunchSpec {
+    pub instance_id: ProviderInstanceId,
+    /// Explicit CLI override (e.g. `--pi-bin`). Takes priority over `ServerSettings.pi_bin`.
+    pub launch_binary_override: Option<String>,
+    pub default_binary: String,
+    pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub mcp: Option<PiMcpConfig>,
+    pub extension_cache_dir: PathBuf,
+    pub request_timeout: Duration,
+    pub probe_timeout: Duration,
+    /// Whether global `ServerSettings.pi_bin` applies to this instance.
+    /// Defaults to `true` only for the built-in `"pi"` instance ID.
+    pub apply_server_settings: bool,
+}
+
+impl PiLaunchSpec {
+    pub fn from_startup(
+        instance_id: ProviderInstanceId,
+        launch_binary_override: Option<String>,
+        extension_cache_dir: PathBuf,
+    ) -> Self {
+        let apply_server_settings = is_default_instance(&instance_id, PI_INSTANCE_ID);
+        Self {
+            instance_id,
+            launch_binary_override,
+            default_binary: "pi".to_owned(),
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp: None,
+            extension_cache_dir,
+            request_timeout: cgear_provider_pi::DEFAULT_REQUEST_TIMEOUT,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            apply_server_settings,
+        }
+    }
+
+    pub fn with_default_binary(mut self, binary: impl Into<String>) -> Self {
+        self.default_binary = binary.into();
+        self
+    }
+
+    pub fn with_extra_args(mut self, extra_args: Vec<String>) -> Self {
+        self.extra_args = extra_args;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_mcp(mut self, mcp: Option<PiMcpConfig>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+
+    pub fn with_apply_server_settings(mut self, apply: bool) -> Self {
+        self.apply_server_settings = apply;
+        self
+    }
+}
+
+/// Startup launch specification for a Codex provider instance.
+#[derive(Debug, Clone)]
+pub struct CodexLaunchSpec {
+    pub instance_id: ProviderInstanceId,
+    /// Explicit CLI override (e.g. `--codex-bin`). Takes priority over `ServerSettings.codex_bin`.
+    pub launch_binary_override: Option<String>,
+    pub default_binary: String,
+    pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub request_timeout: Duration,
+    pub initialize_timeout: Duration,
+    pub model_list_timeout: Duration,
+    pub probe_timeout: Duration,
+    /// Whether global `ServerSettings.codex_bin` applies to this instance.
+    /// Defaults to `true` only for the built-in `"codex"` instance ID.
+    pub apply_server_settings: bool,
+}
+
+impl CodexLaunchSpec {
+    pub fn from_startup(
+        instance_id: ProviderInstanceId,
+        launch_binary_override: Option<String>,
+    ) -> Self {
+        let apply_server_settings = is_default_instance(&instance_id, CODEX_INSTANCE_ID);
+        Self {
+            instance_id,
+            launch_binary_override,
+            default_binary: "codex".to_owned(),
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            request_timeout: cgear_provider_codex::DEFAULT_REQUEST_TIMEOUT,
+            initialize_timeout: cgear_provider_codex::DEFAULT_INITIALIZE_TIMEOUT,
+            model_list_timeout: Duration::from_secs(10),
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            apply_server_settings,
+        }
+    }
+
+    pub fn with_default_binary(mut self, binary: impl Into<String>) -> Self {
+        self.default_binary = binary.into();
+        self
+    }
+
+    pub fn with_extra_args(mut self, extra_args: Vec<String>) -> Self {
+        self.extra_args = extra_args;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_initialize_timeout(mut self, timeout: Duration) -> Self {
+        self.initialize_timeout = timeout;
+        self
+    }
+
+    pub fn with_model_list_timeout(mut self, timeout: Duration) -> Self {
+        self.model_list_timeout = timeout;
+        self
+    }
+
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+
+    pub fn with_apply_server_settings(mut self, apply: bool) -> Self {
+        self.apply_server_settings = apply;
+        self
+    }
+}
+
+/// Startup launch specification for an Antigravity provider instance.
+#[derive(Debug, Clone)]
+pub struct AntigravityLaunchSpec {
+    pub instance_id: ProviderInstanceId,
+    /// Explicit CLI override (e.g. `--agy-bin`). Takes priority over `ServerSettings.agy_bin`.
+    pub launch_binary_override: Option<String>,
+    pub default_binary: String,
+    /// Explicit profile override (e.g. `--agy-gemini-dir` or `CGEAR_AGY_GEMINI_DIR`).
+    /// Takes priority over `ServerSettings.agy_gemini_dir`.
+    pub launch_gemini_dir_override: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub request_timeout: Duration,
+    pub probe_timeout: Duration,
+    /// Whether global `ServerSettings.agy_bin` / `agy_gemini_dir` apply to this instance.
+    /// Defaults to `true` only for the built-in `"antigravity"` instance ID.
+    pub apply_server_settings: bool,
+}
+
+impl AntigravityLaunchSpec {
+    pub fn from_startup(
+        instance_id: ProviderInstanceId,
+        launch_binary_override: Option<String>,
+        launch_gemini_dir_override: Option<PathBuf>,
+    ) -> Self {
+        let apply_server_settings = is_default_instance(&instance_id, ANTIGRAVITY_INSTANCE_ID);
+        Self {
+            instance_id,
+            launch_binary_override,
+            default_binary: "agy".to_owned(),
+            launch_gemini_dir_override,
+            log_file: None,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            request_timeout: cgear_provider_antigravity::DEFAULT_REQUEST_TIMEOUT,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            apply_server_settings,
+        }
+    }
+
+    pub fn with_default_binary(mut self, binary: impl Into<String>) -> Self {
+        self.default_binary = binary.into();
+        self
+    }
+
+    pub fn with_log_file(mut self, log_file: Option<PathBuf>) -> Self {
+        self.log_file = log_file;
+        self
+    }
+
+    pub fn with_extra_args(mut self, extra_args: Vec<String>) -> Self {
+        self.extra_args = extra_args;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+
+    pub fn with_apply_server_settings(mut self, apply: bool) -> Self {
+        self.apply_server_settings = apply;
+        self
+    }
+}
+
+/// Typed per-instance launch configuration retained for safe explicit refreshes.
+#[derive(Debug, Clone)]
+pub enum ProviderLaunchSpec {
+    Pi(PiLaunchSpec),
+    Codex(CodexLaunchSpec),
+    Antigravity(AntigravityLaunchSpec),
+}
+
+impl ProviderLaunchSpec {
+    pub fn instance_id(&self) -> &ProviderInstanceId {
+        match self {
+            Self::Pi(spec) => &spec.instance_id,
+            Self::Codex(spec) => &spec.instance_id,
+            Self::Antigravity(spec) => &spec.instance_id,
+        }
+    }
+
+    pub fn driver(&self) -> ProviderDriverKind {
+        match self {
+            Self::Pi(_) => ProviderDriverKind::Pi,
+            Self::Codex(_) => ProviderDriverKind::Codex,
+            Self::Antigravity(_) => ProviderDriverKind::Antigravity,
+        }
+    }
+}
+
+fn resolve_binary_path(
+    instance_id: &ProviderInstanceId,
+    field: &str,
+    launch_override: Option<&String>,
+    saved_setting: Option<&String>,
+    default_binary: &str,
+    apply_server_settings: bool,
+) -> Result<String, ProviderRefreshError> {
+    let saved_norm = if apply_server_settings {
+        normalize_optional_setting_path(field, saved_setting.cloned(), true).map_err(|reason| {
+            ProviderRefreshError::InvalidConfig {
+                instance_id: instance_id.clone(),
+                reason,
+            }
+        })?
+    } else {
+        None
+    };
+
+    if let Some(launch) = launch_override {
+        let launch_norm = normalize_optional_setting_path(field, Some(launch.clone()), true)
+            .map_err(|reason| ProviderRefreshError::InvalidConfig {
+                instance_id: instance_id.clone(),
+                reason,
+            })?
+            .ok_or_else(|| ProviderRefreshError::InvalidConfig {
+                instance_id: instance_id.clone(),
+                reason: format!("launch override for `{field}` must not be empty."),
+            })?;
+        if let Some(saved) = saved_norm.as_deref()
+            && saved != launch_norm
+        {
+            warn!(
+                instance_id = %instance_id,
+                field,
+                "saved setting ignored because startup launch override takes precedence"
+            );
+        }
+        return Ok(launch_norm);
+    }
+
+    if let Some(saved) = saved_norm {
+        return Ok(saved);
+    }
+
+    normalize_optional_setting_path(field, Some(default_binary.to_owned()), true)
+        .map_err(|reason| ProviderRefreshError::InvalidConfig {
+            instance_id: instance_id.clone(),
+            reason,
+        })?
+        .ok_or_else(|| ProviderRefreshError::InvalidConfig {
+            instance_id: instance_id.clone(),
+            reason: format!("default binary for `{field}` must not be empty."),
+        })
+}
+
+fn resolve_gemini_dir(
+    spec: &AntigravityLaunchSpec,
+    settings: &ServerSettings,
+) -> Result<Option<PathBuf>, ProviderRefreshError> {
+    let saved_norm = if spec.apply_server_settings {
+        normalize_optional_setting_path("agyGeminiDir", settings.agy_gemini_dir.clone(), false)
+            .map_err(|reason| ProviderRefreshError::InvalidConfig {
+                instance_id: spec.instance_id.clone(),
+                reason,
+            })?
+    } else {
+        None
+    };
+
+    let env_override = spec
+        .env
+        .get(AGY_GEMINI_DIR_ENV)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned());
+
+    let effective = if let Some(ref launch_dir) = spec.launch_gemini_dir_override {
+        let launch_str = launch_dir.to_string_lossy().into_owned();
+        let launch_norm =
+            normalize_optional_setting_path(AGY_GEMINI_DIR_ENV, Some(launch_str), false)
+                .map_err(|reason| ProviderRefreshError::InvalidConfig {
+                    instance_id: spec.instance_id.clone(),
+                    reason,
+                })?
+                .ok_or_else(|| ProviderRefreshError::InvalidConfig {
+                    instance_id: spec.instance_id.clone(),
+                    reason: format!("launch override `{AGY_GEMINI_DIR_ENV}` must not be empty."),
+                })?;
+        if let Some(saved) = saved_norm.as_deref()
+            && saved != launch_norm
+        {
+            warn!(
+                instance_id = %spec.instance_id,
+                field = "agyGeminiDir",
+                "saved setting ignored because startup launch override takes precedence"
+            );
+        }
+        Some(PathBuf::from(launch_norm))
+    } else if let Some(env_dir) = env_override {
+        let env_norm = normalize_optional_setting_path(AGY_GEMINI_DIR_ENV, Some(env_dir), false)
+            .map_err(|reason| ProviderRefreshError::InvalidConfig {
+                instance_id: spec.instance_id.clone(),
+                reason,
+            })?;
+        if let (Some(effective_env), Some(saved)) = (env_norm.as_deref(), saved_norm.as_deref())
+            && saved != effective_env
+        {
+            warn!(
+                instance_id = %spec.instance_id,
+                field = "agyGeminiDir",
+                "saved setting ignored because custom environment override takes precedence"
+            );
+        }
+        env_norm.map(PathBuf::from)
+    } else {
+        saved_norm.map(PathBuf::from)
+    };
+
+    if let Some(ref dir) = effective
+        && let Ok(meta) = std::fs::metadata(dir)
+        && !meta.is_dir()
+    {
+        return Err(ProviderRefreshError::InvalidConfig {
+            instance_id: spec.instance_id.clone(),
+            reason: format!(
+                "Antigravity Gemini dir `{}` exists and is not a directory.",
+                dir.display()
+            ),
+        });
+    }
+
+    Ok(effective)
+}
+
+/// Resolves the effective [`PiAdapterConfig`] preserving launch arg and env precedence.
+pub fn resolve_pi_config(
+    spec: &PiLaunchSpec,
+    settings: &ServerSettings,
+) -> Result<PiAdapterConfig, ProviderRefreshError> {
+    let binary_path = resolve_binary_path(
+        &spec.instance_id,
+        "piBin",
+        spec.launch_binary_override.as_ref(),
+        settings.pi_bin.as_ref(),
+        &spec.default_binary,
+        spec.apply_server_settings,
+    )?;
+    let mut config = PiAdapterConfig::new(spec.instance_id.clone())
+        .with_binary_path(binary_path)
+        .with_extra_args(spec.extra_args.clone())
+        .with_env(spec.env.clone())
+        .with_extension_cache_dir(spec.extension_cache_dir.clone())
+        .with_request_timeout(spec.request_timeout);
+    if let Some(ref mcp) = spec.mcp {
+        config = config.with_mcp(mcp.clone());
+    }
+    Ok(config)
+}
+
+/// Resolves the effective [`CodexAdapterConfig`] preserving launch arg and env precedence.
+pub fn resolve_codex_config(
+    spec: &CodexLaunchSpec,
+    settings: &ServerSettings,
+) -> Result<CodexAdapterConfig, ProviderRefreshError> {
+    let binary_path = resolve_binary_path(
+        &spec.instance_id,
+        "codexBin",
+        spec.launch_binary_override.as_ref(),
+        settings.codex_bin.as_ref(),
+        &spec.default_binary,
+        spec.apply_server_settings,
+    )?;
+    Ok(CodexAdapterConfig::new(spec.instance_id.clone())
+        .with_binary_path(binary_path)
+        .with_extra_args(spec.extra_args.clone())
+        .with_env(spec.env.clone())
+        .with_request_timeout(spec.request_timeout)
+        .with_initialize_timeout(spec.initialize_timeout)
+        .with_model_list_timeout(spec.model_list_timeout))
+}
+
+/// Resolves the effective [`AntigravityAdapterConfig`] preserving launch arg and env precedence.
+pub fn resolve_antigravity_config(
+    spec: &AntigravityLaunchSpec,
+    settings: &ServerSettings,
+) -> Result<AntigravityAdapterConfig, ProviderRefreshError> {
+    let binary_path = resolve_binary_path(
+        &spec.instance_id,
+        "agyBin",
+        spec.launch_binary_override.as_ref(),
+        settings.agy_bin.as_ref(),
+        &spec.default_binary,
+        spec.apply_server_settings,
+    )?;
+    let gemini_dir = resolve_gemini_dir(spec, settings)?;
+    let mut config = AntigravityAdapterConfig::new(spec.instance_id.clone())
+        .with_binary_path(binary_path)
+        .with_extra_args(spec.extra_args.clone())
+        .with_env(spec.env.clone())
+        .with_request_timeout(spec.request_timeout);
+    if let Some(dir) = gemini_dir {
+        config = config.with_gemini_dir(dir);
+    }
+    if let Some(ref log_file) = spec.log_file {
+        config = config.with_log_file(log_file.clone());
+    }
+    Ok(config)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn validate_binary_candidate(
+    instance_id: &ProviderInstanceId,
+    binary_path: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(), ProviderRefreshError> {
+    let has_separator = binary_path.chars().any(std::path::is_separator);
+    if has_separator {
+        let path = Path::new(binary_path);
+        let meta = std::fs::metadata(path).map_err(|err| ProviderRefreshError::InvalidConfig {
+            instance_id: instance_id.clone(),
+            reason: format!("Configured binary `{binary_path}` is not accessible: {err}"),
+        })?;
+        if !meta.is_file() {
+            return Err(ProviderRefreshError::InvalidConfig {
+                instance_id: instance_id.clone(),
+                reason: format!("Configured binary `{binary_path}` is not a regular file."),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return Err(ProviderRefreshError::InvalidConfig {
+                    instance_id: instance_id.clone(),
+                    reason: format!("Configured binary `{binary_path}` is not executable."),
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    let path_var = env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(&paths) {
+            if is_executable_file(&dir.join(binary_path)) {
+                return Ok(());
+            }
+        }
+    }
+    Err(ProviderRefreshError::ProbeFailed {
+        instance_id: instance_id.clone(),
+        reason: format!("Configured binary `{binary_path}` was not found on PATH."),
+    })
+}
+
+fn ensure_probe_ready(
+    instance_id: &ProviderInstanceId,
+    status: ProviderStatus,
+) -> Result<ProviderStatus, ProviderRefreshError> {
+    match status {
+        ProviderStatus::Ready | ProviderStatus::Starting => Ok(status),
+        ProviderStatus::Unavailable { reason } => Err(ProviderRefreshError::ProbeFailed {
+            instance_id: instance_id.clone(),
+            reason,
+        }),
+        ProviderStatus::Error { message } => Err(ProviderRefreshError::ProbeFailed {
+            instance_id: instance_id.clone(),
+            reason: message,
+        }),
+    }
+}
+
+/// [`ProviderInstanceRebuilder`] backed by per-instance startup [`ProviderLaunchSpec`]s.
+#[derive(Clone, Default)]
+pub struct ConfiguredProviderRebuilder {
+    specs: Arc<RwLock<HashMap<ProviderInstanceId, ProviderLaunchSpec>>>,
+}
+
+impl ConfiguredProviderRebuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, spec: ProviderLaunchSpec) {
+        let mut map = self.specs.write().expect("provider specs lock poisoned");
+        map.insert(spec.instance_id().clone(), spec);
+    }
+
+    pub fn with_spec(self, spec: ProviderLaunchSpec) -> Self {
+        self.register(spec);
+        self
+    }
+
+    pub fn get(&self, instance_id: &ProviderInstanceId) -> Option<ProviderLaunchSpec> {
+        let map = self.specs.read().expect("provider specs lock poisoned");
+        map.get(instance_id).cloned()
+    }
+
+    pub fn remove(&self, instance_id: &ProviderInstanceId) -> Option<ProviderLaunchSpec> {
+        let mut map = self.specs.write().expect("provider specs lock poisoned");
+        map.remove(instance_id)
+    }
+}
+
+#[async_trait]
+impl ProviderInstanceRebuilder for ConfiguredProviderRebuilder {
+    fn manages_instance(&self, instance_id: &ProviderInstanceId) -> bool {
+        let map = self.specs.read().expect("provider specs lock poisoned");
+        map.contains_key(instance_id)
+    }
+
+    async fn rebuild_instance(
+        &self,
+        current: &RegisteredProvider,
+        settings: &ServerSettings,
+    ) -> Result<RebuiltProviderInstance, ProviderRefreshError> {
+        let instance_id = current.adapter.instance_id().clone();
+        let spec = self.get(&instance_id).ok_or_else(|| {
+            ProviderRefreshError::ReconfigureUnavailable {
+                instance_id: instance_id.clone(),
+                reason: "instance has no registered launch specification".to_owned(),
+            }
+        })?;
+
+        let expected_driver = current.adapter.driver();
+        let actual_driver = spec.driver();
+        if actual_driver != expected_driver {
+            return Err(ProviderRefreshError::DriverMismatch {
+                instance_id,
+                expected: expected_driver,
+                actual: actual_driver,
+            });
+        }
+
+        let (adapter, probe_status): (Arc<dyn ProviderAdapter>, ProviderStatus) = match spec {
+            ProviderLaunchSpec::Pi(pi_spec) => {
+                let config = resolve_pi_config(&pi_spec, settings)?;
+                let status = if !current.enabled {
+                    ProviderStatus::Unavailable {
+                        reason: "disabled".to_owned(),
+                    }
+                } else {
+                    validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
+                    let probed = cgear_provider_pi::probe_status_with_timeout(
+                        &config.binary_path,
+                        &config.env,
+                        pi_spec.probe_timeout,
+                    )
+                    .await;
+                    ensure_probe_ready(&instance_id, probed)?
+                };
+                (Arc::new(PiProviderAdapter::new(config)), status)
+            }
+            ProviderLaunchSpec::Codex(codex_spec) => {
+                let config = resolve_codex_config(&codex_spec, settings)?;
+                let status = if !current.enabled {
+                    ProviderStatus::Unavailable {
+                        reason: "disabled".to_owned(),
+                    }
+                } else {
+                    validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
+                    let probed = cgear_provider_codex::probe_status_with_timeout(
+                        &config.binary_path,
+                        &config.env,
+                        codex_spec.probe_timeout,
+                    )
+                    .await;
+                    ensure_probe_ready(&instance_id, probed)?
+                };
+                (Arc::new(CodexProviderAdapter::new(config)), status)
+            }
+            ProviderLaunchSpec::Antigravity(agy_spec) => {
+                let config = resolve_antigravity_config(&agy_spec, settings)?;
+                let status = if !current.enabled {
+                    ProviderStatus::Unavailable {
+                        reason: "disabled".to_owned(),
+                    }
+                } else {
+                    validate_binary_candidate(&instance_id, &config.binary_path, &config.env)?;
+                    let probed = cgear_provider_antigravity::probe_status_with_timeout(
+                        &config.binary_path,
+                        &config.env,
+                        agy_spec.probe_timeout,
+                    )
+                    .await;
+                    ensure_probe_ready(&instance_id, probed)?
+                };
+                (Arc::new(AntigravityProviderAdapter::new(config)), status)
+            }
+        };
+
+        let models = if !current.enabled {
+            Vec::new()
+        } else {
+            adapter.list_models().await.map_err(|err| {
+                ProviderRefreshError::ProbeFailed {
+                    instance_id: instance_id.clone(),
+                    reason: err.to_string(),
+                }
+            })?
+        };
+
+        let descriptor = ProviderInstanceDescriptor {
+            instance_id: adapter.instance_id().clone(),
+            driver: adapter.driver(),
+            display_name: current.display_name.clone(),
+            enabled: current.enabled,
+            status: probe_status,
+            capabilities: adapter.capabilities(),
+            models,
+        };
+
+        Ok(RebuiltProviderInstance {
+            adapter,
+            display_name: current.display_name.clone(),
+            enabled: current.enabled,
+            descriptor,
+        })
+    }
+}
