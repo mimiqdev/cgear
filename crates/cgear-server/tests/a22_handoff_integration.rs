@@ -789,3 +789,143 @@ async fn lifecycle_releases_thread_authorization_even_without_worker() -> Result
     }
     Ok(())
 }
+#[tokio::test]
+async fn startup_retries_only_authorized_exports_and_verifies_receipt() -> Result<()> {
+    use std::time::Duration;
+    let tmp = TempDir::new("cgear-handoff-recovery");
+    let dir = tmp.path().join("a");
+    let srv = spawn_test_server(&dir, "A").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let link = PeerLinkId::new("linked");
+    {
+        let db = srv.state.orchestrator.db().lock().unwrap();
+        cgear_core::PeerStore::insert_peer_link(
+            db.connection(),
+            &cgear_contracts::PeerLinkRecord {
+                id: link.clone(),
+                peer_environment_id: EnvironmentId::new("destination"),
+                peer_name: "B".into(),
+                peer_base_url: format!("http://{addr}"),
+                max_runtime_mode: RuntimeMode::FullAccess,
+                access_token_hint: "...stub".into(),
+                created_at: IsoDateTime::now(),
+                revoked_at: None,
+            },
+            "stub-token",
+        )?;
+    }
+    let unavailable = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = PeerHttpClient::default();
+    for name in ["revoked", "expired", "read_only", "active"] {
+        create_project_and_thread(
+            &srv,
+            name,
+            &tmp.path().join(name),
+            name,
+            RuntimeMode::FullAccess,
+        )
+        .await?;
+        let token = issue_token(&srv, name, RuntimeMode::ApprovalRequired)?;
+        let response = client
+            .post(&format!(
+                "{}/api/threads/{name}/handoff/start",
+                srv.base_url
+            ))
+            .bearer_auth(&token)
+            .json(&json!({"linkId":link,"mode":"conversation-only","targetProjectId":"dest"}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 502);
+        let db = srv.state.orchestrator.db().lock().unwrap();
+        let session = cgear_server::authenticate_bearer(&db, &token)?.session_id;
+        match name {
+            "revoked" => {
+                assert!(cgear_server::revoke_session(&db, &session)?);
+            }
+            "expired" => {
+                db.connection().execute("UPDATE auth_sessions SET expires_at='2000-01-01T00:00:00Z' WHERE session_id=?1", [session.as_str()])?;
+            }
+            "read_only" => {
+                db.connection().execute(
+                    "UPDATE auth_sessions SET scopes_json='[]' WHERE session_id=?1",
+                    [session.as_str()],
+                )?;
+            }
+            _ => (),
+        }
+    }
+    unavailable.abort();
+    let _ = unavailable.await;
+    drop(srv);
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls = received.clone();
+    let listener = TcpListener::bind(addr).await?;
+    let peer = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/api/peer/handoff/receive",
+            post(move |Json(body): Json<Value>| async move {
+                let mut receipt = body["thread"]["handoff"].clone();
+                calls
+                    .lock()
+                    .unwrap()
+                    .push(body["thread"]["id"].as_str().unwrap().to_string());
+                assert_eq!(body["thread"]["runtimeMode"], "approval-required");
+                receipt["status"] = json!("adopted");
+                Json(receipt)
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let state = AppState::new_with_worktrees_root(
+        Orchestrator::new(
+            Database::open(&dir.join("cgear.db"))?,
+            OrchestratorConfig::default(),
+        ),
+        ProviderRegistry::new(),
+        listener.local_addr()?,
+        dir.join("worktrees"),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(cgear_server::start_server_with_shutdown(
+        listener,
+        state.clone(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let record = state
+                .orchestrator
+                .get_thread_shell(&ThreadId::new("active"))
+                .unwrap()
+                .unwrap()
+                .handoff
+                .unwrap();
+            if record.error.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    stop.send(()).unwrap();
+    server.await??;
+    peer.abort();
+    assert_eq!(*received.lock().unwrap(), ["active"]);
+    let db = state.orchestrator.db().lock().unwrap();
+    for table in ["pending_handoff_exports", "handoff_retry_authority"] {
+        let count: i64 =
+            db.connection()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(count, 3, "{table}");
+    }
+    Ok(())
+}

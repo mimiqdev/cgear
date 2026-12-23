@@ -458,7 +458,7 @@ async fn adopt_handoff_with_authority_protects_target_env_and_existing_threads()
         portable_context: String::new(),
         workspace_bundle: None,
         target_project_id: Some(dst_project.clone()),
-    }).await.unwrap();
+    }, None).await.unwrap();
 
     let mut bad_hb_shell = source.get_thread_shell(&released_tid).unwrap().unwrap();
     bad_hb_shell.handoff = Some(active_handoff_record(

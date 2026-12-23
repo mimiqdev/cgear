@@ -1047,7 +1047,7 @@ async fn thread_handoff_state_machine_and_handback() {
         workspace_bundle: None,
         target_project_id: Some(dst_project),
     };
-    let released = source.mark_handoff_released(&payload).await.unwrap();
+    let released = source.mark_handoff_released(&payload, None).await.unwrap();
     assert_eq!(released.status, ThreadHandoffStatus::Released);
     assert!(source.cancel_handoff(&offered2.id).await.is_err());
 

@@ -160,7 +160,7 @@ pub(crate) async fn post_handoff_start(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     // Keep the export and delivery alive if the initiating browser disconnects.
-    tokio::spawn(send_transfer(state, ThreadId::new(thread_id), req, session.max_runtime_mode))
+    tokio::spawn(send_transfer(state, ThreadId::new(thread_id), req, session.max_runtime_mode, session.session_id))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
 }
@@ -170,7 +170,9 @@ async fn send_transfer(
     tid: ThreadId,
     req: StartHandoffRequest,
     caller_ceiling: RuntimeMode,
+    session_id: cgear_contracts::SessionId,
 ) -> ApiResult<ThreadHandoffRecord> {
+    let caller_ceiling = narrow_runtime_mode(caller_ceiling, state.orchestrator.config().host_max_runtime_mode);
 
     let (link, peer_token) = {
         let db = state
@@ -299,7 +301,7 @@ async fn send_transfer(
     let released = if retrying {
         offered
     } else {
-        match state.orchestrator.mark_handoff_released(&transfer_payload).await {
+        match state.orchestrator.mark_handoff_released(&transfer_payload, Some((&req.link_id, &session_id))).await {
             Ok(record) => record,
             Err(err) => {
                 let _ = state.orchestrator.cancel_handoff(&offered.id).await;
@@ -308,6 +310,18 @@ async fn send_transfer(
         }
     };
 
+    deliver(&state, &link, &peer_token, transfer_payload, released, caller_ceiling, retrying).await
+}
+
+async fn deliver(
+    state: &AppState,
+    link: &cgear_contracts::PeerLinkRecord,
+    peer_token: &str,
+    transfer_payload: HandoffTransferPayload,
+    released: ThreadHandoffRecord,
+    caller_ceiling: RuntimeMode,
+    retrying: bool,
+) -> ApiResult<ThreadHandoffRecord> {
     // 4. Push the payload to the target peer.
     //    - On deterministic 4xx peer rejection (e.g. missing target project), target did not
     //      adopt: transition handoff to Failed so source is unlocked.
@@ -316,7 +330,7 @@ async fn send_transfer(
     if let Err(err) = peer_post_handoff_receive(
         &state.http_client,
         &link.peer_base_url,
-        &peer_token,
+        peer_token,
         &transfer_payload,
         narrow_runtime_mode(link.max_runtime_mode, caller_ceiling),
     )
@@ -553,3 +567,7 @@ pub(crate) async fn post_handoff_cancel(
         })?;
     Ok(Json(cancelled))
 }
+
+
+mod recovery;
+pub(crate) use recovery::recover_handoffs;

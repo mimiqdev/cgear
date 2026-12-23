@@ -365,6 +365,13 @@ CREATE TABLE IF NOT EXISTS pending_handoff_exports (
     payload BLOB NOT NULL
 );
 
+-- An unattended retry is authorized only by the originating session and peer link.
+CREATE TABLE IF NOT EXISTS handoff_retry_authority (
+    handoff_id TEXT PRIMARY KEY REFERENCES pending_handoff_exports(handoff_id) ON DELETE CASCADE,
+    link_id TEXT NOT NULL REFERENCES peer_links(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES auth_sessions(session_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_thread_handoffs_thread
     ON thread_handoffs(thread_id, created_at DESC);
 

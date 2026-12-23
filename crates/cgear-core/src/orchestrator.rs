@@ -1077,6 +1077,7 @@ impl Orchestrator {
     pub async fn mark_handoff_released(
         &self,
         payload: &HandoffTransferPayload,
+        authority: Option<(&cgear_contracts::PeerLinkId, &cgear_contracts::SessionId)>,
     ) -> Result<ThreadHandoffRecord> {
         let handoff_id = &payload.handoff_id;
         let bytes = serde_json::to_vec(payload)?;
@@ -1106,6 +1107,12 @@ impl Orchestrator {
             let meta = validate_handoff_export(payload, &record)?;
             tx.execute("INSERT INTO pending_handoff_exports (handoff_id, payload) VALUES (?1, ?2)",
                 params![handoff_id.as_str(), bytes])?;
+            if let Some((link, session)) = authority {
+                tx.execute(
+                    "INSERT INTO handoff_retry_authority (handoff_id, link_id, session_id) VALUES (?1, ?2, ?3)",
+                    params![handoff_id.as_str(), link.as_str(), session.as_str()],
+                )?;
+            }
             record.summary = meta.summary.clone();
             record.status = ThreadHandoffStatus::Released;
             // A lost HTTP response or host restart must leave a resumable, read-only source.
@@ -1149,7 +1156,7 @@ impl Orchestrator {
                     && thread.handoff.as_ref().is_some_and(|current| current.id == record.id),
                 "handoff is no longer current"
             );
-            if record.error.is_none() {
+            if record.error.is_none() || record.error == error {
                 updated = Some(record);
                 return Ok(InternalWrite::default());
             }

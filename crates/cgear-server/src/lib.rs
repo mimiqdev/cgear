@@ -51,9 +51,12 @@ where
 {
     let scheduler = TaskScheduler::start(state.orchestrator.clone());
     let pr_watcher = PrWatcherRunner::start(state.orchestrator.clone(), state.pr_watcher.clone());
-    let served = axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let recovery = handoff::recover_handoffs(state.clone());
+    let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(shutdown);
+    let served = tokio::select! {
+        result = async { server.await } => result,
+        _ = recovery => unreachable!("handoff recovery loop terminated"),
+    };
     pr_watcher.shutdown().await;
     scheduler.shutdown().await;
     served?;
