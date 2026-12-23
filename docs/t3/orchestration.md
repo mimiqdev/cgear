@@ -4,6 +4,19 @@
 
 **移植目标**。同一任务从 NSH 或受管 Agent 发起，都应在同一线程树里出现，受同一权限机制管理。用户换到另一台设备能接着审批、发消息、看结果或停止。提供方无需修改自身源码，需要具备可配置的 MCP、桥接或扩展入口。没有这些能力时明确标为不支持。
 
+## Goal 等待子任务（2026-12-23）
+
+对照 T3 Code `739704f1` 的 `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts`（goalHolds）和 `packages/contracts/src/orchestrationV2.ts`（delegated_task.wake-policy）。C-Gear 在 Rust 编排层统一处理服务端 Goal 续跑。提供方自行续跑的机制独立于此规则。
+
+父线程收到 TurnSettled 时先识别完成和取消标记。若目标仍活跃，[调度逻辑](../../crates/cgear-core/src/orchestrator.rs)在同一事务内[检查整个父线程的委派](../../crates/cgear-core/src/projection.rs)，包括前几轮创建的子任务。
+
+- 排队或执行中的 `on_complete` 和 `settled_only` 子任务可以在父线程空闲时唤醒它。等待时保留活跃目标，不增加迭代次数，不追加 Goal 提示。用户已经排队的消息仍按队列规则处理。
+- 子任务先结束时，尚待投递的 `on_complete` 成功或失败回执也可接手续跑。检查邮箱与投递任务，排除已消费、已处置及不再投递的结果。`settled_only` 在父线程忙时结束不会产生回执。
+- `silent` 不承担唤醒责任。最后一个结果唤醒父线程后，若该轮仍未完成目标且没有其他待唤醒的子任务，恢复原有 Goal 迭代规则。正常回执仍逐条投递。
+- 这项判断只在父轮结束时执行。若用户在父线程空闲后取消最后一个子任务、改为静默或处置通知，这些操作本身不启动新一轮。
+
+[回归测试](../../crates/cgear-core/tests/restart_continuation_integration.rs)覆盖两个子任务依次返回、先于父轮完成、静默、完成标记、失败回执、处置与用户排队。测试使用内存 SQLite 和模拟服务商。
+
 ## 三种方向分别处理
 
 | 调用者与服务 | 上游路径 | 对 mmq 的意义 |

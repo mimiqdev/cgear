@@ -1528,6 +1528,39 @@ impl ProjectionStore {
         Ok(())
     }
 
+    /// A result wake replaces a synthetic goal turn. Check the whole parent thread:
+    /// sibling tasks can outlive both the delegating run and earlier result wakes.
+    pub(crate) fn expects_delegated_wake(
+        conn: &Connection,
+        parent_thread_id: &ThreadId,
+    ) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM delegated_tasks t
+                WHERE t.parent_thread_id = ?1 AND t.notification_disposed_at IS NULL
+                  AND t.wake_policy IN ('on_complete', 'settled_only')
+                  AND t.status IN ('queued', 'running')
+             ) OR EXISTS (
+                SELECT 1 FROM notification_mailbox n
+                JOIN delegated_tasks t ON t.task_id = n.source_id
+                WHERE n.thread_id = ?1 AND n.source_kind = 'delegated_task'
+                  AND n.status IN ('pending', 'claimed')
+                  AND t.notification_disposed_at IS NULL AND t.wake_policy = 'on_complete'
+                  AND t.work_state IN ('result_available', 'failed')
+                  AND EXISTS (
+                    SELECT 1 FROM effect_outbox e
+                    WHERE e.lane = 'notification' AND e.thread_id = ?1
+                      AND e.effect_type = 'deliverDelegatedResult'
+                      AND json_extract(e.payload_json, '$.taskId') = t.task_id
+                      AND (e.status = 'running' OR (e.status = 'pending' AND n.status = 'pending'))
+                  )
+             )",
+            [parent_thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .context("failed to check delegated goal wake")
+    }
+
     pub fn list_delegated_tasks(
         conn: &Connection,
         parent_thread_id: &ThreadId,

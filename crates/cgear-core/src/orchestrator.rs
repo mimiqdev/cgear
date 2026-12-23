@@ -2178,7 +2178,9 @@ impl Orchestrator {
                         } else if check_text.contains("<!-- GOAL_CANCELLED -->") {
                             goal.status = ThreadGoalStatus::Cancelled;
                             goal.updated_at = completed_at.clone();
-                        } else {
+                        } else if !ProjectionStore::expects_delegated_wake(tx, &thread_id)? {
+                            // Waiting for a child neither consumes the goal budget nor
+                            // schedules a competing turn. User queue promotion stays independent.
                             goal.iterations = goal.iterations.saturating_add(1);
                             goal.updated_at = completed_at.clone();
                             if !is_antigravity

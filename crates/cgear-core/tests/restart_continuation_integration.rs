@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgear_contracts::{
-    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskWorkState,
+    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskWorkState, DelegatedWakePolicy,
     EnvironmentId, InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand,
     ProjectId, ProviderAdapter, ProviderAdapterError, ProviderApprovalCapabilities,
     ProviderCapabilities, ProviderDriverKind, ProviderEvent, ProviderInstanceId,
@@ -738,4 +738,186 @@ async fn ineligible_threads_are_not_continued_and_shutdown_never_enqueues() {
             .status,
         ThreadHandoffStatus::Offered
     );
+}
+
+async fn delegate_for_goal(
+    orch: &Orchestrator,
+    parent: &ThreadId,
+    run: &RunId,
+    policy: DelegatedWakePolicy,
+) -> cgear_contracts::DelegatedTaskRecord {
+    let (task, receipt) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: parent.clone(),
+            parent_run_id: run.clone(),
+            title: "Review".to_owned(),
+            task: "Inspect the changes".to_owned(),
+            role: None,
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: policy,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    task
+}
+
+#[tokio::test]
+async fn goal_waits_across_parent_turns_until_last_child_wakes_it() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(TestProviderAdapter::new("mock", false)),
+        "Mock",
+        true,
+    );
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &parent, run.clone(), "/goal Review both").await,
+        CommandReceiptStatus::Accepted
+    );
+    let first = delegate_for_goal(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    let second = delegate_for_goal(&orch, &parent, &run, DelegatedWakePolicy::SettledOnly).await;
+    let running = |id: &ThreadId| {
+        let detail = orch.get_thread_detail(id).unwrap().unwrap();
+        detail.runs.last().unwrap().status == RunStatus::Running
+    };
+    wait_until(Duration::from_secs(5), || {
+        running(&parent) && running(&first.child_thread_id) && running(&second.child_thread_id)
+    })
+    .await;
+    settle_run(&orch, &parent, &run, Some("Waiting")).await;
+    for (index, task) in [first, second].iter().enumerate() {
+        let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        assert_eq!(detail.runs.len(), index + 1);
+        assert_eq!(detail.thread.status, ThreadStatus::Idle);
+        let goal = detail.thread.goal.unwrap();
+        assert_eq!(goal.status, ThreadGoalStatus::Active);
+        assert_eq!(goal.iterations, 0);
+        settle_run(
+            &orch,
+            &task.child_thread_id,
+            task.child_run_id.as_ref().unwrap(),
+            Some("Reviewed"),
+        )
+        .await;
+        wait_until(Duration::from_secs(5), || running(&parent)).await;
+        let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        let wake = detail.thread.active_run_id.unwrap();
+        assert!(detail.items.iter().any(|item| matches!(item,
+            TurnItem::UserMessage { run_id: Some(id), sender_thread_id: Some(sender), .. }
+            if id == &wake && sender == &task.child_thread_id
+        )));
+        settle_run(&orch, &parent, &wake, Some("Checking")).await;
+    }
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 4);
+    assert_eq!(detail.thread.goal.unwrap().iterations, 1);
+    assert_eq!(detail.items.iter().filter(|item| matches!(item,
+        TurnItem::UserMessage { text, .. } if text.starts_with("Continue working toward the goal:")
+    )).count(), 1);
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn goal_only_defers_for_an_expected_delegated_wake() {
+    use DelegatedWakePolicy::*;
+    for (policy, child_first, marker, expected_runs) in [
+        (Silent, false, None, 2),
+        (OnComplete, true, None, 1),
+        (SettledOnly, true, None, 2),
+        (OnComplete, false, Some("<!-- GOAL_COMPLETE -->"), 1),
+    ] {
+        let orch = make_orchestrator();
+        let project = create_project(&orch).await;
+        let parent = create_thread(&orch, &project, "Parent").await;
+        let run = RunId::generate();
+        send_message(&orch, &parent, run.clone(), "/goal Review").await;
+        let task = delegate_for_goal(&orch, &parent, &run, policy).await;
+        if child_first {
+            settle_run(
+                &orch,
+                &task.child_thread_id,
+                task.child_run_id.as_ref().unwrap(),
+                Some("Done"),
+            )
+            .await;
+        }
+        settle_run(&orch, &parent, &run, marker).await;
+        let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        assert_eq!(
+            detail.runs.len(),
+            expected_runs,
+            "{policy:?}, child_first={child_first}"
+        );
+        if marker.is_some() {
+            assert_eq!(
+                detail.thread.goal.unwrap().status,
+                ThreadGoalStatus::Completed
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn goal_wait_preserves_user_queue_and_respects_failure_disposal() {
+    for dispose in [false, true] {
+        let orch = make_orchestrator();
+        let project = create_project(&orch).await;
+        let parent = create_thread(&orch, &project, "Parent").await;
+        let run = RunId::generate();
+        send_message(&orch, &parent, run.clone(), "/goal Review").await;
+        let child = delegate_for_goal(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+        let queued = RunId::generate();
+        let receipt = orch
+            .dispatch(OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: parent.clone(),
+                run_id: queued.clone(),
+                text: "One more constraint".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+        settle_run(&orch, &parent, &run, None).await;
+        let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        assert_eq!(detail.thread.active_run_id, Some(queued.clone()));
+        assert_eq!(detail.thread.goal.unwrap().iterations, 0);
+        orch.ingest_provider_event(ProviderEvent::TurnFailed {
+            thread_id: child.child_thread_id,
+            run_id: child.child_run_id.unwrap(),
+            native_turn_id: None,
+            message: "review failed".to_owned(),
+            code: None,
+            retryable: false,
+            failed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+        if dispose {
+            let receipt = orch
+                .dispose_delegated_task_notification(parent.clone(), child.task_id)
+                .await
+                .unwrap();
+            assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+        }
+        settle_run(&orch, &parent, &queued, None).await;
+        let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+        assert_eq!(detail.runs.len(), if dispose { 3 } else { 2 });
+        assert_eq!(detail.thread.active_run_id.is_some(), dispose);
+    }
 }
