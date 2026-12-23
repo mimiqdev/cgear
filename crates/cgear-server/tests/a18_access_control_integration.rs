@@ -502,6 +502,17 @@ async fn invite_expiration_bounds_and_privilege_narrowing() {
     let (status, body) = http_request(
         harness.addr,
         "POST",
+        "/api/ws-ticket",
+        &[("Authorization", &access_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let ticket: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ticket["scopes"], json!(["access:read", "access:write"]));
+    let (status, body) = http_request(
+        harness.addr,
+        "POST",
         "/api/invites",
         &[
             ("Authorization", &access_auth),

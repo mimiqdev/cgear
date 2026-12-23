@@ -77,6 +77,14 @@ pub struct PairingExchangeResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WsTicketResponse {
+    pub ticket: String,
+    pub expires_at: String,
+    pub scopes: Vec<AuthScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub session_id: SessionId,
     pub device_label: String,

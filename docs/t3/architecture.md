@@ -1,5 +1,7 @@
 # T3 Code 移植设计审查
 
+2026-12-24 [A18 会话权限](audit/a18-session-scopes.md) 随配对和连接票据返回。客户端按环境在内存中维护授权，服务端逐次验证。运行模式上限与管理权限分别判断。
+
 2026-12-24 [A24](audit/a24-batch1.md) 在当前 schema.sql 增加 delegated_completion_delivery，任务删除时级联清理。启动时建表，doctor 检查表是否存在。适配器接受结果后，任务投递事件与出箱成功同事务提交。
 
 2026-12-23 [命令输出](audit/a47-batch1.md)走 subscribeCommandOutput / unsubscribeCommandOutput，按 threadId 与 itemId 隔离。commandOutput 携带 seq、kind、text、truncated、running。使用 64 KiB 尾部，截断与结束时整段替换。NSH 仅在展开时订阅。[计划保存](audit/b33-batch1.md)的首次文件写入使用 createOnly，目标已存在时返回冲突。确认覆盖使用预览版本的 expectedSha256。

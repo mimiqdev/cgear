@@ -169,7 +169,7 @@ test("supervisor reconnects and resubscribes with committed sequences", async ()
   globalThis.fetch = async (input: string | URL | Request) => {
     const url = String(input);
     if (url.endsWith("/api/ws-ticket")) {
-      return new Response(JSON.stringify({ ticket: `ticket-${connections.length + 1}` }), {
+      return new Response(JSON.stringify({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${connections.length + 1}` }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -375,7 +375,7 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
   globalThis.fetch = async (input: string | URL | Request) => {
     const url = String(input);
     if (url.endsWith("/api/ws-ticket")) {
-      return new Response(JSON.stringify({ ticket: `ticket-${connections.length + 1}` }), {
+      return new Response(JSON.stringify({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${connections.length + 1}` }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -530,7 +530,7 @@ test("registry auto-connects all environments and switches project+thread", asyn
     const url = String(input);
     const port = url.includes(":8081") ? "8081" : "8082";
     if (url.endsWith("/api/ws-ticket")) {
-      return new Response(JSON.stringify({ ticket: `ticket-${port}` }), {
+      return new Response(JSON.stringify({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${port}` }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });

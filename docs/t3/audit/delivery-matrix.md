@@ -15,7 +15,7 @@
 |---|---|---|---|---|
 | [A15 命令行](review-runtime.md#L15) | 服务 | [部分已测](a15-batch1.md) | - | 无桌面启动与命令退出状态 |
 | [A16 环境寻址](review-runtime.md#L16) | 连接 | [部分已测](a16-batch1.md) | A15 | 换地址后仍识别同一环境 |
-| [A18 配对授权](review-runtime.md#L18) | 服务 | [部分已测](a18-batch1.md) | A16 | 邀请过期、撤销和逐操作授权 |
+| [A18 配对授权](review-runtime.md#L18) | 服务 | [部分已测](a18-batch1.md) | A16 | 邀请过期、撤销、逐操作授权与[票据权限刷新](a18-session-scopes.md) |
 | [A19 凭据存储](review-runtime.md#L19) | 连接 | [部分已测](a19-batch1.md) | A18 | 分离凭据，退出清理与密钥环降级 |
 | [A42 线程状态同步](review-runtime.md#L27) | 运行 | [部分已测](a42-batch1.md) | - | 快照与增量序号去重 |
 | [A17 连接恢复](review-runtime.md#L17) | 连接 | [部分已测](a17-batch1.md) | A16、A42 | 重连补漏，离线不阻塞其他环境 |
@@ -77,7 +77,7 @@
 | [A12 快捷键](review-ui.md#L31) | 工作台 | [Web 部分已测](a12-batch1.md) | A10 | 快捷键冲突和输入区优先级 |
 | [A07 命令面板](review-ui.md#L26) | 工作台 | [Web 部分已测](a07-batch1.md) | B01、A06、A12 | 分层命令、设置直达、焦点恢复 |
 | [A08 通知](review-ui.md#L27) | 工作台 | [Web 部分已测](a08-batch1.md) | A17、A35、A36 | 多端通知去重和跳转 |
-| [A13 MCP 配置](review-ui.md#L32) | 工作台 | [Web 部分已测](a13-batch1.md) | A25、A10 | MCP 配置、状态与作用域 |
+| [A13 MCP 配置](review-ui.md#L32) | 工作台 | [Web 部分已测](a13-batch1.md) | A25、A10 | MCP 配置、状态与[会话写权限](a18-session-scopes.md) |
 | [A14 诊断](review-ui.md#L33) | 工作台 | [Web 部分已测](a14-batch1.md) | A17、A52 | 诊断展示与故障恢复提示 |
 
 ## 4 · 21 项

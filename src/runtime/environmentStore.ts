@@ -3,6 +3,7 @@ import { CommandOutputStreams } from "./commandOutput";
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import type {
+  AuthScope,
   EnvironmentDescriptor,
   EnvironmentId,
   PeerLinkId,
@@ -104,6 +105,7 @@ export class EnvironmentStore {
   readonly commandOutputs = new CommandOutputStreams();
   readonly environmentId: EnvironmentId;
 
+  readonly sessionScopes = signal<readonly AuthScope[]>([]);
   readonly connectionState: Signal<ConnectionState> = signal<ConnectionState>("disconnected");
   readonly lastError: Signal<string | null> = signal<string | null>(null);
   readonly descriptor: Signal<EnvironmentDescriptor | null> =
@@ -905,6 +907,7 @@ export class EnvironmentStore {
   reset(): void {
     this.commandOutputs.reset();
     batch(() => {
+      this.sessionScopes.set([]);
       this.connectionState.set("disconnected");
       this.lastError.set(null);
       this.descriptor.set(null);

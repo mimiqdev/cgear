@@ -2,6 +2,7 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import { narrowRuntimeMode } from "../contracts";
 import type {
+  AuthScope,
   Actor,
   ApprovalDecision,
   AuthorizedSessionInfo,
@@ -763,6 +764,7 @@ export class ClientRegistry {
       const environmentProviders = (response.environment.providers ?? []).map(
         cloneProviderDescriptor,
       );
+      store.sessionScopes.set([...response.scopes]);
       store.setDescriptor(response.environment);
       store.setProviders(environmentProviders);
 
@@ -3134,6 +3136,12 @@ export class ClientRegistry {
       if (connection !== undefined) entries.push(connection);
     }
     return entries;
+  }
+
+  hasSessionScope(environmentId: EnvironmentId | null, scope: AuthScope): boolean {
+    this.connectionsRevision();
+    if (environmentId === null) return false;
+    return this.connections.get(environmentId)?.store.sessionScopes().includes(scope) ?? false;
   }
 
   getStore(environmentId: EnvironmentId): EnvironmentStore | null {

@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-24 [A18 / A13](a18-session-scopes.md) 环境会话权限随配对与 WS 票据刷新，MCP 配置区按 access:write 禁用写操作。B50 独立授权与宿主能力仍待接入。
+
 2026-12-24 已升级至 NSH 0.11.0（02c8f4f）。类型检查、479 项测试与 Web 打包通过，见[能力复核](../coverage.md)。
 
 2026-12-24 [A65](a65-ui-batch2.md) 同文件同侧范围批注、引用和重定位通过 18 项定向检查。统一与并排视图的 Shift 点击已通过隔离 Chromium 验证，跨页面刷新持久化待补。

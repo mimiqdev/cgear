@@ -1,8 +1,9 @@
 import { connect, type WebSocketConnection } from "websocket";
 
-import { PROTOCOL_VERSION } from "../contracts";
+import { AUTH_SCOPES, PROTOCOL_VERSION, type AuthScope } from "../contracts";
 import type {
   AuthorizedSessionInfo,
+  WsTicketResponse,
   ChatAttachment,
   CheckpointRecord,
   CiLogsResponse,
@@ -88,11 +89,6 @@ export interface DirectTarget {
   host: string;
   port: number;
   useTls: boolean;
-}
-
-export interface WsTicketResponse {
-  ticket: string;
-  expiresAt?: string;
 }
 
 export function formatHost(host: string): string {
@@ -424,6 +420,10 @@ export async function fetchEnvironmentDescriptor(
   return payload as unknown as EnvironmentDescriptor;
 }
 
+function isScopeList(value: unknown): value is AuthScope[] {
+  return Array.isArray(value) && value.every(scope => AUTH_SCOPES.includes(scope));
+}
+
 export async function exchangePairingCode(
   baseUrl: string,
   request: PairingExchangeRequest,
@@ -435,6 +435,7 @@ export async function exchangePairingCode(
   });
   if (
     !isRecord(payload) ||
+    !isScopeList(payload.scopes) ||
     typeof payload.accessToken !== "string" ||
     payload.accessToken.trim() === "" ||
     typeof payload.sessionId !== "string" ||
@@ -578,13 +579,9 @@ export async function mintWsTicket(
     body: JSON.stringify({}),
     ...(signal !== undefined ? { signal } : {}),
   });
-  if (typeof payload === "string" && payload !== "") {
-    return { ticket: payload };
-  }
-  if (isRecord(payload) && typeof payload.ticket === "string" && payload.ticket !== "") {
-    const response: WsTicketResponse = { ticket: payload.ticket };
-    if (typeof payload.expiresAt === "string") response.expiresAt = payload.expiresAt;
-    return response;
+  if (isRecord(payload) && typeof payload.ticket === "string" && payload.ticket !== "" &&
+      typeof payload.expiresAt === "string" && isScopeList(payload.scopes)) {
+    return { ticket: payload.ticket, expiresAt: payload.expiresAt, scopes: payload.scopes };
   }
   throw new Error("Invalid WebSocket ticket response.");
 }

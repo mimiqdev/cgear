@@ -371,6 +371,7 @@ test("supervisor enters auth_error on 401 ticket without retrying", async () => 
   };
   try {
     const store = new EnvironmentStore("env-auth");
+    store.sessionScopes.set(["access:write"]);
     const supervisor = new EnvironmentSupervisor({
       environmentId: "env-auth",
       target: { host: "127.0.0.1", port: 1, useTls: false },
@@ -381,6 +382,7 @@ test("supervisor enters auth_error on 401 ticket without retrying", async () => 
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(store.connectionState()).toBe("auth_error");
     expect(store.lastError()).toBe("Device revoked");
+    expect(store.sessionScopes()).toEqual([]);
     expect(calls).toBe(1);
     supervisor.retryNow();
     await new Promise((resolve) => setTimeout(resolve, 30));

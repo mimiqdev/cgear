@@ -263,7 +263,7 @@ test("supervisor blocks incompatible protocolVersion without leaking credentials
     if (url.endsWith("/api/environment")) {
       return json(makeDescriptor("env-proto", "Proto Host", "10.0.0.1:8080", serverProtocol));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket-1" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-1" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("unexpected", { status: 500 });
   };
@@ -343,7 +343,7 @@ test("supervisor blocks missing protocolVersion on initial connect and blocks mi
       envAuthHeaders.push(authHeader(init));
       return json(makeDescriptor("env-mid", "Mid Host", "10.0.0.2:8080", serverProtocol, omitProtocol));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket-mid" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-mid" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };
@@ -433,7 +433,7 @@ test("registry pairAndConnect rejects incompatible protocolVersion without savin
     if (url.endsWith("/api/environment")) {
       return json(makeDescriptor("env-a", "Host A", "10.0.0.1:8081", PROTOCOL_VERSION));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket-a" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-a" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };
@@ -492,7 +492,7 @@ test("healthy wakeup probe resubscribes streams with committed cursors without d
     if (url.endsWith("/api/environment")) {
       return json(makeDescriptor("env-wake", "Wake Host", "10.0.0.3:8080"));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket-wake" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-wake" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };
@@ -643,7 +643,7 @@ test("dead half-open socket probe timeout reconnects immediately, restores main+
       return json(makeDescriptor("env-dead", "Dead Socket Host", "10.0.0.4:8080"));
     }
     if (url.endsWith("/api/ws-ticket")) {
-      return json({ ticket: `ticket-${connections.length + 1}` });
+      return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${connections.length + 1}` });
     }
     if (url.endsWith("/api/providers")) {
       providerCalls += 1;
@@ -805,7 +805,7 @@ test("network-online wakeup resets backoff sleep and application-active-long abo
       }
       return json(makeDescriptor("env-backoff", "Backoff Host", "10.0.0.5:8080"));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket-b" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-b" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };
@@ -871,7 +871,7 @@ test("offline and protocol-blocked environments do not block healthy environment
       if (url.endsWith("/api/environment")) {
         return json(makeDescriptor("env-ok", "Healthy", "10.0.0.3:8083", PROTOCOL_VERSION));
       }
-      if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket-ok" });
+      if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-ok" });
       if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     }
     return new Response("not found", { status: 404 });

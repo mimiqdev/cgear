@@ -1,6 +1,7 @@
 import { batch } from "nsh";
 
 import type {
+  AuthScope,
   CommandReceipt,
   EnvironmentDescriptor,
   EnvironmentId,
@@ -679,6 +680,7 @@ export class EnvironmentSupervisor {
       }
 
       let ticket: string | undefined;
+      let scopes: AuthScope[] = [];
 
       try {
         const ticketResponse = await mintWsTicket(
@@ -687,6 +689,7 @@ export class EnvironmentSupervisor {
           attemptAbort.signal,
         );
         ticket = ticketResponse.ticket;
+        scopes = ticketResponse.scopes;
       } catch (error) {
         if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
           return { kind: "stopped" };
@@ -719,6 +722,9 @@ export class EnvironmentSupervisor {
         };
       }
 
+      // Publish only after checking the attempt generation. A replaced session
+      // can finish its ticket request after a new pairing has taken ownership.
+      this.store.sessionScopes.set(scopes);
       let socket: RpcWebSocket | null = null;
       let socketGeneration = this.connectGeneration;
       let socketScope: SocketScope | null = null;
@@ -1299,6 +1305,7 @@ export class EnvironmentSupervisor {
   private enterAuthError(message: string): void {
     if (this.stopped || this.authFailed) return;
     this.authFailed = true;
+    this.store.sessionScopes.set([]);
     this.running = false;
     this.loopGeneration += 1;
     this.attemptGeneration += 1;

@@ -76,7 +76,7 @@ function initialBetaServers(): McpServerConfig[] {
   ];
 }
 
-function createMockBackend() {
+function createMockBackend(readOnlyAlpha = false) {
   const servers: Record<"alpha" | "beta", McpServerConfig[]> = {
     alpha: initialAlphaServers(),
     beta: initialBetaServers(),
@@ -175,7 +175,7 @@ function createMockBackend() {
         accessToken: "synth-tok-alpha",
         maxRuntimeMode: "full-access",
         expiresAt: "2027-01-01T00:00:00Z",
-        scopes: ["orchestration:read", "orchestration:operate", "access:read", "access:write"],
+        scopes: readOnlyAlpha ? ["access:read"] : ["orchestration:read", "orchestration:operate", "access:read", "access:write"],
         environment: makeEnvironment("env-alpha", "Alpha", 7495),
       },
     }),
@@ -191,8 +191,8 @@ function createMockBackend() {
       },
     }),
     "POST http://127.0.0.1:*/api/ws-ticket": () => ({
-      status: 401,
-      body: { code: "unauthorized", message: "no ws", retryable: false },
+      status: 503,
+      body: { code: "unavailable", message: "no ws", retryable: true },
     }),
     "GET http://127.0.0.1:*/api/settings": () => ({
       status: 200,
@@ -417,6 +417,30 @@ test("isolates environments from stale async responses, handles 403 permission d
     await app.waitFor("id:settings-search-result-mcp-add");
     await app.press("id:settings-search-result-mcp-add");
     await app.waitFor("id:settings-mcp-add");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("read-only pairing blocks edits before dispatch and switching to a writer restores controls", async () => {
+  const backend = createMockBackend(true);
+  const app = await open("./mcpSettingsPanel.fixture.tsx", {
+    platform: "linux", width: 1180, height: 760, network: backend.network,
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.press("id:fixture-open-mcp");
+    await app.waitUntil(() => app.texts().includes("Alpha Docs"));
+    await app.waitFor("id:settings-mcp-permission-notice");
+    await app.press("id:mcp-edit-alpha-stdio").catch(() => {});
+    expect(app.shows("id:mcp-edit-name-alpha-stdio")).toBe(false);
+    expect(backend.recorded.filter(r => r.method !== "GET").length).toBe(0);
+    await app.press("id:settings-scope-environment");
+    await app.press("text:Beta");
+    await app.waitUntil(() => app.texts().includes("Beta Search"));
+    expect(app.shows("id:settings-mcp-permission-notice")).toBe(false);
+    await app.press("id:settings-mcp-add");
+    await app.waitFor("id:settings-mcp-new-name-error");
   } finally {
     app.dispose();
   }

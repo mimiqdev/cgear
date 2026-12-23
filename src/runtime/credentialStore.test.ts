@@ -579,7 +579,7 @@ test("ClientRegistry with separated CredentialStore preserves A16 rollback, relo
     }
     if (url.endsWith("/api/ws-ticket")) {
       const auth = headers.get("authorization");
-      return json({ ticket: auth === "Bearer synth-tok-a-2" ? "ticket-2" : "ticket-1" });
+      return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: auth === "Bearer synth-tok-a-2" ? "ticket-2" : "ticket-1" });
     }
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
@@ -802,7 +802,7 @@ test("clearEnvironmentCredential keeps profile, blocks reload reconnect, and gua
         ),
       );
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "synth-ticket" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "synth-ticket" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };

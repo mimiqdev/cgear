@@ -1353,6 +1353,7 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     let ticket_body: Value = serde_json::from_str(&body).expect("ws-ticket json");
     let ticket = ticket_body["ticket"].as_str().expect("ticket").to_owned();
     assert!(ticket_body["expiresAt"].is_string());
+    assert_eq!(ticket_body["scopes"], json!(default_scopes()));
 
     let mut ticket_ws = WsClient::connect_ticket(addr, &ticket)
         .await

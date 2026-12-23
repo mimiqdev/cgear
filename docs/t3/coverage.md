@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+2026-12-24 [A18 / A13](audit/a18-session-scopes.md) 环境会话权限随配对与 WS 票据刷新，MCP 配置区按 access:write 禁用写操作。B50 独立授权与宿主能力仍待接入。
+
 ## NSH 0.11.0 复核 · 2026-12-24
 
 在 A65 合入后执行 `nsh upgrade stable`，确认版本为 0.11.0（02c8f4f）。`nsh check` 通过，`nsh test` 479 项通过，`nsh package . --target web` 成功。以下复核以 T3 Code `739704f1` 为基准，详细复现与复测条件保留在各模块历史记录。

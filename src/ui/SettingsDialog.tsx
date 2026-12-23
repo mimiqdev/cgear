@@ -2874,6 +2874,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
             {/* 3. MCP Servers */}
             <If when={section() === "mcp"}>
               <McpSettingsPanel
+                canWrite={props.registry.hasSessionScope(activeEnvironmentId(), "access:write")}
                 registry={props.registry}
                 environmentId={activeEnvironmentId()}
                 open={props.open}

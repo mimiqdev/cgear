@@ -402,7 +402,12 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
       return json(makeDescriptor("env-a", name, listenAddr));
     }
     if (url.endsWith("/api/ws-ticket")) {
-      return json({ ticket: url.startsWith("https://") ? "ticket-new" : "ticket-old" });
+      const fresh = url.startsWith("https://");
+      return json({
+        scopes: fresh ? ["orchestration:read"] : ["orchestration:read", "access:write"],
+        expiresAt: "2027-01-01T00:00:00Z",
+        ticket: fresh ? "ticket-new" : "ticket-old",
+      });
     }
     if (url.endsWith("/api/providers")) {
       const isNew = url.startsWith("https://10.0.0.2:9443");
@@ -457,6 +462,7 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
     });
     await waitFor(() => wsConnections.length === 1 && registry.getStore("env-a")?.connectionState() === "connected");
     const oldConn = wsConnections[0]!.conn;
+    expect(registry.hasSessionScope("env-a", "access:write")).toBe(true);
     const store = registry.getStore("env-a")!;
 
     const projectA = makeProject("p-a", "Alpha");
@@ -515,6 +521,7 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
 
     // New supervisor connects to new address with new token and re-subscribes.
     await waitFor(() => wsConnections.length === 2 && store.connectionState() === "connected");
+    expect(registry.hasSessionScope("env-a", "access:write")).toBe(false);
     const newWs = wsConnections[1]!;
     expect(newWs.url).toBe("wss://10.0.0.2:9443/api/ws");
     expect(newWs.token).toBe("tok-a-new");
@@ -593,7 +600,10 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
     await waitFor(() => wsConnections.length === 1 && reloaded.getStore("env-a")?.connectionState() === "connected");
     expect(wsConnections[0]?.url).toBe("wss://10.0.0.2:9443/api/ws");
     expect(wsConnections[0]?.token).toBe("tok-a-new");
+    expect(reloaded.hasSessionScope("env-a", "orchestration:read")).toBe(true);
+    expect(reloaded.hasSessionScope("env-a", "access:write")).toBe(false);
     await reloaded.forgetEnvironment("env-a");
+    expect(reloaded.hasSessionScope("env-a", "orchestration:read")).toBe(false);
   } finally {
     RpcWebSocket.connect = originalConnect;
     globalThis.fetch = originalFetch;
@@ -633,7 +643,7 @@ test("re-pairing a non-active environment keeps active selection and isolates ot
       if (url.includes(":8081")) return json(makeDescriptor("env-a", "Host A", "10.0.0.1:8081"));
       return json(makeDescriptor("env-b", url.includes("10.0.0.20") ? "Host B New" : "Host B", "10.0.0.20:8082"));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };
@@ -773,7 +783,7 @@ test("failed re-pair leaves old connection intact and late HTTP auth failure fro
     if (url.endsWith("/api/environment")) {
       return json(makeDescriptor("env-a", "Host A", "10.0.0.1:8081"));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };
@@ -1014,7 +1024,7 @@ test("supervisor refuses to send saved credentials when endpoint identity does n
       if (endpointMode === "missing") return new Response("not found", { status: 404 });
       return json(makeDescriptor("env-impostor", "Impostor", "10.0.0.9:8080"));
     }
-    return json({ ticket: "should-not-mint" });
+    return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "should-not-mint" });
   };
 
   try {
@@ -1074,7 +1084,7 @@ test("stale concurrent pairing attempt cannot overwrite newer pair or resurrect 
     if (url === "http://10.0.0.1:8081/api/pairing/exchange") return slowPair.promise;
     if (url === "http://10.0.0.2:8082/api/pairing/exchange") return fastPair.promise;
     if (url.endsWith("/api/environment")) return json(makeDescriptor("env-a", "Host A", "10.0.0.2:8082"));
-    if (url.endsWith("/api/ws-ticket")) return json({ ticket: "ticket" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };

@@ -17,14 +17,14 @@ use cgear_contracts::{
     AuthScope, ChatAttachment, EnvironmentDescriptor, EnvironmentId, LinkOrigin,
     OrchestrationCommand, PairingExchangeRequest, PairingExchangeResponse, PeerLinkId,
     ProjectShell, ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail,
-    ThreadId, ThreadItemsPage, TurnItemId, WsClientFrame, WsServerFrame, narrow_runtime_mode,
+    ThreadId, ThreadItemsPage, TurnItemId, WsClientFrame, WsServerFrame, WsTicketResponse,
+    narrow_runtime_mode,
 };
 use cgear_core::{
     AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, is_valid_attachment_id,
 };
 use cgear_workspace::{GitWorktreeBackend, PtyEvent, PtyManager};
 use serde::Deserialize;
-use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -501,13 +501,17 @@ async fn get_provider_models(
 async fn post_ws_ticket(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> ApiResult<serde_json::Value> {
+) -> ApiResult<WsTicketResponse> {
     let session = authenticate_request(&state, &headers)?;
     let (ticket, expires_at) = state
         .tickets
         .try_mint_ws_ticket(&session)
         .ok_or_else(|| ApiError::from_auth(AuthError::SessionExpired))?;
-    Ok(Json(json!({ "ticket": ticket, "expiresAt": expires_at })))
+    Ok(Json(WsTicketResponse {
+        ticket,
+        expires_at,
+        scopes: session.scopes,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

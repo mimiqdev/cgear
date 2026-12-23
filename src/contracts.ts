@@ -1382,12 +1382,14 @@ export type ThreadStreamMessage =
 
 export const PROTOCOL_VERSION = 1;
 
-export type AuthScope =
-  | "orchestration:read"
-  | "orchestration:operate"
-  | "providers:manage"
-  | "access:read"
-  | "access:write";
+export const AUTH_SCOPES = [
+  "orchestration:read",
+  "orchestration:operate",
+  "providers:manage",
+  "access:read",
+  "access:write",
+] as const;
+export type AuthScope = typeof AUTH_SCOPES[number];
 
 export interface EnvironmentDescriptor {
   environmentId: EnvironmentId;
@@ -1423,6 +1425,12 @@ export interface PairingExchangeResponse {
   scopes: AuthScope[];
   maxRuntimeMode: RuntimeMode;
   expiresAt: IsoDateTime;
+}
+
+export interface WsTicketResponse {
+  ticket: string;
+  expiresAt: IsoDateTime;
+  scopes: AuthScope[];
 }
 
 export interface SessionInfo {
