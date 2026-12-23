@@ -305,6 +305,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       const prLink = client.getByTestId("header-pr-link");
       await prLink.click({ timeout: 5000 });
       await client.getByTestId("pr-head-sha").filter({hasText: "1234abcd"}).waitFor({timeout: 5000});
+      record("pr-source", (await client.getByTestId("pr-source-repository").innerText()).includes("reviewer/fork"),
+        "the source fork is distinguished from the base repository on a same-named branch");
       await client.getByTestId("pr-tab-comments").click();
       await client.getByTestId("pr-activity-1").waitFor();
       await client.getByTestId("pr-activity-more").click();

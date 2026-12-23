@@ -187,6 +187,7 @@ if [[ "$1" == "api" && "$2" == "--hostname" && "$3" == "github.com" ]]; then
   exit 0
 fi
 if [[ "$1" == "pr" && "$2" == "view" ]]; then
+  echo "$3" >> "$STATE_FILE.view-refs"
   cat "$STATE_FILE"
   exit 0
 fi
@@ -531,6 +532,7 @@ exit 1
     std::fs::write(&state_file, snapshot.to_string()).unwrap();
     let log = state_file.with_extension("json.create-args");
     std::fs::write(&log, "").unwrap();
+    std::fs::write(state_file.with_extension("json.view-refs"), "").unwrap();
     let endpoint = format!("/api/threads/{thread_id}/vcs/stacked-action");
     let (status, result) = http_json(addr, "POST", &endpoint, Some(&bearer),
         Some(&json!({"action":"commit_push_pr","featureBranch":true,"expectedBranch":"main",
@@ -538,6 +540,8 @@ exit 1
     assert_eq!(status, 200, "{result}");
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["pullRequest"]["headBranch"], "feature/ship");
+    let refs = std::fs::read_to_string(state_file.with_extension("json.view-refs")).unwrap();
+    assert!(refs.lines().any(|value| value == "101"), "{refs}");
     let args = std::fs::read_to_string(&log).unwrap();
     assert!(args.contains("--head\nfeature/ship\n"), "{args}");
     assert!(args.contains("--base\nmain\n"));

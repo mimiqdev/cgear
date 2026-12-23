@@ -6,6 +6,12 @@
 - **改动范围**：仅新增本记录。未修改源码、共享契约、`schema.sql`、runtime、verify、依赖、其他文档或测试；未访问网络、真实托管平台、线上服务、真实配置或数据库，未重启服务，未委派子代理。
 - **核对方式**：只读对照上游源码和 C-Gear 当前源码及本地隔离测试夹具，运行仓库要求的静态检查与既有定向回归。本文中的“实验”是后续实现或补测可按步骤复现的本地验收脚本，本轮没有新增或执行这些实现测试。
 
+## 2026-12-24 主线复核
+
+下方第 1–7 节保留 `07777fa` 的历史对照。主线已新增 [PR 头提交](a68-branch.md) 与可选的 `isCrossRepository`、`headRepositoryNameWithOwner`、`headRepositoryOwnerLogin`。GitHub 读取显式跨仓标记、来源仓库及所有者。Forgejo 从 `head.repo` 读取来源，在基仓库明确且 head 仓库为 null 时按来源已失效的跨仓 PR 处理。来源不详时不从分支名推断仓库。界面显示来源仓库或可用的所有者。仅用于展示，不据此添加 remote、拉取或更改本地检出。
+
+创建后按平台返回的 PR 编号读取详情。GitHub 另校验 URL 与来源分支，Forgejo 核对编号、来源分支及非空 URL。隔离测试中 Forgejo 列表首项为同名分支的跨仓 #12，创建回执为同仓 #13，返回结果必须为 #13。GitHub 组合提交测试记录 `gh pr view` 的编号。失败后应先核查远端结果，尚无跨平台创建幂等键。按当前分支自动发现 PR 仍受托管平台候选列表限制，没有按任意编号打开、检出或复用 PR 工作树。
+
 ## 1. 结论摘要
 
 上游 `GitManager.preparePullRequestThread` 不只是“按 PR 号执行 `git checkout`”：
@@ -254,3 +260,7 @@ git -C "$tmp/checkout" config url."$tmp/origin.git".insteadOf https://github.exa
 | `nsh test src/runtime/smoke.test.ts --filter "phase 1 git"` | 通过：`1 test: 1 passed, 0 failed`（既有 PR/CI runtime helpers 回归；本批未改源码） |
 | `node scripts/check-repo.mjs` | 通过：`5 structural checks, 0 violations` |
 | `git diff --check` / `git diff --cached --check` | 通过：无输出 |
+
+## 2026-12-24 集成验证
+
+服务端与工作区 Rust 套件通过 205 项，NSH 全量通过 687 项。隔离 Chromium 通过 156 项，新增 pr-source 确认模拟 GitHub 的来源标记为 reviewer/fork。创建后按编号回读由 Rust 假 CLI 与本地 HTTP 测试验证，浏览器中的创建请求使用模拟响应。未向真实平台提交 PR。

@@ -539,6 +539,74 @@ fn extract_gh_run_id_from_url(url: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug)]
+struct PrSource {
+    cross_repo: Option<bool>,
+    full_name: Option<String>,
+    owner: Option<String>,
+}
+
+fn source_component(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!matches!(name, "" | "." | "..")
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || "-_.".contains(ch)))
+    .then_some(name)
+}
+
+// A missing source object can mean a deleted fork. It is never evidence of a local branch.
+fn pr_source(pr: &Value, base: &str, forge: ForgeKind) -> PrSource {
+    let (repo, owner, declared) = match forge {
+        ForgeKind::Github => (
+            pr.get("headRepository"),
+            pr.pointer("/headRepositoryOwner/login"),
+            pr.get("isCrossRepository").and_then(Value::as_bool),
+        ),
+        ForgeKind::Forgejo => (
+            pr.pointer("/head/repo"),
+            pr.pointer("/head/repo/owner/login"),
+            None,
+        ),
+    };
+    let owner = owner.and_then(Value::as_str).and_then(source_component);
+    let full = repo
+        .and_then(|r| {
+            r.get(match forge {
+                ForgeKind::Github => "nameWithOwner",
+                ForgeKind::Forgejo => "full_name",
+            })
+        })
+        .and_then(Value::as_str);
+    let parts = match full {
+        Some(name) => name
+            .split_once('/')
+            .and_then(|(o, n)| Some((source_component(o)?, source_component(n)?))),
+        None => owner.zip(
+            repo.and_then(|r| r.get("name"))
+                .and_then(Value::as_str)
+                .and_then(source_component),
+        ),
+    };
+    let full_name = parts.map(|(o, n)| format!("{o}/{n}"));
+    let different = full_name
+        .as_ref()
+        .map(|name| !name.eq_ignore_ascii_case(base));
+    let deleted_fork = matches!(forge, ForgeKind::Forgejo)
+        && repo.is_some_and(Value::is_null)
+        && pr.pointer("/base/repo").is_some_and(Value::is_object);
+    let cross_repo = if declared == Some(true) || different == Some(true) || deleted_fork {
+        Some(true)
+    } else {
+        different.or(declared)
+    };
+    PrSource {
+        cross_repo,
+        full_name,
+        owner: parts.map(|(o, _)| o).or(owner).map(str::to_owned),
+    }
+}
+
 // A hosting service can omit the tip. Never infer it from the local tracking ref.
 fn pr_head_sha(value: Option<&Value>) -> Option<String> {
     let sha = value?.as_str()?.trim();
@@ -654,6 +722,7 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
         .and_then(Value::as_str)
         .map(str::to_owned);
 
+    let source = pr_source(value, repo, ForgeKind::Github);
     Ok(PullRequestInfo {
         forge: ForgeKind::Github,
         repo: repo.to_owned(),
@@ -662,6 +731,9 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
         url,
         state,
         head_branch,
+        is_cross_repository: source.cross_repo,
+        head_repository_name_with_owner: source.full_name,
+        head_repository_owner_login: source.owner,
         head_sha: pr_head_sha(value.get("headRefOid")),
         base_branch,
         review_state,
@@ -674,15 +746,29 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
     })
 }
 
-fn fetch_github_pr(root: &Path, remote: &ForgeRemote, branch: &str) -> Result<Option<PullRequestInfo>> {
+fn fetch_github_pr(
+    root: &Path,
+    remote: &ForgeRemote,
+    branch: &str,
+    created_url: Option<&str>,
+) -> Result<Option<PullRequestInfo>> {
+    let number = created_url
+        .map(|url| {
+            url.rsplit_once("/pull/")
+                .and_then(|(_, id)| id.parse::<u64>().ok())
+                .filter(|id| *id != 0)
+                .context("PR created but gh returned no usable pull request number")
+        })
+        .transpose()?;
+    let reference = number.map(|id| id.to_string());
     let (ok, stdout, stderr) = run_gh(
         root,
         &[
             "pr",
             "view",
-            branch,
+            reference.as_deref().unwrap_or(branch),
             "--json",
-            "number,title,url,state,isDraft,headRefName,headRefOid,baseRefName,reviewDecision,statusCheckRollup,updatedAt",
+            "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt",
         ],
     )?;
     if !ok {
@@ -698,7 +784,10 @@ fn fetch_github_pr(root: &Path, remote: &ForgeRemote, branch: &str) -> Result<Op
     let value: Value = serde_json::from_str(&stdout).context("invalid JSON from gh pr view")?;
     let pr = parse_github_pr_json(&remote.slug(), &value)?;
     // gh also accepts PR numbers, so a numeric branch can resolve to another head.
-    Ok((pr.head_branch == branch).then_some(pr))
+    Ok((pr.head_branch == branch
+        && number.is_none_or(|id| pr.number == id)
+        && created_url.is_none_or(|url| pr.url == url))
+    .then_some(pr))
 }
 
 fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullRequestInfo>> {
@@ -720,6 +809,12 @@ fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullReq
         return Ok(None);
     };
 
+    parse_forgejo_pr(remote, pr, branch).map(Some)
+}
+
+fn parse_forgejo_pr(remote: &ForgeRemote, pr: &Value, branch: &str) -> Result<PullRequestInfo> {
+    let base = remote.api_base();
+    let token = forgejo_token();
     let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
     let title = pr.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
     let url = pr.get("html_url").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -837,7 +932,8 @@ fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullReq
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    Ok(Some(PullRequestInfo {
+    let source = pr_source(pr, &remote.slug(), ForgeKind::Forgejo);
+    Ok(PullRequestInfo {
         forge: ForgeKind::Forgejo,
         repo: remote.slug(),
         number,
@@ -845,6 +941,9 @@ fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullReq
         url,
         state,
         head_branch,
+        is_cross_repository: source.cross_repo,
+        head_repository_name_with_owner: source.full_name,
+        head_repository_owner_login: source.owner,
         head_sha,
         base_branch,
         review_state,
@@ -854,7 +953,7 @@ fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullReq
         checks_failed,
         checks_pending,
         updated_at,
-    }))
+    })
 }
 
 /// Resolves the current branch's pull request snapshot for a workspace directory.
@@ -907,7 +1006,7 @@ pub fn get_branch_pull_request(
     };
 
     let result = match remote.forge {
-        ForgeKind::Github => fetch_github_pr(root, &remote, branch_name),
+        ForgeKind::Github => fetch_github_pr(root, &remote, branch_name, None),
         ForgeKind::Forgejo => fetch_forgejo_pr(&remote, branch_name),
     };
 
@@ -963,11 +1062,12 @@ pub fn create_pull_request(
             if req.draft {
                 args.push("--draft");
             }
-            let (ok, _stdout, stderr) = run_gh(root, &args)?;
+            let (ok, stdout, stderr) = run_gh(root, &args)?;
             if !ok {
                 bail!("gh pr create failed: {}", stderr.trim());
             }
-            fetch_github_pr(root, &remote, &head_branch)?
+            let created_url = stdout.trim().lines().last().unwrap_or("").trim();
+            fetch_github_pr(root, &remote, &head_branch, Some(created_url))?
                 .ok_or_else(|| anyhow!("PR created but could not be loaded via gh pr view."))
         }
         ForgeKind::Forgejo => {
@@ -995,9 +1095,18 @@ pub fn create_pull_request(
                 "head": head_branch,
                 "base": base_branch,
             });
-            let _created = run_curl_json("POST", &url, token.as_deref(), Some(&payload))?;
-            fetch_forgejo_pr(&remote, &head_branch)?
-                .ok_or_else(|| anyhow!("PR created on Forgejo but could not be loaded."))
+            let created = run_curl_json("POST", &url, token.as_deref(), Some(&payload))?;
+            let number = created["number"].as_u64().filter(|id| *id > 0)
+                .context("PR created on Forgejo but the response omitted its number")?;
+            let pr = run_curl_json("GET", &format!("{url}/{number}"), token.as_deref(), None)
+                .context("PR created on Forgejo but could not be loaded")?;
+            if pr["number"].as_u64() != Some(number)
+                || pr.pointer("/head/ref").and_then(Value::as_str) != Some(head_branch.as_str())
+                || pr["html_url"].as_str().is_none_or(|url| url.is_empty())
+            {
+                bail!("PR created on Forgejo but its identity could not be confirmed");
+            }
+            parse_forgejo_pr(&remote, &pr, &head_branch)
         }
     }
 }
@@ -1038,7 +1147,7 @@ pub fn fetch_ci_logs(
 
             if resolved_run_id.is_none() {
                 if let Some(ref b) = branch {
-                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b) {
+                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b, None) {
                         let picked = if let Some(ref wanted) = resolved_check {
                             let needle = wanted.to_ascii_lowercase();
                             pr.checks
@@ -1188,7 +1297,7 @@ pub fn rerun_ci(
                 .map(str::to_owned);
             if resolved_run_id.is_none() {
                 if let Some(ref b) = branch {
-                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b) {
+                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b, None) {
                         resolved_run_id = pr
                             .checks
                             .iter()
@@ -1323,6 +1432,36 @@ mod tests {
     }
 
     #[test]
+    fn pr_source_distinguishes_forks_from_same_or_missing_repositories() {
+        let github = |value: Value| pr_source(&value, "team/app", ForgeKind::Github);
+        let local = github(json!({"headRepository":{"nameWithOwner":"TEAM/App"}}));
+        assert_eq!(local.cross_repo, Some(false));
+        assert_eq!(local.owner.as_deref(), Some("TEAM"));
+        let fork = github(
+            json!({"headRepositoryOwner":{"login":"dev"}, "headRepository":{"name":"renamed"}}),
+        );
+        assert_eq!(fork.full_name.as_deref(), Some("dev/renamed"));
+        assert_eq!(fork.cross_repo, Some(true));
+        assert_eq!(github(json!({})).cross_repo, None);
+        assert_eq!(
+            github(json!({"headRepository":{"nameWithOwner":"../repo"}})).full_name,
+            None
+        );
+        assert_eq!(
+            github(json!({"isCrossRepository":true})).cross_repo,
+            Some(true)
+        );
+        assert_eq!(github(json!({"headRepository":null})).cross_repo, None);
+        let deleted = pr_source(
+            &json!({"head":{"repo":null}, "base":{"repo":{"full_name":"team/app"}}}),
+            "team/app",
+            ForgeKind::Forgejo,
+        );
+        assert_eq!(deleted.cross_repo, Some(true));
+        assert_eq!(deleted.full_name, None);
+    }
+
+    #[test]
     fn pr_heads_require_a_complete_nonzero_object_id() {
         for raw in [
             json!(null),
@@ -1336,7 +1475,10 @@ mod tests {
             assert_eq!(pr_head_sha(Some(&raw)), None);
         }
         for length in [40, 64] {
-            assert_eq!(pr_head_sha(Some(&json!("A".repeat(length)))), Some("a".repeat(length)));
+            assert_eq!(
+                pr_head_sha(Some(&json!("A".repeat(length)))),
+                Some("a".repeat(length))
+            );
         }
     }
 

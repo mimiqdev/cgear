@@ -500,7 +500,7 @@ base="http://scm.example.test:3000/api/v1/repos/team/app"
 case "$method $url" in
   "GET $base/pulls?state=all&limit=50")
     cat <<'EOF'
-[{"number":12,"title":"Demo Forgejo PR","html_url":"http://scm.example.test:3000/team/app/pulls/12","state":"open","draft":false,"merged":false,"head":{"ref":"feat/forge-e2e","sha":"abc12345abc12345abc12345abc12345abc12345"},"base":{"ref":"main"},"updated_at":"2026-12-23T04:00:00Z"}]
+[{"number":12,"title":"Demo Forgejo PR","html_url":"http://scm.example.test:3000/team/app/pulls/12","state":"open","draft":false,"merged":false,"head":{"repo":{"full_name":"dev/fork","owner":{"login":"dev"}},"ref":"feat/forge-e2e","sha":"abc12345abc12345abc12345abc12345abc12345"},"base":{"ref":"main"},"updated_at":"2026-12-23T04:00:00Z"}]
 EOF
     ;;
   "GET $base/commits/abc12345abc12345abc12345abc12345abc12345/status")
@@ -517,8 +517,11 @@ EOF
   "GET $base/pulls/12/reviews")
     echo '[{"state":"APPROVED"}]'
     ;;
+  "GET $base/pulls/13")
+    echo '{"number":13,"head":{"ref":"feat/forge-e2e","repo":{"full_name":"team/app"}},"html_url":"http://scm.example.test:3000/team/app/pulls/13","base":{"ref":"main"},"title":"WIP: Demo Forgejo PR"}'
+    ;;
   "POST $base/pulls")
-    echo '{"number":12}'
+    echo '{"number":13}'
     ;;
   "GET $base/actions/jobs/run-42/logs")
     printf 'line one\nline two\n'
@@ -562,6 +565,9 @@ esac
     assert_eq!(pr.url, "http://scm.example.test:3000/team/app/pulls/12");
     assert_eq!(pr.state, PullRequestState::Open);
     assert_eq!(pr.head_branch, "feat/forge-e2e");
+    assert_eq!(pr.is_cross_repository, Some(true));
+    assert_eq!(pr.head_repository_name_with_owner.as_deref(), Some("dev/fork"));
+    assert_eq!(pr.head_repository_owner_login.as_deref(), Some("dev"));
     assert_eq!(pr.head_sha.as_deref(), Some("abc12345abc12345abc12345abc12345abc12345"));
     assert_eq!(pr.base_branch, "main");
     assert_eq!(pr.review_state, PullRequestReviewState::Approved);
@@ -585,7 +591,8 @@ esac
         },
     )
     .expect("create Forgejo PR");
-    assert_eq!(created.number, 12);
+    assert_eq!(created.number, 13);
+    assert_eq!(created.is_cross_repository, Some(false));
     assert_eq!(created.forge, ForgeKind::Forgejo);
     let log_text = fs::read_to_string(&curl_log).expect("curl log");
     assert!(

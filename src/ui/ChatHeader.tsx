@@ -1861,6 +1861,11 @@ export function ChatHeader(props: ChatHeaderProps) {
                         <Text class="text-xs font-mono text-muted-foreground">
                           {`${pr().headBranch} → ${pr().baseBranch}`}
                         </Text>
+                        <If when={pr().isCrossRepository === true}>
+                          <Text testID="pr-source-repository" class="min-w-0 truncate text-xs text-muted-foreground">
+                            {`Fork · ${pr().headRepositoryNameWithOwner ?? pr().headRepositoryOwnerLogin ?? "Source unavailable"}`}
+                          </Text>
+                        </If>
                         <If when={pr().headSha}>
                           {(sha) => <Text testID="pr-head-sha" class="text-xs font-mono text-muted-foreground"
                             accessibilityLabel={`Pull request head ${sha()}`}>{sha().slice(0, 8)}</Text>}

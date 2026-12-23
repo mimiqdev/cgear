@@ -426,6 +426,9 @@ export interface PullRequestInfo {
   state: PullRequestState;
   headBranch: string;
   headSha?: string;
+  isCrossRepository?: boolean;
+  headRepositoryNameWithOwner?: string;
+  headRepositoryOwnerLogin?: string;
   baseBranch: string;
   reviewState: PullRequestReviewState;
   ciStatus: CiCheckStatus;

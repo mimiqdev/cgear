@@ -883,6 +883,12 @@ pub struct PullRequestInfo {
     pub head_branch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_cross_repository: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_repository_name_with_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_repository_owner_login: Option<String>,
     pub base_branch: String,
     pub review_state: PullRequestReviewState,
     pub ci_status: CiCheckStatus,

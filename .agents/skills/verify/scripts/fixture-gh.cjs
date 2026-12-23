@@ -6,6 +6,7 @@ const url = "https://github.example.invalid/test/sample/pull/31";
 const reply = value => process.stdout.write(JSON.stringify(value));
 if (cmd === "pr" && verb === "view" && target === branch) {
   reply({ number: 31, title: "Verify activity", url, state: "OPEN", isDraft: false,
+    isCrossRepository: true, headRepository: {name: "fork"}, headRepositoryOwner: {login: "reviewer"},
     headRefOid: process.argv.at(-1).split(",").includes("headRefOid")
       ? (require("node:fs").existsSync(".git/verify-head-changed") ? "fedcba98" : "1234abcd").repeat(5)
       : undefined,
