@@ -734,9 +734,10 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           "search opens a read-only truncated preview");
         const editable = path.join(searchDir, "review.txt");
         const queryInput = client.getByTestId("files-search-input").locator("input, textarea");
-        for (const file of ["a.txt", "b.txt"]) {
+        for (const file of ["a.ts", "b.txt"]) {
           const gap = file === "b.txt" ? "\n".repeat(99940) : "";
-          fs.writeFileSync(path.join(searchDir, file), "WindowHit\n".repeat(59) + gap + "WindowHit\n");
+          const row = file === "a.ts" ? 'const label = "🔎 WindowHit";\n' : "WindowHit\n";
+          fs.writeFileSync(path.join(searchDir, file), row.repeat(59) + gap + row);
         }
         await queryInput.fill("WindowHit");
         await queryInput.press("Enter");
@@ -744,8 +745,20 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await more.waitFor();
         const matchRows = client.locator('[data-testid^="files-search-result-"]');
         const firstWindow = await matchRows.count();
+        const syntax = await client.getByTestId("files-search-preview-0").evaluate(row => {
+          // NSH Web paints run backgrounds as positioned siblings of text spans.
+          const runs = [...row.querySelectorAll(".nsh-run")];
+          const background = row.querySelector(".nsh-run-bg")?.getBoundingClientRect();
+          const hit = runs.find(run => background &&
+            Math.abs(run.getBoundingClientRect().left - background.left) < 1 &&
+            Math.abs(run.getBoundingClientRect().right - background.right) < 1);
+          return { text: row.textContent, hit: hit?.textContent,
+            colors: new Set(runs.map(node => getComputedStyle(node).color)).size };
+        });
+        record("file-search-syntax", syntax.text === 'const label = "🔎 WindowHit";' &&
+          syntax.hit === "WindowHit" && syntax.colors >= 2, JSON.stringify(syntax));
         const firstGutter = await client.getByTestId("files-search-line-0").boundingBox();
-        const group = client.getByTestId("files-search-group-" + path.relative(projectDir, path.join(searchDir, "a.txt")));
+        const group = client.getByTestId("files-search-group-" + path.relative(projectDir, path.join(searchDir, "a.ts")));
         // The result count above the group scrolls away before the header sticks.
         await matchRows.nth(17).evaluate(el => el.scrollIntoView({block: "center", behavior: "instant"}));
         await client.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -1146,7 +1159,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           await client.getByTestId(index === 0 ? "terminal-previous" : "terminal-next").click();
           // Exceed both 256 KiB replay windows before the observer attaches.
           // Keep the previous marker out of the tail and redraw with a split sentinel.
-          await client.keyboard.type("printf '%s%s\\n%0280000d\\n\\033[2J\\033[H' A73_ evicted 1; ");
+          await client.keyboard.type("printf '%s%s\\n\\033[?1049h%0280000d\\n\\033[2J\\033[H%s%s\\033[?1049l' A73_ evicted 1 A73_ altOnly; ");
           await client.keyboard.type("printf '%s%s\\n' A29_ pane" + index + "; exit " + (index + 3));
           await client.keyboard.press("Enter");
           await client.getByTestId("terminal-exited-" + id).getByText("Process exited (code " + (index + 3) + ").", { exact: true }).waitFor();
@@ -1181,9 +1194,10 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
             if (frame.type !== "terminalOutput" || !frame.replace || !ids.includes(frame.terminalId)) return;
             const bytes = Buffer.byteLength(frame.data);
             replayWindows.set(frame.terminalId, {
-              bytes, sequence: frame.sequence,
+              bytes, sequence: frame.sequence, screen: frame.alternateScreen,
               valid: bytes > 0 && bytes <= 256 * 1024 && frame.sequence > 280000 &&
-                !frame.data.includes("A73_evicted") && frame.data.includes("A29_pane" + ids.indexOf(frame.terminalId)),
+                frame.alternateScreen === 1049 && !frame.data.includes("\x1b[?1049h") &&
+                frame.data.includes("A73_altOnly") && !frame.data.includes("A73_evicted") && frame.data.includes("A29_pane" + ids.indexOf(frame.terminalId)),
             });
           }));
           observer.setDefaultTimeout(10000);
@@ -1217,6 +1231,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
             [...replayWindows.values()].every(sample => sample.valid),
             JSON.stringify([...replayWindows.values()]));
           const excerpt = await observer.getByTestId("terminal-context-preview").innerText();
+          record("terminal-evicted-screen", !excerpt.includes("A73_altOnly") && replayWindows.size === 2,
+            "both trimmed histories start inside DEC 1049 and the observer returns to the main screen");
           const index = excerpt.includes("A29_pane0") ? 0 : 1;
           await client.getByTestId("terminal-select-" + ids[index]).click();
           await client.getByTestId("terminal-clear").click();

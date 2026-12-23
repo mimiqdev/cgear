@@ -1752,7 +1752,7 @@ export type WsServerFrame =
     }
   | { type: "commandResult"; requestId: string; receipt: CommandReceipt }
   | { type: "error"; requestId?: string; error: RpcError }
-  | { type: "terminalOutput"; terminalId: TerminalId; data: string; sequence: number; sessionGeneration: string; replace: boolean; continuation?: TerminalContinuation }
+  | { type: "terminalOutput"; terminalId: TerminalId; data: string; sequence: number; sessionGeneration: string; replace: boolean; continuation?: TerminalContinuation; alternateScreen?: number; privateModes?: string }
   | { type: "terminalExit"; terminalId: TerminalId; exitCode: number | null }
   | {
       type: "peerThreadEvent";

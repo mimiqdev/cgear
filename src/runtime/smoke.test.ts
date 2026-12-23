@@ -3063,3 +3063,24 @@ test("terminal replay suppresses split control tails without changing the byte c
   store.applyTerminalOutput({ ...base, replace: true, data: "31\x1b[1mnew", sequence: 19, continuation: "csi" });
   expect(store.getTerminalBuffer("t")?.output).toBe("\x1b[1mnew");
 });
+
+test("terminal replay retains the active screen across split server and local cuts", () => {
+  const store = new EnvironmentStore("env");
+  const base = { type: "terminalOutput" as const, terminalId: "t", sessionGeneration: "t" };
+  store.applyTerminalOutput({ ...base, replace: true, data: "4", sequence: 50, continuation: "csi", privateModes: "?10" });
+  const blank = store.getTerminalBuffer("t")!;
+  expect(blank.output).toBe("");
+  store.applyTerminalOutput({ ...base, replace: false, data: "9halt", sequence: 55 });
+  const alt = store.getTerminalBuffer("t")!;
+  expect(alt.alternateScreen).toBe(1049);
+  expect(alt.replay === blank.replay).toBe(false);
+  expect(alt.output).toBe("alt");
+  const exit = "\x1b[?1049l" + "x".repeat(262141);
+  store.applyTerminalOutput({ ...base, replace: false, data: exit, sequence: 55 + exit.length });
+  expect(store.getTerminalBuffer("t")?.alternateScreen).toBeUndefined();
+  expect(store.getTerminalBuffer("t")?.retainedBytes).toBe(262141);
+  const text = "\x1b[?25;47h" + "a".repeat(262144);
+  store.applyTerminalOutput({ ...base, replace: true, data: text, sequence: text.length });
+  expect(store.getTerminalBuffer("t")?.alternateScreen).toBe(47);
+  expect(store.terminalReplayOptions("t").afterSequence).toBe(text.length);
+});

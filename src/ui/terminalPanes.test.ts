@@ -424,6 +424,15 @@ describe("terminal pane resizing", () => {
 });
 
 describe("terminal output synchronization", () => {
+  test("only a replay restores an evicted alternate screen entry", () => {
+    const term = id("term-1");
+    const base = { replay: {}, displayed: 3, output: "alt", alternateScreen: 1049 };
+    const first = planTerminalOutputSync(EMPTY_TERMINAL_OUTPUT_CURSOR, term, base);
+    expect(first.chunks).toEqual(["\x1b[?1049halt"]);
+    expect(planTerminalOutputSync(first.cursor, term, { ...base, displayed: 4, output: "alt!" }).chunks).toEqual(["!"]);
+    expect(planTerminalOutputSync(EMPTY_TERMINAL_OUTPUT_CURSOR, term, { ...base, alternateScreen: 999 }).chunks).toEqual(["alt"]);
+  });
+
   test("distinguishes sliding history from same-length replacement and clears", () => {
     const replay = {};
     const term = id("term-1");

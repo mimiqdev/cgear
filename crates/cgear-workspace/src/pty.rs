@@ -36,7 +36,7 @@ struct SessionState {
     exit_code: Option<i32>,
     cols: u16,
     rows: u16,
-    prefix: Option<TerminalContinuation>,
+    prefix: ReplayPrefix,
     ring: VecDeque<u8>,
     sequence: u64,
 }
@@ -44,7 +44,7 @@ struct SessionState {
 impl SessionState {
     fn clear_history(&mut self) {
         // The next PTY read can still start inside an escape sequence.
-        self.prefix = self.ring.iter().copied().fold(self.prefix, advance);
+        self.prefix = self.ring.iter().copied().fold(std::mem::take(&mut self.prefix), advance);
         self.ring.clear();
         self.generation = TerminalId::generate().to_string();
         self.sequence = 0;
@@ -86,7 +86,62 @@ fn lock_state(mutex: &Mutex<SessionState>) -> std::sync::MutexGuard<'_, SessionS
 
 // Mirror terminalHistory.ts. Only ASCII bytes introduce or terminate these
 // controls, so a ring cut inside a UTF-8 code point is safe to advance over.
-fn advance(state: Option<TerminalContinuation>, byte: u8) -> Option<TerminalContinuation> {
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ReplayPrefix {
+    control: Option<TerminalContinuation>,
+    alternate: Option<u16>,
+    // Only the bounded DEC private-mode parameter list, never OSC payloads.
+    modes: Option<String>,
+}
+
+fn advance(mut state: ReplayPrefix, byte: u8) -> ReplayPrefix {
+    use TerminalContinuation::{Csi, Escape};
+    if state.control.is_none() && byte != 0x1b {
+        return state;
+    }
+    match (state.control, byte) {
+        (Some(Escape), b'c') => state.alternate = None,
+        (Some(Escape), b'[') => state.modes = Some(String::new()),
+        (Some(Csi), b'h' | b'l') => {
+            if let Some(params) = state
+                .modes
+                .take()
+                .as_deref()
+                .and_then(|s| s.strip_prefix('?'))
+            {
+                for value in params.split(';') {
+                    if let Ok(mode @ (47 | 1047 | 1049)) = value.parse::<u16>() {
+                        state.alternate = if byte == b'h' {
+                            state.alternate.or(Some(mode))
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+        }
+        (Some(Csi), _) => {
+            if let Some(params) = &mut state.modes {
+                if params.len() < 64
+                    && (if params.is_empty() {
+                        byte == b'?'
+                    } else {
+                        byte.is_ascii_digit() || byte == b';'
+                    })
+                {
+                    params.push(byte as char);
+                } else {
+                    state.modes = None;
+                }
+            }
+        }
+        _ => {}
+    }
+    state.control = advance_control(state.control, byte);
+    state
+}
+
+fn advance_control(state: Option<TerminalContinuation>, byte: u8) -> Option<TerminalContinuation> {
     use TerminalContinuation::*;
     match byte {
         0x1b => return Some(Escape),
@@ -115,7 +170,7 @@ fn push_ring(state: &mut SessionState, bytes: &[u8]) {
     let omitted = overflow - drained;
     state.prefix = state.ring.drain(..drained)
         .chain(bytes[..omitted].iter().copied())
-        .fold(state.prefix, advance);
+        .fold(std::mem::take(&mut state.prefix), advance);
     state.ring.extend(&bytes[omitted..]);
 }
 
@@ -192,6 +247,8 @@ pub struct PtySnapshot {
     pub sequence: u64,
     pub replace: bool,
     pub continuation: Option<TerminalContinuation>,
+    pub alternate_screen: Option<u16>,
+    pub private_modes: Option<String>,
     pub running: bool,
     pub exit_code: Option<i32>,
 }
@@ -206,14 +263,17 @@ fn snapshot(state: &SessionState, after: Option<u64>, limit: usize) -> PtySnapsh
         start += 1;
     }
     let bytes = state.ring.range(start..).copied().collect();
+    let prefix = if valid.is_none() {
+        state.ring.range(..start).copied().fold(state.prefix.clone(), advance)
+    } else {
+        ReplayPrefix::default()
+    };
     PtySnapshot {
         generation: state.generation.clone(),
         data: String::from_utf8(bytes).expect("ring contains decoded UTF-8"),
-        continuation: if valid.is_none() {
-            state.ring.range(..start).copied().fold(state.prefix, advance)
-        } else {
-            None
-        },
+        continuation: prefix.control,
+        alternate_screen: prefix.alternate,
+        private_modes: prefix.modes,
         sequence: state.sequence, replace: valid.is_none(),
         running: state.running, exit_code: state.exit_code,
     }
@@ -515,7 +575,7 @@ impl PtyManager {
                 exit_code: None,
                 cols,
                 rows,
-                prefix: None, ring: VecDeque::new(),
+                prefix: ReplayPrefix::default(), ring: VecDeque::new(),
                 sequence: 0,
             }),
             tx,
@@ -715,7 +775,7 @@ mod replay_tests {
         let mut state = SessionState {
             generation: "test".into(),
             running: true, exit_code: None, cols: 80, rows: 24,
-            prefix: None, ring: VecDeque::new(), sequence: 0,
+            prefix: ReplayPrefix::default(), ring: VecDeque::new(), sequence: 0,
         };
         push_ring(&mut state, b"\x1b]0;");
         push_ring(&mut state, &vec![b'x'; PTY_RING_BUFFER_BYTES]);
@@ -735,7 +795,7 @@ mod replay_tests {
         let mut state = SessionState {
             generation: "initial".into(),
             running: true, exit_code: None, cols: 80, rows: 24,
-            prefix: None, ring: VecDeque::new(), sequence: 10,
+            prefix: ReplayPrefix::default(), ring: VecDeque::new(), sequence: 10,
         };
         push_ring(&mut state, b"old\x1b]0;title");
         state.clear_history();
@@ -747,7 +807,31 @@ mod replay_tests {
         assert_eq!(snapshot(&state, None, 3).continuation, None);
         state.clear_history();
         assert_ne!(state.generation, cleared.generation);
-        assert_eq!(state.prefix, None);
+        assert_eq!(state.prefix, ReplayPrefix::default());
+    }
+
+    #[test]
+    fn screen_prefix_survives_eviction_clear_and_split_csi() {
+        let mut state = SessionState {
+            generation: "initial".into(),
+            running: true, exit_code: None, cols: 80, rows: 24,
+            prefix: ReplayPrefix::default(), ring: VecDeque::new(), sequence: 0,
+        };
+        push_ring(&mut state, b"main\x1b[?25;1049h");
+        push_ring(&mut state, &vec![b'x'; PTY_RING_BUFFER_BYTES]);
+        assert_eq!(snapshot(&state, None, PTY_RING_BUFFER_BYTES).alternate_screen, Some(1049));
+        state.clear_history();
+        push_ring(&mut state, b"\x1b[?1049lmain");
+        let split = snapshot(&state, None, 7);
+        assert_eq!(split.alternate_screen, Some(1049));
+        assert_eq!(split.private_modes.as_deref(), Some("?10"));
+        assert_eq!(split.data, "49lmain");
+        assert_eq!(snapshot(&state, None, 4).alternate_screen, None);
+        push_ring(&mut state, b"\x1b[?47h\x1b[?1047h");
+        assert_eq!(snapshot(&state, None, 0).alternate_screen, Some(47));
+        assert_eq!(snapshot(&state, Some(0), 0).alternate_screen, None);
+        push_ring(&mut state, b"\x1bc\x1b]0;?1049h\x07");
+        assert_eq!(snapshot(&state, None, 0).alternate_screen, None);
     }
 
     #[test]
@@ -755,7 +839,7 @@ mod replay_tests {
         let mut state = SessionState {
             generation: "test".into(),
             running: false, exit_code: Some(7), cols: 80, rows: 24,
-            prefix: None, ring: VecDeque::new(), sequence: 100,
+            prefix: ReplayPrefix::default(), ring: VecDeque::new(), sequence: 100,
         };
         push_ring(&mut state, "abc🦀ok".as_bytes());
         let snap = snapshot(&state, None, 4);

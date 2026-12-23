@@ -1510,10 +1510,10 @@ async fn forward_terminal(
     mut cursor: Option<(String, u64)>,
     limit: usize,
 ) {
-    let send = |generation: &str, data, sequence, replace, continuation| queue_frame(&tx, &WsServerFrame::TerminalOutput {
+    let send = |generation: &str, data, sequence, replace, continuation, alternate_screen, private_modes| queue_frame(&tx, &WsServerFrame::TerminalOutput {
         terminal_id: terminal_id.clone(),
         session_generation: generation.to_owned(),
-        data, sequence, replace, continuation,
+        data, sequence, replace, continuation, alternate_screen, private_modes,
     });
     let exit = |exit_code| queue_frame(&tx, &WsServerFrame::TerminalExit {
         terminal_id: terminal_id.clone(), exit_code,
@@ -1529,7 +1529,7 @@ async fn forward_terminal(
         };
         let mut sequence = snapshot.sequence;
         if (snapshot.replace || !snapshot.data.is_empty())
-            && !send(&snapshot.generation, snapshot.data, snapshot.sequence, snapshot.replace, snapshot.continuation) {
+            && !send(&snapshot.generation, snapshot.data, snapshot.sequence, snapshot.replace, snapshot.continuation, snapshot.alternate_screen, snapshot.private_modes) {
             return;
         }
         let mut running = snapshot.running;
@@ -1537,7 +1537,7 @@ async fn forward_terminal(
         loop {
             match rx.recv().await {
                 Ok(PtyEvent::Output { data, sequence: next }) => {
-                    if !send(&snapshot.generation, data, next, false, None) { return; }
+                    if !send(&snapshot.generation, data, next, false, None, None, None) { return; }
                     sequence = next;
                 }
                 Ok(PtyEvent::Exit(code)) => {

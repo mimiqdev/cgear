@@ -27,26 +27,54 @@ export function trimTerminalChunks(
   retainedBytes: number,
   budget: number,
   continuation: TerminalContinuation | undefined,
+  alternateScreen?: number,
+  privateModes?: string,
 ) {
-  if (retainedBytes <= budget && !continuation) return { retainedBytes, continuation };
+  if (retainedBytes <= budget && !continuation) return { retainedBytes, continuation, alternateScreen };
+  // Track the mode immediately before the first retained byte, never at the
+  // end of the stream. Live writes already reach the VT with their own controls.
+  function consume(byte: number) {
+    if (continuation === "escape") {
+      if (byte === 99) alternateScreen = undefined;
+      if (byte === 91) privateModes = "";
+    } else if (continuation === "csi" && privateModes !== undefined) {
+      if (byte === 104 || byte === 108) {
+        if (privateModes.startsWith("?")) {
+          for (const param of privateModes.slice(1).split(";")) {
+            const mode = Number(param);
+            if (mode === 47 || mode === 1047 || mode === 1049) {
+              alternateScreen = byte === 104 ? alternateScreen ?? mode : undefined;
+            }
+          }
+        }
+        privateModes = undefined;
+      } else if (privateModes.length < 64 && (privateModes === "" ? byte === 63 :
+        (byte >= 48 && byte <= 57) || byte === 59)) {
+        privateModes += String.fromCharCode(byte);
+      } else {
+        privateModes = undefined;
+      }
+    }
+    continuation = advanceTerminalPrefix(continuation, byte);
+  }
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   while ((retainedBytes > budget || continuation) && chunks.length) {
     const first = encoder.encode(chunks[0]!);
     let cut = Math.min(first.length, Math.max(0, retainedBytes - budget));
     while (cut < first.length && (first[cut]! & 0xc0) === 0x80) cut++;
-    for (let i = 0; i < cut; i++) continuation = advanceTerminalPrefix(continuation, first[i]!);
+    for (let i = 0; i < cut; i++) consume(first[i]!);
     while (continuation && cut < first.length) {
       // Preserve a new control, but consume the terminator of an omitted string.
       if (first[cut] === 27 && first[cut + 1] !== 92) {
         continuation = undefined;
         break;
       }
-      continuation = advanceTerminalPrefix(continuation, first[cut++]!);
+      consume(first[cut++]!);
     }
     retainedBytes -= cut;
     if (cut === first.length) chunks.shift();
     else if (cut > 0) chunks[0] = decoder.decode(first.subarray(cut));
   }
-  return { retainedBytes, continuation };
+  return { retainedBytes, continuation, alternateScreen, privateModes: continuation === "csi" ? privateModes : undefined };
 }

@@ -309,6 +309,10 @@ pub enum WsServerFrame {
         replace: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         continuation: Option<TerminalContinuation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        alternate_screen: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        private_modes: Option<String>,
         data: String,
     },
     #[serde(rename_all = "camelCase")]

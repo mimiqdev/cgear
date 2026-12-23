@@ -35,6 +35,7 @@ export interface TerminalOutputBufferLike {
   readonly replay: object;
   readonly displayed: number;
   readonly output: string;
+  readonly alternateScreen?: number;
 }
 
 export interface TerminalOutputCursor {
@@ -1074,7 +1075,9 @@ export function planTerminalOutputSync(
   const delta = buffer.displayed - cursor.displayed;
   const reset = cursor.terminalId !== terminalId || cursor.replay !== buffer.replay ||
     delta < 0 || delta > buffer.output.length;
-  const text = reset ? terminalReplayText(buffer.output) : buffer.output.slice(buffer.output.length - delta);
+  const mode = buffer.alternateScreen;
+  const screen = mode === 47 || mode === 1047 || mode === 1049 ? `\x1b[?${mode}h` : "";
+  const text = reset ? screen + terminalReplayText(buffer.output) : buffer.output.slice(buffer.output.length - delta);
   return {
     reset,
     chunks: text ? [text] : [],

@@ -55,6 +55,8 @@ export interface TerminalBuffer {
   replay: object;
   displayed: number;
   continuation?: TerminalContinuation;
+  alternateScreen?: number;
+  privateModes?: string;
   sequence: number;
   sessionGeneration: string | null;
   retainedBytes: number;
@@ -848,12 +850,16 @@ export class EnvironmentStore {
     if (data) chunks.push(data);
     // Amortize many tiny PTY writes and only re-encode the prefix being evicted.
     if (chunks.length > 512) chunks = [chunks.slice(0, 256).join(""), ...chunks.slice(256)];
-    const { retainedBytes, continuation } = trimTerminalChunks(
+    const { retainedBytes, continuation, alternateScreen, privateModes } = trimTerminalChunks(
       chunks, base.retainedBytes + bytes, TERMINAL_HISTORY_BYTES,
       replace ? frame.continuation : base.continuation,
+      replace ? frame.alternateScreen : base.alternateScreen,
+      replace ? frame.privateModes : base.privateModes,
     );
     const next: TerminalBuffer = {
-      ...base, chunks, retainedBytes, sequence, sessionGeneration, continuation,
+      ...base, chunks, retainedBytes, sequence, sessionGeneration, continuation, alternateScreen, privateModes,
+      // An incomplete control at the start of a replacement can finish in a delta.
+      replay: base.continuation && alternateScreen !== base.alternateScreen ? {} : base.replay,
       ownerThreadId: ownerThreadId ?? existing?.ownerThreadId,
       displayed: base.displayed + (base.continuation || frame.continuation
         ? chunks.join("").length : data.length),

@@ -81,3 +81,7 @@
 3. **契约仍只提供 `preview`**：本地 `FileSearchMatch` 仍为 `line`/`preview`/`matchRanges`，无上游 `lineNumber`/`lineContent`；语法着色作用于可能含 `…` 省略号、居中被截断的 `preview`，若窗口从 token 中间截断，起始 token 可能按普通文本处理；超长行（>500 UTF-16 units）或过密行（>200 tokens）统一降级纯文本，匹配高亮仍按既有 1000 字符上限工作。
 4. **性能与真实宿主未测**：未在真实 Chromium/桌面宿主测量大量可见结果行、嵌套 `Text` token 节点、长行截断、滚动或深色切换的像素/性能表现；仅验证了 100 项窗口、粘性组头、折叠和窄栏的无头布局与颜色读取。
 5. **未做全量/共享文档更新**：未运行完整 `nsh test`、Web 打包、隔离服务/Chromium 或 `cargo test`；共享覆盖表、路线图与复核文档由协调者统一更新。
+
+## 2026-12-24 主线 Chromium 复核
+
+在隔离 --approval 中搜索 120 条命中。第一项预览是 `const label = "🔎 WindowHit";`。NSH Web 将嵌套 Text 展开成同级的字形与背景元素，内部 testID 不出现在 DOM 中。验证脚本改为读取实际绘制元素的样式和边界。file-search-syntax 实测三种文字颜色且命中背景左右边界与 WindowHit 相差不到 1 像素。跨组滚动和打开第 101 项也已通过。未复核全部语言、原生宿主或自定义主题。
