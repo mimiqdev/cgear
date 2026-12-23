@@ -274,6 +274,11 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     )
     .with_web_dir(args.web_dir.clone());
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
+    let resumed_goals =
+        ProviderRuntimeRecoveryService::resume_active_goals_on_startup(&orchestrator).await?;
+    if resumed_goals > 0 {
+        tracing::info!(resumed_goals, "auto-resumed active /goal threads after startup");
+    }
 
     tracing::info!(
         %addr,

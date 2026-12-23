@@ -507,6 +507,71 @@ impl ProviderRuntimeRecoveryService {
 
         Ok(summary)
     }
+
+    /// Automatically enqueues a continuation turn for non-archived threads that had an
+    /// active `/goal` before a server restart. Call ONLY during startup (never shutdown).
+    pub async fn resume_active_goals_on_startup(orchestrator: &Orchestrator) -> Result<usize> {
+        const MAX_AUTO_RESUME_ITERATIONS: u32 = 20;
+
+        let candidates: Vec<(ThreadId, String)> = {
+            let db = orchestrator.db().lock().expect("database mutex poisoned");
+            ProjectionStore::list_threads(db.connection(), false)?
+                .into_iter()
+                .filter_map(|thread| {
+                    let goal = thread.goal?;
+                    if goal.status != mmq_contracts::ThreadGoalStatus::Active
+                        || goal.iterations >= MAX_AUTO_RESUME_ITERATIONS
+                        || thread.active_run_id.is_some()
+                    {
+                        return None;
+                    }
+                    if let Some(ref handoff) = thread.handoff
+                        && matches!(
+                            handoff.status,
+                            mmq_contracts::ThreadHandoffStatus::Offered
+                                | mmq_contracts::ThreadHandoffStatus::Transferring
+                                | mmq_contracts::ThreadHandoffStatus::Released
+                        )
+                    {
+                        return None;
+                    }
+                    Some((thread.id, goal.objective))
+                })
+                .collect()
+        };
+
+        let mut resumed = 0usize;
+        for (thread_id, objective) in candidates {
+            let text = format!(
+                "mmq-server was restarted. Inspect the current workspace/git state and continue working toward the active goal:\n\n{objective}\n\nEmit <!-- GOAL_COMPLETE --> once every deliverable is verified."
+            );
+            let receipt = orchestrator
+                .dispatch(mmq_contracts::OrchestrationCommand::RunSendMessage {
+                    command_id: mmq_contracts::CommandId::generate(),
+                    thread_id: thread_id.clone(),
+                    run_id: RunId::generate(),
+                    text,
+                    created_by: mmq_contracts::Actor::Agent,
+                    creation_source: mmq_contracts::CreationSource::Server,
+                    sender_thread_id: None,
+                    queue_if_running: false,
+                    model_selection: None,
+                    attachments: Vec::new(),
+                })
+                .await?;
+            if receipt.status == mmq_contracts::CommandReceiptStatus::Accepted {
+                resumed += 1;
+            } else {
+                warn!(
+                    thread_id = %thread_id,
+                    error = receipt.error.as_deref().unwrap_or("rejected"),
+                    "skipped auto-resume for active /goal thread"
+                );
+            }
+        }
+
+        Ok(resumed)
+    }
 }
 
 /// Lane-separated outbox executor.

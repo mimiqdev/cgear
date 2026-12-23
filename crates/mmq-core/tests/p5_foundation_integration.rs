@@ -496,3 +496,90 @@ async fn auto_title_goal_compact_and_token_usage_flow() {
         ))
     );
 }
+
+#[tokio::test]
+async fn active_goal_threads_auto_resume_after_restart_recovery() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+
+    // 1. Thread with an active /goal that is mid-run when the server restarts.
+    let active_thread = create_thread(&orch, &project_id, "Active Goal").await;
+    let active_run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &active_thread, active_run.clone(), "/goal Finish the migration").await,
+        CommandReceiptStatus::Accepted
+    );
+
+    // 2. Thread with a paused /goal (must NOT auto-resume).
+    let paused_thread = create_thread(&orch, &project_id, "Paused Goal").await;
+    let paused_run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &paused_thread, paused_run.clone(), "/goal Paused work").await,
+        CommandReceiptStatus::Accepted
+    );
+    settle_run(&orch, &paused_thread, &paused_run, Some("progress"), None).await;
+    orch.dispatch(OrchestrationCommand::ThreadGoalUpdate {
+        command_id: CommandId::generate(),
+        thread_id: paused_thread.clone(),
+        action: ThreadGoalAction::Pause,
+    })
+    .await
+    .unwrap();
+
+    // 3. Thread with a completed /goal (must NOT auto-resume).
+    let done_thread = create_thread(&orch, &project_id, "Done Goal").await;
+    let done_run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &done_thread, done_run.clone(), "/goal Ship feature").await,
+        CommandReceiptStatus::Accepted
+    );
+    settle_run(
+        &orch,
+        &done_thread,
+        &done_run,
+        Some("All done <!-- GOAL_COMPLETE -->"),
+        None,
+    )
+    .await;
+
+    // Simulate restart: recover_on_startup interrupts the in-flight active_run.
+    let recovery = mmq_core::ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .expect("recover_on_startup");
+    assert!(recovery.interrupted_runs >= 1);
+    let shell_after_recovery = orch.get_thread_shell(&active_thread).unwrap().unwrap();
+    assert_eq!(
+        shell_after_recovery.status,
+        mmq_contracts::ThreadStatus::Interrupted
+    );
+    assert!(shell_after_recovery.active_run_id.is_none());
+
+    let paused_runs_before = orch.get_thread_detail(&paused_thread).unwrap().unwrap().runs.len();
+    let done_runs_before = orch.get_thread_detail(&done_thread).unwrap().unwrap().runs.len();
+
+    // Resume active goals on startup.
+    let resumed = mmq_core::ProviderRuntimeRecoveryService::resume_active_goals_on_startup(&orch)
+        .await
+        .expect("resume_active_goals_on_startup");
+    assert_eq!(resumed, 1, "only the active /goal thread should auto-resume");
+
+    let active_detail = orch.get_thread_detail(&active_thread).unwrap().unwrap();
+    assert!(active_detail.thread.active_run_id.is_some());
+    assert_eq!(active_detail.runs.len(), 2);
+    assert_eq!(active_detail.runs[1].created_by, Actor::Agent);
+    assert_eq!(active_detail.runs[1].creation_source, CreationSource::Server);
+    assert!(active_detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage { text, .. }
+            if text.contains("restarted") && text.contains("Finish the migration")
+    )));
+
+    // Paused & completed threads remain untouched.
+    assert_eq!(
+        orch.get_thread_detail(&paused_thread).unwrap().unwrap().runs.len(),
+        paused_runs_before
+    );
+    assert_eq!(
+        orch.get_thread_detail(&done_thread).unwrap().unwrap().runs.len(),
+        done_runs_before
+    );
+}
