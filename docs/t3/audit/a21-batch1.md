@@ -1,5 +1,11 @@
 # A21 远端线程：缓存失效、撤销隔离、断线重订与执行主机审批路由（第 1 批）
 
+## 2026-12-24 阶段 5 中继单独断开
+
+核对 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 apps/server/src/peer/PeerThreadRelay.ts 第 249–272 行。对端正常关闭或流结束时，C-Gear 也通知客户端重新订阅。主机 WebSocket 保持连接。每条订阅按链接与远端线程隔离，失败后按本机连接退避规则调度一次，取最近接收的序号续订。重复错误合并，成功收到帧、主动退订、撤销链接或更换主连接时取消待重试计时器。握手返回 401 或 403 时停止自动重试，408、429 和服务端 5xx 可重试。只重试只读订阅。
+
+peer_handoff_integration 7 项通过，包含回环 WebSocket 正常关闭只通知一次、握手错误分类和既有两实例交接。remoteThreads.test.ts 5 项通过，模拟断开后从序号 3 续订，保留另一订阅和原主连接。尚未在物理双机上验证。
+
 ## 2026-12-23 主线集成校正
 
 服务端把对端错误封装为 `peer_relay_error`，在现有 `RpcError.details` 内标识 linkId、remoteThreadId 和 remoteCode。仅转发匹配线程的消息。收到远端 thread_not_found 只清该订阅与缓存，忽略取消后的迟到帧。解析同环境直连前先检查已知链接的撤销与目标身份。隔离 peer_handoff_integration 双服务测试确认远端线程不存在后本机仍能回应 Ping。模拟 WS 验证对端 session_revoked 不影响本机，审批仅支持直连执行主机。未接入独立远端审批 UI 或跨跳写协议。

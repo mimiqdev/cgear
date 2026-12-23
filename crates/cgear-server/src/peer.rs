@@ -853,9 +853,15 @@ pub fn spawn_peer_thread_relay(
         let (ws_stream, _) = match connect_async(request).await {
             Ok(pair) => pair,
             Err(err) => {
+                let retryable = match &err {
+                    tokio_tungstenite::tungstenite::Error::Http(response) => {
+                        response.status().is_server_error() || matches!(response.status().as_u16(), 408 | 429)
+                    }
+                    _ => true,
+                };
                 send_relay_error("peer_unreachable",
                     format!("failed to connect to peer WebSocket {peer_base_url}: {err}"),
-                    true, None);
+                    retryable, None);
                 return;
             }
         };
@@ -879,7 +885,10 @@ pub fn spawn_peer_thread_relay(
             return;
         }
 
-        while let Some(incoming) = read.next().await {
+        let disconnect = loop {
+            let Some(incoming) = read.next().await else {
+                break Some("Peer thread stream ended.".to_owned());
+            };
             match incoming {
                 Ok(TungsteniteMessage::Text(text)) => {
                     let parsed: Result<WsServerFrame, _> = serde_json::from_str(text.as_str());
@@ -891,7 +900,7 @@ pub fn spawn_peer_thread_relay(
                                 message,
                             };
                             if !send_ws_frame(&out_tx, &frame) {
-                                break;
+                                break None;
                             }
                         }
                         Ok(WsServerFrame::Error { error, .. }) => {
@@ -901,7 +910,7 @@ pub fn spawn_peer_thread_relay(
                                 error.retryable,
                                 Some(&error.code),
                             );
-                            break;
+                            break None;
                         }
                         Ok(WsServerFrame::Pong { .. }) | Ok(_) => {}
                         Err(err) => {
@@ -912,15 +921,15 @@ pub fn spawn_peer_thread_relay(
                 Ok(TungsteniteMessage::Ping(payload)) => {
                     let _ = write.send(TungsteniteMessage::Pong(payload)).await;
                 }
-                Ok(TungsteniteMessage::Close(_)) => break,
+                Ok(TungsteniteMessage::Close(_)) => break Some("Peer closed the thread stream.".to_owned()),
                 Ok(_) => {}
                 Err(err) => {
-                    send_relay_error("peer_disconnected",
-                        format!("peer thread relay disconnected: {err}"),
-                        true, None);
-                    break;
+                    break Some(format!("peer thread relay disconnected: {err}"));
                 }
             }
+        };
+        if let Some(message) = disconnect {
+            send_relay_error("peer_disconnected", message, true, None);
         }
         let _ = write.close().await;
     })

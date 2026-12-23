@@ -185,6 +185,7 @@ export class EnvironmentSupervisor {
   private pendingWakeupResubscribe = false;
   private subscribedThreadId: ThreadId | null = null;
   private readonly sideThreadSubscriptions = new Map<ThreadId, number>();
+  private readonly peerRetries = new Map<string, { failures: number; timer?: number }>();
   private readonly peerThreadSubscriptions = new Map<string, PeerThreadSubscription>();
   private readonly activeTerminals = new Map<TerminalId, ThreadId>();
   private retryTimer: number | undefined;
@@ -468,10 +469,45 @@ export class EnvironmentSupervisor {
     void socket.unsubscribeThread(threadId).catch(() => undefined);
   }
 
+  private clearPeerRetry(key: string): void {
+    const retry = this.peerRetries.get(key);
+    if (retry?.timer !== undefined) clearTimeout(retry.timer);
+    this.peerRetries.delete(key);
+  }
+
+  private clearPeerRetries(): void {
+    for (const key of [...this.peerRetries.keys()]) this.clearPeerRetry(key);
+  }
+
+  // The host connection is healthy. Only renew the failed relay, using the
+  // most recent accepted sequence rather than the original subscription cursor.
+  private retryPeerStream(key: string): void {
+    const retry = this.peerRetries.get(key) ?? { failures: 0, timer: undefined };
+    const subscription = this.peerThreadSubscriptions.get(key);
+    const socket = this.socket;
+    const generation = this.connectGeneration;
+    if (!subscription || retry.timer !== undefined || !socket?.isOpen) return;
+    const { linkId, remoteThreadId } = subscription;
+    const delay = retryDelayMs(retry.failures++, Math.random());
+    retry.timer = setTimeout(() => {
+      retry.timer = undefined;
+      if (!this.isSocketCurrent(socket, generation) || !socket.isOpen ||
+          this.peerThreadSubscriptions.get(key) !== subscription ||
+          this.store.isPeerLinkRevoked(linkId)) return;
+      const seq = this.store.getPeerThreadSeq(linkId, remoteThreadId);
+      void socket.subscribePeerThread(linkId, remoteThreadId, seq > 0 ? seq : undefined)
+        .catch(() => {
+          if (this.peerRetries.get(key) === retry) this.retryPeerStream(key);
+        });
+    }, delay);
+    this.peerRetries.set(key, retry);
+  }
+
   /** Subscribes to a remote thread stream relayed through a peer link. */
   subscribePeerThread(linkId: PeerLinkId, remoteThreadId: ThreadId, afterSeq?: number): void {
     if (this.stopped || linkId.trim() === "" || remoteThreadId.trim() === "") return;
     if (this.store.isPeerLinkRevoked(linkId)) return;
+    this.clearPeerRetry(peerThreadKey(linkId, remoteThreadId));
     this.peerThreadSubscriptions.set(peerThreadKey(linkId, remoteThreadId), {
       linkId,
       remoteThreadId,
@@ -490,6 +526,7 @@ export class EnvironmentSupervisor {
   }
 
   unsubscribePeerThread(linkId: PeerLinkId, remoteThreadId: ThreadId): void {
+    this.clearPeerRetry(peerThreadKey(linkId, remoteThreadId));
     this.peerThreadSubscriptions.delete(peerThreadKey(linkId, remoteThreadId));
     if (this.stopped) return;
     const socket = this.socket;
@@ -502,6 +539,7 @@ export class EnvironmentSupervisor {
     const removed: PeerThreadSubscription[] = [];
     for (const [key, subscription] of [...this.peerThreadSubscriptions.entries()]) {
       if (subscription.linkId !== linkId) continue;
+      this.clearPeerRetry(key);
       this.peerThreadSubscriptions.delete(key);
       removed.push(subscription);
     }
@@ -865,6 +903,7 @@ export class EnvironmentSupervisor {
         this.store.commandOutputs.disconnect(socket);
         this.store.vcsStatusStreams.disconnect(socket);
         this.store.pullRequestStreams.disconnect(socket);
+        this.clearPeerRetries();
         this.socket = null;
         this.socketScope = null;
       }
@@ -1021,6 +1060,7 @@ export class EnvironmentSupervisor {
       },
       onPeerThreadEvent: (linkId, remoteThreadId, message) => {
         if (isCurrent() && this.peerThreadSubscriptions.has(peerThreadKey(linkId, remoteThreadId))) {
+          this.clearPeerRetry(peerThreadKey(linkId, remoteThreadId));
           this.store.applyPeerThreadMessage(linkId, remoteThreadId, message);
         }
       },
@@ -1104,6 +1144,7 @@ export class EnvironmentSupervisor {
   }
 
   private detachActiveSocket(event: SocketEndEvent): RpcWebSocket | null {
+    this.clearPeerRetries();
     const scope = this.socketScope;
     this.socketScope = null;
     if (scope !== null) scope.active = false;
@@ -1174,7 +1215,13 @@ export class EnvironmentSupervisor {
           "linkId" in details && "remoteThreadId" in details &&
           typeof details.linkId === "string" && typeof details.remoteThreadId === "string") {
         const { linkId, remoteThreadId } = details;
-        if (!this.peerThreadSubscriptions.has(peerThreadKey(linkId, remoteThreadId))) return;
+        const key = peerThreadKey(linkId, remoteThreadId);
+        if (!this.peerThreadSubscriptions.has(key)) return;
+        if (error.retryable && !shouldRefreshLinks && error.code !== "peer_link_revoked") {
+          this.retryPeerStream(key);
+        } else {
+          this.clearPeerRetry(key);
+        }
         if ("remoteCode" in details && details.remoteCode === "thread_not_found") {
           this.unsubscribePeerThread(linkId, remoteThreadId);
           this.store.clearPeerThreadCache(linkId, remoteThreadId);

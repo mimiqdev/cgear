@@ -474,6 +474,29 @@ test("supervisor isolates peer relay errors from host auth state and prunes only
         store.getPeerThreadSeq("link-2", "rt-2") === 8,
     );
 
+    const closeRelay = (id: string) => conn.push({
+      type: "error",
+      error: {
+        code: "peer_disconnected", message: "Peer stream closed", retryable: true,
+        details: { linkId: "link-1", remoteThreadId: id },
+      },
+    });
+    supervisor.subscribePeerThread("link-1", "cancelled");
+    closeRelay("cancelled");
+    await waitFor(() => store.lastError() === "Peer stream closed");
+    supervisor.unsubscribePeerThread("link-1", "cancelled");
+    closeRelay("rt-1");
+    closeRelay("rt-1");
+    const peerSubs = (id: string) => conn.frames().filter(
+      (f) => f.type === "subscribePeerThread" && f.remoteThreadId === id,
+    );
+    await waitFor(() => peerSubs("rt-1").length === 2);
+    expect(peerSubs("rt-1")[1]).toEqual({
+      type: "subscribePeerThread", linkId: "link-1", remoteThreadId: "rt-1", afterSeq: 3,
+    });
+    expect(peerSubs("rt-2").length).toBe(1);
+    expect(connections.length).toBe(1);
+
     conn.push({
       type: "error",
       error: {
@@ -520,6 +543,8 @@ test("supervisor isolates peer relay errors from host auth state and prunes only
     expect(store.getPeerThreadDetail("link-2", "rt-2")?.thread.title).toBe("C2");
 
     expect(store.getPeerThreadDetail("link-1", "removed")).toBeNull();
+    expect(peerSubs("cancelled").length).toBe(1);
+    expect(peerSubs("rt-1").length).toBe(2);
 
     // Host A reports peer_link_revoked (contains "revoked"): must NOT enter auth_error,
     // and must refresh active peer links so ONLY link-1 is pruned and unsubscribed.

@@ -1708,3 +1708,85 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn clean_peer_close_notifies_only_the_affected_subscription_once() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let sub: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(sub["afterSeq"], 43);
+        assert_eq!(sub["threadId"], "remote");
+        ws.close(None).await.unwrap();
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let relay = cgear_server::peer::spawn_peer_thread_relay(
+        format!("http://{addr}"),
+        "test".into(),
+        cgear_contracts::PeerLinkId::new("link"),
+        ThreadId::new("remote"),
+        Some(43),
+        tx,
+    );
+    tokio::time::timeout(Duration::from_secs(5), relay).await??;
+    peer.await?;
+    let Some(axum::extract::ws::Message::Text(text)) = rx.recv().await else {
+        bail!("client did not receive relay closure");
+    };
+    let WsServerFrame::Error { error, .. } = serde_json::from_str(&text)? else {
+        bail!("expected scoped disconnect");
+    };
+    assert_eq!(error.code, "peer_disconnected");
+    assert!(error.retryable);
+    let details = error.details.unwrap();
+    assert_eq!(details["linkId"], "link");
+    assert_eq!(details["remoteThreadId"], "remote");
+    assert!(rx.recv().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_handshake_retry_distinguishes_denial_from_outage() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (status, retryable) in [(401, false), (403, false), (429, true), (503, true)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            let mut n = 0;
+            while !buf[..n].ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut buf[n..]).await.unwrap();
+                assert_ne!(read, 0);
+                n += read;
+            }
+            let reply = format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let relay = cgear_server::peer::spawn_peer_thread_relay(
+            format!("http://{addr}"),
+            "fixture".into(),
+            cgear_contracts::PeerLinkId::new("link"),
+            ThreadId::new("remote"),
+            None,
+            tx,
+        );
+        tokio::time::timeout(Duration::from_secs(5), relay).await??;
+        peer.await?;
+        let Some(axum::extract::ws::Message::Text(text)) = rx.recv().await else {
+            bail!("missing relay error");
+        };
+        let WsServerFrame::Error { error, .. } = serde_json::from_str(&text)? else {
+            bail!("expected handshake error");
+        };
+        assert_eq!(error.code, "peer_unreachable");
+        assert_eq!(error.retryable, retryable, "{status}");
+        assert!(rx.recv().await.is_none());
+    }
+    Ok(())
+}
