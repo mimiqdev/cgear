@@ -855,3 +855,312 @@ test("closing the last terminal focuses New and observer keyboard focus never wr
     app.dispose();
   }
 });
+
+
+test("drags pane dividers, resets sizes, and restores pane proportions per environment and thread", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:fix-emit-1");
+    await app.press("id:fix-emit-2");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("Pane 1 output")) &&
+      app.texts().some((text) => text.includes("Pane 2 output")),
+    );
+
+    const handle = "role:adjustable[Resize terminal panes] >> nth=0";
+    await app.waitFor(handle);
+    expect(app.count(handle)).toBe(1);
+    expect(app.shows("id:terminal-reset-pane-sizes")).toBe(false);
+    const initialGrid = app.layout("id:terminal-pane-grid")!;
+    const initialPane1 = app.layout("id:terminal-pane-term-1")!;
+    const initialPane2 = app.layout("id:terminal-pane-term-2")!;
+    expect(Math.abs(initialPane1.width - initialPane2.width)).toBeLessThan(2);
+    const inputsBeforeDrag = app.texts("id:fix-inputs")[0] ?? "";
+
+    await app.drag(handle, { x: 120 });
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      return (
+        pane1 !== null &&
+        pane2 !== null &&
+        pane1.width > initialPane1.width + 50 &&
+        pane2.width < initialPane2.width - 50
+      );
+    });
+    const draggedPane1 = app.layout("id:terminal-pane-term-1")!;
+    const draggedPane2 = app.layout("id:terminal-pane-term-2")!;
+    const dragRatio = draggedPane1.width / (draggedPane1.width + draggedPane2.width);
+    expect(draggedPane1.x).toBeGreaterThanOrEqual(initialGrid.x - 0.5);
+    expect(draggedPane1.x + draggedPane1.width).toBeLessThanOrEqual(
+      initialGrid.x + initialGrid.width + 0.5,
+    );
+    expect(draggedPane1.width).toBeGreaterThan(0);
+    expect(draggedPane2.width).toBeGreaterThan(0);
+    expect(app.shows("id:terminal-reset-pane-sizes")).toBe(true);
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBeforeDrag);
+    expect(
+      app.texts().filter((text) => text.includes("Pane 1 output")).length,
+    ).toBe(1);
+    expect(
+      app.texts().filter((text) => text.includes("Pane 2 output")).length,
+    ).toBe(1);
+
+    // Thread B starts from equal panes and keeps its own dragged proportions.
+    await app.press("id:fix-thread-b");
+    await app.waitFor("id:terminal-empty");
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    const threadBefore = app.layout("id:terminal-pane-term-1")!;
+    const threadBefore2 = app.layout("id:terminal-pane-term-2")!;
+    expect(Math.abs(threadBefore.width - threadBefore2.width)).toBeLessThan(2);
+    await app.drag(handle, { x: -90 });
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      return (
+        pane1 !== null &&
+        pane2 !== null &&
+        pane1.width < threadBefore.width - 30 &&
+        pane2.width > threadBefore2.width + 30
+      );
+    });
+    const threadBPane1 = app.layout("id:terminal-pane-term-1")!;
+    const threadBPane2 = app.layout("id:terminal-pane-term-2")!;
+    const threadBRatio = threadBPane1.width / (threadBPane1.width + threadBPane2.width);
+
+    // Returning to thread A restores its saved proportions.
+    await app.press("id:fix-thread-a");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      if (pane1 === null || pane2 === null) return false;
+      const ratio = pane1.width / (pane1.width + pane2.width);
+      return Math.abs(ratio - dragRatio) < 0.03;
+    });
+    expect(app.shows("id:terminal-reset-pane-sizes")).toBe(true);
+    expect(
+      app.texts().filter((text) => text.includes("Pane 1 output")).length,
+    ).toBe(1);
+
+    // Remounting restores the same saved proportions without remounting data twice.
+    await app.press("id:fix-remount");
+    await app.waitFor("id:terminal-pane-term-2", { state: "gone" });
+    await app.press("id:fix-remount");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      if (pane1 === null || pane2 === null) return false;
+      const ratio = pane1.width / (pane1.width + pane2.width);
+      return Math.abs(ratio - dragRatio) < 0.03;
+    });
+
+    // Splitting and closing within the resized group keeps its saved relative proportions.
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-3");
+    expect(app.count("role:adjustable[Resize terminal panes]")).toBe(2);
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      return pane1 !== null && pane2 !== null && pane1.width > pane2.width + 5;
+    });
+    app.onDialog(() => "Close terminal");
+    await app.press("id:terminal-close-term-3");
+    await app.waitFor("id:terminal-pane-term-3", { state: "gone" });
+    expect(app.count("role:adjustable[Resize terminal panes]")).toBe(1);
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      if (pane1 === null || pane2 === null) return false;
+      return Math.abs(pane1.width / (pane1.width + pane2.width) - dragRatio) < 0.03;
+    });
+
+    // Environment B keeps separate proportions and can be reset independently.
+    await app.press("id:fix-env-b");
+    await app.waitFor("id:terminal-empty");
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    const envBBefore = app.layout("id:terminal-pane-term-1")!;
+    const envBBefore2 = app.layout("id:terminal-pane-term-2")!;
+    expect(Math.abs(envBBefore.width - envBBefore2.width)).toBeLessThan(2);
+    await app.drag(handle, { x: 70 });
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      return (
+        pane1 !== null &&
+        pane2 !== null &&
+        pane1.width > envBBefore.width + 20 &&
+        pane2.width < envBBefore2.width - 20
+      );
+    });
+    const envBPane1 = app.layout("id:terminal-pane-term-1")!;
+    const envBPane2 = app.layout("id:terminal-pane-term-2")!;
+    const envBRatio = envBPane1.width / (envBPane1.width + envBPane2.width);
+    await app.press("id:fix-thread-a");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      if (pane1 === null || pane2 === null) return false;
+      return Math.abs(pane1.width / (pane1.width + pane2.width) - dragRatio) < 0.03;
+    });
+    await app.press("id:fix-env-b");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      if (pane1 === null || pane2 === null) return false;
+      return Math.abs(pane1.width / (pane1.width + pane2.width) - envBRatio) < 0.03;
+    });
+
+    // Explicit reset returns the active group to equal panes and persists that state.
+    await app.press("id:terminal-reset-pane-sizes");
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      return pane1 !== null && pane2 !== null &&
+        Math.abs(pane1.width - pane2.width) < 2;
+    });
+    expect(app.shows("id:terminal-reset-pane-sizes")).toBe(false);
+    await app.press("id:fix-remount");
+    await app.waitFor("id:terminal-pane-term-2", { state: "gone" });
+    await app.press("id:fix-remount");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      return pane1 !== null && pane2 !== null &&
+        Math.abs(pane1.width - pane2.width) < 2;
+    });
+
+    // Thread B still owns its opposite proportions.
+    await app.press("id:fix-thread-b");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      if (pane1 === null || pane2 === null) return false;
+      return Math.abs(pane1.width / (pane1.width + pane2.width) - threadBRatio) < 0.03;
+    });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard pane resizing works on pane chrome without stealing shell or IME input", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-emit-1");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:fix-emit-2");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("Pane 2 output")),
+    );
+
+    const handle = "role:adjustable[Resize terminal panes] >> nth=0";
+    expect(app.count(handle)).toBe(1);
+    const handleAccessibility = app.accessibility(handle);
+    expect(handleAccessibility?.role).toBe("adjustable");
+    expect(handleAccessibility?.label).toBe("Resize terminal panes");
+
+    const initialPane1 = app.layout("id:terminal-pane-term-1")!;
+    const initialPane2 = app.layout("id:terminal-pane-term-2")!;
+    const initialInputs = app.texts("id:fix-inputs")[0] ?? "";
+
+    // Focus the shell input on Terminal 2, then Shift+Arrow must reach the PTY only.
+    await app.press("id:terminal-surface-term-2");
+    await app.keyboard.press("shift+ArrowLeft");
+    await app.waitUntil(() => (app.texts("id:fix-inputs")[0] ?? "") !== initialInputs);
+    const afterShellResizeKey1 = app.layout("id:terminal-pane-term-1")!;
+    const afterShellResizeKey2 = app.layout("id:terminal-pane-term-2")!;
+    expect(Math.abs(afterShellResizeKey1.width - initialPane1.width)).toBeLessThan(1);
+    expect(Math.abs(afterShellResizeKey2.width - initialPane2.width)).toBeLessThan(1);
+
+    // IME composition while the shell input is focused leaves pane proportions alone.
+    await app.compose("label:Terminal 2", "ni");
+    await app.compose("label:Terminal 2", "");
+    const afterCompose1 = app.layout("id:terminal-pane-term-1")!;
+    const afterCompose2 = app.layout("id:terminal-pane-term-2")!;
+    expect(Math.abs(afterCompose1.width - initialPane1.width)).toBeLessThan(1);
+    expect(Math.abs(afterCompose2.width - initialPane2.width)).toBeLessThan(1);
+
+    // Chrome Shift+Arrow grows/shrinks the active pane from the keyboard.
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 15);
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-1")?.selected === true);
+    const inputsBeforeChromeResize = app.texts("id:fix-inputs")[0] ?? "";
+    await app.keyboard.press("shift+ArrowRight");
+    await app.waitUntil(() => app.layout("id:terminal-pane-term-1")!.width > initialPane1.width + 5);
+    const grown1 = app.layout("id:terminal-pane-term-1")!;
+    const grown2 = app.layout("id:terminal-pane-term-2")!;
+    expect(grown1.width).toBeGreaterThan(initialPane1.width + 5);
+    expect(grown2.width).toBeLessThan(initialPane2.width - 5);
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBeforeChromeResize);
+    expect(app.shows("id:terminal-reset-pane-sizes")).toBe(true);
+    await app.keyboard.press("shift+ArrowLeft");
+    await app.waitUntil(() =>
+      Math.abs(app.layout("id:terminal-pane-term-1")!.width - initialPane1.width) < 2,
+    );
+    const settledPane1 = app.layout("id:terminal-pane-term-1")!;
+    const settledPane2 = app.layout("id:terminal-pane-term-2")!;
+
+    // Entering the shell and pressing arrows/IME keeps sending input to the PTY only.
+    await app.keyboard.press("Enter");
+    await app.keyboard.press("ArrowLeft");
+    await app.compose("label:Terminal 1", "ka");
+    await app.compose("label:Terminal 1", "");
+    const afterTerminalKey1 = app.layout("id:terminal-pane-term-1")!;
+    const afterTerminalKey2 = app.layout("id:terminal-pane-term-2")!;
+    expect(Math.abs(afterTerminalKey1.width - settledPane1.width)).toBeLessThan(1);
+    expect(Math.abs(afterTerminalKey2.width - settledPane2.width)).toBeLessThan(1);
+    expect(app.texts("id:fix-inputs")[0] ?? "").toContain('term-1:"\\u001b[D"');
+    expect(app.texts("id:fix-inputs")[0] ?? "").not.toContain("term-1:\"\\u001b[C\"");
+  } finally {
+    app.dispose();
+  }
+});
+
+
+test("double-clicking a resized divider resets it to the baseline proportions", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    const handle = "role:adjustable[Resize terminal panes] >> nth=0";
+    const initialPane1 = app.layout("id:terminal-pane-term-1")!;
+    const initialPane2 = app.layout("id:terminal-pane-term-2")!;
+    await app.drag(handle, { x: 80 });
+    await app.waitUntil(() =>
+      app.layout("id:terminal-pane-term-1")!.width > initialPane1.width + 30,
+    );
+    expect(app.shows("id:terminal-reset-pane-sizes")).toBe(true);
+    await app.press(handle);
+    await app.press(handle);
+    await app.waitUntil(() => {
+      const pane1 = app.layout("id:terminal-pane-term-1");
+      const pane2 = app.layout("id:terminal-pane-term-2");
+      return pane1 !== null && pane2 !== null &&
+        Math.abs(pane1.width - initialPane1.width) < 2 &&
+        Math.abs(pane2.width - initialPane2.width) < 2;
+    });
+    await app.waitUntil(() => !app.shows("id:terminal-reset-pane-sizes"));
+  } finally {
+    app.dispose();
+  }
+});
