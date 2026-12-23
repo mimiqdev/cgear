@@ -12,7 +12,15 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use cgear_contracts::{CheckpointRollbackSafety, RunId, ThreadId};
 
-use crate::vcs::{git_base_command, git_succeeds, run_git_output, run_git_stdout};
+use crate::vcs::{
+    MAX_DIFF_PATCH_BYTES, git_base_command, git_succeeds, run_git_output, run_git_stdout,
+};
+
+/// Ends a checkpoint diff the server cut off at its output size limit.
+pub const CHECKPOINT_DIFF_TRUNCATED_MARKER: &str = "\n\n[truncated]";
+
+/// Git's well-known empty tree object SHA-1.
+pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn sanitize_ref_segment(segment: &str) -> String {
     let cleaned: String = segment
@@ -67,6 +75,46 @@ fn run_with_index(
         .with_context(|| format!("failed to spawn git {}", args.join(" ")))
 }
 
+/// Capture the working tree into a throwaway index and run `action` against it.
+/// The real Git index, HEAD, and branch history are never modified.
+fn with_working_tree_index<T>(
+    root: &Path,
+    action: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let unique = uuid::Uuid::new_v4();
+    let index_path = std::env::temp_dir().join(format!("cgear-checkpoint-index-{unique}.idx"));
+    let lock_path = PathBuf::from(format!("{}.lock", index_path.display()));
+    let outcome = (|| -> Result<T> {
+        let has_head = git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let init_args: &[&str] = if has_head {
+            &["read-tree", "HEAD"]
+        } else {
+            &["read-tree", "--empty"]
+        };
+        let init = run_with_index(root, &index_path, init_args)?;
+        if !init.status.success() {
+            bail!(
+                "git {} failed: {}",
+                init_args.join(" "),
+                String::from_utf8_lossy(&init.stderr).trim()
+            );
+        }
+
+        let staged = run_with_index(root, &index_path, &["add", "-A"])?;
+        if !staged.status.success() {
+            bail!(
+                "git add -A failed: {}",
+                String::from_utf8_lossy(&staged.stderr).trim()
+            );
+        }
+
+        action(&index_path)
+    })();
+    let _ = fs::remove_file(&index_path);
+    let _ = fs::remove_file(&lock_path);
+    outcome
+}
+
 /// Capture the entire working tree of `root_path` as a hidden checkpoint commit.
 /// Returns `(git_ref, tree_sha)`. The real Git index and branch history stay untouched.
 pub fn capture_checkpoint(
@@ -76,35 +124,10 @@ pub fn capture_checkpoint(
 ) -> Result<(String, String)> {
     let root = ensure_git_worktree(root_path.as_ref())?;
     let git_ref = checkpoint_ref(thread_id, run_id);
-    let unique = uuid::Uuid::new_v4();
-    let index_path = std::env::temp_dir().join(format!("cgear-checkpoint-index-{unique}.idx"));
-    let lock_path = PathBuf::from(format!("{}.lock", index_path.display()));
 
-    let outcome = (|| -> Result<(String, String)> {
+    with_working_tree_index(&root, |index_path| {
         let has_head = git_succeeds(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-        let init_args: &[&str] = if has_head {
-            &["read-tree", "HEAD"]
-        } else {
-            &["read-tree", "--empty"]
-        };
-        let init = run_with_index(&root, &index_path, init_args)?;
-        if !init.status.success() {
-            bail!(
-                "git {} failed: {}",
-                init_args.join(" "),
-                String::from_utf8_lossy(&init.stderr).trim()
-            );
-        }
-
-        let staged = run_with_index(&root, &index_path, &["add", "-A"])?;
-        if !staged.status.success() {
-            bail!(
-                "git add -A failed: {}",
-                String::from_utf8_lossy(&staged.stderr).trim()
-            );
-        }
-
-        let tree_output = run_with_index(&root, &index_path, &["write-tree"])?;
+        let tree_output = run_with_index(&root, index_path, &["write-tree"])?;
         if !tree_output.status.success() {
             bail!(
                 "git write-tree failed: {}",
@@ -157,11 +180,7 @@ pub fn capture_checkpoint(
 
         run_git_stdout(&root, &["update-ref", &git_ref, &commit_sha])?;
         Ok((git_ref.clone(), tree_sha))
-    })();
-
-    let _ = fs::remove_file(&index_path);
-    let _ = fs::remove_file(&lock_path);
-    outcome
+    })
 }
 
 /// Verify that `git_ref` exists and list any currently dirty files in the checkout.
@@ -197,6 +216,117 @@ pub fn check_rollback_safety(
             reason: Some(format!("checkpoint ref {git_ref} does not exist")),
             dirty_files,
         })
+    }
+}
+
+/// Resolve the parent commit of checkpoint `git_ref`, or `EMPTY_TREE_SHA` if it is a root commit.
+pub fn checkpoint_base_ref(root_path: impl AsRef<Path>, git_ref: &str) -> Result<String> {
+    let root = ensure_git_worktree(root_path.as_ref())?;
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        bail!("invalid checkpoint ref: {git_ref}");
+    }
+    let parent_spec = format!("{trimmed}^");
+    if git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &parent_spec]) {
+        run_git_stdout(&root, &["rev-parse", "--verify", &parent_spec])
+    } else {
+        Ok(EMPTY_TREE_SHA.to_owned())
+    }
+}
+
+/// Diff two checkpoint refs (`from_ref..to_ref`), or diff `from_ref` against the working tree
+/// when `to_ref` is `None`. Truncates output at [`MAX_DIFF_PATCH_BYTES`] with
+/// [`CHECKPOINT_DIFF_TRUNCATED_MARKER`].
+pub fn diff_checkpoint_refs(
+    root_path: impl AsRef<Path>,
+    from_ref: &str,
+    to_ref: Option<&str>,
+    ignore_whitespace: bool,
+) -> Result<(String, bool)> {
+    let root = ensure_git_worktree(root_path.as_ref())?;
+    let from = from_ref.trim();
+    if from.is_empty() || from.starts_with('-') {
+        bail!("invalid from checkpoint ref: {from_ref}");
+    }
+    let from_tree_spec = format!("{from}^{{tree}}");
+    if !git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &from_tree_spec]) {
+        bail!("checkpoint ref {from} does not exist");
+    }
+
+    let mut owned_args = vec![
+        "diff".to_owned(),
+        "--no-color".to_owned(),
+        "--no-ext-diff".to_owned(),
+    ];
+    if ignore_whitespace {
+        owned_args.push("-w".to_owned());
+    }
+
+    let output = if let Some(target_raw) = to_ref {
+        let target = target_raw.trim();
+        if target.is_empty() || target.starts_with('-') {
+            bail!("invalid to checkpoint ref: {target_raw}");
+        }
+        let target_tree_spec = format!("{target}^{{tree}}");
+        if !git_succeeds(&root, &["rev-parse", "--verify", "--quiet", &target_tree_spec]) {
+            bail!("checkpoint ref {target} does not exist");
+        }
+        let from_is_commit = git_succeeds(
+            &root,
+            &["rev-parse", "--verify", "--quiet", &format!("{from}^{{commit}}")],
+        );
+        let target_is_commit = git_succeeds(
+            &root,
+            &["rev-parse", "--verify", "--quiet", &format!("{target}^{{commit}}")],
+        );
+        if from_is_commit && target_is_commit {
+            owned_args.push(format!("{from}..{target}"));
+        } else {
+            owned_args.push(from.to_owned());
+            owned_args.push(target.to_owned());
+        }
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let out = run_git_output(&root, &args)?;
+        if !out.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        out
+    } else {
+        // Snapshot the full working tree (including untracked files) in a throwaway index
+        // so untracked files captured in `from` diff accurately instead of appearing deleted.
+        with_working_tree_index(&root, |index_path| {
+            let mut cached_args = vec!["diff".to_owned(), "--cached".to_owned()];
+            cached_args.extend_from_slice(&owned_args[1..]);
+            cached_args.push(from.to_owned());
+            let args: Vec<&str> = cached_args.iter().map(String::as_str).collect();
+            let out = run_with_index(&root, index_path, &args)?;
+            if !out.status.success() {
+                bail!(
+                    "git {} failed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(out)
+        })?
+    };
+
+    let mut raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    if raw.len() > MAX_DIFF_PATCH_BYTES {
+        let budget = MAX_DIFF_PATCH_BYTES.saturating_sub(CHECKPOINT_DIFF_TRUNCATED_MARKER.len());
+        let mut cut = budget.min(raw.len());
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        raw.truncate(cut);
+        raw.push_str(CHECKPOINT_DIFF_TRUNCATED_MARKER);
+        Ok((raw, true))
+    } else {
+        Ok((raw, false))
     }
 }
 

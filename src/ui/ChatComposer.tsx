@@ -627,6 +627,7 @@ export function ChatComposer(props: ChatComposerProps) {
       null
     );
   });
+  const queueHeld = computed(() => activeThread()?.queueHeld === true);
   const queuedEntries = computed(() => {
     const currentDetail = detail();
     if (currentDetail === null) return [];
@@ -657,7 +658,8 @@ export function ChatComposer(props: ChatComposerProps) {
             : collapsed.length > 120
               ? `${collapsed.slice(0, 117)}…`
               : collapsed;
-        return { run, rawText, preview };
+        const attachments = run.attachments ?? [];
+        return { run, rawText, preview, attachments };
       });
   });
 
@@ -1251,6 +1253,52 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
+  const resumeQueuedRuns = async () => {
+    if (busyQueuedRunId() !== null) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    error.set(null);
+    busyQueuedRunId.set("__resume__");
+    try {
+      const receipt = await props.registry.resumeQueue(environmentId, thread.id);
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected resuming the queue.");
+      }
+    } catch (resumeError) {
+      error.set(describeError(resumeError));
+    } finally {
+      if (busyQueuedRunId() === "__resume__") busyQueuedRunId.set(null);
+    }
+  };
+
+  const startQueuedNow = async (runId: string) => {
+    if (busyQueuedRunId() !== null) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    error.set(null);
+    busyQueuedRunId.set(runId);
+    try {
+      const receipt = await props.registry.startQueuedRun(
+        environmentId,
+        thread.id,
+        runId,
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected starting the queued message.");
+      }
+      if (editingQueuedRunId() === runId) {
+        editingQueuedRunId.set(null);
+        editingQueuedText.set("");
+      }
+    } catch (startError) {
+      error.set(describeError(startError));
+    } finally {
+      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+    }
+  };
+
   const steerQueuedNow = async (runId: string) => {
     if (busyQueuedRunId() !== null) return;
     const environmentId = props.registry.activeEnvironmentId();
@@ -1568,8 +1616,29 @@ export function ChatComposer(props: ChatComposerProps) {
         <If when={queuedEntries().length > 0}>
           <View
             testID="composer-queued-strip"
-            class="gap-1 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
+            class="gap-1.5 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
           >
+            <If when={queueHeld()}>
+              <View
+                testID="composer-queue-paused-banner"
+                class="flex-row items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1"
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
+                  <Text class="text-xs font-medium text-foreground">Queue paused</Text>
+                </View>
+                <Button
+                  accessibilityLabel="Resume queue"
+                  disabled={busyQueuedRunId() !== null}
+                  testID="queued-resume-all"
+                  onPress={() => void resumeQueuedRuns()}
+                  class="h-6 flex-row items-center gap-1 rounded-md border border-border/70 bg-background/80 px-2 text-xs text-foreground transition hover:bg-accent active:opacity-80 disabled:opacity-40"
+                >
+                  <UiIcon name="play" class="size-3 shrink-0 tint-foreground" />
+                  <Text class="text-xs font-medium">Resume queue</Text>
+                </Button>
+              </View>
+            </If>
             <View class="flex-row items-center gap-1.5">
               <UiIcon name="listPlus" class="size-3 shrink-0 tint-muted-foreground" />
               <Text class="text-xs font-medium text-muted-foreground">
@@ -1579,107 +1648,146 @@ export function ChatComposer(props: ChatComposerProps) {
             <View class="gap-0.5">
               <Each of={queuedEntries()} key={(entry) => entry.run.id}>
                 {(entry, index) => (
-                  <View class="flex-row items-center gap-1.5 rounded-lg px-1.5 py-1 hover:bg-accent/40">
-                    <If when={editingQueuedRunId() === entry().run.id}>
-                      <Input
-                        value={editingQueuedText()}
-                        onChange={({ value }) => editingQueuedText.set(value)}
-                        onSubmit={() => void saveEditQueuedRun(entry().run.id)}
-                        onKeyDown={(event) => {
-                          if (event.isComposing) return;
-                          if (event.key === "Escape") cancelEditQueuedRun();
-                        }}
-                        autoFocus
-                        autoCapitalize="sentences"
-                        autoCorrect={false}
-                        submitBehavior="submit"
-                        disabled={busyQueuedRunId() !== null}
-                        testID={`queued-edit-input-${entry().run.id}`}
-                        class="h-6 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
-                      />
-                      <UiIconButton
-                        icon="check"
-                        size="xs"
-                        tone="primary"
-                        accessibilityLabel="Save queued message"
-                        disabled={
-                          busyQueuedRunId() !== null || editingQueuedText().trim() === ""
-                        }
-                        testID={`queued-edit-save-${entry().run.id}`}
-                        onPress={() => void saveEditQueuedRun(entry().run.id)}
-                      />
-                      <UiIconButton
-                        icon="x"
-                        size="xs"
-                        accessibilityLabel="Cancel editing queued message"
-                        disabled={busyQueuedRunId() !== null}
-                        testID={`queued-edit-cancel-${entry().run.id}`}
-                        onPress={cancelEditQueuedRun}
-                      />
-                    </If>
-                    <If when={editingQueuedRunId() !== entry().run.id}>
-                      <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                        {entry().preview}
-                      </Text>
-                      <If when={queuedEntries().length >= 2}>
-                        <UiIconButton
-                          icon="chevronUp"
-                          size="xs"
-                          accessibilityLabel="Move queued message up"
-                          disabled={busyQueuedRunId() !== null || index() === 0}
-                          testID={`queued-up-${entry().run.id}`}
-                          onPress={() => void moveQueuedRun(entry().run.id, -1)}
-                        />
-                        <UiIconButton
-                          icon="chevronDown"
-                          size="xs"
-                          accessibilityLabel="Move queued message down"
-                          disabled={
-                            busyQueuedRunId() !== null ||
-                            index() === queuedEntries().length - 1
-                          }
-                          testID={`queued-down-${entry().run.id}`}
-                          onPress={() => void moveQueuedRun(entry().run.id, 1)}
-                        />
-                      </If>
-                      <If
-                        when={
-                          (activeRunningRunId() === null || supportsActiveSteering()) &&
-                          entry().rawText.trim() !== ""
-                        }
-                      >
-                        <Button
-                          accessibilityLabel="Steer now"
+                  <View class="gap-1 rounded-lg px-1.5 py-1 hover:bg-accent/40">
+                    <View class="flex-row items-center gap-1.5">
+                      <If when={editingQueuedRunId() === entry().run.id}>
+                        <Input
+                          value={editingQueuedText()}
+                          onChange={({ value }) => editingQueuedText.set(value)}
+                          onSubmit={() => void saveEditQueuedRun(entry().run.id)}
+                          onKeyDown={(event) => {
+                            if (event.isComposing) return;
+                            if (event.key === "Escape") cancelEditQueuedRun();
+                          }}
+                          autoFocus
+                          autoCapitalize="sentences"
+                          autoCorrect={false}
+                          submitBehavior="submit"
                           disabled={busyQueuedRunId() !== null}
-                          testID={`queued-steer-${entry().run.id}`}
-                          onPress={() => void steerQueuedNow(entry().run.id)}
-                          class="h-6 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80 disabled:opacity-35"
-                        >
-                          <UiIcon
-                            name="cornerUpRight"
-                            class="size-3 shrink-0 tint-muted-foreground"
-                          />
-                          <Text class="text-xs font-medium">Steer now</Text>
-                        </Button>
+                          testID={`queued-edit-input-${entry().run.id}`}
+                          class="h-6 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                        />
+                        <UiIconButton
+                          icon="check"
+                          size="xs"
+                          tone="primary"
+                          accessibilityLabel="Save queued message"
+                          disabled={
+                            busyQueuedRunId() !== null || editingQueuedText().trim() === ""
+                          }
+                          testID={`queued-edit-save-${entry().run.id}`}
+                          onPress={() => void saveEditQueuedRun(entry().run.id)}
+                        />
+                        <UiIconButton
+                          icon="x"
+                          size="xs"
+                          accessibilityLabel="Cancel editing queued message"
+                          disabled={busyQueuedRunId() !== null}
+                          testID={`queued-edit-cancel-${entry().run.id}`}
+                          onPress={cancelEditQueuedRun}
+                        />
                       </If>
-                      <UiIconButton
-                        icon="pencil"
-                        size="xs"
-                        accessibilityLabel="Edit queued message"
-                        disabled={busyQueuedRunId() !== null}
-                        testID={`queued-edit-${entry().run.id}`}
-                        onPress={() =>
-                          startEditQueuedRun(entry().run.id, entry().rawText)
-                        }
-                      />
-                      <UiIconButton
-                        icon="x"
-                        size="xs"
-                        accessibilityLabel="Cancel queued message"
-                        disabled={busyQueuedRunId() !== null}
-                        testID={`composer-cancel-queued-${entry().run.id}`}
-                        onPress={() => void cancelQueuedRun(entry().run.id)}
-                      />
+                      <If when={editingQueuedRunId() !== entry().run.id}>
+                        <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                          {entry().preview}
+                        </Text>
+                        <If when={queuedEntries().length >= 2}>
+                          <UiIconButton
+                            icon="chevronUp"
+                            size="xs"
+                            accessibilityLabel="Move queued message up"
+                            disabled={busyQueuedRunId() !== null || index() === 0}
+                            testID={`queued-up-${entry().run.id}`}
+                            onPress={() => void moveQueuedRun(entry().run.id, -1)}
+                          />
+                          <UiIconButton
+                            icon="chevronDown"
+                            size="xs"
+                            accessibilityLabel="Move queued message down"
+                            disabled={
+                              busyQueuedRunId() !== null ||
+                              index() === queuedEntries().length - 1
+                            }
+                            testID={`queued-down-${entry().run.id}`}
+                            onPress={() => void moveQueuedRun(entry().run.id, 1)}
+                          />
+                        </If>
+                        <If when={activeRunningRunId() === null}>
+                          <UiIconButton
+                            icon="play"
+                            size="xs"
+                            accessibilityLabel="Start now"
+                            disabled={busyQueuedRunId() !== null}
+                            testID={`queued-start-${entry().run.id}`}
+                            onPress={() => void startQueuedNow(entry().run.id)}
+                          />
+                        </If>
+                        <If
+                          when={
+                            activeRunningRunId() !== null &&
+                            supportsActiveSteering() &&
+                            entry().rawText.trim() !== ""
+                          }
+                        >
+                          <Button
+                            accessibilityLabel="Steer now"
+                            disabled={busyQueuedRunId() !== null}
+                            testID={`queued-steer-${entry().run.id}`}
+                            onPress={() => void steerQueuedNow(entry().run.id)}
+                            class="h-6 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80 disabled:opacity-35"
+                          >
+                            <UiIcon
+                              name="cornerUpRight"
+                              class="size-3 shrink-0 tint-muted-foreground"
+                            />
+                            <Text class="text-xs font-medium">Steer now</Text>
+                          </Button>
+                        </If>
+                        <UiIconButton
+                          icon="pencil"
+                          size="xs"
+                          accessibilityLabel="Edit queued message"
+                          disabled={busyQueuedRunId() !== null}
+                          testID={`queued-edit-${entry().run.id}`}
+                          onPress={() =>
+                            startEditQueuedRun(entry().run.id, entry().rawText)
+                          }
+                        />
+                        <UiIconButton
+                          icon="x"
+                          size="xs"
+                          accessibilityLabel="Cancel queued message"
+                          disabled={busyQueuedRunId() !== null}
+                          testID={`composer-cancel-queued-${entry().run.id}`}
+                          onPress={() => void cancelQueuedRun(entry().run.id)}
+                        />
+                      </If>
+                    </View>
+                    <If when={entry().attachments.length > 0}>
+                      <View class="flex-row flex-wrap items-center gap-1.5 pl-0.5">
+                        <Each of={entry().attachments} key={(att) => att.id}>
+                          {(att) => (
+                            <View class="flex-row items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5">
+                              <If when={attachmentImageSrc(att()) !== null}>
+                                <Image
+                                  src={attachmentImageSrc(att()) ?? ""}
+                                  accessibilityLabel={att().name}
+                                  class="size-5 shrink-0 rounded-sm bg-muted/40 object-cover"
+                                />
+                              </If>
+                              <If when={attachmentImageSrc(att()) === null}>
+                                <UiIcon
+                                  name="paperclip"
+                                  class="size-3 shrink-0 tint-muted-foreground"
+                                />
+                              </If>
+                              <Text class="max-w-36 truncate text-xs text-muted-foreground">
+                                {att().name}
+                              </Text>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
                     </If>
                   </View>
                 )}

@@ -579,6 +579,33 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         .json()?;
     assert_eq!(cps.as_array().unwrap().len(), 1);
 
+    // Checkpoint turn diff endpoint: fullThread=true and invalid range (400).
+    let turn_diff: Value = client
+        .get(&format!(
+            "{}/api/threads/{thread_id}/checkpoints/diff?fullThread=true",
+            srv.base_url
+        ))
+        .bearer_auth(&srv.admin_token)
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(turn_diff["threadId"], thread_id);
+    assert_eq!(turn_diff["fromTurnCount"], 0);
+    assert_eq!(turn_diff["toTurnCount"], 1);
+    assert_eq!(turn_diff["truncated"], false);
+    assert!(turn_diff["repositories"].as_array().unwrap().len() == 1);
+
+    let bad_range_status = client
+        .get(&format!(
+            "{}/api/threads/{thread_id}/checkpoints/diff?fromTurnCount=2&toTurnCount=1",
+            srv.base_url
+        ))
+        .bearer_auth(&srv.admin_token)
+        .send()
+        .await?
+        .status();
+    assert_eq!(bad_range_status, 400);
+
     std::fs::write(wt_path.join("notes.txt"), "mutated after checkpoint\n")?;
     std::fs::write(wt_path.join("extra.tmp"), "should vanish\n")?;
 

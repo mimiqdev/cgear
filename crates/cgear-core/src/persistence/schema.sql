@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS threads (
     link_origin_json TEXT,
     handoff_json TEXT,
     pinned_at TEXT,
-    goal_json TEXT
+    goal_json TEXT,
+    queue_held INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_threads_project_updated

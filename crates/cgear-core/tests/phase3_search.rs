@@ -50,6 +50,7 @@ fn make_thread(id: &str, project_id: &str, title: &str, updated_at: &str) -> Thr
         link_origin: None,
         handoff: None,
         goal: None,
+        queue_held: false,
     }
 }
 

@@ -57,6 +57,7 @@ import type {
   ThreadItemsPage,
   ThreadPullRequestSnapshot,
   ThreadSearchResult,
+  ThreadTurnDiff,
   WorkspaceMode,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
@@ -80,6 +81,7 @@ import {
   exchangePairingCode,
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
+  fetchCheckpointTurnDiff as fetchCheckpointTurnDiffHttp,
   fetchFiles as fetchFilesHttp,
   fetchMcpServers as fetchMcpServersHttp,
   fetchModels,
@@ -120,6 +122,7 @@ import {
   updateServerSettings as updateServerSettingsHttp,
   uploadAttachment as uploadAttachmentHttp,
   writeRemoteFile as writeRemoteFileHttp,
+  type CheckpointTurnDiffOptions,
   type CiLogsOptions,
   type CiRerunOptions,
   type CreateInviteRequest,
@@ -1180,6 +1183,22 @@ export class ClientRegistry {
     );
   }
 
+  async fetchCheckpointTurnDiff(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    options?: CheckpointTurnDiffOptions,
+    signal?: AbortSignal,
+  ): Promise<ThreadTurnDiff> {
+    const connection = this.requireConnection(environmentId);
+    return fetchCheckpointTurnDiffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      options,
+      signal,
+    );
+  }
+
   async rollbackCheckpoint(
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -1751,6 +1770,28 @@ export class ClientRegistry {
       type: "threadUpdate",
       threadId,
       pinned,
+    });
+  }
+
+  async resumeQueue(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "queueResume",
+      threadId,
+    });
+  }
+
+  async startQueuedRun(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    runId: RunId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "runStartQueued",
+      threadId,
+      runId,
     });
   }
 

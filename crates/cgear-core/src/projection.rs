@@ -15,6 +15,33 @@ use serde::de::DeserializeOwned;
 
 pub const DEFAULT_EVENT_RETENTION: i64 = 2_000;
 pub const DEFAULT_INITIAL_THREAD_ITEMS_LIMIT: usize = 150;
+
+/// Byte-budget and turn-bounded thread history paging policy, aligned with T3 Code's
+/// `threadHistoryPaging.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadHistoryPagePolicy {
+    pub max_user_turns: usize,
+    pub max_items: usize,
+    pub max_turn_items: usize,
+    pub max_encoded_bytes: usize,
+    pub trim_unmatched_turn: bool,
+}
+
+pub const INITIAL_THREAD_HISTORY_POLICY: ThreadHistoryPagePolicy = ThreadHistoryPagePolicy {
+    max_user_turns: 10,
+    max_items: 75,
+    max_turn_items: 500,
+    max_encoded_bytes: 1_048_576,
+    trim_unmatched_turn: true,
+};
+
+pub const OLDER_THREAD_HISTORY_POLICY: ThreadHistoryPagePolicy = ThreadHistoryPagePolicy {
+    max_user_turns: 40,
+    max_items: 150,
+    max_turn_items: 1_000,
+    max_encoded_bytes: 2_097_152,
+    trim_unmatched_turn: false,
+};
 const META_ENVIRONMENT_ID: &str = "environment_id";
 const META_ENVIRONMENT_NAME: &str = "environment_name";
 const META_PRUNED_THROUGH_SEQ: &str = "events_pruned_through_seq";
@@ -326,7 +353,8 @@ impl ProjectionStore {
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
-                    workspace_json, link_origin_json, handoff_json, pinned_at, goal_json
+                    workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
+                    queue_held
              FROM threads ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -335,7 +363,8 @@ impl ProjectionStore {
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
-                    workspace_json, link_origin_json, handoff_json, pinned_at, goal_json
+                    workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
+                    queue_held
              FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -358,7 +387,8 @@ impl ProjectionStore {
                     status, active_run_id, latest_run_id, active_provider_thread_id,
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
-                    workspace_json, link_origin_json, handoff_json, pinned_at, goal_json
+                    workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
+                    queue_held
              FROM threads WHERE id = ?1",
             [thread_id.as_str()],
             map_thread_row,
@@ -410,8 +440,9 @@ impl ProjectionStore {
                 status, active_run_id, latest_run_id, active_provider_thread_id,
                 pending_request_count, item_count, last_error, latest_message_preview,
                 created_at, updated_at, archived_at,
-                workspace_json, link_origin_json, handoff_json, pinned_at, goal_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
+                queue_held
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -432,7 +463,8 @@ impl ProjectionStore {
                 link_origin_json = excluded.link_origin_json,
                 handoff_json = excluded.handoff_json,
                 pinned_at = excluded.pinned_at,
-                goal_json = excluded.goal_json",
+                goal_json = excluded.goal_json,
+                queue_held = excluded.queue_held",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -462,6 +494,7 @@ impl ProjectionStore {
                 handoff_json,
                 pinned_at,
                 goal_json,
+                if thread.queue_held { 1i64 } else { 0i64 },
             ],
         )?;
         Ok(())
@@ -597,11 +630,11 @@ impl ProjectionStore {
             return Ok(None);
         };
         let runs = Self::list_runs(conn, thread_id)?;
-        let page = Self::list_turn_items_page(
+        let page = Self::list_turn_items_with_policy(
             conn,
             thread_id,
             None,
-            DEFAULT_INITIAL_THREAD_ITEMS_LIMIT,
+            INITIAL_THREAD_HISTORY_POLICY,
         )?;
         let pending_requests = Self::list_pending_requests(conn, thread_id)?;
         let delegated_tasks = Self::list_delegated_tasks(conn, thread_id)?;
@@ -805,6 +838,146 @@ impl ProjectionStore {
         Ok(out)
     }
 
+    /// Returns a chronologically ordered page of turn items bounded by both user turns
+    /// and serialized JSON byte budget, aligned with T3 Code's `threadHistoryPaging.ts`.
+    pub fn list_turn_items_with_policy(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        before_item_id: Option<&str>,
+        policy: ThreadHistoryPagePolicy,
+    ) -> Result<ThreadItemsPage> {
+        let total_item_count = Self::count_turn_items(conn, thread_id)? as usize;
+        let max_rows = policy.max_turn_items.max(policy.max_items);
+        if max_rows == 0 {
+            let has_earlier_items = match before_item_id {
+                None => total_item_count > 0,
+                Some(cursor_id) => {
+                    let cursor_ordinal: Option<i64> = conn
+                        .query_row(
+                            "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
+                            params![thread_id.as_str(), cursor_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match cursor_ordinal {
+                        Some(ord) => {
+                            let count_before: i64 = conn.query_row(
+                                "SELECT COUNT(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
+                                params![thread_id.as_str(), ord],
+                                |row| row.get(0),
+                            )?;
+                            count_before > 0
+                        }
+                        None => false,
+                    }
+                }
+            };
+            return Ok(ThreadItemsPage {
+                items: Vec::new(),
+                has_earlier_items,
+                total_item_count,
+                earliest_loaded_item_id: None,
+                encoded_bytes: 0,
+                user_turn_count: 0,
+            });
+        }
+
+        let fetch_limit = (max_rows.saturating_add(1)) as i64;
+        let raw_rows: Vec<(String, String)> = if let Some(cursor_id) = before_item_id {
+            let cursor_ordinal: Option<i64> = conn
+                .query_row(
+                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
+                    params![thread_id.as_str(), cursor_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(ord) = cursor_ordinal else {
+                return Ok(ThreadItemsPage {
+                    items: Vec::new(),
+                    has_earlier_items: false,
+                    total_item_count,
+                    earliest_loaded_item_id: None,
+                    encoded_bytes: 0,
+                    user_turn_count: 0,
+                });
+            };
+            let mut stmt = conn.prepare(
+                "SELECT id, payload_json FROM turn_items
+                 WHERE thread_id = ?1 AND ordinal < ?2
+                 ORDER BY ordinal DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str(), ord, fetch_limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, payload_json FROM turn_items
+                 WHERE thread_id = ?1
+                 ORDER BY ordinal DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str(), fetch_limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut selected: Vec<(String, TurnItem)> = Vec::new();
+        let mut encoded_bytes: usize = 0;
+        let mut user_turn_count: usize = 0;
+
+        for (id, json) in &raw_rows {
+            let item: TurnItem = serde_json::from_str(json)?;
+            let item_bytes = serde_json::to_string(&item)?.len();
+
+            if !selected.is_empty() {
+                if encoded_bytes.saturating_add(item_bytes) > policy.max_encoded_bytes {
+                    break;
+                }
+                if user_turn_count > 0 {
+                    if (policy.max_user_turns > 0 && user_turn_count >= policy.max_user_turns)
+                        || selected.len() >= policy.max_turn_items
+                    {
+                        break;
+                    }
+                } else if (policy.trim_unmatched_turn && selected.len() >= policy.max_items)
+                    || selected.len() >= policy.max_turn_items
+                {
+                    break;
+                }
+            }
+
+            if matches!(item, TurnItem::UserMessage { .. }) {
+                user_turn_count = user_turn_count.saturating_add(1);
+            }
+            encoded_bytes = encoded_bytes.saturating_add(item_bytes);
+            selected.push((id.clone(), item));
+        }
+
+        let has_earlier_items = raw_rows.len() > selected.len();
+        selected.reverse();
+
+        let earliest_loaded_item_id = selected.first().map(|(id, _)| TurnItemId::new(id.clone()));
+        let items = selected.into_iter().map(|(_, item)| item).collect();
+
+        Ok(ThreadItemsPage {
+            items,
+            has_earlier_items,
+            total_item_count,
+            earliest_loaded_item_id,
+            encoded_bytes,
+            user_turn_count,
+        })
+    }
+
     /// Returns a chronologically ordered page of turn items for `thread_id`.
     /// When `before_item_id` is `None`, returns the latest `limit` items.
     /// When `before_item_id` is `Some(id)`, returns up to `limit` items strictly before that item.
@@ -844,6 +1017,8 @@ impl ProjectionStore {
                 has_earlier_items,
                 total_item_count,
                 earliest_loaded_item_id: None,
+                encoded_bytes: 0,
+                user_turn_count: 0,
             });
         }
 
@@ -863,6 +1038,8 @@ impl ProjectionStore {
                     has_earlier_items: false,
                     total_item_count,
                     earliest_loaded_item_id: None,
+                    encoded_bytes: 0,
+                    user_turn_count: 0,
                 });
             };
             let mut stmt = conn.prepare(
@@ -898,8 +1075,15 @@ impl ProjectionStore {
 
         let earliest_loaded_item_id = raw_rows.first().map(|(id, _)| TurnItemId::new(id.clone()));
         let mut items = Vec::with_capacity(raw_rows.len());
+        let mut encoded_bytes = 0usize;
+        let mut user_turn_count = 0usize;
         for (_, json) in raw_rows {
-            items.push(serde_json::from_str(&json)?);
+            let item: TurnItem = serde_json::from_str(&json)?;
+            encoded_bytes = encoded_bytes.saturating_add(serde_json::to_string(&item)?.len());
+            if matches!(item, TurnItem::UserMessage { .. }) {
+                user_turn_count = user_turn_count.saturating_add(1);
+            }
+            items.push(item);
         }
 
         Ok(ThreadItemsPage {
@@ -907,6 +1091,8 @@ impl ProjectionStore {
             has_earlier_items,
             total_item_count,
             earliest_loaded_item_id,
+            encoded_bytes,
+            user_turn_count,
         })
     }
 
@@ -1804,6 +1990,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
     let handoff_json: Option<String> = row.get(25)?;
     let pinned_at: Option<String> = row.get(26)?;
     let goal_json: Option<String> = row.get(27)?;
+    let queue_held = row.get::<_, i64>(28)? != 0;
     let goal = goal_json
         .map(|raw| serde_json::from_str(&raw))
         .transpose()
@@ -1852,6 +2039,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         link_origin,
         handoff,
         goal,
+        queue_held,
     })
 }
 

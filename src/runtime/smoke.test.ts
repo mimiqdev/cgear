@@ -38,6 +38,7 @@ import {
   discardVcsFile,
   ensureScratchProject,
   fetchAuthorizedSessions,
+  fetchCheckpointTurnDiff,
   fetchMcpServers,
   fetchProjectScripts,
   fetchScheduledTasks,
@@ -2434,6 +2435,8 @@ test("phase 2 runtime: paging prepend, queued-run commands, fork merge, and sche
     await registry.promoteQueuedRunToSteer("env-p2", "t1", "r2");
     await registry.editQueuedRun("env-p2", "t1", "r2", "edited prompt");
     await registry.reorderQueuedRuns("env-p2", "t1", ["r3", "r2"]);
+    await registry.resumeQueue("env-p2", "t1");
+    await registry.startQueuedRun("env-p2", "t1", "r3");
     await registry.mergeForkThread("env-p2", "fork-1", "t1", "fork summary");
     const createdTask = await registry.createScheduledTask("env-p2", {
       name: "Fresh run",
@@ -2454,6 +2457,8 @@ test("phase 2 runtime: paging prepend, queued-run commands, fork merge, and sche
       "runPromoteQueuedToSteer",
       "runEditQueued",
       "runReorderQueued",
+      "queueResume",
+      "runStartQueued",
       "threadMergeFork",
     ]);
 
@@ -2620,6 +2625,87 @@ test("phase 3 ergonomics HTTP routes and navigation history", async () => {
     await registry.forgetEnvironment("env-nav");
     expect(registry.canGoBack()).toBe(false);
     expect(registry.canGoForward()).toBe(false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("A62 & A64: fetchVcsBranches refKind/cursor/refresh and fetchCheckpointTurnDiff", async () => {
+  await Storage.clear();
+  const requests: Array<{ url: string; method: string }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    requests.push({ url, method: init?.method ?? "GET" });
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.includes("/vcs/branches")) {
+      return json({
+        current: "main",
+        branches: [{ name: "origin/feat", current: false, isRemote: true, remoteName: "origin" }],
+        hasMore: true,
+        nextCursor: 2,
+        totalCount: 5,
+      });
+    }
+    if (url.includes("/checkpoints/diff")) {
+      return json({
+        threadId: "t1",
+        fromTurnCount: 0,
+        toTurnCount: 2,
+        diff: "diff --git a/a.ts b/a.ts\n+hello\n",
+        truncated: false,
+        repositories: [
+          {
+            name: "repo",
+            repositoryPath: "/tmp/repo",
+            relativePath: ".",
+            diff: "diff --git a/a.ts b/a.ts\n+hello\n",
+          },
+        ],
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const branchSnap = await fetchVcsBranches("http://127.0.0.1:8080", "tok", "t1", undefined, {
+      refKind: "remote",
+      query: "feat",
+      cursor: 0,
+      limit: 2,
+      refresh: true,
+      includeMatchingRemoteRefs: true,
+    });
+    expect(branchSnap.hasMore).toBe(true);
+    expect(branchSnap.nextCursor).toBe(2);
+    expect(branchSnap.totalCount).toBe(5);
+    expect(requests[0]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/vcs/branches?refKind=remote&query=feat&cursor=0&limit=2&refresh=true&includeMatchingRemoteRefs=true",
+    );
+
+    const fullDiff = await fetchCheckpointTurnDiff("http://127.0.0.1:8080", "tok", "t1", {
+      fullThread: true,
+      ignoreWhitespace: true,
+    });
+    expect(fullDiff.fromTurnCount).toBe(0);
+    expect(fullDiff.toTurnCount).toBe(2);
+    expect(fullDiff.repositories?.length).toBe(1);
+    expect(requests[1]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/checkpoints/diff?fullThread=true&ignoreWhitespace=true",
+    );
+
+    const rangeDiff = await fetchCheckpointTurnDiff("http://127.0.0.1:8080", "tok", "t1", {
+      fromTurnCount: 1,
+      toTurnCount: 2,
+    });
+    expect(rangeDiff.diff.includes("+hello")).toBe(true);
+    expect(requests[2]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/checkpoints/diff?fromTurnCount=1&toTurnCount=2",
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

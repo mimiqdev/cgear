@@ -21,6 +21,8 @@ export interface CommandPaletteProps {
   onOpenPairing?: () => void;
   onToggleInspector?: () => void;
   onOpenSettings?: () => void;
+  onOpenAddProject?: () => void;
+  onCreateScratchProject?: () => void;
 }
 
 interface PaletteThreadItem {
@@ -270,6 +272,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     const hasActiveProject =
       props.registry.activeEnvironmentId() !== null &&
       props.registry.activeProjectId() !== null;
+    const hasAnyEnvironment = props.registry.allEnvironmentEntries().length > 0;
     const allActions: PaletteActionItem[] = [
       {
         key: "new-thread",
@@ -282,6 +285,32 @@ export function CommandPalette(props: CommandPaletteProps) {
         disabled: !hasActiveProject || actionBusy() !== null,
         run: () => {
           void createNewThread();
+        },
+      },
+      {
+        key: "add-project",
+        title: "Add project…",
+        detail: hasAnyEnvironment
+          ? "Connect a local repository or folder"
+          : "Pair a server first",
+        keywords: "add project open folder repository workspace create",
+        disabled: !hasAnyEnvironment || props.onOpenAddProject === undefined,
+        run: () => {
+          props.onOpenAddProject?.();
+          close();
+        },
+      },
+      {
+        key: "new-scratch-project",
+        title: "New scratch project",
+        detail: hasAnyEnvironment
+          ? "Create or open a temporary scratch workspace"
+          : "Pair a server first",
+        keywords: "new scratch project temporary sandbox workspace notes",
+        disabled: !hasAnyEnvironment || props.onCreateScratchProject === undefined,
+        run: () => {
+          props.onCreateScratchProject?.();
+          close();
         },
       },
       {

@@ -10,15 +10,16 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
-    AuthScope, CheckpointRecord, CheckpointRollbackSafety, CiLogsResponse, CiRerunResponse,
-    CommandId, CommandReceiptStatus, EnsureScratchProjectRequest, EnsureScratchProjectResponse,
-    FileContent, FileEntry, FileEntrySearchResult, FileSearchMatch, FileWriteRequest,
-    FileWriteResult, FsBrowseResult, GitActionErrorKind, GitBranchesSnapshot, GitCommitRequest,
-    GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitStackedAction,
-    GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult, GitStatusSnapshot,
-    OrchestrationCommand, ProjectId, ProjectScriptsSnapshot, PullRequestCreateRequest,
-    PullRequestInfo, RunId, TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId,
-    ThreadPullRequestSnapshot, ThreadSearchResult, VcsDiffSnapshot,
+    AuthScope, CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiLogsResponse,
+    CiRerunResponse, CommandId, CommandReceiptStatus, EnsureScratchProjectRequest,
+    EnsureScratchProjectResponse, FileContent, FileEntry, FileEntrySearchResult, FileSearchMatch,
+    FileWriteRequest, FileWriteResult, FsBrowseResult, GitActionErrorKind, GitBranchesSnapshot,
+    GitCommitRequest, GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult,
+    GitRefKind, GitStackedAction, GitStackedActionRequest, GitStackedActionResult,
+    GitStackedStepResult, GitStatusSnapshot, OrchestrationCommand, ProjectId,
+    ProjectScriptsSnapshot, PullRequestCreateRequest, PullRequestInfo, RunId,
+    TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot,
+    ThreadSearchResult, ThreadTurnDiff, ThreadTurnRepositoryDiff, VcsDiffSnapshot,
 };
 use cgear_core::{CheckpointEngine, ProjectionStore};
 use cgear_workspace::{checkpoint, filesystem, forge, vcs};
@@ -170,9 +171,32 @@ pub struct DiffQuery {
 #[serde(rename_all = "camelCase")]
 pub struct BranchesQuery {
     #[serde(default)]
-    pub include_remotes: bool,
+    pub ref_kind: Option<GitRefKind>,
+    #[serde(default)]
+    pub include_remotes: Option<bool>,
     #[serde(default)]
     pub query: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub refresh: Option<bool>,
+    #[serde(default)]
+    pub include_matching_remote_refs: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointTurnDiffQuery {
+    #[serde(default)]
+    pub from_turn_count: Option<usize>,
+    #[serde(default)]
+    pub to_turn_count: Option<usize>,
+    #[serde(default)]
+    pub full_thread: Option<bool>,
+    #[serde(default)]
+    pub ignore_whitespace: Option<bool>,
 }
 
 fn default_commits_limit() -> usize {
@@ -738,11 +762,30 @@ pub(crate) async fn get_vcs_branches(
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let include_remotes = query.include_remotes;
+    let ref_kind = match query.ref_kind {
+        Some(kind) => kind,
+        None if query.include_remotes == Some(true) => GitRefKind::All,
+        None => GitRefKind::Local,
+    };
     let filter_query = query.query;
+    let cursor = query.cursor.unwrap_or(0);
+    let limit = match query.limit {
+        Some(0) | None => 0,
+        Some(n) => n.min(500),
+    };
+    let refresh = query.refresh.unwrap_or(false);
+    let include_matching_remote_refs = query.include_matching_remote_refs.unwrap_or(false);
     let snapshot = tokio::task::spawn_blocking(move || {
         let root = PathBuf::from(root);
-        vcs::git_list_branches_filtered(&root, include_remotes, filter_query.as_deref())
+        vcs::git_list_branches_paged(
+            &root,
+            ref_kind,
+            filter_query.as_deref(),
+            cursor,
+            limit,
+            refresh,
+            include_matching_remote_refs,
+        )
     })
     .await
     .map_err(|err| ApiError::internal(err.to_string()))?
@@ -786,6 +829,110 @@ pub(crate) async fn get_checkpoints(
     let checkpoints = ProjectionStore::list_checkpoints(db.connection(), &tid)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     Ok(Json(checkpoints))
+}
+
+pub(crate) async fn get_checkpoint_turn_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<CheckpointTurnDiffQuery>,
+) -> ApiResult<ThreadTurnDiff> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let captured: Vec<CheckpointRecord> = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        ProjectionStore::list_checkpoints(db.connection(), &tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .into_iter()
+            .filter(|cp| cp.status == CheckpointStatus::Captured)
+            .collect()
+    };
+
+    let total_turns = captured.len();
+    let full_thread = query.full_thread.unwrap_or(false);
+    let from_turn_count = if full_thread {
+        0
+    } else {
+        query.from_turn_count.unwrap_or(0)
+    };
+    let to_turn_count = query.to_turn_count.unwrap_or(total_turns);
+    if from_turn_count > to_turn_count {
+        return Err(ApiError::bad_request(
+            "fromTurnCount must be less than or equal to toTurnCount",
+        ));
+    }
+
+    let ignore_whitespace = query.ignore_whitespace.unwrap_or(false);
+    let repo_name = std::path::Path::new(&root)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_owned();
+
+    if captured.is_empty() || from_turn_count == to_turn_count {
+        let repositories = Some(vec![ThreadTurnRepositoryDiff {
+            name: repo_name,
+            repository_path: root,
+            relative_path: ".".to_owned(),
+            diff: String::new(),
+        }]);
+        return Ok(Json(ThreadTurnDiff {
+            thread_id: tid,
+            from_turn_count,
+            to_turn_count,
+            diff: String::new(),
+            truncated: false,
+            repositories,
+        }));
+    }
+
+    let to_idx = to_turn_count.saturating_sub(1).min(total_turns - 1);
+    let to_ref = captured[to_idx].git_ref.clone();
+    let first_ref = captured[0].git_ref.clone();
+    let explicit_from_ref = if from_turn_count == 0 {
+        None
+    } else {
+        let from_idx = (from_turn_count - 1).min(total_turns - 1);
+        Some(captured[from_idx].git_ref.clone())
+    };
+    let root_for_call = root.clone();
+    let (diff, truncated) = tokio::task::spawn_blocking(move || -> Result<(String, bool)> {
+        let from_ref = match explicit_from_ref {
+            Some(r) => r,
+            None => checkpoint::checkpoint_base_ref(&root_for_call, &first_ref)?,
+        };
+        checkpoint::diff_checkpoint_refs(
+            &root_for_call,
+            &from_ref,
+            Some(&to_ref),
+            ignore_whitespace,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("checkpoint_diff_error", err))?;
+
+    let repositories = Some(vec![ThreadTurnRepositoryDiff {
+        name: repo_name,
+        repository_path: root,
+        relative_path: ".".to_owned(),
+        diff: diff.clone(),
+    }]);
+
+    Ok(Json(ThreadTurnDiff {
+        thread_id: tid,
+        from_turn_count,
+        to_turn_count,
+        diff,
+        truncated,
+        repositories,
+    }))
 }
 
 pub(crate) async fn post_checkpoint_rollback(

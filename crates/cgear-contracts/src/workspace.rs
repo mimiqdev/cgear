@@ -171,6 +171,15 @@ pub struct GitStatusSnapshot {
     pub entries: Vec<GitChangeEntry>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitRefKind {
+    #[default]
+    All,
+    Local,
+    Remote,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitBranchInfo {
@@ -194,6 +203,12 @@ pub struct GitBranchesSnapshot {
     pub current: Option<String>,
     #[serde(default)]
     pub branches: Vec<GitBranchInfo>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<usize>,
+    #[serde(default)]
+    pub total_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +408,28 @@ pub struct CheckpointRollbackSafety {
     pub reason: Option<String>,
     #[serde(default)]
     pub dirty_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTurnRepositoryDiff {
+    pub name: String,
+    pub repository_path: String,
+    pub relative_path: String,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTurnDiff {
+    pub thread_id: ThreadId,
+    pub from_turn_count: usize,
+    pub to_turn_count: usize,
+    pub diff: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<Vec<ThreadTurnRepositoryDiff>>,
 }
 
 // --- Filesystem types ---

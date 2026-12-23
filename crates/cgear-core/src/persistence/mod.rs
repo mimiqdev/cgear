@@ -46,6 +46,12 @@ impl Database {
         Self::ensure_column(&conn, "runs", "queue_order", "INTEGER")?;
         Self::ensure_column(
             &conn,
+            "threads",
+            "queue_held",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            &conn,
             "delegated_tasks",
             "wake_policy",
             "TEXT NOT NULL DEFAULT 'on_complete'",

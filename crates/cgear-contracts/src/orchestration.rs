@@ -282,6 +282,8 @@ pub struct ThreadShell {
     pub handoff: Option<ThreadHandoffRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<ThreadGoal>,
+    #[serde(default)]
+    pub queue_held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +488,10 @@ pub struct ThreadItemsPage {
     pub total_item_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earliest_loaded_item_id: Option<TurnItemId>,
+    #[serde(default)]
+    pub encoded_bytes: usize,
+    #[serde(default)]
+    pub user_turn_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -664,6 +670,19 @@ pub enum OrchestrationCommand {
         run_id: Option<RunId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_queue: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    QueueResume {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunStartQueued {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
     },
     #[serde(rename_all = "camelCase")]
     RunCancelQueued {
@@ -772,6 +791,8 @@ impl OrchestrationCommand {
             | Self::RunSendMessage { command_id, .. }
             | Self::RunSteer { command_id, .. }
             | Self::RunInterrupt { command_id, .. }
+            | Self::QueueResume { command_id, .. }
+            | Self::RunStartQueued { command_id, .. }
             | Self::RunCancelQueued { command_id, .. }
             | Self::RunPromoteQueuedToSteer { command_id, .. }
             | Self::RunEditQueued { command_id, .. }
@@ -800,6 +821,8 @@ impl OrchestrationCommand {
             Self::RunSendMessage { .. } => "runSendMessage",
             Self::RunSteer { .. } => "runSteer",
             Self::RunInterrupt { .. } => "runInterrupt",
+            Self::QueueResume { .. } => "queueResume",
+            Self::RunStartQueued { .. } => "runStartQueued",
             Self::RunCancelQueued { .. } => "runCancelQueued",
             Self::RunPromoteQueuedToSteer { .. } => "runPromoteQueuedToSteer",
             Self::RunEditQueued { .. } => "runEditQueued",

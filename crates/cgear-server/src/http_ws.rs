@@ -394,6 +394,10 @@ struct ThreadItemsQuery {
     #[serde(rename = "beforeItemId")]
     before_item_id: Option<String>,
     limit: Option<usize>,
+    #[serde(rename = "maxUserTurns")]
+    max_user_turns: Option<usize>,
+    #[serde(rename = "maxBytes")]
+    max_bytes: Option<usize>,
 }
 
 async fn get_thread_items(
@@ -404,7 +408,18 @@ async fn get_thread_items(
 ) -> ApiResult<ThreadItemsPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let mut policy = cgear_core::OLDER_THREAD_HISTORY_POLICY;
+    if let Some(max_user_turns) = query.max_user_turns {
+        policy.max_user_turns = max_user_turns.clamp(1, 200);
+    }
+    if let Some(max_bytes) = query.max_bytes {
+        policy.max_encoded_bytes = max_bytes.clamp(1_024, 16 * 1_048_576);
+    }
+    if let Some(limit) = query.limit {
+        let clamped = limit.clamp(1, 1_000);
+        policy.max_items = clamped;
+        policy.max_turn_items = clamped;
+    }
     let before = query
         .before_item_id
         .as_deref()
@@ -412,7 +427,7 @@ async fn get_thread_items(
         .filter(|s| !s.is_empty());
     let page = state
         .orchestrator
-        .get_thread_items_page(&tid, before, limit)
+        .get_thread_items_page_with_policy(&tid, before, policy)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
     Ok(Json(page))
@@ -1054,6 +1069,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/threads/{thread_id}/checkpoints",
             get(workspace_api::get_checkpoints),
+        )
+        .route(
+            "/api/threads/{thread_id}/checkpoints/diff",
+            get(workspace_api::get_checkpoint_turn_diff),
         )
         .route(
             "/api/threads/{thread_id}/checkpoints/{run_id}/rollback",

@@ -26,6 +26,7 @@ import type {
   GitDiffScope,
   GitFilePatch,
   GitOperationResult,
+  GitRefKind,
   GitStackedActionRequest,
   GitStackedActionResult,
   GitStatusSnapshot,
@@ -66,6 +67,7 @@ import type {
   ThreadPullRequestSnapshot,
   ThreadSearchResult,
   ThreadStreamMessage,
+  ThreadTurnDiff,
   WorkspaceMode,
   WsClientFrame,
   WsServerFrame,
@@ -528,6 +530,8 @@ function putJsonInit(token: string, body: unknown): RequestInit {
 export interface ThreadItemsPageOptions {
   beforeItemId?: string;
   limit?: number;
+  maxUserTurns?: number;
+  maxBytes?: number;
 }
 
 export async function fetchThreadItemsPage(
@@ -540,6 +544,11 @@ export async function fetchThreadItemsPage(
   const query = encodeQuery([
     ["beforeItemId", options?.beforeItemId],
     ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
+    [
+      "maxUserTurns",
+      options?.maxUserTurns !== undefined ? String(options.maxUserTurns) : undefined,
+    ],
+    ["maxBytes", options?.maxBytes !== undefined ? String(options.maxBytes) : undefined],
   ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, `/items${query}`),
@@ -584,8 +593,20 @@ export interface VcsDiffOptions {
 }
 
 export interface VcsBranchesOptions {
+  refKind?: GitRefKind;
   includeRemotes?: boolean;
   query?: string;
+  cursor?: number;
+  limit?: number;
+  refresh?: boolean;
+  includeMatchingRemoteRefs?: boolean;
+}
+
+export interface CheckpointTurnDiffOptions {
+  fromTurnCount?: number;
+  toTurnCount?: number;
+  fullThread?: boolean;
+  ignoreWhitespace?: boolean;
 }
 
 export interface CiLogsOptions {
@@ -789,6 +810,7 @@ export async function fetchVcsBranches(
   options?: VcsBranchesOptions,
 ): Promise<GitBranchesSnapshot> {
   const query = encodeQuery([
+    ["refKind", options?.refKind],
     [
       "includeRemotes",
       options?.includeRemotes !== undefined
@@ -798,6 +820,20 @@ export async function fetchVcsBranches(
         : undefined,
     ],
     ["query", options?.query !== undefined && options.query !== "" ? options.query : undefined],
+    ["cursor", options?.cursor !== undefined ? String(options.cursor) : undefined],
+    ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
+    [
+      "refresh",
+      options?.refresh !== undefined ? (options.refresh ? "true" : "false") : undefined,
+    ],
+    [
+      "includeMatchingRemoteRefs",
+      options?.includeMatchingRemoteRefs !== undefined
+        ? options.includeMatchingRemoteRefs
+          ? "true"
+          : "false"
+        : undefined,
+    ],
   ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/vcs/branches") + query,
@@ -844,6 +880,42 @@ export async function fetchCheckpoints(
     getInit(token, signal),
   );
   return expectArray<CheckpointRecord>(payload, "checkpoints");
+}
+
+export async function fetchCheckpointTurnDiff(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  options?: CheckpointTurnDiffOptions,
+  signal?: AbortSignal,
+): Promise<ThreadTurnDiff> {
+  const query = encodeQuery([
+    [
+      "fromTurnCount",
+      options?.fromTurnCount !== undefined ? String(options.fromTurnCount) : undefined,
+    ],
+    [
+      "toTurnCount",
+      options?.toTurnCount !== undefined ? String(options.toTurnCount) : undefined,
+    ],
+    [
+      "fullThread",
+      options?.fullThread !== undefined ? (options.fullThread ? "true" : "false") : undefined,
+    ],
+    [
+      "ignoreWhitespace",
+      options?.ignoreWhitespace !== undefined
+        ? options.ignoreWhitespace
+          ? "true"
+          : "false"
+        : undefined,
+    ],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/checkpoints/diff") + query,
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadTurnDiff>(payload, "checkpoint turn diff");
 }
 
 export async function rollbackCheckpoint(

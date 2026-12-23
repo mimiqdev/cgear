@@ -14,9 +14,10 @@ use cgear_contracts::{
     ServerSettings, SessionId, ThreadId, ThreadStatus, TokenUsage, TurnItem, TurnItemId,
 };
 use cgear_core::{
-    CreateDelegatedTaskInput, DEFAULT_INITIAL_THREAD_ITEMS_LIMIT, Database, EffectWorker,
-    Orchestrator, OrchestratorConfig, ProjectionStore, ProviderRegistry, ProviderSessionTransition,
-    ProviderSessionTransitionInput, SettingsStore, decide_session_transition,
+    CreateDelegatedTaskInput, Database, EffectWorker, INITIAL_THREAD_HISTORY_POLICY,
+    OLDER_THREAD_HISTORY_POLICY, Orchestrator, OrchestratorConfig, ProjectionStore,
+    ProviderRegistry, ProviderSessionTransition, ProviderSessionTransitionInput, SettingsStore,
+    ThreadHistoryPagePolicy, decide_session_transition,
 };
 use tokio::sync::mpsc;
 
@@ -680,22 +681,23 @@ async fn history_paging_slices_large_threads_chronologically() {
         .unwrap();
     }
 
+    let initial_limit = INITIAL_THREAD_HISTORY_POLICY.max_items;
     let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
-    assert_eq!(detail.items.len(), DEFAULT_INITIAL_THREAD_ITEMS_LIMIT);
+    assert_eq!(detail.items.len(), initial_limit);
     assert!(detail.has_earlier_items);
     assert_eq!(detail.total_item_count, total);
-    let expected_first = format!("item_{:04}", total - DEFAULT_INITIAL_THREAD_ITEMS_LIMIT);
+    let expected_first = format!("item_{:04}", total - initial_limit);
     assert_eq!(
         detail.earliest_loaded_item_id.as_ref().map(|id| id.as_str()),
         Some(expected_first.as_str())
     );
 
-    // Fetch the remaining 70 items before `earliest_loaded_item_id`.
+    // Fetch the remaining items before `earliest_loaded_item_id`.
     let page2 = orch
-        .get_thread_items_page(&thread_id, Some(&expected_first), 100)
+        .get_thread_items_page(&thread_id, Some(&expected_first), 200)
         .unwrap()
         .unwrap();
-    assert_eq!(page2.items.len(), total - DEFAULT_INITIAL_THREAD_ITEMS_LIMIT);
+    assert_eq!(page2.items.len(), total - initial_limit);
     assert!(!page2.has_earlier_items);
     assert_eq!(page2.total_item_count, total);
     assert_eq!(
@@ -710,7 +712,7 @@ async fn history_paging_slices_large_threads_chronologically() {
         TurnItem::SystemNote { message, .. } => {
             assert_eq!(
                 message,
-                &format!("note {}", total - DEFAULT_INITIAL_THREAD_ITEMS_LIMIT - 1)
+                &format!("note {}", total - initial_limit - 1)
             )
         }
         other => panic!("unexpected item: {other:?}"),
@@ -964,6 +966,14 @@ fn database_init_adds_phase2_columns_to_existing_schema() {
                 updated_at TEXT NOT NULL,
                 completed_at TEXT
             );
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                parent_thread_id TEXT,
+                updated_at TEXT NOT NULL,
+                archived_at TEXT
+            );
             CREATE TABLE scheduled_tasks (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
@@ -994,6 +1004,7 @@ fn database_init_adds_phase2_columns_to_existing_schema() {
             .any(|name| name.unwrap() == col)
     };
     assert!(has_col("runs", "queue_order"));
+    assert!(has_col("threads", "queue_held"));
     assert!(has_col("delegated_tasks", "wake_policy"));
     assert!(has_col("delegated_tasks", "observed_by_parent_run_id"));
     assert!(has_col("scheduled_tasks", "thread_strategy"));
@@ -1002,4 +1013,348 @@ fn database_init_adds_phase2_columns_to_existing_schema() {
     assert!(has_col("scheduled_tasks", "workspace_mode"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn queue_hold_resume_and_start_specific_queued_run() {
+    let orch = make_orchestrator();
+    let project_id = ProjectId::new("p_qhold");
+    let thread_id = ThreadId::new("t_qhold");
+
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: project_id.clone(),
+        title: "Queue Hold Project".to_owned(),
+        workspace_root: "/tmp/qhold".to_owned(),
+        default_model_selection: None,
+    })
+    .await
+    .unwrap();
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        project_id,
+        title: "Queue Hold Thread".to_owned(),
+        model_selection: model_selection("pi", "model-a"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        workspace_mode: None,
+        link_origin: None,
+    })
+    .await
+    .unwrap();
+
+    let run1 = RunId::new("r1");
+    let run2 = RunId::new("r2");
+    let run3 = RunId::new("r3");
+
+    for (rid, text) in [(&run1, "first"), (&run2, "second"), (&run3, "third")] {
+        let receipt = orch
+            .dispatch(OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: thread_id.clone(),
+                run_id: rid.clone(),
+                text: text.to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    }
+
+    // Interrupt with hold_queue = true while run2 and run3 are queued.
+    let int_receipt = orch
+        .dispatch(OrchestrationCommand::RunInterrupt {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: Some(run1.clone()),
+            reason: Some("pause queue".to_owned()),
+            hold_queue: Some(true),
+        })
+        .await
+        .unwrap();
+    assert_eq!(int_receipt.status, CommandReceiptStatus::Accepted);
+
+    let after_interrupt = orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    assert!(after_interrupt.queue_held, "queue_held must be persisted true");
+    assert_eq!(after_interrupt.active_run_id, None);
+
+    // Even if a TurnSettled arrives for an active run while queue_held is true, do not auto-drain.
+    let run4 = RunId::new("r4");
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: run4.clone(),
+        text: "ad-hoc".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: false,
+        attachments: Vec::new(),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run4.clone(),
+        native_turn_id: None,
+        summary: Some("done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let after_settle = orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    assert!(after_settle.queue_held, "queue_held should remain true after TurnSettled");
+    assert_eq!(after_settle.active_run_id, None, "queued runs must not auto-drain while held");
+    assert_eq!(after_settle.status, ThreadStatus::Idle);
+
+    // Start run3 out-of-order while idle -> clears queue_held and activates run3 specifically.
+    let start_receipt = orch
+        .dispatch(OrchestrationCommand::RunStartQueued {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run3.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(start_receipt.status, CommandReceiptStatus::Accepted);
+
+    let after_start = orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    assert!(!after_start.queue_held, "RunStartQueued must clear queue_held");
+    assert_eq!(after_start.active_run_id.as_ref(), Some(&run3));
+    assert_eq!(after_start.status, ThreadStatus::Running);
+
+    // Reject RunStartQueued while thread is busy.
+    let busy_reject = orch
+        .dispatch(OrchestrationCommand::RunStartQueued {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run2.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(busy_reject.status, CommandReceiptStatus::Rejected);
+
+    // Interrupt run3 with default hold_queue (None) while run2 is queued -> auto-holds queue.
+    let auto_hold_receipt = orch
+        .dispatch(OrchestrationCommand::RunInterrupt {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: Some(run3.clone()),
+            reason: None,
+            hold_queue: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(auto_hold_receipt.status, CommandReceiptStatus::Accepted);
+    let after_auto_hold = orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    assert!(after_auto_hold.queue_held, "interrupting active run with queued follow-ups must auto-hold");
+
+    // QueueResume clears queue_held and starts the remaining queued run (run2).
+    let resume_receipt = orch
+        .dispatch(OrchestrationCommand::QueueResume {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resume_receipt.status, CommandReceiptStatus::Accepted);
+
+    let after_resume = orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    assert!(!after_resume.queue_held, "QueueResume must clear queue_held");
+    assert_eq!(after_resume.active_run_id.as_ref(), Some(&run2));
+    assert_eq!(after_resume.status, ThreadStatus::Running);
+}
+
+#[tokio::test]
+async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
+    let orch = make_orchestrator();
+    let project_id = ProjectId::new("p_hist");
+    let thread_id = ThreadId::new("t_hist");
+
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: project_id.clone(),
+        title: "History Policy Project".to_owned(),
+        workspace_root: "/tmp/hist".to_owned(),
+        default_model_selection: None,
+    })
+    .await
+    .unwrap();
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        project_id,
+        title: "History Policy Thread".to_owned(),
+        model_selection: model_selection("pi", "model-a"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        workspace_mode: None,
+        link_origin: None,
+    })
+    .await
+    .unwrap();
+
+    // Insert 15 user turns (each with user + assistant message = 30 items).
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            for turn in 1..=15 {
+                let ts = format!("2026-12-23T00:{turn:02}:00.000Z");
+                ProjectionStore::upsert_turn_item(
+                    tx,
+                    &TurnItem::UserMessage {
+                        id: TurnItemId::new(format!("u_{turn:02}")),
+                        thread_id: thread_id.clone(),
+                        run_id: None,
+                        created_by: Actor::User,
+                        creation_source: CreationSource::Client,
+                        sender_thread_id: None,
+                        text: format!("user prompt {turn}"),
+                        attachments: Vec::new(),
+                        created_at: IsoDateTime::new(&ts),
+                    },
+                )?;
+                ProjectionStore::upsert_turn_item(
+                    tx,
+                    &TurnItem::AssistantMessage {
+                        id: TurnItemId::new(format!("a_{turn:02}")),
+                        thread_id: thread_id.clone(),
+                        run_id: None,
+                        text: format!("assistant reply {turn}"),
+                        streaming: false,
+                        created_at: IsoDateTime::new(&ts),
+                        updated_at: IsoDateTime::new(&ts),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.total_item_count, 30);
+    assert!(detail.has_earlier_items);
+    assert_eq!(
+        detail.items.len(),
+        INITIAL_THREAD_HISTORY_POLICY.max_user_turns * 2
+    );
+    assert_eq!(
+        detail.earliest_loaded_item_id.as_ref().map(TurnItemId::as_str),
+        Some("u_06")
+    );
+
+    let older_page = orch
+        .get_thread_items_page_with_policy(
+            &thread_id,
+            detail.earliest_loaded_item_id.as_ref().map(TurnItemId::as_str),
+            OLDER_THREAD_HISTORY_POLICY,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(older_page.user_turn_count, 5);
+    assert_eq!(older_page.items.len(), 10);
+    assert!(!older_page.has_earlier_items);
+    assert!(older_page.encoded_bytes > 0);
+
+    // Byte-budget enforcement on a 2-turn thread with large payloads.
+    let big_thread_id = ThreadId::new("t_hist_big");
+    orch.dispatch(OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: big_thread_id.clone(),
+        project_id: ProjectId::new("p_hist"),
+        title: "Big Payload Thread".to_owned(),
+        model_selection: model_selection("pi", "model-a"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        workspace_mode: None,
+        link_origin: None,
+    })
+    .await
+    .unwrap();
+    {
+        let mut db = orch.db().lock().unwrap();
+        let big = "x".repeat(4_000);
+        db.transaction(|tx| -> anyhow::Result<()> {
+            for turn in 1..=2 {
+                let ts = format!("2026-12-23T01:{turn:02}:00.000Z");
+                ProjectionStore::upsert_turn_item(
+                    tx,
+                    &TurnItem::UserMessage {
+                        id: TurnItemId::new(format!("bu_{turn}")),
+                        thread_id: big_thread_id.clone(),
+                        run_id: None,
+                        created_by: Actor::User,
+                        creation_source: CreationSource::Client,
+                        sender_thread_id: None,
+                        text: big.clone(),
+                        attachments: Vec::new(),
+                        created_at: IsoDateTime::new(&ts),
+                    },
+                )?;
+                ProjectionStore::upsert_turn_item(
+                    tx,
+                    &TurnItem::AssistantMessage {
+                        id: TurnItemId::new(format!("ba_{turn}")),
+                        thread_id: big_thread_id.clone(),
+                        run_id: None,
+                        text: big.clone(),
+                        streaming: false,
+                        created_at: IsoDateTime::new(&ts),
+                        updated_at: IsoDateTime::new(&ts),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let tight_policy = ThreadHistoryPagePolicy {
+        max_user_turns: 10,
+        max_items: 75,
+        max_turn_items: 500,
+        max_encoded_bytes: 5_000,
+        trim_unmatched_turn: true,
+    };
+    let byte_page = orch
+        .get_thread_items_page_with_policy(&big_thread_id, None, tight_policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(byte_page.items.len(), 1, "byte budget must stop after 1 large item");
+    assert!(byte_page.has_earlier_items);
+    assert!(byte_page.encoded_bytes > 4_000);
+
+    // Even if a single item exceeds max_encoded_bytes, at least 1 item is always returned.
+    let tiny_policy = ThreadHistoryPagePolicy {
+        max_user_turns: 10,
+        max_items: 75,
+        max_turn_items: 500,
+        max_encoded_bytes: 64,
+        trim_unmatched_turn: true,
+    };
+    let single_page = orch
+        .get_thread_items_page_with_policy(&big_thread_id, None, tiny_policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(single_page.items.len(), 1);
+    assert!(single_page.has_earlier_items);
 }

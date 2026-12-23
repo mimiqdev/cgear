@@ -786,6 +786,7 @@ async fn item3_interrupt_timeout_force_closes_unresponsive_session() {
             thread_id: thread_id.clone(),
             run_id: Some(run_id),
             reason: None,
+            hold_queue: None,
         })
         .await
         .expect("interrupt");

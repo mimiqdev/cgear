@@ -1,7 +1,7 @@
-import type { Accessor, ContextMenuEvent, PressEvent } from "nsh";
+import type { Accessor, ContextMenuEvent } from "nsh";
 import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
-import { Button, Dialog, Input } from "nsh/base";
+import { Button, Dialog, Input, Popover } from "nsh/base";
 
 import type {
   EnvironmentId,
@@ -34,6 +34,8 @@ export interface SidebarProps {
   onOpenPairing: () => void;
   onOpenCommandPalette?: () => void;
   onOpenSettings?: () => void;
+  onOpenProjectSettings?: (projectId: ProjectId) => void;
+  openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
 }
@@ -298,13 +300,58 @@ function buildSidebarThreadRows(
 export function Sidebar(props: SidebarProps) {
   const searchQuery = signal("");
   const threadFilter = signal<SidebarThreadFilter>("all");
+  const scopeMenuOpen = signal(false);
+  const projectScopeQuery = signal("");
+  const scopedProjectTarget = signal<{ environmentId: EnvironmentId; projectId: ProjectId } | null>(null);
   const addProjectEnvId = signal<EnvironmentId | null>(null);
+  const deleteProjectTarget = signal<{ environmentId: EnvironmentId; project: ProjectShell; threadCount: number } | null>(null);
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
   const notificationsEnabled = signal(false);
   const previousThreadStatuses = new Map<string, ThreadStatus>();
 
   const entries = computed(() => props.registry.allEnvironmentEntries());
+  const defaultEnvId = computed<EnvironmentId | null>(
+    () => props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null,
+  );
+  const allScopeProjects = computed(() => {
+    const list: Array<{ environmentId: EnvironmentId; environmentName: string; project: ProjectShell }> = [];
+    for (const entry of entries()) {
+      for (const project of entry.store.projects()) {
+        list.push({
+          environmentId: entry.environmentId,
+          environmentName: entry.saved.displayName,
+          project,
+        });
+      }
+    }
+    return list;
+  });
+  const effectiveScopedProject = computed(() => {
+    const target = scopedProjectTarget();
+    if (target === null) return null;
+    return (
+      allScopeProjects().find(
+        (item) =>
+          item.environmentId === target.environmentId &&
+          item.project.id === target.projectId,
+      ) ?? null
+    );
+  });
+  const filteredScopeProjects = computed(() => {
+    const q = projectScopeQuery().trim().toLowerCase();
+    const list = allScopeProjects();
+    if (q === "") return list;
+    return list.filter(
+      (item) =>
+        item.project.title.toLowerCase().includes(q) ||
+        item.project.workspaceRoot.toLowerCase().includes(q) ||
+        item.environmentName.toLowerCase().includes(q),
+    );
+  });
+  const hasActiveScopeOrFilter = computed(
+    () => threadFilter() !== "all" || effectiveScopedProject() !== null,
+  );
   const singleEnvEntry = computed(() => {
     const list = entries();
     return list.length === 1 ? (list[0] ?? null) : null;
@@ -349,6 +396,17 @@ export function Sidebar(props: SidebarProps) {
 
   effect(() => {
     setColorScheme(props.registry.theme());
+  });
+
+  let lastOpenAddProjectSignal = props.openAddProjectSignal?.() ?? 0;
+  effect(() => {
+    const value = props.openAddProjectSignal?.();
+    if (value === undefined || value === lastOpenAddProjectSignal) return;
+    lastOpenAddProjectSignal = value;
+    const targetEnvId = defaultEnvId();
+    if (targetEnvId !== null) {
+      addProjectEnvId.set(targetEnvId);
+    }
   });
 
   effect(() => {
@@ -511,38 +569,26 @@ export function Sidebar(props: SidebarProps) {
     }
   };
 
-  const openFilterMenu = (event?: PressEvent) => {
-    const targetEnvId =
-      props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null;
-    const items: Array<
-      | { label: string; checked?: boolean; onSelect: () => void }
-      | { type: "separator" }
-    > = FILTER_OPTIONS.map((option) => ({
-      label: option.label,
-      checked: threadFilter() === option.id,
-      onSelect: () => threadFilter.set(option.id),
-    }));
-    if (targetEnvId !== null) {
-      items.push({ type: "separator" });
-      items.push({
-        label: "Add project…",
-        onSelect: () => addProjectEnvId.set(targetEnvId),
-      });
-      items.push({
-        label: "New scratch project",
-        onSelect: () => void createScratchProject(targetEnvId),
-      });
+  const openAddProjectDialog = (envId?: EnvironmentId | null) => {
+    const targetEnvId = envId ?? defaultEnvId();
+    if (targetEnvId === null) {
+      sidebarError.set("Pair and connect a server before adding a project.");
+      return;
     }
-    const at =
-      event?.pagePosition !== undefined
-        ? { x: event.pagePosition.x, y: event.pagePosition.y + 8 }
-        : undefined;
-    try {
-      void Menu.popup(items, at).catch(() => undefined);
-    } catch {
-      // Ignore popup failures on non-menu hosts.
-    }
+    scopeMenuOpen.set(false);
+    addProjectEnvId.set(targetEnvId);
   };
+
+  const openProjectSettingsFor = (environmentId: EnvironmentId, projectId: ProjectId) => {
+    props.registry.selectEnvironmentProjectThread(environmentId, projectId, null);
+    props.onOpenProjectSettings?.(projectId);
+  };
+
+  const visibleEntries = computed(() => {
+    const scoped = effectiveScopedProject();
+    if (scoped === null) return entries();
+    return entries().filter((entry) => entry.environmentId === scoped.environmentId);
+  });
 
   return (
     <View class="h-full flex-1 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
@@ -596,6 +642,15 @@ export function Sidebar(props: SidebarProps) {
           </View>
         </View>
         <View class="shrink-0 flex-row items-center gap-0.5">
+          <If when={defaultEnvId() !== null}>
+            <UiIconButton
+              icon="plus"
+              size="sm"
+              accessibilityLabel="Add project"
+              onPress={() => openAddProjectDialog()}
+              testID="sidebar-add-project"
+            />
+          </If>
           <If when={props.onCollapseSidebar !== undefined}>
             <UiIconButton
               icon="panelLeft"
@@ -631,28 +686,214 @@ export function Sidebar(props: SidebarProps) {
             />
           </If>
         </View>
-        <Button
-          accessibilityLabel="Filter threads"
-          onPress={openFilterMenu}
-          testID="sidebar-filter-menu"
-          class="relative size-7 shrink-0 items-center justify-center rounded-md transition hover:bg-accent/80 active:opacity-80"
-          classList={{
-            "bg-accent text-foreground": threadFilter() !== "all",
-            "bg-transparent": threadFilter() === "all",
+        <Popover
+          open={scopeMenuOpen()}
+          onOpenChange={({ open }) => {
+            scopeMenuOpen.set(open);
+            if (!open) projectScopeQuery.set("");
           }}
+          placement="bottom"
+          align="start"
+          offset={6}
+          popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
+          trigger={
+            <Button
+              accessibilityLabel={
+                effectiveScopedProject() !== null
+                  ? `Project scope: ${effectiveScopedProject()!.project.title}`
+                  : "Filter projects and threads"
+              }
+              testID="sidebar-project-scope"
+              class="relative size-7 shrink-0 items-center justify-center rounded-md transition hover:bg-accent/80 active:opacity-80"
+              classList={{
+                "bg-accent text-foreground": hasActiveScopeOrFilter(),
+                "bg-transparent": !hasActiveScopeOrFilter(),
+              }}
+            >
+              <UiIcon
+                name={effectiveScopedProject() !== null ? "folder" : "slidersHorizontal"}
+                class={
+                  hasActiveScopeOrFilter()
+                    ? "size-3.5 shrink-0 tint-foreground"
+                    : "size-3.5 shrink-0 tint-muted-foreground"
+                }
+              />
+              <If when={hasActiveScopeOrFilter()}>
+                <View class="absolute right-1 top-1 size-1.5 rounded-full bg-primary" />
+              </If>
+            </Button>
+          }
         >
-          <UiIcon
-            name="slidersHorizontal"
-            class={
-              threadFilter() !== "all"
-                ? "size-3.5 shrink-0 tint-foreground"
-                : "size-3.5 shrink-0 tint-muted-foreground"
-            }
-          />
-          <If when={threadFilter() !== "all"}>
-            <View class="absolute right-1 top-1 size-1.5 rounded-full bg-primary" />
-          </If>
-        </Button>
+          <View class="gap-1.5">
+            <View class="h-8 flex-row items-center gap-1.5 rounded-md border border-border/70 bg-background px-2">
+              <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Input
+                testID="sidebar-scope-search"
+                accessibilityLabel="Search projects"
+                value={projectScopeQuery()}
+                onChange={({ value }) => projectScopeQuery.set(value)}
+                placeholder="Search projects…"
+                autoCapitalize="none"
+                autoCorrect={false}
+                class="flex-1 min-w-0 h-7 bg-transparent text-xs text-foreground placeholder:text-muted-foreground"
+              />
+              <If when={projectScopeQuery().trim() !== ""}>
+                <UiIconButton
+                  icon="x"
+                  size="xs"
+                  accessibilityLabel="Clear project search"
+                  onPress={() => projectScopeQuery.set("")}
+                />
+              </If>
+            </View>
+
+            <View class="gap-0.5">
+              <Button
+                accessibilityLabel="Show all projects"
+                onPress={() => {
+                  scopedProjectTarget.set(null);
+                  scopeMenuOpen.set(false);
+                  projectScopeQuery.set("");
+                }}
+                testID="sidebar-scope-all"
+                class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/70 active:opacity-80"
+                classList={{
+                  "bg-accent text-accent-foreground": effectiveScopedProject() === null,
+                }}
+              >
+                <UiIcon name="slidersHorizontal" class="size-3.5 shrink-0 tint-muted-foreground" />
+                <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                  All projects
+                </Text>
+                <If when={effectiveScopedProject() === null}>
+                  <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                </If>
+              </Button>
+            </View>
+
+            <Scroll style={{ maxHeight: 180 }} contentClass="gap-0.5">
+              <Each
+                of={filteredScopeProjects()}
+                key={(item) => `${item.environmentId}:${item.project.id}`}
+              >
+                {(item) => {
+                  const isSelected = computed(
+                    () =>
+                      effectiveScopedProject()?.environmentId === item().environmentId &&
+                      effectiveScopedProject()?.project.id === item().project.id,
+                  );
+                  return (
+                    <Button
+                      accessibilityLabel={`Scope sidebar to ${item().project.title}`}
+                      onPress={() => {
+                        scopedProjectTarget.set({
+                          environmentId: item().environmentId,
+                          projectId: item().project.id,
+                        });
+                        props.registry.selectEnvironmentProjectThread(
+                          item().environmentId,
+                          item().project.id,
+                          null,
+                        );
+                        scopeMenuOpen.set(false);
+                        projectScopeQuery.set("");
+                      }}
+                      testID={`sidebar-scope-project-${item().project.id}`}
+                      class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/70 active:opacity-80"
+                      classList={{
+                        "bg-accent text-accent-foreground": isSelected(),
+                      }}
+                    >
+                      <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                      <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                        {item().project.title}
+                      </Text>
+                      <If when={entries().length > 1}>
+                        <Text
+                          class="shrink-0 truncate text-[10px] text-muted-foreground/70"
+                          style={{ maxWidth: 80 }}
+                        >
+                          {item().environmentName}
+                        </Text>
+                      </If>
+                      <If when={isSelected()}>
+                        <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                      </If>
+                    </Button>
+                  );
+                }}
+              </Each>
+              <If when={filteredScopeProjects().length === 0}>
+                <Text class="px-2 py-2 text-xs text-muted-foreground">
+                  {allScopeProjects().length === 0
+                    ? "No projects yet."
+                    : "No matching projects."}
+                </Text>
+              </If>
+            </Scroll>
+
+            <View class="h-px bg-border/60" />
+
+            <View class="gap-1 px-1">
+              <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Thread status
+              </Text>
+              <View class="flex-row flex-wrap items-center gap-1">
+                <Each of={FILTER_OPTIONS} key={(option) => option.id}>
+                  {(option) => (
+                    <Button
+                      accessibilityLabel={`Filter threads: ${option().label}`}
+                      onPress={() => threadFilter.set(option().id)}
+                      testID={`sidebar-scope-filter-${option().id}`}
+                      class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
+                      classList={{
+                        "border-border bg-accent text-accent-foreground":
+                          threadFilter() === option().id,
+                        "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                          threadFilter() !== option().id,
+                      }}
+                    >
+                      <Text class="text-xs font-medium">{option().shortLabel}</Text>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </View>
+
+            <View class="h-px bg-border/60" />
+
+            <View class="gap-0.5">
+              <Button
+                accessibilityLabel="Add project"
+                disabled={defaultEnvId() === null}
+                onPress={() => openAddProjectDialog()}
+                testID="sidebar-scope-add-project"
+                class="h-8 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/80 active:opacity-80 disabled:opacity-40"
+              >
+                <UiIcon name="plus" class="size-3.5 shrink-0 tint-foreground" />
+                <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                  Add project…
+                </Text>
+              </Button>
+              <Button
+                accessibilityLabel="New scratch project"
+                disabled={defaultEnvId() === null}
+                onPress={() => {
+                  const targetEnvId = defaultEnvId();
+                  scopeMenuOpen.set(false);
+                  if (targetEnvId !== null) void createScratchProject(targetEnvId);
+                }}
+                testID="sidebar-scope-scratch"
+                class="h-8 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/80 active:opacity-80 disabled:opacity-40"
+              >
+                <UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />
+                <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                  New scratch project
+                </Text>
+              </Button>
+            </View>
+          </View>
+        </Popover>
         <UiIconButton
           icon="squarePen"
           size="sm"
@@ -663,19 +904,37 @@ export function Sidebar(props: SidebarProps) {
         />
       </View>
 
-      <If when={threadFilter() !== "all"}>
-        <View class="shrink-0 px-2.5 pb-1.5 flex-row items-center">
-          <Button
-            onPress={() => threadFilter.set("all")}
-            accessibilityLabel={`Clear filter ${filterShortLabel(threadFilter())}`}
-            testID="sidebar-filter-clear"
-            class="h-5 flex-row items-center gap-1 rounded-full bg-sidebar-accent px-2 transition hover:bg-sidebar-accent/80 active:opacity-80"
-          >
-            <Text class="text-[11px] font-medium text-sidebar-accent-foreground">
-              {`Filtering: ${filterShortLabel(threadFilter())}`}
-            </Text>
-            <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-          </Button>
+      <If when={hasActiveScopeOrFilter()}>
+        <View class="shrink-0 px-2.5 pb-1.5 flex-row flex-wrap items-center gap-1">
+          <If when={effectiveScopedProject()}>
+            {(scoped) => (
+              <Button
+                onPress={() => scopedProjectTarget.set(null)}
+                accessibilityLabel={`Clear project scope ${scoped().project.title}`}
+                testID="sidebar-scope-clear"
+                class="h-5 max-w-full flex-row items-center gap-1 rounded-full bg-sidebar-accent px-2 transition hover:bg-sidebar-accent/80 active:opacity-80"
+              >
+                <UiIcon name="folder" class="size-2.5 shrink-0 tint-muted-foreground" />
+                <Text class="truncate text-[11px] font-medium text-sidebar-accent-foreground">
+                  {scoped().project.title}
+                </Text>
+                <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
+              </Button>
+            )}
+          </If>
+          <If when={threadFilter() !== "all"}>
+            <Button
+              onPress={() => threadFilter.set("all")}
+              accessibilityLabel={`Clear filter ${filterShortLabel(threadFilter())}`}
+              testID="sidebar-filter-clear"
+              class="h-5 flex-row items-center gap-1 rounded-full bg-sidebar-accent px-2 transition hover:bg-sidebar-accent/80 active:opacity-80"
+            >
+              <Text class="text-[11px] font-medium text-sidebar-accent-foreground">
+                {`Filtering: ${filterShortLabel(threadFilter())}`}
+              </Text>
+              <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
+            </Button>
+          </If>
         </View>
       </If>
 
@@ -691,7 +950,7 @@ export function Sidebar(props: SidebarProps) {
           </View>
         </If>
 
-        <Each of={entries()} key={(entry) => entry.environmentId}>
+        <Each of={visibleEntries()} key={(entry) => entry.environmentId}>
           {(entry) => (
             <EnvironmentSection
               registry={props.registry}
@@ -699,6 +958,11 @@ export function Sidebar(props: SidebarProps) {
               isSingleEnvironment={entries().length === 1}
               searchQuery={searchQuery()}
               threadFilter={threadFilter()}
+              scopedProjectId={
+                effectiveScopedProject()?.environmentId === entry().environmentId
+                  ? effectiveScopedProject()!.project.id
+                  : null
+              }
               addProjectOpen={addProjectEnvId() === entry().environmentId}
               onToggleAddProject={() =>
                 addProjectEnvId.update((current) =>
@@ -708,6 +972,10 @@ export function Sidebar(props: SidebarProps) {
               onCloseAddProject={() => addProjectEnvId.set(null)}
               onCreateThread={(environmentId, projectId, mode) =>
                 void createThread(environmentId, projectId, mode)
+              }
+              onOpenProjectSettings={openProjectSettingsFor}
+              onRequestDeleteProject={(environmentId, project, threadCount) =>
+                deleteProjectTarget.set({ environmentId, project, threadCount })
               }
               collapsedProjects={collapsedProjects}
               onToggleProjectCollapsed={toggleProjectCollapsed}
@@ -763,6 +1031,25 @@ export function Sidebar(props: SidebarProps) {
         environmentId={addProjectEnvId()}
         onClose={() => addProjectEnvId.set(null)}
       />
+      <DeleteProjectDialog
+        registry={props.registry}
+        target={deleteProjectTarget()}
+        onClose={() => deleteProjectTarget.set(null)}
+        onDeleted={(envId, projectId) => {
+          if (
+            scopedProjectTarget()?.environmentId === envId &&
+            scopedProjectTarget()?.projectId === projectId
+          ) {
+            scopedProjectTarget.set(null);
+          }
+          if (
+            props.registry.activeEnvironmentId() === envId &&
+            props.registry.activeProjectId() === projectId
+          ) {
+            props.registry.selectEnvironmentProjectThread(envId, null, null);
+          }
+        }}
+      />
     </View>
   );
 }
@@ -773,6 +1060,7 @@ interface EnvironmentSectionProps {
   isSingleEnvironment: boolean;
   searchQuery: string;
   threadFilter: SidebarThreadFilter;
+  scopedProjectId: ProjectId | null;
   addProjectOpen: boolean;
   onToggleAddProject: () => void;
   onCloseAddProject: () => void;
@@ -780,6 +1068,12 @@ interface EnvironmentSectionProps {
     environmentId: EnvironmentId,
     projectId: ProjectId,
     mode: WorkspaceMode,
+  ) => void;
+  onOpenProjectSettings: (environmentId: EnvironmentId, projectId: ProjectId) => void;
+  onRequestDeleteProject: (
+    environmentId: EnvironmentId,
+    project: ProjectShell,
+    threadCount: number,
   ) => void;
   collapsedProjects: Accessor<Record<string, boolean>>;
   onToggleProjectCollapsed: (environmentId: EnvironmentId, projectId: ProjectId) => void;
@@ -806,11 +1100,13 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
   );
   const searching = computed(() => props.searchQuery.trim() !== "");
   const visibleProjects = computed(() => {
-    const list = projects();
-    if (!searching()) return list;
+    const scopedId = props.scopedProjectId;
+    const base =
+      scopedId !== null ? projects().filter((project) => project.id === scopedId) : projects();
+    if (!searching()) return base;
     const currentStore = store();
     const threads = currentStore?.threads() ?? [];
-    return list.filter(
+    return base.filter(
       (project) =>
         buildSidebarThreadRows(
           threads.filter((thread) => thread.projectId === project.id),
@@ -907,6 +1203,12 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 onCreateThread={(projectId, mode) =>
                   props.onCreateThread(props.environmentId, projectId, mode)
                 }
+                onOpenProjectSettings={(projectId) =>
+                  props.onOpenProjectSettings(props.environmentId, projectId)
+                }
+                onRequestDeleteProject={(project, threadCount) =>
+                  props.onRequestDeleteProject(props.environmentId, project, threadCount)
+                }
                 collapsedProjects={props.collapsedProjects}
                 onToggleCollapsed={() =>
                   props.onToggleProjectCollapsed(props.environmentId, project().id)
@@ -927,6 +1229,8 @@ interface ProjectSectionProps {
   searchQuery: string;
   threadFilter: SidebarThreadFilter;
   onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
+  onOpenProjectSettings: (projectId: ProjectId) => void;
+  onRequestDeleteProject: (project: ProjectShell, threadCount: number) => void;
   collapsedProjects: Accessor<Record<string, boolean>>;
   onToggleCollapsed: () => void;
 }
@@ -986,6 +1290,44 @@ function ProjectSection(props: ProjectSectionProps) {
     () => collapsed() && !hovered() && rows().length > 0,
   );
 
+  const openProjectMenu = (event?: ContextMenuEvent) => {
+    const project = props.project();
+    const threadCount = projectThreads().length;
+    const items: Array<
+      | { label: string; onSelect: () => void }
+      | { type: "separator" }
+    > = [
+      {
+        label: "New thread",
+        onSelect: () => props.onCreateThread(project.id, "shared"),
+      },
+      {
+        label: "New worktree thread",
+        onSelect: () => props.onCreateThread(project.id, "worktree"),
+      },
+      {
+        label: "Copy path",
+        onSelect: () => {
+          void copyTextToClipboard(project.workspaceRoot)?.catch(() => undefined);
+        },
+      },
+      { type: "separator" },
+      {
+        label: "Project settings…",
+        onSelect: () => props.onOpenProjectSettings(project.id),
+      },
+      {
+        label: "Delete project…",
+        onSelect: () => props.onRequestDeleteProject(project, threadCount),
+      },
+    ];
+    try {
+      void Menu.popup(items, event?.pagePosition).catch(() => undefined);
+    } catch {
+      // Ignore popup failures on non-menu hosts.
+    }
+  };
+
   return (
     <View class="gap-0.5">
       <View
@@ -994,6 +1336,7 @@ function ProjectSection(props: ProjectSectionProps) {
         onMouseLeave={() => hovered.set(false)}
         onFocusIn={() => hovered.set(true)}
         onFocusOut={() => hovered.set(false)}
+        onContextMenu={openProjectMenu}
       >
         <Button
           onPress={props.onToggleCollapsed}
@@ -1656,6 +1999,102 @@ function AddProjectDialog(props: AddProjectDialogProps) {
               testID="add-project-submit"
             />
           </View>
+        </View>
+      </View>
+    </Dialog>
+  );
+}
+
+interface DeleteProjectDialogProps {
+  registry: ClientRegistry;
+  target: { environmentId: EnvironmentId; project: ProjectShell; threadCount: number } | null;
+  onClose: () => void;
+  onDeleted: (environmentId: EnvironmentId, projectId: ProjectId) => void;
+}
+
+function DeleteProjectDialog(props: DeleteProjectDialogProps) {
+  const busy = signal(false);
+  const error = signal<string | null>(null);
+
+  effect(() => {
+    props.target;
+    error.set(null);
+  });
+
+  const confirmDelete = async () => {
+    const target = props.target;
+    if (target === null || busy()) return;
+    busy.set(true);
+    error.set(null);
+    try {
+      await dispatchChecked(props.registry, target.environmentId, {
+        type: "projectDelete",
+        projectId: target.project.id,
+      });
+      props.onDeleted(target.environmentId, target.project.id);
+      props.onClose();
+    } catch (deleteError) {
+      error.set(describeError(deleteError));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const threadLabel = computed(() => {
+    const count = props.target?.threadCount ?? 0;
+    return `${count} ${count === 1 ? "thread" : "threads"}`;
+  });
+
+  return (
+    <Dialog
+      open={props.target !== null}
+      onClose={props.onClose}
+      accessibilityLabel="Delete project"
+      backdropClass="bg-black/40"
+      class="w-full max-w-md overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
+    >
+      <View class="gap-3" testID="delete-project-dialog">
+        <View class="flex-row items-start justify-between gap-2">
+          <View class="gap-1 flex-1 min-w-0">
+            <Text class="text-sm font-semibold text-foreground">Delete project</Text>
+            <Text class="text-xs text-muted-foreground">
+              {props.target !== null
+                ? `Remove “${props.target.project.title}” and its ${threadLabel()} from this server? Files on disk will not be deleted.`
+                : ""}
+            </Text>
+          </View>
+          <UiIconButton
+            icon="x"
+            size="sm"
+            accessibilityLabel="Close delete project dialog"
+            onPress={props.onClose}
+          />
+        </View>
+        <If when={props.target !== null}>
+          <View class="rounded-lg border border-border/60 bg-muted/40 px-2.5 py-2">
+            <Text class="truncate font-mono text-xs text-muted-foreground">
+              {props.target?.project.workspaceRoot ?? ""}
+            </Text>
+          </View>
+        </If>
+        <UiErrorBanner message={error()} />
+        <View class="flex-row items-center justify-end gap-2 pt-1">
+          <UiButton
+            size="sm"
+            variant="ghost"
+            label="Cancel"
+            disabled={busy()}
+            onPress={props.onClose}
+          />
+          <UiButton
+            size="sm"
+            variant="danger"
+            label={busy() ? "Deleting…" : "Delete project"}
+            busy={busy()}
+            disabled={busy()}
+            onPress={() => void confirmDelete()}
+            testID="delete-project-confirm"
+          />
         </View>
       </View>
     </Dialog>

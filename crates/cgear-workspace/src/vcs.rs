@@ -10,9 +10,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use cgear_contracts::{
     GitActionErrorKind, GitBranchInfo, GitBranchesSnapshot, GitChangeEntry, GitChangeStatus,
     GitCommitResult, GitCommitSummary, GitCommitsSnapshot, GitDiffScope, GitFilePatch,
-    GitOperationResult, GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle,
-    HandoffWorkspaceSummary, ThreadId, VcsDiffSnapshot, WorkspaceBackendError,
-    WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
+    GitOperationResult, GitRefKind, GitStatusSnapshot, HandoffUntrackedFile,
+    HandoffWorkspaceBundle, HandoffWorkspaceSummary, ThreadId, VcsDiffSnapshot,
+    WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
 };
 
 use crate::filesystem::{
@@ -559,7 +559,7 @@ pub fn git_discard_file(
 
 /// List local Git branches with current/upstream/head information.
 pub fn git_list_branches(root: &Path) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
-    git_list_branches_filtered(root, false, None)
+    git_list_branches_paged(root, GitRefKind::Local, None, 0, 0, false, false)
 }
 
 /// List local (and optionally remote) Git branches, filtered by a case-insensitive substring.
@@ -568,13 +568,53 @@ pub fn git_list_branches_filtered(
     include_remotes: bool,
     query: Option<&str>,
 ) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
+    let ref_kind = if include_remotes {
+        GitRefKind::All
+    } else {
+        GitRefKind::Local
+    };
+    git_list_branches_paged(root, ref_kind, query, 0, 0, false, false)
+}
+
+/// List Git branches filtered by [`GitRefKind`], optional case-insensitive substring query,
+/// cursor/limit pagination (`limit == 0` returns all remaining refs), optional remote fetch
+/// (`refresh`), and optional matching remote refs when `ref_kind == GitRefKind::Local` with a query.
+pub fn git_list_branches_paged(
+    root: &Path,
+    ref_kind: GitRefKind,
+    query: Option<&str>,
+    cursor: usize,
+    limit: usize,
+    refresh: bool,
+    include_matching_remote_refs: bool,
+) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
+    if refresh && primary_remote(root).is_some() {
+        let _ = run_git_output(root, &["fetch", "--prune"]);
+    }
+
+    let needle = query
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+
     let mut args = vec![
         "for-each-ref",
         "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(upstream:short)%09%(objectname:short)",
-        "refs/heads",
     ];
-    if include_remotes {
-        args.push("refs/remotes");
+    match ref_kind {
+        GitRefKind::Local => {
+            args.push("refs/heads");
+            if include_matching_remote_refs && needle.is_some() {
+                args.push("refs/remotes");
+            }
+        }
+        GitRefKind::Remote => {
+            args.push("refs/remotes");
+        }
+        GitRefKind::All => {
+            args.push("refs/heads");
+            args.push("refs/remotes");
+        }
     }
     let output = run_git_output(root, &args)
         .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
@@ -584,12 +624,8 @@ pub fn git_list_branches_filtered(
         ));
     }
 
-    let needle = query
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase);
     let mut current = current_branch(root);
-    let mut branches = Vec::new();
+    let mut all_branches = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if line.trim().is_empty() {
             continue;
@@ -631,7 +667,7 @@ pub fn git_list_branches_filtered(
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        branches.push(GitBranchInfo {
+        all_branches.push(GitBranchInfo {
             name,
             current: is_current,
             upstream,
@@ -641,7 +677,24 @@ pub fn git_list_branches_filtered(
         });
     }
 
-    Ok(GitBranchesSnapshot { current, branches })
+    let total_count = all_branches.len();
+    let start = cursor.min(total_count);
+    let end = if limit == 0 {
+        total_count
+    } else {
+        start.saturating_add(limit).min(total_count)
+    };
+    let has_more = end < total_count;
+    let next_cursor = if has_more { Some(end) } else { None };
+    let branches = all_branches[start..end].to_vec();
+
+    Ok(GitBranchesSnapshot {
+        current,
+        branches,
+        has_more,
+        next_cursor,
+        total_count,
+    })
 }
 
 /// Classify a Git stderr message into a structured [`GitActionErrorKind`].

@@ -180,6 +180,8 @@ export interface GitStatusSnapshot {
   entries: GitChangeEntry[];
 }
 
+export type GitRefKind = "all" | "local" | "remote";
+
 export interface GitBranchInfo {
   name: string;
   current: boolean;
@@ -192,6 +194,9 @@ export interface GitBranchInfo {
 export interface GitBranchesSnapshot {
   current?: string;
   branches: GitBranchInfo[];
+  hasMore?: boolean;
+  nextCursor?: number;
+  totalCount?: number;
 }
 
 export interface GitFilePatch {
@@ -394,6 +399,22 @@ export interface CheckpointRollbackSafety {
   safe: boolean;
   reason?: string;
   dirtyFiles: string[];
+}
+
+export interface ThreadTurnRepositoryDiff {
+  name: string;
+  repositoryPath: string;
+  relativePath: string;
+  diff: string;
+}
+
+export interface ThreadTurnDiff {
+  threadId: ThreadId;
+  fromTurnCount: number;
+  toTurnCount: number;
+  diff: string;
+  truncated: boolean;
+  repositories?: ThreadTurnRepositoryDiff[];
 }
 
 export interface FileEntry {
@@ -751,6 +772,7 @@ export interface ThreadShell {
   linkOrigin?: LinkOrigin;
   handoff?: ThreadHandoffRecord;
   goal?: ThreadGoal;
+  queueHeld?: boolean;
 }
 
 export interface RunRecord {
@@ -909,6 +931,8 @@ export interface ThreadItemsPage {
   hasEarlierItems: boolean;
   totalItemCount: number;
   earliestLoadedItemId?: TurnItemId;
+  encodedBytes?: number;
+  userTurnCount?: number;
 }
 
 export interface ThreadDetail {
@@ -1044,6 +1068,18 @@ export type OrchestrationCommand =
       threadId: ThreadId;
       runId?: RunId;
       reason?: string;
+      holdQueue?: boolean;
+    }
+  | {
+      type: "queueResume";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "runStartQueued";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
     }
   | {
       type: "runCancelQueued";

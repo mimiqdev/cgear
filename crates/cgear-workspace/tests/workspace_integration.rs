@@ -4,17 +4,18 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use cgear_contracts::{
-    FileWriteRequest, GitActionErrorKind, GitDiffScope, HandoffWorkspaceBundle, RunId,
+    FileWriteRequest, GitActionErrorKind, GitDiffScope, GitRefKind, HandoffWorkspaceBundle, RunId,
     TerminalCreateRequest, ThreadId, WorkspaceBackend, WorkspaceBackendError,
     WorkspaceBackendKind, WorkspaceMode,
 };
 use cgear_workspace::{
     GitWorktreeBackend, LayerFsStubBackend, PtyEvent, PtyManager, apply_handoff_bundle,
     branch_name_for_thread, browse_directory, capture_checkpoint, check_rollback_safety,
-    classify_git_error, discover_project_scripts, export_handoff_bundle, git_checkout_branch,
-    git_commit, git_diff_scoped, git_discard_file, git_file_diff, git_init,
-    git_list_branch_commits, git_list_branches, git_list_branches_filtered, git_pull, git_push,
-    git_stage_file, git_status, git_unstage_file, list_entries, read_file, resolve_safe_path,
+    checkpoint_base_ref, classify_git_error, diff_checkpoint_refs, discover_project_scripts,
+    export_handoff_bundle, git_checkout_branch, git_commit, git_diff_scoped, git_discard_file,
+    git_file_diff, git_init, git_list_branch_commits, git_list_branches,
+    git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_file,
+    git_status, git_unstage_file, list_entries, read_file, resolve_safe_path,
     rollback_to_checkpoint, search_file_entries, search_files, search_files_with_options,
     summarize_handoff_workspace, write_file,
 };
@@ -1123,4 +1124,155 @@ fn discover_project_scripts_merges_and_deduplicates() {
     let bun_snap = discover_project_scripts(root).expect("discover bun scripts");
     let build = bun_snap.scripts.iter().find(|s| s.name == "build").unwrap();
     assert_eq!(build.command, "bun run build");
+}
+
+#[test]
+fn git_list_branches_paged_supports_ref_kind_pagination_and_refresh() {
+    let temp = TestDir::new("branches-paged");
+    let bare = temp.join("remote.git");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    git(&repo, &["checkout", "-q", "-B", "main"]);
+    git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    write_and_commit(&repo, &[("a.txt", "init\n")], "initial");
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    git(&repo, &["remote", "set-head", "origin", "-a"]);
+
+    // Create additional local branches.
+    for name in ["alpha", "beta", "gamma"] {
+        git(&repo, &["branch", name]);
+    }
+    git(&repo, &["push", "-q", "origin", "alpha"]);
+
+    // Remote-only excludes local refs and origin/HEAD.
+    let remotes_only = git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, false, false)
+        .expect("remote-only branches");
+    assert!(remotes_only.branches.iter().all(|b| b.is_remote));
+    assert!(!remotes_only.branches.iter().any(|b| b.name.ends_with("/HEAD")));
+    let remote_names: Vec<&str> = remotes_only.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(remote_names, vec!["origin/alpha", "origin/main"]);
+
+    // Local + include_matching_remote_refs with query includes matching remote refs.
+    let local_with_match = git_list_branches_paged(
+        &repo,
+        GitRefKind::Local,
+        Some("alpha"),
+        0,
+        50,
+        false,
+        true,
+    )
+    .expect("local with matching remote");
+    let match_names: Vec<&str> = local_with_match
+        .branches
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    assert_eq!(match_names, vec!["alpha", "origin/alpha"]);
+
+    // Cursor pagination over 4 local branches with limit=2.
+    let page1 = git_list_branches_paged(&repo, GitRefKind::Local, None, 0, 2, false, false)
+        .expect("page 1");
+    assert_eq!(page1.total_count, 4);
+    assert!(page1.has_more);
+    assert_eq!(page1.next_cursor, Some(2));
+    assert_eq!(page1.branches.len(), 2);
+
+    let page2 = git_list_branches_paged(
+        &repo,
+        GitRefKind::Local,
+        None,
+        page1.next_cursor.unwrap(),
+        2,
+        false,
+        false,
+    )
+    .expect("page 2");
+    assert_eq!(page2.total_count, 4);
+    assert!(!page2.has_more);
+    assert_eq!(page2.next_cursor, None);
+    assert_eq!(page2.branches.len(), 2);
+
+    // Push a brand new branch to the bare remote from a separate clone, then refresh=true discovers it.
+    let other = temp.join("other");
+    git(&temp.path, &["clone", "-q", &bare.to_string_lossy(), &other.to_string_lossy()]);
+    git(&other, &["config", "user.name", "Other User"]);
+    git(&other, &["config", "user.email", "other@example.com"]);
+    git(&other, &["checkout", "-q", "-b", "remote-only-new"]);
+    write_and_commit(&other, &[("new.txt", "hello\n")], "new remote branch");
+    git(&other, &["push", "-q", "origin", "remote-only-new"]);
+
+    let before_refresh =
+        git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, false, false)
+            .expect("before refresh");
+    assert!(
+        !before_refresh
+            .branches
+            .iter()
+            .any(|b| b.name == "origin/remote-only-new")
+    );
+
+    let after_refresh =
+        git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, true, false)
+            .expect("after refresh");
+    assert!(
+        after_refresh
+            .branches
+            .iter()
+            .any(|b| b.name == "origin/remote-only-new")
+    );
+}
+
+#[test]
+fn diff_checkpoint_refs_supports_turn_ranges_full_thread_and_whitespace() {
+    let temp = TestDir::new("cp-turn-diff");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    let base_sha = write_and_commit(&repo, &[("notes.txt", "line one\n")], "base commit");
+
+    let tid = ThreadId::new("thread_turns");
+    let r1 = RunId::new("run_1");
+    let r2 = RunId::new("run_2");
+
+    // Turn 1: modify notes.txt with content change.
+    fs::write(repo.join("notes.txt"), "line one\nturn one added\n").unwrap();
+    let (cp1, _) = capture_checkpoint(&repo, &tid, &r1).expect("capture turn 1");
+
+    // Turn 1 base ref resolves to base_sha.
+    let resolved_base = checkpoint_base_ref(&repo, &cp1).expect("base ref");
+    assert_eq!(resolved_base, base_sha);
+
+    // Turn 2: add another file and whitespace tweak.
+    fs::write(repo.join("notes.txt"), "line   one\nturn one added\n").unwrap();
+    fs::write(repo.join("second.txt"), "turn two file\n").unwrap();
+    let (cp2, _) = capture_checkpoint(&repo, &tid, &r2).expect("capture turn 2");
+
+    // Full thread diff: base_sha .. cp2.
+    let (full_diff, full_truncated) =
+        diff_checkpoint_refs(&repo, &resolved_base, Some(&cp2), false).expect("full thread diff");
+    assert!(!full_truncated);
+    assert!(full_diff.contains("turn one added"));
+    assert!(full_diff.contains("turn two file"));
+
+    // Turn range diff: cp1 .. cp2.
+    let (range_diff, range_truncated) =
+        diff_checkpoint_refs(&repo, &cp1, Some(&cp2), false).expect("turn range diff");
+    assert!(!range_truncated);
+    assert!(range_diff.contains("second.txt"));
+    assert!(range_diff.contains("line   one"));
+
+    // Ignore whitespace hides whitespace-only tweak on notes.txt between cp1 and cp2.
+    let (range_no_ws, _) =
+        diff_checkpoint_refs(&repo, &cp1, Some(&cp2), true).expect("turn range ignore ws");
+    assert!(range_no_ws.contains("second.txt"));
+    assert!(!range_no_ws.contains("line   one"));
+
+    // Diff cp2 against working tree (None).
+    fs::write(repo.join("second.txt"), "turn two edited\n").unwrap();
+    let (wt_diff, _) =
+        diff_checkpoint_refs(&repo, &cp2, None, false).expect("checkpoint vs working tree");
+    assert!(wt_diff.contains("turn two edited"));
 }

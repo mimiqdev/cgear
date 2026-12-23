@@ -1,6 +1,6 @@
 import type { JSX } from "nsh";
 import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
+import { Button, Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
 
 import type {
   AuthorizedSessionInfo,
@@ -8,6 +8,8 @@ import type {
   EnvironmentId,
   McpServerConfig,
   McpTransport,
+  ProjectId,
+  ProjectShell,
   ProviderInstanceDescriptor,
   ProviderStatus,
   RuntimeMode,
@@ -20,8 +22,13 @@ import type { ClientRegistry, ThemePreference } from "../runtime";
 import {
   RUNTIME_MODES,
   connectionMeta,
+  decodeModelValue,
   describeError,
+  dispatchChecked,
+  encodeModelValue,
   formatHostPort,
+  modelLabelForSelection,
+  modelSelectItems,
   runtimeModeDescription,
   runtimeModeLabel,
   type StatusMeta,
@@ -41,15 +48,36 @@ export interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenPairing?: () => void;
+  initialSection?: string;
+  initialProjectId?: ProjectId | null;
+  onOpenAddProject?: () => void;
 }
 
 type SettingsSection =
   | "general"
+  | "projects"
   | "providers"
   | "mcp"
   | "environments"
   | "scheduler"
   | "diagnostics";
+
+const VALID_SECTIONS: readonly SettingsSection[] = [
+  "general",
+  "projects",
+  "providers",
+  "mcp",
+  "environments",
+  "scheduler",
+  "diagnostics",
+];
+
+function resolveInitialSection(value: string | undefined): SettingsSection | null {
+  if (value === undefined) return null;
+  return (VALID_SECTIONS as readonly string[]).includes(value)
+    ? (value as SettingsSection)
+    : null;
+}
 
 type McpTransportKind = "stdio" | "http";
 type ScheduleKind = "cron" | "one-shot";
@@ -70,6 +98,13 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     icon: "slidersHorizontal",
     keywords:
       "theme appearance dark light system auto runtime mode workspace shared worktree auto title instructions server defaults",
+  },
+  {
+    id: "projects",
+    label: "Projects",
+    description: "Title, path & defaults",
+    icon: "folder",
+    keywords: "projects workspace path title default model delete remove danger",
   },
   {
     id: "providers",
@@ -184,6 +219,20 @@ function threadStrategyBadgeLabel(strategy: ScheduledThreadStrategy | undefined)
 }
 
 const DEFAULT_OVERRIDE_VALUE = "__default__";
+
+function copyTextToClipboard(text: string): Promise<unknown> | null {
+  const nav = (
+    globalThis as { navigator?: { clipboard?: { writeText?: (value: string) => unknown } } }
+  ).navigator;
+  const clipboard = nav?.clipboard;
+  const writeText = clipboard?.writeText;
+  if (clipboard === undefined || typeof writeText !== "function") return null;
+  try {
+    return Promise.resolve(writeText.call(clipboard, text));
+  } catch {
+    return null;
+  }
+}
 
 const OPTIONAL_RUNTIME_MODE_ITEMS = [
   { value: DEFAULT_OVERRIDE_VALUE, title: "Server default" },
@@ -629,6 +678,18 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const pathsError = signal<string | null>(null);
   const pathsSuccess = signal<string | null>(null);
 
+  // Projects state.
+  const selectedProjectId = signal<ProjectId | null>(null);
+  const projectTitleDraft = signal("");
+  const projectPathDraft = signal("");
+  const projectTitleSaving = signal(false);
+  const projectModelSaving = signal(false);
+  const projectDeleteConfirmId = signal<ProjectId | null>(null);
+  const projectDeleting = signal(false);
+  const projectsError = signal<string | null>(null);
+  const projectsSuccess = signal<string | null>(null);
+  let lastSyncedProjectKey = "";
+
   // Providers state.
   const providersRefreshingAll = signal(false);
   const refreshingProviderId = signal<string | null>(null);
@@ -725,6 +786,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const resetFeedback = () => {
     generalError.set(null);
     generalSuccess.set(null);
+    projectsError.set(null);
+    projectsSuccess.set(null);
     pathsError.set(null);
     pathsSuccess.set(null);
     providersError.set(null);
@@ -807,20 +870,37 @@ export function SettingsDialog(props: SettingsDialogProps) {
     void loadTasks(envId, gen);
   };
 
+  let wasDialogOpen = false;
   effect(() => {
     const open = props.open;
     const envId = activeEnvironmentId();
+    const initialSec = props.initialSection;
+    const initialProj = props.initialProjectId ?? null;
     if (!open) {
+      wasDialogOpen = false;
       lastLoadKey = "";
       searchQuery.set("");
       editingMcpId.set(null);
       editingTaskId.set(null);
+      projectDeleteConfirmId.set(null);
       savedPill.set(false);
       if (savedPillTimer !== null) {
         clearTimeout(savedPillTimer);
         savedPillTimer = null;
       }
       return;
+    }
+    if (!wasDialogOpen) {
+      wasDialogOpen = true;
+      const targetSection = resolveInitialSection(initialSec);
+      if (targetSection !== null) {
+        section.set(targetSection);
+      }
+      if (initialProj !== null) {
+        selectedProjectId.set(initialProj);
+        lastSyncedProjectKey = "";
+      }
+      projectDeleteConfirmId.set(null);
     }
     const key = envId ?? "__none__";
     if (key === lastLoadKey) return;
@@ -834,11 +914,75 @@ export function SettingsDialog(props: SettingsDialogProps) {
       mcpServers.set([]);
       sessions.set([]);
       scheduledTasks.set([]);
+      selectedProjectId.set(null);
+      lastSyncedProjectKey = "";
       return;
     }
-    const defaultProject = props.registry.activeProjectId() ?? projects()[0]?.id ?? null;
+    const defaultProject =
+      initialProj ?? props.registry.activeProjectId() ?? projects()[0]?.id ?? null;
     taskNewProjectId.set(defaultProject);
+    if (initialProj !== null) {
+      selectedProjectId.set(initialProj);
+    } else if (selectedProjectId() === null) {
+      selectedProjectId.set(defaultProject);
+    }
     loadAll(envId);
+  });
+
+  // Keep selected project and draft fields aligned with loaded projects.
+  const selectedProject = computed<ProjectShell | null>(() => {
+    const list = projects();
+    if (list.length === 0) return null;
+    const id = selectedProjectId();
+    if (id !== null) {
+      const found = list.find((project) => project.id === id);
+      if (found !== undefined) return found;
+    }
+    const activeId = props.registry.activeProjectId();
+    if (activeId !== null) {
+      const active = list.find((project) => project.id === activeId);
+      if (active !== undefined) return active;
+    }
+    return list[0] ?? null;
+  });
+
+  effect(() => {
+    const project = selectedProject();
+    if (project === null) {
+      lastSyncedProjectKey = "";
+      projectTitleDraft.set("");
+      projectPathDraft.set("");
+      return;
+    }
+    if (selectedProjectId() !== project.id) {
+      selectedProjectId.set(project.id);
+    }
+    const syncKey = `${project.id}:${project.title}:${project.workspaceRoot}`;
+    if (syncKey !== lastSyncedProjectKey) {
+      lastSyncedProjectKey = syncKey;
+      projectTitleDraft.set(project.title);
+      projectPathDraft.set(project.workspaceRoot);
+    }
+  });
+
+  const threadCountForProject = (projectId: ProjectId): number =>
+    threads().filter((thread) => thread.projectId === projectId).length;
+
+  const projectDefaultModelItems = computed(() => [
+    { value: DEFAULT_OVERRIDE_VALUE, title: "None (server default)" },
+    ...modelSelectItems(activeStore(), selectedProject()?.defaultModelSelection ?? null),
+  ]);
+
+  const projectDefaultModelValue = computed(() => {
+    const selection = selectedProject()?.defaultModelSelection ?? null;
+    if (selection === null) return DEFAULT_OVERRIDE_VALUE;
+    return encodeModelValue(selection.instanceId, selection.model);
+  });
+
+  const projectDefaultModelLabel = computed(() => {
+    const selection = selectedProject()?.defaultModelSelection ?? null;
+    if (selection === null) return "None (server default)";
+    return modelLabelForSelection(activeStore(), selection);
   });
 
   // Ensure default project selection tracks available projects once loaded.
@@ -871,6 +1015,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const navBadgeFor = (id: SettingsSection): string | null => {
     if (activeEnvironmentId() === null) return null;
     switch (id) {
+      case "projects":
+        return projects().length > 0 ? String(projects().length) : null;
       case "providers":
         return providers().length > 0 ? String(providers().length) : null;
       case "mcp":
@@ -982,6 +1128,106 @@ export function SettingsDialog(props: SettingsDialogProps) {
         if (seq === instructionsSaveSeq) instructionsSaving.set(false);
       }
     });
+  };
+
+  // --- Handlers: Projects --------------------------------------------------
+
+  const saveProjectTitle = async (project: ProjectShell) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || projectTitleSaving()) return;
+    const trimmed = projectTitleDraft().trim();
+    if (trimmed === "") {
+      projectsError.set("Project title cannot be empty.");
+      return;
+    }
+    projectTitleSaving.set(true);
+    projectsError.set(null);
+    projectsSuccess.set(null);
+    clearSavedPill();
+    try {
+      await dispatchChecked(props.registry, envId, {
+        type: "projectUpdate",
+        projectId: project.id,
+        title: trimmed,
+      });
+      projectsSuccess.set(`Renamed project to “${trimmed}”.`);
+      flashSavedPill();
+    } catch (error) {
+      projectsError.set(describeError(error));
+    } finally {
+      projectTitleSaving.set(false);
+    }
+  };
+
+  const updateProjectDefaultModel = async (project: ProjectShell, value: string | null) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || projectModelSaving() || value === null) return;
+    projectsError.set(null);
+    projectsSuccess.set(null);
+    clearSavedPill();
+    if (value === DEFAULT_OVERRIDE_VALUE) {
+      if (project.defaultModelSelection !== null) {
+        projectsError.set(
+          "Clearing an existing default model is not yet supported by cgear-server (projectUpdate ignores null).",
+        );
+      }
+      return;
+    }
+    const decoded = decodeModelValue(value);
+    if (decoded === null) return;
+    projectModelSaving.set(true);
+    try {
+      await dispatchChecked(props.registry, envId, {
+        type: "projectUpdate",
+        projectId: project.id,
+        defaultModelSelection: {
+          instanceId: decoded.instanceId,
+          model: decoded.model,
+        },
+      });
+      projectsSuccess.set(`Updated default model for “${project.title}”.`);
+      flashSavedPill();
+    } catch (error) {
+      projectsError.set(describeError(error));
+    } finally {
+      projectModelSaving.set(false);
+    }
+  };
+
+  const copyProjectPath = async (workspaceRoot: string) => {
+    projectsError.set(null);
+    try {
+      const pending = copyTextToClipboard(workspaceRoot);
+      if (pending !== null) await pending;
+      projectsSuccess.set("Copied workspace path.");
+    } catch (error) {
+      projectsError.set(describeError(error));
+    }
+  };
+
+  const deleteSelectedProject = async (project: ProjectShell) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || projectDeleting()) return;
+    projectDeleting.set(true);
+    projectsError.set(null);
+    projectsSuccess.set(null);
+    try {
+      const remaining = projects().filter((item) => item.id !== project.id);
+      await dispatchChecked(props.registry, envId, {
+        type: "projectDelete",
+        projectId: project.id,
+      });
+      projectDeleteConfirmId.set(null);
+      if (props.registry.activeProjectId() === project.id) {
+        props.registry.selectEnvironmentProjectThread(envId, remaining[0]?.id ?? null, null);
+      }
+      selectedProjectId.set(remaining[0]?.id ?? null);
+      projectsSuccess.set(`Deleted project “${project.title}”.`);
+    } catch (error) {
+      projectsError.set(describeError(error));
+    } finally {
+      projectDeleting.set(false);
+    }
   };
 
   // --- Handlers: Providers -------------------------------------------------
@@ -1556,7 +1802,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   <Tab
                     selected={section() === item().id}
                     onPress={() => section.set(item().id)}
-                    testID={`settings-nav-${item().id}`}
+                    testID={
+                      item().id === "projects"
+                        ? "settings-tab-projects"
+                        : `settings-nav-${item().id}`
+                    }
                     class="w-full rounded-lg px-2.5 py-2 text-left transition hover:bg-accent/70"
                     classList={{
                       "bg-background border border-border/80 shadow-sm":
@@ -1809,7 +2059,249 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </View>
             </If>
 
-            {/* 2. Providers */}
+            {/* 2. Projects */}
+            <If when={section() === "projects"}>
+              <View class="gap-5">
+                <SettingsSectionHeading
+                  title="Projects"
+                  description="Manage project titles, inspect workspace roots, set default models, or remove projects on the active server."
+                  actionLabel="Add project…"
+                  actionDisabled={
+                    activeEnvironmentId() === null || props.onOpenAddProject === undefined
+                  }
+                  onAction={() => {
+                    props.onOpenChange(false);
+                    props.onOpenAddProject?.();
+                  }}
+                  actionTestID="settings-projects-add"
+                />
+
+                <If
+                  when={activeEnvironmentId() !== null}
+                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                >
+                  <View class="gap-5">
+                    <UiErrorBanner message={projectsError()} />
+                    <UiErrorBanner message={projectsSuccess()} tone="success" />
+
+                    <SettingsGroup
+                      label={`Projects (${projects().length})`}
+                      description="Select a project to inspect or edit its settings."
+                    >
+                      <If
+                        when={projects().length > 0}
+                        else={
+                          <View class="px-3.5 py-3 gap-2">
+                            <Text class="text-xs text-muted-foreground">
+                              No projects registered on this server yet.
+                            </Text>
+                            <If when={props.onOpenAddProject !== undefined}>
+                              <View class="flex-row">
+                                <UiButton
+                                  size="xs"
+                                  variant="secondary"
+                                  label="Add project…"
+                                  onPress={() => {
+                                    props.onOpenChange(false);
+                                    props.onOpenAddProject?.();
+                                  }}
+                                  testID="settings-projects-empty-add"
+                                />
+                              </View>
+                            </If>
+                          </View>
+                        }
+                      >
+                        <Each of={projects()} key={(project) => project.id}>
+                          {(project) => {
+                            const isSelected = computed(
+                              () => selectedProject()?.id === project().id,
+                            );
+                            const count = computed(() => threadCountForProject(project().id));
+                            return (
+                              <View
+                                class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-2.5 last:border-b-0 transition"
+                                classList={{
+                                  "bg-accent/60": isSelected(),
+                                  "hover:bg-accent/35": !isSelected(),
+                                }}
+                              >
+                                <Button
+                                  selected={isSelected()}
+                                  onPress={() => {
+                                    selectedProjectId.set(project().id);
+                                    projectDeleteConfirmId.set(null);
+                                    projectsError.set(null);
+                                    projectsSuccess.set(null);
+                                  }}
+                                  testID={`settings-project-item-${project().id}`}
+                                  class="flex-1 min-w-0 flex-row items-center gap-2.5 text-left"
+                                >
+                                  <UiIcon
+                                    name={isSelected() ? "folderOpen" : "folder"}
+                                    class={`size-4 shrink-0 ${
+                                      isSelected() ? "tint-foreground" : "tint-muted-foreground"
+                                    }`}
+                                  />
+                                  <View class="flex-1 min-w-0 gap-0.5">
+                                    <Text class="truncate text-sm font-medium text-foreground">
+                                      {project().title}
+                                    </Text>
+                                    <Text class="truncate font-mono text-xs text-muted-foreground">
+                                      {project().workspaceRoot}
+                                    </Text>
+                                  </View>
+                                  <UiBadge
+                                    label={`${count()} ${count() === 1 ? "thread" : "threads"}`}
+                                    tone="neutral"
+                                  />
+                                </Button>
+                              </View>
+                            );
+                          }}
+                        </Each>
+                      </If>
+                    </SettingsGroup>
+
+                    <If when={selectedProject()}>
+                      {(project) => (
+                        <View class="gap-5">
+                          <SettingsGroup
+                            label="Project Settings"
+                            description={`Editing “${project().title}” on ${activeEnvironment()?.displayName ?? "active server"}.`}
+                          >
+                            <SettingsRow
+                              title="Title"
+                              description="Display name shown in the sidebar and command palette."
+                              control={
+                                <View class="flex-row items-center gap-2">
+                                  <SettingsShortInput
+                                    value={projectTitleDraft()}
+                                    onChange={projectTitleDraft.set}
+                                    placeholder="Project title"
+                                    testID="settings-project-title"
+                                    width={210}
+                                  />
+                                  <UiButton
+                                    variant="primary"
+                                    size="xs"
+                                    label={projectTitleSaving() ? "Saving…" : "Save"}
+                                    busy={projectTitleSaving()}
+                                    disabled={
+                                      projectTitleSaving() ||
+                                      projectTitleDraft().trim() === "" ||
+                                      projectTitleDraft().trim() === project().title
+                                    }
+                                    onPress={() => void saveProjectTitle(project())}
+                                    testID="settings-project-save-title"
+                                  />
+                                </View>
+                              }
+                            />
+                            <SettingsRow
+                              title="Workspace path"
+                              description="Filesystem path on the server. Changing workspace path is not supported by projectUpdate."
+                              control={
+                                <View class="flex-row items-center gap-2">
+                                  <View
+                                    class="h-7 justify-center rounded-md border border-input bg-muted/40 px-2.5"
+                                    style={{ width: 210 }}
+                                  >
+                                    <Text
+                                      class="truncate font-mono text-xs text-muted-foreground select-text"
+                                      testID="settings-project-path"
+                                    >
+                                      {projectPathDraft()}
+                                    </Text>
+                                  </View>
+                                  <UiButton
+                                    variant="secondary"
+                                    size="xs"
+                                    label="Copy"
+                                    onPress={() => void copyProjectPath(project().workspaceRoot)}
+                                    testID="settings-project-copy-path"
+                                  />
+                                </View>
+                              }
+                            />
+                            <SettingsRow
+                              title="Default model"
+                              description="Used when creating new threads in this project."
+                              control={
+                                <Select
+                                  items={projectDefaultModelItems()}
+                                  value={projectDefaultModelValue()}
+                                  disabled={projectModelSaving()}
+                                  onChange={({ value }) =>
+                                    void updateProjectDefaultModel(project(), value)
+                                  }
+                                  accessibilityLabel="Project default model"
+                                  testID="settings-project-default-model"
+                                  trigger={
+                                    <SelectTrigger
+                                      label={projectDefaultModelLabel()}
+                                      minWidth={200}
+                                      maxWidth={260}
+                                    />
+                                  }
+                                  popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                                  itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                                />
+                              }
+                            />
+                          </SettingsGroup>
+
+                          <SettingsGroup
+                            label="Danger Zone"
+                            description="Destructive actions for this project record. Files on disk are never deleted."
+                          >
+                            <SettingsRow
+                              title="Delete project"
+                              description={`Removes “${project().title}” and its ${threadCountForProject(project().id)} ${threadCountForProject(project().id) === 1 ? "thread" : "threads"} from this server.`}
+                              control={
+                                <If
+                                  when={projectDeleteConfirmId() === project().id}
+                                  else={
+                                    <UiButton
+                                      variant="danger"
+                                      size="xs"
+                                      label="Delete project"
+                                      onPress={() => projectDeleteConfirmId.set(project().id)}
+                                      testID="settings-project-delete"
+                                    />
+                                  }
+                                >
+                                  <View class="flex-row items-center gap-2">
+                                    <UiButton
+                                      variant="ghost"
+                                      size="xs"
+                                      label="Cancel"
+                                      disabled={projectDeleting()}
+                                      onPress={() => projectDeleteConfirmId.set(null)}
+                                    />
+                                    <UiButton
+                                      variant="danger"
+                                      size="xs"
+                                      label={projectDeleting() ? "Deleting…" : "Confirm delete?"}
+                                      busy={projectDeleting()}
+                                      disabled={projectDeleting()}
+                                      onPress={() => void deleteSelectedProject(project())}
+                                      testID="settings-project-delete-confirm"
+                                    />
+                                  </View>
+                                </If>
+                              }
+                            />
+                          </SettingsGroup>
+                        </View>
+                      )}
+                    </If>
+                  </View>
+                </If>
+              </View>
+            </If>
+
+            {/* 3. Providers */}
             <If when={section() === "providers"}>
               <View class="gap-5">
                 <SettingsSectionHeading

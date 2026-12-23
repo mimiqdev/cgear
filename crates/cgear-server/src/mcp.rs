@@ -1064,6 +1064,7 @@ impl OrchestratorMcpService {
             thread_id: remote_thread_id.clone(),
             run_id: remote.remote_run_id.clone(),
             reason,
+            hold_queue: None,
         };
         let receipt = peer_dispatch_command(
             &self.http_client,
@@ -1241,6 +1242,7 @@ impl OrchestratorMcpService {
                                 thread_id: thread_id.clone(),
                                 run_id: Some(active),
                                 reason: Some("Restarted by agent".to_owned()),
+                                hold_queue: None,
                             },
                             ceiling,
                         )
@@ -1345,6 +1347,7 @@ impl OrchestratorMcpService {
                     thread_id: thread_id.clone(),
                     run_id,
                     reason,
+                    hold_queue: None,
                 },
                 self.scope.effective_runtime_mode,
             )

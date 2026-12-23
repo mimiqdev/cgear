@@ -7,13 +7,14 @@ pub use cgear_contracts::{
     FileEntrySearchResult, FileSearchMatch, FileWriteRequest, FileWriteResult, ForgeKind,
     FsBrowseEntry, FsBrowseResult, GitActionErrorKind, GitBranchInfo, GitBranchesSnapshot,
     GitChangeEntry, GitChangeStatus, GitCommitRequest, GitCommitResult, GitCommitSummary,
-    GitCommitsSnapshot, GitDiffScope, GitFilePatch, GitOperationResult, GitStackedAction,
-    GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult, GitStatusSnapshot,
-    HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary, ProjectScript,
-    ProjectScriptsSnapshot, PullRequestCheck, PullRequestCreateRequest, PullRequestInfo,
-    PullRequestReviewState, PullRequestState, TerminalCreateRequest, TerminalId,
-    TerminalSessionInfo, ThreadPullRequestSnapshot, VcsDiffSnapshot, WorkspaceBackend,
-    WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
+    GitCommitsSnapshot, GitDiffScope, GitFilePatch, GitOperationResult, GitRefKind,
+    GitStackedAction, GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult,
+    GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary,
+    ProjectScript, ProjectScriptsSnapshot, PullRequestCheck, PullRequestCreateRequest,
+    PullRequestInfo, PullRequestReviewState, PullRequestState, TerminalCreateRequest, TerminalId,
+    TerminalSessionInfo, ThreadPullRequestSnapshot, ThreadTurnDiff, ThreadTurnRepositoryDiff,
+    VcsDiffSnapshot, WorkspaceBackend, WorkspaceBackendError, WorkspaceBackendKind,
+    WorkspaceBinding, WorkspaceMode,
 };
 
 pub mod checkpoint;
@@ -24,7 +25,8 @@ pub mod vcs;
 pub mod worktree;
 
 pub use checkpoint::{
-    capture_checkpoint, check_rollback_safety, checkpoint_ref, rollback_to_checkpoint,
+    CHECKPOINT_DIFF_TRUNCATED_MARKER, EMPTY_TREE_SHA, capture_checkpoint, check_rollback_safety,
+    checkpoint_base_ref, checkpoint_ref, diff_checkpoint_refs, rollback_to_checkpoint,
 };
 pub use filesystem::{
     browse_directory, discover_project_scripts, list_entries, read_file, resolve_safe_path,
@@ -40,7 +42,8 @@ pub use vcs::{
     MAX_DIFF_PATCH_BYTES, MAX_HANDOFF_BUNDLE_BYTES, apply_handoff_bundle, classify_git_error,
     export_handoff_bundle, file_sha256, git_checkout_branch, git_commit, git_diff_scoped,
     git_discard_file, git_file_diff, git_init, git_list_branch_commits, git_list_branches,
-    git_list_branches_filtered, git_pull, git_push, git_stage_all, git_stage_file, git_status,
+    git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_all,
+    git_stage_file, git_status,
     git_unstage_file, summarize_handoff_workspace,
 };
 pub use worktree::{

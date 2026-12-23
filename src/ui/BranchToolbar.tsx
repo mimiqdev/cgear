@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Input, Popover } from "nsh/base";
 
-import type { GitBranchInfo, GitBranchesSnapshot } from "../contracts";
+import type { GitBranchInfo, GitBranchesSnapshot, GitRefKind } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, environmentById } from "./logic";
@@ -11,16 +11,25 @@ export interface BranchToolbarProps {
   registry: ClientRegistry;
 }
 
+const BRANCH_PAGE_LIMIT = 50;
+
+const REF_KIND_OPTIONS: ReadonlyArray<{ value: GitRefKind; label: string; testID: string }> = [
+  { value: "all", label: "All", testID: "branch-filter-all" },
+  { value: "local", label: "Local", testID: "branch-filter-local" },
+  { value: "remote", label: "Remote", testID: "branch-filter-remote" },
+];
+
 export function BranchToolbar(props: BranchToolbarProps) {
   const open = signal(false);
   const branches = signal<GitBranchesSnapshot | null>(null);
   const hasGitRepo = signal(false);
   const lastKnownBranch = signal<string | null>(null);
   const loading = signal(false);
+  const loadingMore = signal(false);
   const busy = signal(false);
   const error = signal<string | null>(null);
   const searchQuery = signal("");
-  const includeRemotes = signal(false);
+  const refKind = signal<GitRefKind>("local");
   const newBranchOpen = signal(false);
   const newBranchName = signal("");
 
@@ -84,12 +93,20 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const branchList = computed<GitBranchInfo[]>(() => {
     const list = branches()?.branches ?? [];
     const q = searchQuery().trim().toLowerCase();
+    const kind = refKind();
     const filtered = q === "" ? list : list.filter((b) => b.name.toLowerCase().includes(q));
-    if (!includeRemotes()) {
+    if (kind === "remote") {
+      return filtered.filter((b) => b.isRemote === true);
+    }
+    if (kind === "local" && q === "") {
       return filtered.filter((b) => b.isRemote !== true);
     }
     return filtered;
   });
+
+  const hasMoreBranches = computed(
+    () => branches()?.hasMore === true && branches()?.nextCursor !== undefined,
+  );
 
   const showBranchSwitcher = computed(
     () => activeThread() !== null && hasGitRepo() && currentBranch() !== null,
@@ -98,17 +115,35 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const loadBranches = async (
     env: string,
     tid: string,
-    opts?: { showSpinner?: boolean; includeRemotes?: boolean; query?: string },
+    opts?: {
+      showSpinner?: boolean;
+      refKind?: GitRefKind;
+      query?: string;
+      cursor?: number;
+      append?: boolean;
+      refresh?: boolean;
+    },
   ) => {
     const mine = ++generation;
     const showSpinner = opts?.showSpinner ?? false;
-    const remotes = opts?.includeRemotes ?? includeRemotes();
+    const append = opts?.append ?? false;
+    const kind = opts?.refKind ?? refKind();
     const query = (opts?.query ?? searchQuery()).trim();
-    const isUnfiltered = !remotes && query === "";
-    if (showSpinner) loading.set(true);
+    const cursor = opts?.cursor ?? 0;
+    const refresh = opts?.refresh ?? false;
+    const isUnfiltered = !append && kind === "local" && query === "";
+    if (append) {
+      loadingMore.set(true);
+    } else if (showSpinner) {
+      loading.set(true);
+    }
     try {
       const snap = await props.registry.listVcsBranches(env, tid, undefined, {
-        includeRemotes: remotes,
+        refKind: kind,
+        cursor,
+        limit: BRANCH_PAGE_LIMIT,
+        ...(refresh ? { refresh: true } : {}),
+        ...(kind === "local" && query !== "" ? { includeMatchingRemoteRefs: true } : {}),
         ...(query !== "" ? { query } : {}),
       });
       if (mine !== generation) return;
@@ -124,7 +159,29 @@ export function BranchToolbar(props: BranchToolbarProps) {
         hasGitRepo.set(false);
         return;
       }
-      branches.set(snap);
+      if (append) {
+        const existing = branches();
+        const seen = new Set(
+          (existing?.branches ?? []).map((b) => `${b.isRemote ? "remote:" : "local:"}${b.name}`),
+        );
+        const merged = [...(existing?.branches ?? [])];
+        for (const item of snap.branches) {
+          const key = `${item.isRemote ? "remote:" : "local:"}${item.name}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(item);
+          }
+        }
+        branches.set({
+          current: snap.current ?? existing?.current,
+          branches: merged,
+          hasMore: snap.hasMore,
+          nextCursor: snap.nextCursor,
+          totalCount: snap.totalCount,
+        });
+      } else {
+        branches.set(snap);
+      }
       if (detectedCurrent !== null || snap.branches.length > 0) {
         hasGitRepo.set(true);
       }
@@ -138,8 +195,9 @@ export function BranchToolbar(props: BranchToolbarProps) {
         error.set("Failed to load branches.");
       }
     } finally {
-      if (mine === generation && showSpinner) {
-        loading.set(false);
+      if (mine === generation) {
+        if (append) loadingMore.set(false);
+        if (showSpinner) loading.set(false);
       }
     }
   };
@@ -150,7 +208,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
     clearSearchTimer();
     open.set(false);
     searchQuery.set("");
-    includeRemotes.set(false);
+    refKind.set("local");
+    loadingMore.set(false);
     newBranchOpen.set(false);
     newBranchName.set("");
     error.set(null);
@@ -162,7 +221,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       loading.set(false);
       return;
     }
-    void loadBranches(env, tid, { showSpinner: false, includeRemotes: false, query: "" });
+    void loadBranches(env, tid, { showSpinner: false, refKind: "local", query: "" });
   });
 
   const handleSearchChange = (value: string) => {
@@ -175,23 +234,38 @@ export function BranchToolbar(props: BranchToolbarProps) {
       searchTimer = null;
       void loadBranches(env, tid, {
         showSpinner: true,
-        includeRemotes: includeRemotes(),
+        refKind: refKind(),
         query: value,
       });
     }, 150);
   };
 
-  const handleToggleRemotes = () => {
-    const next = !includeRemotes();
-    includeRemotes.set(next);
+  const handleSelectRefKind = (next: GitRefKind) => {
+    if (refKind() === next) return;
+    refKind.set(next);
     clearSearchTimer();
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
     void loadBranches(env, tid, {
       showSpinner: true,
-      includeRemotes: next,
+      refKind: next,
       query: searchQuery(),
+    });
+  };
+
+  const handleLoadMore = () => {
+    const env = environmentId();
+    const tid = threadId();
+    const nextCursor = branches()?.nextCursor;
+    if (env === null || tid === null || nextCursor === undefined || busy() || loadingMore()) {
+      return;
+    }
+    void loadBranches(env, tid, {
+      refKind: refKind(),
+      query: searchQuery(),
+      cursor: nextCursor,
+      append: true,
     });
   };
 
@@ -202,8 +276,9 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (env === null || tid === null || busy()) return;
     void loadBranches(env, tid, {
       showSpinner: true,
-      includeRemotes: includeRemotes(),
+      refKind: refKind(),
       query: searchQuery(),
+      refresh: true,
     });
   };
 
@@ -223,7 +298,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       searchQuery.set("");
       await loadBranches(env, tid, {
         showSpinner: false,
-        includeRemotes: includeRemotes(),
+        refKind: refKind(),
         query: "",
       });
     } catch (checkoutError) {
@@ -252,7 +327,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       open.set(false);
       await loadBranches(env, tid, {
         showSpinner: false,
-        includeRemotes: includeRemotes(),
+        refKind: refKind(),
         query: "",
       });
     } catch (createError) {
@@ -272,7 +347,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       if (env !== null && tid !== null) {
         void loadBranches(env, tid, {
           showSpinner: true,
-          includeRemotes: includeRemotes(),
+          refKind: refKind(),
           query: searchQuery(),
         });
       }
@@ -344,24 +419,29 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   {loading() ? "Branches · Loading…" : "Branches"}
                 </Text>
                 <View class="flex-row items-center gap-1">
-                  <Button
-                    disabled={busy()}
-                    selected={includeRemotes()}
-                    accessibilityLabel={
-                      includeRemotes() ? "Showing local and remote branches" : "Showing local branches"
-                    }
-                    onPress={handleToggleRemotes}
-                    testID="branch-toggle-remotes"
-                    class="h-5 flex-row items-center rounded border border-border/70 px-1.5 text-xs font-medium transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
-                    classList={{
-                      "bg-accent text-foreground": includeRemotes(),
-                      "bg-transparent text-muted-foreground": !includeRemotes(),
-                    }}
-                  >
-                    <Text class="text-xs font-medium leading-none">
-                      {includeRemotes() ? "All" : "Local"}
-                    </Text>
-                  </Button>
+                  <View class="flex-row items-center rounded border border-border/70 p-0.5">
+                    <Each of={REF_KIND_OPTIONS} key={(item) => item.value}>
+                      {(item) => {
+                        const active = () => refKind() === item().value;
+                        return (
+                          <Button
+                            disabled={busy()}
+                            selected={active()}
+                            accessibilityLabel={`Show ${item().label.toLowerCase()} branches`}
+                            onPress={() => handleSelectRefKind(item().value)}
+                            testID={item().testID}
+                            class="h-4 flex-row items-center rounded-sm px-1.5 text-xs font-medium transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                            classList={{
+                              "bg-accent text-foreground": active(),
+                              "bg-transparent text-muted-foreground": !active(),
+                            }}
+                          >
+                            <Text class="text-xs font-medium leading-none">{item().label}</Text>
+                          </Button>
+                        );
+                      }}
+                    </Each>
+                  </View>
                   <UiIconButton
                     icon="refresh"
                     size="xs"
@@ -448,6 +528,22 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     }}
                   </Each>
                 </Scroll>
+              </If>
+
+              <If when={hasMoreBranches()}>
+                <View class="flex-row items-center justify-between gap-2 px-1.5 py-0.5">
+                  <Text class="text-xs text-muted-foreground">
+                    {`Showing ${branchList().length} of ${branches()?.totalCount ?? branchList().length}`}
+                  </Text>
+                  <UiButton
+                    size="xs"
+                    variant="ghost"
+                    label={loadingMore() ? "Loading…" : "Load more"}
+                    disabled={busy() || loadingMore()}
+                    onPress={handleLoadMore}
+                    testID="branch-load-more"
+                  />
+                </View>
               </If>
 
               <UiErrorBanner message={error()} />

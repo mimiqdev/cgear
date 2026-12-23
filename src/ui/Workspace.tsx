@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, signal, Text, View, windowSize } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
-import type { ThreadId } from "../contracts";
+import type { ProjectId, ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { clientRegistry } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
@@ -191,10 +191,45 @@ export function Workspace(props: WorkspaceProps) {
   const handoffOpen = signal(false);
   const commandPaletteOpen = signal(false);
   const settingsOpen = signal(false);
+  const settingsInitialSection = signal<string | undefined>(undefined);
+  const settingsInitialProjectId = signal<ProjectId | null>(null);
+  const openAddProjectCounter = signal(0);
   const requestedFilePath = signal<string | null>(null);
   const requestedSubagentId = signal<ThreadId | null>(null);
   const pendingQuote = signal<QuotedSnippet | null>(null);
   const initError = signal<string | null>(null);
+
+  const openAddProject = () => {
+    openAddProjectCounter.update((value) => value + 1);
+  };
+
+  const openProjectSettings = (projectId: ProjectId) => {
+    settingsInitialSection.set("projects");
+    settingsInitialProjectId.set(projectId);
+    settingsOpen.set(true);
+  };
+
+  const openGeneralSettings = () => {
+    settingsInitialSection.set(undefined);
+    settingsInitialProjectId.set(null);
+    settingsOpen.set(true);
+  };
+
+  const createScratchProject = () => {
+    const envId =
+      registry.activeEnvironmentId() ??
+      registry.allEnvironmentEntries()[0]?.environmentId ??
+      null;
+    if (envId === null) return;
+    void registry
+      .ensureScratchProject(envId)
+      .then((response) => {
+        registry.selectEnvironmentProjectThread(envId, response.project.id, null);
+      })
+      .catch((error) => {
+        initError.set(describeError(error));
+      });
+  };
 
   const openFileInInspector = (path: string) => {
     requestedFilePath.set(path);
@@ -355,7 +390,9 @@ export function Workspace(props: WorkspaceProps) {
             registry={registry}
             onOpenPairing={() => pairingOpen.set(true)}
             onOpenCommandPalette={() => commandPaletteOpen.set(true)}
-            onOpenSettings={() => settingsOpen.set(true)}
+            onOpenSettings={openGeneralSettings}
+            onOpenProjectSettings={openProjectSettings}
+            openAddProjectSignal={openAddProjectCounter}
             onCollapseSidebar={() => sidebarOpen.set(false)}
             onResetSidebarWidth={resetSidebarWidth}
           />
@@ -470,12 +507,23 @@ export function Workspace(props: WorkspaceProps) {
         onOpenChange={(open) => commandPaletteOpen.set(open)}
         onOpenPairing={() => pairingOpen.set(true)}
         onToggleInspector={() => inspectorOpen.update((open) => !open)}
-        onOpenSettings={() => settingsOpen.set(true)}
+        onOpenSettings={openGeneralSettings}
+        onOpenAddProject={openAddProject}
+        onCreateScratchProject={createScratchProject}
       />
       <SettingsDialog
         registry={registry}
         open={settingsOpen()}
-        onOpenChange={(open) => settingsOpen.set(open)}
+        initialSection={settingsInitialSection()}
+        initialProjectId={settingsInitialProjectId()}
+        onOpenAddProject={openAddProject}
+        onOpenChange={(open) => {
+          settingsOpen.set(open);
+          if (!open) {
+            settingsInitialSection.set(undefined);
+            settingsInitialProjectId.set(null);
+          }
+        }}
         onOpenPairing={() => {
           settingsOpen.set(false);
           pairingOpen.set(true);

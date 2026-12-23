@@ -352,6 +352,7 @@ async fn item2_parent_run_interrupt_keeps_delegated_children_alive() {
             thread_id: parent_thread.clone(),
             run_id: Some(parent_run.clone()),
             reason: Some("user stopped parent".to_owned()),
+            hold_queue: None,
         })
         .await
         .unwrap();

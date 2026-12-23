@@ -238,6 +238,25 @@ impl Orchestrator {
         )?))
     }
 
+    pub fn get_thread_items_page_with_policy(
+        &self,
+        thread_id: &ThreadId,
+        before_item_id: Option<&str>,
+        policy: crate::projection::ThreadHistoryPagePolicy,
+    ) -> Result<Option<ThreadItemsPage>> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        let conn = db.connection();
+        if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(ProjectionStore::list_turn_items_with_policy(
+            conn,
+            thread_id,
+            before_item_id,
+            policy,
+        )?))
+    }
+
     pub fn search_threads(
         &self,
         query: &str,
@@ -1039,6 +1058,7 @@ impl Orchestrator {
                     link_origin: payload.thread.link_origin,
                     handoff: Some(handoff_record.clone()),
                     goal: None,
+                    queue_held: false,
                 };
 
                 // Insert thread row before handoff and turn items for FK constraints.
@@ -2053,7 +2073,13 @@ impl Orchestrator {
                     thread.last_error = None;
                     thread.updated_at = completed_at.clone();
 
-                    let next_queued = find_next_queued_run(tx, &thread_id)?;
+                    let queued_candidate = find_next_queued_run(tx, &thread_id)?;
+                    let has_queued_runs = queued_candidate.is_some();
+                    let next_queued = if thread.queue_held {
+                        None
+                    } else {
+                        queued_candidate
+                    };
                     let mut continuation: Option<(RunRecord, String)> = None;
                     let is_antigravity =
                         thread.model_selection.instance_id.as_str() == "antigravity";
@@ -2073,7 +2099,11 @@ impl Orchestrator {
                         } else {
                             goal.iterations = goal.iterations.saturating_add(1);
                             goal.updated_at = completed_at.clone();
-                            if !is_antigravity && goal.iterations < 20 && next_queued.is_none() {
+                            if !is_antigravity
+                                && goal.iterations < 20
+                                && !thread.queue_held
+                                && !has_queued_runs
+                            {
                                 let objective = goal.objective.clone();
                                 let continuation_text = format!(
                                     "Continue working toward the goal: {objective}. Emit <!-- GOAL_COMPLETE --> when verified."
@@ -3120,6 +3150,7 @@ fn build_command(
                 link_origin: effective_link_origin,
                 handoff: None,
                 goal: None,
+                queue_held: false,
             };
 
             let mut events = vec![thread_event(
@@ -3403,6 +3434,7 @@ fn build_command(
                 link_origin: fork_link_origin,
                 handoff: None,
                 goal: None,
+                queue_held: false,
             };
 
             let mut events = vec![thread_event(
@@ -4077,6 +4109,7 @@ fn build_command(
             thread_id,
             run_id,
             reason,
+            hold_queue,
         } => {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                 return Ok(CommandDecision::Reject {
@@ -4097,14 +4130,17 @@ fn build_command(
             let target_run_id = run_id.or_else(|| thread.active_run_id.clone());
             let mut events = Vec::new();
             let mut effects = Vec::new();
+            let mut interrupted_active = thread.active_run_id.is_some();
 
             if let Some(rid) = target_run_id
                 && let Some(mut run) = ProjectionStore::get_run(tx, &rid)?
                 && run.status.is_active()
             {
+                interrupted_active = true;
                 run.status = RunStatus::Interrupted;
                 run.completed_at = Some(now.clone());
                 run.error = reason.clone();
+                ProjectionStore::upsert_run(tx, &run)?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run },
@@ -4121,6 +4157,15 @@ fn build_command(
                         },
                     ));
                 }
+            }
+
+            let has_queued = find_next_queued_run(tx, &thread_id)?.is_some();
+            if hold_queue == Some(true)
+                || (hold_queue != Some(false) && interrupted_active && has_queued)
+            {
+                thread.queue_held = true;
+            } else if hold_queue == Some(false) {
+                thread.queue_held = false;
             }
 
             if let Some(ref msg) = reason {
@@ -4152,6 +4197,173 @@ fn build_command(
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
                 aggregate_id: thread_id.to_string(),
+                command_type,
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::QueueResume {
+            command_id,
+            thread_id,
+        } => {
+            let aggregate_id = thread_id.to_string();
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: err,
+                });
+            }
+
+            thread.queue_held = false;
+            thread.updated_at = now.clone();
+            let mut effects = Vec::new();
+            let has_running_run = thread.active_run_id.is_some()
+                || ProjectionStore::list_runs(tx, &thread_id)?
+                    .iter()
+                    .any(|r| r.status == RunStatus::Running);
+            if !has_running_run
+                && let Some(next_run) = find_next_queued_run(tx, &thread_id)?
+            {
+                thread.active_run_id = Some(next_run.id.clone());
+                thread.latest_run_id = Some(next_run.id.clone());
+                thread.status = ThreadStatus::Running;
+                thread.last_error = None;
+                let prompt =
+                    latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?.unwrap_or_default();
+                effects.push(PendingEffect::new(
+                    thread_id.clone(),
+                    OutboxEffect::StartTurn {
+                        thread_id: thread_id.clone(),
+                        run_id: next_run.id,
+                        prompt,
+                    },
+                ));
+            }
+            let events = vec![thread_event(
+                &thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            )];
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id,
+                command_type,
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::RunStartQueued {
+            command_id,
+            thread_id,
+            run_id,
+        } => {
+            let aggregate_id = thread_id.to_string();
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: err,
+                });
+            }
+            let has_running_run = thread.active_run_id.is_some()
+                || ProjectionStore::list_runs(tx, &thread_id)?
+                    .iter()
+                    .any(|r| r.status == RunStatus::Running);
+            if has_running_run {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("thread {thread_id} already has an active run"),
+                });
+            }
+            if thread.active_run_id.as_ref() == Some(&run_id) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("run {run_id} is already the active run"),
+                });
+            }
+            let Some(queued_run) = ProjectionStore::get_run(tx, &run_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("run {run_id} not found"),
+                });
+            };
+            if queued_run.thread_id != thread_id || queued_run.status != RunStatus::Queued {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("run {run_id} is not a queued run"),
+                });
+            }
+
+            let prompt = latest_user_prompt_for_run(tx, &thread_id, &run_id)?.unwrap_or_default();
+            thread.queue_held = false;
+            thread.active_run_id = Some(run_id.clone());
+            thread.latest_run_id = Some(run_id.clone());
+            thread.status = ThreadStatus::Running;
+            thread.last_error = None;
+            thread.updated_at = now.clone();
+            let events = vec![thread_event(
+                &thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            )];
+            let effects = vec![PendingEffect::new(
+                thread_id.clone(),
+                OutboxEffect::StartTurn {
+                    thread_id,
+                    run_id,
+                    prompt,
+                },
+            )];
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id,
                 command_type,
                 events,
                 effects,
@@ -4929,6 +5141,7 @@ fn build_command(
                 link_origin: child_link_origin,
                 handoff: None,
                 goal: None,
+                queue_held: false,
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),

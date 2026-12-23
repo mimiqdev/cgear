@@ -13,6 +13,7 @@ import type {
   GitStackedAction,
   GitStackedActionResult,
   GitStatusSnapshot,
+  ThreadTurnDiff,
   VcsDiffSnapshot,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
@@ -41,6 +42,14 @@ const SELECT_ITEM_CLASS =
   "h-7 flex-row items-center rounded-md px-2 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50";
 
 const WORKING_TREE_COMPARE_VALUE = "__working__";
+
+type CheckpointDiffMode = "full_thread" | "turn_range" | "refs";
+
+const CHECKPOINT_MODE_ITEMS: ReadonlyArray<{ value: CheckpointDiffMode; label: string; testID: string }> = [
+  { value: "full_thread", label: "Full thread", testID: "checkpoint-mode-full-thread" },
+  { value: "turn_range", label: "Turn range", testID: "checkpoint-mode-turn-range" },
+  { value: "refs", label: "Ref compare", testID: "checkpoint-mode-refs" },
+];
 
 const DIFF_SCOPE_ITEMS: ReadonlyArray<{ value: GitDiffScope; title: string }> = [
   { value: "working", title: "Working Tree" },
@@ -664,8 +673,12 @@ export function ChangesTab(props: ChangesTabProps) {
   const commitsError = signal<string | null>(null);
   const selectedCommitSha = signal<string | null>(null);
 
+  const checkpointMode = signal<CheckpointDiffMode>("full_thread");
+  const checkpointFromTurn = signal<number>(0);
+  const checkpointToTurn = signal<number>(0);
   const selectedCheckpointRef = signal<string | null>(null);
   const checkpointCompareRef = signal<string>(WORKING_TREE_COMPARE_VALUE);
+  const checkpointTurnDiff = signal<ThreadTurnDiff | null>(null);
 
   const selectedKey = signal<string | null>(null);
   const diff = signal<GitFilePatch | VcsDiffSnapshot | null>(null);
@@ -798,6 +811,20 @@ export function ChangesTab(props: ChangesTabProps) {
       title: `${entry.gitRef} (${formatClock(entry.createdAt)})`,
     })),
   );
+  const checkpointTurnItems = computed(() => {
+    const count = capturedCheckpoints().length;
+    const items: Array<{ value: string; title: string }> = [
+      { value: "0", title: "Turn 0 (base)" },
+    ];
+    for (let i = 1; i <= count; i += 1) {
+      const cp = capturedCheckpoints()[i - 1];
+      items.push({
+        value: String(i),
+        title: cp !== undefined ? `Turn ${i} (${formatClock(cp.createdAt)})` : `Turn ${i}`,
+      });
+    }
+    return items;
+  });
   const checkpointCompareItems = computed(() => {
     const target = selectedCheckpointRef();
     return [
@@ -815,7 +842,8 @@ export function ChangesTab(props: ChangesTabProps) {
     if (isFileListScope(scope)) return selectedKey() !== null;
     if (scope === "branch_base") return true;
     if (scope === "commit") return selectedCommitSha() !== null;
-    return selectedCheckpointRef() !== null;
+    if (checkpointMode() === "refs") return selectedCheckpointRef() !== null;
+    return capturedCheckpoints().length > 0;
   });
   const diffHeaderTitle = computed(() => {
     const scope = diffScope();
@@ -829,6 +857,16 @@ export function ChangesTab(props: ChangesTabProps) {
       return commit !== null
         ? `${commit.shortSha} — ${commit.subject}`
         : shortCommit(selectedCommitSha());
+    }
+    const mode = checkpointMode();
+    if (mode === "full_thread") {
+      const td = checkpointTurnDiff();
+      const total = capturedCheckpoints().length;
+      const to = td !== null ? td.toTurnCount : total;
+      return `Full thread (turns 0 → ${to})`;
+    }
+    if (mode === "turn_range") {
+      return `Turns ${checkpointFromTurn()} → ${checkpointToTurn()}`;
     }
     const target = selectedCheckpointRef() ?? "";
     const compare = checkpointCompareRef();
@@ -897,6 +935,50 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
+  const loadCheckpointTurnDiff = async (
+    mode: "full_thread" | "turn_range",
+    range?: { fromTurnCount: number; toTurnCount: number },
+  ) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    const mine = ++diffGeneration;
+    diff.set(null);
+    checkpointTurnDiff.set(null);
+    diffError.set(null);
+    commentTarget.set(null);
+    commentDraft.set("");
+    diffLoading.set(true);
+    try {
+      const turnDiff = await props.registry.fetchCheckpointTurnDiff(
+        env,
+        tid,
+        mode === "full_thread"
+          ? { fullThread: true, ignoreWhitespace: ignoreWhitespace() }
+          : {
+              fromTurnCount: range?.fromTurnCount ?? checkpointFromTurn(),
+              toTurnCount: range?.toTurnCount ?? checkpointToTurn(),
+              ignoreWhitespace: ignoreWhitespace(),
+            },
+      );
+      if (mine !== diffGeneration) return;
+      checkpointTurnDiff.set(turnDiff);
+      diff.set({
+        scope: "checkpoint",
+        staged: false,
+        ignoreWhitespace: ignoreWhitespace(),
+        patch: turnDiff.diff,
+        truncated: turnDiff.truncated,
+        binary: false,
+      });
+    } catch (fetchError) {
+      if (mine !== diffGeneration) return;
+      diffError.set(sanitizeGitMessage(describeError(fetchError)));
+    } finally {
+      if (mine === diffGeneration) diffLoading.set(false);
+    }
+  };
+
   const reloadActiveDiff = () => {
     const scope = diffScope();
     if (isFileListScope(scope)) {
@@ -918,6 +1000,22 @@ export function ChangesTab(props: ChangesTabProps) {
       const sha = selectedCommitSha();
       if (sha !== null) {
         void loadScopedDiff("commit", { targetRef: sha });
+      }
+      return;
+    }
+    const mode = checkpointMode();
+    if (mode === "full_thread") {
+      if (capturedCheckpoints().length > 0) {
+        void loadCheckpointTurnDiff("full_thread");
+      }
+      return;
+    }
+    if (mode === "turn_range") {
+      if (capturedCheckpoints().length > 0) {
+        void loadCheckpointTurnDiff("turn_range", {
+          fromTurnCount: checkpointFromTurn(),
+          toTurnCount: checkpointToTurn(),
+        });
       }
       return;
     }
@@ -1016,7 +1114,27 @@ export function ChangesTab(props: ChangesTabProps) {
     if (checkpointCompareRef() === nextRef) {
       checkpointCompareRef.set(WORKING_TREE_COMPARE_VALUE);
     }
-    if (nextRef !== null) {
+    const count = available.length;
+    if (checkpointToTurn() === 0 || checkpointToTurn() > count) {
+      checkpointToTurn.set(count);
+    }
+    if (checkpointFromTurn() > checkpointToTurn()) {
+      checkpointFromTurn.set(0);
+    }
+    if (count === 0) {
+      diff.set(null);
+      checkpointTurnDiff.set(null);
+      return;
+    }
+    const mode = checkpointMode();
+    if (mode === "full_thread") {
+      void loadCheckpointTurnDiff("full_thread");
+    } else if (mode === "turn_range") {
+      void loadCheckpointTurnDiff("turn_range", {
+        fromTurnCount: checkpointFromTurn(),
+        toTurnCount: checkpointToTurn(),
+      });
+    } else if (nextRef !== null) {
       const compare = checkpointCompareRef();
       void loadScopedDiff("checkpoint", {
         targetRef: nextRef,
@@ -1026,6 +1144,71 @@ export function ChangesTab(props: ChangesTabProps) {
       });
     } else {
       diff.set(null);
+    }
+  };
+
+  const setCheckpointMode = (next: CheckpointDiffMode) => {
+    if (checkpointMode() === next) return;
+    checkpointMode.set(next);
+    diffError.set(null);
+    if (diffScope() !== "checkpoint") return;
+    const available = capturedCheckpoints();
+    if (available.length === 0) {
+      diff.set(null);
+      checkpointTurnDiff.set(null);
+      return;
+    }
+    if (next === "full_thread") {
+      void loadCheckpointTurnDiff("full_thread");
+      return;
+    }
+    if (next === "turn_range") {
+      const count = available.length;
+      const to = checkpointToTurn() === 0 || checkpointToTurn() > count ? count : checkpointToTurn();
+      const from = checkpointFromTurn() > to ? 0 : checkpointFromTurn();
+      checkpointFromTurn.set(from);
+      checkpointToTurn.set(to);
+      void loadCheckpointTurnDiff("turn_range", { fromTurnCount: from, toTurnCount: to });
+      return;
+    }
+    const currentRef = selectedCheckpointRef() ?? available[0]?.gitRef ?? null;
+    selectedCheckpointRef.set(currentRef);
+    if (currentRef !== null) {
+      const compare = checkpointCompareRef();
+      void loadScopedDiff("checkpoint", {
+        targetRef: currentRef,
+        ...(compare !== WORKING_TREE_COMPARE_VALUE && compare !== currentRef
+          ? { baseRef: compare }
+          : {}),
+      });
+    }
+  };
+
+  const selectCheckpointFromTurn = (value: string) => {
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) return;
+    checkpointFromTurn.set(parsed);
+    let to = checkpointToTurn();
+    if (parsed > to) {
+      to = parsed;
+      checkpointToTurn.set(to);
+    }
+    if (diffScope() === "checkpoint" && checkpointMode() === "turn_range") {
+      void loadCheckpointTurnDiff("turn_range", { fromTurnCount: parsed, toTurnCount: to });
+    }
+  };
+
+  const selectCheckpointToTurn = (value: string) => {
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) return;
+    checkpointToTurn.set(parsed);
+    let from = checkpointFromTurn();
+    if (from > parsed) {
+      from = parsed;
+      checkpointFromTurn.set(from);
+    }
+    if (diffScope() === "checkpoint" && checkpointMode() === "turn_range") {
+      void loadCheckpointTurnDiff("turn_range", { fromTurnCount: from, toTurnCount: parsed });
     }
   };
 
@@ -1126,6 +1309,15 @@ export function ChangesTab(props: ChangesTabProps) {
         if (cur === null || !captured.some((entry) => entry.gitRef === cur)) {
           selectedCheckpointRef.set(captured[0]?.gitRef ?? null);
         }
+        if (checkpointToTurn() === 0 || checkpointToTurn() > captured.length) {
+          checkpointToTurn.set(captured.length);
+        }
+        if (checkpointFromTurn() > checkpointToTurn()) {
+          checkpointFromTurn.set(0);
+        }
+        if (captured.length > 0 && checkpointMode() !== "refs") {
+          reloadActiveDiff();
+        }
       }
     } catch (fetchError) {
       if (mine !== generation) return;
@@ -1176,8 +1368,12 @@ export function ChangesTab(props: ChangesTabProps) {
     commitsLoading.set(false);
     commitsError.set(null);
     selectedCommitSha.set(null);
+    checkpointMode.set("full_thread");
+    checkpointFromTurn.set(0);
+    checkpointToTurn.set(0);
     selectedCheckpointRef.set(null);
     checkpointCompareRef.set(WORKING_TREE_COMPARE_VALUE);
+    checkpointTurnDiff.set(null);
     filesOpen.set(true);
     selectedKey.set(null);
     diff.set(null);
@@ -1909,61 +2105,142 @@ export function ChangesTab(props: ChangesTabProps) {
         </If>
 
         <If when={diffScope() === "checkpoint"}>
-          <View class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1">
-            <View class="flex-row items-center gap-1.5">
-              <Text class="shrink-0 text-xs text-muted-foreground">Target</Text>
-              <View class="flex-1 min-w-0">
-                <Select
-                  items={checkpointItems()}
-                  value={selectedCheckpointRef()}
-                  onChange={({ value }) => {
-                    if (value !== null) selectCheckpoint(value);
-                  }}
-                  disabled={checkpointItems().length === 0}
-                  accessibilityLabel="Select checkpoint to diff"
-                  trigger={
-                    <SelectTrigger
-                      label={selectedCheckpointRef() ?? "No captured checkpoints"}
-                      minWidth={110}
-                      maxWidth={320}
-                      mono
-                    />
-                  }
-                  testID="vcs-checkpoint-select"
-                  popupClass={SELECT_POPUP_CLASS}
-                  itemClass={SELECT_ITEM_CLASS}
-                />
-              </View>
+          <View class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1.5">
+            <View class="flex-row items-center gap-1 rounded-md border border-border/70 p-0.5 self-start">
+              <Each of={CHECKPOINT_MODE_ITEMS} key={(item) => item.value}>
+                {(item) => {
+                  const active = () => checkpointMode() === item().value;
+                  return (
+                    <Button
+                      selected={active()}
+                      accessibilityLabel={`Checkpoint diff mode: ${item().label}`}
+                      onPress={() => setCheckpointMode(item().value)}
+                      testID={item().testID}
+                      class="h-5 flex-row items-center rounded px-2 text-xs font-medium transition hover:bg-accent/70 active:opacity-80"
+                      classList={{
+                        "bg-accent text-foreground": active(),
+                        "bg-transparent text-muted-foreground": !active(),
+                      }}
+                    >
+                      <Text class="text-xs font-medium leading-none">{item().label}</Text>
+                    </Button>
+                  );
+                }}
+              </Each>
             </View>
-            <If when={checkpointItems().length > 0}>
+            <If when={checkpointMode() === "full_thread"}>
+              <Text class="text-xs text-muted-foreground" testID="checkpoint-full-thread-summary">
+                {capturedCheckpoints().length === 0
+                  ? "No captured checkpoints yet."
+                  : `Showing full thread changes across ${capturedCheckpoints().length} turn${capturedCheckpoints().length === 1 ? "" : "s"}.`}
+              </Text>
+            </If>
+            <If when={checkpointMode() === "turn_range"}>
               <View class="flex-row items-center gap-1.5">
-                <Text class="shrink-0 text-xs text-muted-foreground">Compare</Text>
+                <Text class="shrink-0 text-xs text-muted-foreground">From</Text>
                 <View class="flex-1 min-w-0">
                   <Select
-                    items={checkpointCompareItems()}
-                    value={checkpointCompareRef()}
+                    items={checkpointTurnItems()}
+                    value={String(checkpointFromTurn())}
                     onChange={({ value }) => {
-                      if (value !== null) selectCheckpointCompare(value);
+                      if (value !== null) selectCheckpointFromTurn(value);
                     }}
-                    accessibilityLabel="Select checkpoint comparison target"
+                    disabled={capturedCheckpoints().length === 0}
+                    accessibilityLabel="From turn ordinal"
                     trigger={
                       <SelectTrigger
-                        label={
-                          checkpointCompareRef() === WORKING_TREE_COMPARE_VALUE
-                            ? "Working Tree"
-                            : checkpointCompareRef()
-                        }
-                        minWidth={110}
-                        maxWidth={320}
-                        mono={checkpointCompareRef() !== WORKING_TREE_COMPARE_VALUE}
+                        label={`Turn ${checkpointFromTurn()}`}
+                        minWidth={76}
+                        maxWidth={180}
+                        mono
                       />
                     }
-                    testID="vcs-checkpoint-compare-select"
+                    testID="vcs-checkpoint-from-turn"
+                    popupClass={SELECT_POPUP_CLASS}
+                    itemClass={SELECT_ITEM_CLASS}
+                  />
+                </View>
+                <Text class="shrink-0 text-xs text-muted-foreground">To</Text>
+                <View class="flex-1 min-w-0">
+                  <Select
+                    items={checkpointTurnItems()}
+                    value={String(checkpointToTurn())}
+                    onChange={({ value }) => {
+                      if (value !== null) selectCheckpointToTurn(value);
+                    }}
+                    disabled={capturedCheckpoints().length === 0}
+                    accessibilityLabel="To turn ordinal"
+                    trigger={
+                      <SelectTrigger
+                        label={`Turn ${checkpointToTurn()}`}
+                        minWidth={76}
+                        maxWidth={180}
+                        mono
+                      />
+                    }
+                    testID="vcs-checkpoint-to-turn"
                     popupClass={SELECT_POPUP_CLASS}
                     itemClass={SELECT_ITEM_CLASS}
                   />
                 </View>
               </View>
+            </If>
+            <If when={checkpointMode() === "refs"}>
+              <View class="flex-row items-center gap-1.5">
+                <Text class="shrink-0 text-xs text-muted-foreground">Target</Text>
+                <View class="flex-1 min-w-0">
+                  <Select
+                    items={checkpointItems()}
+                    value={selectedCheckpointRef()}
+                    onChange={({ value }) => {
+                      if (value !== null) selectCheckpoint(value);
+                    }}
+                    disabled={checkpointItems().length === 0}
+                    accessibilityLabel="Select checkpoint to diff"
+                    trigger={
+                      <SelectTrigger
+                        label={selectedCheckpointRef() ?? "No captured checkpoints"}
+                        minWidth={110}
+                        maxWidth={320}
+                        mono
+                      />
+                    }
+                    testID="vcs-checkpoint-select"
+                    popupClass={SELECT_POPUP_CLASS}
+                    itemClass={SELECT_ITEM_CLASS}
+                  />
+                </View>
+              </View>
+              <If when={checkpointItems().length > 0}>
+                <View class="flex-row items-center gap-1.5">
+                  <Text class="shrink-0 text-xs text-muted-foreground">Compare</Text>
+                  <View class="flex-1 min-w-0">
+                    <Select
+                      items={checkpointCompareItems()}
+                      value={checkpointCompareRef()}
+                      onChange={({ value }) => {
+                        if (value !== null) selectCheckpointCompare(value);
+                      }}
+                      accessibilityLabel="Select checkpoint comparison target"
+                      trigger={
+                        <SelectTrigger
+                          label={
+                            checkpointCompareRef() === WORKING_TREE_COMPARE_VALUE
+                              ? "Working Tree"
+                              : checkpointCompareRef()
+                          }
+                          minWidth={110}
+                          maxWidth={320}
+                          mono={checkpointCompareRef() !== WORKING_TREE_COMPARE_VALUE}
+                        />
+                      }
+                      testID="vcs-checkpoint-compare-select"
+                      popupClass={SELECT_POPUP_CLASS}
+                      itemClass={SELECT_ITEM_CLASS}
+                    />
+                  </View>
+                </View>
+              </If>
             </If>
           </View>
         </If>
