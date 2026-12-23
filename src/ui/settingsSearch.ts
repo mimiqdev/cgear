@@ -1,0 +1,660 @@
+import type {
+  EnvironmentId,
+  ModelSelection,
+  ProjectId,
+  ProjectShell,
+  ProviderInstanceDescriptor,
+  ServerSettings,
+} from "../contracts";
+
+export type SettingsSection =
+  | "general"
+  | "projects"
+  | "providers"
+  | "mcp"
+  | "environments"
+  | "scheduler"
+  | "diagnostics";
+
+export type SettingsFieldScope =
+  | "device"
+  | "environment"
+  | "project"
+  | "project-or-environment"
+  | "reference";
+
+export type SettingsTargetId =
+  | "theme"
+  | "default-runtime-mode"
+  | "default-workspace-mode"
+  | "auto-title"
+  | "auto-compact-threshold"
+  | "auto-compact-idle"
+  | "custom-instructions"
+  | "project-default-model"
+  | "projects-list"
+  | "providers-registered"
+  | "path-pi"
+  | "path-codex"
+  | "path-agy"
+  | "path-agy-gemini"
+  | "mcp-configured"
+  | "mcp-add"
+  | "invite-generate"
+  | "invite-label"
+  | "invite-ttl"
+  | "invite-max-mode"
+  | "authorized-sessions"
+  | "scheduled-tasks"
+  | "scheduled-task-new"
+  | "scheduled-task-runtime-mode"
+  | "scheduled-task-workspace-mode"
+  | "scheduled-task-prompt"
+  | "keybindings-reference"
+  | "server-diagnostics";
+
+export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> = {
+  general: "General",
+  projects: "Projects",
+  providers: "Providers",
+  mcp: "MCP Servers",
+  environments: "Environments & Sessions",
+  scheduler: "Scheduled Tasks",
+  diagnostics: "Keybindings & Diagnostics",
+};
+
+export interface SettingsSearchItem {
+  readonly id: SettingsTargetId;
+  readonly title: string;
+  readonly description: string;
+  readonly section: SettingsSection;
+  readonly targetId: SettingsTargetId;
+  readonly scope: SettingsFieldScope;
+  readonly terms: readonly string[];
+  readonly serverField?: keyof ServerSettings | "project.defaultModelSelection";
+  readonly requiresEnvironment?: boolean;
+  readonly secondary?: boolean;
+}
+
+export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
+  // General & Appearance
+  {
+    id: "theme",
+    title: "Theme",
+    description: "Auto, dark, or light appearance stored on this device",
+    section: "general",
+    targetId: "theme",
+    scope: "device",
+    terms: ["appearance", "color scheme", "dark", "light", "system", "auto", "mode"],
+  },
+  {
+    id: "default-runtime-mode",
+    title: "Default runtime mode",
+    description: "Permission mode applied to newly created threads on this environment",
+    section: "general",
+    targetId: "default-runtime-mode",
+    scope: "environment",
+    serverField: "defaultRuntimeMode",
+    requiresEnvironment: true,
+    terms: ["permissions", "approval", "supervised", "full access", "server default"],
+  },
+  {
+    id: "default-workspace-mode",
+    title: "Default workspace mode",
+    description: "Shared checkout or isolated git worktree for new threads",
+    section: "general",
+    targetId: "default-workspace-mode",
+    scope: "environment",
+    serverField: "defaultWorkspaceMode",
+    requiresEnvironment: true,
+    terms: ["shared", "worktree", "git", "branch", "checkout", "isolation", "server default"],
+  },
+  {
+    id: "auto-title",
+    title: "Automatic thread titles",
+    description: "Generate concise titles for new threads automatically",
+    section: "general",
+    targetId: "auto-title",
+    scope: "environment",
+    serverField: "autoTitleEnabled",
+    requiresEnvironment: true,
+    terms: ["auto title", "naming", "threads", "generate"],
+  },
+  {
+    id: "auto-compact-threshold",
+    title: "Auto-compact threshold",
+    description: "Token threshold before idle threads compact automatically",
+    section: "general",
+    targetId: "auto-compact-threshold",
+    scope: "environment",
+    serverField: "autoCompactThresholdTokens",
+    requiresEnvironment: true,
+    terms: ["compact", "compaction", "tokens", "context window", "60k", "100k", "150k", "200k"],
+  },
+  {
+    id: "auto-compact-idle",
+    title: "Auto-compact idle window",
+    description: "Minutes to wait after turn completion before auto-compacting",
+    section: "general",
+    targetId: "auto-compact-idle",
+    scope: "environment",
+    serverField: "autoCompactIdleMinutes",
+    requiresEnvironment: true,
+    terms: ["compact", "compaction", "idle", "minutes", "timeout", "window"],
+  },
+  {
+    id: "custom-instructions",
+    title: "Custom instructions",
+    description: "Instructions prepended to agent sessions on this environment",
+    section: "general",
+    targetId: "custom-instructions",
+    scope: "environment",
+    serverField: "customInstructions",
+    requiresEnvironment: true,
+    terms: ["instructions", "system prompt", "prepend", "global", "agent"],
+  },
+  {
+    id: "project-default-model",
+    title: "Project default model",
+    description: "Per-project default model override, inheritance chain, and reset",
+    section: "general",
+    targetId: "project-default-model",
+    scope: "project",
+    serverField: "project.defaultModelSelection",
+    requiresEnvironment: true,
+    terms: ["default model", "project", "override", "inherit", "reset", "provider default", "model"],
+  },
+
+  // Projects (A05 ProjectProfilePanel — read-only target anchor to avoid editing it)
+  {
+    id: "projects-list",
+    title: "Projects",
+    description: "Project title, workspace path, default model, and deletion",
+    section: "projects",
+    targetId: "projects-list",
+    scope: "project",
+    requiresEnvironment: true,
+    terms: ["project", "profile", "title", "rename", "path", "workspace", "delete", "danger"],
+  },
+
+  // Providers
+  {
+    id: "providers-registered",
+    title: "Registered providers",
+    description: "Inspect agent drivers and refresh discovered model catalogs",
+    section: "providers",
+    targetId: "providers-registered",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["providers", "models", "refresh", "pi", "codex", "antigravity", "agy", "status"],
+  },
+  {
+    id: "path-pi",
+    title: "Pi binary path",
+    description: "Override executable path for the Pi provider",
+    section: "providers",
+    targetId: "path-pi",
+    scope: "environment",
+    serverField: "piBin",
+    requiresEnvironment: true,
+    terms: ["pi", "binary", "path", "cli", "executable", "auto detect"],
+  },
+  {
+    id: "path-codex",
+    title: "Codex binary path",
+    description: "Override executable path for the Codex provider",
+    section: "providers",
+    targetId: "path-codex",
+    scope: "environment",
+    serverField: "codexBin",
+    requiresEnvironment: true,
+    terms: ["codex", "binary", "path", "cli", "executable", "auto detect"],
+  },
+  {
+    id: "path-agy",
+    title: "Antigravity binary path",
+    description: "Override executable path for the Antigravity provider",
+    section: "providers",
+    targetId: "path-agy",
+    scope: "environment",
+    serverField: "agyBin",
+    requiresEnvironment: true,
+    terms: ["antigravity", "agy", "binary", "path", "cli", "executable", "auto detect"],
+  },
+  {
+    id: "path-agy-gemini",
+    title: "Antigravity Gemini dir",
+    description: "Profile directory used by Antigravity",
+    section: "providers",
+    targetId: "path-agy-gemini",
+    scope: "environment",
+    serverField: "agyGeminiDir",
+    requiresEnvironment: true,
+    terms: ["gemini", "dir", "directory", "profile", "antigravity", "agy"],
+  },
+
+  // MCP Servers
+  {
+    id: "mcp-configured",
+    title: "Configured MCP servers",
+    description: "Enable, edit, or delete stdio and HTTP MCP tool servers",
+    section: "mcp",
+    targetId: "mcp-configured",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["mcp", "servers", "tools", "toggle", "edit", "delete", "stdio", "http"],
+  },
+  {
+    id: "mcp-add",
+    title: "Add MCP server",
+    description: "Create a new local stdio or remote HTTP MCP server",
+    section: "mcp",
+    targetId: "mcp-add",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["mcp", "add", "create", "new", "stdio", "http", "command", "args", "env", "url", "headers"],
+  },
+
+  // Environments & Sessions
+  {
+    id: "invite-generate",
+    title: "Generate pairing invite",
+    description: "Create a one-time pairing code for another device or peer",
+    section: "environments",
+    targetId: "invite-generate",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["pairing", "invite", "code", "pair", "machine", "device", "one-time"],
+  },
+  {
+    id: "invite-label",
+    title: "Invite label",
+    description: "Optional label assigned to a newly paired device",
+    section: "environments",
+    targetId: "invite-label",
+    scope: "environment",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["invite", "label", "device", "name", "pairing"],
+  },
+  {
+    id: "invite-ttl",
+    title: "Invite TTL (seconds)",
+    description: "Validity duration for newly generated pairing codes",
+    section: "environments",
+    targetId: "invite-ttl",
+    scope: "environment",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["invite", "ttl", "expires", "expiry", "seconds", "pairing"],
+  },
+  {
+    id: "invite-max-mode",
+    title: "Invite max runtime mode",
+    description: "Permission ceiling granted to a newly paired client",
+    section: "environments",
+    targetId: "invite-max-mode",
+    scope: "environment",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["invite", "max", "permission", "runtime mode", "pairing"],
+  },
+  {
+    id: "authorized-sessions",
+    title: "Authorized sessions",
+    description: "Inspect and revoke active device sessions on this environment",
+    section: "environments",
+    targetId: "authorized-sessions",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["sessions", "authorized", "devices", "revoke", "token", "access"],
+  },
+
+  // Scheduled Tasks
+  {
+    id: "scheduled-tasks",
+    title: "Scheduled tasks",
+    description: "Manage recurring cron and one-shot automated prompts",
+    section: "scheduler",
+    targetId: "scheduled-tasks",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["scheduled", "tasks", "cron", "one-shot", "run now", "pause", "edit", "delete", "automation"],
+  },
+  {
+    id: "scheduled-task-new",
+    title: "New scheduled task",
+    description: "Create a scheduled prompt with cron or ISO timestamp",
+    section: "scheduler",
+    targetId: "scheduled-task-new",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["create", "new", "schedule", "task", "cron", "one-shot", "automation"],
+  },
+  {
+    id: "scheduled-task-runtime-mode",
+    title: "Task runtime mode",
+    description: "Optional permission override that inherits server default when unset",
+    section: "scheduler",
+    targetId: "scheduled-task-runtime-mode",
+    scope: "project-or-environment",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["task", "runtime mode", "override", "inherit", "server default", "permission"],
+  },
+  {
+    id: "scheduled-task-workspace-mode",
+    title: "Task workspace mode",
+    description: "Optional workspace isolation override that inherits server default when unset",
+    section: "scheduler",
+    targetId: "scheduled-task-workspace-mode",
+    scope: "project-or-environment",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["task", "workspace mode", "override", "inherit", "server default", "worktree", "shared"],
+  },
+  {
+    id: "scheduled-task-prompt",
+    title: "Task prompt",
+    description: "Prompt text executed when the scheduled task triggers",
+    section: "scheduler",
+    targetId: "scheduled-task-prompt",
+    scope: "environment",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["task", "prompt", "schedule", "message"],
+  },
+
+  // Keybindings & Diagnostics (read-only anchor references; diagnostics content untouched)
+  {
+    id: "keybindings-reference",
+    title: "Keyboard shortcuts",
+    description: "Reference table of workspace keyboard shortcuts",
+    section: "diagnostics",
+    targetId: "keybindings-reference",
+    scope: "reference",
+    secondary: true,
+    terms: ["keybindings", "shortcuts", "hotkey", "command palette", "settings", "sidebar", "esc"],
+  },
+  {
+    id: "server-diagnostics",
+    title: "Active server diagnostics",
+    description: "Check the connection, verify the session and copy a redacted report",
+    section: "diagnostics",
+    targetId: "server-diagnostics",
+    scope: "reference",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["diagnostics", "status", "connection", "protocol version", "server version", "host", "port", "check session", "retry connection", "credential", "redacted report"],
+  },
+];
+
+export interface SettingsSearchResult {
+  readonly item: SettingsSearchItem;
+  readonly rank: number;
+}
+
+export function normalizeSettingsSearchQuery(input: string): string {
+  return input.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function titleMatchRank(title: string, query: string, tokens: readonly string[]): number {
+  if (title === query) return 5;
+  if (title.startsWith(query)) return 4;
+  if (title.includes(query)) return 3;
+  return tokens.every((token) => title.includes(token)) ? 2 : 0;
+}
+
+export function searchSettingsItems(
+  query: string,
+  items: readonly SettingsSearchItem[] = SETTINGS_SEARCH_ITEMS,
+): SettingsSearchResult[] {
+  const normalized = normalizeSettingsSearchQuery(query);
+  if (normalized === "") return [];
+  const tokens = normalized.split(" ");
+
+  const ranked: Array<{ item: SettingsSearchItem; index: number; rank: number }> = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    const title = normalizeSettingsSearchQuery(item.title);
+    const sectionLabel = normalizeSettingsSearchQuery(SETTINGS_SECTION_LABELS[item.section]);
+    const description = normalizeSettingsSearchQuery(item.description);
+    const field = item.serverField ? normalizeSettingsSearchQuery(item.serverField) : "";
+    const fields = [
+      title,
+      sectionLabel,
+      description,
+      field,
+      ...item.terms.map((term) => normalizeSettingsSearchQuery(term)),
+    ].filter((entry) => entry !== "");
+
+    if (!tokens.every((token) => fields.some((entry) => entry.includes(token)))) {
+      continue;
+    }
+
+    const rank = Math.max(
+      titleMatchRank(title, normalized, tokens),
+      fields.some((entry) => entry.includes(normalized)) ? 1 : 0,
+    );
+    ranked.push({ item, index, rank });
+  }
+
+  ranked.sort(
+    (left, right) =>
+      Number(left.item.secondary ?? false) - Number(right.item.secondary ?? false) ||
+      right.rank - left.rank ||
+      left.index - right.index,
+  );
+
+  return ranked.map(({ item, rank }) => ({ item, rank }));
+}
+
+export function nextSearchResultIndex(
+  current: number,
+  delta: number,
+  count: number,
+): number {
+  if (count <= 0) return 0;
+  return ((current + delta) % count + count) % count;
+}
+
+export function settingsScopeBadgeLabel(scope: SettingsFieldScope): string {
+  switch (scope) {
+    case "device":
+      return "Device";
+    case "environment":
+      return "Environment";
+    case "project":
+      return "Project";
+    case "project-or-environment":
+      return "Override";
+    case "reference":
+      return "Reference";
+  }
+}
+
+export function settingsScopeBadgeTone(
+  scope: SettingsFieldScope,
+): "neutral" | "info" | "accent" {
+  switch (scope) {
+    case "device":
+      return "neutral";
+    case "environment":
+      return "info";
+    case "project":
+    case "project-or-environment":
+      return "accent";
+    case "reference":
+      return "neutral";
+  }
+}
+
+export interface InheritanceLayerEntry {
+  readonly key: "project" | "environment" | "built-in";
+  readonly label: string;
+  readonly value: string;
+  readonly set: boolean;
+  readonly effective: boolean;
+}
+
+export interface ProjectModelOverrideEntry {
+  readonly project: ProjectShell;
+  readonly selection: ModelSelection;
+  readonly modelLabel: string;
+  readonly isArchived: boolean;
+}
+
+export interface ProjectModelInheritanceModel {
+  readonly mode: "project" | "environment";
+  readonly state: "overridden" | "inherited" | "has-overrides" | "default";
+  readonly badgeLabel: string;
+  readonly badgeTone: "neutral" | "accent";
+  readonly effectiveLabel: string;
+  readonly providerDefaultLabel: string;
+  readonly layers: readonly InheritanceLayerEntry[];
+  readonly overridingProjects: readonly ProjectModelOverrideEntry[];
+}
+
+export function resolveProviderDefaultModelLabel(
+  providers: readonly ProviderInstanceDescriptor[],
+): string {
+  const ready = providers.find(
+    (provider) => provider.enabled && provider.status.type === "ready" && provider.models.length > 0,
+  );
+  const candidate =
+    ready ?? providers.find((provider) => provider.enabled && provider.models.length > 0);
+  if (!candidate) return "Automatic (provider default)";
+  const defaultModel =
+    candidate.models.find((model) => model.isDefault) ?? candidate.models[0];
+  if (!defaultModel) return "Automatic (provider default)";
+  const label = defaultModel.label ?? defaultModel.id;
+  return providers.length > 1
+    ? `${label} · ${candidate.displayName}`
+    : label;
+}
+
+function defaultFormatModelLabel(selection: ModelSelection): string {
+  return `${selection.model} · ${selection.instanceId}`;
+}
+
+export function computeProjectModelInheritance(params: {
+  projects: readonly ProjectShell[];
+  scopedProject: ProjectShell | null;
+  providers: readonly ProviderInstanceDescriptor[];
+  environmentName: string;
+  deviceSelection?: ModelSelection | null;
+  providerFallbackLabel?: string;
+  formatModelLabel?: (selection: ModelSelection) => string;
+}): ProjectModelInheritanceModel {
+  const format = params.formatModelLabel ?? defaultFormatModelLabel;
+  const providerDefaultLabel = params.providerFallbackLabel ?? resolveProviderDefaultModelLabel(params.providers);
+
+  if (params.scopedProject !== null) {
+    const selection = params.scopedProject.defaultModelSelection;
+    const overridden = selection !== null;
+    const deviceLabel = !overridden && params.deviceSelection ? format(params.deviceSelection) : null;
+    const effectiveLabel = overridden ? format(selection) : deviceLabel ?? providerDefaultLabel;
+    return {
+      mode: "project",
+      state: overridden ? "overridden" : "inherited",
+      badgeLabel: overridden ? "Overridden" : "Inherited",
+      badgeTone: overridden ? "accent" : "neutral",
+      effectiveLabel,
+      providerDefaultLabel,
+      layers: [
+        {
+          key: "project",
+          label: `Project (${params.scopedProject.title})`,
+          value: overridden ? format(selection) : "Inherits",
+          set: overridden,
+          effective: overridden,
+        },
+        {
+          key: "environment",
+          label: `Environment (${params.environmentName})`,
+          value: "No env-wide override",
+          set: false,
+          effective: false,
+        },
+        {
+          key: "built-in",
+          label: deviceLabel ? "Last used on this device" : "Provider default",
+          value: deviceLabel ?? providerDefaultLabel,
+          set: true,
+          effective: !overridden,
+        },
+      ],
+      overridingProjects: [],
+    };
+  }
+
+  const overridingProjects = params.projects
+    .filter(
+      (project): project is ProjectShell & { defaultModelSelection: ModelSelection } =>
+        project.defaultModelSelection !== null,
+    )
+    .map((project) => ({
+      project,
+      selection: project.defaultModelSelection,
+      modelLabel: format(project.defaultModelSelection),
+      isArchived: project.archivedAt !== null,
+    }))
+    .sort((left, right) => {
+      if (left.isArchived !== right.isArchived) return left.isArchived ? 1 : -1;
+      const byTitle = left.project.title.localeCompare(right.project.title);
+      return byTitle !== 0 ? byTitle : left.project.id.localeCompare(right.project.id);
+    });
+
+  const count = overridingProjects.length;
+  return {
+    mode: "environment",
+    state: count > 0 ? "has-overrides" : "default",
+    badgeLabel:
+      count === 0 ? "Provider default" : `${count} ${count === 1 ? "override" : "overrides"}`,
+    badgeTone: count > 0 ? "accent" : "neutral",
+    effectiveLabel: providerDefaultLabel,
+    providerDefaultLabel,
+    layers: [
+      {
+        key: "environment",
+        label: `Environment (${params.environmentName})`,
+        value: "No env-wide override",
+        set: false,
+        effective: false,
+      },
+      {
+        key: "built-in",
+        label: "Provider default",
+        value: providerDefaultLabel,
+        set: true,
+        effective: true,
+      },
+    ],
+    overridingProjects,
+  };
+}
+
+export function shouldApplyScopedModelResult(
+  open: boolean,
+  currentGen: number,
+  currentEnvId: EnvironmentId | null,
+  captured: {
+    readonly gen: number;
+    readonly envId: EnvironmentId;
+  },
+): boolean {
+  return open && currentGen === captured.gen && currentEnvId === captured.envId;
+}
+
+export function projectResetScopeKey(envId: EnvironmentId, projectId: ProjectId): string {
+  return `${envId}\u0000${projectId}`;
+}
+
+export function shouldClearSearchOnEscape(
+  searchQuery: string,
+  section: SettingsSection,
+  projectEscapeGuard: boolean,
+): boolean {
+  if (section === "projects" && projectEscapeGuard) return false;
+  return searchQuery.trim() !== "";
+}

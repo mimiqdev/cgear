@@ -382,11 +382,84 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
       ? [project.id, original.id] : [original.id, project.id];
     await page.getByTestId("project-move-up-" + bottomId).click();
     const reordered = await firstAbove(bottomId, topId);
+    await request("rpc/dispatch", {
+      type: "projectUpdate", commandId: crypto.randomUUID(), projectId: project.id,
+      defaultModelSelection: { instanceId: "pi", model: "isolated-override", options: [] },
+    });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.reload();
     await page.getByTestId("sidebar-sort-manual-badge").waitFor();
     record("sidebar-order-reload", reordered && await firstAbove(bottomId, topId),
       "mobile manual order survives desktop reload");
+
+    await page.getByTestId("thread-" + created.threadId).click();
+    const beforeCreation = creations.length;
+    await page.getByTestId("sidebar-new-thread").click();
+    for (let n = 0; n < 100 && creations.length === beforeCreation; n++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const seeded = creations.at(-1);
+    await page.getByTestId("thread-" + seeded.threadId).waitFor();
+    const seededDetail = await request("threads/" + seeded.threadId);
+    record("project-default-model", seededDetail.thread.projectId === project.id &&
+      seededDetail.thread.modelSelection.model === "isolated-override",
+      "new thread reflects the selected project's stored model");
+    await page.getByTestId("open-settings").click();
+    const settingsSearch = page.getByTestId("settings-search-input").locator("input, textarea");
+    await settingsSearch.fill("custom instructions");
+    await page.getByTestId("settings-search-result-custom-instructions").waitFor();
+    await settingsSearch.press("Enter");
+    await page.getByTestId("settings-custom-instructions").waitFor();
+    await page.waitForFunction(() => document.activeElement?.closest('[data-testid="settings-custom-instructions"]'));
+    record("settings-search-focus", await page.getByTestId("settings-scope-banner").isVisible(),
+      "Enter jumps to the instructions editor and exposes the scope");
+    await settingsSearch.fill("inherit model");
+    await page.getByTestId("settings-search-result-project-default-model").click();
+    await page.getByTestId("settings-inheritance-toggle-default-model").click();
+    await page.getByTestId("settings-inheritance-panel-default-model").waitFor();
+    const reset = page.getByTestId("settings-override-reset-" + project.id);
+    await reset.click();
+    await reset.waitFor({ state: "detached" });
+    const cleared = (await request("projects")).find(p => p.id === project.id);
+    record("project-reset-model", cleared.defaultModelSelection == null &&
+      (await request("threads/" + seeded.threadId)).thread.modelSelection.model === "isolated-override",
+      "reset removes the project override and preserves existing threads");
+    await settingsSearch.fill("protocol version");
+    await page.getByTestId("settings-search-result-server-diagnostics").click();
+    await page.getByTestId("settings-target-server-diagnostics").waitFor();
+    await page.getByTestId("settings-search-clear").click();
+    record("settings-search-scope", await page.getByTestId("settings-nav-general").isVisible(),
+      "model sources expand and clearing diagnostics search restores navigation");
+    const panel = page.getByTestId("diagnostics-panel");
+    await panel.getByTestId("diagnostics-refresh").click();
+    await panel.getByTestId("diagnostics-action-notice").filter({ hasText: "provider status refreshed" }).waitFor();
+    await panel.getByTestId("diagnostics-check-session").click();
+    await panel.getByTestId("diagnostics-session-scopes").waitFor();
+    record("diagnostics-session", (await panel.getByTestId("diagnostics-session-status").innerText()).includes("Active") &&
+      (await panel.getByTestId("diagnostics-row-environment-id").innerText()).includes(sessions[0].environment.environmentId),
+      "provider refresh and session verification target the paired host");
+
+    // Keep the report in this isolated page and leave the system clipboard untouched.
+    await page.evaluate(() => {
+      // Direct the NSH Web clipboard bridge to its async write path.
+      document.execCommand = () => false;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true, value: { writeText: async text => { window.copiedDiagnostics = text; } },
+      });
+    });
+    await panel.getByTestId("diagnostics-copy").click();
+    await page.waitForFunction(() => Boolean(window.copiedDiagnostics));
+    const report = await page.evaluate(() => window.copiedDiagnostics);
+    record("diagnostics-copy", report.includes("Session check") && report.includes(sessions[0].sessionId) &&
+      sessions.every(s => !report.includes(s.accessToken) && !report.includes(encodeURIComponent(s.accessToken))),
+      "report includes the current session and omits both temporary access tokens");
+    await panel.getByTestId("diagnostics-clear-credential").click();
+    await panel.getByTestId("diagnostics-clear-credential-cancel").click();
+    await panel.getByTestId("diagnostics-clear-credential").waitFor();
+    await page.reload();
+    await page.getByTestId("thread-" + created.threadId).waitFor();
+    record("diagnostics-cancel", await page.getByTestId("open-settings").isVisible(),
+      "cancelling credential removal preserves the paired workspace after reload");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

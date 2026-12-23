@@ -1,4 +1,4 @@
-import type { JSX } from "nsh";
+import type { InputRef, JSX, ViewRef } from "nsh";
 import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
 
@@ -18,16 +18,20 @@ import type {
   ServerSettings,
   WorkspaceMode,
 } from "../contracts";
-import type { ClientRegistry, ThemePreference } from "../runtime";
+import { CommandRejectedError, type ClientRegistry, type ThemePreference } from "../runtime";
+import { shouldReusePendingAttempt } from "./AddProjectDialog";
 import {
   RUNTIME_MODES,
   connectionMeta,
   describeError,
   formatHostPort,
+  modelLabelForSelection,
+  resolvePiModelSelection,
   runtimeModeDescription,
   runtimeModeLabel,
   type StatusMeta,
 } from "./logic";
+import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { UiIcon, UiIconButton } from "./icons";
 import type { IconName } from "./icons";
@@ -36,8 +40,22 @@ import {
   UiBadge,
   UiButton,
   UiErrorBanner,
-  UiStat,
 } from "./primitives";
+import {
+  SETTINGS_SECTION_LABELS,
+  computeProjectModelInheritance,
+  nextSearchResultIndex,
+  projectResetScopeKey,
+  searchSettingsItems,
+  settingsScopeBadgeLabel,
+  settingsScopeBadgeTone,
+  shouldApplyScopedModelResult,
+  shouldClearSearchOnEscape,
+  type SettingsFieldScope,
+  type SettingsSearchItem,
+  type SettingsSection,
+  type SettingsTargetId,
+} from "./settingsSearch";
 
 export interface SettingsDialogProps {
   registry: ClientRegistry;
@@ -48,15 +66,6 @@ export interface SettingsDialogProps {
   initialProjectId?: ProjectId | null;
   onOpenAddProject?: () => void;
 }
-
-type SettingsSection =
-  | "general"
-  | "projects"
-  | "providers"
-  | "mcp"
-  | "environments"
-  | "scheduler"
-  | "diagnostics";
 
 const VALID_SECTIONS: readonly SettingsSection[] = [
   "general",
@@ -83,7 +92,6 @@ interface SectionNavItem {
   readonly label: string;
   readonly description: string;
   readonly icon: IconName;
-  readonly keywords: string;
 }
 
 interface SectionNavGroup {
@@ -96,53 +104,45 @@ interface SectionNavGroup {
 const SECTION_NAV: readonly SectionNavItem[] = [
   {
     id: "general",
-    label: "General",
+    label: SETTINGS_SECTION_LABELS.general,
     description: "Theme & server defaults",
     icon: "slidersHorizontal",
-    keywords:
-      "theme appearance dark light system auto runtime mode workspace shared worktree auto title instructions server defaults auto compact idle",
   },
   {
     id: "projects",
-    label: "Projects",
+    label: SETTINGS_SECTION_LABELS.projects,
     description: "Title, path & defaults",
     icon: "folder",
-    keywords: "projects workspace path title default model delete remove danger",
   },
   {
     id: "providers",
-    label: "Providers",
+    label: SETTINGS_SECTION_LABELS.providers,
     description: "Models & binary paths",
     icon: "sparkles",
-    keywords: "providers models pi codex antigravity agy binary path refresh gemini dir",
   },
   {
     id: "mcp",
-    label: "MCP Servers",
+    label: SETTINGS_SECTION_LABELS.mcp,
     description: "stdio & HTTP tools",
     icon: "server",
-    keywords: "mcp servers tools stdio http command args env headers url add delete edit",
   },
   {
     id: "environments",
-    label: "Environments & Sessions",
+    label: SETTINGS_SECTION_LABELS.environments,
     description: "Invites & sessions",
     icon: "shield",
-    keywords: "environments sessions invites pairing code ttl revoke device pair machine",
   },
   {
     id: "scheduler",
-    label: "Scheduled Tasks",
+    label: SETTINGS_SECTION_LABELS.scheduler,
     description: "Cron & one-shot jobs",
     icon: "clock",
-    keywords: "scheduled tasks cron one-shot prompt run now schedule automation edit",
   },
   {
     id: "diagnostics",
-    label: "Keybindings & Diagnostics",
+    label: SETTINGS_SECTION_LABELS.diagnostics,
     description: "Shortcuts & status",
     icon: "command",
-    keywords: "diagnostics shortcuts keybindings status protocol version connection server",
   },
 ];
 
@@ -181,16 +181,6 @@ function navItemFor(id: SettingsSection): SectionNavItem {
 }
 
 const ALL_PROJECTS_SCOPE_VALUE = "__all_projects__";
-
-function matchesSectionQuery(item: SectionNavItem, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (q === "") return true;
-  const haystack = `${item.label} ${item.description} ${item.keywords}`.toLowerCase();
-  return q
-    .split(/\s+/)
-    .filter((part) => part !== "")
-    .every((part) => haystack.includes(part));
-}
 
 const THEME_ITEMS = [
   { value: "system", title: "Auto" },
@@ -447,6 +437,7 @@ interface SettingsFieldProps {
   mono?: boolean;
   testID?: string;
   onSubmit?: () => void;
+  onInputRef?: (el: InputRef | null) => void;
 }
 
 function SettingsField(props: SettingsFieldProps) {
@@ -458,6 +449,7 @@ function SettingsField(props: SettingsFieldProps) {
         )}
       </If>
       <Input
+        ref={(el) => props.onInputRef?.(el)}
         testID={props.testID}
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
@@ -507,10 +499,12 @@ function SettingsShortInput(props: {
   testID: string;
   width?: number;
   mono?: boolean;
+  onInputRef?: (el: InputRef | null) => void;
 }) {
   return (
     <View style={{ width: props.width ?? 236 }}>
       <Input
+        ref={(el) => props.onInputRef?.(el)}
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
         placeholder={props.placeholder}
@@ -565,17 +559,36 @@ interface SettingsRowProps {
   control?: JSX.Element;
   children?: JSX.Element;
   testID?: string;
+  targetId?: SettingsTargetId;
+  scope?: SettingsFieldScope;
+  showScopeBadge?: boolean;
+  highlighted?: boolean;
+  onTargetRef?: (id: SettingsTargetId, el: ViewRef | null) => void;
 }
 
 function SettingsRow(props: SettingsRowProps) {
   return (
     <View
-      testID={props.testID}
-      class="gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0"
+      ref={(el) => {
+        if (props.targetId) props.onTargetRef?.(props.targetId, el);
+      }}
+      testID={props.testID ?? (props.targetId ? `settings-row-${props.targetId}` : undefined)}
+      class="gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0 transition-colors"
+      classList={{
+        "bg-accent/55 ring-2 ring-inset ring-ring": props.highlighted === true,
+      }}
     >
       <View class="flex-row items-center justify-between gap-4">
         <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-sm font-medium text-foreground">{props.title}</Text>
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <Text class="text-sm font-medium text-foreground">{props.title}</Text>
+            <If when={props.showScopeBadge === true && props.scope !== undefined}>
+              <UiBadge
+                label={settingsScopeBadgeLabel(props.scope!)}
+                tone={settingsScopeBadgeTone(props.scope!)}
+              />
+            </If>
+          </View>
           <If when={props.description}>
             {(description) => (
               <Text class="text-xs text-muted-foreground">{description()}</Text>
@@ -587,6 +600,67 @@ function SettingsRow(props: SettingsRowProps) {
         </If>
       </View>
       {props.children}
+    </View>
+  );
+}
+
+function TargetAnchor(props: {
+  id: SettingsTargetId;
+  highlighted: boolean;
+  onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
+  children?: JSX.Element;
+}) {
+  return (
+    <View
+      ref={(el) => props.onTargetRef(props.id, el)}
+      testID={`settings-target-${props.id}`}
+      class="rounded-xl transition-colors"
+      classList={{
+        "ring-2 ring-ring": props.highlighted,
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+function SettingsScopeBanner(props: {
+  environmentName: string;
+  scopedProject: ProjectShell | null;
+  section: SettingsSection;
+  onOpenProjectProfile: () => void;
+  onClearProjectScope: () => void;
+}) {
+  return (
+    <View
+      testID="settings-scope-banner"
+      class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/45 px-3 py-2"
+    >
+      <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
+        {props.scopedProject !== null
+          ? `Viewing “${props.scopedProject.title}” on ${props.environmentName}. Server settings apply to all projects. You can choose a default model for this project.`
+          : props.section === "general"
+            ? `Applying server defaults for All projects on ${props.environmentName}. Theme is saved locally on this device.`
+            : `Applying settings for All projects on ${props.environmentName}.`}
+      </Text>
+      <If when={props.scopedProject !== null}>
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <UiButton
+            size="xs"
+            variant="secondary"
+            label="Project profile"
+            onPress={props.onOpenProjectProfile}
+            testID="settings-scope-open-project"
+          />
+          <UiButton
+            size="xs"
+            variant="ghost"
+            label="All projects"
+            onPress={props.onClearProjectScope}
+            testID="settings-scope-clear-project"
+          />
+        </View>
+      </If>
     </View>
   );
 }
@@ -644,25 +718,43 @@ function NoServerNotice(props: { onOpenPairing?: () => void }) {
   );
 }
 
-function DiagnosticRow(props: { label: string; value: string; mono?: boolean }) {
-  return (
-    <View class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2 last:border-b-0">
-      <Text class="text-xs text-muted-foreground">{props.label}</Text>
-      <Text
-        class="text-xs font-medium text-foreground select-text truncate"
-        classList={{ "font-mono": props.mono === true }}
-      >
-        {props.value}
-      </Text>
-    </View>
-  );
-}
-
 export function SettingsDialog(props: SettingsDialogProps) {
   const section = signal<SettingsSection>("general");
   const searchQuery = signal("");
+  const activeResultIndex = signal(0);
+  const highlightedTargetId = signal<SettingsTargetId | null>(null);
   const savedPill = signal(false);
   let savedPillTimer: ReturnType<typeof setTimeout> | null = null;
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingJumpTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchInputRef: InputRef | undefined;
+  const targetRefs = new Map<SettingsTargetId, ViewRef>();
+  const controlRefs = new Map<SettingsTargetId, { focus: () => void }>();
+  const resultRefs = new Map<SettingsTargetId, ViewRef>();
+
+  const registerTargetRef = (id: SettingsTargetId, el: ViewRef | null) => {
+    if (el) targetRefs.set(id, el);
+    else targetRefs.delete(id);
+  };
+
+  const registerControlRef = (
+    id: SettingsTargetId,
+    el: { focus: () => void } | null,
+  ) => {
+    if (el) controlRefs.set(id, el);
+    else controlRefs.delete(id);
+  };
+
+  const clearJumpTimers = () => {
+    if (highlightTimer !== null) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+    if (pendingJumpTimer !== null) {
+      clearTimeout(pendingJumpTimer);
+      pendingJumpTimer = null;
+    }
+  };
 
   effect(() => {
     cleanup(() => {
@@ -670,18 +762,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
         clearTimeout(savedPillTimer);
         savedPillTimer = null;
       }
+      clearJumpTimers();
+      targetRefs.clear();
+      controlRefs.clear();
+      resultRefs.clear();
     });
   });
 
-  const filteredNavGroups = computed(() => {
-    const q = searchQuery();
-    return NAV_GROUPS.map((group) => ({
+  const isSearching = computed(() => searchQuery().trim() !== "");
+  const searchResults = computed(() => searchSettingsItems(searchQuery()));
+
+  const navGroups = computed(() =>
+    NAV_GROUPS.map((group) => ({
       ...group,
-      entries: group.items
-        .map((id) => navItemFor(id))
-        .filter((item) => matchesSectionQuery(item, q)),
-    })).filter((group) => group.entries.length > 0);
-  });
+      entries: group.items.map((id) => navItemFor(id)),
+    })),
+  );
 
   const activeSectionItem = computed(() => navItemFor(section()));
 
@@ -692,20 +788,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (id === null) return null;
     return environments().find((entry) => entry.environmentId === id) ?? null;
   });
-  const activeConnection = computed(() => {
-    const id = activeEnvironmentId();
-    if (id === null) return null;
-    return props.registry.getConnection(id);
-  });
   const activeStore = computed(() => props.registry.activeStore());
   const currentTheme = computed(() => props.registry.theme());
   const providers = computed(() => activeStore()?.providers() ?? []);
   const projects = computed(() => activeStore()?.projects() ?? []);
-  const threads = computed(() => activeStore()?.threads() ?? []);
-  const descriptor = computed(() => activeStore()?.descriptor() ?? null);
   const connectionState = computed(() => activeStore()?.connectionState() ?? "disconnected");
   const connectionStatus = computed(() => connectionMeta(connectionState()));
-  const connectionError = computed(() => activeStore()?.lastError() ?? null);
 
   // ServerSettings state (shared baseline so General & Providers saves never clobber each other).
   const settingsBase = signal<ServerSettings>(DEFAULT_SETTINGS);
@@ -739,6 +827,19 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const dialogOpenGeneration = signal(0);
   const projectEscapeGuard = signal(false);
   let projectEscapeRevert: (() => boolean) | null = null;
+
+  // Project default model inheritance & reset state (General section).
+  const inheritanceExpanded = signal(false);
+  const resettingModelKeys = signal<Record<string, boolean>>({});
+  const modelInheritanceError = signal<string | null>(null);
+  const modelInheritanceSuccess = signal<string | null>(null);
+  const pendingModelReset = signal<{
+    envId: EnvironmentId;
+    projectId: ProjectId;
+    projectTitle: string;
+    commandId: string;
+    error: unknown;
+  } | null>(null);
 
   // Providers state.
   const providersRefreshingAll = signal(false);
@@ -929,6 +1030,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
       wasDialogOpen = false;
       lastLoadKey = "";
       searchQuery.set("");
+      activeResultIndex.set(0);
+      highlightedTargetId.set(null);
+      clearJumpTimers();
+      inheritanceExpanded.set(false);
+      modelInheritanceError.set(null);
+      modelInheritanceSuccess.set(null);
+      pendingModelReset.set(null);
       editingMcpId.set(null);
       editingTaskId.set(null);
       savedPill.set(false);
@@ -954,6 +1062,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
     generatedInvite.set(null);
     editingMcpId.set(null);
     editingTaskId.set(null);
+    inheritanceExpanded.set(false);
+    modelInheritanceError.set(null);
+    modelInheritanceSuccess.set(null);
+    pendingModelReset.set(null);
     if (envId === null) {
       loadGeneration += 1;
       resetFeedback();
@@ -1001,6 +1113,135 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   const selectProjectScope = (projectId: ProjectId | null) => {
     scopedProjectId.set(projectId);
+    modelInheritanceError.set(null);
+    modelInheritanceSuccess.set(null);
+  };
+
+  const clearSearch = (refocus: boolean) => {
+    searchQuery.set("");
+    activeResultIndex.set(0);
+    if (refocus) {
+      setTimeout(() => {
+        try {
+          searchInputRef?.focus();
+        } catch {
+          // Ignore focus failures on headless hosts.
+        }
+      }, 0);
+    }
+  };
+
+  const jumpToSearchResult = (item: SettingsSearchItem) => {
+    clearJumpTimers();
+    if (section() !== item.section) {
+      section.set(item.section);
+    }
+    highlightedTargetId.set(item.targetId);
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      if (highlightedTargetId() === item.targetId) {
+        highlightedTargetId.set(null);
+      }
+    }, 3500);
+    pendingJumpTimer = setTimeout(() => {
+      pendingJumpTimer = null;
+      const anchor = targetRefs.get(item.targetId);
+      try {
+        anchor?.reveal({ vertical: "center", animated: true });
+      } catch {
+        // Ignore reveal errors if node unmounted.
+      }
+      const focusTarget = controlRefs.get(item.targetId) ?? anchor;
+      try {
+        focusTarget?.focus();
+      } catch {
+        // Ignore focus errors on non-interactive hosts.
+      }
+    }, 0);
+  };
+
+  const modelInheritance = computed(() =>
+    computeProjectModelInheritance({
+      projects: projects(),
+      scopedProject: scopedProject(),
+      providers: providers(),
+      environmentName: activeEnvironment()?.displayName ?? "active server",
+      deviceSelection: activeEnvironmentId() && scopedProject()?.defaultModelSelection === null
+        ? props.registry.getPreferredModelForProject(activeEnvironmentId()!, scopedProject()!.id)
+        : null,
+      providerFallbackLabel: providers().length
+        ? modelLabelForSelection(activeStore(), resolvePiModelSelection(activeStore()))
+        : undefined,
+      formatModelLabel: (selection) => modelLabelForSelection(activeStore(), selection),
+    }),
+  );
+
+  const openProjectInProjects = (projectId: ProjectId) => {
+    selectProjectScope(projectId);
+    section.set("projects");
+  };
+
+  const resetProjectDefaultModel = async (
+    project: Pick<ProjectShell, "id" | "title">,
+  ) => {
+    const envId = activeEnvironmentId();
+    if (envId === null) return;
+    const key = projectResetScopeKey(envId, project.id);
+    if (resettingModelKeys()[key]) return;
+
+    const prev = pendingModelReset();
+    const canReuse =
+      prev !== null &&
+      prev.envId === envId &&
+      prev.projectId === project.id &&
+      shouldReusePendingAttempt(prev.error);
+    const commandId = canReuse ? prev.commandId : crypto.randomUUID();
+    const captured = { gen: loadGeneration, envId };
+
+    resettingModelKeys.update((map) => ({ ...map, [key]: true }));
+    modelInheritanceError.set(null);
+    modelInheritanceSuccess.set(null);
+
+    try {
+      const receipt = await props.registry.dispatchCommand(envId, {
+        type: "projectUpdate",
+        commandId,
+        projectId: project.id,
+        clearDefaultModel: true,
+      });
+      if (receipt.status !== "accepted") {
+        throw new CommandRejectedError(null, receipt);
+      }
+      if (!shouldApplyScopedModelResult(props.open, loadGeneration, activeEnvironmentId(), captured)) {
+        return;
+      }
+      pendingModelReset.set(null);
+      modelInheritanceSuccess.set(
+        `Removed the default model override for “${project.title}”.`,
+      );
+      flashSavedPill();
+    } catch (error) {
+      if (!shouldApplyScopedModelResult(props.open, loadGeneration, activeEnvironmentId(), captured)) {
+        return;
+      }
+      pendingModelReset.set({
+        envId,
+        projectId: project.id,
+        projectTitle: project.title,
+        commandId,
+        error,
+      });
+      modelInheritanceError.set(
+        `Could not reset default model for “${project.title}”: ${describeError(error)}`,
+      );
+    } finally {
+      resettingModelKeys.update((map) => {
+        if (!(key in map)) return map;
+        const next = { ...map };
+        delete next[key];
+        return next;
+      });
+    }
   };
 
   // Ensure default project selection tracks available projects once loaded.
@@ -1632,9 +1873,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
       role="dialog"
       accessibilityLabel="Settings"
       testID="settings-dialog"
-      closeOnEscape={!(section() === "projects" && projectEscapeGuard())}
+      closeOnEscape={false}
       onCancel={() => {
         if (section() === "projects" && projectEscapeGuard() && projectEscapeRevert?.()) {
+          return;
+        }
+        if (shouldClearSearchOnEscape(searchQuery(), section(), projectEscapeGuard())) {
+          clearSearch(true);
           return;
         }
         props.onOpenChange(false);
@@ -1654,17 +1899,42 @@ export function SettingsDialog(props: SettingsDialogProps) {
             <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-md border border-sidebar-border/80 bg-background/70 px-2">
               <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
               <Input
+                ref={(el) => {
+                  searchInputRef = el ?? undefined;
+                }}
                 value={searchQuery()}
                 onChange={({ value }) => {
                   searchQuery.set(value);
-                  const matches = SECTION_NAV.filter((item) =>
-                    matchesSectionQuery(item, value),
-                  );
-                  if (
-                    matches.length > 0 &&
-                    !matches.some((item) => item.id === section())
-                  ) {
-                    section.set(matches[0]!.id);
+                  activeResultIndex.set(0);
+                }}
+                onSubmit={() => {
+                  const results = searchResults();
+                  const hit = results[activeResultIndex()] ?? results[0];
+                  if (hit) jumpToSearchResult(hit.item);
+                }}
+                onKeyDown={(event) => {
+                  if (event.isComposing) return;
+                  const results = searchResults();
+                  if (results.length === 0) return;
+                  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                    const delta = event.key === "ArrowDown" ? 1 : -1;
+                    const nextIdx = nextSearchResultIndex(
+                      activeResultIndex(),
+                      delta,
+                      results.length,
+                    );
+                    activeResultIndex.set(nextIdx);
+                    const nextItem = results[nextIdx]?.item;
+                    if (nextItem) {
+                      try {
+                        resultRefs.get(nextItem.id)?.reveal({
+                          vertical: "nearest",
+                          animated: false,
+                        });
+                      } catch {
+                        // Ignore reveal failures on headless hosts.
+                      }
+                    }
                   }
                 }}
                 placeholder="Search settings…"
@@ -1680,7 +1950,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   icon="x"
                   size="xs"
                   accessibilityLabel="Clear settings search"
-                  onPress={() => searchQuery.set("")}
+                  onPress={() => clearSearch(true)}
                   testID="settings-search-clear"
                 />
               </If>
@@ -1779,73 +2049,139 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </View>
 
           <Scroll class="flex-1 min-h-0" contentClass="gap-4 px-2.5 pb-3 pt-1">
-            <Tabs
-              orientation="vertical"
-              class="gap-4"
-              accessibilityLabel="Settings sections"
-            >
-              <Each of={filteredNavGroups()} key={(group) => group.id}>
-                {(group) => (
-                  <View class="gap-1">
-                    <If when={!group().headingHidden}>
-                      <Text class="px-2 pb-0.5 text-[11px] font-medium text-muted-foreground/80">
-                        {group().heading}
-                      </Text>
-                    </If>
-                    <View class="gap-0.5">
-                      <Each of={group().entries} key={(item) => item.id}>
-                        {(item) => (
-                          <Tab
-                            selected={section() === item().id}
-                            onPress={() => section.set(item().id)}
-                            testID={
-                              item().id === "projects"
-                                ? "settings-tab-projects"
-                                : `settings-nav-${item().id}`
-                            }
-                            class="w-full rounded-md px-2 py-1.5 text-left transition hover:bg-accent/60"
-                            classList={{
-                              "bg-accent text-foreground": section() === item().id,
-                            }}
-                          >
-                            <View class="flex-row items-center gap-2">
-                              <UiIcon
-                                name={item().icon}
-                                class={`size-4 shrink-0 ${
-                                  section() === item().id
-                                    ? "tint-foreground"
-                                    : "tint-muted-foreground"
-                                }`}
-                              />
-                              <Text
-                                class="flex-1 min-w-0 truncate text-xs font-medium"
+            <If
+              when={isSearching()}
+              else={
+                <Tabs
+                  orientation="vertical"
+                  class="gap-4"
+                  accessibilityLabel="Settings sections"
+                >
+                  <Each of={navGroups()} key={(group) => group.id}>
+                    {(group) => (
+                      <View class="gap-1">
+                        <If when={!group().headingHidden}>
+                          <Text class="px-2 pb-0.5 text-[11px] font-medium text-muted-foreground/80">
+                            {group().heading}
+                          </Text>
+                        </If>
+                        <View class="gap-0.5">
+                          <Each of={group().entries} key={(item) => item.id}>
+                            {(item) => (
+                              <Tab
+                                selected={section() === item().id}
+                                onPress={() => section.set(item().id)}
+                                testID={
+                                  item().id === "projects"
+                                    ? "settings-tab-projects"
+                                    : `settings-nav-${item().id}`
+                                }
+                                class="w-full rounded-md px-2 py-1.5 text-left transition hover:bg-accent/60"
                                 classList={{
-                                  "text-foreground": section() === item().id,
-                                  "text-muted-foreground": section() !== item().id,
+                                  "bg-accent text-foreground": section() === item().id,
                                 }}
                               >
-                                {item().label}
-                              </Text>
-                              <If when={navBadgeFor(item().id)}>
-                                {(count) => (
-                                  <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-mono leading-none text-muted-foreground">
-                                    {count()}
+                                <View class="flex-row items-center gap-2">
+                                  <UiIcon
+                                    name={item().icon}
+                                    class={`size-4 shrink-0 ${
+                                      section() === item().id
+                                        ? "tint-foreground"
+                                        : "tint-muted-foreground"
+                                    }`}
+                                  />
+                                  <Text
+                                    class="flex-1 min-w-0 truncate text-xs font-medium"
+                                    classList={{
+                                      "text-foreground": section() === item().id,
+                                      "text-muted-foreground": section() !== item().id,
+                                    }}
+                                  >
+                                    {item().label}
                                   </Text>
-                                )}
-                              </If>
+                                  <If when={navBadgeFor(item().id)}>
+                                    {(count) => (
+                                      <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-mono leading-none text-muted-foreground">
+                                        {count()}
+                                      </Text>
+                                    )}
+                                  </If>
+                                </View>
+                              </Tab>
+                            )}
+                          </Each>
+                        </View>
+                      </View>
+                    )}
+                  </Each>
+                </Tabs>
+              }
+            >
+              <If
+                when={searchResults().length > 0}
+                else={
+                  <Text
+                    testID="settings-search-empty"
+                    class="px-2 py-6 text-center text-xs text-muted-foreground"
+                  >
+                    No settings found
+                  </Text>
+                }
+              >
+                <View
+                  testID="settings-search-results"
+                  accessibilityLabel="Settings search results"
+                  class="gap-0.5"
+                >
+                  <Each of={searchResults()} key={(entry) => entry.item.id}>
+                    {(entry, index) => (
+                      <View
+                        ref={(el) => {
+                          if (el) resultRefs.set(entry().item.id, el);
+                          else resultRefs.delete(entry().item.id);
+                        }}
+                      >
+                        <Button
+                          onPress={() => {
+                            activeResultIndex.set(index());
+                            jumpToSearchResult(entry().item);
+                          }}
+                          testID={`settings-search-result-${entry().item.id}`}
+                          class="w-full rounded-md px-2 py-1.5 text-left transition hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          classList={{
+                            "bg-accent text-foreground": activeResultIndex() === index(),
+                          }}
+                        >
+                          <View class="flex-row items-start gap-2">
+                            <UiIcon
+                              name={navItemFor(entry().item.section).icon}
+                              class={`mt-0.5 size-3.5 shrink-0 ${
+                                activeResultIndex() === index()
+                                  ? "tint-foreground"
+                                  : "tint-muted-foreground"
+                              }`}
+                            />
+                            <View class="flex-1 min-w-0 gap-0.5">
+                              <Text
+                                class="truncate text-xs font-medium"
+                                classList={{
+                                  "text-foreground": activeResultIndex() === index(),
+                                  "text-muted-foreground": activeResultIndex() !== index(),
+                                }}
+                              >
+                                {entry().item.title}
+                              </Text>
+                              <Text class="truncate text-[10px] text-muted-foreground">
+                                {`${SETTINGS_SECTION_LABELS[entry().item.section]} · ${settingsScopeBadgeLabel(entry().item.scope)}`}
+                              </Text>
                             </View>
-                          </Tab>
-                        )}
-                      </Each>
-                    </View>
-                  </View>
-                )}
-              </Each>
-            </Tabs>
-            <If when={filteredNavGroups().length === 0}>
-              <Text class="px-2 py-6 text-center text-xs text-muted-foreground">
-                No settings found
-              </Text>
+                          </View>
+                        </Button>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
             </If>
           </Scroll>
 
@@ -1912,6 +2248,25 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </View>
 
           <Scroll class="flex-1 min-w-0 min-h-0" contentClass="gap-5 p-6">
+            <If
+              when={
+                activeEnvironmentId() !== null &&
+                section() !== "projects" &&
+                section() !== "diagnostics"
+              }
+            >
+              <SettingsScopeBanner
+                environmentName={activeEnvironment()?.displayName ?? "active server"}
+                scopedProject={scopedProject()}
+                section={section()}
+                onOpenProjectProfile={() => {
+                  const project = scopedProject();
+                  if (project !== null) openProjectInProjects(project.id);
+                }}
+                onClearProjectScope={() => selectProjectScope(null)}
+              />
+            </If>
+
             {/* 1. General & Appearance */}
             <If when={section() === "general"}>
               <View class="gap-5">
@@ -1922,6 +2277,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
                 <SettingsGroup label="Appearance">
                   <SettingsRow
+                    targetId="theme"
+                    scope="device"
+                    showScopeBadge
+                    highlighted={highlightedTargetId() === "theme"}
+                    onTargetRef={registerTargetRef}
                     title="Theme"
                     description="Follow your system setting or lock the interface to dark or light mode."
                     control={
@@ -1970,10 +2330,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       description={
                         settingsLoading()
                           ? "Loading defaults from the active server…"
-                          : "Applied to newly created threads on this server."
+                          : "Environment-wide defaults applied to newly created threads on this server."
                       }
                     >
                       <SettingsRow
+                        targetId="default-runtime-mode"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "default-runtime-mode"}
+                        onTargetRef={registerTargetRef}
                         title="Default runtime mode"
                         description={runtimeModeDescription(defaultRuntimeMode())}
                         control={
@@ -2001,6 +2366,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="default-workspace-mode"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "default-workspace-mode"}
+                        onTargetRef={registerTargetRef}
                         title="Default workspace mode"
                         description="Choose whether threads share the checkout or create an isolated git worktree."
                         control={
@@ -2031,6 +2401,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="auto-title"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "auto-title"}
+                        onTargetRef={registerTargetRef}
                         title="Automatic thread titles"
                         description="Automatically generate concise titles for new threads."
                         control={
@@ -2046,6 +2421,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="auto-compact-threshold"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "auto-compact-threshold"}
+                        onTargetRef={registerTargetRef}
                         title="Auto-compact threshold"
                         description="Automatically compact idle threads once cumulative token usage crosses this threshold."
                         control={
@@ -2080,6 +2460,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="auto-compact-idle"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "auto-compact-idle"}
+                        onTargetRef={registerTargetRef}
                         title="Auto-compact idle window"
                         description="Wait this long after the latest completed turn before auto-compacting an idle thread."
                         control={
@@ -2115,13 +2500,265 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       />
                     </SettingsGroup>
 
+                    <SettingsGroup
+                      label="Project Model Overrides"
+                      description="New threads use the project model first, then the last model used for this project on this device, then the provider default."
+                    >
+                      <SettingsRow
+                        targetId="project-default-model"
+                        scope="project"
+                        showScopeBadge
+                        highlighted={highlightedTargetId() === "project-default-model"}
+                        onTargetRef={registerTargetRef}
+                        testID="settings-project-model-inheritance"
+                        title={
+                          scopedProject() !== null
+                            ? `Default model (${scopedProject()!.title})`
+                            : "Default model"
+                        }
+                        description={
+                          scopedProject() !== null
+                            ? `Effective: ${modelInheritance().effectiveLabel}`
+                            : modelInheritance().overridingProjects.length > 0
+                              ? `Provider default: ${modelInheritance().providerDefaultLabel} · ${modelInheritance().overridingProjects.length} ${modelInheritance().overridingProjects.length === 1 ? "project override" : "project overrides"}`
+                              : `Provider default: ${modelInheritance().providerDefaultLabel}`
+                        }
+                        control={
+                          <View class="flex-row items-center gap-1.5">
+                            <UiBadge
+                              label={modelInheritance().badgeLabel}
+                              tone={modelInheritance().badgeTone}
+                              testID="settings-project-model-badge"
+                            />
+                            <Button
+                              ref={(el) => registerControlRef("project-default-model", el)}
+                              onPress={() => inheritanceExpanded.update((open) => !open)}
+                              accessibilityLabel="Show default model inheritance details"
+                              testID="settings-inheritance-toggle-default-model"
+                              class="h-6 flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                            >
+                              <Text class="text-xs">
+                                {inheritanceExpanded() ? "Hide sources" : "Sources"}
+                              </Text>
+                            </Button>
+                            <If
+                              when={
+                                scopedProject() !== null &&
+                                scopedProject()!.defaultModelSelection !== null
+                              }
+                            >
+                              <UiButton
+                                size="xs"
+                                variant="ghost"
+                                label={
+                                  resettingModelKeys()[
+                                    projectResetScopeKey(
+                                      activeEnvironmentId()!,
+                                      scopedProject()!.id,
+                                    )
+                                  ]
+                                    ? "Resetting…"
+                                    : "Reset to inherit"
+                                }
+                                busy={
+                                  resettingModelKeys()[
+                                    projectResetScopeKey(
+                                      activeEnvironmentId()!,
+                                      scopedProject()!.id,
+                                    )
+                                  ] === true
+                                }
+                                disabled={
+                                  resettingModelKeys()[
+                                    projectResetScopeKey(
+                                      activeEnvironmentId()!,
+                                      scopedProject()!.id,
+                                    )
+                                  ] === true
+                                }
+                                onPress={() => {
+                                  const project = scopedProject();
+                                  if (project !== null) void resetProjectDefaultModel(project);
+                                }}
+                                testID="settings-project-model-reset"
+                              />
+                            </If>
+                            <If when={scopedProject() !== null}>
+                              <UiButton
+                                size="xs"
+                                variant="secondary"
+                                label="Open in Projects"
+                                onPress={() => {
+                                  const project = scopedProject();
+                                  if (project !== null) openProjectInProjects(project.id);
+                                }}
+                                testID="settings-project-model-open-projects"
+                              />
+                            </If>
+                          </View>
+                        }
+                      >
+                        <If when={modelInheritanceError() !== null || modelInheritanceSuccess() !== null}>
+                          <View class="gap-2">
+                            <UiErrorBanner
+                              message={modelInheritanceError()}
+                              actionLabel={
+                                pendingModelReset() !== null &&
+                                pendingModelReset()!.envId === activeEnvironmentId()
+                                  ? "Retry"
+                                  : undefined
+                              }
+                              onAction={() => {
+                                const prev = pendingModelReset();
+                                if (prev !== null) {
+                                  void resetProjectDefaultModel({
+                                    id: prev.projectId,
+                                    title: prev.projectTitle,
+                                  });
+                                }
+                              }}
+                            />
+                            <UiErrorBanner message={modelInheritanceSuccess()} tone="success" />
+                          </View>
+                        </If>
+
+                        <If when={inheritanceExpanded()}>
+                          <View
+                            testID="settings-inheritance-panel-default-model"
+                            class="gap-2.5 rounded-lg border border-border/70 bg-muted/30 p-3"
+                          >
+                            <View class="gap-1">
+                              <Each of={modelInheritance().layers} key={(layer) => layer.key}>
+                                {(layer) => (
+                                  <View
+                                    class="flex-row items-center justify-between gap-3 rounded-md px-2 py-1"
+                                    classList={{
+                                      "bg-accent/70": layer().effective,
+                                    }}
+                                  >
+                                    <Text
+                                      class="min-w-0 truncate text-xs"
+                                      classList={{
+                                        "font-medium text-foreground": layer().effective,
+                                        "text-muted-foreground": !layer().effective,
+                                      }}
+                                    >
+                                      {layer().label}
+                                    </Text>
+                                    <View class="shrink-0 flex-row items-center gap-1.5">
+                                      <Text
+                                        class="text-xs font-mono"
+                                        classList={{
+                                          "font-medium text-foreground": layer().effective,
+                                          "text-muted-foreground": !layer().effective,
+                                        }}
+                                      >
+                                        {layer().value}
+                                      </Text>
+                                      <If when={layer().effective}>
+                                        <UiBadge label="Active" tone="success" />
+                                      </If>
+                                    </View>
+                                  </View>
+                                )}
+                              </Each>
+                            </View>
+
+                            <If when={modelInheritance().mode === "environment"}>
+                              <View class="gap-1.5 border-t border-border/60 pt-2">
+                                <Text class="px-2 text-[11px] font-medium text-muted-foreground">
+                                  Overridden by
+                                </Text>
+                                <If
+                                  when={modelInheritance().overridingProjects.length > 0}
+                                  else={
+                                    <Text class="px-2 text-xs text-muted-foreground">
+                                      No projects override the default model on this environment.
+                                    </Text>
+                                  }
+                                >
+                                  <Each
+                                    of={modelInheritance().overridingProjects}
+                                    key={(entry) => entry.project.id}
+                                  >
+                                    {(entry) => (
+                                      <View
+                                        testID={`settings-override-row-${entry().project.id}`}
+                                        class="flex-row items-center justify-between gap-2 rounded-md px-2 py-1"
+                                      >
+                                        <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                                          <Button
+                                            onPress={() => openProjectInProjects(entry().project.id)}
+                                            testID={`settings-override-open-${entry().project.id}`}
+                                            class="min-w-0 rounded px-1 py-0.5 transition hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                          >
+                                            <Text class="truncate text-xs font-medium text-foreground">
+                                              {entry().project.title}
+                                            </Text>
+                                          </Button>
+                                          <If when={entry().isArchived}>
+                                            <UiBadge label="Archived" tone="neutral" />
+                                          </If>
+                                          <Text class="truncate font-mono text-[11px] text-muted-foreground">
+                                            {entry().modelLabel}
+                                          </Text>
+                                        </View>
+                                        <UiButton
+                                          size="xs"
+                                          variant="ghost"
+                                          label={
+                                            resettingModelKeys()[
+                                              projectResetScopeKey(
+                                                activeEnvironmentId()!,
+                                                entry().project.id,
+                                              )
+                                            ]
+                                              ? "Resetting…"
+                                              : "Reset"
+                                          }
+                                          busy={
+                                            resettingModelKeys()[
+                                              projectResetScopeKey(
+                                                activeEnvironmentId()!,
+                                                entry().project.id,
+                                              )
+                                            ] === true
+                                          }
+                                          disabled={
+                                            resettingModelKeys()[
+                                              projectResetScopeKey(
+                                                activeEnvironmentId()!,
+                                                entry().project.id,
+                                              )
+                                            ] === true
+                                          }
+                                          onPress={() => void resetProjectDefaultModel(entry().project)}
+                                          testID={`settings-override-reset-${entry().project.id}`}
+                                        />
+                                      </View>
+                                    )}
+                                  </Each>
+                                </If>
+                              </View>
+                            </If>
+                          </View>
+                        </If>
+                      </SettingsRow>
+                    </SettingsGroup>
+
                     <SettingsGroup label="Custom Instructions">
                       <SettingsRow
+                        targetId="custom-instructions"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "custom-instructions"}
+                        onTargetRef={registerTargetRef}
                         title="Custom instructions"
                         description="Optional instructions prepended to agent sessions on this server."
                       >
                         <View class="gap-2">
                           <SettingsField
+                            onInputRef={(el) => registerControlRef("custom-instructions", el)}
                             value={customInstructions()}
                             onChange={customInstructions.set}
                             placeholder="Optional instructions prepended to agent sessions on this server…"
@@ -2150,27 +2787,33 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
             {/* 2. Projects (dedicated ProjectProfilePanel) */}
             <If when={section() === "projects"}>
-              <ProjectProfilePanel
-                registry={props.registry}
-                open={props.open}
-                openGeneration={dialogOpenGeneration()}
-                environmentId={activeEnvironmentId()}
-                environmentName={activeEnvironment()?.displayName ?? "active server"}
-                scopedProjectId={scopedProjectId()}
-                onSelectProjectScope={selectProjectScope}
-                onOpenAddProject={props.onOpenAddProject}
-                onCloseDialog={() => props.onOpenChange(false)}
-                onFlashSavedPill={(envId) => {
-                  if (props.open && activeEnvironmentId() === envId) {
-                    flashSavedPill();
-                  }
-                }}
-                onOpenPairing={props.onOpenPairing ? openPairing : undefined}
-                onDirtyEscapeGuardChange={(active) => projectEscapeGuard.set(active)}
-                registerEscapeRevert={(fn) => {
-                  projectEscapeRevert = fn;
-                }}
-              />
+              <TargetAnchor
+                id="projects-list"
+                highlighted={highlightedTargetId() === "projects-list"}
+                onTargetRef={registerTargetRef}
+              >
+                <ProjectProfilePanel
+                  registry={props.registry}
+                  open={props.open}
+                  openGeneration={dialogOpenGeneration()}
+                  environmentId={activeEnvironmentId()}
+                  environmentName={activeEnvironment()?.displayName ?? "active server"}
+                  scopedProjectId={scopedProjectId()}
+                  onSelectProjectScope={selectProjectScope}
+                  onOpenAddProject={props.onOpenAddProject}
+                  onCloseDialog={() => props.onOpenChange(false)}
+                  onFlashSavedPill={(envId) => {
+                    if (props.open && activeEnvironmentId() === envId) {
+                      flashSavedPill();
+                    }
+                  }}
+                  onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+                  onDirtyEscapeGuardChange={(active) => projectEscapeGuard.set(active)}
+                  registerEscapeRevert={(fn) => {
+                    projectEscapeRevert = fn;
+                  }}
+                />
+              </TargetAnchor>
             </If>
 
             {/* 3. Providers */}
@@ -2194,10 +2837,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     <UiErrorBanner message={providersError()} />
                     <UiErrorBanner message={providersSuccess()} tone="success" />
 
-                    <SettingsGroup
-                      label={`Registered Providers (${providers().length})`}
-                      description="Pi, Codex, and Antigravity instances reported by the active server."
+                    <TargetAnchor
+                      id="providers-registered"
+                      highlighted={highlightedTargetId() === "providers-registered"}
+                      onTargetRef={registerTargetRef}
                     >
+                      <SettingsGroup
+                        label={`Registered Providers (${providers().length})`}
+                        description="Pi, Codex, and Antigravity instances reported by the active server."
+                      >
                       <If
                         when={providers().length > 0}
                         else={
@@ -2259,16 +2907,23 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         </Each>
                       </If>
                     </SettingsGroup>
+                    </TargetAnchor>
 
                     <SettingsGroup
                       label="Binary & Profile Paths"
                       description="Leave blank to let cgear-server auto-detect executables and profile directories."
                     >
                       <SettingsRow
+                        targetId="path-pi"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "path-pi"}
+                        onTargetRef={registerTargetRef}
                         title="Pi binary path"
                         description="Leave blank to auto-detect."
                         control={
                           <SettingsShortInput
+                            onInputRef={(el) => registerControlRef("path-pi", el)}
                             value={piBin()}
                             onChange={piBin.set}
                             placeholder="pi (auto-detected)"
@@ -2278,10 +2933,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="path-codex"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "path-codex"}
+                        onTargetRef={registerTargetRef}
                         title="Codex binary path"
                         description="Leave blank to auto-detect."
                         control={
                           <SettingsShortInput
+                            onInputRef={(el) => registerControlRef("path-codex", el)}
                             value={codexBin()}
                             onChange={codexBin.set}
                             placeholder="codex (auto-detected)"
@@ -2291,10 +2952,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="path-agy"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "path-agy"}
+                        onTargetRef={registerTargetRef}
                         title="Antigravity binary path"
                         description="Leave blank to auto-detect."
                         control={
                           <SettingsShortInput
+                            onInputRef={(el) => registerControlRef("path-agy", el)}
                             value={agyBin()}
                             onChange={agyBin.set}
                             placeholder="agy (auto-detected)"
@@ -2304,10 +2971,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="path-agy-gemini"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "path-agy-gemini"}
+                        onTargetRef={registerTargetRef}
                         title="Antigravity Gemini dir"
                         description="Profile directory for Antigravity."
                         control={
                           <SettingsShortInput
+                            onInputRef={(el) => registerControlRef("path-agy-gemini", el)}
                             value={agyGeminiDir()}
                             onChange={agyGeminiDir.set}
                             placeholder="~/.gemini"
@@ -2361,10 +3034,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     <UiErrorBanner message={mcpError()} />
                     <UiErrorBanner message={mcpSuccess()} tone="success" />
 
-                    <SettingsGroup
-                      label={`Configured Servers (${mcpServers().length})`}
-                      description="Toggle servers on or off without removing their configuration."
+                    <TargetAnchor
+                      id="mcp-configured"
+                      highlighted={highlightedTargetId() === "mcp-configured"}
+                      onTargetRef={registerTargetRef}
                     >
+                      <SettingsGroup
+                        label={`Configured Servers (${mcpServers().length})`}
+                        description="Toggle servers on or off without removing their configuration."
+                      >
                       <If
                         when={mcpServers().length > 0}
                         else={
@@ -2535,11 +3213,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         </Each>
                       </If>
                     </SettingsGroup>
+                    </TargetAnchor>
 
-                    <SettingsGroup
-                      label="Add MCP Server"
-                      description="Configure a local stdio process or a remote HTTP endpoint."
+                    <TargetAnchor
+                      id="mcp-add"
+                      highlighted={highlightedTargetId() === "mcp-add"}
+                      onTargetRef={registerTargetRef}
                     >
+                      <SettingsGroup
+                        label="Add MCP Server"
+                        description="Configure a local stdio process or a remote HTTP endpoint."
+                      >
                       <View class="gap-3 p-3.5">
                         <View class="flex-row flex-wrap items-end gap-3">
                           <View class="flex-1 min-w-0">
@@ -2650,6 +3334,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         </View>
                       </View>
                     </SettingsGroup>
+                    </TargetAnchor>
                   </View>
                 </If>
               </View>
@@ -2671,40 +3356,62 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
                   <View class="gap-5">
-                    <SettingsGroup
-                      label="Generate Pairing Invite"
-                      description="Create a single-use code for another device or peer to connect to this server."
+                    <TargetAnchor
+                      id="invite-generate"
+                      highlighted={highlightedTargetId() === "invite-generate"}
+                      onTargetRef={registerTargetRef}
                     >
-                      <SettingsRow
-                        title="Invite label"
-                        description="Optional label shown for the paired device."
-                        control={
-                          <SettingsShortInput
-                            value={inviteLabel()}
-                            onChange={inviteLabel.set}
-                            placeholder="e.g. Laptop"
-                            testID="settings-invite-label"
-                            width={200}
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        title="TTL (seconds)"
-                        description="How long the invite stays valid."
-                        control={
-                          <SettingsShortInput
-                            value={inviteTtl()}
-                            onChange={inviteTtl.set}
-                            placeholder="600"
-                            testID="settings-invite-ttl"
-                            width={100}
-                            mono
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        title="Max runtime mode"
-                        description="Permission ceiling for the paired client."
+                      <SettingsGroup
+                        label="Generate Pairing Invite"
+                        description="Create a single-use code for another device or peer to connect to this server."
+                      >
+                        <SettingsRow
+                          targetId="invite-label"
+                          scope="environment"
+                          showScopeBadge={scopedProject() !== null}
+                          highlighted={highlightedTargetId() === "invite-label"}
+                          onTargetRef={registerTargetRef}
+                          title="Invite label"
+                          description="Optional label shown for the paired device."
+                          control={
+                            <SettingsShortInput
+                              onInputRef={(el) => registerControlRef("invite-label", el)}
+                              value={inviteLabel()}
+                              onChange={inviteLabel.set}
+                              placeholder="e.g. Laptop"
+                              testID="settings-invite-label"
+                              width={200}
+                            />
+                          }
+                        />
+                        <SettingsRow
+                          targetId="invite-ttl"
+                          scope="environment"
+                          showScopeBadge={scopedProject() !== null}
+                          highlighted={highlightedTargetId() === "invite-ttl"}
+                          onTargetRef={registerTargetRef}
+                          title="TTL (seconds)"
+                          description="How long the invite stays valid."
+                          control={
+                            <SettingsShortInput
+                              onInputRef={(el) => registerControlRef("invite-ttl", el)}
+                              value={inviteTtl()}
+                              onChange={inviteTtl.set}
+                              placeholder="600"
+                              testID="settings-invite-ttl"
+                              width={100}
+                              mono
+                            />
+                          }
+                        />
+                        <SettingsRow
+                          targetId="invite-max-mode"
+                          scope="environment"
+                          showScopeBadge={scopedProject() !== null}
+                          highlighted={highlightedTargetId() === "invite-max-mode"}
+                          onTargetRef={registerTargetRef}
+                          title="Max runtime mode"
+                          description="Permission ceiling for the paired client."
                         control={
                           <Select
                             items={RUNTIME_MODE_ITEMS}
@@ -2772,10 +3479,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         )}
                       </If>
                     </SettingsGroup>
+                    </TargetAnchor>
 
-                    <SettingsGroup
-                      label={`Authorized Sessions (${sessions().length})`}
-                      description="Active and revoked client sessions authorized on this server."
+                    <TargetAnchor
+                      id="authorized-sessions"
+                      highlighted={highlightedTargetId() === "authorized-sessions"}
+                      onTargetRef={registerTargetRef}
+                    >
+                      <SettingsGroup
+                        label={`Authorized Sessions (${sessions().length})`}
+                        description="Active and revoked client sessions authorized on this server."
                       action={
                         <UiButton
                           size="xs"
@@ -2859,6 +3572,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         </Each>
                       </If>
                     </SettingsGroup>
+                    </TargetAnchor>
                   </View>
                 </If>
               </View>
@@ -2888,10 +3602,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     <UiErrorBanner message={tasksError()} />
                     <UiErrorBanner message={tasksSuccess()} tone="success" />
 
-                    <SettingsGroup
-                      label={`Tasks (${scheduledTasks().length})`}
-                      description="Enable, trigger immediately, or delete scheduled prompts."
+                    <TargetAnchor
+                      id="scheduled-tasks"
+                      highlighted={highlightedTargetId() === "scheduled-tasks"}
+                      onTargetRef={registerTargetRef}
                     >
+                      <SettingsGroup
+                        label={`Tasks (${scheduledTasks().length})`}
+                        description="Enable, trigger immediately, or delete scheduled prompts."
+                      >
                       <If
                         when={scheduledTasks().length > 0}
                         else={
@@ -3177,11 +3896,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         </Each>
                       </If>
                     </SettingsGroup>
+                    </TargetAnchor>
 
-                    <SettingsGroup
-                      label="New Scheduled Task"
-                      description="Schedule a prompt using a cron expression or a single ISO timestamp."
+                    <TargetAnchor
+                      id="scheduled-task-new"
+                      highlighted={highlightedTargetId() === "scheduled-task-new"}
+                      onTargetRef={registerTargetRef}
                     >
+                      <SettingsGroup
+                        label="New Scheduled Task"
+                        description="Schedule a prompt using a cron expression or a single ISO timestamp."
+                      >
                       <SettingsRow
                         title="Project"
                         description="Project context for the scheduled run."
@@ -3301,6 +4026,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="scheduled-task-runtime-mode"
+                        scope="project-or-environment"
+                        showScopeBadge
+                        highlighted={highlightedTargetId() === "scheduled-task-runtime-mode"}
+                        onTargetRef={registerTargetRef}
                         title="Runtime mode"
                         description="Optional permission mode override for scheduled runs."
                         control={
@@ -3329,6 +4059,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="scheduled-task-workspace-mode"
+                        scope="project-or-environment"
+                        showScopeBadge
+                        highlighted={highlightedTargetId() === "scheduled-task-workspace-mode"}
+                        onTargetRef={registerTargetRef}
                         title="Workspace mode"
                         description="Optional workspace isolation override for scheduled runs."
                         control={
@@ -3357,11 +4092,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="scheduled-task-prompt"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "scheduled-task-prompt"}
+                        onTargetRef={registerTargetRef}
                         title="Prompt"
                         description="What the agent should do when the task runs."
                       >
                         <View class="gap-2">
                           <SettingsField
+                            onInputRef={(el) => registerControlRef("scheduled-task-prompt", el)}
                             value={taskNewPrompt()}
                             onChange={taskNewPrompt.set}
                             placeholder="Summarize failing checks and open PRs…"
@@ -3383,6 +4124,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         </View>
                       </SettingsRow>
                     </SettingsGroup>
+                    </TargetAnchor>
                   </View>
                 </If>
               </View>
@@ -3396,10 +4138,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   description="Keyboard shortcut reference and live connection diagnostics for the active server."
                 />
 
-                <SettingsGroup
-                  label="Keyboard Shortcuts"
-                  description="Core shortcuts available across the workspace."
+                <TargetAnchor
+                  id="keybindings-reference"
+                  highlighted={highlightedTargetId() === "keybindings-reference"}
+                  onTargetRef={registerTargetRef}
                 >
+                  <SettingsGroup
+                    label="Keyboard Shortcuts"
+                    description="Core shortcuts available across the workspace."
+                  >
                   <Each of={KEYBINDINGS} key={(binding) => binding.keys}>
                     {(binding) => (
                       <View class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2.5 last:border-b-0">
@@ -3420,89 +4167,19 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     )}
                   </Each>
                 </SettingsGroup>
+                </TargetAnchor>
 
-                <If
-                  when={activeEnvironment() !== null}
-                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                <TargetAnchor
+                  id="server-diagnostics"
+                  highlighted={highlightedTargetId() === "server-diagnostics"}
+                  onTargetRef={registerTargetRef}
                 >
-                  <SettingsGroup
-                    label="Active Server Diagnostics"
-                    description="Live snapshot of the currently selected cgear-server environment."
-                    action={
-                      <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
-                    }
-                  >
-                    <View class="flex-row items-stretch gap-2.5 p-3.5">
-                      <UiStat label="Providers" value={String(providers().length)} mono />
-                      <UiStat label="Projects" value={String(projects().length)} mono />
-                      <UiStat label="Threads" value={String(threads().length)} mono />
-                    </View>
-
-                    <View class="border-t border-border/50">
-                      <DiagnosticRow
-                        label="Environment ID"
-                        value={activeEnvironment()?.environmentId ?? "—"}
-                        mono
-                      />
-                      <DiagnosticRow
-                        label="Host : Port"
-                        value={
-                          activeEnvironment() !== null
-                            ? formatHostPort(activeEnvironment()!)
-                            : "—"
-                        }
-                        mono
-                      />
-                      <DiagnosticRow
-                        label="Connection state"
-                        value={connectionStatus().label}
-                      />
-                      <DiagnosticRow
-                        label="Protocol version"
-                        value={
-                          descriptor() !== null
-                            ? String(descriptor()!.protocolVersion)
-                            : "—"
-                        }
-                        mono
-                      />
-                      <DiagnosticRow
-                        label="Server version"
-                        value={descriptor()?.version ?? "—"}
-                        mono
-                      />
-                      <DiagnosticRow
-                        label="Provider count"
-                        value={String(providers().length)}
-                        mono
-                      />
-                      <DiagnosticRow
-                        label="Project count"
-                        value={String(projects().length)}
-                        mono
-                      />
-                      <DiagnosticRow
-                        label="Thread count"
-                        value={String(threads().length)}
-                        mono
-                      />
-                      <DiagnosticRow
-                        label="Session max permission"
-                        value={
-                          activeConnection() !== null
-                            ? runtimeModeLabel(activeConnection()!.saved.maxRuntimeMode)
-                            : "—"
-                        }
-                      />
-                    </View>
-
-                    <If when={connectionError() !== null}>
-                      <View class="border-t border-border/50 px-3.5 py-2.5">
-                        <UiErrorBanner message={connectionError()} />
-                      </View>
-                    </If>
-                  </SettingsGroup>
-                </If>
+                  <ConnectionDiagnostics
+                    registry={props.registry}
+                    environmentId={activeEnvironmentId()}
+                    onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+                  />
+                </TargetAnchor>
               </View>
             </If>
           </Scroll>

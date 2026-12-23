@@ -112,6 +112,7 @@ import {
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
   fetchCheckpointTurnDiff as fetchCheckpointTurnDiffHttp,
+  fetchEnvironmentDescriptor,
   fetchFiles as fetchFilesHttp,
   fetchIgnoredFiles as fetchIgnoredFilesHttp,
   fetchMcpServers as fetchMcpServersHttp,
@@ -1564,7 +1565,10 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     projectId: ProjectId,
   ): ModelSelection | null {
-    return this.projectModelsByEnv()[environmentId]?.[projectId] ?? null;
+    // Explicit project settings take precedence over this device's last selection.
+    const project = this.getStore(environmentId)?.projects().find(item => item.id === projectId);
+    const selection = project?.defaultModelSelection ?? this.projectModelsByEnv()[environmentId]?.[projectId];
+    return selection ? cloneModelSelection(selection) : null;
   }
 
   getModelPreference(environmentId: EnvironmentId, instanceId: ProviderInstanceId, model: string): ModelSelection | null {
@@ -2740,10 +2744,21 @@ export class ClientRegistry {
 
   async listAuthorizedSessions(environmentId: EnvironmentId): Promise<AuthorizedSessionInfo[]> {
     const connection = this.requireConnection(environmentId);
-    return fetchAuthorizedSessionsHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
-      connection.saved.token,
-    );
+    const baseUrl = buildHttpBaseUrl(targetOf(connection.saved));
+    // Session diagnostics can run while WS is down. Verify the destination
+    // before sending credentials to a saved address after disconnection.
+    if (connection.store.connectionState() !== "connected") {
+      const descriptor = await fetchEnvironmentDescriptor(baseUrl);
+      if (descriptor.environmentId !== environmentId) {
+        throw new EnvironmentIdentityMismatchError(environmentId, descriptor.environmentId);
+      }
+      const error = checkProtocolVersion(descriptor);
+      if (error !== null) throw error;
+      if (this.connections.get(environmentId) !== connection) {
+        throw new Error("Connection changed during session check.");
+      }
+    }
+    return fetchAuthorizedSessionsHttp(baseUrl, connection.saved.token);
   }
 
   async revokeAuthorizedSession(

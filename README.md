@@ -28,6 +28,10 @@ Expand a command in the work log to follow its output. The panel retains up to 6
 
 Use Add project to browse a folder, select an existing project by its environment and path, or create a scratch project. In the command palette, enclose a phrase in double quotes to find matching messages in active projects. Select a message to jump to it. The sidebar filter menu groups projects by environment or folder path. Choose Manual and use the arrow buttons to reorder projects. Web saves this preference in browser storage. On narrow screens the sidebar and inspector open over the chat. Use Ctrl+[ and Ctrl+] (Cmd on macOS) to move through visited threads. History is kept for the current app session. In Settings → Projects, check the server and folder before renaming a project or changing its default model.
 
+Search Settings for “inherit model” and open Sources to inspect or reset a project override. New threads use the project override first, then the last model used for that project on this device, then the provider default. Resetting the override leaves existing threads unchanged.
+
+Search for “protocol version” to reach connection diagnostics. Check session queries the selected server. Copy uses the NSH clipboard capability to write a report with credentials redacted. Review server addresses, session IDs and labels before sharing. Clear credential removes the local credential and requires pairing again.
+
 In a conversation with at least two prompts, hover over the timeline marks to preview a turn. Focus the rail and use Home, End or the arrow keys followed by Enter to jump. Ctrl+F (Cmd+F on macOS) searches loaded messages.
 
 Use **Choose files** in the attachment panel for documents and images up to 25 MiB each. Retry or remove failed documents before sending. Queue messages with attachments during an active turn. Steering only delivers text.

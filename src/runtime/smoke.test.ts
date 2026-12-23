@@ -1588,6 +1588,7 @@ test("Phase 5 HTTP helpers target exact routes, methods, and payloads", async ()
 
 test("registry exposes Phase 5 settings, MCP, scheduler, session, invite, and provider refresh APIs", async () => {
   await Storage.clear();
+  let sessionDestination = envDescriptor;
   const requests: Array<{
     url: string;
     method: string;
@@ -1667,6 +1668,7 @@ test("registry exposes Phase 5 settings, MCP, scheduler, session, invite, and pr
         expiresAt: "2027-01-01T00:00:00Z",
       });
     }
+    if (url.endsWith("/api/environment")) return json(sessionDestination);
     if (url.endsWith("/api/ws-ticket")) {
       return new Response(
         JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
@@ -1704,6 +1706,8 @@ test("registry exposes Phase 5 settings, MCP, scheduler, session, invite, and pr
       code: "invite-123",
       deviceLabel: "Laptop",
     });
+    // Settle the background ticket probe before checking individual HTTP calls.
+    await registry.getConnection("env-1")!.supervisor.stop();
     const last = () => requests[requests.length - 1];
 
     expect(await registry.getServerSettings("env-1")).toEqual(settings);
@@ -1770,6 +1774,19 @@ test("registry exposes Phase 5 settings, MCP, scheduler, session, invite, and pr
       body: {},
     });
 
+    for (const destination of [
+      { ...envDescriptor, environmentId: "different-host" },
+      { ...envDescriptor, protocolVersion: envDescriptor.protocolVersion + 1 },
+    ]) {
+      sessionDestination = destination;
+      const before = requests.length;
+      const rejected = await registry.listAuthorizedSessions("env-1").then(() => false, () => true);
+      expect(rejected).toBe(true);
+      expect(requests.slice(before)).toEqual([{
+        url: "http://127.0.0.1:8080/api/environment", method: "GET", auth: null, body: null,
+      }]);
+    }
+    sessionDestination = envDescriptor;
     expect((await registry.listAuthorizedSessions("env-1")).length).toBe(1);
     const inviteResult = await registry.createPairingInvite("env-1", {
       label: "Guest",
