@@ -49,8 +49,8 @@ The driver exercises the real user path on an isolated server:
 1. Launches a fresh isolated `cgear-server` on an ephemeral port with a fresh `--data-dir` and temp git repo project.
 2. Runs `doctor.mjs` against the launched instance.
 3. Mints a real one-time pairing invite via `cgear-server --data-dir ... invite --json` and exchanges it via `POST /api/pairing/exchange`.
-4. Verifies `GET /api/providers`, `POST /api/rpc/dispatch` (`threadCreate`, `threadUpdate` rename + pin, `threadFork`), VCS routes (`GET /vcs/branches`, `POST /vcs/checkout`, `POST /vcs/discard`), Settings/MCP/ScheduledTasks/Sessions/Invites routes (`GET/PUT /api/settings`, `POST/GET/DELETE /api/mcp-servers`, `POST/GET/DELETE /api/scheduled-tasks`, `POST /api/invites`, `GET /api/sessions`).
-5. Exercises `/goal` persistence + server restart recovery (`SIGTERM` -> relaunch same `--data-dir` -> confirm active `/goal` thread auto-resumes!).
+4. Checks the seeded project and command receipts for thread creation, rename and pin. Creates a branch, checks the current branch, discards a file edit and verifies its contents on disk. Reads settings and creates a web invite.
+5. Sends a goal, restarts the isolated server and verifies that the goal remains active with a server-created agent run. Provider completion, thread forks, MCP configuration, scheduler changes and session management require separate checks.
 6. Tears down ONLY the PID(s) it started and removes the temp `--data-dir`.
 
 For deeper multi-host PeerLink / Handoff / PTY / Checkpoint proofs, also run:
