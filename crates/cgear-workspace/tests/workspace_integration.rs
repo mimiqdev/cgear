@@ -895,7 +895,13 @@ fn git_remote_branches_commits_and_scoped_diffs() {
             .iter()
             .any(|b| b.name.ends_with("/HEAD"))
     );
-    let remote_feat = with_remotes
+    // The default mixed listing hides origin refs shadowed by same-named local branches.
+    assert!(with_remotes.branches.iter().all(|b| !b.is_remote));
+
+    let with_matching =
+        git_list_branches_paged(&repo, GitRefKind::All, None, 0, 0, false, true)
+            .expect("all branches with matching remotes");
+    let remote_feat = with_matching
         .branches
         .iter()
         .find(|b| b.name == "origin/feat/review-loop")
@@ -906,8 +912,24 @@ fn git_remote_branches_commits_and_scoped_diffs() {
 
     let filtered = git_list_branches_filtered(&repo, true, Some("REVIEW-LOOP")).expect("filtered");
     let filtered_names: Vec<&str> = filtered.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(filtered_names, vec!["feat/review-loop"]);
+    let filtered_matching = git_list_branches_paged(
+        &repo,
+        GitRefKind::All,
+        Some("REVIEW-LOOP"),
+        0,
+        0,
+        false,
+        true,
+    )
+    .expect("filtered with matching remotes");
+    let filtered_matching_names: Vec<&str> = filtered_matching
+        .branches
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
     assert_eq!(
-        filtered_names,
+        filtered_matching_names,
         vec!["feat/review-loop", "origin/feat/review-loop"]
     );
 
@@ -1153,13 +1175,20 @@ fn git_list_branches_paged_supports_ref_kind_pagination_and_refresh() {
     }
     git(&repo, &["push", "-q", "origin", "alpha"]);
 
-    // Remote-only excludes local refs and origin/HEAD.
-    let remotes_only = git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, false, false)
-        .expect("remote-only branches");
-    assert!(remotes_only.branches.iter().all(|b| b.is_remote));
-    assert!(!remotes_only.branches.iter().any(|b| b.name.ends_with("/HEAD")));
-    let remote_names: Vec<&str> = remotes_only.branches.iter().map(|b| b.name.as_str()).collect();
-    assert_eq!(remote_names, vec!["origin/alpha", "origin/main"]);
+    // Remote-only hides origin refs shadowed by local alpha/main and skips origin/HEAD.
+    let remotes_shadowed =
+        git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, false, false)
+            .expect("remote-only shadowed branches");
+    assert!(remotes_shadowed.branches.is_empty());
+    assert_eq!(remotes_shadowed.total_count, 0);
+
+    // includeMatchingRemoteRefs disables shadowing; the default remote branch sorts first.
+    let remotes_all = git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, false, true)
+        .expect("remote-only branches with matching remotes");
+    assert!(remotes_all.branches.iter().all(|b| b.is_remote));
+    assert!(!remotes_all.branches.iter().any(|b| b.name.ends_with("/HEAD")));
+    let remote_names: Vec<&str> = remotes_all.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(remote_names, vec!["origin/main", "origin/alpha"]);
 
     // Local + include_matching_remote_refs with query includes matching remote refs.
     let local_with_match = git_list_branches_paged(
@@ -1179,13 +1208,14 @@ fn git_list_branches_paged_supports_ref_kind_pagination_and_refresh() {
         .collect();
     assert_eq!(match_names, vec!["alpha", "origin/alpha"]);
 
-    // Cursor pagination over 4 local branches with limit=2.
+    // Cursor pagination over 4 local branches with limit=2; current/default main sorts first.
     let page1 = git_list_branches_paged(&repo, GitRefKind::Local, None, 0, 2, false, false)
         .expect("page 1");
     assert_eq!(page1.total_count, 4);
     assert!(page1.has_more);
     assert_eq!(page1.next_cursor, Some(2));
-    assert_eq!(page1.branches.len(), 2);
+    let page1_names: Vec<&str> = page1.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(page1_names, vec!["main", "alpha"]);
 
     let page2 = git_list_branches_paged(
         &repo,
@@ -1200,11 +1230,15 @@ fn git_list_branches_paged_supports_ref_kind_pagination_and_refresh() {
     assert_eq!(page2.total_count, 4);
     assert!(!page2.has_more);
     assert_eq!(page2.next_cursor, None);
-    assert_eq!(page2.branches.len(), 2);
+    let page2_names: Vec<&str> = page2.branches.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(page2_names, vec!["beta", "gamma"]);
 
-    // Push a brand new branch to the bare remote from a separate clone, then refresh=true discovers it.
+    // Push a brand new branch to the bare remote from a separate clone.
     let other = temp.join("other");
-    git(&temp.path, &["clone", "-q", &bare.to_string_lossy(), &other.to_string_lossy()]);
+    git(
+        &temp.path,
+        &["clone", "-q", &bare.to_string_lossy(), &other.to_string_lossy()],
+    );
     git(&other, &["config", "user.name", "Other User"]);
     git(&other, &["config", "user.email", "other@example.com"]);
     git(&other, &["checkout", "-q", "-b", "remote-only-new"]);
@@ -1212,7 +1246,7 @@ fn git_list_branches_paged_supports_ref_kind_pagination_and_refresh() {
     git(&other, &["push", "-q", "origin", "remote-only-new"]);
 
     let before_refresh =
-        git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, false, false)
+        git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, false, true)
             .expect("before refresh");
     assert!(
         !before_refresh
@@ -1221,15 +1255,35 @@ fn git_list_branches_paged_supports_ref_kind_pagination_and_refresh() {
             .any(|b| b.name == "origin/remote-only-new")
     );
 
+    // refresh re-reads local refs only and must not fetch from the remote.
     let after_refresh =
-        git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, true, false)
+        git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 50, true, true)
             .expect("after refresh");
     assert!(
-        after_refresh
+        !after_refresh
             .branches
             .iter()
             .any(|b| b.name == "origin/remote-only-new")
     );
+
+    // Local refs created outside are still visible immediately on a refreshed read.
+    git(&repo, &["branch", "local-outside-refresh"]);
+    let refreshed_local = git_list_branches_paged(
+        &repo,
+        GitRefKind::Local,
+        Some("local-outside-refresh"),
+        0,
+        50,
+        true,
+        false,
+    )
+    .expect("refreshed local branches");
+    let refreshed_names: Vec<&str> = refreshed_local
+        .branches
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    assert_eq!(refreshed_names, vec!["local-outside-refresh"]);
 }
 
 #[test]
