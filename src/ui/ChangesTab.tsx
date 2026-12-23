@@ -1,7 +1,7 @@
 import type { Accessor, InputRef, KeyEvent, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
 import type { ListRef, ViewRef } from "nsh";
-import { Button, Dialog, Input, Select, Switch } from "nsh/base";
+import { Button, Checkbox, Dialog, Input, Select, Switch } from "nsh/base";
 
 import type {
   CheckpointRecord,
@@ -33,6 +33,14 @@ import {
   type ChangesLifecycleState,
   type ChangesRefreshMode,
 } from "./changesRefresh";
+import {
+  orderedSelectedCommitPaths,
+  pruneCommitFileSelection,
+  retryStackedActionRequest,
+  selectableCommitFiles,
+  setAllCommitFileSelection,
+  toggleCommitFileSelection,
+} from "./commitFileSelection";
 import {
   ALL_REPOSITORIES_KEY,
   checkpointRepositoryDiffView,
@@ -723,6 +731,8 @@ export function ChangesTab(props: ChangesTabProps) {
   });
   const stackedAction = signal<GitStackedAction>("commit");
   const stageAll = signal(false);
+  const fileSelectionOpen = signal(false);
+  const chosenCommitPaths = signal<ReadonlySet<string>>(new Set<string>());
   const prTitle = signal("");
   const prBase = signal("");
   let stackedGeneration = 0;
@@ -800,6 +810,7 @@ export function ChangesTab(props: ChangesTabProps) {
   let pendingLineFocusKey: string | null = null;
   let reviewContextInitialized = false;
   let lastReviewContextKey: string | null = null;
+  let lastCommitFileContext: string | null = null;
   let activeDraftAnchor: ReviewAnnotation | null = null;
   let lastDraftRestoreState: {
     readonly scopeKey: string;
@@ -823,6 +834,21 @@ export function ChangesTab(props: ChangesTabProps) {
   let receivingVcs = false;
 
   const rows = computed(() => vcsEntryRows(status()));
+  const commitFileCandidates = computed(() => selectableCommitFiles(status()));
+  const selectedCommitPaths = computed(() =>
+    orderedSelectedCommitPaths(chosenCommitPaths(), commitFileCandidates()),
+  );
+  const explicitCommitFilePaths = computed(() =>
+    fileSelectionOpen() ? selectedCommitPaths() : undefined,
+  );
+  const explicitCommitSelectionEmpty = computed(
+    () => fileSelectionOpen() && selectedCommitPaths().length === 0,
+  );
+  const allCommitFilesSelected = computed(
+    () =>
+      commitFileCandidates().length > 0 &&
+      selectedCommitPaths().length === commitFileCandidates().length,
+  );
   const unstagedRows = computed(() => rows().filter((row) => !row.staged));
   const stagedRows = computed(() => rows().filter((row) => row.staged));
   const visibleUnstagedRows = computed(() =>
@@ -2359,6 +2385,8 @@ export function ChangesTab(props: ChangesTabProps) {
     commitBusy.set(false);
     stackedAction.set("commit");
     stageAll.set(false);
+    fileSelectionOpen.set(false);
+    chosenCommitPaths.set(new Set());
     prTitle.set("");
     prBase.set("");
     stackedResult.set(null);
@@ -2429,6 +2457,34 @@ export function ChangesTab(props: ChangesTabProps) {
       activeRefresh.controller.abort();
       activeRefresh = null;
     }
+  });
+
+  effect(() => {
+    const candidates = commitFileCandidates();
+    const current = untracked(() => chosenCommitPaths());
+    const next = pruneCommitFileSelection(current, candidates);
+    if (next !== current) {
+      untracked(() => chosenCommitPaths.set(next));
+    }
+  });
+
+  effect(() => {
+    const contextKey = JSON.stringify([
+      environmentId(),
+      threadId(),
+      workspaceRoot(),
+      status()?.branch ?? branches()?.current ?? null,
+    ]);
+    if (lastCommitFileContext === null) {
+      lastCommitFileContext = contextKey;
+      return;
+    }
+    if (lastCommitFileContext === contextKey) return;
+    lastCommitFileContext = contextKey;
+    untracked(() => {
+      fileSelectionOpen.set(false);
+      chosenCommitPaths.set(new Set());
+    });
   });
 
   effect(() => {
@@ -2847,20 +2903,56 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const featureSelection = (all: boolean) => all ? rows().length > 0 : stagedRows().length > 0;
+  const requestHasChanges = (request: GitStackedActionRequest) =>
+    request.filePaths !== undefined
+      ? request.filePaths.length > 0
+      : featureSelection(request.stageAll);
+  const hasFeatureSelection = computed(() =>
+    fileSelectionOpen() ? selectedCommitPaths().length > 0 : featureSelection(stageAll()),
+  );
+  const toggleFileSelection = () => {
+    if (fileSelectionOpen()) {
+      fileSelectionOpen.set(false);
+      chosenCommitPaths.set(new Set());
+      return;
+    }
+    stageAll.set(false);
+    fileSelectionOpen.set(true);
+  };
+  const setCommitFileSelected = (path: string, checked: boolean) => {
+    chosenCommitPaths.update((current) =>
+      toggleCommitFileSelection(current, path, checked),
+    );
+  };
+  const toggleAllCommitFiles = () => {
+    chosenCommitPaths.update((current) =>
+      setAllCommitFileSelection(
+        current,
+        commitFileCandidates(),
+        !allCommitFilesSelected(),
+      ),
+    );
+  };
   const runStackedAction = async (retry = false, confirmed?: GitStackedActionRequest, feature = false) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || commitBusy()) return;
+    if (!confirmed && !retry && explicitCommitSelectionEmpty()) {
+      actionError.set("Select at least one file to commit.");
+      return;
+    }
     const action = stackedAction();
     const branch = currentBranch();
     const title = prTitle().trim();
     const base = prBase().trim();
+    const filePaths = explicitCommitFilePaths();
     const request: GitStackedActionRequest | null = confirmed ?? (retry ? retryAction() : {
       action,
       message: commitMessage().trim(),
       ...(feature ? { featureBranch: true } : {}),
-      stageAll: stageAll(),
+      stageAll: filePaths === undefined ? stageAll() : false,
       ...(branch ? { expectedBranch: branch } : {}),
+      ...(filePaths !== undefined ? { filePaths: [...filePaths] } : {}),
       ...(action === "commit_push_pr" && title ? { prTitle: title } : {}),
       ...(action === "commit_push_pr" && base ? { prBase: base } : {}),
     });
@@ -2869,7 +2961,7 @@ export function ChangesTab(props: ChangesTabProps) {
       actionError.set("Enter a commit message.");
       return;
     }
-    if (request.featureBranch && (!featureSelection(request.stageAll) ||
+    if (request.featureBranch && (!requestHasChanges(request) ||
         (request.expectedBranch ?? null) !== branch)) {
       actionError.set("Check the starting branch and select changes before creating a feature branch.");
       return;
@@ -2881,7 +2973,7 @@ export function ChangesTab(props: ChangesTabProps) {
     if (!confirmed && !request.featureBranch && request.action !== "commit" && branch && status()?.isDefaultRef) {
       pendingPush.set({ env, tid, branch,
         label: retry ? "Retry " + stackedStepLabel(request.resume?.step ?? "push") : stackedActionLabel(request.action, false),
-        feature: !retry && featureSelection(request.stageAll)
+        feature: !retry && requestHasChanges(request)
           ? () => void runStackedAction(false, { ...request, featureBranch: true })
           : undefined,
         proceed: () => void runStackedAction(retry, request) });
@@ -2926,10 +3018,13 @@ export function ChangesTab(props: ChangesTabProps) {
       const failed = result.steps.find(step => !step.ok)?.step;
       if (result.ok) retryAction.set(null);
       if (result.commit && result.branch && (failed === "push" || failed === "pull_request")) {
-        retryAction.set({
-          ...request, featureBranch: false, stageAll: false, expectedBranch: result.branch,
-          resume: { step: failed, commit: result.commit },
-        });
+        retryAction.set(
+          retryStackedActionRequest(request, {
+            branch: result.branch,
+            step: failed,
+            commit: result.commit,
+          }),
+        );
       }
       if (!retry && (result.ok || result.commit) && commitMessage().trim() === request.message) {
         commitMessage.set("");
@@ -4695,14 +4790,139 @@ export function ChangesTab(props: ChangesTabProps) {
                 <View class="flex-row items-center gap-1.5">
                   <Switch
                     checked={stageAll()}
-                    onChange={({ checked }) => stageAll.set(checked)}
+                    disabled={commitBusy() || fileSelectionOpen()}
+                    onChange={({ checked }) => {
+                      if (!fileSelectionOpen()) stageAll.set(checked);
+                    }}
                     accessibilityLabel="Stage all changes before committing"
                     testID="vcs-commit-stage-all"
-                    trackClass="h-4 w-7 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
+                    trackClass="h-4 w-7 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary disabled:opacity-40"
                     thumbClass="size-3 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-3 transition-transform"
                   />
                   <Text class="text-xs text-muted-foreground">Stage all</Text>
                 </View>
+              </View>
+              <View
+                class="gap-1 rounded-md border border-border/60 bg-background/50 p-1.5"
+                testID="vcs-commit-files"
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Button
+                    disabled={commitBusy()}
+                    onPress={toggleFileSelection}
+                    accessibilityLabel={
+                      fileSelectionOpen()
+                        ? "Hide explicit file selection"
+                        : "Select files to commit"
+                    }
+                    accessibilityState={{ expanded: fileSelectionOpen() }}
+                    testID="vcs-commit-files-toggle"
+                    class="flex-1 min-w-0 h-6 flex-row items-center gap-1.5 rounded-md px-1 transition hover:bg-accent/60 active:opacity-80 disabled:opacity-40"
+                  >
+                    <UiIcon
+                      name={fileSelectionOpen() ? "chevronDown" : "chevronRight"}
+                      class="size-3 shrink-0 tint-muted-foreground"
+                    />
+                    <Text class="text-xs font-medium text-muted-foreground">
+                      Files to commit
+                    </Text>
+                    <Text
+                      class="text-xs font-mono text-muted-foreground/70"
+                      testID="vcs-commit-files-count"
+                    >
+                      {fileSelectionOpen()
+                        ? `${selectedCommitPaths().length} of ${commitFileCandidates().length} selected`
+                        : `${commitFileCandidates().length} files`}
+                    </Text>
+                  </Button>
+                  <If when={fileSelectionOpen() && commitFileCandidates().length > 0}>
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      label={allCommitFilesSelected() ? "Clear" : "Select all"}
+                      disabled={commitBusy()}
+                      onPress={toggleAllCommitFiles}
+                      testID="vcs-commit-files-all"
+                    />
+                  </If>
+                </View>
+                <If when={fileSelectionOpen()}>
+                  <Text
+                    class="px-1 text-xs text-muted-foreground/80"
+                    testID="vcs-commit-files-note"
+                  >
+                    Selected files commit their full working tree version, including staged and unstaged changes. Folders and conflicted files are excluded.
+                  </Text>
+                  <If when={commitFileCandidates().length === 0}>
+                    <Text
+                      class="px-1 py-1 text-xs text-muted-foreground"
+                      testID="vcs-commit-files-empty"
+                    >
+                      No selectable files in Git status.
+                    </Text>
+                  </If>
+                  <If when={commitFileCandidates().length > 0}>
+                    <Scroll
+                      class="shrink-0"
+                      style={{ maxHeight: 112 }}
+                      contentClass="gap-0.5 py-0.5"
+                    >
+                      <Each of={commitFileCandidates()} key={(file) => file.path}>
+                        {(file) => {
+                          const checked = computed(() =>
+                            selectedCommitPaths().includes(file().path),
+                          );
+                          return (
+                            <Checkbox
+                              checked={checked()}
+                              disabled={commitBusy()}
+                              onChange={({ checked: next }) =>
+                                setCommitFileSelected(file().path, next)
+                              }
+                              accessibilityLabel={`Include ${file().path} in commit`}
+                              testID={`vcs-commit-file-${file().path}`}
+                              class="h-7 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/50"
+                              indicatorClass="size-3.5 shrink-0 items-center justify-center rounded border border-muted-foreground/50 bg-background checked:border-primary checked:bg-primary"
+                              indicator={
+                                <Text class="text-xs leading-none text-primary-foreground">
+                                  {checked() ? "✓" : ""}
+                                </Text>
+                              }
+                            >
+                              <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                                <Text
+                                  class="w-3 shrink-0 text-xs font-mono font-semibold"
+                                  classList={vcsStatusClassList(file().status)}
+                                >
+                                  {vcsStatusLetter(file().status)}
+                                </Text>
+                                <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                                  {file().path}
+                                </Text>
+                                <If when={file().oldPath !== undefined}>
+                                  <Text
+                                    class="shrink-0 truncate text-xs font-mono text-muted-foreground/70"
+                                    style={{ maxWidth: 88 }}
+                                  >
+                                    {`← ${file().oldPath ?? ""}`}
+                                  </Text>
+                                </If>
+                              </View>
+                            </Checkbox>
+                          );
+                        }}
+                      </Each>
+                    </Scroll>
+                    <If when={explicitCommitSelectionEmpty()}>
+                      <Text
+                        class="px-1 text-xs text-amber-700 dark:text-amber-300"
+                        testID="vcs-commit-files-required"
+                      >
+                        Select at least one file to commit.
+                      </Text>
+                    </If>
+                  </If>
+                </If>
               </View>
               <Input
                 value={commitMessage()}
@@ -4759,14 +4979,18 @@ export function ChangesTab(props: ChangesTabProps) {
                   variant="primary"
                   label={stackedActionLabel(stackedAction(), commitBusy())}
                   busy={commitBusy()}
-                  disabled={commitBusy() || commitMessage().trim() === ""}
+                  disabled={
+                    commitBusy() ||
+                    commitMessage().trim() === "" ||
+                    explicitCommitSelectionEmpty()
+                  }
                   onPress={() => void runStackedAction()}
                   testID="vcs-commit-submit"
                 />
               </View>
-              <If when={featureSelection(stageAll())}>
+              <If when={hasFeatureSelection()}>
                 <UiButton size="xs" variant="secondary" label={stackedActionLabel(stackedAction(), false) + " on new branch"}
-                  disabled={commitBusy() || gitOpBusy() !== null || commitMessage().trim() === ""}
+                  disabled={commitBusy() || gitOpBusy() !== null || commitMessage().trim() === "" || explicitCommitSelectionEmpty()}
                   onPress={() => void runStackedAction(false, undefined, true)}
                   testID="vcs-commit-feature" />
               </If>
