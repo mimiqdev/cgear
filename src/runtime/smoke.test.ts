@@ -767,7 +767,9 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     if (url.includes("/terminals/term-1") && method === "DELETE") return json({ ok: true });
     if (url.endsWith("/api/peer-links") && method === "GET") return json([peerLink]);
     if (url.endsWith("/api/peer-links/pair")) return json(peerLink);
-    if (url.includes("/api/peer-links/link-1") && method === "DELETE") return json({ ok: true });
+    if (url.includes("/api/peer-links/link-1") && method === "DELETE") {
+      return json({ ok: true, removed: true, endedThere: false, remoteStatus: "unreachable" });
+    }
     if (url.endsWith("/handoff/preview")) return json(preview);
     if (url.endsWith("/handoff/start")) return json(handoff);
     if (url.endsWith("/handoff/cancel")) return json(handoff);
@@ -916,6 +918,8 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
 
     const revoked = await registry.revokePeerLink("env-1", "link-1");
     expect(revoked.ok).toBe(true);
+    expect(revoked.endedThere).toBe(false);
+    expect(revoked.remoteStatus).toBe("unreachable");
     expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/peer-links/link-1");
     expect(lastRequest()?.method).toBe("DELETE");
     expect(registry.getStore("env-1")?.peerLinks().length).toBe(0);

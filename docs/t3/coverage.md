@@ -2,6 +2,10 @@
 
 ## 本轮复核
 
+阶段 1 联合验收（2026-12-23）。[A20](audit/a20-batch1.md) 解除链接反馈、[A45](audit/a45-batch1.md) 队列选择与转引导保护、[A56](audit/a56-batch1.md) 文档上传已集成。Rust core 与 server 共 146 项、NSH 79 项、隔离 API 与 Chromium 45 步通过。物理双机、队列动态跟随、Office 正文提取和真实 CLI 仍待验证或实现。
+
+verify 运行编号为 `2026-12-23T11-17-08-357Z` 的 API（961ac904）、输入框（0208bb2d）、交接（c5d56b97）及 `2026-12-23T11-17-08-356Z` 的重配（62be5e2b）。
+
 [工程路线图](audit/ROADMAP.md)与[127 项逐项交付矩阵](audit/delivery-matrix.md)记录模块责任、前置能力、状态与验收依据。
 
 按[移植范围](../../T3_CODE_SCOPE.md)对照 T3 Code `739704f1`。下方旧表中的 mmq 路径和缺口仅反映当时的审查结果。复核时记录当前 C-Gear 路径、实现状态和实际验收证据。

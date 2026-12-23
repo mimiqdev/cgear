@@ -83,6 +83,46 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
       dispatches++;
       return route.abort();
     });
+    // Fail the first document upload only. The image and retry use real storage.
+    let failDocument = true;
+    await page.route("**/api/attachments", route => {
+      if (failDocument && route.request().postDataJSON().name === "notes.csv") {
+        failDocument = false;
+        return route.fulfill({ status: 500, json: { code: "internal", message: "disk full" } });
+      }
+      return route.continue();
+    });
+    await page.getByTestId("composer-attach").click();
+    const choosing = page.waitForEvent("filechooser");
+    await page.getByTestId("composer-pick-files").click();
+    const uploaded = () => page.waitForResponse(r => r.url() === baseUrl + "/api/attachments" && r.ok());
+    const imageUpload = uploaded();
+    const csv = Buffer.from("name,value\na,1\n");
+    await (await choosing).setFiles([
+      { name: "notes.csv", mimeType: "text/csv", buffer: csv },
+      { name: "pixel.png", mimeType: "image/png", buffer: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64") },
+    ]);
+    const image = await (await imageUpload).json();
+    await page.getByLabel("Close attach panel").click();
+    await page.getByTestId("composer-upload-error").waitFor();
+    await send.click();
+    await page.getByText(/Retry or remove it before sending/).first().waitFor();
+    record("document-blocked", image.name === "pixel.png" && await input.inputValue() === draft
+      && dispatches === 0, "failed document keeps draft and mixed selection");
+    const retry = uploaded();
+    await page.getByLabel("Retry upload for notes.csv").click();
+    const response = await retry;
+    const file = await response.json();
+    await page.getByTestId("composer-upload-error").waitFor({ state: "hidden" });
+    const download = await page.request.get(baseUrl + "/api/attachments/" + encodeURIComponent(file.id), {
+      headers: { authorization: (await response.request().allHeaders()).authorization },
+    });
+    record("document-retry", file.name === "notes.csv" && !file.dataBase64 && download.ok()
+      && download.headers()["content-type"] === "text/csv" && (await download.body()).equals(csv),
+      "retried CSV reads back with matching bytes and MIME");
+    for (const name of ["notes.csv", "pixel.png"]) await page.getByLabel("Remove " + name).click();
+    await page.getByTestId("composer-attachments").waitFor({ state: "hidden" });
     const dismiss = page.getByLabel("Dismiss mention suggestions");
     for (const [key, accept, expected] of [
       ["ArrowUp", "Tab", "@probe7.txt "],

@@ -9,13 +9,15 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use cgear_contracts::{
-    AuthScope, CommandReceipt, IsoDateTime, OrchestrationCommand, PairingExchangeRequest,
-    PairingExchangeResponse, PeerLinkId, PeerLinkRecord, ProjectShell, RpcError, RuntimeMode,
-    ThreadDetail, ThreadId, WsClientFrame, WsServerFrame, narrow_runtime_mode,
+    AuthScope, CommandReceipt, EnvironmentDescriptor, EnvironmentId, IsoDateTime,
+    OrchestrationCommand, PROTOCOL_VERSION, PairingExchangeRequest, PairingExchangeResponse,
+    PeerLinkId, PeerLinkRecord, PeerLinkRemoveResult, ProjectShell, RpcError, RuntimeMode, ThreadDetail, ThreadId,
+    WsClientFrame, WsServerFrame, narrow_runtime_mode,
 };
 use cgear_core::{Database, PeerStore};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
@@ -32,6 +34,8 @@ pub const HEADER_PEER_LINK_ID: &str = "x-cgear-peer-link-id";
 
 const DEFAULT_PEER_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDOFF_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+const PEER_PROBE_TIMEOUT_LOOPBACK: Duration = Duration::from_secs(3);
+const PEER_PROBE_TIMEOUT_REMOTE: Duration = Duration::from_secs(10);
 
 /// Builds a shared `PeerHttpClient` for server-to-server peer HTTP calls.
 pub fn build_http_client() -> PeerHttpClient {
@@ -96,6 +100,48 @@ fn token_hint(token: &str) -> String {
     }
 }
 
+fn is_loopback_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn peer_probe_timeout(base_url: &str) -> Duration {
+    if is_loopback_base_url(base_url) {
+        PEER_PROBE_TIMEOUT_LOOPBACK
+    } else {
+        PEER_PROBE_TIMEOUT_REMOTE
+    }
+}
+
+fn is_valid_peer_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.chars().any(char::is_whitespace)
+        && !host.contains(['/', '?', '#', '@'])
+}
+
+fn is_safe_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id != "."
+        && session_id != ".."
+        && !session_id.contains("..")
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
 fn extract_error_body(status: u16, text: &str) -> String {
     if let Ok(rpc) = serde_json::from_str::<RpcError>(text) {
         return rpc.message;
@@ -103,11 +149,177 @@ fn extract_error_body(status: u16, text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         format!("HTTP {status}")
-    } else if trimmed.len() <= 500 {
+    } else if trimmed.chars().count() <= 500 {
         trimmed.to_owned()
     } else {
-        format!("{}...", &trimmed[..500])
+        let prefix: String = trimmed.chars().take(500).collect();
+        format!("{prefix}...")
     }
+}
+
+fn read_local_environment_id(db: &Database) -> Result<Option<EnvironmentId>> {
+    let raw: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT value FROM environment_meta WHERE key = 'environment_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to read local environment_id")?;
+    Ok(raw
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(EnvironmentId::new))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteRevocationOutcome {
+    ended_there: bool,
+    status: &'static str,
+    error: Option<String>,
+}
+
+impl RemoteRevocationOutcome {
+    fn revoked() -> Self {
+        Self {
+            ended_there: true,
+            status: "revoked",
+            error: None,
+        }
+    }
+
+    fn unconfirmed(status: &'static str, error: impl Into<String>) -> Self {
+        Self {
+            ended_there: false,
+            status,
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// Fetches the remote peer's unauthenticated `EnvironmentDescriptor`.
+/// Never sends bearer tokens or pairing codes.
+pub async fn peer_get_environment(
+    client: &PeerHttpClient,
+    base_url: &str,
+) -> Result<EnvironmentDescriptor> {
+    let base = base_url.trim().trim_end_matches('/');
+    let url = format!("{base}/api/environment");
+    let response = client
+        .get(&url)
+        .timeout(peer_probe_timeout(base))
+        .send()
+        .await
+        .with_context(|| format!("failed to reach peer at {base}"))?;
+    let status = response.status();
+    let text = response.text();
+    if !response.is_success() {
+        bail!(
+            "peer {base} rejected GET /api/environment: {}",
+            extract_error_body(status, &text)
+        );
+    }
+    let descriptor: EnvironmentDescriptor = serde_json::from_str(&text)
+        .with_context(|| format!("invalid environment descriptor JSON from {base}"))?;
+    if descriptor.environment_id.as_str().trim().is_empty() {
+        bail!("peer {base} returned an empty environmentId");
+    }
+    Ok(descriptor)
+}
+
+/// Best-effort revocation of the exact session created for a peer link.
+///
+/// Always verifies the target address still answers as `expected_environment_id`
+/// via unauthenticated `GET /api/environment` before sending the bearer token.
+/// Never guesses a session ID from `GET /api/sessions`.
+async fn revoke_remote_session(
+    client: &PeerHttpClient,
+    base_url: &str,
+    expected_environment_id: &EnvironmentId,
+    token: &str,
+    remote_session_id: Option<&str>,
+) -> RemoteRevocationOutcome {
+    let Some(session_id) = remote_session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return RemoteRevocationOutcome::unconfirmed(
+            "no_remote_session_id",
+            "No remote session ID was recorded for this link; remote revocation is unconfirmed.",
+        );
+    };
+    if !is_safe_session_id(session_id) {
+        return RemoteRevocationOutcome::unconfirmed(
+            "invalid_remote_session_id",
+            "Recorded remote session ID is invalid; refusing to call remote delete endpoint.",
+        );
+    }
+    if token.trim().is_empty() {
+        return RemoteRevocationOutcome::unconfirmed(
+            "missing_token",
+            "No bearer token was available for this link; remote revocation is unconfirmed.",
+        );
+    }
+
+    let probed = match peer_get_environment(client, base_url).await {
+        Ok(descriptor) => descriptor,
+        Err(err) => {
+            return RemoteRevocationOutcome::unconfirmed("unreachable", err.to_string());
+        }
+    };
+    if probed.environment_id != *expected_environment_id {
+        return RemoteRevocationOutcome::unconfirmed(
+            "identity_mismatch",
+            format!(
+                "Peer address {base_url} answered as environment `{}` instead of expected `{expected_environment_id}`; bearer token was not sent and remote revocation is unconfirmed.",
+                probed.environment_id
+            ),
+        );
+    }
+
+    let base = base_url.trim().trim_end_matches('/');
+    let url = format!("{base}/api/sessions/{session_id}");
+    let response = match client
+        .delete(&url)
+        .timeout(peer_probe_timeout(base))
+        .bearer_auth(token)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return RemoteRevocationOutcome::unconfirmed(
+                "unreachable",
+                format!("Failed to reach peer {base} to revoke session {session_id}: {err}"),
+            );
+        }
+    };
+    let status = response.status();
+    let text = response.text();
+    if response.is_success() {
+        let confirmed = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("ok").and_then(Value::as_bool))
+            == Some(true);
+        if confirmed {
+            return RemoteRevocationOutcome::revoked();
+        }
+        return RemoteRevocationOutcome::unconfirmed(
+            "remote_error",
+            format!(
+                "Peer {base} returned HTTP {status} without `{{\"ok\":true}}` when revoking session {session_id}."
+            ),
+        );
+    }
+    let detail = extract_error_body(status, &text);
+    let kind = match status {
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not_found",
+        _ => "remote_error",
+    };
+    RemoteRevocationOutcome::unconfirmed(
+        kind,
+        format!("Peer {base} did not confirm revoking session {session_id} (HTTP {status}): {detail}"),
+    )
 }
 
 /// Looks up an active (non-revoked) peer link and its bearer token by `PeerLinkId`.
@@ -157,8 +369,8 @@ pub fn find_active_peer_by_id_or_env(
     bail!("no active peer link found for environment or link `{target}`")
 }
 
-/// Exchanges a single-use pairing code with a remote `cgear-server` and stores the resulting
-/// `PeerLinkRecord` + raw token in `peer_links`.
+/// Probes the remote peer's identity, exchanges a single-use pairing code with it,
+/// and atomically stores the resulting `PeerLinkRecord`, raw token, and remote session ID.
 pub async fn pair_with_remote(
     client: &PeerHttpClient,
     db: &std::sync::Mutex<Database>,
@@ -171,14 +383,53 @@ pub async fn pair_with_remote(
     local_device_label: String,
 ) -> Result<PeerLinkRecord> {
     let host = host.trim();
-    if host.is_empty() {
-        bail!("peer host must not be empty");
+    if !is_valid_peer_host(host) {
+        bail!("peer host must be a non-empty hostname or IP address without path or query characters");
     }
     let code = code.trim();
     if code.is_empty() {
         bail!("pairing invite code must not be empty");
     }
     let base_url = build_base_url(host, port, use_tls);
+
+    // Probe peer identity without sending any credentials or consuming the single-use invite code.
+    let probed = peer_get_environment(client, &base_url).await?;
+    if probed.protocol_version != PROTOCOL_VERSION {
+        bail!(
+            "peer {base_url} uses protocol version {}, expected {PROTOCOL_VERSION}",
+            probed.protocol_version
+        );
+    }
+
+    let local_env_id = {
+        let guard = db.lock().expect("database mutex poisoned");
+        let local_env_id = read_local_environment_id(&guard)?;
+        if local_env_id.as_ref() == Some(&probed.environment_id) {
+            bail!(
+                "cannot pair this environment with itself ({})",
+                probed.environment_id
+            );
+        }
+        if let Some(existing) =
+            PeerStore::get_active_peer_link_by_environment(guard.connection(), &probed.environment_id)?
+        {
+            if existing.peer_base_url == base_url {
+                bail!(
+                    "peer environment `{}` is already linked (link `{}`); unlink it first to re-pair",
+                    probed.environment_id,
+                    existing.id
+                );
+            }
+            bail!(
+                "peer environment `{}` is already linked at `{}` (link `{}`); unlink it first before pairing at `{base_url}`",
+                probed.environment_id,
+                existing.peer_base_url,
+                existing.id
+            );
+        }
+        local_env_id
+    };
+
     let url = format!("{base_url}/api/pairing/exchange");
     let req_body = PairingExchangeRequest {
         code: code.to_owned(),
@@ -202,6 +453,37 @@ pub async fn pair_with_remote(
     let exchange: PairingExchangeResponse = serde_json::from_str(&text)
         .with_context(|| format!("invalid pairing exchange response from {base_url}"))?;
 
+    if exchange.session_id.as_str().trim().is_empty()
+        || !is_safe_session_id(exchange.session_id.as_str().trim())
+    {
+        bail!("peer {base_url} returned an invalid sessionId during pairing exchange");
+    }
+    if exchange.access_token.trim().is_empty() {
+        bail!("peer {base_url} returned an empty accessToken during pairing exchange");
+    }
+    if exchange.environment.environment_id.as_str().trim().is_empty() {
+        bail!("peer {base_url} returned an empty environmentId during pairing exchange");
+    }
+    if exchange.environment.protocol_version != PROTOCOL_VERSION {
+        bail!(
+            "peer {base_url} returned incompatible protocol version {} during pairing exchange (expected {PROTOCOL_VERSION})",
+            exchange.environment.protocol_version
+        );
+    }
+    if exchange.environment.environment_id != probed.environment_id {
+        bail!(
+            "peer {base_url} changed identity during pairing (probed `{}`, exchange returned `{}`); link was not saved and the issued remote session could not be confirmed revoked",
+            probed.environment_id,
+            exchange.environment.environment_id
+        );
+    }
+    if local_env_id.as_ref() == Some(&exchange.environment.environment_id) {
+        bail!(
+            "cannot pair this environment with itself ({}); link was not saved and the issued remote session could not be confirmed revoked",
+            exchange.environment.environment_id
+        );
+    }
+
     let effective_mode = match max_runtime_mode {
         Some(requested) => narrow_runtime_mode(exchange.max_runtime_mode, requested),
         None => exchange.max_runtime_mode,
@@ -215,15 +497,45 @@ pub async fn pair_with_remote(
         id: PeerLinkId::generate(),
         peer_environment_id: exchange.environment.environment_id,
         peer_name,
-        peer_base_url: base_url,
+        peer_base_url: base_url.clone(),
         max_runtime_mode: effective_mode,
         access_token_hint: token_hint(&exchange.access_token),
         created_at: IsoDateTime::now(),
         revoked_at: None,
     };
 
-    let guard = db.lock().expect("database mutex poisoned");
-    PeerStore::insert_peer_link(guard.connection(), &record, &exchange.access_token)?;
+    let insert_result = {
+        let mut guard = db.lock().expect("database mutex poisoned");
+        guard.transaction(|tx| -> Result<()> {
+            PeerStore::insert_peer_link_with_remote_session(
+                tx,
+                &record,
+                &exchange.access_token,
+                exchange.session_id.as_str().trim(),
+            )
+        })
+    };
+    if let Err(err) = insert_result {
+        // Only clean up the session minted by this failed attempt; never touch any existing link.
+        let cleanup = revoke_remote_session(
+            client,
+            &base_url,
+            &probed.environment_id,
+            &exchange.access_token,
+            Some(exchange.session_id.as_str().trim()),
+        )
+        .await;
+        if cleanup.ended_there {
+            bail!(
+                "failed to save peer link ({err}); the newly issued remote session was revoked"
+            );
+        }
+        let reason = cleanup.error.unwrap_or_else(|| cleanup.status.to_owned());
+        bail!(
+            "failed to save peer link ({err}); remote session cleanup was unconfirmed ({}: {reason})",
+            cleanup.status
+        );
+    }
     Ok(record)
 }
 
@@ -396,27 +708,83 @@ pub(crate) async fn post_peer_link_pair(
     Ok(Json(record))
 }
 
+enum UnlinkClaim {
+    AlreadyRevoked,
+    Revoked {
+        record: PeerLinkRecord,
+        token: String,
+        remote_session_id: Option<String>,
+    },
+}
+
 pub(crate) async fn delete_peer_link(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(link_id): Path<String>,
-) -> ApiResult<Value> {
+) -> ApiResult<PeerLinkRemoveResult> {
     authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
     let id = PeerLinkId::new(link_id);
-    let db = state
-        .orchestrator
-        .db()
-        .lock()
-        .expect("database mutex poisoned");
-    let exists = PeerStore::get_peer_link(db.connection(), &id)
+    let claim = {
+        let mut db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        db.transaction(|tx| -> anyhow::Result<Option<UnlinkClaim>> {
+            let Some((record, token)) = PeerStore::get_peer_link_with_token(tx, &id)? else {
+                return Ok(None);
+            };
+            if record.revoked_at.is_some() {
+                return Ok(Some(UnlinkClaim::AlreadyRevoked));
+            }
+            let remote_session_id = PeerStore::get_peer_link_remote_session(tx, &id)?;
+            let revoked = PeerStore::revoke_peer_link(tx, &id, &IsoDateTime::now())?;
+            if !revoked {
+                return Ok(Some(UnlinkClaim::AlreadyRevoked));
+            }
+            Ok(Some(UnlinkClaim::Revoked {
+                record,
+                token,
+                remote_session_id,
+            }))
+        })
         .map_err(|err| ApiError::internal(err.to_string()))?
-        .is_some();
-    if !exists {
+    };
+
+    let Some(claim) = claim else {
         return Err(ApiError::not_found(format!("Peer link {id} not found.")));
-    }
-    PeerStore::revoke_peer_link(db.connection(), &id, &IsoDateTime::now())
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(Json(json!({ "ok": true })))
+    };
+    let UnlinkClaim::Revoked {
+        record,
+        token,
+        remote_session_id,
+    } = claim
+    else {
+        return Ok(Json(PeerLinkRemoveResult {
+            ok: true,
+            removed: false,
+            ended_there: false,
+            remote_status: "already_revoked".to_owned(),
+            remote_error: None,
+        }));
+    };
+
+    let outcome = revoke_remote_session(
+        &state.http_client,
+        &record.peer_base_url,
+        &record.peer_environment_id,
+        &token,
+        remote_session_id.as_deref(),
+    )
+    .await;
+
+    Ok(Json(PeerLinkRemoveResult {
+        ok: true,
+        removed: true,
+        ended_there: outcome.ended_there,
+        remote_status: outcome.status.to_owned(),
+        remote_error: outcome.error,
+    }))
 }
 
 // --- WebSocket PeerThreadRelay ---

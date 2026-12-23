@@ -131,8 +131,13 @@ export function PairingDialog(props: PairingDialogProps) {
     peerError.set(null);
     peerSuccess.set(null);
     try {
-      await props.registry.revokePeerLink(env, link.id);
-      peerSuccess.set(`Revoked ${link.peerName}.`);
+      const result = await props.registry.revokePeerLink(env, link.id);
+      if (props.registry.activeEnvironmentId() !== env) return;
+      if (result.endedThere) {
+        peerSuccess.set(`Removed ${link.peerName} and ended the remote session.`);
+      } else {
+        peerError.set(`Removed ${link.peerName} locally. Remote sign-out was not confirmed. Revoke this session on ${link.peerName}.`);
+      }
     } catch (revokeError) {
       peerError.set(describeError(revokeError));
     } finally {

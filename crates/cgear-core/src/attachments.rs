@@ -346,13 +346,22 @@ fn mime_type_for_extension(ext: &str) -> &'static str {
         "pdf" => "application/pdf",
         "json" => "application/json",
         "md" => "text/markdown; charset=utf-8",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "csv" => "text/csv",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "rs" => "text/x-rust",
+        "ts" | "tsx" => "text/typescript",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
 
 fn sanitize_display_name(name: &str, ext: &str) -> String {
-    let trimmed = name.trim();
+    let cleaned = name.replace(['\r', '\n', '\0'], "");
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return format!("attachment.{ext}");
     }
@@ -456,6 +465,21 @@ mod tests {
     fn temp_store(label: &str) -> (AttachmentStore, PathBuf) {
         let dir = std::env::temp_dir().join(format!("cgear-att-test-{label}-{}", Uuid::new_v4()));
         (AttachmentStore::new(dir.clone()), dir)
+    }
+
+    #[test]
+    fn document_metadata_survives_readback() {
+        let (store, dir) = temp_store("documents");
+        for ext in ["docx", "xlsx", "pptx", "csv", "yaml", "toml", "rs", "ts"] {
+            let name = format!("a/b\\fi\rle\n\0.{ext}");
+            let saved = store.save_bytes(&name, "", b"sample").unwrap();
+            assert_eq!(saved.name, format!("file.{ext}"));
+            let (bytes, mime) = store.read(&saved.id).unwrap().unwrap();
+            assert_eq!(bytes, b"sample");
+            assert_eq!(mime, saved.mime_type);
+            assert_ne!(mime, "application/octet-stream");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import type { InputRef, ScrollRef } from "nsh";
-import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, Image, keymap, Picker, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
 import type {
@@ -27,6 +27,27 @@ import {
   runtimeModeAllowed,
   withModelOption,
 } from "./logic";
+import {
+  MAX_ATTACHMENT_BYTES,
+  PICKER_UNAVAILABLE_FILES_MESSAGE,
+  PICKER_UNAVAILABLE_IMAGES_MESSAGE,
+  type AttachmentUploadStatus,
+  type WebFileLike,
+  attachmentSendBlockReason,
+  attachmentStatusLabel,
+  basenameOf,
+  classifyAttachmentFile,
+  describeUploadFailure,
+  failedDocumentUploadBanner,
+  formatAttachmentRejectionSummary,
+  guessMimeTypeForName,
+  isSupportedRasterImageMimeType,
+  parseDataUrlBase64,
+  resolveFileAttachmentMimeType,
+  sanitizeAttachmentName,
+  stripInlineBinary,
+  validatePickedFile,
+} from "./composerAttachments";
 import { UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
@@ -59,57 +80,37 @@ function detectMention(text: string): { query: string; startIndex: number } | nu
   return { query, startIndex: atIndex };
 }
 
-function basenameOf(path: string): string {
-  const normalized = path.replace(/\\/g, "/");
-  const idx = normalized.lastIndexOf("/");
-  return idx === -1 ? normalized : normalized.slice(idx + 1) || normalized;
-}
-
-function guessMimeType(path: string): string {
-  const lower = path.toLowerCase();
-  if (lower.endsWith(".png")) return "image/png";
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".gif")) return "image/gif";
-  if (lower.endsWith(".webp")) return "image/webp";
-  if (lower.endsWith(".svg")) return "image/svg+xml";
-  if (lower.endsWith(".json")) return "application/json";
-  if (lower.endsWith(".md")) return "text/markdown";
-  if (lower.endsWith(".ts") || lower.endsWith(".tsx")) return "text/typescript";
-  if (lower.endsWith(".js") || lower.endsWith(".jsx")) return "text/javascript";
-  if (lower.endsWith(".rs")) return "text/x-rust";
-  return "text/plain";
-}
-
 function parseImageAttachmentInput(
   raw: string,
   customName: string,
-): { attachment: ChatAttachment } | { error: string } {
+): { attachment: ChatAttachment; isNativeRaster: boolean } | { error: string } {
   const trimmed = raw.trim();
   if (trimmed === "") {
     return { error: "Paste an image data URL or base64 payload." };
   }
 
-  let mimeType = "image/png";
-  let dataBase64 = trimmed;
+  let hasDataPrefix = false;
   if (trimmed.startsWith("data:")) {
-    const match = /^data:([^;,]+)?(?:;base64)?,([\s\S]+)$/i.exec(trimmed);
-    if (match === null) {
+    hasDataPrefix = true;
+    const commaIdx = trimmed.indexOf(",");
+    if (commaIdx === -1) {
       return { error: "Invalid data URL. Expected data:image/png;base64,…" };
     }
-    mimeType = (match[1] ?? "image/png").trim().toLowerCase();
-    dataBase64 = (match[2] ?? "").replace(/\s+/g, "");
-  } else {
-    dataBase64 = trimmed.replace(/\s+/g, "");
   }
 
-  if (dataBase64 === "") {
-    return { error: "Image payload is empty." };
+  const parsed = parseDataUrlBase64(trimmed, "image/png");
+  if ("error" in parsed) {
+    return {
+      error: hasDataPrefix ? "Image payload is empty." : parsed.error,
+    };
   }
 
-  const padding = dataBase64.endsWith("==") ? 2 : dataBase64.endsWith("=") ? 1 : 0;
-  const sizeBytes = Math.max(0, Math.floor((dataBase64.length * 3) / 4) - padding);
+  const { mimeType, dataBase64, sizeBytes } = parsed;
   const ext = mimeType.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
-  const name = customName.trim() !== "" ? customName.trim() : `image-${Date.now()}.${ext}`;
+  const name =
+    customName.trim() !== ""
+      ? sanitizeAttachmentName(customName, `image-${Date.now()}.${ext}`)
+      : `image-${Date.now()}.${ext}`;
 
   return {
     attachment: {
@@ -119,13 +120,8 @@ function parseImageAttachmentInput(
       dataBase64,
       sizeBytes,
     },
+    isNativeRaster: isSupportedRasterImageMimeType(mimeType),
   };
-}
-
-interface WebFileLike {
-  name?: string;
-  type?: string;
-  size?: number;
 }
 
 interface WebClipboardItemLike {
@@ -276,24 +272,12 @@ function persistComposerList(
   }
 }
 
-function isImageMimeType(mimeType: string | undefined): boolean {
-  return (mimeType ?? "").trim().toLowerCase().startsWith("image/");
-}
-
 function hasImagePreview(attachment: ChatAttachment): boolean {
   return (
-    isImageMimeType(attachment.mimeType) &&
+    isSupportedRasterImageMimeType(attachment.mimeType) &&
     attachment.dataBase64 !== undefined &&
     attachment.dataBase64.trim() !== ""
   );
-}
-
-function isSelectableImageFile(file: WebFileLike): boolean {
-  if (isImageMimeType(file.type)) return true;
-  if ((file.type ?? "").trim() === "" && file.name !== undefined) {
-    return isImageMimeType(guessMimeType(file.name));
-  }
-  return false;
 }
 
 function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
@@ -301,7 +285,7 @@ function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
   const seen = new Set<WebFileLike>();
   const push = (file: WebFileLike | null | undefined) => {
     if (file === null || file === undefined) return;
-    if (!isImageMimeType(file.type)) return;
+    if (classifyAttachmentFile(file) !== "image") return;
     if (seen.has(file)) return;
     seen.add(file);
     files.push(file);
@@ -312,7 +296,7 @@ function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
       if (item === null || item === undefined) continue;
-      if (!isImageMimeType(item.type)) continue;
+      if (classifyAttachmentFile({ type: item.type }) !== "image") continue;
       push(item.getAsFile?.());
     }
   }
@@ -329,10 +313,23 @@ function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
   return files;
 }
 
-function readImageFileAsDataUrl(
+function readFileAsDataUrl(
   globals: WebHostGlobals,
   file: WebFileLike,
+  failureLabel: string,
 ): Promise<string> {
+  if (!globals.FileReader && file.arrayBuffer) {
+    return file.arrayBuffer().then((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      // Encode complete triples in bounded chunks so only the last chunk has padding.
+      const parts: string[] = [];
+      const chunk = 3 * 1024;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        parts.push(btoa(String.fromCharCode(...bytes.subarray(i, i + chunk))));
+      }
+      return `data:${file.type || "application/octet-stream"};base64,${parts.join("")}`;
+    });
+  }
   return new Promise((resolve, reject) => {
     const Reader = globals.FileReader;
     if (Reader === undefined) {
@@ -344,10 +341,10 @@ function readImageFileAsDataUrl(
       if (typeof reader.result === "string") {
         resolve(reader.result);
       } else {
-        reject(new Error("The image could not be read."));
+        reject(new Error(failureLabel));
       }
     };
-    reader.onerror = () => reject(new Error("The image could not be read."));
+    reader.onerror = () => reject(new Error(failureLabel));
     reader.readAsDataURL(file);
   });
 }
@@ -366,12 +363,30 @@ export function ChatComposer(props: ChatComposerProps) {
 
   // Attachments state
   const attachments = signal<ChatAttachment[]>([]);
+  const attachmentStatuses = signal<Record<string, AttachmentUploadStatus>>({});
   const attachPanelOpen = signal(false);
   const attachTab = signal<"file" | "image">("file");
   const attachFilePath = signal("");
   const attachImageData = signal("");
   const attachImageName = signal("");
   const attachError = signal<string | null>(null);
+  const pendingUploadSources = new Map<
+    string,
+    { file?: WebFileLike; dataBase64?: string; name: string; mimeType: string; sizeBytes?: number }
+  >();
+  let attachmentContextGeneration = 0;
+  const pendingImages = signal(0);
+  const trackImages = async (work: () => Promise<void>) => {
+    const generation = attachmentContextGeneration;
+    pendingImages.update((count) => count + 1);
+    try {
+      await work();
+    } finally {
+      if (generation === attachmentContextGeneration) pendingImages.update((count) => count - 1);
+    }
+  };
+  let lastUploadErrorMessage: string | null = null;
+  let lastSendBlockError: string | null = null;
 
   // Inline queued-run editing state
   const editingQueuedRunId = signal<string | null>(null);
@@ -390,7 +405,7 @@ export function ChatComposer(props: ChatComposerProps) {
   let historyKeyGate = false;
   let composerInput: InputRef | undefined;
   const webHost = globalThis as unknown as WebHostGlobals;
-  let imagePickerInput: WebFileInputLike | null = null;
+  let filePickerInput: WebFileInputLike | null = null;
 
   const store = computed(() => props.registry.activeStore());
   const targetThreadId = computed<ThreadId | null>(() =>
@@ -427,7 +442,13 @@ export function ChatComposer(props: ChatComposerProps) {
       mentionSuggestions.set([]);
       mentionLoading.set(false);
       dismissedMentionDraft.set(null);
+      attachmentContextGeneration += 1;
+      pendingImages.set(0);
+      pendingUploadSources.clear();
       attachments.set([]);
+      attachmentStatuses.set({});
+      lastUploadErrorMessage = null;
+      lastSendBlockError = null;
       historyIndex.set(-1);
       historyDraft.set("");
       editingQueuedRunId.set(null);
@@ -622,7 +643,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const hasContent = computed(
     () => draft().trim() !== "" || attachments().length > 0,
   );
-  const canSend = computed(() => busyAction() === null && hasContent());
+  const canSend = computed(() => busyAction() === null && pendingImages() === 0 && hasContent());
   const supportsActiveSteering = computed(() => {
     const selection = activeThread()?.modelSelection ?? modelSelection();
     if (selection === null) return false;
@@ -907,27 +928,60 @@ export function ChatComposer(props: ChatComposerProps) {
     }, { when: "always", overFocused: true }));
   });
 
+  const setAttachmentStatus = (id: string, status: AttachmentUploadStatus) => {
+    attachmentStatuses.update((current) => ({ ...current, [id]: status }));
+  };
+
+  const replaceAttachmentStatus = (
+    oldId: string,
+    newId: string,
+    status: AttachmentUploadStatus,
+  ) => {
+    attachmentStatuses.update((current) => {
+      const next = { ...current };
+      if (oldId !== newId) delete next[oldId];
+      next[newId] = status;
+      return next;
+    });
+  };
+
+  const removeAttachmentStatus = (id: string) => {
+    attachmentStatuses.update((current) => {
+      if (!(id in current)) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const uploadErrorBanner = computed(() =>
+    failedDocumentUploadBanner(attachments(), attachmentStatuses()),
+  );
+
   const addFileAttachment = () => {
     const path = attachFilePath().trim();
     if (path === "") {
       attachError.set("Enter a workspace file path.");
       return;
     }
+    const id = crypto.randomUUID();
+    const name = sanitizeAttachmentName(basenameOf(path));
     attachError.set(null);
     attachments.update((list) => [
       ...list,
       {
-        id: crypto.randomUUID(),
-        name: basenameOf(path),
-        mimeType: guessMimeType(path),
+        id,
+        name,
+        mimeType: guessMimeTypeForName(path),
         filePath: path,
       },
     ]);
+    setAttachmentStatus(id, { status: "ready", source: "workspace" });
     attachFilePath.set("");
   };
 
   const attachmentImageSrc = (attachment: ChatAttachment): string | null => {
-    if (!isImageMimeType(attachment.mimeType)) return null;
+    if (!isSupportedRasterImageMimeType(attachment.mimeType)) return null;
     if (attachment.dataBase64 !== undefined && attachment.dataBase64.trim() !== "") {
       return `data:${attachment.mimeType};base64,${attachment.dataBase64}`;
     }
@@ -939,24 +993,175 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const persistImageAttachment = async (
     attachment: ChatAttachment,
-  ): Promise<ChatAttachment> => {
+  ): Promise<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> => {
     const envId = props.registry.activeEnvironmentId();
     if (
       envId === null ||
       attachment.dataBase64 === undefined ||
       attachment.dataBase64.trim() === ""
     ) {
-      return attachment;
+      return {
+        attachment,
+        status: { status: "ready", source: "inline-image" },
+      };
     }
     try {
-      return await props.registry.uploadAttachment(envId, {
+      const stored = await props.registry.uploadAttachment(envId, {
         name: attachment.name,
         mimeType: attachment.mimeType,
         dataBase64: attachment.dataBase64,
       });
+      return {
+        attachment: stripInlineBinary(stored),
+        status: { status: "ready", source: "uploaded" },
+      };
     } catch {
-      return attachment;
+      // Preserve existing inline preview/send fallback for raster images.
+      return {
+        attachment,
+        status: { status: "ready", source: "inline-image" },
+      };
     }
+  };
+
+  const uploadDocumentAttachment = async (localId: string) => {
+    const source = pendingUploadSources.get(localId);
+    if (source === undefined) {
+      const reason = `File data for this attachment is unavailable. Remove and attach it again.`;
+      setAttachmentStatus(localId, { status: "failed", reason });
+      lastUploadErrorMessage = reason;
+      attachError.set(reason);
+      return;
+    }
+
+    const generation = attachmentContextGeneration;
+    const envId = props.registry.activeEnvironmentId();
+    if (envId === null) {
+      const reason = `Failed to upload '${source.name}': no environment is connected.`;
+      setAttachmentStatus(localId, { status: "failed", reason });
+      lastUploadErrorMessage = reason;
+      attachError.set(reason);
+      return;
+    }
+
+    setAttachmentStatus(localId, { status: "uploading" });
+    try {
+      let dataBase64 = source.dataBase64;
+      if (dataBase64 === undefined) {
+        if (source.file === undefined) {
+          throw new Error("The selected file is unavailable.");
+        }
+        const dataUrl = await readFileAsDataUrl(
+          webHost,
+          source.file,
+          `Could not read '${source.name}'.`,
+        );
+        const parsed = parseDataUrlBase64(dataUrl, source.mimeType);
+        if ("error" in parsed) {
+          throw new Error(parsed.error);
+        }
+        if (parsed.sizeBytes > MAX_ATTACHMENT_BYTES) {
+          throw new Error(
+            `'${source.name}' exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} upload limit.`,
+          );
+        }
+        dataBase64 = parsed.dataBase64;
+      }
+
+      if (
+        generation !== attachmentContextGeneration ||
+        !untracked(() => attachments().some((entry) => entry.id === localId))
+      ) {
+        return;
+      }
+
+      const stored = stripInlineBinary(
+        await props.registry.uploadAttachment(envId, {
+          name: source.name,
+          mimeType: source.mimeType,
+          dataBase64,
+        }),
+      );
+
+      if (
+        generation !== attachmentContextGeneration ||
+        !untracked(() => attachments().some((entry) => entry.id === localId))
+      ) {
+        return;
+      }
+
+      const normalizedStored: ChatAttachment = {
+        ...stored,
+        name: sanitizeAttachmentName(stored.name || source.name, source.name),
+        mimeType: stored.mimeType || source.mimeType,
+        sizeBytes: stored.sizeBytes ?? source.sizeBytes,
+      };
+      pendingUploadSources.delete(localId);
+      attachments.update((list) =>
+        list.map((entry) => (entry.id === localId ? normalizedStored : entry)),
+      );
+      replaceAttachmentStatus(localId, normalizedStored.id, {
+        status: "ready",
+        source: "uploaded",
+      });
+      if (
+        failedDocumentUploadBanner(
+          untracked(() => attachments()),
+          untracked(() => attachmentStatuses()),
+        ) === null
+      ) {
+        if (lastUploadErrorMessage !== null && attachError() === lastUploadErrorMessage) {
+          attachError.set(null);
+        }
+        lastUploadErrorMessage = null;
+        if (lastSendBlockError !== null && error() === lastSendBlockError) {
+          error.set(null);
+        }
+        lastSendBlockError = null;
+      }
+    } catch (uploadError) {
+      if (
+        generation !== attachmentContextGeneration ||
+        !untracked(() => attachments().some((entry) => entry.id === localId))
+      ) {
+        return;
+      }
+      const reason = describeUploadFailure(uploadError, source.name);
+      setAttachmentStatus(localId, { status: "failed", reason });
+      lastUploadErrorMessage = reason;
+      attachError.set(reason);
+    }
+  };
+
+  const retryAttachmentUpload = (id: string) => {
+    void uploadDocumentAttachment(id);
+  };
+
+  const stageDocumentAttachment = (input: {
+    file?: WebFileLike;
+    dataBase64?: string;
+    name: string;
+    mimeType: string;
+    sizeBytes?: number;
+  }) => {
+    const localId = crypto.randomUUID();
+    const safeName = sanitizeAttachmentName(input.name);
+    const placeholder: ChatAttachment = {
+      id: localId,
+      name: safeName,
+      mimeType: input.mimeType,
+      ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
+    };
+    pendingUploadSources.set(localId, {
+      ...(input.file !== undefined ? { file: input.file } : {}),
+      ...(input.dataBase64 !== undefined ? { dataBase64: input.dataBase64 } : {}),
+      name: safeName,
+      mimeType: input.mimeType,
+      ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
+    });
+    attachments.update((list) => [...list, placeholder]);
+    setAttachmentStatus(localId, { status: "uploading" });
+    void uploadDocumentAttachment(localId);
   };
 
   const addImageAttachment = () => {
@@ -968,28 +1173,49 @@ export function ChatComposer(props: ChatComposerProps) {
     attachError.set(null);
     attachImageData.set("");
     attachImageName.set("");
-    void persistImageAttachment(parsed.attachment).then((stored) => {
-      attachments.update((list) => [...list, stored]);
+    if (!parsed.isNativeRaster) {
+      stageDocumentAttachment({
+        name: parsed.attachment.name,
+        mimeType: parsed.attachment.mimeType,
+        dataBase64: parsed.attachment.dataBase64,
+        sizeBytes: parsed.attachment.sizeBytes,
+      });
+      return;
+    }
+    const generation = attachmentContextGeneration;
+    void trackImages(async () => {
+      const { attachment, status } = await persistImageAttachment(parsed.attachment);
+      if (generation !== attachmentContextGeneration) return;
+      attachments.update((list) => [...list, attachment]);
+      setAttachmentStatus(attachment.id, status);
     });
   };
 
-  const addImageFiles = async (files: readonly WebFileLike[]) => {
+  const addImageFiles = (files: readonly WebFileLike[]) => trackImages(async () => {
     if (files.length === 0) return;
-    const accepted: ChatAttachment[] = [];
-    let failedCount = 0;
+    const generation = attachmentContextGeneration;
+    const accepted: Array<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> = [];
+    const errors: string[] = [];
     for (const file of files) {
+      const safeName = sanitizeAttachmentName(file.name, "image.png");
       try {
-        const dataUrl = await readImageFileAsDataUrl(webHost, file);
-        const parsed = parseImageAttachmentInput(dataUrl, file.name ?? "");
+        const dataUrl = await readFileAsDataUrl(
+          webHost,
+          file,
+          "The image could not be read.",
+        );
+        const parsed = parseImageAttachmentInput(dataUrl, safeName);
         if ("error" in parsed) {
-          failedCount += 1;
+          errors.push(`'${safeName}' could not be read as an image.`);
           continue;
         }
         const attachment = parsed.attachment;
-        if (!isImageMimeType(attachment.mimeType)) {
-          const guessed = file.name !== undefined ? guessMimeType(file.name) : "image/png";
-          if (!isImageMimeType(guessed)) {
-            failedCount += 1;
+        if (!isSupportedRasterImageMimeType(attachment.mimeType)) {
+          const guessed = guessMimeTypeForName(safeName);
+          if (!isSupportedRasterImageMimeType(guessed)) {
+            errors.push(
+              `'${safeName}' is not a supported image type. Attach GIF, JPEG, PNG, or WebP images.`,
+            );
             continue;
           }
           attachment.mimeType = guessed;
@@ -1001,35 +1227,110 @@ export function ChatComposer(props: ChatComposerProps) {
         ) {
           attachment.sizeBytes = file.size;
         }
+        if ((attachment.sizeBytes ?? 0) > MAX_ATTACHMENT_BYTES) {
+          errors.push(
+            `'${safeName}' exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} upload limit.`,
+          );
+          continue;
+        }
+        if (generation !== attachmentContextGeneration) return;
         accepted.push(await persistImageAttachment(attachment));
       } catch {
-        failedCount += 1;
+        errors.push(`Could not read '${safeName}'.`);
       }
     }
+    if (generation !== attachmentContextGeneration) return;
     if (accepted.length > 0) {
-      attachError.set(null);
-      attachments.update((list) => [...list, ...accepted]);
+      attachments.update((list) => [...list, ...accepted.map((entry) => entry.attachment)]);
+      attachmentStatuses.update((current) => {
+        const next = { ...current };
+        for (const entry of accepted) next[entry.attachment.id] = entry.status;
+        return next;
+      });
     }
-    if (failedCount > 0) {
-      attachError.set(
-        accepted.length > 0
-          ? `Could not read ${failedCount} image${failedCount === 1 ? "" : "s"}.`
-          : "Could not read the selected image.",
-      );
+    const summary = formatAttachmentRejectionSummary(errors);
+    if (summary !== null) {
+      attachError.set(summary);
+    } else if (accepted.length > 0) {
+      attachError.set(null);
+    }
+  });
+
+  const addPickedFiles = async (files: readonly WebFileLike[]) => {
+    if (files.length === 0) return;
+    let reservedCount = untracked(() => attachments().length);
+    const images: WebFileLike[] = [];
+    const errors: string[] = [];
+    let stagedDocuments = 0;
+
+    for (const file of files) {
+      const kind = classifyAttachmentFile(file);
+      const invalid = validatePickedFile(file, kind, reservedCount);
+      if (invalid !== null) {
+        errors.push(invalid.error);
+        continue;
+      }
+      reservedCount += 1;
+      if (kind === "image") {
+        images.push(file);
+        continue;
+      }
+      const safeName = sanitizeAttachmentName(file.name);
+      const mimeType = resolveFileAttachmentMimeType(file);
+      const sizeBytes =
+        typeof file.size === "number" && Number.isFinite(file.size) && file.size >= 0
+          ? file.size
+          : undefined;
+      stagedDocuments += 1;
+      stageDocumentAttachment({
+        file,
+        name: safeName,
+        mimeType,
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+      });
+    }
+
+    const rejectionSummary = formatAttachmentRejectionSummary(errors);
+    if (rejectionSummary !== null) {
+      attachError.set(rejectionSummary);
+    } else if (stagedDocuments > 0 || images.length > 0) {
+      attachError.set(null);
+    }
+
+    if (images.length > 0) {
+      await addImageFiles(images);
+      if (rejectionSummary !== null) {
+        attachError.set(rejectionSummary);
+      }
     }
   };
 
-  const pickImageFiles = () => {
-    const fallbackMessage =
-      "Local image picking is only available in the web app. Paste a data URL or base64 image instead.";
+  const openFilePicker = (options: {
+    accept?: string;
+    tab: "file" | "image";
+    fallbackMessage: string;
+    onSelect: (files: WebFileLike[]) => void;
+  }) => {
     const openFallback = () => {
       attachPanelOpen.set(true);
-      attachTab.set("image");
-      attachError.set(fallbackMessage);
+      attachTab.set(options.tab);
+      attachError.set(options.fallbackMessage);
     };
+    const generation = attachmentContextGeneration;
     const doc = webHost.document;
     if (doc === undefined || typeof doc.createElement !== "function") {
-      openFallback();
+      void Picker.pickFiles({
+        multiple: true,
+        maxSize: MAX_ATTACHMENT_BYTES,
+        ...(options.tab === "image" ? {
+          filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "gif", "webp"] }],
+        } : {}),
+      }).then((picked) => {
+        if (generation !== attachmentContextGeneration || picked.length === 0) return;
+        options.onSelect(picked.map((item) => item.file ?? item));
+      }).catch(() => {
+        if (generation === attachmentContextGeneration) openFallback();
+      });
       return;
     }
     const created = doc.createElement("input");
@@ -1038,10 +1339,10 @@ export function ChatComposer(props: ChatComposerProps) {
       return;
     }
     const input = created as WebFileInputLike;
-    imagePickerInput?.remove?.();
-    imagePickerInput = input;
+    filePickerInput?.remove?.();
+    filePickerInput = input;
     input.type = "file";
-    input.accept = "image/*";
+    input.accept = options.accept ?? "";
     input.multiple = true;
     if (input.style !== undefined) {
       input.style.display = "none";
@@ -1053,24 +1354,15 @@ export function ChatComposer(props: ChatComposerProps) {
       if (selectedFiles !== null && selectedFiles !== undefined) {
         for (let index = 0; index < selectedFiles.length; index += 1) {
           const file = selectedFiles[index];
-          if (file !== null && file !== undefined && isSelectableImageFile(file)) {
+          if (file !== null && file !== undefined) {
             selected.push(file);
           }
         }
       }
       input.remove?.();
-      if (imagePickerInput === input) imagePickerInput = null;
-      if (selected.length === 0) {
-        if (
-          selectedFiles !== null &&
-          selectedFiles !== undefined &&
-          selectedFiles.length > 0
-        ) {
-          attachError.set("Select an image file (PNG, JPEG, GIF, WebP, or SVG).");
-        }
-        return;
-      }
-      void addImageFiles(selected);
+      if (filePickerInput === input) filePickerInput = null;
+      if (generation !== attachmentContextGeneration || selected.length === 0) return;
+      options.onSelect(selected);
     };
     const body = doc.body;
     if (body !== null && body !== undefined && typeof body.appendChild === "function") {
@@ -1078,11 +1370,59 @@ export function ChatComposer(props: ChatComposerProps) {
     }
     if (typeof input.click !== "function") {
       input.remove?.();
-      if (imagePickerInput === input) imagePickerInput = null;
+      if (filePickerInput === input) filePickerInput = null;
       openFallback();
       return;
     }
     input.click();
+  };
+
+  const pickFiles = () => {
+    openFilePicker({
+      tab: "file",
+      fallbackMessage: PICKER_UNAVAILABLE_FILES_MESSAGE,
+      onSelect: (selected) => {
+        void addPickedFiles(selected);
+      },
+    });
+  };
+
+  const pickImageFiles = () => {
+    openFilePicker({
+      accept: "image/png,image/jpeg,image/gif,image/webp",
+      tab: "image",
+      fallbackMessage: PICKER_UNAVAILABLE_IMAGES_MESSAGE,
+      onSelect: (selected) => {
+        const images: WebFileLike[] = [];
+        const errors: string[] = [];
+        let reservedCount = untracked(() => attachments().length);
+        for (const file of selected) {
+          const kind = classifyAttachmentFile(file);
+          if (kind !== "image") {
+            const name = sanitizeAttachmentName(file.name);
+            errors.push(
+              `'${name}' is not a supported image type. Use Choose files for documents or attach GIF, JPEG, PNG, or WebP images.`,
+            );
+            continue;
+          }
+          const invalid = validatePickedFile(file, kind, reservedCount);
+          if (invalid !== null) {
+            errors.push(invalid.error);
+            continue;
+          }
+          reservedCount += 1;
+          images.push(file);
+        }
+        const summary = formatAttachmentRejectionSummary(errors);
+        if (images.length === 0) {
+          if (summary !== null) attachError.set(summary);
+          return;
+        }
+        void addImageFiles(images).then(() => {
+          if (summary !== null) attachError.set(summary);
+        });
+      },
+    });
   };
 
   if (
@@ -1101,19 +1441,50 @@ export function ChatComposer(props: ChatComposerProps) {
     cleanup(() => webHost.removeEventListener?.("paste", onPaste));
   }
   cleanup(() => {
-    imagePickerInput?.remove?.();
-    imagePickerInput = null;
+    attachmentContextGeneration += 1;
+    filePickerInput?.remove?.();
+    filePickerInput = null;
   });
 
   const removeAttachment = (id: string) => {
+    pendingUploadSources.delete(id);
+    removeAttachmentStatus(id);
     attachments.update((list) => list.filter((entry) => entry.id !== id));
+    if (
+      failedDocumentUploadBanner(
+        untracked(() => attachments()),
+        untracked(() => attachmentStatuses()),
+      ) === null
+    ) {
+      if (lastUploadErrorMessage !== null && attachError() === lastUploadErrorMessage) {
+        attachError.set(null);
+      }
+      lastUploadErrorMessage = null;
+    }
+    if (
+      attachmentSendBlockReason(
+        untracked(() => attachments()),
+        untracked(() => attachmentStatuses()),
+      ) === null
+    ) {
+      if (lastSendBlockError !== null && error() === lastSendBlockError) {
+        error.set(null);
+      }
+      lastSendBlockError = null;
+    }
   };
 
   const clearComposer = (clearAttachments: boolean) => {
     draft.set("");
     resetHistoryNavigation();
     if (clearAttachments) {
+      attachmentContextGeneration += 1;
+      pendingImages.set(0);
+      pendingUploadSources.clear();
       attachments.set([]);
+      attachmentStatuses.set({});
+      lastUploadErrorMessage = null;
+      lastSendBlockError = null;
       attachPanelOpen.set(false);
     }
     composerInput?.commitComposition();
@@ -1214,9 +1585,28 @@ export function ChatComposer(props: ChatComposerProps) {
   const runAction = async (kind: "send" | "steer" | "queue") => {
     if (busyAction() !== null) return;
     const text = draft().trim();
+    if (pendingImages() > 0) return;
     const currentAttachments = attachments();
     if (kind === "steer" && text === "") return;
     if (kind !== "steer" && text === "" && currentAttachments.length === 0) return;
+
+    if (kind === "steer" && currentAttachments.length > 0) {
+      lastSendBlockError = "Steering only sends text. Queue the message to include attachments.";
+      error.set(lastSendBlockError);
+      return;
+    }
+    if (currentAttachments.length > 0) {
+      const blockReason = attachmentSendBlockReason(
+        currentAttachments,
+        attachmentStatuses(),
+      );
+      if (blockReason !== null) {
+        lastSendBlockError = blockReason;
+        error.set(blockReason);
+        return;
+      }
+    }
+    lastSendBlockError = null;
 
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
@@ -1588,31 +1978,46 @@ export function ChatComposer(props: ChatComposerProps) {
             </View>
 
             <If when={attachTab() === "file"}>
-              <View class="flex-row items-center gap-2">
-                <Input
-                  value={attachFilePath()}
-                  onChange={({ value }) => attachFilePath.set(value)}
-                  onSubmit={addFileAttachment}
-                  placeholder="src/ui/Timeline.tsx"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  submitBehavior="submit"
-                  testID="composer-attach-file-input"
-                  class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
-                />
-                <UiButton
-                  size="xs"
-                  variant="secondary"
-                  label="Add file"
-                  onPress={addFileAttachment}
-                  testID="composer-attach-file-add"
-                />
+              <View class="gap-1.5">
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    label="Choose files"
+                    accessibilityLabel="Choose files to attach"
+                    onPress={pickFiles}
+                    testID="composer-pick-files"
+                  />
+                  <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
+                    {`PDF, Office, text, code, or images up to ${formatBytes(MAX_ATTACHMENT_BYTES)}`}
+                  </Text>
+                </View>
+                <View class="flex-row items-center gap-2">
+                  <Input
+                    value={attachFilePath()}
+                    onChange={({ value }) => attachFilePath.set(value)}
+                    onSubmit={addFileAttachment}
+                    placeholder="src/ui/Timeline.tsx"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    submitBehavior="submit"
+                    testID="composer-attach-file-input"
+                    class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
+                  />
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    label="Add file"
+                    onPress={addFileAttachment}
+                    testID="composer-attach-file-add"
+                  />
+                </View>
               </View>
             </If>
 
             <If when={attachTab() === "image"}>
               <View class="gap-1.5">
-                <View class="flex-row items-center gap-2">
+                <View class="flex-row flex-wrap items-center gap-2">
                   <UiButton
                     size="xs"
                     variant="secondary"
@@ -1621,11 +2026,11 @@ export function ChatComposer(props: ChatComposerProps) {
                     onPress={pickImageFiles}
                     testID="composer-pick-image"
                   />
-                  <Text class="flex-1 text-xs text-muted-foreground">
-                    Pick local images, or paste a data URL / raw base64 string
+                  <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
+                    Pick PNG, JPEG, GIF, or WebP images, or paste a data URL / base64 string
                   </Text>
                 </View>
-                <View class="flex-row items-center gap-2">
+                <View class="flex-row flex-wrap items-center gap-2">
                   <Input
                     value={attachImageName()}
                     onChange={({ value }) => attachImageName.set(value)}
@@ -1633,9 +2038,9 @@ export function ChatComposer(props: ChatComposerProps) {
                     autoCapitalize="none"
                     autoCorrect={false}
                     testID="composer-attach-image-name"
-                    class="w-48 rounded-md border border-input bg-background px-2.5 py-1 text-xs text-foreground placeholder:text-muted-foreground"
+                    class="min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 py-1 text-xs text-foreground placeholder:text-muted-foreground"
                   />
-                  <Text class="flex-1 text-xs text-muted-foreground">
+                  <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
                     Paste a data:image/...;base64,... URL or raw base64 string
                   </Text>
                 </View>
@@ -1667,6 +2072,14 @@ export function ChatComposer(props: ChatComposerProps) {
         </If>
 
         <UiErrorBanner message={error()} />
+
+        <If when={uploadErrorBanner()}>
+          {(banner) => (
+            <View testID="composer-upload-error">
+              <UiErrorBanner message={banner()} />
+            </View>
+          )}
+        </If>
 
         <If when={queuedEntries().length > 0}>
           <View
@@ -1991,23 +2404,65 @@ export function ChatComposer(props: ChatComposerProps) {
                             !hasImagePreview(item())
                           }
                         >
-                          <View class="h-9 flex-row items-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-2 pr-1">
+                          <View
+                            class="h-9 max-w-full flex-row items-center gap-2 rounded-lg border px-2 pr-1"
+                            classList={{
+                              "border-red-500/40 bg-red-500/10":
+                                attachmentStatuses()[item().id]?.status === "failed",
+                              "border-border/70 bg-muted/40":
+                                attachmentStatuses()[item().id]?.status !== "failed",
+                            }}
+                          >
                             <View class="size-6 shrink-0 items-center justify-center rounded-md bg-background/80">
                               <UiIcon
-                                name={item().filePath !== undefined ? "fileCode" : "paperclip"}
-                                class="size-3.5 shrink-0 tint-muted-foreground"
+                                name={
+                                  attachmentStatuses()[item().id]?.status === "failed"
+                                    ? "alertCircle"
+                                    : item().filePath !== undefined
+                                      ? "fileCode"
+                                      : "file"
+                                }
+                                class={
+                                  attachmentStatuses()[item().id]?.status === "failed"
+                                    ? "size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
+                                    : "size-3.5 shrink-0 tint-muted-foreground"
+                                }
                               />
                             </View>
                             <View class="min-w-0 max-w-44 gap-0.5">
                               <Text class="truncate text-xs font-mono text-foreground">
                                 {item().name}
                               </Text>
-                              <If when={item().sizeBytes !== undefined}>
-                                <Text class="text-xs font-mono text-muted-foreground">
-                                  {formatBytes(item().sizeBytes ?? 0)}
-                                </Text>
+                              <If
+                                when={attachmentStatusLabel(
+                                  attachmentStatuses()[item().id],
+                                  item().sizeBytes,
+                                )}
+                              >
+                                {(label) => (
+                                  <Text
+                                    class="truncate text-xs font-mono"
+                                    classList={{
+                                      "text-red-700 dark:text-red-300":
+                                        attachmentStatuses()[item().id]?.status === "failed",
+                                      "text-muted-foreground":
+                                        attachmentStatuses()[item().id]?.status !== "failed",
+                                    }}
+                                  >
+                                    {label()}
+                                  </Text>
+                                )}
                               </If>
                             </View>
+                            <If when={attachmentStatuses()[item().id]?.status === "failed"}>
+                              <UiIconButton
+                                icon="refresh"
+                                size="xs"
+                                accessibilityLabel={`Retry upload for ${item().name}`}
+                                onPress={() => retryAttachmentUpload(item().id)}
+                                testID={`composer-retry-attachment-${item().id}`}
+                              />
+                            </If>
                             <UiIconButton
                               icon="x"
                               size="xs"
@@ -2147,6 +2602,7 @@ export function ChatComposer(props: ChatComposerProps) {
               <Button
                 disabled={
                   busyAction() !== null ||
+                  pendingImages() > 0 ||
                   (effectiveRunningMode() === "steer" ? draft().trim() === "" : !hasContent())
                 }
                 accessibilityLabel={

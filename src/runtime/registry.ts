@@ -40,6 +40,7 @@ import type {
   PairingExchangeRequest,
   PeerLinkId,
   PeerLinkRecord,
+  PeerLinkRemoveResult,
   ProjectId,
   ProjectScriptsSnapshot,
   ProviderInstanceDescriptor,
@@ -1699,7 +1700,7 @@ export class ClientRegistry {
     return record;
   }
 
-  async revokePeerLink(environmentId: EnvironmentId, linkId: PeerLinkId): Promise<OkResponse> {
+  async revokePeerLink(environmentId: EnvironmentId, linkId: PeerLinkId): Promise<PeerLinkRemoveResult> {
     const connection = this.requireConnection(environmentId);
     const result = await revokePeerLinkHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),

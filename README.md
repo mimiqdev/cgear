@@ -18,6 +18,12 @@
 - **T3-Parity Workspace UI**: NSH Web + Desktop client with T3 Light/Dark theme tokens, collapsible `WorkGroups`, floating polymorphic composer (`Send` / `Stop` / `Steer` / `Queue`), searchable `ModelPicker` with favorites and docked effort panel, `BranchToolbar`, dynamic multi-surface right panel (`Changes`, `Files`, `Subagents` side-thread panes, `Terminal`, `Peers`), `CommandPalette`, and instant-apply `Settings`.
 - **Workspace & Automation**: Git worktrees, branch switching/discard, hidden-ref checkpoints & safe rollback, GitHub/Forgejo PR detection & CI watcher, jailed filesystem API, Unix PTY terminals, and a built-in 5-field cron `TaskScheduler`.
 
+### Attachment delivery and peer removal
+
+Use **Choose files** in the attachment panel for documents and images up to 25 MiB each. Retry or remove failed documents before sending. Queue messages with attachments during an active turn. Steering only delivers text.
+
+When unlinking a peer, check the remote sign-out result. If the peer did not confirm sign-out, revoke the session on that machine.
+
 ## Repository Layout
 
 - `crates/cgear-contracts` — Shared domain IDs, `RuntimeMode` permissions, orchestration commands/events/projections, `ProviderAdapter` trait, and wire types (`src/contracts.ts` mirrors these verbatim).

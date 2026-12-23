@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cgear_contracts::{
     DelegatedTaskId, EnvironmentId, HandoffId, HandoffWorkspaceSummary, IsoDateTime, PeerLinkId,
     PeerLinkRecord, ProjectId, RemoteDelegationRecord, RunId, RunStatus, RuntimeMode,
@@ -7,6 +7,12 @@ use cgear_contracts::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::projection::{enum_from_str, enum_to_str};
+
+const PEER_LINK_REMOTE_SESSION_PREFIX: &str = "peer_link_remote_session:";
+
+fn remote_session_meta_key(link_id: &PeerLinkId) -> String {
+    format!("{PEER_LINK_REMOTE_SESSION_PREFIX}{}", link_id.as_str())
+}
 
 /// Stateless SQLite persistence helper for `peer_links`, `remote_delegations`,
 /// and `thread_handoffs`.
@@ -44,6 +50,74 @@ impl PeerStore {
         )
         .context("failed to insert peer link")?;
         Ok(())
+    }
+
+    /// Inserts a peer link together with the exact remote session ID returned by
+    /// the peer's pairing exchange. Call inside a SQLite transaction for atomicity.
+    ///
+    /// Stored in `environment_meta` under a link-scoped key so the link-to-session
+    /// binding persists across restarts without changing `schema.sql`.
+    pub fn insert_peer_link_with_remote_session(
+        conn: &Connection,
+        link: &PeerLinkRecord,
+        peer_access_token: &str,
+        remote_session_id: &str,
+    ) -> Result<()> {
+        let trimmed_session_id = remote_session_id.trim();
+        if trimmed_session_id.is_empty() {
+            bail!("remote session id must not be empty");
+        }
+        Self::insert_peer_link(conn, link, peer_access_token)?;
+        let key = remote_session_meta_key(&link.id);
+        conn.execute(
+            "INSERT INTO environment_meta (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![key, trimmed_session_id, link.created_at.as_str()],
+        )
+        .context("failed to store peer link remote session id")?;
+        Ok(())
+    }
+
+    pub fn get_peer_link_remote_session(
+        conn: &Connection,
+        id: &PeerLinkId,
+    ) -> Result<Option<String>> {
+        let key = remote_session_meta_key(id);
+        conn.query_row(
+            "SELECT value FROM environment_meta WHERE key = ?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .context("failed to query peer link remote session id")
+        .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    }
+
+    pub fn clear_peer_link_remote_session(conn: &Connection, id: &PeerLinkId) -> Result<bool> {
+        let key = remote_session_meta_key(id);
+        let deleted = conn
+            .execute("DELETE FROM environment_meta WHERE key = ?1", [key])
+            .context("failed to clear peer link remote session id")?;
+        Ok(deleted > 0)
+    }
+
+    pub fn get_active_peer_link_by_environment(
+        conn: &Connection,
+        peer_environment_id: &EnvironmentId,
+    ) -> Result<Option<PeerLinkRecord>> {
+        conn.query_row(
+            "SELECT id, peer_environment_id, peer_name, peer_base_url,
+                    max_runtime_mode, access_token_hint, created_at, revoked_at
+             FROM peer_links
+             WHERE peer_environment_id = ?1 AND revoked_at IS NULL",
+            [peer_environment_id.as_str()],
+            map_peer_link_row,
+        )
+        .optional()
+        .context("failed to query active peer link by environment")
     }
 
     pub fn list_peer_links(
@@ -113,11 +187,14 @@ impl PeerStore {
         let updated = conn
             .execute(
                 "UPDATE peer_links
-                 SET revoked_at = ?1
+                 SET revoked_at = ?1, peer_access_token = ''
                  WHERE id = ?2 AND revoked_at IS NULL",
                 params![revoked_at.as_str(), id.as_str()],
             )
             .context("failed to revoke peer link")?;
+        if updated > 0 {
+            let _ = Self::clear_peer_link_remote_session(conn, id)?;
+        }
         Ok(updated > 0)
     }
 

@@ -45,6 +45,7 @@ import type {
   PairingExchangeResponse,
   PeerLinkId,
   PeerLinkRecord,
+  PeerLinkRemoveResult,
   ProjectId,
   ProjectScriptsSnapshot,
   ProjectShell,
@@ -1320,12 +1321,19 @@ export async function revokePeerLink(
   baseUrl: string,
   token: string,
   linkId: PeerLinkId,
-): Promise<OkResponse> {
+): Promise<PeerLinkRemoveResult> {
   const payload = await requestJson<unknown>(
     joinUrl(baseUrl, `/api/peer-links/${encodeURIComponent(linkId)}`),
     { method: "DELETE", headers: authGetHeaders(token) },
   );
-  return expectOk(payload, "peer link revoke");
+  if (!isRecord(payload) || payload.ok !== true || typeof payload.removed !== "boolean" ||
+      typeof payload.endedThere !== "boolean" || typeof payload.remoteStatus !== "string" ||
+      (payload.remoteError !== undefined && typeof payload.remoteError !== "string")) {
+    throw new Error("Invalid peer link removal response.");
+  }
+  return { ok: true, removed: payload.removed, endedThere: payload.endedThere,
+    remoteStatus: payload.remoteStatus,
+    ...(typeof payload.remoteError === "string" ? { remoteError: payload.remoteError } : {}) };
 }
 
 export async function previewThreadHandoff(

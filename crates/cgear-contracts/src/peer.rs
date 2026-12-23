@@ -57,6 +57,17 @@ entity_id!(HandoffId, "handoff");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PeerLinkRemoveResult {
+    pub ok: bool,
+    pub removed: bool,
+    pub ended_there: bool,
+    pub remote_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PeerLinkRecord {
     pub id: PeerLinkId,
     pub peer_environment_id: EnvironmentId,

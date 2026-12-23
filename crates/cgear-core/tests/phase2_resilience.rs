@@ -682,6 +682,26 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
     });
     assert_eq!(q2_text, Some("queued two final"));
 
+    // A text-only steer must never silently discard a queued attachment.
+    let blocked = orch.dispatch(OrchestrationCommand::RunPromoteQueuedToSteer {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: q2.clone(),
+    }).await.unwrap();
+    assert_eq!(blocked.status, CommandReceiptStatus::Rejected);
+    let preserved = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    let waiting = preserved.runs.iter().find(|r| r.id == q2).unwrap();
+    assert_eq!(waiting.status, RunStatus::Queued);
+    assert_eq!(waiting.attachments, q2_run.attachments);
+    let cleared = orch.dispatch(OrchestrationCommand::RunEditQueued {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: q2.clone(),
+        text: "queued two final".to_owned(),
+        attachments: Some(vec![]),
+    }).await.unwrap();
+    assert_eq!(cleared.status, CommandReceiptStatus::Accepted);
+
     // Promote q2 to steer while run_active is running.
     let promote_ok = orch
         .dispatch(OrchestrationCommand::RunPromoteQueuedToSteer {

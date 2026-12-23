@@ -528,6 +528,14 @@ export interface TerminalCreateRequest {
 
 // --- peer.rs ---
 
+export interface PeerLinkRemoveResult {
+  ok: boolean;
+  removed: boolean;
+  endedThere: boolean;
+  remoteStatus: string;
+  remoteError?: string;
+}
+
 export interface PeerLinkRecord {
   id: PeerLinkId;
   peerEnvironmentId: EnvironmentId;

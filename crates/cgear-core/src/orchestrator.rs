@@ -2450,9 +2450,27 @@ impl Orchestrator {
                     }
 
                     // Promote next queued run if any, otherwise a goal continuation.
-                    if let Some(next_run) = next_queued {
+                    if let Some(mut next_run) = next_queued {
+                        let effective_mode = effective_queued_runtime_mode(
+                            tx,
+                            &thread,
+                            &next_run,
+                            self.config.host_max_runtime_mode,
+                        )?;
+                        next_run.queue_order = None;
+                        next_run.runtime_mode = effective_mode;
+                        ProjectionStore::upsert_run(tx, &next_run)?;
+                        events.push(thread_event(
+                            &thread_id,
+                            OrchestrationEvent::RunUpdated {
+                                run: next_run.clone(),
+                            },
+                        ));
                         thread.active_run_id = Some(next_run.id.clone());
                         thread.latest_run_id = Some(next_run.id.clone());
+                        thread.provider_instance_id = next_run.provider_instance_id.clone();
+                        thread.model_selection = next_run.model_selection.clone();
+                        thread.runtime_mode = effective_mode;
                         thread.status = ThreadStatus::Running;
                         let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
                             .unwrap_or_default();
@@ -4552,6 +4570,10 @@ fn build_command(
             if !has_active {
                 thread.status = ThreadStatus::Running;
                 thread.active_run_id = Some(run_id.clone());
+                thread.model_selection = effective_selection.clone();
+                thread.provider_instance_id = effective_selection.instance_id;
+                thread.runtime_mode = effective_mode;
+                thread.last_error = None;
                 effects.push(PendingEffect::new(
                     thread_id.clone(),
                     OutboxEffect::StartTurn {
@@ -4561,13 +4583,11 @@ fn build_command(
                     },
                 ));
             }
-            thread.model_selection = effective_selection.clone();
-            thread.provider_instance_id = effective_selection.instance_id;
-            thread.runtime_mode = effective_mode;
+            // Queued messages keep their own selection snapshot and must not overwrite the
+            // thread's active selection before the queued run actually starts.
             thread.latest_run_id = Some(run_id);
             thread.latest_message_preview = Some(preview_text(&text));
             thread.item_count = thread.item_count.saturating_add(1);
-            thread.last_error = None;
             thread.updated_at = now;
 
             let mut events = pre_events;
@@ -4838,20 +4858,53 @@ fn build_command(
 
             thread.queue_held = false;
             thread.updated_at = now.clone();
+            let mut events = Vec::new();
             let mut effects = Vec::new();
             let has_running_run = thread.active_run_id.is_some()
+                || matches!(thread.status, ThreadStatus::WaitingApproval)
                 || ProjectionStore::list_runs(tx, &thread_id)?
                     .iter()
                     .any(|r| r.status == RunStatus::Running);
             if !has_running_run
-                && let Some(next_run) = find_next_queued_run(tx, &thread_id)?
+                && let Some(mut next_run) = find_next_queued_run(tx, &thread_id)?
             {
+                let Some(prompt) = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
+                else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: format!("no user message item found for queued run {}", next_run.id),
+                    });
+                };
+                if next_run.provider_instance_id != next_run.model_selection.instance_id {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: format!(
+                            "queued run {} has inconsistent provider instance and model selection",
+                            next_run.id
+                        ),
+                    });
+                }
+                let effective_mode =
+                    effective_queued_runtime_mode(tx, &thread, &next_run, max_mode)?;
+                next_run.queue_order = None;
+                next_run.runtime_mode = effective_mode;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RunUpdated {
+                        run: next_run.clone(),
+                    },
+                ));
                 thread.active_run_id = Some(next_run.id.clone());
                 thread.latest_run_id = Some(next_run.id.clone());
+                thread.provider_instance_id = next_run.provider_instance_id.clone();
+                thread.model_selection = next_run.model_selection.clone();
+                thread.runtime_mode = effective_mode;
                 thread.status = ThreadStatus::Running;
                 thread.last_error = None;
-                let prompt =
-                    latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?.unwrap_or_default();
                 effects.push(PendingEffect::new(
                     thread_id.clone(),
                     OutboxEffect::StartTurn {
@@ -4861,10 +4914,10 @@ fn build_command(
                     },
                 ));
             }
-            let events = vec![thread_event(
+            events.push(thread_event(
                 &thread_id,
                 OrchestrationEvent::ThreadUpdated { thread },
-            )];
+            ));
 
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
@@ -4915,6 +4968,7 @@ fn build_command(
                 });
             }
             let has_running_run = thread.active_run_id.is_some()
+                || matches!(thread.status, ThreadStatus::WaitingApproval)
                 || ProjectionStore::list_runs(tx, &thread_id)?
                     .iter()
                     .any(|r| r.status == RunStatus::Running);
@@ -4934,7 +4988,7 @@ fn build_command(
                     error: format!("run {run_id} is already the active run"),
                 });
             }
-            let Some(queued_run) = ProjectionStore::get_run(tx, &run_id)? else {
+            let Some(mut queued_run) = ProjectionStore::get_run(tx, &run_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id,
@@ -4950,18 +5004,44 @@ fn build_command(
                     error: format!("run {run_id} is not a queued run"),
                 });
             }
-
-            let prompt = latest_user_prompt_for_run(tx, &thread_id, &run_id)?.unwrap_or_default();
+            if queued_run.provider_instance_id != queued_run.model_selection.instance_id {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!(
+                        "queued run {run_id} has inconsistent provider instance and model selection"
+                    ),
+                });
+            }
+            let Some(prompt) = latest_user_prompt_for_run(tx, &thread_id, &run_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("no user message item found for queued run {run_id}"),
+                });
+            };
+            let effective_mode =
+                effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+            queued_run.queue_order = None;
+            queued_run.runtime_mode = effective_mode;
             thread.queue_held = false;
             thread.active_run_id = Some(run_id.clone());
             thread.latest_run_id = Some(run_id.clone());
+            thread.provider_instance_id = queued_run.provider_instance_id.clone();
+            thread.model_selection = queued_run.model_selection.clone();
+            thread.runtime_mode = effective_mode;
             thread.status = ThreadStatus::Running;
             thread.last_error = None;
             thread.updated_at = now.clone();
-            let events = vec![thread_event(
-                &thread_id,
-                OrchestrationEvent::ThreadUpdated { thread },
-            )];
+            let events = vec![
+                thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RunUpdated { run: queued_run },
+                ),
+                thread_event(&thread_id, OrchestrationEvent::ThreadUpdated { thread }),
+            ];
             let effects = vec![PendingEffect::new(
                 thread_id.clone(),
                 OutboxEffect::StartTurn {
@@ -5013,6 +5093,7 @@ fn build_command(
                 });
             }
             run.status = RunStatus::Cancelled;
+            run.queue_order = None;
             run.completed_at = Some(now.clone());
             let mut events = vec![thread_event(
                 &thread_id,
@@ -5103,33 +5184,111 @@ fn build_command(
                 });
             }
 
-            let prompt_text =
-                latest_user_prompt_for_run(tx, &thread_id, &run_id)?.unwrap_or_default();
-            let attachments = queued_run.attachments.clone();
-            let created_by = queued_run.created_by;
-            let creation_source = queued_run.creation_source;
-            let run_selection = queued_run.model_selection.clone();
+            let Some(prompt_text) = latest_user_prompt_for_run(tx, &thread_id, &run_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("no user message item found for queued run {run_id}"),
+                });
+            };
+            if queued_run.provider_instance_id != queued_run.model_selection.instance_id {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!(
+                        "queued run {run_id} has inconsistent provider instance and model selection; message remains queued"
+                    ),
+                });
+            }
 
-            queued_run.status = RunStatus::Cancelled;
-            queued_run.completed_at = Some(now.clone());
-            queued_run.queue_order = None;
-            let mut events = vec![thread_event(
-                &thread_id,
-                OrchestrationEvent::RunUpdated { run: queued_run },
-            )];
-            let mut effects = Vec::new();
-
+            // Resolve the target run and validate steering compatibility BEFORE cancelling
+            // the queued run so refusals always leave the queue intact.
             let active_target = if let Some(ref active_id) = thread.active_run_id {
                 ProjectionStore::get_run(tx, active_id)?
-                    .filter(|r| r.status.is_active())
-                    .map(|r| r.id)
+                    .filter(|r| r.thread_id == thread_id && r.status.is_active())
             } else {
                 None
             };
+            let other_running_run = if active_target.is_none() {
+                ProjectionStore::list_runs(tx, &thread_id)?
+                    .into_iter()
+                    .find(|r| r.id != run_id && r.status == RunStatus::Running)
+            } else {
+                None
+            };
+            let effective_target = active_target.or(other_running_run);
 
-            if let Some(ref target_run_id) = active_target
-                && let Some(session) = ProjectionStore::get_active_provider_session(tx, &thread_id)?
-            {
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+
+            if let Some(target_run) = effective_target {
+                if target_run.status != RunStatus::Running {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: format!(
+                            "active run {} is not running yet; message remains queued",
+                            target_run.id
+                        ),
+                    });
+                }
+                if queued_run.attachments.is_empty()
+                    && (parse_goal_command(&prompt_text).is_some()
+                        || parse_compact_command(&prompt_text).is_some())
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: "commands cannot steer an active turn; message remains queued"
+                            .to_owned(),
+                    });
+                }
+                let Some(session) =
+                    ProjectionStore::get_active_provider_session(tx, &thread_id)?
+                else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: format!("thread {thread_id} has no active provider session to steer"),
+                    });
+                };
+                if let Some(err) =
+                    validate_queued_steer_selection(&queued_run, &target_run, &session)
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: err,
+                    });
+                }
+
+                // SteerTurn carries only text. Keep the original queued run intact.
+                if !queued_run.attachments.is_empty() {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: "Steering cannot deliver attachments. Keep the message queued or remove its attachments.".to_owned(),
+                    });
+                }
+                let target_run_id = target_run.id;
+                let attachments = queued_run.attachments.clone();
+                let created_by = queued_run.created_by;
+                let creation_source = queued_run.creation_source;
+
+                queued_run.status = RunStatus::Cancelled;
+                queued_run.completed_at = Some(now.clone());
+                queued_run.queue_order = None;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RunUpdated { run: queued_run },
+                ));
                 let steer_item = TurnItem::UserMessage {
                     id: TurnItemId::generate(),
                     thread_id: thread_id.clone(),
@@ -5157,61 +5316,29 @@ fn build_command(
                     OutboxEffect::SteerTurn {
                         session_id: session.session_id,
                         thread_id,
-                        run_id: target_run_id.clone(),
+                        run_id: target_run_id,
                         text: prompt_text,
                     },
                 ));
-            } else if active_target.is_none() {
-                // Thread became idle before promotion arrived: start a fresh run now.
-                let new_run_id = RunId::generate();
-                let ordinal = ProjectionStore::next_run_ordinal(tx, &thread_id)?;
-                let effective_mode = narrow_runtime_mode(max_mode, thread.runtime_mode);
-                let new_run = RunRecord {
-                    id: new_run_id.clone(),
-                    thread_id: thread_id.clone(),
-                    ordinal,
-                    status: RunStatus::Queued,
-                    provider_instance_id: run_selection.instance_id.clone(),
-                    model_selection: run_selection,
-                    runtime_mode: effective_mode,
-                    interaction_mode: thread.interaction_mode,
-                    created_by,
-                    creation_source,
-                    parent_run_id: None,
-                    delegated_task_id: None,
-                    requested_at: now.clone(),
-                    started_at: None,
-                    completed_at: None,
-                    error: None,
-                    attachments: attachments.clone(),
-                    usage: None,
-                    queue_order: None,
-                };
-                let user_item = TurnItem::UserMessage {
-                    id: TurnItemId::generate(),
-                    thread_id: thread_id.clone(),
-                    run_id: Some(new_run_id.clone()),
-                    created_by,
-                    creation_source,
-                    sender_thread_id: None,
-                    text: prompt_text.clone(),
-                    attachments,
-                    created_at: now.clone(),
-                };
+            } else {
+                // Thread became idle before promotion arrived: start the queued run directly
+                // so its run ID, single user message, attachments, and model selection are kept.
+                let effective_mode =
+                    effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+                queued_run.queue_order = None;
+                queued_run.runtime_mode = effective_mode;
                 thread.status = ThreadStatus::Running;
-                thread.active_run_id = Some(new_run_id.clone());
-                thread.latest_run_id = Some(new_run_id.clone());
-                thread.item_count = thread.item_count.saturating_add(1);
+                thread.active_run_id = Some(run_id.clone());
+                thread.latest_run_id = Some(run_id.clone());
+                thread.provider_instance_id = queued_run.provider_instance_id.clone();
+                thread.model_selection = queued_run.model_selection.clone();
+                thread.runtime_mode = effective_mode;
                 thread.latest_message_preview = Some(preview_text(&prompt_text));
                 thread.last_error = None;
                 thread.updated_at = now;
                 events.push(thread_event(
                     &thread_id,
-                    OrchestrationEvent::RunUpdated { run: new_run },
-                ));
-                events.push(thread_event(
-                    &thread_id,
-                    OrchestrationEvent::TurnItemUpserted { item: user_item },
+                    OrchestrationEvent::RunUpdated { run: queued_run },
                 ));
                 events.push(thread_event(
                     &thread_id,
@@ -5221,19 +5348,10 @@ fn build_command(
                     thread_id.clone(),
                     OutboxEffect::StartTurn {
                         thread_id,
-                        run_id: new_run_id,
+                        run_id,
                         prompt: prompt_text,
                     },
                 ));
-            } else {
-                // Active run exists but no live provider session yet (e.g., still starting):
-                // reject instead of silently dropping the queued message.
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Thread,
-                    aggregate_id,
-                    command_type,
-                    error: format!("thread {thread_id} has no active provider session to steer"),
-                });
             }
 
             Ok(CommandDecision::Commit(CommandCommit {
@@ -6313,6 +6431,81 @@ fn stop_delegated_task(
         OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
     ));
     Ok(())
+}
+
+fn effective_queued_runtime_mode(
+    tx: &Transaction<'_>,
+    thread: &ThreadShell,
+    queued_run: &RunRecord,
+    max_mode: RuntimeMode,
+) -> Result<RuntimeMode> {
+    let mut ceiling = narrow_runtime_mode(max_mode, thread.runtime_mode);
+    if let Some(ref parent_id) = thread.lineage.parent_thread_id
+        && let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)?
+    {
+        ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
+    }
+    Ok(narrow_runtime_mode(ceiling, queued_run.runtime_mode))
+}
+
+fn validate_queued_steer_selection(
+    queued_run: &RunRecord,
+    target_run: &RunRecord,
+    session: &crate::projection::ProviderSessionRecord,
+) -> Option<String> {
+    if target_run.provider_instance_id != session.provider_instance_id {
+        return Some(format!(
+            "active provider session ({}) does not match active run provider ({}); message remains queued",
+            session.provider_instance_id, target_run.provider_instance_id
+        ));
+    }
+    if queued_run.provider_instance_id != target_run.provider_instance_id
+        || queued_run.model_selection.instance_id != target_run.model_selection.instance_id
+    {
+        return Some(format!(
+            "cannot steer queued message across provider instances ({} -> {}); message remains queued",
+            target_run.provider_instance_id, queued_run.provider_instance_id
+        ));
+    }
+    if queued_run.model_selection.model != target_run.model_selection.model {
+        return Some(format!(
+            "cannot steer queued message with different model ({} -> {}); message remains queued",
+            target_run.model_selection.model, queued_run.model_selection.model
+        ));
+    }
+    if !crate::effect_worker::model_selections_equal(
+        &queued_run.model_selection,
+        &target_run.model_selection,
+    ) {
+        return Some(
+            "cannot steer queued message with different model options; message remains queued"
+                .to_owned(),
+        );
+    }
+    if let Some(ref session_selection) = session.model_selection {
+        if session_selection.instance_id != queued_run.model_selection.instance_id {
+            return Some(format!(
+                "active provider session instance ({}) does not match queued message provider ({}); message remains queued",
+                session_selection.instance_id, queued_run.model_selection.instance_id
+            ));
+        }
+        if session_selection.model != queued_run.model_selection.model {
+            return Some(format!(
+                "active provider session model ({}) does not match queued message model ({}); message remains queued",
+                session_selection.model, queued_run.model_selection.model
+            ));
+        }
+        if !crate::effect_worker::model_selections_equal(
+            session_selection,
+            &queued_run.model_selection,
+        ) {
+            return Some(
+                "active provider session model options do not match queued message options; message remains queued"
+                    .to_owned(),
+            );
+        }
+    }
+    None
 }
 
 fn find_next_queued_run(tx: &Transaction<'_>, thread_id: &ThreadId) -> Result<Option<RunRecord>> {

@@ -76,6 +76,7 @@
   },
   "capabilities": {
     "windows": true,
+    "picker": true,
     "network": {
       "hosts": [
         "*"
