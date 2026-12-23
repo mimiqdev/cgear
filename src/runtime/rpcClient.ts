@@ -147,6 +147,28 @@ const AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
   "auth_error",
 ]);
 
+const RUNTIME_MODES: ReadonlySet<string> = new Set<RuntimeMode>([
+  "approval-required",
+  "auto-accept-edits",
+  "auto",
+  "full-access",
+]);
+
+/** Raised when an endpoint reports a different `environmentId` than expected. */
+export class EnvironmentIdentityMismatchError extends Error {
+  readonly expectedEnvironmentId: EnvironmentId;
+  readonly actualEnvironmentId: EnvironmentId;
+
+  constructor(expectedEnvironmentId: EnvironmentId, actualEnvironmentId: EnvironmentId) {
+    super(
+      `Endpoint reported environmentId "${actualEnvironmentId}", expected "${expectedEnvironmentId}".`,
+    );
+    this.name = "EnvironmentIdentityMismatchError";
+    this.expectedEnvironmentId = expectedEnvironmentId;
+    this.actualEnvironmentId = actualEnvironmentId;
+  }
+}
+
 function isAuthCode(code: string | null | undefined): boolean {
   if (code === null || code === undefined) return false;
   return AUTH_ERROR_CODES.has(code.toLowerCase());
@@ -255,8 +277,26 @@ function withTimeout(init: RequestInit): RequestInit {
   return { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) };
 }
 
+function assertSameOriginResponse(requestUrl: string, response: Response): void {
+  if (!response.url) return;
+  try {
+    const expected = new URL(requestUrl).origin;
+    const actual = new URL(response.url).origin;
+    if (actual !== expected) {
+      throw new RpcHttpError(
+        response.status,
+        `Refused cross-origin redirect from ${expected} to ${actual}.`,
+        null,
+      );
+    }
+  } catch (error) {
+    if (error instanceof RpcHttpError) throw error;
+  }
+}
+
 async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
-  const response = await fetch(url, withTimeout(init));
+  const response = await fetch(url, withTimeout({ ...init, redirect: "error" }));
+  assertSameOriginResponse(url, response);
   const text = await response.text();
   if (!response.ok) {
     throw buildHttpError(response.status, response.statusText, text);
@@ -306,7 +346,11 @@ export async function fetchEnvironmentDescriptor(
     headers: { Accept: "application/json" },
     ...(signal !== undefined ? { signal } : {}),
   });
-  if (!isRecord(payload) || typeof payload.environmentId !== "string") {
+  if (
+    !isRecord(payload) ||
+    typeof payload.environmentId !== "string" ||
+    payload.environmentId.trim() === ""
+  ) {
     throw new Error("Invalid environment descriptor response.");
   }
   return payload as unknown as EnvironmentDescriptor;
@@ -324,8 +368,15 @@ export async function exchangePairingCode(
   if (
     !isRecord(payload) ||
     typeof payload.accessToken !== "string" ||
+    payload.accessToken.trim() === "" ||
     typeof payload.sessionId !== "string" ||
-    !isRecord(payload.environment)
+    payload.sessionId.trim() === "" ||
+    typeof payload.maxRuntimeMode !== "string" ||
+    !RUNTIME_MODES.has(payload.maxRuntimeMode) ||
+    !isRecord(payload.environment) ||
+    typeof payload.environment.environmentId !== "string" ||
+    payload.environment.environmentId.trim() === "" ||
+    typeof payload.environment.name !== "string"
   ) {
     throw new Error("Invalid pairing exchange response.");
   }

@@ -2,6 +2,7 @@ import { batch } from "nsh";
 
 import type {
   CommandReceipt,
+  EnvironmentDescriptor,
   EnvironmentId,
   OrchestrationCommand,
   PeerLinkId,
@@ -12,6 +13,7 @@ import type {
 import { peerThreadKey, type ConnectionState, type EnvironmentStore } from "./environmentStore";
 import {
   CommandRejectedError,
+  EnvironmentIdentityMismatchError,
   RpcWebSocket,
   buildHttpBaseUrl,
   buildWsUrl,
@@ -59,12 +61,25 @@ interface PeerThreadSubscription {
   remoteThreadId: ThreadId;
 }
 
+export interface SupervisorSubscriptionSnapshot {
+  readonly subscribedThreadId: ThreadId | null;
+  readonly sideThreadSubscriptions: ReadonlyMap<ThreadId, number>;
+  readonly peerThreadSubscriptions: ReadonlyMap<string, PeerThreadSubscription>;
+  readonly activeTerminals: ReadonlyMap<TerminalId, ThreadId>;
+}
+
+export interface EnvironmentSupervisorStopOptions {
+  /** Keeps the shared store's `connectionState` untouched during a supervisor swap. */
+  preserveStoreState?: boolean;
+}
+
 export interface EnvironmentSupervisorOptions {
   environmentId: EnvironmentId;
   target: DirectTarget;
   token: string;
   store: EnvironmentStore;
   wsPath?: string;
+  initialSubscriptions?: SupervisorSubscriptionSnapshot;
 }
 
 type AttemptOutcome =
@@ -113,6 +128,38 @@ export class EnvironmentSupervisor {
     this.wsUrl = buildWsUrl(target, options.wsPath);
     this.token = options.token;
     this.store = options.store;
+    if (options.initialSubscriptions !== undefined) {
+      this.subscribedThreadId = options.initialSubscriptions.subscribedThreadId;
+      for (const [threadId, count] of options.initialSubscriptions.sideThreadSubscriptions) {
+        if (count > 0) this.sideThreadSubscriptions.set(threadId, count);
+      }
+      for (const [key, subscription] of options.initialSubscriptions.peerThreadSubscriptions) {
+        this.peerThreadSubscriptions.set(key, {
+          linkId: subscription.linkId,
+          remoteThreadId: subscription.remoteThreadId,
+        });
+      }
+      for (const [terminalId, threadId] of options.initialSubscriptions.activeTerminals) {
+        this.activeTerminals.set(terminalId, threadId);
+      }
+    }
+  }
+
+  /** Captures active subscription intents so a replacement supervisor can re-subscribe after re-pair. */
+  snapshotSubscriptions(): SupervisorSubscriptionSnapshot {
+    const peerCopies = new Map<string, PeerThreadSubscription>();
+    for (const [key, subscription] of this.peerThreadSubscriptions) {
+      peerCopies.set(key, {
+        linkId: subscription.linkId,
+        remoteThreadId: subscription.remoteThreadId,
+      });
+    }
+    return {
+      subscribedThreadId: this.subscribedThreadId,
+      sideThreadSubscriptions: new Map(this.sideThreadSubscriptions),
+      peerThreadSubscriptions: peerCopies,
+      activeTerminals: new Map(this.activeTerminals),
+    };
   }
 
   /** Current connection state (also exposed reactively on the store). */
@@ -139,9 +186,11 @@ export class EnvironmentSupervisor {
     });
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: EnvironmentSupervisorStopOptions): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.running = false;
+    this.connectGeneration += 1;
     this.cancelSleep("stopped");
     const socket = this.socket;
     this.socket = null;
@@ -149,7 +198,9 @@ export class EnvironmentSupervisor {
       await socket.close().catch(() => undefined);
     }
     this.rejectPendingCommands(new Error("Environment connection stopped."));
-    this.setConnectionState("disconnected");
+    if (options?.preserveStoreState !== true) {
+      this.store.connectionState.set("disconnected");
+    }
   }
 
   /** Skips the current backoff wait (ignored in auth_error / stopped). */
@@ -350,12 +401,33 @@ export class EnvironmentSupervisor {
   }
 
   private async runAttempt(): Promise<AttemptOutcome> {
+    let descriptor: EnvironmentDescriptor;
+    try {
+      descriptor = await fetchEnvironmentDescriptor(this.baseUrl);
+    } catch (error) {
+      if (this.stopped || this.authFailed) return { kind: "stopped" };
+      if (isAuthHttpError(error)) {
+        return { kind: "auth_error", message: messageOf(error) };
+      }
+      return { kind: "failure", message: messageOf(error), stable: false };
+    }
+
+    if (this.stopped || this.authFailed) return { kind: "stopped" };
+    if (descriptor.environmentId !== this.environmentId) {
+      const mismatch = new EnvironmentIdentityMismatchError(
+        this.environmentId,
+        descriptor.environmentId,
+      );
+      return { kind: "failure", message: mismatch.message, stable: false };
+    }
+
     let ticket: string | undefined;
 
     try {
       const ticketResponse = await mintWsTicket(this.baseUrl, this.token);
       ticket = ticketResponse.ticket;
     } catch (error) {
+      if (this.stopped || this.authFailed) return { kind: "stopped" };
       if (isAuthHttpError(error)) {
         return { kind: "auth_error", message: messageOf(error) };
       }
@@ -386,10 +458,12 @@ export class EnvironmentSupervisor {
       }
     }
     if (socket === null) {
+      if (this.stopped || this.authFailed) return { kind: "stopped" };
       if (isAuthTransportError(connectError)) {
         return { kind: "auth_error", message: messageOf(connectError) };
       }
       const probe = await this.probeAuth();
+      if (this.stopped || this.authFailed) return { kind: "stopped" };
       if (probe === "auth_error") {
         return { kind: "auth_error", message: messageOf(connectError) };
       }
@@ -415,7 +489,7 @@ export class EnvironmentSupervisor {
     } catch {
       // A failed write means the socket is going away; socket.closed reports it.
     }
-    void this.refreshMetadata(generation);
+    void this.refreshMetadata(generation, descriptor);
 
     const closeError = await socket.closed;
     if (this.socket === socket) this.socket = null;
@@ -527,16 +601,17 @@ export class EnvironmentSupervisor {
       if (pending !== undefined) {
         this.pendingCommands.delete(requestId);
         clearTimeout(pending.timer);
-        if (isAuthRpcError(error)) this.enterAuthError(error.message);
+        if (!this.stopped && isAuthRpcError(error)) this.enterAuthError(error.message);
         pending.reject(new CommandRejectedError(error));
         return;
       }
     }
+    if (this.stopped) return;
     if (isAuthRpcError(error)) {
       this.enterAuthError(error.message);
       return;
     }
-    if (!this.stopped) this.store.lastError.set(error.message);
+    this.store.lastError.set(error.message);
   }
 
   private rejectPendingCommands(error: Error): void {
@@ -556,10 +631,19 @@ export class EnvironmentSupervisor {
     }
   }
 
-  private async refreshMetadata(generation: number): Promise<void> {
+  private async refreshMetadata(
+    generation: number,
+    initialDescriptor?: EnvironmentDescriptor,
+  ): Promise<void> {
     try {
-      const descriptor = await fetchEnvironmentDescriptor(this.baseUrl);
+      const descriptor = initialDescriptor ?? (await fetchEnvironmentDescriptor(this.baseUrl));
       if (this.stopped || generation !== this.connectGeneration) return;
+      if (descriptor.environmentId !== this.environmentId) {
+        throw new EnvironmentIdentityMismatchError(
+          this.environmentId,
+          descriptor.environmentId,
+        );
+      }
       this.store.setDescriptor(descriptor);
       const descriptorProviders = descriptor.providers ?? [];
       if (descriptorProviders.length > 0) {
@@ -573,6 +657,12 @@ export class EnvironmentSupervisor {
       this.store.setPeerLinks(peerLinks);
     } catch (error) {
       if (this.stopped || generation !== this.connectGeneration) return;
+      if (error instanceof EnvironmentIdentityMismatchError) {
+        this.store.lastError.set(error.message);
+        const socket = this.socket;
+        if (socket !== null) await socket.close().catch(() => undefined);
+        return;
+      }
       if (isAuthHttpError(error)) {
         this.enterAuthError(messageOf(error));
         const socket = this.socket;
@@ -583,7 +673,7 @@ export class EnvironmentSupervisor {
   }
 
   private enterAuthError(message: string): void {
-    if (this.authFailed) return;
+    if (this.stopped || this.authFailed) return;
     this.authFailed = true;
     this.cancelSleep("stopped");
     this.setConnectionState("auth_error", message);
@@ -596,6 +686,7 @@ export class EnvironmentSupervisor {
   }
 
   private setConnectionState(next: ConnectionState, error?: string): void {
+    if (this.stopped) return;
     batch(() => {
       this.store.connectionState.set(next);
       if (error !== undefined) this.store.lastError.set(error);

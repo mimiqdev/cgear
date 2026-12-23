@@ -86,6 +86,7 @@ import {
   deleteTerminal as deleteTerminalHttp,
   discardVcsFile as discardVcsFileHttp,
   ensureScratchProject as ensureScratchProjectHttp,
+  EnvironmentIdentityMismatchError,
   exchangePairingCode,
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
@@ -154,6 +155,7 @@ import {
 } from "./rpcClient";
 import {
   clearDraft as clearPersistedDraft,
+  dedupeSavedEnvironments,
   draftKey,
   loadDrafts,
   loadLastRuntimeMode,
@@ -176,7 +178,10 @@ import {
   type SavedEnvironment,
   type ThemePreference,
 } from "./storage";
-import { EnvironmentSupervisor } from "./supervisor";
+import {
+  EnvironmentSupervisor,
+  type SupervisorSubscriptionSnapshot,
+} from "./supervisor";
 
 type WithoutCommandId<T> = T extends { commandId: CommandId } ? Omit<T, "commandId"> : never;
 
@@ -198,6 +203,8 @@ export interface PairAndConnectInput {
   deviceLabel: string;
   deviceOs?: string;
   deviceType?: string;
+  /** When explicitly re-pairing an existing environment, rejects mismatched server identities. */
+  expectedEnvironmentId?: EnvironmentId;
 }
 
 export interface EnvironmentConnection {
@@ -270,6 +277,9 @@ export class ClientRegistry {
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
   private readonly connectionsRevision = signal<number>(0);
+  private readonly environmentLocks = new Map<EnvironmentId, Promise<unknown>>();
+  private pairAttemptSeq = 0;
+  private readonly lastEnvironmentMutationSeq = new Map<EnvironmentId, number>();
   private readonly navHistory = signal<NavigationEntry[]>([]);
   private readonly navIndex = signal<number>(-1);
   private isTraversingHistory = false;
@@ -365,12 +375,13 @@ export class ClientRegistry {
       this.runtimeModesByEnv.set(runtimeModesByEnv);
     });
 
-    const connections = savedEnvironments.map((saved) => this.createConnection(saved));
+    const dedupedEnvironments = dedupeSavedEnvironments(savedEnvironments);
+    const connections = dedupedEnvironments.map((saved) => this.createConnection(saved));
     for (const connection of connections) {
       this.connections.set(connection.environmentId, connection);
     }
     this.refreshConnectionSignals();
-    this.environments.set([...savedEnvironments]);
+    this.environments.set([...dedupedEnvironments]);
 
     let environmentId: EnvironmentId | null = null;
     let projectId: ProjectId | null = null;
@@ -382,8 +393,8 @@ export class ClientRegistry {
       environmentId = savedSelection.environmentId;
       projectId = savedSelection.projectId;
       threadId = savedSelection.threadId;
-    } else if (savedEnvironments.length > 0) {
-      environmentId = savedEnvironments[0]?.environmentId ?? null;
+    } else if (dedupedEnvironments.length > 0) {
+      environmentId = dedupedEnvironments[0]?.environmentId ?? null;
     }
 
     this.lastSelection = { environmentId, projectId, threadId };
@@ -423,6 +434,7 @@ export class ClientRegistry {
   private createConnection(
     saved: SavedEnvironment,
     existingStore?: EnvironmentStore,
+    initialSubscriptions?: SupervisorSubscriptionSnapshot,
   ): EnvironmentConnection {
     const store = existingStore ?? new EnvironmentStore(saved.environmentId);
     const supervisor = new EnvironmentSupervisor({
@@ -431,6 +443,7 @@ export class ClientRegistry {
       token: saved.token,
       store,
       ...(this.wsPath !== undefined ? { wsPath: this.wsPath } : {}),
+      ...(initialSubscriptions !== undefined ? { initialSubscriptions } : {}),
     });
     return {
       environmentId: saved.environmentId,
@@ -438,6 +451,25 @@ export class ClientRegistry {
       store,
       supervisor,
     };
+  }
+
+  private withEnvironmentLock<T>(
+    environmentId: EnvironmentId,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.environmentLocks.get(environmentId) ?? Promise.resolve();
+    const run = previous.then(operation, operation);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.environmentLocks.set(environmentId, tail);
+    void tail.finally(() => {
+      if (this.environmentLocks.get(environmentId) === tail) {
+        this.environmentLocks.delete(environmentId);
+      }
+    });
+    return run;
   }
 
   // --- environments --------------------------------------------------------
@@ -448,19 +480,34 @@ export class ClientRegistry {
     const port = input.port;
     const code = input.code.trim();
     const deviceLabel = input.deviceLabel.trim();
+    const expectedEnvironmentId = input.expectedEnvironmentId?.trim();
     if (host === "") throw new Error("Host is required.");
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error("Port must be an integer between 1 and 65535.");
     }
     if (code === "") throw new Error("Pairing code is required.");
     if (deviceLabel === "") throw new Error("Device label is required.");
+    if (expectedEnvironmentId !== undefined && expectedEnvironmentId === "") {
+      throw new Error("Expected environmentId must be non-empty.");
+    }
 
+    const attemptSeq = ++this.pairAttemptSeq;
     const target: DirectTarget = { host, port, useTls: input.useTls };
     const request: PairingExchangeRequest = { code, deviceLabel };
     if (input.deviceOs !== undefined) request.deviceOs = input.deviceOs;
     if (input.deviceType !== undefined) request.deviceType = input.deviceType;
 
+    // Pairing exchange sends no existing credentials to the candidate endpoint.
     const response = await exchangePairingCode(buildHttpBaseUrl(target), request);
+    if (
+      expectedEnvironmentId !== undefined &&
+      response.environment.environmentId !== expectedEnvironmentId
+    ) {
+      throw new EnvironmentIdentityMismatchError(
+        expectedEnvironmentId,
+        response.environment.environmentId,
+      );
+    }
 
     const saved: SavedEnvironment = {
       environmentId: response.environment.environmentId,
@@ -473,117 +520,151 @@ export class ClientRegistry {
       maxRuntimeMode: response.maxRuntimeMode,
     };
 
-    await saveEnvironment(saved);
+    return this.withEnvironmentLock(saved.environmentId, async () => {
+      const committedSeq = this.lastEnvironmentMutationSeq.get(saved.environmentId) ?? 0;
+      if (attemptSeq < committedSeq) {
+        throw new Error(
+          `Pairing attempt for environment ${saved.environmentId} was superseded by a newer update.`,
+        );
+      }
 
-    const existing = this.connections.get(saved.environmentId);
-    const store = existing?.store ?? new EnvironmentStore(saved.environmentId);
-    const environmentProviders = response.environment.providers ?? [];
-    store.setDescriptor(response.environment);
-    if (environmentProviders.length > 0) {
-      store.setProviders(environmentProviders);
-    }
-    if (existing !== undefined) {
-      await existing.supervisor.stop();
-    }
+      const existing = this.connections.get(saved.environmentId);
+      let loadedPreferences:
+        | {
+            recentModels: RecentModelEntry[];
+            projectModels: Record<ProjectId, ModelSelection>;
+            runtimeMode: RuntimeMode | null;
+          }
+        | undefined;
+      if (existing === undefined) {
+        const [recentModels, projectModels, runtimeMode] = await Promise.all([
+          loadRecentModels(saved.environmentId),
+          loadProjectModels(saved.environmentId),
+          loadLastRuntimeMode(saved.environmentId),
+        ]);
+        loadedPreferences = { recentModels, projectModels, runtimeMode };
+      }
 
-    const [recentModels, projectModels, runtimeMode] = await Promise.all([
-      loadRecentModels(saved.environmentId),
-      loadProjectModels(saved.environmentId),
-      loadLastRuntimeMode(saved.environmentId),
-    ]);
-    this.recentModelsByEnv.update((current) => ({
-      ...current,
-      [saved.environmentId]: recentModels,
-    }));
-    this.projectModelsByEnv.update((current) => ({
-      ...current,
-      [saved.environmentId]: projectModels,
-    }));
-    if (runtimeMode !== null) {
-      this.runtimeModesByEnv.update((current) => ({
-        ...current,
-        [saved.environmentId]: runtimeMode,
-      }));
-    }
+      await saveEnvironment(saved);
+      this.lastEnvironmentMutationSeq.set(saved.environmentId, attemptSeq);
 
-    const connection = this.createConnection(saved, store);
-    this.connections.set(saved.environmentId, connection);
-    this.refreshConnectionSignals();
-    this.environments.update((environments) => {
-      const index = environments.findIndex((entry) => entry.environmentId === saved.environmentId);
-      if (index === -1) return [...environments, saved];
-      const next = environments.slice();
-      next[index] = saved;
-      return next;
+      const store = existing?.store ?? new EnvironmentStore(saved.environmentId);
+      const inheritedSubscriptions = existing?.supervisor.snapshotSubscriptions();
+      if (existing !== undefined) {
+        // Stop the old supervisor before mutating descriptor/providers so it cannot overwrite new state.
+        await existing.supervisor.stop({ preserveStoreState: true });
+        store.lastError.set(null);
+      }
+
+      const environmentProviders = response.environment.providers ?? [];
+      store.setDescriptor(response.environment);
+      if (environmentProviders.length > 0) {
+        store.setProviders(environmentProviders);
+      }
+
+      if (loadedPreferences !== undefined) {
+        this.recentModelsByEnv.update((current) => ({
+          ...current,
+          [saved.environmentId]: loadedPreferences.recentModels,
+        }));
+        this.projectModelsByEnv.update((current) => ({
+          ...current,
+          [saved.environmentId]: loadedPreferences.projectModels,
+        }));
+        if (loadedPreferences.runtimeMode !== null) {
+          this.runtimeModesByEnv.update((current) => ({
+            ...current,
+            [saved.environmentId]: loadedPreferences.runtimeMode!,
+          }));
+        }
+      }
+
+      const connection = this.createConnection(saved, store, inheritedSubscriptions);
+      this.connections.set(saved.environmentId, connection);
+      this.refreshConnectionSignals();
+      this.environments.update((environments) =>
+        dedupeSavedEnvironments([...environments, saved]),
+      );
+
+      if (existing === undefined) {
+        this.applySelection(saved.environmentId, null, null);
+      } else if (this.activeEnvironmentId() === null) {
+        const restoreProjectId =
+          this.lastSelection.environmentId === saved.environmentId
+            ? this.lastSelection.projectId
+            : null;
+        const restoreThreadId =
+          this.lastSelection.environmentId === saved.environmentId
+            ? this.lastSelection.threadId
+            : null;
+        this.applySelection(saved.environmentId, restoreProjectId, restoreThreadId);
+      }
+      connection.supervisor.start();
+      return saved;
     });
-
-    const sameActive = this.activeEnvironmentId() === saved.environmentId;
-    this.applySelection(
-      saved.environmentId,
-      sameActive ? this.activeProjectId() : null,
-      sameActive ? this.activeThreadId() : null,
-    );
-    connection.supervisor.start();
-    return saved;
   }
 
   async forgetEnvironment(environmentId: EnvironmentId): Promise<void> {
     await this.init();
-    const connection = this.connections.get(environmentId);
-    const wasActive = this.activeEnvironmentId() === environmentId;
+    const mutationSeq = ++this.pairAttemptSeq;
+    await this.withEnvironmentLock(environmentId, async () => {
+      this.lastEnvironmentMutationSeq.set(environmentId, mutationSeq);
+      const connection = this.connections.get(environmentId);
+      const wasActive = this.activeEnvironmentId() === environmentId;
 
-    if (connection !== undefined) {
-      this.connections.delete(environmentId);
-      this.refreshConnectionSignals();
-    }
-    if (wasActive) {
-      batch(() => {
-        this.activeEnvironmentId.set(null);
-        this.activeProjectId.set(null);
-        this.activeThreadId.set(null);
-      });
-    }
-    if (connection !== undefined) {
-      await connection.supervisor.stop();
-      connection.store.reset();
-    }
-
-    await removeEnvironment(environmentId);
-    const prefix = `${environmentId}:`;
-    for (const key of [...this.drafts.keys()]) {
-      if (key.startsWith(prefix)) this.drafts.delete(key);
-    }
-    this.recentModelsByEnv.update((current) => {
-      if (!(environmentId in current)) return current;
-      const next = { ...current };
-      delete next[environmentId];
-      return next;
-    });
-    this.projectModelsByEnv.update((current) => {
-      if (!(environmentId in current)) return current;
-      const next = { ...current };
-      delete next[environmentId];
-      return next;
-    });
-    this.runtimeModesByEnv.update((current) => {
-      if (!(environmentId in current)) return current;
-      const next = { ...current };
-      delete next[environmentId];
-      return next;
-    });
-    this.environments.update((environments) =>
-      environments.filter((entry) => entry.environmentId !== environmentId),
-    );
-    this.pruneNavigationHistoryForEnvironment(environmentId);
-
-    if (wasActive) {
-      this.lastSelection = { environmentId: null, projectId: null, threadId: null };
-      await saveLastSelection(this.lastSelection);
-      const next = this.environments()[0];
-      if (next !== undefined) {
-        this.selectEnvironment(next.environmentId);
+      if (connection !== undefined) {
+        this.connections.delete(environmentId);
+        this.refreshConnectionSignals();
       }
-    }
+      if (wasActive) {
+        batch(() => {
+          this.activeEnvironmentId.set(null);
+          this.activeProjectId.set(null);
+          this.activeThreadId.set(null);
+        });
+      }
+      if (connection !== undefined) {
+        await connection.supervisor.stop();
+        connection.store.reset();
+      }
+
+      await removeEnvironment(environmentId);
+      const prefix = `${environmentId}:`;
+      for (const key of [...this.drafts.keys()]) {
+        if (key.startsWith(prefix)) this.drafts.delete(key);
+      }
+      this.recentModelsByEnv.update((current) => {
+        if (!(environmentId in current)) return current;
+        const next = { ...current };
+        delete next[environmentId];
+        return next;
+      });
+      this.projectModelsByEnv.update((current) => {
+        if (!(environmentId in current)) return current;
+        const next = { ...current };
+        delete next[environmentId];
+        return next;
+      });
+      this.runtimeModesByEnv.update((current) => {
+        if (!(environmentId in current)) return current;
+        const next = { ...current };
+        delete next[environmentId];
+        return next;
+      });
+      this.environments.update((environments) =>
+        environments.filter((entry) => entry.environmentId !== environmentId),
+      );
+      this.pruneNavigationHistoryForEnvironment(environmentId);
+
+      if (wasActive) {
+        this.lastSelection = { environmentId: null, projectId: null, threadId: null };
+        await saveLastSelection(this.lastSelection);
+        const next = this.environments()[0];
+        if (next !== undefined) {
+          this.selectEnvironment(next.environmentId);
+        }
+      }
+    });
   }
 
   selectEnvironment(environmentId: EnvironmentId | null): void {
@@ -801,7 +882,9 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
     );
-    connection.store.setProviders(providers);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.setProviders(providers);
+    }
     return providers;
   }
 
@@ -815,7 +898,9 @@ export class ClientRegistry {
       connection.saved.token,
       providerInstanceId,
     );
-    connection.store.setModels(providerInstanceId, models);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.setModels(providerInstanceId, models);
+    }
     return models;
   }
 
@@ -921,10 +1006,12 @@ export class ClientRegistry {
       refresh,
       signal,
     );
-    this.pullRequestsByThread.update((current) => ({
-      ...current,
-      [`${environmentId}:${threadId}`]: snapshot,
-    }));
+    if (this.connections.get(environmentId) === connection) {
+      this.pullRequestsByThread.update((current) => ({
+        ...current,
+        [`${environmentId}:${threadId}`]: snapshot,
+      }));
+    }
     return snapshot;
   }
 
@@ -1486,7 +1573,9 @@ export class ClientRegistry {
       connection.saved.token,
       signal,
     );
-    connection.store.setPeerLinks(links);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.setPeerLinks(links);
+    }
     return links;
   }
 
@@ -1500,7 +1589,9 @@ export class ClientRegistry {
       connection.saved.token,
       request,
     );
-    connection.store.upsertPeerLink(record);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.upsertPeerLink(record);
+    }
     return record;
   }
 
@@ -1511,7 +1602,9 @@ export class ClientRegistry {
       connection.saved.token,
       linkId,
     );
-    connection.store.removePeerLink(linkId);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.removePeerLink(linkId);
+    }
     return result;
   }
 
@@ -1610,7 +1703,9 @@ export class ClientRegistry {
       threadId,
       linkId,
     );
-    connection.store.reconcileThreadShell(updated);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.reconcileThreadShell(updated);
+    }
     return updated;
   }
 
@@ -1779,7 +1874,9 @@ export class ClientRegistry {
       connection.saved.token,
       instanceId,
     );
-    connection.store.upsertProvider(descriptor);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.upsertProvider(descriptor);
+    }
     return descriptor;
   }
 
@@ -1916,7 +2013,9 @@ export class ClientRegistry {
       threadId,
       options,
     );
-    connection.store.prependEarlierItems(threadId, page);
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.prependEarlierItems(threadId, page);
+    }
     return page;
   }
 

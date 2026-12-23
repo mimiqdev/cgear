@@ -45,6 +45,8 @@ Run the end-to-end isolated verification driver:
 ```bash
 node .agents/skills/verify/scripts/drive.mjs
 ```
+With Chromium configured, run `node .agents/skills/verify/scripts/drive.mjs --re-pair` to check a second loopback port through an isolated proxy, including rejected pairing, session replacement, draft retention and reload.
+
 The driver exercises the real user path on an isolated server:
 1. Launches a fresh isolated `cgear-server` on an ephemeral port with a fresh `--data-dir` and temp git repo project.
 2. Runs `doctor.mjs` against the launched instance.

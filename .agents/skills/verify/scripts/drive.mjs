@@ -157,13 +157,16 @@ try {
   record("doctor-check", doctorJson.ok === true, `${doctorJson.checks.length} checks passed`);
 
   // 3. Pair via CLI invite + HTTP exchange
-  const inviteRaw = execFileSync(
+  const mintInvite = () => JSON.parse(execFileSync(
     serverBin,
     ["--data-dir", dataDir, "invite", "--label", "verify-driver", "--max-permission", "full-access", "--json"],
     { encoding: "utf8" },
-  );
-  const invite = JSON.parse(inviteRaw);
-  if (process.argv.includes("--composer") || process.argv.includes("--handoff")) {
+  ));
+  const invite = mintInvite();
+  if (process.argv.includes("--re-pair")) {
+    const { checkRePair } = await import("./re-pair.mjs");
+    await checkRePair({ baseUrl, code: invite.code, mintCode: () => mintInvite().code, record });
+  } else if (process.argv.includes("--composer") || process.argv.includes("--handoff")) {
     const { checkComposer } = await import("./composer.mjs");
     await checkComposer({ baseUrl, code: invite.code, evidenceDir, record,
       handoff: process.argv.includes("--handoff") });

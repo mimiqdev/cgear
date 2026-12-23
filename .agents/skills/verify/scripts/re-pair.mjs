@@ -1,0 +1,92 @@
+import { createRequire } from "node:module";
+
+import http from "node:http";
+import net from "node:net";
+import { once } from "node:events";
+
+// Second loopback address for the same isolated server. Only the original
+// Web origin is allowed to call the test proxy. Forward WebSockets unchanged.
+function secondAddress(baseUrl) {
+  const server = http.createServer((req, res) => {
+    const cors = {
+      "access-control-allow-origin": baseUrl,
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "content-type, authorization",
+    };
+    if (req.method === "OPTIONS") return res.writeHead(204, cors).end();
+    const upstream = http.request(baseUrl + req.url, {
+      headers: req.headers, method: req.method,
+    }, response => {
+      res.writeHead(response.statusCode, { ...response.headers, ...cors });
+      response.pipe(res);
+    });
+    upstream.on("error", () => res.destroy());
+    req.pipe(upstream);
+  });
+  server.on("upgrade", (req, socket, head) => {
+    const remote = net.connect(Number(new URL(baseUrl).port), "127.0.0.1");
+    socket.on("error", () => remote.destroy());
+    remote.on("error", () => socket.destroy());
+    socket.on("close", () => remote.destroy());
+    remote.write("GET " + req.url + " HTTP/1.1\r\n");
+    for (const [name, value] of Object.entries(req.headers)) remote.write(name + ": " + value + "\r\n");
+    remote.write("\r\n");
+    remote.write(head);
+    socket.pipe(remote).pipe(socket);
+  });
+  return server.listen(0, "127.0.0.1");
+}
+
+export async function checkRePair({ baseUrl, code, mintCode, record }) {
+  const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || "playwright-core");
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  const proxy = secondAddress(baseUrl);
+  try {
+    await once(proxy, "listening");
+    const next = "http://127.0.0.1:" + proxy.address().port;
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(8000);
+
+    await page.route("**/*", route =>
+      [baseUrl, next].includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+    const open = () => page.getByLabel("Pair server", { exact: true }).first().click();
+    const saved = page.getByText("1 saved", { exact: true });
+    const pair = async (url, invite) => {
+      await page.getByPlaceholder("127.0.0.1").fill(new URL(url).hostname);
+      await page.getByPlaceholder("7319").fill(new URL(url).port);
+      await page.locator("input[type=password]").fill(invite);
+      const exchange = page.waitForResponse("**/api/pairing/exchange");
+      await page.getByText("Pair and connect", { exact: true }).click();
+      const response = await exchange;
+      if (response.request().headers().authorization) throw new Error("Unexpected authorization");
+      if (!response.ok()) return null;
+      await saved.waitFor({ state: "hidden" });
+      return response.json();
+    };
+    await page.goto(baseUrl);
+    const first = await pair(baseUrl, code);
+    await page.getByLabel("New thread", { exact: true }).first().click();
+    const draft = page.getByPlaceholder(/^Ask anything/);
+    await draft.fill("keep through re-pair");
+    await open();
+    const rejected = await pair(next, code);
+    await saved.waitFor();
+    await page.getByText(baseUrl, { exact: true }).first().waitFor();
+    record("re-pair-rejected", rejected === null, "used invite leaves original address");
+    const second = await pair(next, mintCode());
+    record("re-pair-session", first.environment.environmentId === second.environment.environmentId
+      && first.sessionId !== second.sessionId, "same environment, new session");
+    record("re-pair-draft", await draft.inputValue() === "keep through re-pair", "draft preserved");
+    const connected = page.waitForResponse(res => res.url() === next + "/api/providers" && res.ok());
+    await page.reload();
+    await connected;
+    await page.getByLabel("New thread", { exact: true }).first().waitFor();
+    await open();
+    await saved.waitFor();
+    await page.getByText(next, { exact: true }).first().waitFor();
+    record("re-pair-reload", true, "one saved environment with new port");
+  } finally {
+    await browser.close();
+    proxy.close();
+  }
+}

@@ -95,12 +95,17 @@ function parseSavedEnvironment(value: unknown): SavedEnvironment | null {
   } = value;
   if (
     typeof environmentId !== "string" ||
+    environmentId.trim() === "" ||
     typeof displayName !== "string" ||
     typeof host !== "string" ||
+    host.trim() === "" ||
     typeof port !== "number" ||
-    !Number.isFinite(port) ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
     typeof useTls !== "boolean" ||
     typeof sessionId !== "string" ||
+    sessionId.trim() === "" ||
     typeof token !== "string" ||
     typeof maxRuntimeMode !== "string" ||
     !RUNTIME_MODES.has(maxRuntimeMode)
@@ -110,13 +115,32 @@ function parseSavedEnvironment(value: unknown): SavedEnvironment | null {
   return {
     environmentId,
     displayName,
-    host,
+    host: host.trim(),
     port,
     useTls,
     sessionId,
     token,
     maxRuntimeMode: maxRuntimeMode as RuntimeMode,
   };
+}
+
+/** Deduplicates saved environments by `environmentId`, keeping the latest entry at the first slot. */
+export function dedupeSavedEnvironments(
+  environments: readonly SavedEnvironment[],
+): SavedEnvironment[] {
+  const result: SavedEnvironment[] = [];
+  const indexById = new Map<EnvironmentId, number>();
+  for (const entry of environments) {
+    const normalized: SavedEnvironment = { ...entry, host: entry.host.trim() };
+    const existingIndex = indexById.get(normalized.environmentId);
+    if (existingIndex === undefined) {
+      indexById.set(normalized.environmentId, result.length);
+      result.push(normalized);
+    } else {
+      result[existingIndex] = normalized;
+    }
+  }
+  return result;
 }
 
 function parseLastSelection(value: unknown): LastSelection {
@@ -273,7 +297,7 @@ async function readSavedEnvironments(): Promise<SavedEnvironment[]> {
     const saved = parseSavedEnvironment(entry);
     if (saved !== null) environments.push(saved);
   }
-  return environments;
+  return dedupeSavedEnvironments(environments);
 }
 
 async function writeSavedEnvironments(environments: SavedEnvironment[]): Promise<void> {
@@ -319,15 +343,8 @@ export async function loadSavedEnvironments(): Promise<SavedEnvironment[]> {
 export async function saveEnvironment(environment: SavedEnvironment): Promise<void> {
   return enqueueMutation(async () => {
     const environments = await readSavedEnvironments();
-    const index = environments.findIndex(
-      (entry) => entry.environmentId === environment.environmentId,
-    );
-    if (index === -1) {
-      environments.push(environment);
-    } else {
-      environments[index] = environment;
-    }
-    await writeSavedEnvironments(environments);
+    const next = dedupeSavedEnvironments([...environments, environment]);
+    await writeSavedEnvironments(next);
   });
 }
 
