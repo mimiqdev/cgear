@@ -284,6 +284,31 @@ export class EnvironmentStore {
     }
   }
 
+  /** Apply an HTTP response without advancing either WebSocket sequence. */
+  reconcileThreadShell(updated: ThreadShell): void {
+    const existingListThread = this.threads().find((entry) => entry.id === updated.id);
+    const prevDetail = this.threadDetails.get(updated.id);
+    const applyToList = shouldApplyReconciledThread(existingListThread, updated);
+    const applyToDetail =
+      prevDetail !== undefined && shouldApplyReconciledThread(prevDetail.thread, updated);
+    if (!applyToList && !applyToDetail) return;
+
+    batch(() => {
+      if (applyToList) {
+        this.threads.update((threads) => {
+          const index = threads.findIndex((entry) => entry.id === updated.id);
+          if (index === -1) return [...threads, updated];
+          const next = threads.slice();
+          next[index] = updated;
+          return next;
+        });
+      }
+      if (applyToDetail && prevDetail !== undefined) {
+        this.updateCachedThreadShell(updated);
+      }
+    });
+  }
+
   private updateCachedThreadShell(thread: ThreadShell): void {
     const detail = this.threadDetails.get(thread.id);
     if (detail === undefined || detail.thread === thread) return;
@@ -688,4 +713,20 @@ export class EnvironmentStore {
     this.threadSeqMap.clear();
     this.peerThreadSeqMap.clear();
   }
+}
+
+function shouldApplyReconciledThread(
+  existing: ThreadShell | undefined,
+  incoming: ThreadShell,
+): boolean {
+  if (existing === undefined) return true;
+  if (incoming.updatedAt > existing.updatedAt) return true;
+  if (incoming.updatedAt < existing.updatedAt) return false;
+  if (existing.linkOrigin?.fenced === true && incoming.linkOrigin?.fenced !== true) {
+    return true;
+  }
+  if (existing.linkOrigin?.fenced !== true && incoming.linkOrigin?.fenced === true) {
+    return false;
+  }
+  return (incoming.handoff?.updatedAt ?? "") >= (existing.handoff?.updatedAt ?? "");
 }

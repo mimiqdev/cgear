@@ -69,6 +69,7 @@ import type {
   ThreadItemsPage,
   ThreadPullRequestSnapshot,
   ThreadSearchResult,
+  ThreadShell,
   ThreadStreamMessage,
   ThreadTurnDiff,
   WorkspaceMode,
@@ -1247,6 +1248,24 @@ export async function cancelThreadHandoff(
     postJsonInit(token, { handoffId }),
   );
   return expectRecord<ThreadHandoffRecord>(payload, "handoff cancel");
+}
+
+export async function adoptThreadHandoff(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  linkId: PeerLinkId,
+): Promise<ThreadShell> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/handoff/adopt"),
+    postJsonInit(token, { linkId }),
+  );
+  const thread = expectRecord<ThreadShell>(payload, "handoff adopt");
+  if (thread.id !== threadId || typeof thread.projectId !== "string" ||
+      thread.linkOrigin?.linkId !== linkId || thread.linkOrigin.fenced !== false) {
+    throw new Error("Invalid handoff adopt response.");
+  }
+  return thread;
 }
 
 // --- Phase 5 settings, MCP servers, scheduled tasks, and access ------------

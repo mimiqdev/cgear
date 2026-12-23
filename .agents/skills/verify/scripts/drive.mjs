@@ -163,9 +163,10 @@ try {
     { encoding: "utf8" },
   );
   const invite = JSON.parse(inviteRaw);
-  if (process.argv.includes("--composer")) {
+  if (process.argv.includes("--composer") || process.argv.includes("--handoff")) {
     const { checkComposer } = await import("./composer.mjs");
-    await checkComposer({ baseUrl, code: invite.code, evidenceDir, record });
+    await checkComposer({ baseUrl, code: invite.code, evidenceDir, record,
+      handoff: process.argv.includes("--handoff") });
   } else {
     await checkApi(invite);
   }

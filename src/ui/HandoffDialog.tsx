@@ -2,8 +2,7 @@ import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Dialog } from "nsh/base";
 
 import type { ProjectShell, ThreadHandoffMode, ThreadHandoffRecord } from "../contracts";
-import type { ClientRegistry } from "../runtime";
-import type { HandoffPreviewResponse } from "../runtime";
+import { isAuthHttpError, type ClientRegistry, type HandoffPreviewResponse } from "../runtime";
 import {
   MAX_HANDOFF_BUNDLE_BYTES,
   describeError,
@@ -20,17 +19,16 @@ export interface HandoffDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-function isActiveHandoffStatus(status: ThreadHandoffRecord["status"]): boolean {
-  return (
-    status === "offered" ||
-    status === "transferring" ||
-    status === "released" ||
-    status === "adopted"
-  );
-}
-
 function isCancellableHandoffStatus(status: ThreadHandoffRecord["status"]): boolean {
   return status === "offered" || status === "transferring";
+}
+
+function formatAdoptHandoffError(error: unknown): string {
+  const detail = describeError(error);
+  const needsPermissionNote =
+    isAuthHttpError(error) && !/full[- ]access/i.test(detail);
+  const suffix = needsPermissionNote ? " (full-access permission required)" : "";
+  return `Could not make it a normal thread: ${detail}${suffix}`;
 }
 
 export function HandoffDialog(props: HandoffDialogProps) {
@@ -69,11 +67,31 @@ export function HandoffDialog(props: HandoffDialogProps) {
   const previewLoading = signal(false);
   const previewError = signal<string | null>(null);
   const actionError = signal<string | null>(null);
-  const actionBusy = signal<"start" | "cancel" | null>(null);
+  const actionBusy = signal<"start" | "cancel" | "adopt" | null>(null);
+  const adoptConfirming = signal(false);
+  const adoptError = signal<string | null>(null);
+  const adoptSuccess = signal(false);
 
   let linksGeneration = 0;
   let previewGeneration = 0;
+  let adoptGeneration = 0;
   let lastOpenKey = "";
+
+  const activeEnvironment = computed(() => {
+    const envId = environmentId();
+    if (envId === null) return null;
+    return props.registry.environments().find((env) => env.environmentId === envId) ?? null;
+  });
+  const linkOrigin = computed(() => activeThread()?.linkOrigin ?? null);
+  const isOriginFenced = computed(() => linkOrigin()?.fenced === true);
+  const originLabel = computed(() => {
+    const origin = linkOrigin();
+    if (origin === null) return "";
+    const matched = (store()?.peerLinks() ?? []).find((link) => link.id === origin.linkId);
+    if (matched !== undefined && matched.peerName.trim() !== "") return matched.peerName;
+    return origin.sourceEnvironmentId;
+  });
+  const canAdoptOrigin = computed(() => activeEnvironment()?.maxRuntimeMode === "full-access");
 
   const currentHandoff = computed<ThreadHandoffRecord | null>(() => {
     const local = localRecord();
@@ -86,8 +104,14 @@ export function HandoffDialog(props: HandoffDialogProps) {
   });
   const currentStatus = computed(() => currentHandoff()?.status ?? null);
   const canOffer = computed(() => {
+    if (isOriginFenced()) return false;
     const status = currentStatus();
-    return status === null || status === "cancelled" || status === "failed";
+    return (
+      status === null ||
+      status === "adopted" ||
+      status === "cancelled" ||
+      status === "failed"
+    );
   });
   const pendingApprovalCount = computed(() => {
     const thread = activeThread();
@@ -114,6 +138,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
   const startBlocker = computed<string | null>(() => {
     const thread = activeThread();
     if (thread === null) return "No active thread.";
+    if (isOriginFenced()) {
+      return "This thread arrived over a limited link. Make it a normal thread before handing it off again.";
+    }
     if (thread.status === "running" || thread.activeRunId !== null) {
       return "Wait for the running turn to finish before handing off.";
     }
@@ -163,6 +190,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
       lastOpenKey = key;
       linksGeneration += 1;
       previewGeneration += 1;
+      adoptGeneration += 1;
       linkId.set(null);
       targetProjectId.set("");
       preview.set(null);
@@ -173,8 +201,17 @@ export function HandoffDialog(props: HandoffDialogProps) {
       linksError.set(null);
       actionError.set(null);
       actionBusy.set(null);
+      adoptConfirming.set(false);
+      adoptError.set(null);
+      adoptSuccess.set(false);
     }
     if (env !== null) void loadLinks(env);
+  });
+
+  effect(() => {
+    if (!isOriginFenced()) {
+      adoptConfirming.set(false);
+    }
   });
 
   effect(() => {
@@ -263,6 +300,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
     if (link === null) return;
     actionBusy.set("start");
     actionError.set(null);
+    adoptSuccess.set(false);
     try {
       const record = await props.registry.startHandoff(env, tid, {
         linkId: link,
@@ -274,6 +312,29 @@ export function HandoffDialog(props: HandoffDialogProps) {
       actionError.set(describeError(handoffError));
     } finally {
       actionBusy.set(null);
+    }
+  };
+
+  const confirmAdopt = async () => {
+    if (actionBusy() !== null) return;
+    const env = environmentId();
+    const tid = threadId();
+    const origin = linkOrigin();
+    if (env === null || tid === null || origin === null || !origin.fenced) return;
+    const mine = ++adoptGeneration;
+    actionBusy.set("adopt");
+    adoptError.set(null);
+    adoptSuccess.set(false);
+    try {
+      await props.registry.adoptHandoff(env, tid, origin.linkId);
+      if (mine !== adoptGeneration) return;
+      adoptConfirming.set(false);
+      adoptSuccess.set(true);
+    } catch (err) {
+      if (mine !== adoptGeneration) return;
+      adoptError.set(formatAdoptHandoffError(err));
+    } finally {
+      if (mine === adoptGeneration) actionBusy.set(null);
     }
   };
 
@@ -337,6 +398,92 @@ export function HandoffDialog(props: HandoffDialogProps) {
           </Text>
         </If>
 
+        <If when={activeThread() !== null && isOriginFenced()}>
+          <View
+            testID="handoff-fenced-banner"
+            class="gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3"
+          >
+            <View class="flex-row flex-wrap items-center gap-2">
+              <UiBadge label="Limited link" tone="warning" />
+              <Text class="flex-1 min-w-0 text-sm font-medium text-amber-900 dark:text-amber-100">
+                This thread was moved here over a limited link
+              </Text>
+            </View>
+            <Text class="text-xs text-amber-800 dark:text-amber-200">
+              {`Its agent can change only what ${originLabel()} started here and cannot use this machine's links, until you make it a normal thread.`}
+            </Text>
+            <If when={!adoptConfirming()}>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <UiButton
+                  size="sm"
+                  variant="secondary"
+                  label="Make it a normal thread"
+                  disabled={!canAdoptOrigin() || actionBusy() !== null}
+                  onPress={() => {
+                    adoptError.set(null);
+                    adoptConfirming.set(true);
+                  }}
+                  testID="handoff-adopt-open"
+                />
+                <If when={!canAdoptOrigin()}>
+                  <Text
+                    testID="handoff-adopt-permission-hint"
+                    class="flex-1 text-xs text-amber-800/90 dark:text-amber-200/90"
+                  >
+                    Only a full-access session can make this a normal thread.
+                  </Text>
+                </If>
+              </View>
+            </If>
+            <If when={adoptConfirming()}>
+              <View
+                testID="handoff-adopt-confirm-panel"
+                class="gap-2 rounded-md border border-border bg-background p-2.5"
+              >
+                <Text class="text-xs text-foreground">
+                  {`Making this a normal thread removes the limited-link restriction from ${originLabel()}. This thread will be allowed to use this machine's peer links and be handed off again. Only continue if you trust its contents.`}
+                </Text>
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <UiButton
+                    size="sm"
+                    variant="primary"
+                    label={actionBusy() === "adopt" ? "Updating…" : "Confirm and make normal"}
+                    busy={actionBusy() === "adopt"}
+                    disabled={actionBusy() !== null}
+                    onPress={() => void confirmAdopt()}
+                    testID="handoff-adopt-confirm"
+                  />
+                  <UiButton
+                    size="sm"
+                    variant="ghost"
+                    label="Cancel"
+                    disabled={actionBusy() === "adopt"}
+                    onPress={() => {
+                      adoptConfirming.set(false);
+                      adoptError.set(null);
+                    }}
+                    testID="handoff-adopt-cancel"
+                  />
+                </View>
+              </View>
+            </If>
+            <If when={adoptError() !== null}>
+              <View testID="handoff-adopt-error">
+                <UiErrorBanner message={adoptError()} />
+              </View>
+            </If>
+          </View>
+        </If>
+
+        <If when={adoptSuccess() && !isOriginFenced()}>
+          <View testID="handoff-adopt-success">
+            <UiErrorBanner
+              tone="success"
+              message="This thread is now a normal thread and can be handed off again."
+            />
+          </View>
+        </If>
+
         <If when={currentHandoff()}>
           {(record) => {
             const meta = computed(() => handoffStatusMeta(record().status));
@@ -389,7 +536,11 @@ export function HandoffDialog(props: HandoffDialogProps) {
 
                 <If when={record().status === "adopted"}>
                   <Text class="text-xs text-emerald-700 dark:text-emerald-300">
-                    The target host has adopted this thread.
+                    {isOriginFenced()
+                      ? "Adopted here over a limited link. Make it a normal thread before handing it off again."
+                      : record().targetEnvironmentId === environmentId()
+                        ? "Adopted on this host. You can hand this thread off again."
+                        : "The target host has adopted this thread."}
                   </Text>
                 </If>
 

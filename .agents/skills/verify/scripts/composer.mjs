@@ -15,7 +15,7 @@ async function inspectControl(locator) {
   });
 }
 
-export async function checkComposer({ baseUrl, code, evidenceDir, record }) {
+export async function checkComposer({ baseUrl, code, evidenceDir, record, handoff }) {
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || "playwright-core");
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
@@ -27,8 +27,18 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record }) {
     await page.getByPlaceholder("127.0.0.1").fill("127.0.0.1");
     await page.getByPlaceholder("7319").fill(new URL(baseUrl).port);
     await page.locator("input[type=password]").fill(code);
+    const exchange = handoff ? page.waitForResponse("**/api/pairing/exchange") : null;
     await page.getByText("Pair and connect", { exact: true }).click();
     await page.getByText("Paired environments", { exact: true }).waitFor({ state: "hidden" });
+    if (exchange) {
+      const { accessToken } = await (await exchange).json();
+      try {
+        await checkHandoff(page, baseUrl, accessToken, evidenceDir, record);
+      } finally {
+        await page.screenshot({ path: path.join(evidenceDir, "handoff-end.png") });
+      }
+      return;
+    }
     await page.getByLabel("New thread", { exact: true }).first().click();
     const input = page.getByPlaceholder(/^Ask anything/);
     const send = page.getByLabel("Send message", { exact: true });
@@ -107,4 +117,63 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record }) {
   } finally {
     await browser.close();
   }
+}
+
+// Seed a limited incoming conversation through the public API. Browser clicks
+// must lift the origin restriction without changing the thread's runtime mode.
+async function checkHandoff(page, baseUrl, token, evidenceDir, record) {
+  async function request(endpoint, payload, extraHeaders = {}) {
+    const response = await fetch(baseUrl + endpoint, {
+      method: payload ? "POST" : "GET",
+      headers: { authorization: "Bearer " + token, "content-type": "application/json", ...extraHeaders },
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+    if (!response.ok) throw new Error(endpoint + " failed with HTTP " + response.status);
+    return response.json();
+  }
+  const [{ id: projectId }] = await request("/api/projects");
+  const { environmentId } = await request("/api/environment");
+  const templateId = "thr_" + crypto.randomUUID();
+  await request("/api/rpc/dispatch", {
+    type: "threadCreate", threadId: templateId, projectId, commandId: crypto.randomUUID(),
+    title: "Template", modelSelection: { instanceId: "pi", model: "default", options: [] },
+    runtimeMode: "approval-required", interactionMode: "default", createdBy: "user", creationSource: "client",
+  });
+  const { thread } = await request("/api/threads/" + templateId);
+  const threadId = "thr_" + crypto.randomUUID();
+  const handoffId = "ho_" + crypto.randomUUID();
+  const now = new Date().toISOString();
+  await request("/api/peer/handoff/receive", {
+    handoffId, targetProjectId: projectId, portableContext: "", transcriptItems: [],
+    thread: { ...thread, id: threadId, title: "Incoming review", handoff: {
+      id: handoffId, threadId, mode: "conversation-only", status: "released",
+      sourceEnvironmentId: "env_fixture", targetEnvironmentId: environmentId,
+      targetProjectId: projectId, createdAt: now, updatedAt: now,
+    } },
+  }, { "x-cgear-mode-limit": "approval-required" });
+  const endpoint = "/api/threads/" + threadId;
+  const before = (await request(endpoint)).thread;
+  record("handoff-limited", before.linkOrigin?.fenced === true, "incoming thread is restricted");
+  await page.getByTestId("thread-" + threadId).click();
+  await page.getByTestId("header-adopt-open").click();
+  await page.getByTestId("header-adopt-cancel").click();
+  const cancelled = (await request(endpoint)).thread;
+  record("handoff-cancel", cancelled.linkOrigin?.fenced === true, "cancel keeps restrictions");
+  await page.getByTestId("header-open-handoff").click();
+  await page.getByTestId("handoff-dialog").waitFor();
+  await page.getByTestId("handoff-adopt-open").waitFor();
+  await page.waitForTimeout(400); // wait for the dialog fade before capturing evidence
+  record("handoff-blocked", !(await page.getByTestId("handoff-start").isVisible()), "re-handoff hidden before adoption");
+  await page.screenshot({ path: path.join(evidenceDir, "handoff-limited.png") });
+  await page.getByTestId("handoff-adopt-open").click();
+  const response = page.waitForResponse(baseUrl + endpoint + "/handoff/adopt");
+  await page.getByTestId("handoff-adopt-confirm").click();
+  const ok = (await response).ok();
+  await page.getByTestId("handoff-adopt-open").waitFor({ state: "hidden" });
+  await page.getByTestId("handoff-refresh-links").waitFor();
+  await page.getByTestId("header-fenced-banner").waitFor({ state: "hidden" });
+  const after = (await request(endpoint)).thread;
+  record("handoff-adopt", ok && after.linkOrigin?.fenced === false
+    && after.linkOrigin.linkId === before.linkOrigin.linkId
+    && after.runtimeMode === before.runtimeMode, "origin preserved and runtime permission unchanged");
 }

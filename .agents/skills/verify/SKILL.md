@@ -73,6 +73,10 @@ Every run of `drive.mjs` writes persistent proof artifacts to:
   ├── doctor.json         # read-only doctor output
   └── server.log          # captured stdout/stderr of the isolated cgear-server
 ```
+## Handoff browser check
+
+Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same browser setup. The driver seeds an incoming restricted thread through the isolated HTTP API, cancels takeover in the header, verifies the handoff form is blocked, then confirms takeover in the dialog. Inspect `handoff-limited.png`, `handoff-end.png` and the recorded server-side origin and runtime mode checks. The fixture uses a single isolated server.
+
 **Proof standards:**
 - Exercise the real HTTP/WS/CLI user path (never internal DB setters).
 - Verify side effects (DB persistence across restart, real git branch/discard on disk, HTTP headers).

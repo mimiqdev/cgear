@@ -27,7 +27,7 @@
 | A24、A56 | [委派回执](orchestration.md)与[附件交付](audit/a56-delivery.md)已纳入全工作区回归 | 真实多服务商、Office 提取 |
 | A50 | [恢复句柄](audit/a50-resume.md) `450f239`，五项模拟场景 | 真实 CLI 恢复与选项切换策略 |
 | A09、A28、A30 | [输入区](audit/baseline.md) `e358ca1`，14 项 Chromium 检查 | 原生窗口、输入法与混合附件 |
-| A22 | [显式接管](audit/a22-handoff.md) `8186c5a`，受限回交、重复确认、结构化拒绝回收通过 | 两台设备与断网恢复 |
+| A22 | [显式接管](audit/a22-handoff.md) `8186c5a`，受限回交、重复确认、结构化拒绝回收及 Chromium 接管通过 | 两台设备与断网恢复 |
 
 ### NSH 延期项
 

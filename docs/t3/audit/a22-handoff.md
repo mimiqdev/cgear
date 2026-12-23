@@ -83,3 +83,9 @@
 - 发送端传递链接与调用会话权限上限的较小值。对端明确拒绝时直接按 HTTP 状态分类，不依赖错误文本。结构化 403 已验证会将源端置为 Failed 并允许重试。网络结果未知时仍保留 Released。
 - `peer_handoff_integration` 两项通过。回交场景保留原受限链接，先验证直接回交被拒、权限受限和来源不符被拒，再由本机用户两次确认并成功回交，核对原工作树。三个 `a22_handoff_integration` 和三个 `a22_handoff_fencing` 用例均通过。
 - `cargo test --offline --workspace -- --test-threads=1` 通过 124 项。离线 release 构建后的隔离通用 API 检查通过 12 项，证据 `2026-12-23T10-20-20-289Z`。双实例回环测试未覆盖物理双机、真实 provider、跨设备网络故障。来源仍采用服务端会话 ID 绑定，长期 peer 身份持久化与等待回合结束的交接提案流程另行验收。
+
+## 6. NSH 客户端与隔离 Web 验收
+
+集成 `fcb42e2`，对照 `739704f1` 的 `apps/web/src/components/chat/ThreadHandoffBanner.tsx`。受限线程在聊天头部和交接对话框均可取消或确认接管。浏览器中点击线程标题未能打开菜单，因此另提供双箭头按钮直达交接对话框。客户端核对响应中的线程和来源，EnvironmentStore 更新列表和详情时不推进 WS 序号，也不改历史分页信息。
+
+2026-12-23 运行 `nsh check`、`nsh test`（42 项通过）和 Web 打包。隔离 release 服务配合 Chromium 的 `drive.mjs --handoff` 通过 6 项，验证取消仍受限、接管前隐藏再次交接表单、确认后表单出现、来源和运行模式未变。证据目录 `2026-12-23T10-24-16-684Z`。同一 Web 包 `--composer` 通过 14 项，证据目录 `2026-12-23T10-23-59-051Z`。HTTP 与 WS 响应先后顺序的边界由单元测试覆盖。浏览器使用单个隔离实例，实际回交由双回环 Rust 测试验证。

@@ -16,7 +16,7 @@ import type {
   ThreadGoalStatus,
   TokenUsage,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import { isAuthHttpError, type ClientRegistry } from "../runtime";
 import { ICONS, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked, type Tone } from "./logic";
 import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
@@ -160,6 +160,14 @@ function sortChecks(checks: PullRequestCheck[]): PullRequestCheck[] {
   return checks.slice().sort((a, b) => rank(a.status) - rank(b.status));
 }
 
+function formatAdoptHandoffError(error: unknown): string {
+  const detail = describeError(error);
+  const needsPermissionNote =
+    isAuthHttpError(error) && !/full[- ]access/i.test(detail);
+  const suffix = needsPermissionNote ? " (full-access permission required)" : "";
+  return `Could not make it a normal thread: ${detail}${suffix}`;
+}
+
 function openExternalUrl(url: string): void {
   if (url === "") return;
   const win = (globalThis as { open?: (u: string, target?: string, features?: string) => unknown })
@@ -176,6 +184,9 @@ export function ChatHeader(props: ChatHeaderProps) {
   const menuOpen = signal(false);
   const actionBusy = signal<string | null>(null);
   const actionError = signal<string | null>(null);
+  const adoptConfirming = signal(false);
+  const adoptBusy = signal(false);
+  const adoptError = signal<string | null>(null);
 
   const prDialogOpen = signal(false);
   const prRefreshing = signal(false);
@@ -214,6 +225,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   let renameDismissed = false;
   let titleClickTimer: ReturnType<typeof setTimeout> | null = null;
   let ciLogsGeneration = 0;
+  let adoptGeneration = 0;
 
   const clearTitleClickTimer = () => {
     if (titleClickTimer !== null) {
@@ -285,6 +297,23 @@ export function ChatHeader(props: ChatHeaderProps) {
   const isPinned = computed(() => (activeThread()?.pinnedAt ?? null) !== null);
   const isArchived = computed(() => (activeThread()?.archivedAt ?? null) !== null);
   const handoff = computed(() => activeThread()?.handoff ?? null);
+  const linkOrigin = computed(() => activeThread()?.linkOrigin ?? null);
+  const isOriginFenced = computed(() => linkOrigin()?.fenced === true);
+  const fencedOriginLabel = computed(() => {
+    const origin = linkOrigin();
+    if (origin === null) return "";
+    const matched = (store()?.peerLinks() ?? []).find((link) => link.id === origin.linkId);
+    if (matched !== undefined && matched.peerName.trim() !== "") return matched.peerName;
+    return origin.sourceEnvironmentId;
+  });
+  const canAdoptOrigin = computed(() => {
+    const envId = props.registry.activeEnvironmentId();
+    if (envId === null) return false;
+    return (
+      props.registry.environments().find((env) => env.environmentId === envId)
+        ?.maxRuntimeMode === "full-access"
+    );
+  });
   const prSnapshot = computed(() => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
@@ -534,11 +563,22 @@ export function ChatHeader(props: ChatHeaderProps) {
       editingTitle.set(false);
       titleDraft.set("");
       actionError.set(null);
+      adoptGeneration += 1;
+      adoptConfirming.set(false);
+      adoptBusy.set(false);
+      adoptError.set(null);
       resetPrUiState();
       resetMergeForkState();
       if (envId !== null && threadId !== null) {
         void refreshPullRequest(false);
       }
+    }
+  });
+
+  effect(() => {
+    if (!isOriginFenced()) {
+      adoptConfirming.set(false);
+      adoptError.set(null);
     }
   });
 
@@ -841,6 +881,27 @@ export function ChatHeader(props: ChatHeaderProps) {
     }, 200);
   };
 
+  const confirmAdoptOrigin = async () => {
+    if (adoptBusy()) return;
+    const envId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    const origin = thread?.linkOrigin ?? null;
+    if (envId === null || thread === null || origin === null || !origin.fenced) return;
+    const mine = ++adoptGeneration;
+    adoptBusy.set(true);
+    adoptError.set(null);
+    try {
+      await props.registry.adoptHandoff(envId, thread.id, origin.linkId);
+      if (mine !== adoptGeneration) return;
+      adoptConfirming.set(false);
+    } catch (err) {
+      if (mine !== adoptGeneration) return;
+      adoptError.set(formatAdoptHandoffError(err));
+    } finally {
+      if (mine === adoptGeneration) adoptBusy.set(false);
+    }
+  };
+
   const updateGoal = async (action: ThreadGoalAction) => {
     if (actionBusy() !== null) return;
     const thread = activeThread();
@@ -1014,6 +1075,15 @@ export function ChatHeader(props: ChatHeaderProps) {
               testID="header-project-scripts"
             />
           </If>
+          <If when={activeThread() !== null && props.onOpenHandoff !== undefined}>
+            <UiIconButton
+              icon="arrowRightLeft"
+              size="sm"
+              accessibilityLabel="Handoff to peer"
+              onPress={() => props.onOpenHandoff?.()}
+              testID="header-open-handoff"
+            />
+          </If>
           <UiIconButton
             icon="command"
             size="sm"
@@ -1091,6 +1161,82 @@ export function ChatHeader(props: ChatHeaderProps) {
           <Text class="flex-1 min-w-0 truncate text-xs text-amber-800/90 dark:text-amber-200/90">
             {`Released to ${handoff()?.targetEnvironmentId ?? "another host"}.`}
           </Text>
+        </View>
+      </If>
+
+      <If when={isOriginFenced()}>
+        <View
+          testID="header-fenced-banner"
+          class="gap-1.5 border-t border-amber-500/25 bg-amber-500/10 px-4 py-2"
+        >
+          <View class="flex-row flex-wrap items-center gap-2">
+            <View class="flex-1 min-w-0 gap-0.5">
+              <Text class="text-xs font-medium text-amber-900 dark:text-amber-100">
+                This thread was moved here over a limited link
+              </Text>
+              <Text class="text-xs text-amber-800/90 dark:text-amber-200/90">
+                {`Its agent can change only what ${fencedOriginLabel()} started here and cannot use this machine's links, until you make it a normal thread.`}
+              </Text>
+            </View>
+            <If when={!adoptConfirming()}>
+              <View class="shrink-0 flex-row items-center gap-2">
+                <If when={!canAdoptOrigin()}>
+                  <Text
+                    testID="header-adopt-permission-hint"
+                    class="text-xs text-amber-800/90 dark:text-amber-200/90"
+                  >
+                    Full-access required
+                  </Text>
+                </If>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label="Make it a normal thread"
+                  disabled={!canAdoptOrigin() || adoptBusy()}
+                  onPress={() => {
+                    adoptError.set(null);
+                    adoptConfirming.set(true);
+                  }}
+                  testID="header-adopt-open"
+                />
+              </View>
+            </If>
+          </View>
+          <If when={adoptConfirming()}>
+            <View
+              testID="header-adopt-confirm-panel"
+              class="flex-row flex-wrap items-center gap-2 rounded-md border border-border/70 bg-background/90 px-2.5 py-2"
+            >
+              <Text class="flex-1 min-w-0 text-xs text-foreground">
+                {`Remove the limited-link restriction from ${fencedOriginLabel()}? This thread will be allowed to use this machine's peer links and be handed off again.`}
+              </Text>
+              <UiButton
+                size="xs"
+                variant="primary"
+                label={adoptBusy() ? "Updating…" : "Confirm"}
+                busy={adoptBusy()}
+                disabled={adoptBusy()}
+                onPress={() => void confirmAdoptOrigin()}
+                testID="header-adopt-confirm"
+              />
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="Cancel"
+                disabled={adoptBusy()}
+                onPress={() => {
+                  adoptConfirming.set(false);
+                  adoptError.set(null);
+                }}
+                testID="header-adopt-cancel"
+              />
+            </View>
+          </If>
+          <If when={adoptError() !== null}>
+            <View testID="header-adopt-error">
+              <UiErrorBanner message={adoptError()} />
+            </View>
+          </If>
         </View>
       </If>
 

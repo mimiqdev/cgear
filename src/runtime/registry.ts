@@ -61,12 +61,14 @@ import type {
   ThreadItemsPage,
   ThreadPullRequestSnapshot,
   ThreadSearchResult,
+  ThreadShell,
   ThreadTurnDiff,
   TurnItemId,
   WorkspaceMode,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
 import {
+  adoptThreadHandoff as adoptThreadHandoffHttp,
   browseFilesystem as browseFilesystemHttp,
   buildAttachmentUrl,
   buildHttpBaseUrl,
@@ -1594,6 +1596,22 @@ export class ClientRegistry {
       threadId,
       handoffId,
     );
+  }
+
+  async adoptHandoff(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    linkId: PeerLinkId,
+  ): Promise<ThreadShell> {
+    const connection = this.requireConnection(environmentId);
+    const updated = await adoptThreadHandoffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      linkId,
+    );
+    connection.store.reconcileThreadShell(updated);
+    return updated;
   }
 
   // --- Phase 5 settings, MCP, scheduler, access, and provider refresh ------
