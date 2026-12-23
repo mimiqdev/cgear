@@ -75,6 +75,11 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       return body;
     };
     const [{ id: projectId }] = await request("projects");
+    const manifestPath = path.join(projectDir, ".cgear.json");
+    const setScript = code => fs.writeFileSync(manifestPath, JSON.stringify({
+      scripts: [{ name: "Verify", command: "exit " + code, icon: "test" }],
+    }));
+    setScript(7);
     const threadId = "thr_" + crypto.randomUUID();
     const command = { threadId, createdBy: "user", creationSource: "client" };
     await request("rpc/dispatch", {
@@ -269,6 +274,22 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
           await client.getByTestId("terminal-exited-" + id).getByText("Process exited (code " + (index + 3) + ").", { exact: true }).waitFor();
         }
         record("terminal-panes", ids.length === 2 && ids[0] !== ids[1], "two real PTYs accept keyboard input and show separate exit codes");
+        const openScripts = client.getByTestId("header-project-scripts");
+        const verifyScript = client.getByTestId("project-script-cgear:verify");
+        await openScripts.click();
+        await verifyScript.getByText("exit 7", { exact: true }).waitFor();
+        setScript(8);
+        await verifyScript.click();
+        await client.getByTestId("header-script-notice").filter({ hasText: "Project scripts changed" }).waitFor();
+        const terminalList = () => request("threads/" + threadId + "/terminals");
+        record("script-revalidate", (await terminalList()).length === 2, "changed command requires a new menu selection");
+        await changes.click();
+        await openScripts.click();
+        await verifyScript.getByText("exit 8", { exact: true }).waitFor();
+        await verifyScript.click();
+        await client.getByText("Process exited (code 8).", { exact: true }).waitFor();
+        record("script-panel", (await terminalList()).length === 3, "confirmed action focuses the newly created PTY");
+        fs.unlinkSync(manifestPath);
         await changes.click();
         await branch.waitFor();
       } finally {

@@ -365,6 +365,7 @@ export function Workspace(props: WorkspaceProps) {
   const settingsInitialProjectId = signal<ProjectId | null>(null);
   const openAddProjectCounter = signal(0);
   const requestedFile = signal<{ path: string; line?: number } | null>(null);
+  const requestedTerminal = signal<string | null>(null);
   const requestedSubagent = signal<{ threadId: ThreadId | null } | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
   let citationActivationCounter = 0;
@@ -679,6 +680,7 @@ export function Workspace(props: WorkspaceProps) {
       activeId !== lastMobileThreadId ||
       isCompact !== lastCompact
     ) {
+      if (activeEnvId !== lastMobileEnvId || activeId !== lastMobileThreadId) requestedTerminal.set(null);
       const compactChanged = isCompact !== lastCompact;
       lastMobileEnvId = activeEnvId;
       lastMobileProjectId = activeProjectId;
@@ -1070,7 +1072,7 @@ export function Workspace(props: WorkspaceProps) {
               onToggleInspector={toggleInspector}
               onOpenHandoff={openHandoffDialog}
               onOpenCommandPalette={openCommandPaletteDialog}
-              onOpenTerminal={openInspector}
+              onOpenTerminal={id => { requestedTerminal.set(id); openInspector(); }}
             />
 
             <If when={skippedNavBanner()}>
@@ -1213,6 +1215,8 @@ export function Workspace(props: WorkspaceProps) {
                 requestedFilePath={requestedFile()?.path}
                 requestedFileLine={requestedFile()?.line}
                 onClearRequestedFile={() => requestedFile.set(null)}
+                requestedTerminalId={requestedTerminal()}
+                onTerminalOpened={() => requestedTerminal.set(null)}
                 requestedSubagent={requestedSubagent()}
                 onClearRequestedSubagent={() => requestedSubagent.set(null)}
                 onOpenFile={openFileInInspector}
@@ -1316,6 +1320,8 @@ export function Workspace(props: WorkspaceProps) {
               requestedFilePath={requestedFile()?.path}
               requestedFileLine={requestedFile()?.line}
               onClearRequestedFile={() => requestedFile.set(null)}
+              requestedTerminalId={requestedTerminal()}
+              onTerminalOpened={() => requestedTerminal.set(null)}
               requestedSubagent={requestedSubagent()}
               onClearRequestedSubagent={() => requestedSubagent.set(null)}
               onOpenFile={openFileInInspector}

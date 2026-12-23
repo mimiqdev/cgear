@@ -118,11 +118,11 @@ function makeNetwork(options: {
     }),
     "GET http://127.0.0.1:7320/api/threads/t-fenced/scripts": () => ({
       status: 200,
-      body: { scripts: [] },
+      body: { scripts: [], warnings: [] },
     }),
     "GET http://127.0.0.1:7320/api/threads/t-fenced-no-handoff/scripts": () => ({
       status: 200,
-      body: { scripts: [] },
+      body: { scripts: [], warnings: [] },
     }),
     "POST http://127.0.0.1:7320/api/threads/t-fenced/handoff/adopt": (req: {
       body?: string | null;

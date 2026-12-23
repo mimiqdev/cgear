@@ -1,6 +1,6 @@
 import type { PressEvent } from "nsh";
 import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Button, Dialog, Input, Select } from "nsh/base";
+import { Button, Dialog, Input, Select, Menu as ScriptMenu, MenuItem as ScriptItem } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 
 import type {
@@ -30,7 +30,7 @@ export interface ChatHeaderProps {
   onToggleInspector?: () => void;
   onOpenHandoff?: () => void;
   onOpenCommandPalette?: () => void;
-  onOpenTerminal?: () => void;
+  onOpenTerminal?: (id: string) => void;
 }
 
 function goalStatusLabel(status: ThreadGoalStatus): string {
@@ -222,9 +222,9 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   let lastThreadScope = "";
   let prGeneration = 0;
-  let lastScriptsCacheKey: string | null = null;
+  let lastScriptsScope: string | null = null;
   let scriptsGeneration = 0;
-  const scriptsCache = new Map<string, ProjectScript[]>();
+  const scriptWarnings = signal<string[]>([]);
   let scriptNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   let renameDismissed = false;
   let titleClickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -255,6 +255,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   };
 
   cleanup(() => {
+    scriptsGeneration++;
     clearTitleClickTimer();
     clearScriptNoticeTimer();
   });
@@ -606,73 +607,53 @@ export function ChatHeader(props: ChatHeaderProps) {
   effect(() => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    const projectId = activeThread()?.projectId ?? props.registry.activeProjectId();
-    if (envId === null || threadId === null) {
-      lastScriptsCacheKey = null;
-      scriptsGeneration += 1;
-      projectScripts.set([]);
-      return;
-    }
-    const cacheKey = `${envId}:${projectId ?? threadId}`;
-    if (cacheKey === lastScriptsCacheKey) return;
-    lastScriptsCacheKey = cacheKey;
-    const cached = scriptsCache.get(cacheKey);
-    if (cached !== undefined) {
-      projectScripts.set(cached);
-      return;
-    }
-    projectScripts.set([]);
+    const scope = JSON.stringify([envId, threadId, activeThread()?.workspace?.rootPath]);
+    if (scope === lastScriptsScope) return;
+    lastScriptsScope = scope;
     const mine = ++scriptsGeneration;
-    void props.registry
-      .listProjectScripts(envId, threadId)
-      .then((snapshot) => {
-        if (mine !== scriptsGeneration) return;
-        const scripts = snapshot.scripts ?? [];
-        scriptsCache.set(cacheKey, scripts);
-        projectScripts.set(scripts);
-      })
-      .catch(() => {
-        if (mine !== scriptsGeneration) return;
-        projectScripts.set([]);
-      });
+    projectScripts.set([]);
+    scriptWarnings.set([]);
+    scriptsBusy.set(false);
+    if (envId === null || threadId === null) return;
+    void props.registry.listProjectScripts(envId, threadId).then(snapshot => {
+      if (mine !== scriptsGeneration) return;
+      projectScripts.set(snapshot.scripts);
+      scriptWarnings.set(snapshot.warnings);
+    }).catch(() => {
+      if (mine === scriptsGeneration) scriptWarnings.set(["Unable to load project scripts."]);
+    });
   });
 
   const runProjectScript = async (script: ProjectScript) => {
-    if (scriptsBusy()) return;
-    const envId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null) return;
+    const env = props.registry.activeEnvironmentId();
+    const tid = props.registry.activeThreadId();
+    if (env === null || tid === null || scriptsBusy() || !projectScripts().includes(script)) return;
+    const generation = scriptsGeneration;
+    const current = () => generation === scriptsGeneration &&
+      env === props.registry.activeEnvironmentId() && tid === props.registry.activeThreadId();
     scriptsBusy.set(true);
-    actionError.set(null);
     try {
-      const terminal = await props.registry.createTerminal(envId, threadId, {
-        cols: 80,
-        rows: 24,
-      });
-      await props.registry.attachTerminal(envId, threadId, terminal.id);
-      await props.registry.sendTerminalInput(envId, terminal.id, `${script.command}\n`);
-      showScriptNotice(true, `Started “${script.name}” in terminal.`);
-      props.onOpenTerminal?.();
-    } catch (scriptError) {
-      showScriptNotice(false, describeError(scriptError));
+      const snapshot = await props.registry.listProjectScripts(env, tid);
+      if (!current()) return;
+      projectScripts.set(snapshot.scripts);
+      scriptWarnings.set(snapshot.warnings);
+      const fresh = snapshot.scripts.find(entry => entry.id === script.id);
+      if (!fresh || fresh.name !== script.name || fresh.command !== script.command) {
+        showScriptNotice(false, "Project scripts changed. Review the updated menu before running.");
+        return;
+      }
+      const terminal = await props.registry.createTerminal(env, tid, { cols: 80, rows: 24 });
+      if (!current()) {
+        await props.registry.deleteTerminal(env, tid, terminal.id);
+        return;
+      }
+      props.onOpenTerminal?.(terminal.id);
+      await props.registry.sendTerminalInput(env, terminal.id, fresh.command + "\n");
+      if (current()) showScriptNotice(true, `Sent “${fresh.name}” to terminal.`);
+    } catch (error) {
+      if (current()) showScriptNotice(false, describeError(error));
     } finally {
-      scriptsBusy.set(false);
-    }
-  };
-
-  const openScriptsMenu = () => {
-    const scripts = projectScripts();
-    if (scripts.length === 0) return;
-    const items: MenuItem[] = scripts.map((script) => ({
-      label: `${script.name}  (${script.source})`,
-      icon: ICONS.terminal,
-      disabled: scriptsBusy(),
-      onSelect: () => void runProjectScript(script),
-    }));
-    try {
-      void Menu.popup(items).catch(() => undefined);
-    } catch {
-      // Ignore popup failures on non-menu hosts.
+      if (current()) scriptsBusy.set(false);
     }
   };
 
@@ -1086,15 +1067,33 @@ export function ChatHeader(props: ChatHeaderProps) {
             )}
           </If>
 
-          <If when={projectScripts().length > 0}>
-            <UiIconButton
-              icon="play"
-              size="sm"
-              disabled={scriptsBusy()}
-              accessibilityLabel="Run project script"
-              onPress={openScriptsMenu}
-              testID="header-project-scripts"
-            />
+          <If when={projectScripts().length > 0 || scriptWarnings().length > 0}>
+            <ScriptMenu align="end" popupClass="w-72 rounded-lg border border-border bg-popover p-1 shadow-lg"
+              trigger={
+                <Button class="size-7 items-center justify-center rounded-md hover:bg-accent"
+                  disabled={scriptsBusy()} accessibilityLabel="Run project script" testID="header-project-scripts">
+                  <UiIcon name="play" class="size-4 tint-foreground" />
+                </Button>
+              }>
+              <Each of={projectScripts()} key={script => script.id}>
+                {script => (
+                  <ScriptItem testID={`project-script-${script().id}`} onSelect={() => void runProjectScript(script())}
+                    class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent">
+                    <UiIcon name={script().icon === "configure" ? "settings" : script().icon === "build" ? "wrench" :
+                      script().icon === "debug" ? "terminal" : script().icon === "play" ? "play" : "check"}
+                      class="size-4 tint-muted-foreground" />
+                    <View class="flex-1 min-w-0">
+                      <Text class="text-sm truncate text-foreground">{script().name}</Text>
+                      <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
+                    </View>
+                    <Text class="text-xs text-muted-foreground">{script().source}</Text>
+                  </ScriptItem>
+                )}
+              </Each>
+              <If when={scriptWarnings().length > 0}>
+                <Text role="alert" class="p-2 text-xs text-destructive">{scriptWarnings().join("\n")}</Text>
+              </If>
+            </ScriptMenu>
           </If>
           <If when={activeThread() !== null && props.onOpenHandoff !== undefined}>
             <UiIconButton

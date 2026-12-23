@@ -62,6 +62,8 @@ export interface RightPanelProps {
   onToggleMaximize?: () => void;
   panelMode?: "inline" | "overlay";
   onResetWidth?: () => void;
+  requestedTerminalId?: string | null;
+  onTerminalOpened?: () => void;
   requestedFilePath?: string | null;
   requestedFileLine?: number;
   onClearRequestedFile?: () => void;
@@ -642,6 +644,10 @@ export function RightPanel(props: RightPanelProps) {
   }
 
   effect(() => {
+    if (props.requestedTerminalId) openOrActivateSurface({ id: "terminal", kind: "terminal" });
+  });
+
+  effect(() => {
     const requested = props.requestedFilePath ?? null;
     if (requested !== null) {
       openOrActivateSurface({ id: "files", kind: "files" });
@@ -1104,7 +1110,7 @@ export function RightPanel(props: RightPanelProps) {
             />
           </If>
           <If when={activeSurface().kind === "terminal"}>
-            <TerminalTab registry={props.registry} />
+            <TerminalTab registry={props.registry} requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened} />
           </If>
           <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />

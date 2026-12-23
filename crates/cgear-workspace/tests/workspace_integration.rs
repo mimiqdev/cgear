@@ -1607,3 +1607,33 @@ fn create_only_preserves_an_empty_file_and_allows_one_concurrent_writer() {
         assert_eq!(a.disk_content.or(b.disk_content).as_deref(), Some(winner));
     });
 }
+
+#[test]
+fn script_metadata_and_invalid_entries_are_scoped_to_the_workspace() {
+    let temp = TestDir::new("script-metadata");
+    let root = temp.path();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(root.join("elsewhere"), r#"{"scripts":[{"name":"Outside","command":"false"}]}"#).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), repo.join(".cgear.json")).unwrap();
+    fs::write(repo.join("t3.json"), r#"{"scripts":[
+        {"name":"Dev","command":"run","icon":"debug","runOnWorktreeCreate":true,
+         "runOnSettle":true,"stopOnSettle":false,"async":false,
+         "previewUrl":" http://localhost:1234 ","autoOpenPreview":true},
+        {"name":"Invalid","command":"false","icon":"missing"},
+        {"name":"Invalid","command":"false","runOnSettle":"true"}
+    ]}"#).unwrap();
+    fs::write(repo.join("package.json"), r#"{"scripts":{"dev app":"ok","-bad":"bad"}}"#).unwrap();
+    let result = discover_project_scripts(&repo).unwrap();
+    assert_eq!(result.warnings.len(), 4);
+    assert_eq!(result.scripts.len(), 2);
+    let dev = serde_json::to_value(&result.scripts[0]).unwrap();
+    assert_eq!(dev["icon"], "debug");
+    assert_eq!(dev["runOnWorktreeCreate"], true);
+    assert_eq!(dev["runOnSettle"], true);
+    assert_eq!(dev["stopOnSettle"], false);
+    assert_eq!(dev["async"], false);
+    assert_eq!(dev["previewUrl"], "http://localhost:1234");
+    assert_eq!(dev["autoOpenPreview"], true);
+    assert_eq!(result.scripts[1].command, "npm run 'dev app'");
+}

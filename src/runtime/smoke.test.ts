@@ -2581,7 +2581,8 @@ test("phase 3 ergonomics HTTP routes and navigation history", async () => {
     }
     if (url.endsWith("/api/threads/t1/scripts")) {
       return json({
-        scripts: [{ id: "cgear:test", name: "test", command: "cargo test", source: "cgear" }],
+        warnings: [],
+        scripts: [{ icon: "play", runOnWorktreeCreate: false, id: "cgear:test", name: "test", command: "cargo test", source: "cgear" }],
       });
     }
     return new Response("not found", { status: 404 });

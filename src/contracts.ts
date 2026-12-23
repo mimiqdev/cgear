@@ -502,6 +502,13 @@ export interface FileEntrySearchResult {
 }
 
 export interface ProjectScript {
+  icon: "play" | "test" | "lint" | "configure" | "build" | "debug";
+  runOnWorktreeCreate: boolean;
+  runOnSettle?: boolean;
+  stopOnSettle?: boolean;
+  async?: boolean;
+  previewUrl?: string;
+  autoOpenPreview?: boolean;
   id: string;
   name: string;
   command: string;
@@ -509,6 +516,7 @@ export interface ProjectScript {
 }
 
 export interface ProjectScriptsSnapshot {
+  warnings: string[];
   scripts: ProjectScript[];
 }
 

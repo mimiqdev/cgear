@@ -543,11 +543,12 @@ export class EnvironmentSupervisor {
 
   async terminalInput(terminalId: TerminalId, data: string): Promise<void> {
     const socket = this.socket;
-    if (socket === null || !socket.isOpen) return;
+    if (socket === null || !socket.isOpen) throw new Error("Terminal disconnected. Reconnect before sending input.");
     try {
       await socket.terminalInput(terminalId, data);
     } catch (error) {
       if (!this.stopped) this.store.lastError.set(messageOf(error));
+      throw error;
     }
   }
 

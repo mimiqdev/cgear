@@ -570,9 +570,42 @@ pub struct FileEntrySearchResult {
     pub truncated: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectScriptIcon {
+    #[default]
+    Play,
+    Test,
+    Lint,
+    Configure,
+    Build,
+    Debug,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScriptOptions {
+    #[serde(default)]
+    pub icon: ProjectScriptIcon,
+    #[serde(default)]
+    pub run_on_worktree_create: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_on_settle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_on_settle: Option<bool>,
+    #[serde(rename = "async", default, skip_serializing_if = "Option::is_none")]
+    pub asynchronous: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_open_preview: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectScript {
+    #[serde(flatten)]
+    pub options: ProjectScriptOptions,
     pub id: String,
     pub name: String,
     pub command: String,
@@ -582,6 +615,7 @@ pub struct ProjectScript {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectScriptsSnapshot {
+    pub warnings: Vec<String>,
     pub scripts: Vec<ProjectScript>,
 }
 

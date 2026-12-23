@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use cgear_contracts::{
     FileContent, FileContentSearchResult, FileEntry, FileEntryMatch, FileEntrySearchResult,
     FileSearchMatch, FileSearchMatchRange, FileWriteRequest, FileWriteResult, FsBrowseEntry,
-    FsBrowseResult, IgnoredFileEntry, IgnoredFilesResult, ProjectScript, ProjectScriptsSnapshot,
+    FsBrowseResult, IgnoredFileEntry, IgnoredFilesResult, ProjectScript, ProjectScriptOptions, ProjectScriptsSnapshot,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -2251,6 +2251,7 @@ fn push_unique_script(
     name: &str,
     command: &str,
     source: &str,
+    options: ProjectScriptOptions,
 ) {
     let name = name.trim();
     let command = command.trim();
@@ -2269,6 +2270,7 @@ fn push_unique_script(
         counter += 1;
     }
     scripts.push(ProjectScript {
+        options,
         id,
         name: name.to_owned(),
         command: command.to_owned(),
@@ -2276,34 +2278,34 @@ fn push_unique_script(
     });
 }
 
-fn read_json_scripts_array(
-    file_path: &Path,
-    source: &str,
-    scripts: &mut Vec<ProjectScript>,
-    seen_ids: &mut HashSet<String>,
-    seen_names: &mut HashSet<String>,
-) {
-    let Ok(raw) = fs::read_to_string(file_path) else {
-        return;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    let Some(items) = value.get("scripts").and_then(Value::as_array) else {
-        return;
-    };
-    for item in items {
-        let Some(name) = item.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(command) = item.get("command").and_then(Value::as_str) else {
-            continue;
-        };
-        push_unique_script(scripts, seen_ids, seen_names, name, command, source);
+fn script_manifest(root: &Path, name: &str) -> Result<Option<Value>> {
+    let path = resolve_safe_path(root, name)?;
+    if !path.try_exists()? {
+        return Ok(None);
     }
+    if !path.is_file() {
+        bail!("not a file");
+    }
+    let mut raw = Vec::new();
+    fs::File::open(path)?.take(PROJECT_READ_FILE_MAX_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > PROJECT_READ_FILE_MAX_BYTES {
+        bail!("manifest too large");
+    }
+    Ok(Some(serde_json::from_slice(raw.strip_prefix(UTF8_BOM).unwrap_or(&raw))?))
 }
 
-/// Discover runnable project scripts from `.cgear.json`, `.t3.json`, `t3.json`, and `package.json`.
+fn script_options(item: &Value) -> Option<ProjectScriptOptions> {
+    let mut options: ProjectScriptOptions = serde_json::from_value(item.clone()).ok()?;
+    if let Some(url) = &mut options.preview_url {
+        *url = url.trim().to_owned();
+        if url.is_empty() {
+            return None;
+        }
+    }
+    Some(options)
+}
+
+/// Read declarations only. Lifecycle flags never start a process during discovery.
 pub fn discover_project_scripts(root_path: impl AsRef<Path>) -> Result<ProjectScriptsSnapshot> {
     let root = fs::canonicalize(root_path.as_ref())
         .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
@@ -2314,54 +2316,69 @@ pub fn discover_project_scripts(root_path: impl AsRef<Path>) -> Result<ProjectSc
     let mut scripts = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut seen_names = HashSet::new();
-
-    read_json_scripts_array(
-        &root.join(".cgear.json"),
-        "cgear",
-        &mut scripts,
-        &mut seen_ids,
-        &mut seen_names,
-    );
-    read_json_scripts_array(
-        &root.join(".t3.json"),
-        "t3",
-        &mut scripts,
-        &mut seen_ids,
-        &mut seen_names,
-    );
-    read_json_scripts_array(
-        &root.join("t3.json"),
-        "t3",
-        &mut scripts,
-        &mut seen_ids,
-        &mut seen_names,
-    );
-
-    if let Ok(raw) = fs::read_to_string(root.join("package.json"))
-        && let Ok(value) = serde_json::from_str::<Value>(&raw)
-        && let Some(map) = value.get("scripts").and_then(Value::as_object)
-    {
-        let runner = if root.join("bun.lock").exists() || root.join("bun.lockb").exists() {
-            "bun"
-        } else {
-            "npm"
-        };
-        let mut keys: Vec<_> = map.keys().collect();
-        keys.sort();
-        for key in keys {
-            if map.get(key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
-                let command = format!("{runner} run {key}");
-                push_unique_script(
-                    &mut scripts,
-                    &mut seen_ids,
-                    &mut seen_names,
-                    key,
-                    &command,
-                    "package.json",
-                );
+    let mut warnings = Vec::new();
+    for (name, source) in [
+        (".cgear.json", "cgear"),
+        (".t3.json", "t3"),
+        ("t3.json", "t3"),
+        ("package.json", "package.json"),
+    ] {
+        let manifest = match script_manifest(&root, name) {
+            Ok(None) => continue,
+            Ok(Some(value)) if value.is_object() => value,
+            _ => {
+                warnings.push(format!("{name}: cannot read a valid JSON object within 1 MiB."));
+                continue;
             }
+        };
+        let Some(entries) = manifest.get("scripts") else { continue };
+        if source == "package.json" {
+            let Some(map) = entries.as_object() else {
+                warnings.push(format!("{name}: scripts must be an object."));
+                continue;
+            };
+            let runner = if root.join("bun.lock").exists() || root.join("bun.lockb").exists() {
+                "bun"
+            } else {
+                "npm"
+            };
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                if !map[key].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    continue;
+                }
+                if key.is_empty() || key.starts_with('-') || key.chars().any(char::is_control) {
+                    warnings.push(format!("{name}: unsupported script name."));
+                    continue;
+                }
+                let arg = if key.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b)) {
+                    key.clone()
+                } else {
+                    format!("'{}'", key.replace('\'', "'\\''"))
+                };
+                let command = format!("{runner} run {arg}");
+                push_unique_script(&mut scripts, &mut seen_ids, &mut seen_names,
+                    key, &command, source, ProjectScriptOptions::default());
+            }
+            continue;
+        }
+        let Some(items) = entries.as_array() else {
+            warnings.push(format!("{name}: scripts must be an array."));
+            continue;
+        };
+        for (index, item) in items.iter().enumerate() {
+            let text = |key: &str| item.get(key).and_then(Value::as_str)
+                .map(str::trim).filter(|s| !s.is_empty() && !s.contains('\0'));
+            let (Some(title), Some(command), Some(options)) =
+                (text("name"), text("command"), script_options(item))
+            else {
+                warnings.push(format!("{name}: invalid script at index {index}."));
+                continue;
+            };
+            push_unique_script(&mut scripts, &mut seen_ids, &mut seen_names,
+                title, command, source, options);
         }
     }
-
-    Ok(ProjectScriptsSnapshot { scripts })
+    Ok(ProjectScriptsSnapshot { scripts, warnings })
 }

@@ -52,6 +52,8 @@ import { terminalPaletteForScheme } from "./terminalTheme";
 export interface TerminalTabProps {
   registry: ClientRegistry;
   storage?: TerminalStorageLike;
+  requestedTerminalId?: TerminalId | null;
+  onTerminalOpened?: () => void;
 }
 
 interface AttachedTerminal {
@@ -264,7 +266,11 @@ export function TerminalTab(props: TerminalTabProps) {
       }
       terminals.set(list);
       const base = layoutReady() ? layout() : persistedLayoutForContext;
-      const reconciled = reconcileTerminalLayout(base, list.map((entry) => entry.id));
+      const requested = props.requestedTerminalId;
+      let reconciled = reconcileTerminalLayout(base, list.map((entry) => entry.id));
+      if (requested && reconciled.terminalIds.includes(requested)) {
+        reconciled = activateTerminalInLayout(reconciled, requested);
+      }
       layoutReady.set(true);
       writeTerminalLayout(storage, env, tid, reconciled);
       if (!terminalLayoutsEqual(layout(), reconciled)) {
@@ -282,6 +288,7 @@ export function TerminalTab(props: TerminalTabProps) {
     } finally {
       if (isCurrentContext(env, tid, epoch) && mine === listGeneration) {
         loading.set(false);
+        if (props.requestedTerminalId) props.onTerminalOpened?.();
       }
     }
   };
@@ -294,7 +301,11 @@ export function TerminalTab(props: TerminalTabProps) {
     const env = environmentId();
     const tid = threadId();
     const key = env !== null && tid !== null ? terminalThreadKey(env, tid) : "";
-    if (key === currentContextKey) return;
+    const requested = props.requestedTerminalId;
+    if (key === currentContextKey) {
+      if (requested && env && tid) void loadTerminals(env, tid, contextEpoch);
+      return;
+    }
     currentContextKey = key;
     contextEpoch += 1;
     listGeneration += 1;
