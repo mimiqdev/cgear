@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Dialog } from "nsh/base";
 
 import type { ProjectShell, ThreadHandoffMode, ThreadHandoffRecord } from "../contracts";
@@ -58,9 +58,13 @@ export function HandoffDialog(props: HandoffDialogProps) {
   );
   const linkId = signal<string | null>(null);
   const targetProjectId = signal("");
-  const preview = signal<HandoffPreviewResponse | null>(null);
+  const preview = signal<{ key: string; response: HandoffPreviewResponse } | null>(null);
   const mode = signal<ThreadHandoffMode>("conversation-only");
-  const localRecord = signal<{ threadId: string; record: ThreadHandoffRecord } | null>(null);
+  const localRecord = signal<{
+    environmentId: string;
+    threadId: string;
+    record: ThreadHandoffRecord;
+  } | null>(null);
 
   const linksLoading = signal(false);
   const linksError = signal<string | null>(null);
@@ -72,10 +76,18 @@ export function HandoffDialog(props: HandoffDialogProps) {
   const adoptError = signal<string | null>(null);
   const adoptSuccess = signal(false);
 
+  let dialogEpoch = 0;
   let linksGeneration = 0;
   let previewGeneration = 0;
-  let adoptGeneration = 0;
-  let lastOpenKey = "";
+  let actionToken = 0;
+  let lastOpenScope = "";
+
+  cleanup(() => {
+    dialogEpoch += 1;
+    linksGeneration += 1;
+    previewGeneration += 1;
+    actionToken += 1;
+  });
 
   const activeEnvironment = computed(() => {
     const envId = environmentId();
@@ -93,11 +105,31 @@ export function HandoffDialog(props: HandoffDialogProps) {
   });
   const canAdoptOrigin = computed(() => activeEnvironment()?.maxRuntimeMode === "full-access");
 
+  const previewScopeKey = computed(() => {
+    const env = environmentId();
+    const tid = threadId();
+    const link = linkId();
+    const project = targetProjectId().trim();
+    if (env === null || tid === null || link === null || project === "") return null;
+    return JSON.stringify([env, tid, link, project]);
+  });
+  const activePreview = computed(() => {
+    const current = preview();
+    if (current === null) return null;
+    return current.key === previewScopeKey() ? current.response : null;
+  });
+
   const currentHandoff = computed<ThreadHandoffRecord | null>(() => {
     const local = localRecord();
     const remote = activeThread()?.handoff ?? null;
+    const currentEnvironmentId = environmentId();
+    const currentThreadId = threadId();
     const localRecordValue =
-      local !== null && local.threadId === threadId() ? local.record : null;
+      local !== null &&
+      local.environmentId === currentEnvironmentId &&
+      local.threadId === currentThreadId
+        ? local.record
+        : null;
     if (localRecordValue === null) return remote;
     if (remote === null) return localRecordValue;
     return remote.updatedAt >= localRecordValue.updatedAt ? remote : localRecordValue;
@@ -126,8 +158,12 @@ export function HandoffDialog(props: HandoffDialogProps) {
       thread.activeRunId !== null
     );
   });
-  const bundleEstimate = computed(() => preview()?.source?.bundleBytesEstimate ?? null);
-  const multiRepo = computed(() => preview()?.source === null || (activeThread()?.workspace?.repositories?.length ?? 0) > 0);
+  const bundleEstimate = computed(() => activePreview()?.source?.bundleBytesEstimate ?? null);
+  const multiRepo = computed(
+    () =>
+      activePreview()?.source === null ||
+      (activeThread()?.workspace?.repositories?.length ?? 0) > 0,
+  );
   const bundleTooLarge = computed(() => {
     const estimate = bundleEstimate();
     return estimate !== null && estimate > MAX_HANDOFF_BUNDLE_BYTES;
@@ -155,7 +191,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
     if (targetProjectId().trim() === "") {
       return "Enter the target project ID on the peer host.";
     }
-    if (preview() === null) {
+    if (activePreview() === null) {
       return "Preview the handoff to inspect the source workspace before starting.";
     }
     if (mode() === "with-workspace" && multiRepo()) {
@@ -167,17 +203,60 @@ export function HandoffDialog(props: HandoffDialogProps) {
     return null;
   });
 
+  const clearPreview = () => {
+    previewGeneration += 1;
+    preview.set(null);
+    previewError.set(null);
+    previewLoading.set(false);
+  };
+
+  const resetScopeState = () => {
+    dialogEpoch += 1;
+    linksGeneration += 1;
+    previewGeneration += 1;
+    actionToken += 1;
+    linkId.set(null);
+    targetProjectId.set("");
+    preview.set(null);
+    mode.set("conversation-only");
+    localRecord.set(null);
+    linksLoading.set(false);
+    linksError.set(null);
+    previewLoading.set(false);
+    previewError.set(null);
+    actionError.set(null);
+    actionBusy.set(null);
+    adoptConfirming.set(false);
+    adoptError.set(null);
+    adoptSuccess.set(false);
+  };
+
   const loadLinks = async (env: string) => {
+    const epoch = dialogEpoch;
     const mine = ++linksGeneration;
     linksLoading.set(true);
     linksError.set(null);
     try {
       await props.registry.refreshPeerLinks(env);
     } catch (fetchError) {
-      if (mine !== linksGeneration) return;
+      if (
+        mine !== linksGeneration ||
+        epoch !== dialogEpoch ||
+        !props.open ||
+        environmentId() !== env
+      ) {
+        return;
+      }
       linksError.set(describeError(fetchError));
     } finally {
-      if (mine === linksGeneration) linksLoading.set(false);
+      if (
+        mine === linksGeneration &&
+        epoch === dialogEpoch &&
+        props.open &&
+        environmentId() === env
+      ) {
+        linksLoading.set(false);
+      }
     }
   };
 
@@ -186,28 +265,16 @@ export function HandoffDialog(props: HandoffDialogProps) {
     const env = environmentId();
     const tid = threadId();
     if (!open) {
-      lastOpenKey = "";
+      if (lastOpenScope !== "") {
+        lastOpenScope = "";
+        resetScopeState();
+      }
       return;
     }
     const key = `${env ?? ""}:${tid ?? ""}`;
-    if (key !== lastOpenKey) {
-      lastOpenKey = key;
-      linksGeneration += 1;
-      previewGeneration += 1;
-      adoptGeneration += 1;
-      linkId.set(null);
-      targetProjectId.set("");
-      preview.set(null);
-      mode.set("conversation-only");
-      localRecord.set(null);
-      previewLoading.set(false);
-      previewError.set(null);
-      linksError.set(null);
-      actionError.set(null);
-      actionBusy.set(null);
-      adoptConfirming.set(false);
-      adoptError.set(null);
-      adoptSuccess.set(false);
+    if (key !== lastOpenScope) {
+      lastOpenScope = key;
+      resetScopeState();
     }
     if (env !== null) void loadLinks(env);
   });
@@ -215,6 +282,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
   effect(() => {
     if (!isOriginFenced()) {
       adoptConfirming.set(false);
+      adoptError.set(null);
     }
   });
 
@@ -223,20 +291,19 @@ export function HandoffDialog(props: HandoffDialogProps) {
     const current = linkId();
     const available = links();
     if (available.length === 0) {
-      if (current !== null) linkId.set(null);
+      if (current !== null) {
+        linkId.set(null);
+        clearPreview();
+        actionError.set(null);
+      }
       return;
     }
     if (current === null || !available.some((link) => link.id === current)) {
       linkId.set(available[0]?.id ?? null);
+      clearPreview();
+      actionError.set(null);
     }
   });
-
-  const clearPreview = () => {
-    previewGeneration += 1;
-    preview.set(null);
-    previewError.set(null);
-    previewLoading.set(false);
-  };
 
   const selectLink = (id: string) => {
     if (linkId() === id) return;
@@ -246,24 +313,31 @@ export function HandoffDialog(props: HandoffDialogProps) {
   };
 
   const updateTargetProject = (value: string) => {
+    if (targetProjectId() === value) return;
     targetProjectId.set(value);
     clearPreview();
+    actionError.set(null);
   };
 
   const runPreview = async () => {
+    if (actionBusy() !== null || previewLoading()) return;
     const env = environmentId();
     const tid = threadId();
     const link = linkId();
     const project = targetProjectId().trim();
     if (env === null || tid === null) return;
     if (link === null) {
+      clearPreview();
       previewError.set("Choose a target peer link.");
       return;
     }
     if (project === "") {
+      clearPreview();
       previewError.set("Enter the target project ID on the peer host.");
       return;
     }
+    const key = JSON.stringify([env, tid, link, project]);
+    const epoch = dialogEpoch;
     const mine = ++previewGeneration;
     previewLoading.set(true);
     previewError.set(null);
@@ -273,14 +347,40 @@ export function HandoffDialog(props: HandoffDialogProps) {
         linkId: link,
         targetProjectId: project,
       });
-      if (mine !== previewGeneration) return;
-      preview.set(response);
+      if (
+        mine !== previewGeneration ||
+        epoch !== dialogEpoch ||
+        !props.open ||
+        environmentId() !== env ||
+        threadId() !== tid ||
+        previewScopeKey() !== key
+      ) {
+        return;
+      }
+      preview.set({ key, response });
     } catch (fetchError) {
-      if (mine !== previewGeneration) return;
+      if (
+        mine !== previewGeneration ||
+        epoch !== dialogEpoch ||
+        !props.open ||
+        environmentId() !== env ||
+        threadId() !== tid ||
+        previewScopeKey() !== key
+      ) {
+        return;
+      }
       preview.set(null);
       previewError.set(describeError(fetchError));
     } finally {
-      if (mine === previewGeneration) previewLoading.set(false);
+      if (
+        mine === previewGeneration &&
+        epoch === dialogEpoch &&
+        props.open &&
+        environmentId() === env &&
+        threadId() === tid
+      ) {
+        previewLoading.set(false);
+      }
     }
   };
 
@@ -295,6 +395,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
     const tid = threadId();
     const link = linkId();
     const project = targetProjectId().trim();
+    const requestMode = mode();
     if (env === null || tid === null) return;
     const blocker = startBlocker();
     if (blocker !== null) {
@@ -302,6 +403,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
       return;
     }
     if (link === null) return;
+    const formKey = JSON.stringify([link, project, requestMode]);
+    const epoch = dialogEpoch;
+    const token = ++actionToken;
     actionBusy.set("start");
     actionError.set(null);
     adoptSuccess.set(false);
@@ -309,54 +413,107 @@ export function HandoffDialog(props: HandoffDialogProps) {
       const record = await props.registry.startHandoff(env, tid, {
         linkId: link,
         targetProjectId: project,
-        mode: mode(),
+        mode: requestMode,
       });
-      localRecord.set({ threadId: tid, record });
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      localRecord.set({ environmentId: env, threadId: tid, record });
     } catch (handoffError) {
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      if (JSON.stringify([linkId(), targetProjectId().trim(), mode()]) !== formKey) return;
       actionError.set(describeError(handoffError));
     } finally {
-      actionBusy.set(null);
+      if (
+        token === actionToken &&
+        epoch === dialogEpoch &&
+        props.open &&
+        environmentId() === env &&
+        threadId() === tid
+      ) {
+        actionBusy.set(null);
+      }
     }
   };
 
   const confirmAdopt = async () => {
-    if (actionBusy() !== null) return;
+    if (actionBusy() !== null || !adoptConfirming() || !canAdoptOrigin()) return;
     const env = environmentId();
     const tid = threadId();
     const origin = linkOrigin();
     if (env === null || tid === null || origin === null || !origin.fenced) return;
-    const mine = ++adoptGeneration;
+    const epoch = dialogEpoch;
+    const token = ++actionToken;
     actionBusy.set("adopt");
     adoptError.set(null);
     adoptSuccess.set(false);
     try {
       await props.registry.adoptHandoff(env, tid, origin.linkId);
-      if (mine !== adoptGeneration) return;
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      const currentOrigin = linkOrigin();
+      if (currentOrigin === null || currentOrigin.linkId !== origin.linkId) return;
       adoptConfirming.set(false);
       adoptSuccess.set(true);
     } catch (err) {
-      if (mine !== adoptGeneration) return;
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      const currentOrigin = linkOrigin();
+      if (
+        currentOrigin === null ||
+        currentOrigin.linkId !== origin.linkId ||
+        !isOriginFenced()
+      ) {
+        return;
+      }
       adoptError.set(formatAdoptHandoffError(err));
     } finally {
-      if (mine === adoptGeneration) actionBusy.set(null);
+      if (
+        token === actionToken &&
+        epoch === dialogEpoch &&
+        props.open &&
+        environmentId() === env &&
+        threadId() === tid
+      ) {
+        actionBusy.set(null);
+      }
     }
   };
 
   const cancel = async () => {
+    if (actionBusy() !== null) return;
     const env = environmentId();
     const tid = threadId();
     const record = currentHandoff();
-    if (env === null || tid === null || record === null || actionBusy() !== null) return;
+    if (env === null || tid === null || record === null) return;
     if (!isCancellableHandoffStatus(record.status)) return;
+    const epoch = dialogEpoch;
+    const token = ++actionToken;
     actionBusy.set("cancel");
     actionError.set(null);
     try {
       const next = await props.registry.cancelHandoff(env, tid, record.id);
-      localRecord.set({ threadId: tid, record: next });
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      const current = currentHandoff();
+      if (current !== null && current.id !== record.id) return;
+      localRecord.set({ environmentId: env, threadId: tid, record: next });
     } catch (cancelError) {
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      const current = currentHandoff();
+      if (current !== null && current.id !== record.id) return;
       actionError.set(describeError(cancelError));
     } finally {
-      actionBusy.set(null);
+      if (
+        token === actionToken &&
+        epoch === dialogEpoch &&
+        props.open &&
+        environmentId() === env &&
+        threadId() === tid
+      ) {
+        actionBusy.set(null);
+      }
     }
   };
 
@@ -424,6 +581,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   label="Make it a normal thread"
                   disabled={!canAdoptOrigin() || actionBusy() !== null}
                   onPress={() => {
+                    if (!canAdoptOrigin() || actionBusy() !== null) return;
                     adoptError.set(null);
                     adoptConfirming.set(true);
                   }}
@@ -453,7 +611,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                     variant="primary"
                     label={actionBusy() === "adopt" ? "Updating…" : "Confirm and make normal"}
                     busy={actionBusy() === "adopt"}
-                    disabled={actionBusy() !== null}
+                    disabled={!canAdoptOrigin() || actionBusy() !== null}
                     onPress={() => void confirmAdopt()}
                     testID="handoff-adopt-confirm"
                   />
@@ -461,7 +619,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                     size="sm"
                     variant="ghost"
                     label="Cancel"
-                    disabled={actionBusy() === "adopt"}
+                    disabled={actionBusy() !== null}
                     onPress={() => {
                       adoptConfirming.set(false);
                       adoptError.set(null);
@@ -469,6 +627,14 @@ export function HandoffDialog(props: HandoffDialogProps) {
                     testID="handoff-adopt-cancel"
                   />
                 </View>
+                <If when={!canAdoptOrigin()}>
+                  <Text
+                    testID="handoff-adopt-permission-hint"
+                    class="text-xs text-amber-800/90 dark:text-amber-200/90"
+                  >
+                    Only a full-access session can make this a normal thread.
+                  </Text>
+                </If>
               </View>
             </If>
             <If when={adoptError() !== null}>
@@ -585,6 +751,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   label={linksLoading() ? "Refreshing…" : "Refresh links"}
                   disabled={linksLoading()}
                   onPress={() => {
+                    if (linksLoading()) return;
                     const env = environmentId();
                     if (env !== null) void loadLinks(env);
                   }}
@@ -631,7 +798,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   variant="secondary"
                   label={previewLoading() ? "Previewing…" : "Preview handoff"}
                   busy={previewLoading()}
-                  disabled={previewLoading()}
+                  disabled={previewLoading() || actionBusy() !== null}
                   onPress={() => void runPreview()}
                   testID="handoff-preview-btn"
                 />
@@ -642,14 +809,14 @@ export function HandoffDialog(props: HandoffDialogProps) {
               <UiErrorBanner message={previewError()} />
             </View>
 
-            <If when={(preview()?.targetProjects?.length ?? 0) > 0}>
+            <If when={(activePreview()?.targetProjects?.length ?? 0) > 0}>
               <View class="gap-1">
                 <Text class="text-xs font-medium text-muted-foreground">
                   Target projects on the peer
                 </Text>
                 <View class="flex-row flex-wrap gap-1.5">
                   <Each
-                    of={preview()?.targetProjects ?? []}
+                    of={activePreview()?.targetProjects ?? []}
                     key={(project) => project.id}
                   >
                     {(project) => (
@@ -669,7 +836,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
               </View>
             </If>
 
-            <If when={preview()}>
+            <If when={activePreview()}>
               {(response) => (
                 <View
                   testID="handoff-preview-summary"
