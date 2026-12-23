@@ -2,6 +2,19 @@
 
 Direct-IP Rust + NSH 0.10.1 port of T3 Code (`/tmp/t3code`).
 
+## Development policy
+- Work autonomously in small batches. Audit the full port, prioritize blockers to everyday use, implement, verify, integrate and continue. Escalate major product decisions or genuine blockers.
+- Match in-scope T3 functionality, visuals, layout, interactions, keyboard focus and edge cases 1:1. Read the reference source first. Record the upstream commit used for each comparison. Keep Direct-IP and C-Gear-specific orchestration.
+- Support only the current schema, protocol and APIs. Edit schema.sql directly. Remove obsolete implementations and compatibility tests. Never add version negotiation for old releases, legacy readers, migrations, shims or compatibility tests.
+- For an NSH limitation, investigate framework source read-only. Record DELAY in docs/t3/coverage.md with the affected behavior, upstream reference, reproduction, NSH version, proposed framework fix and retest condition. Leave framework changes to the owner and continue independent work.
+- Update every affected non-code document in the same batch, including README, scope, architecture, inventory, coverage, orchestration, audit records and operating instructions as applicable. Check paths, commands and claims. Preserve historical evidence, date corrections and distinguish implementation from verified behavior.
+
+## Coordination and cost
+- Use Pi + auto/deepseek-v4.1-flash for routine searches, edits, docs and basic audits. Prefer agy + Gemini Helium for substantial implementation and agy + Neon for ideas and optimization research.
+- Choose Codex models by cost and complexity. Use economical models for focused changes and review. Reserve the strongest models for difficult architecture, debugging or integration. Check availability before dispatch and avoid duplicate repository scans and test runs.
+- Give parallel workers separate scopes or worktrees. Coordinate shared contracts and schema centrally. The coordinator may create branches and worktrees, commit, merge to main, push to origin and remove completed task worktrees. Preserve unrelated work.
+- The coordinator may repackage the UI, restart the development service via the script below and sync the local development DB as needed. Keep verification isolated from the live service and database.
+
 ## Layout
 - `crates/cgear-contracts`: Shared wire types & traits (`src/contracts.ts` mirrors these verbatim).
 - `crates/cgear-core`: SQLite persistence (`src/persistence/schema.sql`), `EventSink`, `Orchestrator`, `EffectWorker`, `SettingsStore`.
@@ -12,6 +25,8 @@ Direct-IP Rust + NSH 0.10.1 port of T3 Code (`/tmp/t3code`).
 - `src/ui/`: T3-style NSH UI (`icons.tsx`, `primitives.tsx`, `Workspace.tsx`, `Sidebar.tsx`, `ChatHeader.tsx`, `Timeline.tsx`, `ChatComposer.tsx`, `ModelPicker.tsx`, `SettingsDialog.tsx`).
 
 ## Commands
+Choose the smallest relevant checks per change. For documentation, check the diff and affected references. For Rust, use `cargo test --offline -p <crate> <filter> -- --test-threads=1`. For NSH, check types and exercise the affected behavior. Reserve full suites for integration milestones or broad changes. Report what was actually checked.
+
 - Structural checks: `node scripts/check-repo.mjs`
 - Rust tests: `cargo test --offline --workspace -- --test-threads=1` (always `--offline`; `--test-threads=1` avoids Linux `ETXTBSY` on temp fake-CLI scripts)
 - NSH check & tests: `nsh check && nsh test`
@@ -19,8 +34,7 @@ Direct-IP Rust + NSH 0.10.1 port of T3 Code (`/tmp/t3code`).
 - Rebuild & safely restart live server (when editing `crates/`): `./scripts/restart-server.sh` (never `pkill -f` with a pattern matching the shell command; never kill `cgear` directly from inside a `C-Gear` agent)
 - Live user-perspective verification: see `.agents/skills/verify/SKILL.md`
 
-## Judgment Calls (Not Mechanically Enforced)
-- **Zero backward compatibility**: Edit `schema.sql` directly; delete legacy code instead of adding migrations or shims.
+## Implementation notes
 - **UI follows T3 Code 1:1**: Before editing `src/ui/`, read the corresponding component under `/tmp/t3code/apps/web/src/components/` and use `src/ui/icons.tsx` + `src/ui/primitives.tsx` (borderless canvas, centered 780px chat column, icon-first toolbars).
 - **Local dev DB sync**: When adding columns to `schema.sql`, keep `~/.local/share/cgear/cgear.db` in sync if preserving active browser pairings.
 

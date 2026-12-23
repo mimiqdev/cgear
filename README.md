@@ -77,6 +77,8 @@ When running under `cgear.service`, rebuild and cleanly restart with:
 
 ## Verification
 
+Run focused checks for routine edits following [AGENTS.md](AGENTS.md). Use the full commands below at integration milestones. For end-to-end verification, follow the [isolated verification guide](.agents/skills/verify/SKILL.md) to launch a temporary instance before running the driver.
+
 ```sh
 node scripts/check-repo.mjs
 cargo test --offline --workspace -- --test-threads=1

@@ -2,7 +2,9 @@
 
 [架构审查](docs/t3/architecture.md) · [功能差距与验收](docs/t3/coverage.md) · [Agent 编排与 MCP](docs/t3/orchestration.md) · [源码索引](docs/t3/inventory.md)
 
-以 [T3 Code 的功能与交互](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/README.md) 为参考，使用 NSH 构建独立的编程代理工作台。下列条目是验收目标，尚未全部实现。
+以 [T3 Code 的功能与交互](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/docs/README.md) 为参考，使用 NSH 构建独立的编程代理工作台。范围内的功能、布局、视觉细节和交互均按 1:1 验收。下列条目是验收目标，尚未全部实现。
+
+早期索引基于 `64c0efd6`。本轮移植以 [739704f1](https://github.com/pingdotgg/t3code/tree/739704f19f2800bba80974f4b0fb28f8ecee43d6) 为对照，逐项记录复核结果。NSH 框架限制在[验收矩阵](docs/t3/coverage.md)标记为 `DELAY`，由框架维护者处理。
 
 ## MVP · Pi 个人控制面
 
