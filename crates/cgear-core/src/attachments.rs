@@ -100,6 +100,22 @@ impl AttachmentStore {
         self.save_bytes(name, effective_mime, &bytes)
     }
 
+    /// Resolve the same regular file as GET without reading its contents.
+    pub fn metadata(&self, id: &str) -> Result<Option<(u64, String)>> {
+        if !is_valid_attachment_id(id) {
+            bail!("invalid attachment id `{id}`");
+        }
+        let Some((path, ext)) = self.resolve_existing_path(id)? else {
+            return Ok(None);
+        };
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(Some((meta.len(), mime_type_for_extension(&ext).to_owned()))),
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Reads a stored attachment by ID, returning `(bytes, mime_type)`.
     pub fn read(&self, id: &str) -> Result<Option<(Vec<u8>, String)>> {
         if !is_valid_attachment_id(id) {

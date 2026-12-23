@@ -137,6 +137,8 @@ import {
   updateScheduledTask as updateScheduledTaskHttp,
   updateServerSettings as updateServerSettingsHttp,
   uploadAttachment as uploadAttachmentHttp,
+  verifyAttachment as verifyAttachmentHttp,
+  type AttachmentVerification,
   writeRemoteFile as writeRemoteFileHttp,
   type CheckpointTurnDiffOptions,
   type CiLogsOptions,
@@ -3003,6 +3005,15 @@ export class ClientRegistry {
       connection.saved.token,
       input,
     );
+  }
+
+  async verifyAttachment(environmentId: EnvironmentId, attachmentId: string): Promise<AttachmentVerification> {
+    const connection = this.connections.get(environmentId);
+    if (!connection) return "unknown";
+    const result = await verifyAttachmentHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, attachmentId,
+    );
+    return connection === this.connections.get(environmentId) ? result : "unknown";
   }
 
   attachmentUrl(environmentId: EnvironmentId, attachmentId: string): string | null {

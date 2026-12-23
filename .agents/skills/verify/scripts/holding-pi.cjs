@@ -33,6 +33,9 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     fs.appendFileSync(process.env.VERIFY_PROMPTS, message.includes("ordinary restart probe") ? "ordinary\n" : "goal\n");
     console.log(JSON.stringify({ type: "agent_start" }));
     console.log(JSON.stringify({ type: "turn_start" }));
+    if (message.includes("Timeline sample ")) {
+      console.log(JSON.stringify({ type: "agent_end" }));
+    }
     if (message.includes("verify shared approval")) {
       console.log(JSON.stringify({
         type: "extension_ui_request", method: "confirm", id: "shared-check",

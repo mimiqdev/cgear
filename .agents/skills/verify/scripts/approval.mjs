@@ -92,6 +92,55 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     record("approval-receipts", attempts === 2 && replies.sort().join(",") === "accepted,rejected", replies.join(","));
     record("approval-convergence", final.thread.status === "idle" && final.pendingRequests.length === 0,
       "both cards dismissed, thread=" + final.thread.status);
+    const page = pages[0];
+    const rail = page.getByTestId("timeline-minimap-rail");
+    record("timeline-single", await rail.count() === 0, "single turn has no rail");
+    for (let i = 2; i <= 18; i++) {
+      const runId = crypto.randomUUID();
+      await request("rpc/dispatch", {
+        ...command, type: "runSendMessage", commandId: crypto.randomUUID(), runId,
+        text: "Timeline sample " + i, queueIfRunning: false,
+      });
+      for (let n = 0; n < 100; n++) {
+        const snapshot = await detail();
+        if (snapshot.thread.status === "idle" && snapshot.thread.latestRunId === runId) break;
+        if (n === 99) throw new Error("Timeline test run did not settle");
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+      if (i === 2) await rail.waitFor();
+    }
+    const box = await rail.boundingBox();
+    const meta = page.getByTestId("timeline-minimap-preview-meta");
+    await page.mouse.move(box.x + 12, box.y + box.height * 0.36);
+    await meta.filter({ hasText: "Turn 7 of 18" }).waitFor();
+    await page.screenshot({ path: path.join(evidenceDir, "timeline-preview.png") });
+    record("timeline-hover", (await page.getByTestId("timeline-minimap-preview").innerText()).includes("Timeline sample 7"),
+      "position maps to the seventh turn");
+    await rail.focus();
+    await page.keyboard.press("Home");
+    await meta.filter({ hasText: "Turn 1 of 18" }).waitFor();
+    await page.keyboard.press("Enter");
+    const first = page.getByTestId("timeline-scroll").getByText("verify shared approval", { exact: true }).first();
+    const waitInView = async locator => page.waitForFunction(el => {
+      const container = el.closest('[data-testid="timeline-scroll"]').getBoundingClientRect();
+      const row = el.getBoundingClientRect();
+      return row.top >= container.top && row.bottom <= container.bottom;
+    }, await locator.elementHandle());
+    await waitInView(first);
+    record("timeline-home", true, "Home and Enter reveal the first prompt");
+    await page.mouse.move(80, 200);
+    const editor = page.getByPlaceholder(/^Ask anything/);
+    await editor.focus();
+    await page.keyboard.press("ControlOrMeta+f");
+    const search = page.getByPlaceholder("Search in thread…");
+    await search.fill("Timeline sample 18");
+    await page.getByTestId("timeline-search-count").filter({ hasText: "1 / 1" }).waitFor();
+    await waitInView(page.getByTestId("timeline-scroll").getByText("Timeline sample 18", { exact: true }).first());
+    await search.press("Escape");
+    await page.getByTestId("timeline-search-bar").waitFor({ state: "hidden" });
+    await page.waitForFunction(el => document.activeElement === el, await editor.elementHandle());
+    record("timeline-search", true,
+      "search reveals final prompt and Escape restores editor focus");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

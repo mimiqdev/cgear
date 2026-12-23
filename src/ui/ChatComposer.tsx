@@ -62,16 +62,31 @@ import {
 } from "./composerCompletion";
 import {
   MAX_SENT_HISTORY,
+  MAX_STASH_ENTRIES,
+  MAX_STASH_ENTRY_ATTACHMENT_CHARS,
+  type ComposerStashEntry,
   type SelectionRange,
+  type StashNotice,
+  type StashedAttachment,
   appendSentHistory,
+  canStashComposerAttachments,
   clampSelectionRange,
   composerContextKey,
   createImeCompositionTracker,
+  formatStashRestoreNotice,
   getComposerSnapshot,
+  hasUploadedStashAttachment,
   hydrateComposerSnapshot,
   isImeComposingKeyEvent,
+  partitionStashAttachments,
   persistComposerList,
   persistComposerSelection,
+  persistComposerStash,
+  planStashRestore,
+  stashEntryFileCount,
+  stashEntryMissingImageCount,
+  stashEntrySnippet,
+  toStashedAttachment,
 } from "./composerDraftState";
 import { UiButton, UiErrorBanner } from "./primitives";
 
@@ -81,6 +96,7 @@ export interface ChatComposerProps {
   embedded?: boolean;
   pendingQuote?: { text: string; author: string } | null;
   onClearQuote?: () => void;
+  onEditorFocus?: (editor: InputRef | null) => void;
 }
 
 function formatQuotedPrefix(text: string): string {
@@ -274,13 +290,31 @@ function readFileAsDataUrl(
   });
 }
 
+const STASH_ROW_HEIGHT = 40;
+const STASH_VIEWPORT_HEIGHT = 192;
+
+function computeStashScrollOffset(index: number, currentOffset: number): number {
+  const top = index * STASH_ROW_HEIGHT;
+  const bottom = top + STASH_ROW_HEIGHT;
+  if (top < currentOffset) return top;
+  if (bottom > currentOffset + STASH_VIEWPORT_HEIGHT) {
+    return bottom - STASH_VIEWPORT_HEIGHT;
+  }
+  return currentOffset;
+}
+
 export function ChatComposer(props: ChatComposerProps) {
   const draft = signal("");
   const draftKey = signal<string | null>(null);
   const busyByContext = signal<Record<string, string | null>>({});
   const error = signal<string | null>(null);
-  const stashedDrafts = signal<string[]>([]);
+  const stashedDrafts = signal<ComposerStashEntry[]>([]);
+  const stashNotice = signal<StashNotice | null>(null);
   const stashPanelOpen = signal(false);
+  const highlightedStashId = signal<string | null>(null);
+  const stashInFlightKeys = new Set<string>();
+  let stashScroll: ScrollRef | undefined;
+  let stashScrollOffset = 0;
   const runningSendMode = signal<"steer" | "queue">("steer");
   const sentHistory = signal<string[]>([]);
   const historyIndex = signal<number>(-1);
@@ -289,7 +323,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const imeComposing = signal(false);
   const queuedEditIme = createImeCompositionTracker();
 
-  // Attachments state
+  // Attachments state (active-context reactive mirror backed by per-context ComposerContextSnapshot)
   const attachments = signal<ChatAttachment[]>([]);
   const attachmentStatuses = signal<Record<string, AttachmentUploadStatus>>({});
   const attachPanelOpen = signal(false);
@@ -298,24 +332,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const attachImageData = signal("");
   const attachImageName = signal("");
   const attachError = signal<string | null>(null);
-  const pendingUploadSources = new Map<
-    string,
-    { file?: WebFileLike; dataBase64?: string; name: string; mimeType: string; sizeBytes?: number }
-  >();
-  let attachmentContextGeneration = 0;
   let hydrationGeneration = 0;
   const pendingImages = signal(0);
-  const trackImages = async (work: () => Promise<void>) => {
-    const generation = attachmentContextGeneration;
-    pendingImages.update((count) => count + 1);
-    try {
-      await work();
-    } finally {
-      if (generation === attachmentContextGeneration) pendingImages.update((count) => count - 1);
-    }
-  };
-  let lastUploadErrorMessage: string | null = null;
-  let lastSendBlockError: string | null = null;
 
   // Inline queued-run editing state
   const editingQueuedRunId = signal<string | null>(null);
@@ -401,6 +419,50 @@ export function ChatComposer(props: ChatComposerProps) {
     environmentById(environments(), props.registry.activeEnvironmentId()),
   );
 
+  const currentComposerKey = (): string | null => untracked(() => activeContextKey());
+
+  const setSnapshotAttachError = (contextKey: string, value: string | null) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    snapshot.attachError = value;
+    if (currentComposerKey() === contextKey) attachError.set(value);
+  };
+
+  const setSnapshotStashNotice = (contextKey: string, value: StashNotice | null) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    snapshot.stashNotice = value;
+    if (currentComposerKey() === contextKey) stashNotice.set(value);
+  };
+
+  const setSnapshotAttachments = (contextKey: string, value: ChatAttachment[]) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    snapshot.attachments = value;
+    if (currentComposerKey() === contextKey) attachments.set(value);
+  };
+
+  const setSnapshotStatuses = (
+    contextKey: string,
+    value: Record<string, AttachmentUploadStatus>,
+  ) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    snapshot.attachmentStatuses = value;
+    if (currentComposerKey() === contextKey) attachmentStatuses.set(value);
+  };
+
+  const trackImages = async (contextKey: string, work: () => Promise<void>) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    const generation = snapshot.attachmentGeneration;
+    snapshot.pendingImages += 1;
+    if (currentComposerKey() === contextKey) pendingImages.set(snapshot.pendingImages);
+    try {
+      await work();
+    } finally {
+      if (snapshot.attachmentGeneration === generation) {
+        snapshot.pendingImages = Math.max(0, snapshot.pendingImages - 1);
+        if (currentComposerKey() === contextKey) pendingImages.set(snapshot.pendingImages);
+      }
+    }
+  };
+
   const saveCurrentContextUiState = (contextKey: string) => {
     const snapshot = getComposerSnapshot(props.registry, contextKey);
     snapshot.historyIndex = untracked(() => historyIndex());
@@ -410,7 +472,9 @@ export function ChatComposer(props: ChatComposerProps) {
     snapshot.attachFilePath = untracked(() => attachFilePath());
     snapshot.attachImageName = untracked(() => attachImageName());
     snapshot.attachImageData = untracked(() => attachImageData());
+    snapshot.attachError = untracked(() => attachError());
     snapshot.stashPanelOpen = untracked(() => stashPanelOpen());
+    snapshot.stashNotice = untracked(() => stashNotice());
     snapshot.runningSendMode = untracked(() => runningSendMode());
   };
 
@@ -422,7 +486,6 @@ export function ChatComposer(props: ChatComposerProps) {
         ? composerContextKey(environmentId, threadId)
         : null;
     error.set(null);
-    attachError.set(null);
     if (contextKey !== lastMentionContext) {
       if (lastMentionContext !== null) {
         saveCurrentContextUiState(lastMentionContext);
@@ -432,19 +495,13 @@ export function ChatComposer(props: ChatComposerProps) {
       const myHydration = hydrationGeneration;
       cachedDirEntries.clear();
       mentionScrollOffset = 0;
+      stashScrollOffset = 0;
       composerSelection.set(null);
       highlightedCompletionId.set(null);
       highlightedCompletionSearchKey.set(null);
       mentionSuggestions.set([]);
       mentionLoading.set(false);
       dismissedCompletionKey.set(null);
-      attachmentContextGeneration += 1;
-      pendingImages.set(0);
-      pendingUploadSources.clear();
-      attachments.set([]);
-      attachmentStatuses.set({});
-      lastUploadErrorMessage = null;
-      lastSendBlockError = null;
       queuedEditIme.reset();
       imeComposing.set(false);
       composerFocusWithin.set(false);
@@ -454,9 +511,15 @@ export function ChatComposer(props: ChatComposerProps) {
       if (contextKey !== null) {
         const snapshot = getComposerSnapshot(props.registry, contextKey);
         stashedDrafts.set(snapshot.stashedDrafts.slice());
+        stashNotice.set(snapshot.stashNotice);
+        highlightedStashId.set(snapshot.stashedDrafts[0]?.id ?? null);
         sentHistory.set(snapshot.sentHistory.slice());
         historyIndex.set(snapshot.historyIndex);
         historyDraft.set(snapshot.historyDraft);
+        attachments.set(snapshot.attachments.slice());
+        attachmentStatuses.set({ ...snapshot.attachmentStatuses });
+        pendingImages.set(snapshot.pendingImages);
+        attachError.set(snapshot.attachError);
         attachPanelOpen.set(snapshot.attachPanelOpen);
         attachTab.set(snapshot.attachTab);
         attachFilePath.set(snapshot.attachFilePath);
@@ -464,6 +527,9 @@ export function ChatComposer(props: ChatComposerProps) {
         attachImageData.set(snapshot.attachImageData);
         stashPanelOpen.set(snapshot.stashPanelOpen);
         runningSendMode.set(snapshot.runningSendMode);
+        if (snapshot.lastSendBlockError !== null) {
+          error.set(snapshot.lastSendBlockError);
+        }
         void hydrateComposerSnapshot(props.registry, contextKey, {
           maxHistory: MAX_SENT_HISTORY,
         }).then((result) => {
@@ -472,6 +538,7 @@ export function ChatComposer(props: ChatComposerProps) {
           }
           if (result.updatedStash && !result.snapshot.stashDirty) {
             stashedDrafts.set(result.snapshot.stashedDrafts.slice());
+            highlightedStashId.set(result.snapshot.stashedDrafts[0]?.id ?? null);
           }
           if (result.updatedHistory && !result.snapshot.historyDirty) {
             sentHistory.set(result.snapshot.sentHistory.slice());
@@ -484,9 +551,15 @@ export function ChatComposer(props: ChatComposerProps) {
         });
       } else {
         stashedDrafts.set([]);
+        stashNotice.set(null);
+        highlightedStashId.set(null);
         sentHistory.set([]);
         historyIndex.set(-1);
         historyDraft.set("");
+        attachments.set([]);
+        attachmentStatuses.set({});
+        pendingImages.set(0);
+        attachError.set(null);
         attachPanelOpen.set(false);
         attachTab.set("file");
         attachFilePath.set("");
@@ -839,12 +912,6 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const currentComposerKey = (): string | null => activeContextKey();
-
-  const persistStashedDrafts = (contextKey: string, values: string[]) => {
-    persistComposerList(props.registry, "stash", contextKey, values);
-  };
-
   const persistSentHistoryForContext = (contextKey: string, values: string[]) => {
     persistComposerList(props.registry, "history", contextKey, values);
   };
@@ -860,9 +927,31 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
+  const stashMenuOpen = computed(() => stashPanelOpen() && !mentionMenuOpen());
+
+  const activeStashIndex = computed(() => {
+    const list = stashedDrafts();
+    if (list.length === 0) return -1;
+    const id = highlightedStashId();
+    if (id !== null) {
+      const idx = list.findIndex((entry) => entry.id === id);
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  });
+
+  // When a completion trigger (@ or /) activates, yield to A28 completion cleanly.
+  effect(() => {
+    if (activeTrigger() !== null && untracked(() => stashPanelOpen())) {
+      stashPanelOpen.set(false);
+    }
+  });
+
   const navigateHistory = (direction: "up" | "down"): boolean => {
     if (historyKeyGate) return true;
-    if (imeComposing() || mentionMenuOpen()) return false;
+    if (imeComposing() || mentionMenuOpen() || (stashPanelOpen() && stashedDrafts().length > 0)) {
+      return false;
+    }
     const list = sentHistory();
     const index = historyIndex();
     if (direction === "up") {
@@ -923,52 +1012,380 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const stashDraft = () => {
-    const key = currentComposerKey();
-    if (key === null) return;
-    const text = draft();
-    if (text.trim() === "") return;
-    resetHistoryNavigation();
-    const next = [...stashedDrafts(), text];
-    stashedDrafts.set(next);
-    persistStashedDrafts(key, next);
-    changeDraft("");
-    composerSelection.set({ start: 0, end: 0 });
-    dismissedCompletionKey.set(null);
-    persistComposerSelection(props.registry, key, { start: 0, end: 0 });
-    composerInput?.commitComposition();
+  const focusComposerAtEnd = (originKey: string, pos: number) => {
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    snapshot.focused = true;
+    queueMicrotask(() => {
+      if (currentComposerKey() !== originKey) return;
+      composerInput?.setSelection(pos, pos);
+      composerInput?.focus();
+    });
   };
 
-  const restoreStashedDraft = (index: number) => {
+  const closeStashPanel = (restoreFocus = false) => {
     const key = currentComposerKey();
-    if (key === null) return;
-    const list = stashedDrafts();
-    const text = list[index];
-    if (text === undefined) return;
-    const next = list.filter((_, entryIndex) => entryIndex !== index);
-    stashedDrafts.set(next);
-    persistStashedDrafts(key, next);
-    if (next.length === 0) stashPanelOpen.set(false);
-    resetHistoryNavigation();
-    const current = draft().trimEnd();
-    const merged = current ? `${current}\n\n${text}` : text;
-    changeDraft(merged);
-    const endPos = merged.length;
-    composerSelection.set({ start: endPos, end: endPos });
-    dismissedCompletionKey.set(null);
-    persistComposerSelection(props.registry, key, { start: endPos, end: endPos });
-    composerInput?.setSelection(endPos, endPos);
+    stashPanelOpen.set(false);
+    if (key !== null) {
+      getComposerSnapshot(props.registry, key).stashPanelOpen = false;
+    }
+    if (restoreFocus && key !== null) {
+      const snapshot = getComposerSnapshot(props.registry, key);
+      snapshot.focused = true;
+      queueMicrotask(() => {
+        if (currentComposerKey() !== key) return;
+        composerInput?.focus();
+      });
+    }
   };
 
-  const deleteStashedDraft = (index: number) => {
-    const key = currentComposerKey();
-    if (key === null) return;
+  const toggleStashPanel = () => {
+    const opening = !untracked(() => stashPanelOpen());
+    if (opening) {
+      if (untracked(() => mentionMenuOpen())) dismissCompletion();
+      const list = untracked(() => stashedDrafts());
+      highlightedStashId.set(list[0]?.id ?? null);
+      stashScrollOffset = 0;
+      stashPanelOpen.set(true);
+      const key = currentComposerKey();
+      if (key !== null) {
+        getComposerSnapshot(props.registry, key).stashPanelOpen = true;
+      }
+      stashScroll?.scrollTo({ y: 0 });
+    } else {
+      closeStashPanel(true);
+    }
+  };
+
+  const moveStashHighlight = (delta: number) => {
     const list = stashedDrafts();
-    if (index < 0 || index >= list.length) return;
-    const next = list.filter((_, entryIndex) => entryIndex !== index);
-    stashedDrafts.set(next);
-    persistStashedDrafts(key, next);
-    if (next.length === 0) stashPanelOpen.set(false);
+    if (list.length === 0) return;
+    const current = activeStashIndex();
+    const base = current >= 0 ? current : 0;
+    const next = (base + delta + list.length) % list.length;
+    const item = list[next];
+    if (item === undefined) return;
+    highlightedStashId.set(item.id);
+    stashScrollOffset = computeStashScrollOffset(next, stashScrollOffset);
+    stashScroll?.scrollTo({ y: stashScrollOffset });
+  };
+
+  const stashDraft = async () => {
+    const originKey = currentComposerKey();
+    const originEnvId = props.registry.activeEnvironmentId();
+    const originThreadId = targetThreadId();
+    if (originKey === null || originEnvId === null || originThreadId === null) return;
+
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    const rawPrompt = untracked(() => draft());
+    // Preserve leading code indentation; drop trailing whitespace only (mirrors upstream).
+    const quote = props.pendingQuote;
+    const prefix = quote?.text.trim() ? formatQuotedPrefix(quote.text) : "";
+    const prompt = (prefix + rawPrompt).trimEnd();
+    const currentAttachments = snapshot.attachments.slice();
+    const currentStatuses = { ...snapshot.attachmentStatuses };
+    const currentPendingImages = snapshot.pendingImages;
+
+    if (
+      prompt.trim() === "" &&
+      currentAttachments.length === 0 &&
+      currentPendingImages === 0
+    ) {
+      return;
+    }
+
+    const guard = canStashComposerAttachments(
+      currentAttachments,
+      currentStatuses,
+      currentPendingImages,
+    );
+    if (!guard.ok) {
+      setSnapshotStashNotice(originKey, guard.notice);
+      return;
+    }
+
+    const currentEntries =
+      currentComposerKey() === originKey ? untracked(() => stashedDrafts()) : snapshot.stashedDrafts;
+    if (currentEntries.length >= MAX_STASH_ENTRIES) {
+      setSnapshotStashNotice(originKey, {
+        tone: "warning",
+        title: "Stash is full",
+        description: `The stash holds ${MAX_STASH_ENTRIES} prompts. Restore or delete one to make room; the composer was left as-is.`,
+      });
+      return;
+    }
+
+    const converted: StashedAttachment[] = [];
+    const unreadableImageNames: string[] = [];
+    for (const att of currentAttachments) {
+      const stashed = toStashedAttachment(att, currentStatuses[att.id]);
+      if (stashed === null) {
+        unreadableImageNames.push(sanitizeAttachmentName(att.name));
+        continue;
+      }
+      converted.push(stashed);
+    }
+    const { kept, droppedImageNames } = partitionStashAttachments(
+      converted,
+      MAX_STASH_ENTRY_ATTACHMENT_CHARS,
+    );
+
+    const attachmentKey = currentAttachments.map((att) => att.id).join(",");
+    const inflightKey = `${originKey}\n${prompt}\n${attachmentKey}`;
+    if (stashInFlightKeys.has(inflightKey)) return;
+    stashInFlightKeys.add(inflightKey);
+
+    const entry: ComposerStashEntry = {
+      id: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
+      prompt,
+      environmentId: originEnvId,
+      attachments: kept,
+      droppedImageNames,
+      unreadableImageNames,
+    };
+
+    try {
+      const latestEntries =
+        currentComposerKey() === originKey
+          ? untracked(() => stashedDrafts())
+          : snapshot.stashedDrafts;
+      const nextEntries = [entry, ...latestEntries];
+      const { written } = await persistComposerStash(props.registry, originKey, nextEntries, {
+        commitOnFailure: false,
+      });
+      if (!written) {
+        setSnapshotStashNotice(originKey, {
+          tone: "error",
+          title: "Could not stash this prompt",
+          description:
+            "Storage rejected the write, so the composer and attachments were left intact.",
+        });
+        return;
+      }
+
+      if (currentComposerKey() === originKey) {
+        stashedDrafts.set(nextEntries);
+        highlightedStashId.set(entry.id);
+      }
+
+      const currentDraftNow =
+        currentComposerKey() === originKey
+          ? untracked(() => draft())
+          : props.registry.getDraft(originEnvId, originThreadId);
+      const draftUnchanged = currentDraftNow === rawPrompt;
+      const attachmentsUnchanged =
+        snapshot.attachments.length === currentAttachments.length &&
+        snapshot.attachments.every((att, idx) => att.id === currentAttachments[idx]?.id);
+
+      clearComposer(attachmentsUnchanged, {
+        environmentId: originEnvId,
+        threadId: originThreadId,
+        contextKey: originKey,
+        clearDraftText: draftUnchanged,
+        preserveQuote: props.pendingQuote !== quote,
+      });
+      if (currentComposerKey() === originKey) {
+        composerInput?.commitComposition();
+      }
+
+      const missingReasons: string[] = [];
+      if (droppedImageNames.length > 0) {
+        missingReasons.push(
+          `${droppedImageNames.join(", ")} exceeded the stash size limit and could not be saved.`,
+        );
+      }
+      if (unreadableImageNames.length > 0) {
+        missingReasons.push(
+          `${unreadableImageNames.join(", ")} could not be saved with the stash.`,
+        );
+      }
+      if (missingReasons.length > 0) {
+        setSnapshotStashNotice(originKey, {
+          tone: "warning",
+          title: "Some attachments were not stashed",
+          description: missingReasons.join(" "),
+        });
+      } else {
+        setSnapshotStashNotice(originKey, null);
+      }
+    } finally {
+      stashInFlightKeys.delete(inflightKey);
+    }
+  };
+
+  const restoringEntries = new Set<string>();
+  const restoreStashedDraft = async (indexOrId: number | string) => {
+    const entryId = typeof indexOrId === "number" ? stashedDrafts()[indexOrId]?.id : indexOrId;
+    if (entryId === undefined || restoringEntries.has(entryId)) return;
+    restoringEntries.add(entryId);
+    try {
+      await restoreEntry(entryId);
+    } finally {
+      restoringEntries.delete(entryId);
+    }
+  };
+
+  const restoreEntry = async (entryId: string) => {
+    const originKey = currentComposerKey();
+    const originEnvId = props.registry.activeEnvironmentId();
+    const originThreadId = targetThreadId();
+    if (originKey === null || originEnvId === null || originThreadId === null) return;
+
+    const list = untracked(() => stashedDrafts());
+    const entry = list.find((candidate) => candidate.id === entryId);
+    if (entry === undefined) return;
+
+    if (entry.pendingImageCount && entry.pendingImageCount > 0) {
+      setSnapshotStashNotice(originKey, {
+        tone: "info",
+        title: "Restore this prompt once its images finish saving.",
+      });
+      return;
+    }
+
+    if (
+      hasUploadedStashAttachment(entry) &&
+      entry.environmentId !== undefined &&
+      entry.environmentId !== originEnvId
+    ) {
+      setSnapshotStashNotice(originKey, {
+        tone: "error",
+        title: "Stashed files belong to another environment",
+        description: "Switch to the environment that received these files before restoring.",
+      });
+      return;
+    }
+
+    const uploadedToVerify = entry.attachments.filter((att) => att.uploaded === true);
+    const expiredAttachmentIds = new Set<string>();
+    if (uploadedToVerify.length > 0) {
+      const connection = props.registry.getConnection(originEnvId);
+      const results = await Promise.all(
+        uploadedToVerify.map((att) =>
+          props.registry.verifyAttachment(originEnvId, att.id),
+        ),
+      );
+      results.forEach((result, idx) => {
+        if (result === "missing") {
+          expiredAttachmentIds.add(uploadedToVerify[idx]!.id);
+        }
+      });
+
+      // Abort if user switched thread/environment during verification; entry stays intact.
+      if (
+        currentComposerKey() !== originKey ||
+        props.registry.activeEnvironmentId() !== originEnvId ||
+        props.registry.getConnection(originEnvId) !== connection
+      ) {
+        return;
+      }
+    }
+
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    const currentEntries =
+      currentComposerKey() === originKey ? untracked(() => stashedDrafts()) : snapshot.stashedDrafts;
+    const latestEntry = currentEntries.find((candidate) => candidate.id === entry.id);
+    if (latestEntry === undefined) return;
+
+    const nextEntries = currentEntries.filter((candidate) => candidate.id !== latestEntry.id);
+    const { durable } = await persistComposerStash(props.registry, originKey, nextEntries, {
+      commitOnFailure: true,
+    });
+
+    const isCurrent = currentComposerKey() === originKey;
+    const existingDraft = isCurrent
+      ? untracked(() => draft())
+      : props.registry.getDraft(originEnvId, originThreadId);
+    const plan = planStashRestore({
+      entry: latestEntry,
+      currentDraft: existingDraft,
+      currentAttachments: snapshot.attachments,
+      currentStatuses: snapshot.attachmentStatuses,
+      pendingImages: snapshot.pendingImages,
+      expiredAttachmentIds,
+    });
+
+    if (plan.attachmentsToAdd.length > 0) {
+      const mergedAttachments = [...snapshot.attachments, ...plan.attachmentsToAdd];
+      const mergedStatuses = { ...snapshot.attachmentStatuses, ...plan.statusesToAdd };
+      setSnapshotAttachments(originKey, mergedAttachments);
+      setSnapshotStatuses(originKey, mergedStatuses);
+    }
+
+    const endPos = plan.mergedPrompt.length;
+    if (isCurrent) {
+      stashedDrafts.set(nextEntries);
+      if (nextEntries.length === 0) {
+        closeStashPanel(false);
+        highlightedStashId.set(null);
+      } else {
+        const currentHighlight = untracked(() => highlightedStashId());
+        if (
+          currentHighlight === null ||
+          !nextEntries.some((candidate) => candidate.id === currentHighlight)
+        ) {
+          highlightedStashId.set(nextEntries[0]?.id ?? null);
+        }
+      }
+      resetHistoryNavigation();
+      if (plan.promptChanged) {
+        activeRowSetDraft?.(plan.mergedPrompt);
+        changeDraft(plan.mergedPrompt);
+        composerSelection.set({ start: endPos, end: endPos });
+        dismissedCompletionKey.set(null);
+        persistComposerSelection(props.registry, originKey, { start: endPos, end: endPos });
+      }
+      focusComposerAtEnd(originKey, endPos);
+    } else {
+      if (nextEntries.length === 0) snapshot.stashPanelOpen = false;
+      snapshot.historyIndex = -1;
+      snapshot.historyDraft = "";
+      if (plan.promptChanged) {
+        void props.registry
+          .setDraft(originEnvId, originThreadId, plan.mergedPrompt)
+          .catch(() => undefined);
+        persistComposerSelection(props.registry, originKey, { start: endPos, end: endPos });
+      }
+    }
+
+    const notice = formatStashRestoreNotice(plan, { nonDurable: !durable });
+    setSnapshotStashNotice(originKey, notice);
+  };
+
+  const deleteStashedDraft = async (indexOrId: number | string) => {
+    const originKey = currentComposerKey();
+    if (originKey === null) return;
+    const list = untracked(() => stashedDrafts());
+    const target =
+      typeof indexOrId === "number"
+        ? list[indexOrId]
+        : list.find((candidate) => candidate.id === indexOrId);
+    if (target === undefined) return;
+    const removedIdx = list.findIndex((candidate) => candidate.id === target.id);
+    const nextEntries = list.filter((candidate) => candidate.id !== target.id);
+    const { durable } = await persistComposerStash(props.registry, originKey, nextEntries, {
+      commitOnFailure: true,
+    });
+    if (currentComposerKey() === originKey) {
+      stashedDrafts.set(nextEntries);
+      if (nextEntries.length === 0) {
+        closeStashPanel(true);
+        highlightedStashId.set(null);
+      } else {
+        const nextIdx = Math.min(removedIdx >= 0 ? removedIdx : 0, nextEntries.length - 1);
+        highlightedStashId.set(nextEntries[nextIdx]?.id ?? null);
+      }
+    } else if (nextEntries.length === 0) {
+      getComposerSnapshot(props.registry, originKey).stashPanelOpen = false;
+    }
+    if (!durable) {
+      setSnapshotStashNotice(originKey, {
+        tone: "warning",
+        title: "Stash entry may come back",
+        description:
+          "Storage rejected the delete, so this prompt could reappear after a reload.",
+      });
+    }
   };
 
   effect(() => {
@@ -976,20 +1393,62 @@ export function ChatComposer(props: ChatComposerProps) {
     cleanup(keymap.bind("mod+s", () => {
       if (imeComposing()) return;
       if (busyAction() !== null) return;
-      if (draft().trim()) stashDraft();
-      else if (stashedDrafts().length === 1) restoreStashedDraft(0);
-      else stashPanelOpen.update((open) => !open);
+      if (draft().trim() !== "" || !!props.pendingQuote?.text.trim() || attachments().length > 0 || pendingImages() > 0) {
+        void stashDraft();
+      } else if (
+        stashedDrafts().length === 1 &&
+        !stashedDrafts()[0]?.pendingImageCount
+      ) {
+        void restoreStashedDraft(0);
+      } else {
+        toggleStashPanel();
+      }
     }, { when: "always", repeat: false }));
   });
 
+  effect(() => {
+    if (!stashMenuOpen() || imeComposing()) return;
+    cleanup(keymap.bind({
+      up: () => {
+        if (stashedDrafts().length > 0) moveStashHighlight(-1);
+      },
+      down: () => {
+        if (stashedDrafts().length > 0) moveStashHighlight(1);
+      },
+      enter: () => {
+        const idx = activeStashIndex();
+        if (idx >= 0) void restoreStashedDraft(idx);
+      },
+      "mod+backspace": () => {
+        const idx = activeStashIndex();
+        if (idx >= 0) void deleteStashedDraft(idx);
+      },
+      escape: () => {
+        closeStashPanel(true);
+      },
+    }, { when: "always", overFocused: true, repeat: false }));
+  });
+
   const historyUpArmed = computed(() => {
-    if (!composerFocusWithin() || imeComposing() || mentionMenuOpen()) return false;
+    if (
+      !composerFocusWithin() ||
+      imeComposing() ||
+      mentionMenuOpen() ||
+      (stashPanelOpen() && stashedDrafts().length > 0)
+    ) {
+      return false;
+    }
     const index = historyIndex();
     if (index >= 0) return true;
     return draft().trim() === "" && sentHistory().length > 0;
   });
   const historyDownArmed = computed(
-    () => composerFocusWithin() && !imeComposing() && !mentionMenuOpen() && historyIndex() >= 0,
+    () =>
+      composerFocusWithin() &&
+      !imeComposing() &&
+      !mentionMenuOpen() &&
+      !(stashPanelOpen() && stashedDrafts().length > 0) &&
+      historyIndex() >= 0,
   );
 
   effect(() => {
@@ -1108,30 +1567,35 @@ export function ChatComposer(props: ChatComposerProps) {
     }, { when: "always", overFocused: true }));
   });
 
-  const setAttachmentStatus = (id: string, status: AttachmentUploadStatus) => {
-    attachmentStatuses.update((current) => ({ ...current, [id]: status }));
+  const setAttachmentStatusFor = (
+    contextKey: string,
+    id: string,
+    status: AttachmentUploadStatus,
+  ) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    const next = { ...snapshot.attachmentStatuses, [id]: status };
+    setSnapshotStatuses(contextKey, next);
   };
 
-  const replaceAttachmentStatus = (
+  const replaceAttachmentStatusFor = (
+    contextKey: string,
     oldId: string,
     newId: string,
     status: AttachmentUploadStatus,
   ) => {
-    attachmentStatuses.update((current) => {
-      const next = { ...current };
-      if (oldId !== newId) delete next[oldId];
-      next[newId] = status;
-      return next;
-    });
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    const next = { ...snapshot.attachmentStatuses };
+    if (oldId !== newId) delete next[oldId];
+    next[newId] = status;
+    setSnapshotStatuses(contextKey, next);
   };
 
-  const removeAttachmentStatus = (id: string) => {
-    attachmentStatuses.update((current) => {
-      if (!(id in current)) return current;
-      const next = { ...current };
-      delete next[id];
-      return next;
-    });
+  const removeAttachmentStatusFor = (contextKey: string, id: string) => {
+    const snapshot = getComposerSnapshot(props.registry, contextKey);
+    if (!(id in snapshot.attachmentStatuses)) return;
+    const next = { ...snapshot.attachmentStatuses };
+    delete next[id];
+    setSnapshotStatuses(contextKey, next);
   };
 
   const uploadErrorBanner = computed(() =>
@@ -1139,16 +1603,19 @@ export function ChatComposer(props: ChatComposerProps) {
   );
 
   const addFileAttachment = () => {
+    const originKey = currentComposerKey();
+    if (originKey === null) return;
     const path = attachFilePath().trim();
     if (path === "") {
-      attachError.set("Enter a workspace file path.");
+      setSnapshotAttachError(originKey, "Enter a workspace file path.");
       return;
     }
     const id = crypto.randomUUID();
     const name = sanitizeAttachmentName(basenameOf(path));
-    attachError.set(null);
-    attachments.update((list) => [
-      ...list,
+    setSnapshotAttachError(originKey, null);
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    setSnapshotAttachments(originKey, [
+      ...snapshot.attachments,
       {
         id,
         name,
@@ -1156,7 +1623,7 @@ export function ChatComposer(props: ChatComposerProps) {
         filePath: path,
       },
     ]);
-    setAttachmentStatus(id, { status: "ready", source: "workspace" });
+    setAttachmentStatusFor(originKey, id, { status: "ready", source: "workspace" });
     attachFilePath.set("");
   };
 
@@ -1171,10 +1638,24 @@ export function ChatComposer(props: ChatComposerProps) {
     return props.registry.attachmentUrl(envId, attachment.id);
   };
 
+  const stashAttachmentImageSrc = (
+    entry: ComposerStashEntry,
+    att: StashedAttachment,
+  ): string | null => {
+    if (att.kind !== "image") return null;
+    if (att.dataBase64 !== undefined && att.dataBase64.trim() !== "") {
+      return `data:${att.mimeType};base64,${att.dataBase64}`;
+    }
+    if (!att.uploaded) return null;
+    const envId = entry.environmentId ?? props.registry.activeEnvironmentId();
+    if (envId === null) return null;
+    return props.registry.attachmentUrl(envId, att.id);
+  };
+
   const persistImageAttachment = async (
+    envId: EnvironmentId | null,
     attachment: ChatAttachment,
   ): Promise<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> => {
-    const envId = props.registry.activeEnvironmentId();
     if (
       envId === null ||
       attachment.dataBase64 === undefined ||
@@ -1204,27 +1685,31 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const uploadDocumentAttachment = async (localId: string) => {
-    const source = pendingUploadSources.get(localId);
+  const uploadDocumentAttachment = async (
+    originKey: string,
+    envId: EnvironmentId | null,
+    localId: string,
+  ) => {
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    const source = snapshot.pendingUploadSources.get(localId);
     if (source === undefined) {
       const reason = `File data for this attachment is unavailable. Remove and attach it again.`;
-      setAttachmentStatus(localId, { status: "failed", reason });
-      lastUploadErrorMessage = reason;
-      attachError.set(reason);
+      setAttachmentStatusFor(originKey, localId, { status: "failed", reason });
+      snapshot.lastUploadErrorMessage = reason;
+      setSnapshotAttachError(originKey, reason);
       return;
     }
 
-    const generation = attachmentContextGeneration;
-    const envId = props.registry.activeEnvironmentId();
+    const generation = snapshot.attachmentGeneration;
     if (envId === null) {
       const reason = `Failed to upload '${source.name}': no environment is connected.`;
-      setAttachmentStatus(localId, { status: "failed", reason });
-      lastUploadErrorMessage = reason;
-      attachError.set(reason);
+      setAttachmentStatusFor(originKey, localId, { status: "failed", reason });
+      snapshot.lastUploadErrorMessage = reason;
+      setSnapshotAttachError(originKey, reason);
       return;
     }
 
-    setAttachmentStatus(localId, { status: "uploading" });
+    setAttachmentStatusFor(originKey, localId, { status: "uploading" });
     try {
       let dataBase64 = source.dataBase64;
       if (dataBase64 === undefined) {
@@ -1249,8 +1734,8 @@ export function ChatComposer(props: ChatComposerProps) {
       }
 
       if (
-        generation !== attachmentContextGeneration ||
-        !untracked(() => attachments().some((entry) => entry.id === localId))
+        generation !== snapshot.attachmentGeneration ||
+        !snapshot.attachments.some((entry) => entry.id === localId)
       ) {
         return;
       }
@@ -1264,8 +1749,8 @@ export function ChatComposer(props: ChatComposerProps) {
       );
 
       if (
-        generation !== attachmentContextGeneration ||
-        !untracked(() => attachments().some((entry) => entry.id === localId))
+        generation !== snapshot.attachmentGeneration ||
+        !snapshot.attachments.some((entry) => entry.id === localId)
       ) {
         return;
       }
@@ -1276,54 +1761,74 @@ export function ChatComposer(props: ChatComposerProps) {
         mimeType: stored.mimeType || source.mimeType,
         sizeBytes: stored.sizeBytes ?? source.sizeBytes,
       };
-      pendingUploadSources.delete(localId);
-      attachments.update((list) =>
-        list.map((entry) => (entry.id === localId ? normalizedStored : entry)),
+      snapshot.pendingUploadSources.delete(localId);
+      setSnapshotAttachments(
+        originKey,
+        snapshot.attachments.map((entry) => (entry.id === localId ? normalizedStored : entry)),
       );
-      replaceAttachmentStatus(localId, normalizedStored.id, {
+      replaceAttachmentStatusFor(originKey, localId, normalizedStored.id, {
         status: "ready",
         source: "uploaded",
       });
       if (
-        failedDocumentUploadBanner(
-          untracked(() => attachments()),
-          untracked(() => attachmentStatuses()),
-        ) === null
+        failedDocumentUploadBanner(snapshot.attachments, snapshot.attachmentStatuses) === null
       ) {
-        if (lastUploadErrorMessage !== null && attachError() === lastUploadErrorMessage) {
-          attachError.set(null);
+        if (
+          snapshot.lastUploadErrorMessage !== null &&
+          snapshot.attachError === snapshot.lastUploadErrorMessage
+        ) {
+          setSnapshotAttachError(originKey, null);
         }
-        lastUploadErrorMessage = null;
-        if (lastSendBlockError !== null && error() === lastSendBlockError) {
+        snapshot.lastUploadErrorMessage = null;
+        if (
+          snapshot.lastSendBlockError !== null &&
+          currentComposerKey() === originKey &&
+          untracked(() => error()) === snapshot.lastSendBlockError
+        ) {
           error.set(null);
         }
-        lastSendBlockError = null;
+        snapshot.lastSendBlockError = null;
+        if (
+          snapshot.stashNotice?.tone === "error" &&
+          snapshot.stashNotice.title ===
+            "Retry or remove failed uploads before stashing this prompt."
+        ) {
+          setSnapshotStashNotice(originKey, null);
+        }
       }
     } catch (uploadError) {
       if (
-        generation !== attachmentContextGeneration ||
-        !untracked(() => attachments().some((entry) => entry.id === localId))
+        generation !== snapshot.attachmentGeneration ||
+        !snapshot.attachments.some((entry) => entry.id === localId)
       ) {
         return;
       }
       const reason = describeUploadFailure(uploadError, source.name);
-      setAttachmentStatus(localId, { status: "failed", reason });
-      lastUploadErrorMessage = reason;
-      attachError.set(reason);
+      setAttachmentStatusFor(originKey, localId, { status: "failed", reason });
+      snapshot.lastUploadErrorMessage = reason;
+      setSnapshotAttachError(originKey, reason);
     }
   };
 
   const retryAttachmentUpload = (id: string) => {
-    void uploadDocumentAttachment(id);
+    const originKey = currentComposerKey();
+    const envId = props.registry.activeEnvironmentId();
+    if (originKey === null) return;
+    void uploadDocumentAttachment(originKey, envId, id);
   };
 
-  const stageDocumentAttachment = (input: {
-    file?: WebFileLike;
-    dataBase64?: string;
-    name: string;
-    mimeType: string;
-    sizeBytes?: number;
-  }) => {
+  const stageDocumentAttachment = (
+    originKey: string,
+    envId: EnvironmentId | null,
+    input: {
+      file?: WebFileLike;
+      dataBase64?: string;
+      name: string;
+      mimeType: string;
+      sizeBytes?: number;
+    },
+  ) => {
+    const snapshot = getComposerSnapshot(props.registry, originKey);
     const localId = crypto.randomUUID();
     const safeName = sanitizeAttachmentName(input.name);
     const placeholder: ChatAttachment = {
@@ -1332,29 +1837,32 @@ export function ChatComposer(props: ChatComposerProps) {
       mimeType: input.mimeType,
       ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
     };
-    pendingUploadSources.set(localId, {
+    snapshot.pendingUploadSources.set(localId, {
       ...(input.file !== undefined ? { file: input.file } : {}),
       ...(input.dataBase64 !== undefined ? { dataBase64: input.dataBase64 } : {}),
       name: safeName,
       mimeType: input.mimeType,
       ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
     });
-    attachments.update((list) => [...list, placeholder]);
-    setAttachmentStatus(localId, { status: "uploading" });
-    void uploadDocumentAttachment(localId);
+    setSnapshotAttachments(originKey, [...snapshot.attachments, placeholder]);
+    setAttachmentStatusFor(originKey, localId, { status: "uploading" });
+    void uploadDocumentAttachment(originKey, envId, localId);
   };
 
   const addImageAttachment = () => {
+    const originKey = currentComposerKey();
+    const envId = props.registry.activeEnvironmentId();
+    if (originKey === null) return;
     const parsed = parseImageAttachmentInput(attachImageData(), attachImageName());
     if ("error" in parsed) {
-      attachError.set(parsed.error);
+      setSnapshotAttachError(originKey, parsed.error);
       return;
     }
-    attachError.set(null);
+    setSnapshotAttachError(originKey, null);
     attachImageData.set("");
     attachImageName.set("");
     if (!parsed.isNativeRaster) {
-      stageDocumentAttachment({
+      stageDocumentAttachment(originKey, envId, {
         name: parsed.attachment.name,
         mimeType: parsed.attachment.mimeType,
         dataBase64: parsed.attachment.dataBase64,
@@ -1362,83 +1870,96 @@ export function ChatComposer(props: ChatComposerProps) {
       });
       return;
     }
-    const generation = attachmentContextGeneration;
-    void trackImages(async () => {
-      const { attachment, status } = await persistImageAttachment(parsed.attachment);
-      if (generation !== attachmentContextGeneration) return;
-      attachments.update((list) => [...list, attachment]);
-      setAttachmentStatus(attachment.id, status);
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    const generation = snapshot.attachmentGeneration;
+    void trackImages(originKey, async () => {
+      const { attachment, status } = await persistImageAttachment(envId, parsed.attachment);
+      if (generation !== snapshot.attachmentGeneration) return;
+      setSnapshotAttachments(originKey, [...snapshot.attachments, attachment]);
+      setAttachmentStatusFor(originKey, attachment.id, status);
     });
   };
 
-  const addImageFiles = (files: readonly WebFileLike[]) => trackImages(async () => {
-    if (files.length === 0) return;
-    const generation = attachmentContextGeneration;
-    const accepted: Array<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> = [];
-    const errors: string[] = [];
-    for (const file of files) {
-      const safeName = sanitizeAttachmentName(file.name, "image.png");
-      try {
-        const dataUrl = await readFileAsDataUrl(
-          webHost,
-          file,
-          "The image could not be read.",
-        );
-        const parsed = parseImageAttachmentInput(dataUrl, safeName);
-        if ("error" in parsed) {
-          errors.push(`'${safeName}' could not be read as an image.`);
-          continue;
-        }
-        const attachment = parsed.attachment;
-        if (!isSupportedRasterImageMimeType(attachment.mimeType)) {
-          const guessed = guessMimeTypeForName(safeName);
-          if (!isSupportedRasterImageMimeType(guessed)) {
+  const addImageFiles = (
+    originKey: string,
+    envId: EnvironmentId | null,
+    files: readonly WebFileLike[],
+  ) =>
+    trackImages(originKey, async () => {
+      if (files.length === 0) return;
+      const snapshot = getComposerSnapshot(props.registry, originKey);
+      const generation = snapshot.attachmentGeneration;
+      const accepted: Array<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> = [];
+      const errors: string[] = [];
+      for (const file of files) {
+        const safeName = sanitizeAttachmentName(file.name, "image.png");
+        try {
+          const dataUrl = await readFileAsDataUrl(
+            webHost,
+            file,
+            "The image could not be read.",
+          );
+          const parsed = parseImageAttachmentInput(dataUrl, safeName);
+          if ("error" in parsed) {
+            errors.push(`'${safeName}' could not be read as an image.`);
+            continue;
+          }
+          const attachment = parsed.attachment;
+          if (!isSupportedRasterImageMimeType(attachment.mimeType)) {
+            const guessed = guessMimeTypeForName(safeName);
+            if (!isSupportedRasterImageMimeType(guessed)) {
+              errors.push(
+                `'${safeName}' is not a supported image type. Attach GIF, JPEG, PNG, or WebP images.`,
+              );
+              continue;
+            }
+            attachment.mimeType = guessed;
+          }
+          if (
+            typeof file.size === "number" &&
+            Number.isFinite(file.size) &&
+            file.size >= 0
+          ) {
+            attachment.sizeBytes = file.size;
+          }
+          if ((attachment.sizeBytes ?? 0) > MAX_ATTACHMENT_BYTES) {
             errors.push(
-              `'${safeName}' is not a supported image type. Attach GIF, JPEG, PNG, or WebP images.`,
+              `'${safeName}' exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} upload limit.`,
             );
             continue;
           }
-          attachment.mimeType = guessed;
+          if (generation !== snapshot.attachmentGeneration) return;
+          accepted.push(await persistImageAttachment(envId, attachment));
+        } catch {
+          errors.push(`Could not read '${safeName}'.`);
         }
-        if (
-          typeof file.size === "number" &&
-          Number.isFinite(file.size) &&
-          file.size >= 0
-        ) {
-          attachment.sizeBytes = file.size;
-        }
-        if ((attachment.sizeBytes ?? 0) > MAX_ATTACHMENT_BYTES) {
-          errors.push(
-            `'${safeName}' exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} upload limit.`,
-          );
-          continue;
-        }
-        if (generation !== attachmentContextGeneration) return;
-        accepted.push(await persistImageAttachment(attachment));
-      } catch {
-        errors.push(`Could not read '${safeName}'.`);
       }
-    }
-    if (generation !== attachmentContextGeneration) return;
-    if (accepted.length > 0) {
-      attachments.update((list) => [...list, ...accepted.map((entry) => entry.attachment)]);
-      attachmentStatuses.update((current) => {
-        const next = { ...current };
-        for (const entry of accepted) next[entry.attachment.id] = entry.status;
-        return next;
-      });
-    }
-    const summary = formatAttachmentRejectionSummary(errors);
-    if (summary !== null) {
-      attachError.set(summary);
-    } else if (accepted.length > 0) {
-      attachError.set(null);
-    }
-  });
+      if (generation !== snapshot.attachmentGeneration) return;
+      if (accepted.length > 0) {
+        setSnapshotAttachments(originKey, [
+          ...snapshot.attachments,
+          ...accepted.map((entry) => entry.attachment),
+        ]);
+        const nextStatuses = { ...snapshot.attachmentStatuses };
+        for (const entry of accepted) nextStatuses[entry.attachment.id] = entry.status;
+        setSnapshotStatuses(originKey, nextStatuses);
+      }
+      const summary = formatAttachmentRejectionSummary(errors);
+      if (summary !== null) {
+        setSnapshotAttachError(originKey, summary);
+      } else if (accepted.length > 0) {
+        setSnapshotAttachError(originKey, null);
+      }
+    });
 
-  const addPickedFiles = async (files: readonly WebFileLike[]) => {
+  const addPickedFiles = async (
+    originKey: string,
+    envId: EnvironmentId | null,
+    files: readonly WebFileLike[],
+  ) => {
     if (files.length === 0) return;
-    let reservedCount = untracked(() => attachments().length);
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    let reservedCount = snapshot.attachments.length;
     const images: WebFileLike[] = [];
     const errors: string[] = [];
     let stagedDocuments = 0;
@@ -1462,7 +1983,7 @@ export function ChatComposer(props: ChatComposerProps) {
           ? file.size
           : undefined;
       stagedDocuments += 1;
-      stageDocumentAttachment({
+      stageDocumentAttachment(originKey, envId, {
         file,
         name: safeName,
         mimeType,
@@ -1472,15 +1993,15 @@ export function ChatComposer(props: ChatComposerProps) {
 
     const rejectionSummary = formatAttachmentRejectionSummary(errors);
     if (rejectionSummary !== null) {
-      attachError.set(rejectionSummary);
+      setSnapshotAttachError(originKey, rejectionSummary);
     } else if (stagedDocuments > 0 || images.length > 0) {
-      attachError.set(null);
+      setSnapshotAttachError(originKey, null);
     }
 
     if (images.length > 0) {
-      await addImageFiles(images);
+      await addImageFiles(originKey, envId, images);
       if (rejectionSummary !== null) {
-        attachError.set(rejectionSummary);
+        setSnapshotAttachError(originKey, rejectionSummary);
       }
     }
   };
@@ -1489,14 +2010,22 @@ export function ChatComposer(props: ChatComposerProps) {
     accept?: string;
     tab: "file" | "image";
     fallbackMessage: string;
-    onSelect: (files: WebFileLike[]) => void;
+    onSelect: (originKey: string, envId: EnvironmentId | null, files: WebFileLike[]) => void;
   }) => {
+    const originKey = currentComposerKey();
+    const envId = props.registry.activeEnvironmentId();
+    if (originKey === null) return;
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    const generation = snapshot.attachmentGeneration;
     const openFallback = () => {
-      attachPanelOpen.set(true);
-      attachTab.set(options.tab);
-      attachError.set(options.fallbackMessage);
+      if (currentComposerKey() === originKey) {
+        attachPanelOpen.set(true);
+        attachTab.set(options.tab);
+      }
+      snapshot.attachPanelOpen = true;
+      snapshot.attachTab = options.tab;
+      setSnapshotAttachError(originKey, options.fallbackMessage);
     };
-    const generation = attachmentContextGeneration;
     const doc = webHost.document;
     if (doc === undefined || typeof doc.createElement !== "function") {
       void Picker.pickFiles({
@@ -1506,10 +2035,14 @@ export function ChatComposer(props: ChatComposerProps) {
           filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "gif", "webp"] }],
         } : {}),
       }).then((picked) => {
-        if (generation !== attachmentContextGeneration || picked.length === 0) return;
-        options.onSelect(picked.map((item) => item.file ?? item));
+        if (generation !== snapshot.attachmentGeneration || picked.length === 0) return;
+        options.onSelect(
+          originKey,
+          envId,
+          picked.map((item) => item.file ?? item),
+        );
       }).catch(() => {
-        if (generation === attachmentContextGeneration) openFallback();
+        if (generation === snapshot.attachmentGeneration) openFallback();
       });
       return;
     }
@@ -1541,8 +2074,8 @@ export function ChatComposer(props: ChatComposerProps) {
       }
       input.remove?.();
       if (filePickerInput === input) filePickerInput = null;
-      if (generation !== attachmentContextGeneration || selected.length === 0) return;
-      options.onSelect(selected);
+      if (generation !== snapshot.attachmentGeneration || selected.length === 0) return;
+      options.onSelect(originKey, envId, selected);
     };
     const body = doc.body;
     if (body !== null && body !== undefined && typeof body.appendChild === "function") {
@@ -1561,8 +2094,8 @@ export function ChatComposer(props: ChatComposerProps) {
     openFilePicker({
       tab: "file",
       fallbackMessage: PICKER_UNAVAILABLE_FILES_MESSAGE,
-      onSelect: (selected) => {
-        void addPickedFiles(selected);
+      onSelect: (originKey, envId, selected) => {
+        void addPickedFiles(originKey, envId, selected);
       },
     });
   };
@@ -1572,10 +2105,11 @@ export function ChatComposer(props: ChatComposerProps) {
       accept: "image/png,image/jpeg,image/gif,image/webp",
       tab: "image",
       fallbackMessage: PICKER_UNAVAILABLE_IMAGES_MESSAGE,
-      onSelect: (selected) => {
+      onSelect: (originKey, envId, selected) => {
+        const snapshot = getComposerSnapshot(props.registry, originKey);
         const images: WebFileLike[] = [];
         const errors: string[] = [];
-        let reservedCount = untracked(() => attachments().length);
+        let reservedCount = snapshot.attachments.length;
         for (const file of selected) {
           const kind = classifyAttachmentFile(file);
           if (kind !== "image") {
@@ -1595,11 +2129,11 @@ export function ChatComposer(props: ChatComposerProps) {
         }
         const summary = formatAttachmentRejectionSummary(errors);
         if (images.length === 0) {
-          if (summary !== null) attachError.set(summary);
+          if (summary !== null) setSnapshotAttachError(originKey, summary);
           return;
         }
-        void addImageFiles(images).then(() => {
-          if (summary !== null) attachError.set(summary);
+        void addImageFiles(originKey, envId, images).then(() => {
+          if (summary !== null) setSnapshotAttachError(originKey, summary);
         });
       },
     });
@@ -1614,43 +2148,58 @@ export function ChatComposer(props: ChatComposerProps) {
       const event = raw as WebPasteEventLike;
       const files = extractClipboardImageFiles(event);
       if (files.length === 0) return;
+      const originKey = currentComposerKey();
+      const envId = props.registry.activeEnvironmentId();
+      if (originKey === null) return;
       event.preventDefault?.();
-      void addImageFiles(files);
+      void addImageFiles(originKey, envId, files);
     };
     webHost.addEventListener("paste", onPaste);
     cleanup(() => webHost.removeEventListener?.("paste", onPaste));
   }
   cleanup(() => {
-    attachmentContextGeneration += 1;
     filePickerInput?.remove?.();
     filePickerInput = null;
   });
 
   const removeAttachment = (id: string) => {
-    pendingUploadSources.delete(id);
-    removeAttachmentStatus(id);
-    attachments.update((list) => list.filter((entry) => entry.id !== id));
+    const originKey = currentComposerKey();
+    if (originKey === null) return;
+    const snapshot = getComposerSnapshot(props.registry, originKey);
+    snapshot.pendingUploadSources.delete(id);
+    removeAttachmentStatusFor(originKey, id);
+    setSnapshotAttachments(
+      originKey,
+      snapshot.attachments.filter((entry) => entry.id !== id),
+    );
     if (
-      failedDocumentUploadBanner(
-        untracked(() => attachments()),
-        untracked(() => attachmentStatuses()),
-      ) === null
+      failedDocumentUploadBanner(snapshot.attachments, snapshot.attachmentStatuses) === null
     ) {
-      if (lastUploadErrorMessage !== null && attachError() === lastUploadErrorMessage) {
-        attachError.set(null);
+      if (
+        snapshot.lastUploadErrorMessage !== null &&
+        snapshot.attachError === snapshot.lastUploadErrorMessage
+      ) {
+        setSnapshotAttachError(originKey, null);
       }
-      lastUploadErrorMessage = null;
+      snapshot.lastUploadErrorMessage = null;
+      if (
+        snapshot.stashNotice?.tone === "error" &&
+        snapshot.stashNotice.title ===
+          "Retry or remove failed uploads before stashing this prompt."
+      ) {
+        setSnapshotStashNotice(originKey, null);
+      }
     }
     if (
-      attachmentSendBlockReason(
-        untracked(() => attachments()),
-        untracked(() => attachmentStatuses()),
-      ) === null
+      attachmentSendBlockReason(snapshot.attachments, snapshot.attachmentStatuses) === null
     ) {
-      if (lastSendBlockError !== null && error() === lastSendBlockError) {
+      if (
+        snapshot.lastSendBlockError !== null &&
+        untracked(() => error()) === snapshot.lastSendBlockError
+      ) {
         error.set(null);
       }
-      lastSendBlockError = null;
+      snapshot.lastSendBlockError = null;
     }
   };
 
@@ -1659,6 +2208,7 @@ export function ChatComposer(props: ChatComposerProps) {
     threadId: ThreadId;
     contextKey: string;
     clearDraftText: boolean;
+    preserveQuote?: boolean;
   }) => {
     const environmentId = target?.environmentId ?? props.registry.activeEnvironmentId();
     const threadId = target?.threadId ?? targetThreadId();
@@ -1669,9 +2219,23 @@ export function ChatComposer(props: ChatComposerProps) {
         : null);
     const shouldClearDraftText = target?.clearDraftText ?? true;
     const isCurrent = contextKey !== null && currentComposerKey() === contextKey;
+    const snapshot =
+      contextKey !== null ? getComposerSnapshot(props.registry, contextKey) : null;
+
+    if (clearAttachments && snapshot !== null && contextKey !== null) {
+      snapshot.attachmentGeneration += 1;
+      snapshot.pendingImages = 0;
+      snapshot.pendingUploadSources.clear();
+      snapshot.attachments = [];
+      snapshot.attachmentStatuses = {};
+      snapshot.lastUploadErrorMessage = null;
+      snapshot.lastSendBlockError = null;
+      snapshot.attachPanelOpen = false;
+    }
 
     if (isCurrent) {
       if (shouldClearDraftText) {
+        activeRowSetDraft?.("");
         draft.set("");
         composerSelection.set({ start: 0, end: 0 });
         dismissedCompletionKey.set(null);
@@ -1681,20 +2245,16 @@ export function ChatComposer(props: ChatComposerProps) {
         }
       }
       if (clearAttachments) {
-        attachmentContextGeneration += 1;
         pendingImages.set(0);
-        pendingUploadSources.clear();
         attachments.set([]);
         attachmentStatuses.set({});
-        lastUploadErrorMessage = null;
-        lastSendBlockError = null;
         attachPanelOpen.set(false);
         if (contextKey !== null) {
           getComposerSnapshot(props.registry, contextKey).attachPanelOpen = false;
         }
       }
       composerInput?.commitComposition();
-      props.onClearQuote?.();
+      if (!target?.preserveQuote) props.onClearQuote?.();
     } else if (contextKey !== null && shouldClearDraftText) {
       const snapshot = getComposerSnapshot(props.registry, contextKey);
       snapshot.historyIndex = -1;
@@ -1788,9 +2348,16 @@ export function ChatComposer(props: ChatComposerProps) {
     if (kind === "steer" && text === "") return;
     if (kind !== "steer" && text === "" && currentAttachments.length === 0) return;
 
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
+    const originSnapshot = getComposerSnapshot(props.registry, originKey);
+
     if (kind === "steer" && currentAttachments.length > 0) {
-      lastSendBlockError = "Steering only sends text. Queue the message to include attachments.";
-      error.set(lastSendBlockError);
+      originSnapshot.lastSendBlockError =
+        "Steering only sends text. Queue the message to include attachments.";
+      error.set(originSnapshot.lastSendBlockError);
       return;
     }
     if (currentAttachments.length > 0) {
@@ -1799,17 +2366,12 @@ export function ChatComposer(props: ChatComposerProps) {
         attachmentStatuses(),
       );
       if (blockReason !== null) {
-        lastSendBlockError = blockReason;
+        originSnapshot.lastSendBlockError = blockReason;
         error.set(blockReason);
         return;
       }
     }
-    lastSendBlockError = null;
-
-    const environmentId = props.registry.activeEnvironmentId();
-    const thread = activeThread();
-    if (environmentId === null || thread === null) return;
-    const originKey = composerContextKey(environmentId, thread.id);
+    originSnapshot.lastSendBlockError = null;
     const originDraftRaw = draft();
     const pendingQuote = props.pendingQuote ?? null;
     const quotePrefix =
@@ -2594,7 +3156,76 @@ export function ChatComposer(props: ChatComposerProps) {
           </View>
         </If>
 
-        <If when={stashPanelOpen() && (stashedDrafts().length > 0 || draft().trim() !== "")}>
+        <If when={stashNotice()}>
+          {(notice) => (
+            <View
+              testID="composer-stash-notice"
+              class="flex-row items-start gap-2 rounded-lg border px-2.5 py-1.5"
+              classList={{
+                "border-red-500/35 bg-red-500/10": notice().tone === "error",
+                "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",
+                "border-border/70 bg-muted/40": notice().tone === "info",
+              }}
+            >
+              <UiIcon
+                name="alertCircle"
+                class={
+                  notice().tone === "error"
+                    ? "mt-0.5 size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
+                    : notice().tone === "warning"
+                      ? "mt-0.5 size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                      : "mt-0.5 size-3.5 shrink-0 tint-muted-foreground"
+                }
+              />
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text
+                  class="text-xs font-medium"
+                  classList={{
+                    "text-red-700 dark:text-red-300": notice().tone === "error",
+                    "text-amber-800 dark:text-amber-300": notice().tone === "warning",
+                    "text-foreground": notice().tone === "info",
+                  }}
+                >
+                  {notice().title}
+                </Text>
+                <If when={notice().description !== undefined}>
+                  <Text
+                    class="text-xs"
+                    classList={{
+                      "text-red-700/90 dark:text-red-300/90": notice().tone === "error",
+                      "text-amber-800/90 dark:text-amber-300/90": notice().tone === "warning",
+                      "text-muted-foreground": notice().tone === "info",
+                    }}
+                  >
+                    {notice().description ?? ""}
+                  </Text>
+                </If>
+              </View>
+              <UiIconButton
+                icon="x"
+                size="xs"
+                accessibilityLabel="Dismiss stash notice"
+                testID="composer-stash-notice-dismiss"
+                onPress={() => {
+                  const key = currentComposerKey();
+                  if (key !== null) {
+                    setSnapshotStashNotice(key, null);
+                    const snapshot = getComposerSnapshot(props.registry, key);
+                    snapshot.focused = true;
+                    queueMicrotask(() => {
+                      if (currentComposerKey() !== key) return;
+                      composerInput?.focus();
+                    });
+                  } else {
+                    stashNotice.set(null);
+                  }
+                }}
+              />
+            </View>
+          )}
+        </If>
+
+        <If when={stashPanelOpen()}>
           <View
             testID="composer-stashed-drafts"
             class="gap-1.5 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
@@ -2607,12 +3238,12 @@ export function ChatComposer(props: ChatComposerProps) {
                 </Text>
               </View>
               <View class="flex-row items-center gap-1">
-                <If when={draft().trim() !== ""}>
+                <If when={draft().trim() !== "" || !!props.pendingQuote?.text.trim() || attachments().length > 0 || pendingImages() > 0}>
                   <UiButton
                     size="xs"
                     variant="secondary"
                     label="Stash current"
-                    onPress={stashDraft}
+                    onPress={() => void stashDraft()}
                     testID="composer-stash-current"
                   />
                 </If>
@@ -2620,34 +3251,111 @@ export function ChatComposer(props: ChatComposerProps) {
                   icon="x"
                   size="xs"
                   accessibilityLabel="Close stash panel"
-                  onPress={() => stashPanelOpen.set(false)}
+                  onPress={() => closeStashPanel(true)}
                 />
               </View>
             </View>
+            <If when={stashedDrafts().length === 0}>
+              <Text class="px-1 py-1 text-xs text-muted-foreground">
+                Nothing stashed yet.
+              </Text>
+            </If>
             <If when={stashedDrafts().length > 0}>
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <Each of={stashedDrafts()} key={(text, index) => `${index}:${text}`}>
-                  {(text, index) => (
-                    <View class="max-w-56 flex-row items-center gap-1 rounded-full border border-border/70 bg-background/70 pl-2 pr-0.5">
+              <Scroll
+                ref={stashScroll}
+                style={{ maxHeight: STASH_VIEWPORT_HEIGHT }}
+                contentClass="gap-1"
+              >
+                <Each of={stashedDrafts()} key={(entry) => entry.id}>
+                  {(entry, index) => (
+                    <View
+                      class="flex-row items-center gap-1.5 rounded-lg border px-1.5 py-1"
+                      classList={{
+                        "border-ring/60 bg-accent": activeStashIndex() === index(),
+                        "border-border/70 bg-background/70 hover:bg-accent/50":
+                          activeStashIndex() !== index(),
+                      }}
+                    >
                       <Button
-                        onPress={() => restoreStashedDraft(index())}
-                        accessibilityLabel={`Restore stashed draft: ${text()}`}
+                        onPress={() => void restoreStashedDraft(entry().id)}
+                        accessibilityLabel={`Restore stashed draft: ${stashEntrySnippet(entry())}`}
+                        accessibilityState={{ selected: activeStashIndex() === index() }}
                         testID={`composer-stashed-draft-${index()}`}
-                        class="min-w-0 flex-1 rounded-sm py-0.5 hover:opacity-80"
+                        class="min-w-0 flex-1 flex-row items-center gap-1.5 rounded-sm py-0.5 hover:opacity-85"
                       >
-                        <Text class="truncate text-xs text-foreground">{text()}</Text>
+                        <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                          {stashEntrySnippet(entry())}
+                        </Text>
+                        <If when={(entry().pendingImageCount ?? 0) > 0}>
+                          <Text class="shrink-0 text-xs text-muted-foreground">
+                            {`saving ${entry().pendingImageCount} ${entry().pendingImageCount === 1 ? "image" : "images"}…`}
+                          </Text>
+                        </If>
+                        <If when={!(entry().pendingImageCount ?? 0) && stashEntryMissingImageCount(entry()) > 0}>
+                          <Text class="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-300">
+                            {`${stashEntryMissingImageCount(entry())} ${stashEntryMissingImageCount(entry()) === 1 ? "image" : "images"} dropped`}
+                          </Text>
+                        </If>
+                        <If
+                          when={
+                            hasUploadedStashAttachment(entry()) &&
+                            entry().environmentId !== undefined &&
+                            entry().environmentId !== props.registry.activeEnvironmentId()
+                          }
+                        >
+                          <Text class="shrink-0 text-xs font-medium text-red-700 dark:text-red-300">
+                            Other env
+                          </Text>
+                        </If>
+                        <If when={entry().attachments.some((att) => att.kind === "image")}>
+                          <View class="flex-row items-center gap-0.5 shrink-0">
+                            <Each
+                              of={entry().attachments.filter((att) => att.kind === "image").slice(0, 3)}
+                              key={(att) => att.id}
+                            >
+                              {(att) => (
+                                <>
+                                  <If when={stashAttachmentImageSrc(entry(), att()) !== null}>
+                                    <Image
+                                      src={stashAttachmentImageSrc(entry(), att()) ?? ""}
+                                      accessibilityLabel={att().name}
+                                      class="size-5 shrink-0 rounded-sm border border-border/70 object-cover"
+                                    />
+                                  </If>
+                                  <If when={stashAttachmentImageSrc(entry(), att()) === null}>
+                                    <UiIcon
+                                      name="file"
+                                      class="size-3 shrink-0 tint-muted-foreground"
+                                    />
+                                  </If>
+                                </>
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+                        <If when={stashEntryFileCount(entry()) > 0}>
+                          <View class="flex-row items-center gap-0.5 shrink-0 rounded bg-muted/60 px-1 py-0.5">
+                            <UiIcon
+                              name="file"
+                              class="size-3 shrink-0 tint-muted-foreground"
+                            />
+                            <Text class="text-xs font-mono text-muted-foreground">
+                              {`${stashEntryFileCount(entry())}`}
+                            </Text>
+                          </View>
+                        </If>
                       </Button>
                       <UiIconButton
                         icon="x"
                         size="xs"
                         accessibilityLabel="Delete stashed draft"
                         testID={`composer-delete-stashed-${index()}`}
-                        onPress={() => deleteStashedDraft(index())}
+                        onPress={() => void deleteStashedDraft(entry().id)}
                       />
                     </View>
                   )}
                 </Each>
-              </View>
+              </Scroll>
             </If>
           </View>
         </If>
@@ -2860,6 +3568,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 disposed = true;
                 rowIme.reset();
                 if (composerInput === rowInput) {
+                  props.onEditorFocus?.(null);
                   composerInput = undefined;
                 }
                 if (activeRowKey === rowKey) {
@@ -2879,10 +3588,12 @@ export function ChatComposer(props: ChatComposerProps) {
                   }}
                   onFocus={() => {
                     if (disposed) return;
+                    props.onEditorFocus?.(rowInput ?? null);
                     if (rowSnapshot !== null) rowSnapshot.focused = true;
                     if (currentComposerKey() === rowKey) composerFocusWithin.set(true);
                   }}
                   onBlur={() => {
+                    if (!disposed && composerInput === rowInput) props.onEditorFocus?.(null);
                     if (!disposed && rowSnapshot !== null && currentComposerKey() === rowKey) {
                       rowSnapshot.focused = false;
                     }
@@ -2922,6 +3633,10 @@ export function ChatComposer(props: ChatComposerProps) {
                     );
                     latestRowDraft = value;
                     if (currentComposerKey() === rowKey) {
+                      if (stashPanelOpen()) {
+                        stashPanelOpen.set(false);
+                        getComposerSnapshot(props.registry, rowKey).stashPanelOpen = false;
+                      }
                       dismissedCompletionKey.set(null);
                       if (historyIndex() !== -1) {
                         resetHistoryNavigation();
@@ -2996,16 +3711,41 @@ export function ChatComposer(props: ChatComposerProps) {
               testID="composer-attach"
             />
             <If when={stashedDrafts().length > 0 || stashPanelOpen()}>
-              <UiIconButton
-                icon="bookmark"
-                size="sm"
-                active={stashPanelOpen()}
+              <Button
+                selected={stashPanelOpen()}
                 accessibilityLabel={
                   stashPanelOpen() ? "Hide stashed drafts" : "Show stashed drafts"
                 }
-                onPress={() => stashPanelOpen.update((open) => !open)}
+                onPress={toggleStashPanel}
                 testID="composer-stash-draft"
-              />
+                class="h-7 flex-row items-center gap-1 rounded-md px-1.5 transition active:opacity-80"
+                classList={{
+                  "bg-accent text-foreground": stashPanelOpen(),
+                  "bg-transparent text-muted-foreground hover:bg-accent/80 hover:text-foreground":
+                    !stashPanelOpen(),
+                }}
+              >
+                <UiIcon
+                  name="bookmark"
+                  class={
+                    stashPanelOpen()
+                      ? "size-3.5 shrink-0 tint-foreground"
+                      : "size-3.5 shrink-0 tint-muted-foreground"
+                  }
+                />
+                <If when={stashedDrafts().length > 0}>
+                  <Text
+                    testID="composer-stash-count"
+                    class="text-xs font-mono tabular-nums"
+                    classList={{
+                      "text-foreground": stashPanelOpen(),
+                      "text-muted-foreground": !stashPanelOpen(),
+                    }}
+                  >
+                    {`${stashedDrafts().length}`}
+                  </Text>
+                </If>
+              </Button>
             </If>
             <If when={runtimeWarningLabel()}>
               {(label) => (

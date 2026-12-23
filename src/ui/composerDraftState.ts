@@ -1,15 +1,66 @@
 import { Storage } from "nsh";
 import { draftKey, draftPrefix } from "../runtime/storage";
 
-import type { EnvironmentId, ThreadId } from "../contracts";
+import type { ChatAttachment, EnvironmentId, ThreadId } from "../contracts";
+import {
+  type AttachmentUploadStatus,
+  MAX_COMPOSER_ATTACHMENTS,
+  type WebFileLike,
+  isSupportedRasterImageMimeType,
+  sanitizeAttachmentName,
+} from "./composerAttachments";
 
 export const MAX_SENT_HISTORY = 50;
+/** Matches upstream `MAX_STASH_ENTRIES` (`739704f1`). */
+export const MAX_STASH_ENTRIES = 100;
+/** Matches upstream `MAX_STASH_ENTRY_ATTACHMENT_CHARS` (`739704f1`). */
+export const MAX_STASH_ENTRY_ATTACHMENT_CHARS = 2_700_000;
+/** Matches upstream `SNIPPET_MAX_CHARS` (`739704f1`). */
+export const STASH_SNIPPET_MAX_CHARS = 90;
 
 export type ComposerStorageKind = "stash" | "history" | "selection";
 
 export interface SelectionRange {
   start: number;
   end: number;
+}
+
+export interface StashedAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes?: number;
+  kind: "image" | "document" | "workspace-file";
+  filePath?: string;
+  /** Inline raster payload kept only when upload fell back to inline mode. */
+  dataBase64?: string;
+  /** True when `id` refers to an attachment persisted on `entry.environmentId`. */
+  uploaded?: boolean;
+}
+
+export interface ComposerStashEntry {
+  id: string;
+  createdAt: string;
+  prompt: string;
+  environmentId?: EnvironmentId;
+  attachments: StashedAttachment[];
+  droppedImageNames: string[];
+  unreadableImageNames: string[];
+  pendingImageCount?: number;
+}
+
+export interface StashNotice {
+  tone: "info" | "warning" | "error";
+  title: string;
+  description?: string;
+}
+
+export interface PendingUploadSource {
+  file?: WebFileLike;
+  dataBase64?: string;
+  name: string;
+  mimeType: string;
+  sizeBytes?: number;
 }
 
 export interface KeyEventLike {
@@ -29,9 +80,10 @@ export interface CompositionEventLike {
 }
 
 export interface ComposerContextSnapshot {
-  stashedDrafts: string[];
+  stashedDrafts: ComposerStashEntry[];
   stashLoaded: boolean;
   stashDirty: boolean;
+  stashNotice: StashNotice | null;
   sentHistory: string[];
   historyLoaded: boolean;
   historyDirty: boolean;
@@ -41,6 +93,14 @@ export interface ComposerContextSnapshot {
   focused: boolean;
   historyIndex: number;
   historyDraft: string;
+  attachments: ChatAttachment[];
+  attachmentStatuses: Record<string, AttachmentUploadStatus>;
+  pendingUploadSources: Map<string, PendingUploadSource>;
+  pendingImages: number;
+  attachmentGeneration: number;
+  lastUploadErrorMessage: string | null;
+  lastSendBlockError: string | null;
+  attachError: string | null;
   attachPanelOpen: boolean;
   attachTab: "file" | "image";
   attachFilePath: string;
@@ -168,11 +228,511 @@ export function createImeCompositionTracker(): ImeCompositionTracker {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string" && item.trim() !== "") result.push(item);
+  }
+  return result;
+}
+
+function parseStashedAttachment(raw: unknown): StashedAttachment | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== "string" || raw.id === "") return null;
+  if (typeof raw.name !== "string" || raw.name === "") return null;
+  if (typeof raw.mimeType !== "string" || raw.mimeType === "") return null;
+  const kind = raw.kind;
+  if (kind !== "image" && kind !== "document" && kind !== "workspace-file") return null;
+
+  const sizeBytes =
+    typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
+      ? raw.sizeBytes
+      : undefined;
+  const filePath =
+    typeof raw.filePath === "string" && raw.filePath.trim() !== "" ? raw.filePath : undefined;
+  const dataBase64 =
+    typeof raw.dataBase64 === "string" && raw.dataBase64.trim() !== ""
+      ? raw.dataBase64
+      : undefined;
+  const uploaded = raw.uploaded === true ? true : undefined;
+
+  if (kind === "workspace-file" && filePath === undefined) return null;
+  if (kind === "document" && uploaded !== true) return null;
+  if (kind === "image" && uploaded !== true && dataBase64 === undefined) return null;
+
+  return {
+    id: raw.id,
+    name: sanitizeAttachmentName(raw.name),
+    mimeType: raw.mimeType,
+    kind,
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    ...(filePath !== undefined ? { filePath } : {}),
+    ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+    ...(uploaded ? { uploaded: true } : {}),
+  };
+}
+
+/**
+ * Mirrors upstream `clearOrphanedPendingImages` (`promptStashStore.ts`):
+ * clears orphaned encoding counts after reload so entries stay restorable.
+ */
+export function clearOrphanedPendingImages(entry: ComposerStashEntry): ComposerStashEntry {
+  const pending =
+    typeof entry.pendingImageCount === "number" &&
+    Number.isFinite(entry.pendingImageCount) &&
+    entry.pendingImageCount > 0
+      ? Math.trunc(entry.pendingImageCount)
+      : 0;
+  if (pending === 0) return entry;
+  return {
+    ...entry,
+    pendingImageCount: 0,
+    unreadableImageNames: [
+      ...entry.unreadableImageNames,
+      ...Array.from(
+        { length: pending },
+        (_, index) => `image ${index + 1} (not saved before reload)`,
+      ),
+    ],
+  };
+}
+
+export function parseComposerStashEntries(raw: string | null): ComposerStashEntry[] {
+  if (raw === null || raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const entries: ComposerStashEntry[] = [];
+    for (const candidate of parsed) {
+      if (!isRecord(candidate)) continue;
+      if (typeof candidate.id !== "string" || candidate.id === "") continue;
+      if (typeof candidate.createdAt !== "string" || candidate.createdAt === "") continue;
+      if (typeof candidate.prompt !== "string") continue;
+      const environmentId =
+        typeof candidate.environmentId === "string" && candidate.environmentId !== ""
+          ? candidate.environmentId
+          : undefined;
+      const attachments: StashedAttachment[] = [];
+      if (Array.isArray(candidate.attachments)) {
+        for (const att of candidate.attachments) {
+          const parsedAtt = parseStashedAttachment(att);
+          if (parsedAtt !== null) attachments.push(parsedAtt);
+        }
+      }
+      const droppedImageNames = parseStringArray(candidate.droppedImageNames);
+      const unreadableImageNames = parseStringArray(candidate.unreadableImageNames);
+      const pendingImageCount =
+        typeof candidate.pendingImageCount === "number" &&
+        Number.isFinite(candidate.pendingImageCount) &&
+        candidate.pendingImageCount > 0
+          ? Math.trunc(candidate.pendingImageCount)
+          : undefined;
+      if (
+        candidate.prompt.trim() === "" &&
+        attachments.length === 0 &&
+        droppedImageNames.length === 0 &&
+        unreadableImageNames.length === 0 &&
+        pendingImageCount === undefined
+      ) {
+        continue;
+      }
+      const entry = clearOrphanedPendingImages({
+        id: candidate.id,
+        createdAt: candidate.createdAt,
+        prompt: candidate.prompt,
+        ...(environmentId !== undefined ? { environmentId } : {}),
+        attachments,
+        droppedImageNames,
+        unreadableImageNames,
+        ...(pendingImageCount !== undefined ? { pendingImageCount } : {}),
+      });
+      entries.push(entry);
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+export function stashEntryMissingImageCount(entry: ComposerStashEntry): number {
+  return entry.droppedImageNames.length + entry.unreadableImageNames.length;
+}
+
+export function hasUploadedStashAttachment(entry: ComposerStashEntry): boolean {
+  return entry.attachments.some((att) => att.uploaded === true);
+}
+
+export function stashEntryFileCount(entry: ComposerStashEntry): number {
+  return entry.attachments.filter((att) => att.kind !== "image").length;
+}
+
+export function stashEntryImageCount(entry: ComposerStashEntry): number {
+  return entry.attachments.filter((att) => att.kind === "image").length;
+}
+
+export function stashEntrySnippet(entry: ComposerStashEntry): string {
+  const collapsed = entry.prompt.replace(/\s+/g, " ").trim();
+  if (collapsed.length > 0) {
+    if (collapsed.length <= STASH_SNIPPET_MAX_CHARS) return collapsed;
+    return `${collapsed.slice(0, STASH_SNIPPET_MAX_CHARS).trimEnd()}…`;
+  }
+  const imageCount =
+    stashEntryImageCount(entry) +
+    stashEntryMissingImageCount(entry) +
+    (entry.pendingImageCount ?? 0);
+  const fileCount = stashEntryFileCount(entry);
+  const total = imageCount + fileCount;
+  if (total === 0) return "(empty)";
+  if (imageCount > 0 && fileCount > 0) {
+    return total === 1 ? "(1 attachment)" : `(${total} attachments)`;
+  }
+  if (fileCount > 0) {
+    return fileCount === 1 ? "(1 file)" : `(${fileCount} files)`;
+  }
+  return imageCount === 1 ? "(1 image)" : `(${imageCount} images)`;
+}
+
+export function partitionStashAttachments(
+  attachments: readonly StashedAttachment[],
+  maxChars: number = MAX_STASH_ENTRY_ATTACHMENT_CHARS,
+): {
+  kept: StashedAttachment[];
+  droppedImageNames: string[];
+} {
+  const kept: StashedAttachment[] = [];
+  const droppedImageNames: string[] = [];
+  let usedChars = 0;
+  for (const attachment of attachments) {
+    const payloadLen = attachment.dataBase64?.length ?? 0;
+    if (payloadLen > 0 && usedChars + payloadLen > maxChars) {
+      droppedImageNames.push(attachment.name);
+      continue;
+    }
+    usedChars += payloadLen;
+    kept.push(attachment);
+  }
+  return { kept, droppedImageNames };
+}
+
+export function canStashComposerAttachments(
+  attachments: readonly ChatAttachment[],
+  statuses: Readonly<Record<string, AttachmentUploadStatus>>,
+  pendingImages: number,
+): { ok: true } | { ok: false; notice: StashNotice } {
+  if (pendingImages > 0) {
+    return {
+      ok: false,
+      notice: {
+        tone: "info",
+        title: "Wait for images to finish preparing before stashing.",
+      },
+    };
+  }
+  for (const attachment of attachments) {
+    const status = statuses[attachment.id];
+    if (status?.status === "uploading") {
+      return {
+        ok: false,
+        notice: {
+          tone: "info",
+          title: "Wait for attachments to finish uploading before stashing this prompt.",
+        },
+      };
+    }
+  }
+  for (const attachment of attachments) {
+    const status = statuses[attachment.id];
+    if (status?.status === "failed") {
+      return {
+        ok: false,
+        notice: {
+          tone: "error",
+          title: "Retry or remove failed uploads before stashing this prompt.",
+        },
+      };
+    }
+  }
+  for (const attachment of attachments) {
+    if (attachment.filePath !== undefined && attachment.filePath.trim() !== "") continue;
+    if (isSupportedRasterImageMimeType(attachment.mimeType)) continue;
+    const status = statuses[attachment.id];
+    if (
+      status?.status !== "ready" ||
+      status.source !== "uploaded" ||
+      (attachment.dataBase64 !== undefined && attachment.dataBase64.trim() !== "")
+    ) {
+      return {
+        ok: false,
+        notice: {
+          tone: "error",
+          title: "Wait for document uploads to finish before stashing this prompt.",
+        },
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export function toStashedAttachment(
+  attachment: ChatAttachment,
+  status: AttachmentUploadStatus | undefined,
+): StashedAttachment | null {
+  const name = sanitizeAttachmentName(attachment.name);
+  const sizeBytes =
+    typeof attachment.sizeBytes === "number" &&
+    Number.isFinite(attachment.sizeBytes) &&
+    attachment.sizeBytes >= 0
+      ? attachment.sizeBytes
+      : undefined;
+  const base = {
+    id: attachment.id,
+    name,
+    mimeType: attachment.mimeType,
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+  };
+
+  if (attachment.filePath !== undefined && attachment.filePath.trim() !== "") {
+    return { ...base, kind: "workspace-file", filePath: attachment.filePath };
+  }
+
+  if (isSupportedRasterImageMimeType(attachment.mimeType)) {
+    if (attachment.dataBase64 !== undefined && attachment.dataBase64.trim() !== "") {
+      return { ...base, kind: "image", dataBase64: attachment.dataBase64 };
+    }
+    if (status?.status === "ready" && status.source === "uploaded") {
+      return { ...base, kind: "image", uploaded: true };
+    }
+    return null;
+  }
+
+  if (status?.status === "ready" && status.source === "uploaded") {
+    return { ...base, kind: "document", uploaded: true };
+  }
+
+  return null;
+}
+
+function attachmentDedupKey(att: {
+  kind: "image" | "document" | "workspace-file";
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes?: number;
+  filePath?: string;
+  dataBase64?: string;
+  uploaded?: boolean;
+}): string {
+  if (att.kind === "workspace-file" && att.filePath !== undefined) {
+    return `path:${att.filePath}`;
+  }
+  if (att.uploaded) {
+    return `srv:${att.id}`;
+  }
+  if (att.dataBase64 !== undefined) {
+    return `inline:${att.mimeType}:${att.name}:${att.sizeBytes ?? 0}:${att.dataBase64.length}:${att.dataBase64.slice(0, 64)}`;
+  }
+  return `id:${att.id}`;
+}
+
+function chatAttachmentDedupKey(
+  att: ChatAttachment,
+  status: AttachmentUploadStatus | undefined,
+): string {
+  if (att.filePath !== undefined && att.filePath.trim() !== "") {
+    return `path:${att.filePath}`;
+  }
+  if (att.dataBase64 !== undefined && att.dataBase64.trim() !== "") {
+    return `inline:${att.mimeType}:${sanitizeAttachmentName(att.name)}:${att.sizeBytes ?? 0}:${att.dataBase64.length}:${att.dataBase64.slice(0, 64)}`;
+  }
+  if (status?.status === "ready" && status.source === "uploaded") {
+    return `srv:${att.id}`;
+  }
+  return `id:${att.id}`;
+}
+
+export interface StashRestorePlan {
+  mergedPrompt: string;
+  promptChanged: boolean;
+  attachmentsToAdd: ChatAttachment[];
+  statusesToAdd: Record<string, AttachmentUploadStatus>;
+  expiredNames: string[];
+  overflowNames: string[];
+  duplicateNames: string[];
+  droppedNames: string[];
+  unreadableNames: string[];
+}
+
+/**
+ * Computes the merged prompt and deduplicated attachment list when restoring a stash
+ * entry into an existing composer draft without overwriting text or losing existing
+ * ready, uploading, or failed attachments.
+ */
+export function planStashRestore(input: {
+  entry: ComposerStashEntry;
+  currentDraft: string;
+  currentAttachments: readonly ChatAttachment[];
+  currentStatuses: Readonly<Record<string, AttachmentUploadStatus>>;
+  pendingImages: number;
+  expiredAttachmentIds?: ReadonlySet<string>;
+  maxAttachments?: number;
+}): StashRestorePlan {
+  const {
+    entry,
+    currentDraft,
+    currentAttachments,
+    currentStatuses,
+    pendingImages,
+    expiredAttachmentIds,
+    maxAttachments = MAX_COMPOSER_ATTACHMENTS,
+  } = input;
+
+  const trimmedCurrent = currentDraft.trimEnd();
+  const mergedPrompt =
+    entry.prompt.length === 0
+      ? currentDraft
+      : trimmedCurrent.length > 0
+        ? `${trimmedCurrent}\n\n${entry.prompt}`
+        : entry.prompt;
+  const promptChanged = mergedPrompt !== currentDraft;
+
+  const existingIds = new Set(currentAttachments.map((att) => att.id));
+  const existingKeys = new Set(
+    currentAttachments.map((att) => chatAttachmentDedupKey(att, currentStatuses[att.id])),
+  );
+  const expiredIds = expiredAttachmentIds ?? new Set<string>();
+
+  const candidates: Array<{ attachment: ChatAttachment; status: AttachmentUploadStatus }> = [];
+  const expiredNames: string[] = [];
+  const duplicateNames: string[] = [];
+
+  for (const stashed of entry.attachments) {
+    if (stashed.uploaded && expiredIds.has(stashed.id)) {
+      expiredNames.push(stashed.name);
+      continue;
+    }
+    const key = attachmentDedupKey(stashed);
+    if (existingIds.has(stashed.id) || existingKeys.has(key)) {
+      duplicateNames.push(stashed.name);
+      continue;
+    }
+    existingIds.add(stashed.id);
+    existingKeys.add(key);
+
+    if (stashed.kind === "workspace-file" && stashed.filePath !== undefined) {
+      candidates.push({
+        attachment: {
+          id: stashed.id,
+          name: stashed.name,
+          mimeType: stashed.mimeType,
+          filePath: stashed.filePath,
+          ...(stashed.sizeBytes !== undefined ? { sizeBytes: stashed.sizeBytes } : {}),
+        },
+        status: { status: "ready", source: "workspace" },
+      });
+    } else if (stashed.kind === "image" && stashed.dataBase64 !== undefined) {
+      candidates.push({
+        attachment: {
+          id: stashed.id,
+          name: stashed.name,
+          mimeType: stashed.mimeType,
+          dataBase64: stashed.dataBase64,
+          ...(stashed.sizeBytes !== undefined ? { sizeBytes: stashed.sizeBytes } : {}),
+        },
+        status: { status: "ready", source: "inline-image" },
+      });
+    } else if (stashed.uploaded) {
+      candidates.push({
+        attachment: {
+          id: stashed.id,
+          name: stashed.name,
+          mimeType: stashed.mimeType,
+          ...(stashed.sizeBytes !== undefined ? { sizeBytes: stashed.sizeBytes } : {}),
+        },
+        status: { status: "ready", source: "uploaded" },
+      });
+    }
+  }
+
+  const remaining = Math.max(0, maxAttachments - (currentAttachments.length + pendingImages));
+  const accepted = candidates.slice(0, remaining);
+  const overflow = candidates.slice(remaining);
+
+  const attachmentsToAdd: ChatAttachment[] = [];
+  const statusesToAdd: Record<string, AttachmentUploadStatus> = {};
+  for (const item of accepted) {
+    attachmentsToAdd.push(item.attachment);
+    statusesToAdd[item.attachment.id] = item.status;
+  }
+
+  return {
+    mergedPrompt,
+    promptChanged,
+    attachmentsToAdd,
+    statusesToAdd,
+    expiredNames,
+    overflowNames: overflow.map((item) => item.attachment.name),
+    duplicateNames,
+    droppedNames: entry.droppedImageNames.slice(),
+    unreadableNames: entry.unreadableImageNames.slice(),
+  };
+}
+
+export function formatStashRestoreNotice(
+  plan: Pick<
+    StashRestorePlan,
+    "droppedNames" | "unreadableNames" | "overflowNames" | "expiredNames"
+  >,
+  options: { maxAttachments?: number; nonDurable?: boolean } = {},
+): StashNotice | null {
+  const maxAttachments = options.maxAttachments ?? MAX_COMPOSER_ATTACHMENTS;
+  const reasons: string[] = [];
+  if (plan.droppedNames.length > 0) {
+    reasons.push(
+      `${plan.droppedNames.join(", ")} exceeded the stash size limit when this prompt was saved.`,
+    );
+  }
+  if (plan.unreadableNames.length > 0) {
+    reasons.push(
+      `${plan.unreadableNames.join(", ")} could not be saved or read when this prompt was stashed.`,
+    );
+  }
+  if (plan.overflowNames.length > 0) {
+    reasons.push(
+      `${plan.overflowNames.join(", ")} could not be restored: the composer is at its ${maxAttachments}-attachment limit.`,
+    );
+  }
+  if (plan.expiredNames.length > 0) {
+    reasons.push(
+      `${plan.expiredNames.join(", ")} expired or was removed on the server. Attach it again.`,
+    );
+  }
+  if (options.nonDurable) {
+    reasons.push(
+      "Storage rejected updating the stash, so this entry could reappear after a reload.",
+    );
+  }
+  if (reasons.length === 0) return null;
+  return {
+    tone: "warning",
+    title:
+      reasons.length === 1 && options.nonDurable
+        ? "Restored prompt may reappear in the stash"
+        : "Some attachments were not restored",
+    description: reasons.join(" "),
+  };
+}
+
 function createEmptySnapshot(): ComposerContextSnapshot {
   return {
     stashedDrafts: [],
     stashLoaded: false,
     stashDirty: false,
+    stashNotice: null,
     sentHistory: [],
     historyLoaded: false,
     historyDirty: false,
@@ -182,6 +742,14 @@ function createEmptySnapshot(): ComposerContextSnapshot {
     focused: false,
     historyIndex: -1,
     historyDraft: "",
+    attachments: [],
+    attachmentStatuses: {},
+    pendingUploadSources: new Map<string, PendingUploadSource>(),
+    pendingImages: 0,
+    attachmentGeneration: 0,
+    lastUploadErrorMessage: null,
+    lastSendBlockError: null,
+    attachError: null,
     attachPanelOpen: false,
     attachTab: "file",
     attachFilePath: "",
@@ -256,25 +824,54 @@ function writeStorageItem(key: string, value: string | null): void {
 
 export function persistComposerList(
   registry: object,
-  kind: "stash" | "history",
+  kind: "history",
   contextKey: string,
   values: readonly string[],
 ): void {
   const snapshot = getComposerSnapshot(registry, contextKey);
   const copy = values.slice();
-  if (kind === "stash") {
-    snapshot.stashedDrafts = copy;
-    snapshot.stashLoaded = true;
-    snapshot.stashDirty = true;
-  } else {
-    snapshot.sentHistory = copy;
-    snapshot.historyLoaded = true;
-    snapshot.historyDirty = true;
-  }
+  snapshot.sentHistory = copy;
+  snapshot.historyLoaded = true;
+  snapshot.historyDirty = true;
   writeStorageItem(
     composerStorageKey(kind, contextKey),
     copy.length === 0 ? null : JSON.stringify(copy),
   );
+}
+
+/**
+ * Persists structured stash entries via NSH `Storage`.
+ * Returns `{ written: false, durable: false }` when storage rejects the write.
+ * Callers creating a stash leave `commitOnFailure: false` so the composer stays intact;
+ * callers removing/restoring may pass `commitOnFailure: true` and warn the user.
+ */
+export async function persistComposerStash(
+  registry: object,
+  contextKey: string,
+  entries: readonly ComposerStashEntry[],
+  options: { commitOnFailure?: boolean } = {},
+): Promise<{ written: boolean; durable: boolean }> {
+  const copy = entries.slice();
+  const snapshot = getComposerSnapshot(registry, contextKey);
+  const storageKey = composerStorageKey("stash", contextKey);
+  try {
+    if (copy.length === 0) {
+      await Storage.removeItem(storageKey);
+    } else {
+      await Storage.setItem(storageKey, JSON.stringify(copy));
+    }
+    snapshot.stashedDrafts = copy;
+    snapshot.stashLoaded = true;
+    snapshot.stashDirty = true;
+    return { written: true, durable: true };
+  } catch {
+    if (options.commitOnFailure) {
+      snapshot.stashedDrafts = copy;
+      snapshot.stashLoaded = true;
+      snapshot.stashDirty = true;
+    }
+    return { written: false, durable: false };
+  }
 }
 
 export function persistComposerSelection(
@@ -318,7 +915,7 @@ export async function hydrateComposerSnapshot(
     tasks.push(
       readStorageItem(composerStorageKey("stash", contextKey)).then((raw) => {
         if (snapshot.stashDirty) return;
-        snapshot.stashedDrafts = parseComposerList(raw);
+        snapshot.stashedDrafts = parseComposerStashEntries(raw);
         snapshot.stashLoaded = true;
         updatedStash = true;
       }),

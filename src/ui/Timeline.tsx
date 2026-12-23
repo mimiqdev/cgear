@@ -1,5 +1,5 @@
 import type { Accessor, ScrollEvent, ViewRef } from "nsh";
-import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
 import { Button, Collapsible, Dialog, Input, TextView } from "nsh/base";
 
 import type {
@@ -23,6 +23,12 @@ import {
   requestStatusMeta,
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import {
+  deriveTimelineMinimapItems,
+  estimateTimelineVisibleRange,
+  resolveTimelineMinimapCurrentIndex,
+} from "./timelineMinimap";
+import { TimelineMinimap } from "./TimelineMinimap";
 
 export type QuotedSnippet = { text: string; author: string };
 
@@ -32,6 +38,7 @@ export interface TimelineProps {
   embedded?: boolean;
   onOpenFile?: (path: string) => void;
   onOpenSubagent?: (childThreadId: ThreadId) => void;
+  focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
   requestedItemId?: TurnItemId | null;
   onClearRequestedItem?: () => void;
@@ -357,7 +364,7 @@ interface TimelineBrowserSelection {
 interface TimelineBrowserDocument {
   addEventListener?: (type: string, fn: (event: unknown) => void) => void;
   removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
-  activeElement?: { tagName?: string } | null;
+  activeElement?: { tagName?: string; focus?: () => void; isConnected?: boolean } | null;
 }
 
 interface TimelineBrowserGlobal {
@@ -410,15 +417,29 @@ export function Timeline(props: TimelineProps) {
   const selectionQuote = signal<string | null>(null);
   const expandedWorkGroups = signal<Record<string, boolean>>({});
   const highlightedItemId = signal<TurnItemId | null>(null);
+  const minimapVisibleStart = signal<number | null>(null);
+  const minimapVisibleEnd = signal<number | null>(null);
+  const minimapCurrentIndex = signal<number | null>(null);
+  const minimapAtEnd = signal(true);
+  const minimapContainerHeight = signal(0);
+  const minimapSideGutter = signal(48);
   const itemRefs = new Map<string, ViewRef>();
   let bottomAnchor: ViewRef | undefined;
-  let lastThreadId: string | null = null;
+  let lastContext: string | null = null;
   let ignoreSubmitFromShiftEnter = false;
   let ignoreSubmitTimer: ReturnType<typeof setTimeout> | null = null;
+  let escapePreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  let minimapConsumedEscape = false;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   let requestedScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  let anchorScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let lastRequestedKey: string | null = null;
   let lastJumpCursorId: string | null = null;
+  let lastScrolledSearchKey: string | null = null;
+  let pendingPaginationAnchor: { threadId: ThreadId; itemId: TurnItemId; prevCount: number } | null =
+    null;
+  let savedFocusBeforeSearch: { focus?: () => void; isConnected?: boolean } | null = null;
 
   const clearHighlightTimer = () => {
     if (highlightTimer !== null) {
@@ -431,6 +452,20 @@ export function Timeline(props: TimelineProps) {
     if (requestedScrollTimer !== null) {
       clearTimeout(requestedScrollTimer);
       requestedScrollTimer = null;
+    }
+  };
+
+  const clearSearchScrollTimer = () => {
+    if (searchScrollTimer !== null) {
+      clearTimeout(searchScrollTimer);
+      searchScrollTimer = null;
+    }
+  };
+
+  const clearAnchorScrollTimer = () => {
+    if (anchorScrollTimer !== null) {
+      clearTimeout(anchorScrollTimer);
+      anchorScrollTimer = null;
     }
   };
 
@@ -450,6 +485,9 @@ export function Timeline(props: TimelineProps) {
 
   const targetThreadId = computed<ThreadId | null>(() =>
     props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),
+  );
+  const timelineContext = computed(() =>
+    JSON.stringify([props.registry.activeEnvironmentId(), targetThreadId()]),
   );
   const detail = computed(() => {
     const id = targetThreadId();
@@ -553,6 +591,8 @@ export function Timeline(props: TimelineProps) {
     return ids[activeSearchMatchIndex()] ?? null;
   });
 
+  const minimapItems = computed(() => deriveTimelineMinimapItems(items()));
+
   const segments = computed<TimelineSegment[]>(() => {
     const list = items();
     const matches = searchMatchSet();
@@ -643,26 +683,91 @@ export function Timeline(props: TimelineProps) {
     }));
   };
 
+  const scrollItemIntoView = (
+    itemId: TurnItemId,
+    options: { vertical: "start" | "center" | "end"; animated: boolean; highlight?: boolean },
+  ) => {
+    const owningGroup = segments().find(
+      (seg): seg is Extract<TimelineSegment, { kind: "work_group" }> =>
+        seg.kind === "work_group" && seg.items.some((it) => it.id === itemId),
+    );
+    if (owningGroup !== undefined && expandedWorkGroups()[owningGroup.key] !== true) {
+      expandedWorkGroups.update((prev) => ({ ...prev, [owningGroup.key]: true }));
+    }
+    if (options.highlight === true) {
+      clearHighlightTimer();
+      highlightedItemId.set(itemId);
+      highlightTimer = setTimeout(() => {
+        highlightTimer = null;
+        if (highlightedItemId() === itemId) {
+          highlightedItemId.set(null);
+        }
+      }, 2200);
+    }
+    clearSearchScrollTimer();
+    searchScrollTimer = setTimeout(() => {
+      searchScrollTimer = null;
+      const targetRef =
+        itemRefs.get(itemId) ??
+        (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
+      targetRef?.reveal({ vertical: options.vertical, animated: options.animated });
+    }, 0);
+  };
+
+  const restoreFocusBeforeSearch = () => {
+    const saved = savedFocusBeforeSearch;
+    savedFocusBeforeSearch = null;
+    if (saved === null || typeof saved.focus !== "function") return;
+    if (saved.isConnected === false) return;
+    try {
+      saved.focus();
+    } catch {
+      // Hosts without element focus restoration need no fallback.
+    }
+  };
+
   const openSearch = () => {
+    if (!searchOpen()) {
+      const active = props.focusedEditor?.() ?? browserGlobal.document?.activeElement;
+      savedFocusBeforeSearch = active !== undefined && active !== null ? active : null;
+    }
     searchOpen.set(true);
   };
 
   const closeSearch = () => {
+    if (!searchOpen()) return;
     searchOpen.set(false);
     searchQuery.set("");
     activeMatchIndex.set(0);
+    lastScrolledSearchKey = null;
+    clearSearchScrollTimer();
+    restoreFocusBeforeSearch();
   };
 
   const goToNextMatch = () => {
     const count = searchMatchCount();
     if (count === 0) return;
-    activeMatchIndex.set((activeSearchMatchIndex() + 1) % count);
+    const nextIdx = (activeSearchMatchIndex() + 1) % count;
+    activeMatchIndex.set(nextIdx);
+    const matchId = searchMatchIds()[nextIdx];
+    if (matchId !== undefined) {
+      stickToBottom.set(false);
+      lastScrolledSearchKey = `${searchQuery().trim()}:${nextIdx}:${matchId}`;
+      scrollItemIntoView(matchId, { vertical: "center", animated: true });
+    }
   };
 
   const goToPreviousMatch = () => {
     const count = searchMatchCount();
     if (count === 0) return;
-    activeMatchIndex.set((activeSearchMatchIndex() - 1 + count) % count);
+    const prevIdx = (activeSearchMatchIndex() - 1 + count) % count;
+    activeMatchIndex.set(prevIdx);
+    const matchId = searchMatchIds()[prevIdx];
+    if (matchId !== undefined) {
+      stickToBottom.set(false);
+      lastScrolledSearchKey = `${searchQuery().trim()}:${prevIdx}:${matchId}`;
+      scrollItemIntoView(matchId, { vertical: "center", animated: true });
+    }
   };
 
   const browserGlobal = globalThis as unknown as TimelineBrowserGlobal;
@@ -714,26 +819,35 @@ export function Timeline(props: TimelineProps) {
     clearBrowserSelection();
   };
 
+  if (props.embedded !== true) {
+    cleanup(keymap.bind("mod+f", openSearch, { when: "always" }));
+    effect(() => {
+      if (searchOpen()) return keymap.bind("escape", closeSearch, { when: "always" });
+    });
+  }
+
   const onGlobalKeyDown = (raw: unknown) => {
     const event = raw as {
       key?: string;
       metaKey?: boolean;
       ctrlKey?: boolean;
       isComposing?: boolean;
+      defaultPrevented?: boolean;
       preventDefault?: () => void;
       stopPropagation?: () => void;
       stopImmediatePropagation?: () => void;
     };
-    if (event.isComposing === true) return;
+    if (event.isComposing === true || event.defaultPrevented === true) return;
     const key = (event.key ?? "").toLowerCase();
-    const mod = event.metaKey === true || event.ctrlKey === true;
-    if (mod && key === "f") {
-      event.preventDefault?.();
-      event.stopPropagation?.();
-      openSearch();
-      return;
-    }
     if (key === "escape") {
+      if (minimapConsumedEscape) {
+        minimapConsumedEscape = false;
+        if (escapePreviewTimer !== null) {
+          clearTimeout(escapePreviewTimer);
+          escapePreviewTimer = null;
+        }
+        return;
+      }
       if (searchOpen()) {
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -774,15 +888,23 @@ export function Timeline(props: TimelineProps) {
       clearTimeout(ignoreSubmitTimer);
       ignoreSubmitTimer = null;
     }
+    if (escapePreviewTimer !== null) {
+      clearTimeout(escapePreviewTimer);
+      escapePreviewTimer = null;
+    }
     clearHighlightTimer();
     clearRequestedScrollTimer();
+    clearSearchScrollTimer();
+    clearAnchorScrollTimer();
+    pendingPaginationAnchor = null;
+    savedFocusBeforeSearch = null;
     itemRefs.clear();
   });
 
   effect(() => {
-    const activeThreadId = targetThreadId();
-    if (activeThreadId !== lastThreadId) {
-      lastThreadId = activeThreadId;
+    const context = timelineContext();
+    if (context !== lastContext) {
+      lastContext = context;
       stickToBottom.set(true);
       loadingEarlier.set(false);
       loadEarlierError.set(null);
@@ -794,17 +916,100 @@ export function Timeline(props: TimelineProps) {
       selectionQuote.set(null);
       expandedWorkGroups.set({});
       highlightedItemId.set(null);
+      minimapVisibleStart.set(null);
+      minimapVisibleEnd.set(null);
+      minimapCurrentIndex.set(null);
+      minimapAtEnd.set(true);
+      minimapConsumedEscape = false;
+      if (escapePreviewTimer !== null) {
+        clearTimeout(escapePreviewTimer);
+        escapePreviewTimer = null;
+      }
       clearHighlightTimer();
       clearRequestedScrollTimer();
+      clearSearchScrollTimer();
+      clearAnchorScrollTimer();
+      pendingPaginationAnchor = null;
+      savedFocusBeforeSearch = null;
       itemRefs.clear();
       lastRequestedKey = null;
       lastJumpCursorId = null;
+      lastScrolledSearchKey = null;
+    }
+  });
+
+  // Scroll the active search match into view when query or match index changes.
+  effect(() => {
+    const isOpen = searchOpen();
+    const matchId = activeSearchMatchId();
+    const matchIndex = activeSearchMatchIndex();
+    const query = searchQuery().trim();
+    if (!isOpen || query === "" || matchId === null) {
+      lastScrolledSearchKey = null;
+      return;
+    }
+    const key = `${query}:${matchIndex}:${matchId}`;
+    if (key === lastScrolledSearchKey) return;
+    lastScrolledSearchKey = key;
+    stickToBottom.set(false);
+    scrollItemIntoView(matchId, { vertical: "center", animated: true });
+  });
+
+  // Keep minimap position synced with thread items when at bottom or before first scroll event.
+  effect(() => {
+    const turns = minimapItems();
+    const total = items().length;
+    if (turns.length === 0 || total === 0) {
+      minimapVisibleStart.set(null);
+      minimapVisibleEnd.set(null);
+      minimapCurrentIndex.set(null);
+      minimapAtEnd.set(true);
+      return;
+    }
+    if (stickToBottom()) {
+      minimapAtEnd.set(true);
+      minimapCurrentIndex.set(turns.length - 1);
+      if (minimapVisibleEnd() === null) {
+        minimapVisibleStart.set(Math.max(0, total - 1));
+        minimapVisibleEnd.set(total - 1);
+      }
+      return;
+    }
+    const current = minimapCurrentIndex();
+    if (current !== null && current >= turns.length) {
+      minimapCurrentIndex.set(turns.length - 1);
+    }
+  });
+
+  // Restore scroll anchor after manual "Load earlier messages" prepends older items.
+  effect(() => {
+    const threadId = targetThreadId();
+    const list = items();
+    const anchor = pendingPaginationAnchor;
+    if (anchor === null || threadId !== anchor.threadId) return;
+    if ((props.requestedItemId ?? null) !== null) {
+      pendingPaginationAnchor = null;
+      return;
+    }
+    if (list.length > anchor.prevCount) {
+      const anchorId = anchor.itemId;
+      pendingPaginationAnchor = null;
+      clearAnchorScrollTimer();
+      anchorScrollTimer = setTimeout(() => {
+        anchorScrollTimer = null;
+        itemRefs.get(anchorId)?.reveal({ vertical: "start", animated: false });
+      }, 0);
     }
   });
 
   effect(() => {
     const list = items();
-    if ((props.requestedItemId ?? null) === null && list.length > 0 && stickToBottom()) {
+    if (
+      (props.requestedItemId ?? null) === null &&
+      pendingPaginationAnchor === null &&
+      list.length > 0 &&
+      stickToBottom()
+    ) {
       bottomAnchor?.reveal({ vertical: "end", animated: false });
     }
   });
@@ -813,6 +1018,30 @@ export function Timeline(props: TimelineProps) {
     const distanceFromBottom =
       event.contentSize.height - (event.offset.y + event.size.height);
     stickToBottom.set(distanceFromBottom <= 32);
+    minimapAtEnd.set(distanceFromBottom <= 1);
+    if (event.size.height > 0) {
+      minimapContainerHeight.set(event.size.height);
+    }
+    if (event.size.width > 0) {
+      minimapSideGutter.set(Math.max(0, Math.floor((event.size.width - 736) / 2)));
+    }
+    const list = items();
+    const range = estimateTimelineVisibleRange({
+      itemCount: list.length,
+      scrollY: event.offset.y,
+      viewportHeight: event.size.height,
+      contentHeight: event.contentSize.height,
+    });
+    minimapVisibleStart.set(range.start);
+    minimapVisibleEnd.set(range.end);
+    const nextCurrent = resolveTimelineMinimapCurrentIndex({
+      items: minimapItems(),
+      visibleStartIndex: range.start,
+      visibleEndIndex: range.end,
+    });
+    if (nextCurrent !== null) {
+      minimapCurrentIndex.set(nextCurrent);
+    }
   };
 
   const loadEarlier = async (untilItemId?: string) => {
@@ -820,6 +1049,17 @@ export function Timeline(props: TimelineProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
     if (environmentId === null || threadId === null) return;
+    const currentList = items();
+    if (untilItemId === undefined && currentList.length > 0) {
+      const anchorId = detail()?.earliestLoadedItemId ?? currentList[0]!.id;
+      pendingPaginationAnchor = {
+        threadId,
+        itemId: anchorId,
+        prevCount: currentList.length,
+      };
+    } else if (untilItemId !== undefined) {
+      pendingPaginationAnchor = null;
+    }
     loadEarlierError.set(null);
     stickToBottom.set(false);
     loadingEarlier.set(true);
@@ -830,6 +1070,7 @@ export function Timeline(props: TimelineProps) {
         props.registry.activeEnvironmentId() === environmentId &&
         targetThreadId() === threadId
       ) {
+        pendingPaginationAnchor = null;
         loadEarlierError.set(describeError(error));
       }
     } finally {
@@ -909,8 +1150,26 @@ export function Timeline(props: TimelineProps) {
   });
 
   const jumpToLatest = () => {
+    pendingPaginationAnchor = null;
     stickToBottom.set(true);
+    minimapAtEnd.set(true);
+    const turns = minimapItems();
+    if (turns.length > 0) {
+      minimapCurrentIndex.set(turns.length - 1);
+    }
     bottomAnchor?.reveal({ vertical: "end", animated: true });
+  };
+
+  const handleMinimapSelect = (item: { id: TurnItemId; itemIndex: number }, position: number) => {
+    pendingPaginationAnchor = null;
+    stickToBottom.set(false);
+    const turns = minimapItems();
+    minimapCurrentIndex.set(position);
+    minimapAtEnd.set(position >= turns.length - 1 && items().length - 1 <= item.itemIndex);
+    const nextTurn = turns[position + 1];
+    minimapVisibleStart.set(item.itemIndex);
+    minimapVisibleEnd.set(nextTurn !== undefined ? nextTurn.itemIndex - 1 : items().length - 1);
+    scrollItemIntoView(item.id, { vertical: "start", animated: true, highlight: true });
   };
 
   const forkFromRun = async (runId: RunId) => {
@@ -1026,6 +1285,30 @@ export function Timeline(props: TimelineProps) {
           </View>
         </View>
       </If>
+
+      <View class="absolute top-0 bottom-0 left-2 z-20 justify-center">
+        <If when={props.embedded !== true}>
+          <TimelineMinimap
+            items={minimapItems}
+            currentIndex={minimapCurrentIndex}
+            visibleStartIndex={minimapVisibleStart}
+            visibleEndIndex={minimapVisibleEnd}
+            atEnd={minimapAtEnd}
+            containerHeight={minimapContainerHeight}
+            sideGutter={minimapSideGutter}
+            resetKey={timelineContext}
+            onSelect={handleMinimapSelect}
+            onEscapePreview={() => {
+              minimapConsumedEscape = true;
+              if (escapePreviewTimer !== null) clearTimeout(escapePreviewTimer);
+              escapePreviewTimer = setTimeout(() => {
+                escapePreviewTimer = null;
+                minimapConsumedEscape = false;
+              }, 0);
+            }}
+          />
+        </If>
+      </View>
 
       <Scroll
         class="flex-1 min-h-0"

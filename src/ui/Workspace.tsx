@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, signal, Text, View, windowSize } from "nsh";
+import { type InputRef, cleanup, computed, effect, signal, Text, View, windowSize } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
 import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
@@ -210,6 +210,7 @@ export function Workspace(props: WorkspaceProps) {
   const requestedFilePath = signal<string | null>(null);
   const requestedSubagentId = signal<ThreadId | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
+  let focusedEditor: InputRef | null = null;
   const pendingQuote = signal<QuotedSnippet | null>(null);
   effect(() => {
     registry.activeEnvironmentId();
@@ -468,6 +469,7 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 onOpenFile={openFileInInspector}
                 onOpenSubagent={openSubagentInInspector}
+                focusedEditor={() => focusedEditor}
                 onQuoteText={(quote) => pendingQuote.set(quote)}
                 requestedItemId={requestedItemId()}
                 onClearRequestedItem={() => requestedItemId.set(null)}
@@ -475,6 +477,7 @@ export function Workspace(props: WorkspaceProps) {
               <ApprovalBar registry={registry} />
               <ChatComposer
                 registry={registry}
+                onEditorFocus={(editor) => { focusedEditor = editor; }}
                 pendingQuote={pendingQuote()}
                 onClearQuote={() => pendingQuote.set(null)}
               />

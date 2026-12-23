@@ -1,4 +1,4 @@
-import { computed, mount, signal, Storage, Text, View } from "nsh";
+import { cleanup, computed, keymap, mount, signal, Storage, Text, View } from "nsh";
 import { Button } from "nsh/base";
 
 import type {
@@ -311,9 +311,10 @@ function CheckpointRollbackFixture() {
     }
   };
 
-  const scheduleSwitch = (ms: number, fn: () => void) => {
-    setTimeout(fn, ms);
-  };
+  // Model background updates without racing a timer against dialog mount.
+  cleanup(keymap.bind("mod+shift+b", () => selectThreadA("t-b"), { when: "always" }));
+  cleanup(keymap.bind("mod+shift+e", () => selectEnvB(), { when: "always" }));
+  cleanup(keymap.bind("mod+shift+r", () => mutateIdleThread("running", null), { when: "always" }));
 
   return (
     <View class="flex-1 bg-background p-2 gap-2" style={{ height: 780 }}>
@@ -365,42 +366,6 @@ function CheckpointRollbackFixture() {
         </Button>
         <Button testID="fix-reject-409" onPress={() => rejectFirst(409, "late conflict")}>
           <Text class="text-xs">Reject409</Text>
-        </Button>
-        <Button
-          testID="fix-sched-t-b"
-          onPress={() => scheduleSwitch(120, () => selectThreadA("t-b"))}
-        >
-          <Text class="text-xs">SchedB</Text>
-        </Button>
-        <Button
-          testID="fix-sched-env-b"
-          onPress={() => scheduleSwitch(120, () => selectEnvB())}
-        >
-          <Text class="text-xs">SchedEnvB</Text>
-        </Button>
-        <Button
-          testID="fix-sched-busy"
-          onPress={() => scheduleSwitch(120, () => mutateIdleThread("running", null))}
-        >
-          <Text class="text-xs">SchedBusy</Text>
-        </Button>
-        <Button
-          testID="fix-sched-t-b-and-reject"
-          onPress={() => {
-            scheduleSwitch(120, () => selectThreadA("t-b"));
-            scheduleSwitch(260, () => rejectFirst(409, "late conflict"));
-          }}
-        >
-          <Text class="text-xs">SchedBReject</Text>
-        </Button>
-        <Button
-          testID="fix-sched-env-b-and-resolve"
-          onPress={() => {
-            scheduleSwitch(120, () => selectEnvB());
-            scheduleSwitch(260, () => resolveFirst());
-          }}
-        >
-          <Text class="text-xs">SchedEnvBResolve</Text>
         </Button>
       </View>
 

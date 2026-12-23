@@ -188,6 +188,23 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     record("document-retry", file.name === "notes.csv" && !file.dataBase64 && download.ok()
       && download.headers()["content-type"] === "text/csv" && (await download.body()).equals(csv),
       "retried CSV reads back with matching bytes and MIME");
+    const mixedSaved = await shortcutChangesDraftTo("");
+    await page.getByTestId("composer-attachments").waitFor({ state: "hidden" });
+    await page.reload();
+    await page.getByTestId("composer-stash-draft").click();
+    await page.getByTestId("composer-stashed-draft-0").waitFor();
+    await page.screenshot({ path: path.join(evidenceDir, "mixed-stash.png") });
+    const checked = page.waitForResponse(r => r.request().method() === "HEAD"
+      && r.url() === baseUrl + "/api/attachments/" + encodeURIComponent(file.id));
+    await page.getByTestId("composer-stashed-draft-0").click();
+    const metadata = await checked;
+    await page.getByLabel("Remove notes.csv").waitFor();
+    await page.getByLabel("Remove pixel.png").waitFor();
+    record("mixed-stash-reload", mixedSaved && metadata.ok()
+      && metadata.headers()["content-length"] === String(csv.length)
+      && metadata.headers()["cache-control"] === "no-store"
+      && await input.inputValue() === draft && await input.evaluate(el => el === document.activeElement)
+      && dispatches === 0 && sentMessages === 0, "CSV, image, prompt and focus restored after reload");
     for (const name of ["notes.csv", "pixel.png"]) await page.getByLabel("Remove " + name).click();
     await page.getByTestId("composer-attachments").waitFor({ state: "hidden" });
     for (const [prefix, key, expected] of [

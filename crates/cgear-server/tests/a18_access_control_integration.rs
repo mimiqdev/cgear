@@ -710,6 +710,14 @@ async fn expired_session_rejected_consistently_across_http_attachments_tickets_a
         .unwrap()
         .to_owned();
 
+    let path = format!("/api/attachments/{attachment_id}");
+    let auth = [("Authorization", admin_auth.as_str())];
+    let (status, body) = http_request(harness.addr, "HEAD", &path, &auth, None).await;
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert_eq!(http_request(harness.addr, "HEAD", &path, &[], None).await.0, 401);
+    assert_eq!(http_request(harness.addr, "HEAD", "/api/attachments/missing", &auth, None).await.0, 404);
+
     // Short-TTL session ticket caps expiresAt to the session's remaining lifetime.
     let (short_id, short_token) =
         harness.pair_device("short", default_scopes(), RuntimeMode::Auto);

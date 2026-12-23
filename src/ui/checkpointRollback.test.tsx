@@ -373,14 +373,14 @@ test("closes dialog on thread switch and blocks double-click while rollback is i
     await app.waitFor("id:checkpoint-rollback-cp-1");
 
     // 1. Open dialog on Thread Idle, background switch to Thread B -> dialog closes with zero calls.
-    await app.press("id:fix-sched-t-b");
     await app.press("id:checkpoint-rollback-cp-1");
     await app.waitFor("id:checkpoint-rollback-dialog");
+    await app.keyboard.press("mod+shift+b");
     await app.waitFor("id:checkpoint-rollback-dialog", { state: "gone" });
     await app.waitFor("id:checkpoint-rollback-cp-t-b");
     expect(app.texts().some((text) => text.includes("calls=0"))).toBe(true);
 
-    // 2. Switch back to Idle, enable holdMode, schedule switch to Thread B + late 409 reject.
+    // 2. Switch back to Idle, hold the response while testing duplicate clicks.
     // Confirm disables both confirm and cancel buttons so double-click cannot fire a second request.
     await app.press("id:fix-t-idle");
     await app.waitFor("id:checkpoint-rollback-cp-1");
@@ -412,13 +412,14 @@ test("stale thread/env responses and live busy transition cannot leak or send ro
 
     // 1. In-flight rollback on Thread Idle -> switch to Thread B -> late 409 reject does not leak or refresh Thread B.
     await app.press("id:fix-hold-on");
-    await app.press("id:fix-sched-t-b-and-reject");
     await app.press("id:checkpoint-rollback-cp-1");
     await app.waitFor("id:checkpoint-rollback-confirm");
     await app.press("id:checkpoint-rollback-confirm");
     await app.waitUntil(() => app.texts().some((text) => text.includes("calls=1")));
+    await app.keyboard.press("mod+shift+b");
     await app.waitFor("id:checkpoint-rollback-cp-t-b");
     const stateAfterSwitchB = app.texts().find((text) => text.includes("bref=")) ?? "";
+    await app.press("id:fix-reject-409");
     await app.waitUntil(() => app.texts().some((text) => text.includes("settled:reject")));
     expect(app.shows("id:checkpoint-rollback-error")).toBe(false);
     expect(app.shows("id:checkpoint-rollback-dialog")).toBe(false);
@@ -428,13 +429,14 @@ test("stale thread/env responses and live busy transition cannot leak or send ro
     // 2. In-flight rollback on Thread Idle -> switch to Env B -> late resolve does not leak success or refresh Env B.
     await app.press("id:fix-t-idle");
     await app.waitFor("id:checkpoint-rollback-cp-1");
-    await app.press("id:fix-sched-env-b-and-resolve");
     await app.press("id:checkpoint-rollback-cp-1");
     await app.waitFor("id:checkpoint-rollback-confirm");
     await app.press("id:checkpoint-rollback-confirm");
     await app.waitUntil(() => app.texts().some((text) => text.includes("calls=2")));
+    await app.keyboard.press("mod+shift+e");
     await app.waitFor("id:checkpoint-rollback-cp-env-b");
     const stateAfterSwitchEnvB = app.texts().find((text) => text.includes("bref=")) ?? "";
+    await app.press("id:fix-resolve");
     await app.waitUntil(() => app.texts().some((text) => text.includes("settled:resolve")));
     expect(app.shows("id:checkpoint-rollback-success")).toBe(false);
     expect(app.shows("id:checkpoint-rollback-dialog")).toBe(false);
@@ -444,9 +446,9 @@ test("stale thread/env responses and live busy transition cannot leak or send ro
     await app.press("id:fix-hold-off");
     await app.press("id:fix-t-idle");
     await app.waitFor("id:checkpoint-rollback-cp-1");
-    await app.press("id:fix-sched-busy");
     await app.press("id:checkpoint-rollback-cp-1");
     await app.waitFor("id:checkpoint-rollback-dialog");
+    await app.keyboard.press("mod+shift+r");
     await app.waitFor("id:checkpoint-rollback-blocked-reason");
     await expect(app.press("id:checkpoint-rollback-confirm")).rejects.toThrow(/disabled/i);
     expect(app.texts().some((text) => text.includes("calls=2"))).toBe(true);

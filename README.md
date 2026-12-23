@@ -20,6 +20,8 @@
 
 ### Attachment delivery and peer removal
 
+In a conversation with at least two prompts, hover over the timeline marks to preview a turn. Focus the rail and use Home, End or the arrow keys followed by Enter to jump. Ctrl+F (Cmd+F on macOS) searches loaded messages.
+
 Use **Choose files** in the attachment panel for documents and images up to 25 MiB each. Retry or remove failed documents before sending. Queue messages with attachments during an active turn. Steering only delivers text.
 
 When unlinking a peer, check the remote sign-out result. If the peer did not confirm sign-out, revoke the session on that machine.
@@ -84,7 +86,7 @@ Open `http://<HOST>:7319` in any browser (or run the native NSH client with `nsh
 
 ### 4. Zero-Downtime Rebuild & Restart (`systemd --user`)
 
-Before deploying the new composer, save any unsent drafts you need. Draft keys now encode the environment and thread as a JSON array. Previous draft and stash keys are not migrated.
+Before deploying the new composer, save any unsent drafts you need. Draft keys now encode the environment and thread as a JSON array. Previous draft keys and text-only stash entries are not migrated. Restore and copy any old stashes before updating. Ctrl+S (Cmd+S on macOS) now stashes text and ready attachments together. A quoted snippet reopens as editable Markdown.
 
 After restart, interrupted ordinary messages are not automatically resent. An unclaimed prompt stays in the held queue for explicit resume. Active goals and delegated tasks have separate recovery rules.
 

@@ -1034,6 +1034,7 @@ async fn post_attachment(
 }
 
 async fn get_attachment(
+    method: axum::http::Method,
     State(state): State<AppState>,
     Query(query): Query<AttachmentQuery>,
     headers: HeaderMap,
@@ -1059,20 +1060,31 @@ async fn get_attachment(
     }
     let store = state.attachment_store.clone();
     let id_clone = id.clone();
-    let found = tokio::task::spawn_blocking(move || store.read(&id_clone))
+    let head = method == axum::http::Method::HEAD;
+    let found = tokio::task::spawn_blocking(move || {
+        if head {
+            store.metadata(&id_clone).map(|item| item.map(|(len, mime)| (Vec::new(), mime, len)))
+        } else {
+            store.read(&id_clone).map(|item| item.map(|(bytes, mime)| {
+                let len = bytes.len() as u64;
+                (bytes, mime, len)
+            }))
+        }
+    })
         .await
         .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let Some((bytes, mime)) = found else {
+    let Some((bytes, mime, len)) = found else {
         return Err(ApiError::not_found(format!("Attachment `{id}` not found.")));
     };
     Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, mime),
+            (header::CONTENT_LENGTH, len.to_string()),
             (
                 header::CACHE_CONTROL,
-                "private, max-age=31536000, immutable".to_owned(),
+                if head { "no-store" } else { "private, max-age=31536000, immutable" }.to_owned(),
             ),
             (
                 header::X_CONTENT_TYPE_OPTIONS,

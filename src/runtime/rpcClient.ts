@@ -466,6 +466,33 @@ export function buildAttachmentUrl(
   return joinUrl(baseUrl, `${path}${query}`);
 }
 
+export type AttachmentVerification = "ok" | "missing" | "unknown";
+
+/** Revalidate the upload without reusing a cached download or putting credentials in the URL. */
+export async function verifyAttachment(
+  baseUrl: string,
+  token: string,
+  attachmentId: string,
+): Promise<AttachmentVerification> {
+  if (!attachmentId.trim()) return "unknown";
+  const url = buildAttachmentUrl(baseUrl, "", attachmentId);
+  try {
+    const response = await fetch(url, {
+      method: "HEAD",
+      headers: authGetHeaders(token),
+      redirect: "error",
+      cache: "no-store",
+      signal: AbortSignal.timeout(5_000),
+    });
+    assertSameOriginResponse(url, response);
+    if (response.ok) return "ok";
+    if (response.status === 404 || response.status === 410) return "missing";
+  } catch {
+    // Transient transport and authentication failures do not prove expiration.
+  }
+  return "unknown";
+}
+
 export async function uploadAttachment(
   baseUrl: string,
   token: string,
