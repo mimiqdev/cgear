@@ -822,7 +822,28 @@ async fn phase5_settings_mcp_scheduler_sessions_and_mcp_tool() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert!(names.contains(&"schedule_task"), "tools/list: {names:?}");
+    assert!(names.contains(&"tool_search"), "tools/list: {names:?}");
+    assert!(!names.contains(&"schedule_task"), "schedule_task should be deferred: {names:?}");
+
+    let search_result = mcp_call_tool(
+        addr,
+        &mcp_token,
+        10,
+        "tool_search",
+        json!({ "query": "schedule" }),
+    )
+    .await;
+    assert_eq!(search_result["isError"], false, "tool_search failed: {search_result}");
+    let searched_names: Vec<&str> = search_result["structuredContent"]["tools"]
+        .as_array()
+        .expect("searched tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(
+        searched_names.contains(&"schedule_task"),
+        "tool_search(schedule): {searched_names:?}"
+    );
 
     let result = mcp_call_tool(
         addr,

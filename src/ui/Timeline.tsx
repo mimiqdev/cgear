@@ -1,5 +1,5 @@
 import type { Accessor, ScrollEvent, ViewRef } from "nsh";
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Collapsible, TextView } from "nsh/base";
 
 import type { DelegatedTaskRecord, RunId, RunRecord, ToolCallStatus, TurnItem } from "../contracts";
@@ -137,6 +137,28 @@ function toolIconName(command: string | null, paths: string[]): IconName {
   if (command !== null) return "terminal";
   if (paths.length > 0) return "fileCode";
   return "wrench";
+}
+
+interface BrowserClipboard {
+  writeText?: (text: string) => Promise<unknown>;
+}
+
+interface BrowserNavigator {
+  clipboard?: BrowserClipboard;
+}
+
+declare const navigator: BrowserNavigator | undefined;
+
+function writeTextToBrowserClipboard(text: string): Promise<unknown> | null {
+  if (typeof navigator === "undefined") return null;
+  const clipboard = navigator.clipboard;
+  const writeText = clipboard?.writeText;
+  if (clipboard === undefined || typeof writeText !== "function") return null;
+  try {
+    return Promise.resolve(writeText.call(clipboard, text));
+  } catch {
+    return null;
+  }
 }
 
 export function Timeline(props: TimelineProps) {
@@ -524,6 +546,44 @@ function AssistantMessageRow(props: {
   onFork: () => void;
 }) {
   const streaming = computed(() => props.item().streaming);
+  const copied = signal(false);
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyGeneration = 0;
+  let disposed = false;
+
+  const clearCopyResetTimer = () => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+  };
+
+  cleanup(() => {
+    disposed = true;
+    copyGeneration += 1;
+    clearCopyResetTimer();
+  });
+
+  const copyResponse = () => {
+    clearCopyResetTimer();
+    copied.set(false);
+    const generation = ++copyGeneration;
+    const write = writeTextToBrowserClipboard(props.item().text);
+    if (write === null) return;
+    void write.then(
+      () => {
+        if (disposed || generation !== copyGeneration) return;
+        clearCopyResetTimer();
+        copied.set(true);
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
+          if (!disposed) copied.set(false);
+        }, 1600);
+      },
+      () => undefined,
+    );
+  };
+
   const usageText = computed(() => {
     if (props.item().streaming) return null;
     const runId = props.item().runId;
@@ -558,6 +618,13 @@ function AssistantMessageRow(props: {
       />
       <If when={!streaming()}>
         <View class="flex-row items-center gap-1 pt-0.5 opacity-70">
+          <UiIconButton
+            icon={copied() ? "check" : "copy"}
+            size="xs"
+            accessibilityLabel={copied() ? "Copied" : "Copy response"}
+            onPress={copyResponse}
+            testID={`copy-assistant-${props.item().id}`}
+          />
           <If when={props.onQuoteText !== undefined}>
             <UiIconButton
               icon="quote"

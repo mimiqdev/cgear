@@ -757,27 +757,155 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     .await;
     assert_eq!(status, 200, "MCP tools/list failed: {body}");
     let listed: Value = serde_json::from_str(&body).expect("tools/list json");
-    let names: Vec<&str> = listed["result"]["tools"]
+    let listed_tools = listed["result"]["tools"]
         .as_array()
-        .expect("tools array")
+        .expect("tools array");
+    let mut names: Vec<&str> = listed_tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    for expected in [
-        "orchestrator_capabilities",
-        "delegate_task",
-        "task_status",
-        "task_cancel",
-        "mmq_thread_list",
-        "mmq_thread_read",
-        "mmq_thread_send",
-        "mmq_thread_interrupt",
-    ] {
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec![
+            "delegate_task",
+            "orchestrator_capabilities",
+            "task_status",
+            "tool_call",
+            "tool_search",
+        ],
+        "tools/list must expose only the five eager tools"
+    );
+    for tool in listed_tools {
         assert!(
-            names.contains(&expected),
-            "tools/list missing `{expected}`: {names:?}"
+            tool["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "tools/list tool missing description: {tool}"
+        );
+        assert!(
+            tool["inputSchema"].is_object(),
+            "tools/list tool missing inputSchema: {tool}"
         );
     }
+
+    // tool_search with no query lists every deferred tool with its full schema.
+    let all_deferred = mcp_call_tool(addr, &mcp_token, 20, "tool_search", json!({})).await;
+    assert_eq!(all_deferred["isError"], false, "{all_deferred}");
+    let deferred_tools = all_deferred["structuredContent"]["tools"]
+        .as_array()
+        .expect("deferred tools array");
+    let mut deferred_names: Vec<&str> = deferred_tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    deferred_names.sort_unstable();
+    assert_eq!(
+        deferred_names,
+        vec![
+            "mmq_thread_interrupt",
+            "mmq_thread_list",
+            "mmq_thread_read",
+            "mmq_thread_send",
+            "schedule_task",
+            "task_cancel",
+        ],
+        "tool_search must list every deferred tool"
+    );
+    for tool in deferred_tools {
+        assert!(
+            tool["description"].as_str().is_some_and(|d| !d.is_empty()),
+            "deferred tool missing description: {tool}"
+        );
+        assert!(
+            tool["inputSchema"].is_object(),
+            "deferred tool missing full inputSchema: {tool}"
+        );
+    }
+    let task_cancel_tool = deferred_tools
+        .iter()
+        .find(|tool| tool["name"] == "task_cancel")
+        .expect("task_cancel schema");
+    assert_eq!(
+        task_cancel_tool["inputSchema"]["properties"]["taskId"]["type"],
+        "string"
+    );
+    assert_eq!(
+        task_cancel_tool["inputSchema"]["required"][0],
+        "taskId"
+    );
+    let schedule_tool = deferred_tools
+        .iter()
+        .find(|tool| tool["name"] == "schedule_task")
+        .expect("schedule_task schema");
+    assert_eq!(
+        schedule_tool["inputSchema"]["properties"]["prompt"]["type"],
+        "string"
+    );
+    let thread_send_tool = deferred_tools
+        .iter()
+        .find(|tool| tool["name"] == "mmq_thread_send")
+        .expect("mmq_thread_send schema");
+    assert_eq!(
+        thread_send_tool["inputSchema"]["properties"]["text"]["type"],
+        "string"
+    );
+
+    let empty_query_search = mcp_call_tool(
+        addr,
+        &mcp_token,
+        21,
+        "tool_search",
+        json!({ "query": "" }),
+    )
+    .await;
+    assert_eq!(empty_query_search["isError"], false, "{empty_query_search}");
+    assert_eq!(
+        empty_query_search["structuredContent"]["tools"]
+            .as_array()
+            .map(Vec::len),
+        Some(deferred_tools.len())
+    );
+
+    // Case-insensitive fuzzy matching returns the matching tool with its full schema.
+    let cancel_search = mcp_call_tool(
+        addr,
+        &mcp_token,
+        22,
+        "tool_search",
+        json!({ "query": "CANCEL" }),
+    )
+    .await;
+    assert_eq!(cancel_search["isError"], false, "{cancel_search}");
+    let cancel_results = cancel_search["structuredContent"]["tools"]
+        .as_array()
+        .expect("cancel search results");
+    assert_eq!(cancel_results.len(), 1, "{cancel_search}");
+    assert_eq!(cancel_results[0]["name"], "task_cancel");
+    assert_eq!(
+        cancel_results[0]["inputSchema"]["properties"]["taskId"]["type"],
+        "string"
+    );
+    assert_eq!(
+        cancel_results[0]["inputSchema"]["required"][0],
+        "taskId"
+    );
+
+    let interrupt_search = mcp_call_tool(
+        addr,
+        &mcp_token,
+        23,
+        "tool_search",
+        json!({ "query": "interr" }),
+    )
+    .await;
+    assert_eq!(interrupt_search["isError"], false, "{interrupt_search}");
+    assert!(
+        interrupt_search["structuredContent"]["tools"]
+            .as_array()
+            .expect("interrupt search results")
+            .iter()
+            .any(|tool| tool["name"] == "mmq_thread_interrupt"),
+        "substring search must find mmq_thread_interrupt: {interrupt_search}"
+    );
 
     let capabilities =
         mcp_call_tool(addr, &mcp_token, 3, "orchestrator_capabilities", json!({})).await;
@@ -908,6 +1036,76 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         read_thread["structuredContent"]["thread"]["id"].as_str(),
         Some(child_thread_id.as_str())
     );
+
+    // tool_call forwards to a deferred tool with arguments and returns its result.
+    let proxied_read = mcp_call_tool(
+        addr,
+        &mcp_token,
+        24,
+        "tool_call",
+        json!({
+            "name": "mmq_thread_read",
+            "arguments": { "threadId": child_thread_id, "limit": 5 }
+        }),
+    )
+    .await;
+    assert_eq!(proxied_read["isError"], false, "{proxied_read}");
+    assert_eq!(
+        proxied_read["structuredContent"]["thread"]["id"].as_str(),
+        Some(child_thread_id.as_str())
+    );
+
+    // `arguments` is optional and defaults to `{}`.
+    let proxied_list = mcp_call_tool(
+        addr,
+        &mcp_token,
+        25,
+        "tool_call",
+        json!({ "name": "mmq_thread_list" }),
+    )
+    .await;
+    assert_eq!(proxied_list["isError"], false, "{proxied_list}");
+    assert!(
+        proxied_list["structuredContent"]["threads"]
+            .as_array()
+            .expect("proxied thread list")
+            .iter()
+            .any(|thread| thread["id"].as_str() == Some(child_thread_id.as_str())),
+        "tool_call must forward to mmq_thread_list: {proxied_list}"
+    );
+
+    // tool_call must not recurse into meta tools or accept non-object arguments.
+    let recursive_call = mcp_call_tool(
+        addr,
+        &mcp_token,
+        26,
+        "tool_call",
+        json!({ "name": "tool_call", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(recursive_call["isError"], true, "{recursive_call}");
+    assert_eq!(
+        recursive_call["structuredContent"]["error"]["code"],
+        "invalid_request"
+    );
+    let search_via_call = mcp_call_tool(
+        addr,
+        &mcp_token,
+        27,
+        "tool_call",
+        json!({ "name": "tool_search" }),
+    )
+    .await;
+    assert_eq!(search_via_call["isError"], true, "{search_via_call}");
+    let bad_arguments = mcp_call_tool(
+        addr,
+        &mcp_token,
+        28,
+        "tool_call",
+        json!({ "name": "mmq_thread_list", "arguments": [] }),
+    )
+    .await;
+    assert_eq!(bad_arguments["isError"], true, "{bad_arguments}");
 
     // task_cancel stops a queued/running delegated task.
     let cancel_delegate = mcp_call_tool(

@@ -1,6 +1,6 @@
 import type { Accessor } from "nsh";
 import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Button, Tab, Tabs } from "nsh/base";
 
 import type {
   EnvironmentId,
@@ -32,6 +32,8 @@ interface SidebarThreadTreeNode {
   readonly thread: ThreadShell;
   readonly children: SidebarThreadTreeNode[];
 }
+
+type SidebarThreadFilter = "all" | "running" | "pinned";
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
 
@@ -85,6 +87,17 @@ function threadDotClass(status: ThreadStatus): Record<string, boolean> {
 
 function isPinnedThread(thread: ThreadShell): boolean {
   return thread.pinnedAt !== undefined && thread.pinnedAt !== null;
+}
+
+function matchesThreadFilter(thread: ThreadShell, filter: SidebarThreadFilter): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "running":
+      return thread.status === "running";
+    case "pinned":
+      return isPinnedThread(thread);
+  }
 }
 
 function compareSidebarThreads(a: ThreadShell, b: ThreadShell): number {
@@ -158,6 +171,7 @@ function buildSidebarThreadRows(
 
 export function Sidebar(props: SidebarProps) {
   const showArchived = signal(false);
+  const threadFilter = signal<SidebarThreadFilter>("all");
   const addProjectEnvId = signal<EnvironmentId | null>(null);
   const sidebarError = signal<string | null>(null);
 
@@ -247,6 +261,51 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </View>
 
+      <View class="shrink-0 px-3 pb-1.5">
+        <Tabs
+          orientation="horizontal"
+          accessibilityLabel="Filter threads by status"
+          class="flex-row items-center gap-0.5"
+        >
+          <Tab
+            selected={threadFilter() === "all"}
+            onPress={() => threadFilter.set("all")}
+            testID="sidebar-filter-all"
+            class="h-6 flex-1 items-center justify-center rounded-md px-2 transition active:opacity-80"
+            classList={{
+              "bg-accent text-foreground": threadFilter() === "all",
+              "text-muted-foreground hover:bg-accent/50 hover:text-foreground": threadFilter() !== "all",
+            }}
+          >
+            <Text class="text-xs font-medium">All</Text>
+          </Tab>
+          <Tab
+            selected={threadFilter() === "running"}
+            onPress={() => threadFilter.set("running")}
+            testID="sidebar-filter-running"
+            class="h-6 flex-1 items-center justify-center rounded-md px-2 transition active:opacity-80"
+            classList={{
+              "bg-accent text-foreground": threadFilter() === "running",
+              "text-muted-foreground hover:bg-accent/50 hover:text-foreground": threadFilter() !== "running",
+            }}
+          >
+            <Text class="text-xs font-medium">Running</Text>
+          </Tab>
+          <Tab
+            selected={threadFilter() === "pinned"}
+            onPress={() => threadFilter.set("pinned")}
+            testID="sidebar-filter-pinned"
+            class="h-6 flex-1 items-center justify-center rounded-md px-2 transition active:opacity-80"
+            classList={{
+              "bg-accent text-foreground": threadFilter() === "pinned",
+              "text-muted-foreground hover:bg-accent/50 hover:text-foreground": threadFilter() !== "pinned",
+            }}
+          >
+            <Text class="text-xs font-medium">Pinned</Text>
+          </Tab>
+        </Tabs>
+      </View>
+
       <Scroll class="flex-1 min-h-0" contentClass="px-2 py-1.5 gap-2">
         <UiErrorBanner message={sidebarError()} />
 
@@ -265,6 +324,7 @@ export function Sidebar(props: SidebarProps) {
               registry={props.registry}
               environmentId={entry().environmentId}
               showArchived={showArchived()}
+              threadFilter={threadFilter()}
               addProjectOpen={addProjectEnvId() === entry().environmentId}
               onToggleAddProject={() =>
                 addProjectEnvId.update((current) =>
@@ -310,6 +370,7 @@ interface EnvironmentSectionProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
   showArchived: boolean;
+  threadFilter: SidebarThreadFilter;
   addProjectOpen: boolean;
   onToggleAddProject: () => void;
   onCloseAddProject: () => void;
@@ -409,6 +470,7 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 environmentId={props.environmentId}
                 project={project}
                 showArchived={props.showArchived}
+                threadFilter={props.threadFilter}
                 onCreateThread={(projectId, mode) =>
                   props.onCreateThread(props.environmentId, projectId, mode)
                 }
@@ -426,6 +488,7 @@ interface ProjectSectionProps {
   environmentId: EnvironmentId;
   project: Accessor<ProjectShell>;
   showArchived: boolean;
+  threadFilter: SidebarThreadFilter;
   onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
 }
 
@@ -436,12 +499,23 @@ function ProjectSection(props: ProjectSectionProps) {
         .allEnvironmentEntries()
         .find((entry) => entry.environmentId === props.environmentId)?.store ?? null,
   );
-  const rows = computed(() => {
+  const projectThreads = computed(() => {
     const currentStore = store();
     if (currentStore === null) return [];
     const projectId = props.project().id;
-    const threads = currentStore.threads().filter((thread) => thread.projectId === projectId);
+    return currentStore.threads().filter((thread) => thread.projectId === projectId);
+  });
+  const rows = computed(() => {
+    const threads = projectThreads().filter((thread) =>
+      matchesThreadFilter(thread, props.threadFilter),
+    );
     return buildSidebarThreadRows(threads, "", props.showArchived);
+  });
+  const emptyText = computed(() => {
+    if (projectThreads().length === 0) return "No threads yet.";
+    if (props.threadFilter === "running") return "No running threads.";
+    if (props.threadFilter === "pinned") return "No pinned threads.";
+    return "No threads yet.";
   });
   const activeProject = computed(
     () =>
@@ -507,7 +581,7 @@ function ProjectSection(props: ProjectSectionProps) {
       </View>
 
       <If when={rows().length === 0}>
-        <Text class="px-2 py-0.5 text-xs text-muted-foreground/60">No threads yet.</Text>
+        <Text class="px-2 py-0.5 text-xs text-muted-foreground/60">{emptyText()}</Text>
       </If>
 
       <If when={rows().length > 0}>

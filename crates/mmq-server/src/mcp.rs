@@ -2,7 +2,8 @@
 //!
 //! Each provider run receives a dedicated loopback bearer credential via the
 //! `McpSessionFactory` hook in `mmq-core`. The Pi extension calls `/mcp` with
-//! that credential to discover and invoke the eight MVP orchestration tools.
+//! that credential to discover and invoke eager orchestration tools, search
+//! deferred tools with `tool_search`, and run them with `tool_call`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -40,10 +41,32 @@ use crate::peer::{
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2024-11-05"];
 
+/// High-frequency tools always exposed by `tools/list`.
+pub const EAGER_TOOL_NAMES: &[&str] = &[
+    "orchestrator_capabilities",
+    "delegate_task",
+    "task_status",
+    "tool_search",
+    "tool_call",
+];
+
+/// Tools discovered through `tool_search` and invoked through `tool_call` (or directly).
+pub const DEFERRED_TOOL_NAMES: &[&str] = &[
+    "task_cancel",
+    "mmq_thread_list",
+    "mmq_thread_read",
+    "mmq_thread_send",
+    "mmq_thread_interrupt",
+    "schedule_task",
+];
+
+/// Every callable MCP tool name, eager and deferred.
 pub const TOOL_NAMES: &[&str] = &[
     "orchestrator_capabilities",
     "delegate_task",
     "task_status",
+    "tool_search",
+    "tool_call",
     "task_cancel",
     "mmq_thread_list",
     "mmq_thread_read",
@@ -243,11 +266,23 @@ impl OrchestratorMcpService {
     }
 
     pub async fn call_tool(&self, name: &str, args: &Value) -> Result<Value, McpToolError> {
+        if name == "tool_call" {
+            let (target_name, target_args) = resolve_tool_call(args)?;
+            return self.dispatch_tool(&target_name, &target_args).await;
+        }
+        self.dispatch_tool(name, args).await
+    }
+
+    async fn dispatch_tool(&self, name: &str, args: &Value) -> Result<Value, McpToolError> {
         match name {
             "orchestrator_capabilities" => self.capabilities_tool(args).await,
             "delegate_task" => self.delegate_task(args).await,
             "task_status" => self.task_status(args).await,
             "task_cancel" => self.task_cancel(args).await,
+            "tool_search" => self.tool_search(args),
+            "tool_call" => Err(McpToolError::invalid(
+                "Cannot invoke `tool_call` via tool_call.",
+            )),
             "mmq_thread_list" => self.thread_list(args),
             "mmq_thread_read" => self.thread_read(args),
             "mmq_thread_send" => self.thread_send(args).await,
@@ -258,6 +293,32 @@ impl OrchestratorMcpService {
                 format!("Unknown tool: {other}"),
             )),
         }
+    }
+
+    fn tool_search(&self, args: &Value) -> Result<Value, McpToolError> {
+        let query = optional_str(args, &["query"])?.unwrap_or_default();
+        let trimmed = query.trim();
+        let mut tools = deferred_tool_definitions();
+        if !trimmed.is_empty() {
+            let mut terms = search_terms(trimmed);
+            if terms
+                .iter()
+                .any(|term| matches!(term.as_str(), "remind" | "reminder" | "reminders"))
+                && !terms.iter().any(|term| term == "schedule_task")
+            {
+                terms.push("schedule_task".to_owned());
+            }
+            let mut scored: Vec<(i32, Value)> = tools
+                .into_iter()
+                .filter_map(|tool| {
+                    let score = tool_search_score(&tool, &terms);
+                    (score > 0).then_some((score, tool))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            tools = scored.into_iter().map(|(_, tool)| tool).collect();
+        }
+        Ok(json!({ "tools": tools }))
     }
 
     async fn delegate_task(&self, args: &Value) -> Result<Value, McpToolError> {
@@ -1626,8 +1687,8 @@ fn optional_u64(args: &Value, names: &[&str]) -> Result<Option<u64>, McpToolErro
     }
 }
 
-/// MCP `tools/list` catalog for the eight MVP orchestration tools.
-pub fn tool_definitions() -> Vec<Value> {
+/// Complete MCP tool catalog, eager tools first followed by deferred tools.
+pub fn all_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "orchestrator_capabilities",
@@ -1696,6 +1757,41 @@ pub fn tool_definitions() -> Vec<Value> {
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "tool_search",
+            "description": "Find deferred orchestration tools by name or purpose. Returns matching tools with their full input schemas. Omit `query` or pass an empty string to list every deferred tool; then invoke one with `tool_call`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional case-insensitive name/description query. Empty or omitted lists all deferred tools." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Search deferred tools",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "tool_call",
+            "description": "Invoke any orchestration tool by exact name (use `tool_search` first to get its schema). `arguments` defaults to `{}`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact tool name returned by tool_search." },
+                    "arguments": { "type": "object", "description": "Arguments object for the target tool (defaults to {})." }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Call an orchestration tool",
+                "destructiveHint": true,
+                "openWorldHint": true
             }
         }),
         json!({
@@ -1815,6 +1911,86 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+/// MCP `tools/list` catalog: only the five eager tools by default.
+pub fn tool_definitions() -> Vec<Value> {
+    definitions_for(EAGER_TOOL_NAMES)
+}
+
+/// Deferred tools discovered through `tool_search`.
+fn deferred_tool_definitions() -> Vec<Value> {
+    definitions_for(DEFERRED_TOOL_NAMES)
+}
+
+fn definitions_for(names: &[&str]) -> Vec<Value> {
+    all_tool_definitions()
+        .into_iter()
+        .filter(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| names.contains(&name))
+        })
+        .collect()
+}
+
+fn resolve_tool_call(args: &Value) -> Result<(String, Value), McpToolError> {
+    let raw_name = required_str(args, &["name"])?;
+    let name = raw_name.trim();
+    if name == "tool_call" || name == "tool_search" {
+        return Err(McpToolError::invalid(format!(
+            "Cannot invoke `{name}` via tool_call."
+        )));
+    }
+    if !TOOL_NAMES.contains(&name) {
+        return Err(McpToolError::new(
+            "unknown_tool",
+            format!("Unknown tool: {name}"),
+        ));
+    }
+    let forwarded = match arg_value(args, &["arguments"]) {
+        None => json!({}),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(_) => {
+            return Err(McpToolError::invalid(
+                "Argument `arguments` must be a JSON object.",
+            ));
+        }
+    };
+    Ok((name.to_owned(), forwarded))
+}
+
+fn search_terms(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|term| !term.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn tool_search_score(tool: &Value, terms: &[String]) -> i32 {
+    let name = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    let description = tool
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    let mut score = 0;
+    for term in terms {
+        if term == &name {
+            score += 100;
+        } else if name.contains(term.as_str()) {
+            score += 3;
+        } else if description.contains(term.as_str()) {
+            score += 1;
+        }
+    }
+    score
 }
 
 fn json_response(status: StatusCode, payload: &Value, extra_headers: &[(&str, &str)]) -> Response {
