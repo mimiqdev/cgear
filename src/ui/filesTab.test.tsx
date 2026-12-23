@@ -663,3 +663,21 @@ test("keyboard navigation expands collapsed groups, reveals the selected match, 
     app.dispose();
   }
 });
+
+test("invalid regex retains literal hits and clears the warning when regex is disabled", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.press("id:files-search-regex");
+    await app.type("id:files-search-input", "(bad");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-regex-warning");
+    await app.waitFor("id:files-search-result-src/util.ts:1");
+    expect(app.shows("id:files-search-retry")).toBe(false);
+    await app.press("id:files-search-regex");
+    await app.waitFor("id:files-search-regex-warning", { state: "gone" });
+    expect(app.value("id:files-search-input")).toBe("(bad");
+  } finally {
+    app.dispose();
+  }
+});

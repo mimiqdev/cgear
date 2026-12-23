@@ -156,7 +156,6 @@ fn map_workspace_err(code: &'static str, err: anyhow::Error) -> ApiError {
         || lower.contains("invalid branch")
         || lower.contains("nested .git")
         || lower.contains("refusing to discard")
-        || lower.contains("invalid regex")
     {
         StatusCode::BAD_REQUEST
     } else if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)

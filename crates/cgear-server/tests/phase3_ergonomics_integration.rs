@@ -300,8 +300,10 @@ async fn phase3_ergonomics_http_routes() {
         None,
     )
     .await;
-    assert_eq!(status, 400, "{regex_err}");
-    assert!(regex_err["message"]
+    assert!(regex_hits.get("regexFallbackError").is_none());
+    assert_eq!(status, 200, "{regex_err}");
+    assert_eq!(regex_err["matches"], json!([]));
+    assert!(regex_err["regexFallbackError"]
         .as_str()
         .unwrap_or("")
         .contains("invalid regex"));

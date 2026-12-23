@@ -297,6 +297,13 @@ export function FilesTabFixture() {
     await waitIfHeld("search", envId, threadId, abortSignal);
     maybeFailSearch();
     const dataset = datasetFor(envId, threadId);
+    if (query === "(bad") {
+      return {
+        matches: [{ path: "src/util.ts", line: 1, preview: "(bad", matchRanges: [{ start: 0, end: 4 }] }],
+        truncated: false,
+        regexFallbackError: effective.regex ? "invalid regex at character 5" : undefined,
+      };
+    }
     if (query === "needle") {
       return { matches: dataset.needleMatches, truncated: false };
     }

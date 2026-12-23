@@ -1348,7 +1348,7 @@ fn diff_checkpoint_refs_supports_turn_ranges_full_thread_and_whitespace() {
 }
 
 #[test]
-fn search_files_advanced_supports_regex_and_rejects_invalid_patterns() {
+fn search_files_advanced_supports_regex_and_falls_back_to_literals() {
     let temp = TestDir::new("regex-search");
     let root = temp.path();
     fs::write(
@@ -1409,7 +1409,7 @@ fn search_files_advanced_supports_regex_and_rejects_invalid_patterns() {
     let evil_hits = search_files_advanced(root, r"(a+)+b", 20, true, false, true).expect("evil");
     assert!(evil_hits.is_empty());
 
-    // Invalid regex patterns return errors
+    // Invalid patterns keep their original spelling and return a warning.
     for bad in [
         "(unclosed",
         "unmatched)",
@@ -1421,12 +1421,14 @@ fn search_files_advanced_supports_regex_and_rejects_invalid_patterns() {
         "a{4,2}",
         "a{300}",
     ] {
-        let err = search_files_advanced(root, bad, 20, true, false, true)
-            .expect_err(&format!("expected error for pattern `{bad}`"));
-        assert!(
-            err.to_string().contains("invalid regex"),
-            "unexpected error for `{bad}`: {err}"
-        );
+        fs::write(root.join("literal.txt"), format!("🔍 {bad}")).unwrap();
+        let result = search_files_content(root, bad, 20, true, false, true).unwrap();
+        assert!(result.regex_fallback_error.unwrap().contains("invalid regex"));
+        assert_eq!(result.matches.len(), 1, "{bad}");
+        assert_eq!(result.matches[0].path, "literal.txt");
+        let literal = search_files_content(root, bad, 20, true, false, false).unwrap();
+        assert_eq!(result.matches, literal.matches);
+        assert!(literal.regex_fallback_error.is_none());
     }
 }
 

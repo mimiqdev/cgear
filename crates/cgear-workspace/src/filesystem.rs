@@ -488,6 +488,7 @@ pub fn search_files_content(
 ) -> Result<FileContentSearchResult> {
     if query.is_empty() || max_results == 0 {
         return Ok(FileContentSearchResult {
+            regex_fallback_error: None,
             matches: Vec::new(),
             truncated: false,
         });
@@ -497,14 +498,18 @@ pub fn search_files_content(
     if !root.is_dir() {
         bail!("workspace root is not a directory: {}", root.display());
     }
-    let matcher = if use_regex {
-        SearchMatcher::Regex(Regex::compile(query, case_sensitive)?)
+    let literal = || SearchMatcher::Literal(if case_sensitive {
+        query.to_owned()
     } else {
-        SearchMatcher::Literal(if case_sensitive {
-            query.to_owned()
-        } else {
-            query.to_lowercase()
-        })
+        query.to_lowercase()
+    });
+    let (matcher, regex_fallback_error) = if use_regex {
+        match Regex::compile(query, case_sensitive) {
+            Ok(regex) => (SearchMatcher::Regex(regex), None),
+            Err(err) => (literal(), Some(err.to_string())),
+        }
+    } else {
+        (literal(), None)
     };
     let mut state = ContentSearchState {
         matches: Vec::new(),
@@ -528,6 +533,7 @@ pub fn search_files_content(
     state.matches.truncate(max_results);
     Ok(FileContentSearchResult {
         matches: state.matches,
+        regex_fallback_error,
         truncated,
     })
 }
@@ -883,18 +889,16 @@ enum RegexNode {
     },
 }
 
-struct RegexParser<'a> {
+struct RegexParser {
     chars: Vec<char>,
     pos: usize,
-    raw: &'a str,
 }
 
-impl<'a> RegexParser<'a> {
-    fn new(pattern: &'a str) -> Self {
+impl RegexParser {
+    fn new(pattern: &str) -> Self {
         Self {
             chars: pattern.chars().collect(),
             pos: 0,
-            raw: pattern,
         }
     }
 
@@ -909,7 +913,7 @@ impl<'a> RegexParser<'a> {
     }
 
     fn err(&self, reason: &str) -> anyhow::Error {
-        anyhow::anyhow!("invalid regex `{}`: {reason}", self.raw)
+        anyhow::anyhow!("invalid regex at character {}: {reason}", self.pos + 1)
     }
 
     fn parse(&mut self) -> Result<RegexNode> {

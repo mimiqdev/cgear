@@ -76,3 +76,13 @@
 3. **忽略规则边界**：本批本地解析器覆盖 `.gitignore`、`.ignore`、`.git/info/exclude` 及嵌套/否定规则，但未调用 Git 读取 `core.excludesFile`/全局 excludes 或 Git 索引 tracked 状态（tracked-but-ignored 文件在 git grep 后端可能仍有差异）；也未实现上游忽略文件/索引缓存、watcher 增量刷新与扫描超时/时间预算。
 4. **遍历边界**：文件/目录检索仍跳过符号链接（不跟随、不索引工作区内符号链接目标），且保留 `.git`/`node_modules`/`target`/`.nsh` 默认跳过名以兼容现有行为；上游 fff 支持工作区内符号链接索引与基于索引的 kind/imageOnly 过滤，需后续批次评估。
 5. **`list_ignored_files`**：既有 Git 列表实现未改动；其 UI 入口、分页/流式交互及与统一忽略引擎的共享测试留待后续。
+
+## 2026-12-24 正则编译失败后的搜索
+
+对照 T3 Code `739704f1` 的 `apps/server/src/workspace/WorkspaceSearchIndex.ts`、`apps/web/src/state/queries.ts` 和 `apps/web/src/components/search/ProjectContentSearchDialog.tsx`。本批更新首批记录中关于非法正则的结论。
+
+- 编译失败时复用原查询及大小写、整词和忽略规则执行一次字面量扫描，HTTP 成功响应携带 `regexFallbackError`。解析器返回位置和原因，避免在诊断中重复原始查询。有效模式与普通搜索省略该字段。
+- Files 保持查询和正则开关，显示降级提示，命中行可继续打开。查询切换或关闭正则后旧提示消失。文件系统错误保留独立重试流程。
+- 离线串行测试 workspace_integration 20 项与 phase3_ergonomics_integration 1 项通过，含 9 个无效模式与普通字面量搜索的结果对比。NSH filesTab.test.tsx 13 项通过。打包 Web 后用隔离服务和 Chromium 查找 `(unclosed`，确认提示、字面量结果与关闭正则后的恢复。
+- 当前正则引擎仍为子集，只处理编译器明确报错的模式。未统一完整行字段或实现增量窗口。
+- 集成复核通过，nsh check、nsh test 全套 505 项、Web 打包、隔离 Chromium --approval 94 项、仓库结构和审计索引检查。

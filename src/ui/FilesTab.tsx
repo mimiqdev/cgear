@@ -317,6 +317,11 @@ export function FilesTab(props: FilesTabProps) {
     const outcome = searchOutcome();
     return outcome?.kind === "content" ? outcome : null;
   });
+  const regexWarning = computed(() => {
+    const result = searchOutcome();
+    return result?.kind === "content" && hasCurrentSearchOutcome() && !searchError()
+      ? result.regexFallbackError : undefined;
+  });
   const ignoredOutcome = computed(() => {
     const outcome = searchOutcome();
     return outcome?.kind === "ignored" ? outcome : null;
@@ -820,6 +825,7 @@ export function FilesTab(props: FilesTabProps) {
         }
         const outcome: FilesSearchOutcome = {
           kind: "content",
+          regexFallbackError: result.regexFallbackError,
           requestKey: request.key,
           query: request.query,
           matches: result.matches,
@@ -2012,6 +2018,11 @@ export function FilesTab(props: FilesTabProps) {
               </If>
             </View>
 
+            <If when={!!regexWarning()}>
+              <Text testID="files-search-regex-warning" role="status" class="text-xs text-destructive">
+                {`Searching as literal text. ${regexWarning()}`}
+              </Text>
+            </If>
             <If when={searchError() !== null}>
               <View
                 testID="files-search-error"

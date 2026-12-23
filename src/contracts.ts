@@ -468,6 +468,7 @@ export interface FileSearchMatch {
 
 export interface FileContentSearchResult {
   matches: FileSearchMatch[];
+  regexFallbackError?: string;
   truncated: boolean;
 }
 

@@ -525,6 +525,8 @@ pub struct FileSearchMatch {
 #[serde(rename_all = "camelCase")]
 pub struct FileContentSearchResult {
     pub matches: Vec<FileSearchMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regex_fallback_error: Option<String>,
     pub truncated: bool,
 }
 

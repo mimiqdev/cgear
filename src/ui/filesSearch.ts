@@ -33,6 +33,7 @@ export type FilesSearchOutcome =
       readonly requestKey: string;
       readonly query: string;
       readonly matches: readonly FileSearchMatch[];
+      readonly regexFallbackError?: string;
       readonly truncated: boolean;
     }
   | {

@@ -94,7 +94,7 @@
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 分支校验和分步恢复，流式进度待补 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离已测](a68-branch.md) | A61 | PR 活动、评审、CI 更新与重试 |
-| [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端](a69-batch1.md)与 [Web 部分已测](a69-ui-batch1.md)，[文件分组与键盘](a69-groups.md) 无头已测 | A04 | 忽略规则、正则和匹配区间 |
+| [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端](a69-batch1.md)与 [Web 部分已测](a69-ui-batch1.md)，[文件分组与键盘](a69-groups.md) 无头已测 | A04 | 忽略规则、正则失败时的字面量搜索及匹配区间 |
 | [A70 文件读取](review-workspace.md#L24) | 工作区 | [Web 部分已测](a70-batch1.md) | A69 | 大文件与二进制读取边界 |
 | [A71 文件编辑与引用](review-workspace.md#L25) | 工作台 | [选区与冲突已测](a71-save.md) | A70、A27 | 已支持草稿与选区恢复，结构化消息引用待补 |
 | [A40 文件读取结果](review-ui.md#L52) | 对话 | [摘录部分已测](a40-read.md) | A70、A38 | 文件工具结果定位到行 |

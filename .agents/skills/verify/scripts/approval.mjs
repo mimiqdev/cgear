@@ -225,8 +225,17 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         record("file-preview-readonly", await editor.evaluate(el => el.readOnly && el.value.startsWith("前端🔎 PreviewTarget")),
           "search opens a read-only truncated preview");
         const editable = path.join(searchDir, "review.txt");
-        fs.writeFileSync(editable, "OriginalTarget");
         const queryInput = client.getByTestId("files-search-input").locator("input, textarea");
+        fs.writeFileSync(editable, "OriginalTarget (unclosed");
+        await client.getByTestId("files-search-regex").click();
+        await queryInput.fill("(unclosed");
+        await queryInput.press("Enter");
+        await client.getByTestId("files-search-regex-warning").waitFor();
+        await client.getByTestId("files-search-result-" + path.relative(projectDir, editable) + ":1").waitFor();
+        record("files-regex-fallback", await queryInput.inputValue() === "(unclosed",
+          "invalid regex preserves the query and finds the literal");
+        await client.getByTestId("files-search-regex").click();
+        await client.getByTestId("files-search-regex-warning").waitFor({ state: "detached" });
         await queryInput.fill("OriginalTarget");
         await queryInput.press("Enter");
         await client.getByTestId("files-search-result-" + path.relative(projectDir, editable) + ":1").click();
