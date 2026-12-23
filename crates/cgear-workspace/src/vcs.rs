@@ -2,8 +2,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output, Stdio};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -19,7 +20,7 @@ use cgear_contracts::{
 };
 
 use crate::filesystem::{
-    is_binary_bytes, normalize_relative_path, normalized_slash_path, resolve_safe_path, sha256_hex,
+    normalize_relative_path, normalized_slash_path, resolve_safe_path, sha256_hex,
 };
 
 /// Maximum handoff payload carried by a single transfer (50 MiB).
@@ -29,6 +30,8 @@ pub const MAX_HANDOFF_BUNDLE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_DIFF_PATCH_BYTES: usize = 512 * 1024;
 
 const TRUNCATED_MARKER: &str = "\n... [truncated]\n";
+const BINARY_PROBE_BYTES: usize = 8_000;
+const DIFF_METADATA_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 const REPOSITORY_ENV_VARS: &[&str] = &[
     "GIT_DIR",
@@ -233,27 +236,287 @@ fn parse_porcelain_v1_z(bytes: &[u8]) -> Vec<GitChangeEntry> {
 }
 
 fn truncate_patch(mut patch: String, already_truncated: bool) -> (String, bool) {
-    if patch.len() <= MAX_DIFF_PATCH_BYTES {
-        return (patch, already_truncated);
+    let truncated = already_truncated || patch.len() > MAX_DIFF_PATCH_BYTES;
+    if !truncated {
+        return (patch, false);
     }
     let budget = MAX_DIFF_PATCH_BYTES.saturating_sub(TRUNCATED_MARKER.len());
-    let mut cut = budget.min(patch.len());
-    while cut > 0 && !patch.is_char_boundary(cut) {
-        cut -= 1;
+    if patch.len() > budget {
+        let mut cut = budget;
+        while cut > 0 && !patch.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        patch.truncate(cut);
     }
-    patch.truncate(cut);
-    patch.push_str(TRUNCATED_MARKER);
+    if !patch.ends_with(TRUNCATED_MARKER) {
+        patch.push_str(TRUNCATED_MARKER);
+    }
     (patch, true)
 }
 
 fn patch_is_binary(patch: &str) -> bool {
-    patch.contains("GIT binary patch")
-        || (patch.contains("Binary files ") && patch.contains(" differ"))
+    patch.lines().any(|line| {
+        line == "GIT binary patch"
+            || (line.starts_with("Binary files ") && line.ends_with(" differ"))
+    })
+}
+
+fn patch_has_add_or_delete(patch: &str) -> bool {
+    patch
+        .lines()
+        .any(|line| line.starts_with("new file mode ") || line.starts_with("deleted file mode "))
+}
+
+fn quote_git_path(path: &str) -> String {
+    let needs_quote = path
+        .bytes()
+        .any(|byte| byte < 0x20 || byte >= 0x7f || matches!(byte, b'"' | b'\\'));
+    if !needs_quote {
+        return path.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    for byte in path.bytes() {
+        match byte {
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            0x07 => quoted.push_str("\\a"),
+            0x08 => quoted.push_str("\\b"),
+            0x0c => quoted.push_str("\\f"),
+            b'\n' => quoted.push_str("\\n"),
+            b'\r' => quoted.push_str("\\r"),
+            b'\t' => quoted.push_str("\\t"),
+            0x0b => quoted.push_str("\\v"),
+            byte if byte < 0x20 || byte >= 0x7f => {
+                quoted.push_str(&format!("\\{byte:03o}"));
+            }
+            byte => quoted.push(byte as char),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn bytes_look_binary(bytes: &[u8], allow_truncated_tail: bool) -> bool {
+    if bytes[..bytes.len().min(BINARY_PROBE_BYTES)].contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => false,
+        Err(error) => !(allow_truncated_tail && error.error_len().is_none()),
+    }
+}
+
+fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => bytes.len(),
+    }
+}
+
+struct BoundedGitOutput {
+    stdout: Vec<u8>,
+    truncated: bool,
+    status: ExitStatus,
+    stderr: Vec<u8>,
+}
+
+fn read_bounded_stdout(reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut output = Vec::new();
+    reader.take(limit.saturating_add(1) as u64).read_to_end(&mut output)?;
+    let truncated = output.len() > limit;
+    Ok((output, truncated))
+}
+
+fn run_git_bounded(
+    root: &Path,
+    args: &[&str],
+    max_stdout_bytes: usize,
+) -> Result<BoundedGitOutput> {
+    let mut command = git_base_command(root);
+    command.args(args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to spawn git {}", args.join(" ")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("failed to capture git stdout")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("failed to capture git stderr")?;
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        // Keep diagnostics bounded, but keep draining so warnings cannot break Git's pipe.
+        let _ = stderr.by_ref().take(256 * 1024).read_to_end(&mut buffer);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        buffer
+    });
+    let read_result = read_bounded_stdout(stdout, max_stdout_bytes);
+    let (stdout, truncated) = match read_result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_thread.join();
+            return Err(error).with_context(|| format!("failed to read git {}", args.join(" ")));
+        }
+    };
+    if truncated {
+        let _ = child.kill();
+    }
+    let status = child.wait().context("failed to wait for git")?;
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(BoundedGitOutput {
+        stdout,
+        truncated,
+        status,
+        stderr,
+    })
+}
+
+fn command_failure_from_parts(args: &[&str], status: ExitStatus, stderr: &[u8]) -> anyhow::Error {
+    let detail = stderr_trim(stderr);
+    let code = status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "signal".to_owned());
+    anyhow::anyhow!(
+        "git {} failed (exit {code}){}",
+        args.join(" "),
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        }
+    )
+}
+
+fn build_review_diff_args(
+    subcommand: &str,
+    ignore_whitespace: bool,
+    compare_args: &[String],
+    pathspecs: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "--literal-pathspecs".to_owned(),
+        "-c".to_owned(),
+        "diff.suppressBlankEmpty=false".to_owned(),
+        subcommand.to_owned(),
+        "--find-renames".to_owned(),
+        "--no-color".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
+        "--submodule=short".to_owned(),
+        "--src-prefix=a/".to_owned(),
+        "--dst-prefix=b/".to_owned(),
+    ];
+    if subcommand == "show" {
+        args.push("--format=".to_owned());
+    }
+    if ignore_whitespace {
+        args.push("-w".to_owned());
+    }
+    args.extend(compare_args.iter().cloned());
+    if !pathspecs.is_empty() {
+        args.push("--".to_owned());
+        args.extend(pathspecs.iter().cloned());
+    }
+    args
+}
+
+fn run_git_diff_patch(root: &Path, args: &[String]) -> Result<(String, bool)> {
+    let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_git_bounded(root, &args_refs, MAX_DIFF_PATCH_BYTES)?;
+    if !output.truncated && !output.status.success() {
+        return Err(command_failure_from_parts(
+            &args_refs,
+            output.status,
+            &output.stderr,
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    Ok(truncate_patch(raw, output.truncated))
+}
+
+fn parse_rename_pair(bytes: &[u8], target: &str) -> Option<(String, String)> {
+    let target = target.as_bytes();
+    let mut fields = bytes.split(|byte| *byte == 0);
+    loop {
+        let status = match fields.next() {
+            Some(status) => status,
+            None => return None,
+        };
+        if status.is_empty() {
+            continue;
+        }
+        let first = fields.next()?;
+        if status
+            .first()
+            .is_some_and(|kind| matches!(kind, b'R' | b'C'))
+        {
+            let second = fields.next()?;
+            if first == target || second == target {
+                return Some((
+                    String::from_utf8_lossy(first).into_owned(),
+                    String::from_utf8_lossy(second).into_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn find_rename_pair(
+    root: &Path,
+    compare_args: &[String],
+    ignore_whitespace: bool,
+    target: &str,
+) -> Option<(String, String)> {
+    let mut args = vec![
+        "--literal-pathspecs".to_owned(),
+        "-c".to_owned(),
+        "diff.suppressBlankEmpty=false".to_owned(),
+        "diff".to_owned(),
+        "--relative".to_owned(),
+        "--name-status".to_owned(),
+        "-z".to_owned(),
+        "--find-renames".to_owned(),
+        "--no-color".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "--no-textconv".to_owned(),
+        "--submodule=short".to_owned(),
+    ];
+    if ignore_whitespace {
+        args.push("-w".to_owned());
+    }
+    args.extend(compare_args.iter().cloned());
+    let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_git_bounded(root, &args_refs, DIFF_METADATA_MAX_BYTES).ok()?;
+    if output.truncated || !output.status.success() {
+        return None;
+    }
+    parse_rename_pair(&output.stdout, target)
+}
+
+fn path_is_tracked(root: &Path, rel_path: &str) -> bool {
+    git_succeeds(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            rel_path,
+        ],
+    )
 }
 
 fn untracked_preview(root: &Path, rel_path: &str) -> Result<GitFilePatch> {
-    use std::io::Read;
-
     let resolved = resolve_safe_path(root, rel_path)?;
     let metadata = match fs::metadata(&resolved) {
         Ok(metadata) => metadata,
@@ -287,19 +550,28 @@ fn untracked_preview(root: &Path, rel_path: &str) -> Result<GitFilePatch> {
         .with_context(|| format!("failed to read {rel_path}"))?;
     let size_truncated = metadata.len() > bytes.len() as u64;
 
-    if is_binary_bytes(&bytes) {
+    if bytes_look_binary(&bytes, size_truncated) {
+        let old_header = quote_git_path("/dev/null");
+        let new_header = quote_git_path(&format!("b/{rel_path}"));
         return Ok(GitFilePatch {
             path: rel_path.to_owned(),
             staged: false,
-            patch: format!("Binary files /dev/null and b/{rel_path} differ\n"),
+            patch: format!("Binary files {old_header} and {new_header} differ\n"),
             truncated: false,
             binary: true,
         });
     }
 
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text_end = if size_truncated {
+        complete_utf8_prefix_len(&bytes)
+    } else {
+        bytes.len()
+    };
+    let text = String::from_utf8_lossy(&bytes[..text_end]).into_owned();
+    let old_header = quote_git_path(&format!("a/{rel_path}"));
+    let new_header = quote_git_path(&format!("b/{rel_path}"));
     let mut patch = format!(
-        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n"
+        "diff --git {old_header} {new_header}\nnew file mode 100644\n--- /dev/null\n+++ {new_header}\n"
     );
     if !text.is_empty() {
         let ends_with_newline = text.ends_with('\n');
@@ -327,6 +599,36 @@ fn untracked_preview(root: &Path, rel_path: &str) -> Result<GitFilePatch> {
     })
 }
 
+fn apply_rename_pair_patch(
+    root: &Path,
+    subcommand: &str,
+    ignore_whitespace: bool,
+    compare_args: &[String],
+    target: &str,
+    patch: &mut String,
+    truncated: &mut bool,
+) {
+    if !patch_has_add_or_delete(patch) {
+        return;
+    }
+    let Some((old_path, new_path)) =
+        find_rename_pair(root, compare_args, ignore_whitespace, target)
+    else {
+        return;
+    };
+    let mut pathspecs = vec![old_path];
+    if pathspecs[0] != new_path {
+        pathspecs.push(new_path);
+    }
+    let args = build_review_diff_args(subcommand, ignore_whitespace, compare_args, &pathspecs);
+    if let Ok((next_patch, next_truncated)) = run_git_diff_patch(root, &args)
+        && (!next_patch.is_empty() || patch.is_empty())
+    {
+        *patch = next_patch;
+        *truncated = next_truncated;
+    }
+}
+
 /// Return the unified diff for a single file, staged or unstaged. Untracked files return a
 /// preview patch; binary files are flagged, and patches past 512 KiB are truncated cleanly.
 pub fn git_file_diff(
@@ -340,32 +642,25 @@ pub fn git_file_diff(
         bail!("path must name a file: {rel_path}");
     }
 
-    let args = if staged {
-        vec![
-            "diff",
-            "--cached",
-            "--no-color",
-            "--no-ext-diff",
-            "--",
-            normalized.as_str(),
-        ]
+    let compare_args: Vec<String> = if staged {
+        vec!["--cached".to_owned()]
     } else {
-        vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--",
-            normalized.as_str(),
-        ]
+        Vec::new()
     };
-    let output = run_git_output(root, &args)?;
-    if !output.status.success() {
-        return Err(command_failure(&args, &output));
-    }
-    let tracked_patch = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !tracked_patch.is_empty() {
-        let binary = patch_is_binary(&tracked_patch);
-        let (patch, truncated) = truncate_patch(tracked_patch, false);
+    let pathspecs = vec![normalized.clone()];
+    let args = build_review_diff_args("diff", false, &compare_args, &pathspecs);
+    let (mut patch, mut truncated) = run_git_diff_patch(root, &args)?;
+    apply_rename_pair_patch(
+        root,
+        "diff",
+        false,
+        &compare_args,
+        &normalized,
+        &mut patch,
+        &mut truncated,
+    );
+    if !patch.is_empty() {
+        let binary = patch_is_binary(&patch);
         return Ok(GitFilePatch {
             path: normalized,
             staged,
@@ -386,7 +681,7 @@ pub fn git_file_diff(
     }
 
     // Unstaged diff is empty: if the path is untracked, return a new-file preview.
-    if git_succeeds(root, &["ls-files", "--error-unmatch", "--", &normalized]) {
+    if path_is_tracked(root, &normalized) {
         return Ok(GitFilePatch {
             path: normalized,
             staged: false,
@@ -1339,9 +1634,9 @@ pub fn git_diff_scoped(
     ignore_whitespace: bool,
 ) -> Result<VcsDiffSnapshot> {
     let root = root_path.as_ref();
-    let normalized_path = match path.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(raw) => Some(normalized_slash_path(raw)?),
-        None => None,
+    let normalized_path = match path {
+        Some(raw) if !raw.is_empty() => Some(normalized_slash_path(raw)?),
+        _ => None,
     };
     let clean_target = match target_ref.map(str::trim).filter(|r| !r.is_empty()) {
         Some(raw) => Some(validate_git_ref_arg(raw, "target ref")?),
@@ -1353,159 +1648,91 @@ pub fn git_diff_scoped(
     };
 
     let mut resolved_base_out = clean_base.clone();
-    let owned_args: Vec<String> = match scope {
-        GitDiffScope::Staged => {
-            let mut args = vec![
-                "diff".to_owned(),
-                "--cached".to_owned(),
-                "--no-color".to_owned(),
-                "--no-ext-diff".to_owned(),
-            ];
-            if ignore_whitespace {
-                args.push("-w".to_owned());
+    let (subcommand, compare_args, rename_compare_args): (&str, Vec<String>, Option<Vec<String>>) =
+        match scope {
+            GitDiffScope::Staged => (
+                "diff",
+                vec!["--cached".to_owned()],
+                Some(vec!["--cached".to_owned()]),
+            ),
+            GitDiffScope::Unstaged => ("diff", Vec::new(), Some(Vec::new())),
+            GitDiffScope::Working => {
+                let compare = if current_head(root).is_some() {
+                    vec!["HEAD".to_owned()]
+                } else {
+                    vec!["--cached".to_owned()]
+                };
+                ("diff", compare.clone(), Some(compare))
             }
-            if let Some(ref p) = normalized_path {
-                args.push("--".to_owned());
-                args.push(p.clone());
+            GitDiffScope::BranchBase => {
+                let base = clean_base
+                    .or_else(|| detect_default_base_ref(root))
+                    .ok_or_else(|| anyhow::anyhow!("Could not determine base branch for diff."))?;
+                let merge_base = run_git_stdout(root, &["merge-base", &base, "HEAD"])
+                    .with_context(|| {
+                        format!("failed to compute merge-base between {base} and HEAD")
+                    })?;
+                resolved_base_out = Some(base);
+                let compare = vec![format!("{merge_base}..HEAD")];
+                ("diff", compare.clone(), Some(compare))
             }
-            args
-        }
-        GitDiffScope::Unstaged => {
-            let mut args = vec![
-                "diff".to_owned(),
-                "--no-color".to_owned(),
-                "--no-ext-diff".to_owned(),
-            ];
-            if ignore_whitespace {
-                args.push("-w".to_owned());
-            }
-            if let Some(ref p) = normalized_path {
-                args.push("--".to_owned());
-                args.push(p.clone());
-            }
-            args
-        }
-        GitDiffScope::Working => {
-            let has_head = current_head(root).is_some();
-            let mut args = vec!["diff".to_owned()];
-            if has_head {
-                args.push("HEAD".to_owned());
-            } else {
-                args.push("--cached".to_owned());
-            }
-            args.push("--no-color".to_owned());
-            args.push("--no-ext-diff".to_owned());
-            if ignore_whitespace {
-                args.push("-w".to_owned());
-            }
-            if let Some(ref p) = normalized_path {
-                args.push("--".to_owned());
-                args.push(p.clone());
-            }
-            args
-        }
-        GitDiffScope::BranchBase => {
-            let base = clean_base
-                .or_else(|| detect_default_base_ref(root))
-                .ok_or_else(|| anyhow::anyhow!("Could not determine base branch for diff."))?;
-            let merge_base = run_git_stdout(root, &["merge-base", &base, "HEAD"])
-                .with_context(|| format!("failed to compute merge-base between {base} and HEAD"))?;
-            resolved_base_out = Some(base);
-            let mut args = vec![
-                "diff".to_owned(),
-                "--no-color".to_owned(),
-                "--no-ext-diff".to_owned(),
-            ];
-            if ignore_whitespace {
-                args.push("-w".to_owned());
-            }
-            args.push(format!("{merge_base}..HEAD"));
-            if let Some(ref p) = normalized_path {
-                args.push("--".to_owned());
-                args.push(p.clone());
-            }
-            args
-        }
-        GitDiffScope::Commit => {
-            let target = clean_target
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("Commit diff requires targetRef."))?;
-            let resolved_sha = commit_sha(root, target)?;
-            let parent_spec = format!("{resolved_sha}^");
-            let has_parent = git_succeeds(root, &["rev-parse", "--verify", "--quiet", &parent_spec]);
-            let mut args = if has_parent {
-                vec![
-                    "diff".to_owned(),
-                    "--no-color".to_owned(),
-                    "--no-ext-diff".to_owned(),
-                ]
-            } else {
-                vec![
-                    "show".to_owned(),
-                    "--format=".to_owned(),
-                    "--no-color".to_owned(),
-                    "--no-ext-diff".to_owned(),
-                ]
-            };
-            if ignore_whitespace {
-                args.push("-w".to_owned());
-            }
-            if has_parent {
-                args.push(format!("{resolved_sha}^..{resolved_sha}"));
-            } else {
-                args.push(resolved_sha);
-            }
-            if let Some(ref p) = normalized_path {
-                args.push("--".to_owned());
-                args.push(p.clone());
-            }
-            args
-        }
-        GitDiffScope::Checkpoint => {
-            let target = clean_target
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("Checkpoint diff requires targetRef."))?;
-            let target_spec = format!("{target}^{{commit}}");
-            if !git_succeeds(root, &["rev-parse", "--verify", "--quiet", &target_spec]) {
-                bail!("checkpoint ref {target} does not exist");
-            }
-            let mut args = vec![
-                "diff".to_owned(),
-                "--no-color".to_owned(),
-                "--no-ext-diff".to_owned(),
-            ];
-            if ignore_whitespace {
-                args.push("-w".to_owned());
-            }
-            if let Some(ref base) = clean_base {
-                let base_spec = format!("{base}^{{commit}}");
-                if !git_succeeds(root, &["rev-parse", "--verify", "--quiet", &base_spec]) {
-                    bail!("base ref {base} does not exist");
+            GitDiffScope::Commit => {
+                let target = clean_target
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Commit diff requires targetRef."))?;
+                let resolved_sha = commit_sha(root, target)?;
+                let parent_spec = format!("{resolved_sha}^");
+                let has_parent =
+                    git_succeeds(root, &["rev-parse", "--verify", "--quiet", &parent_spec]);
+                if has_parent {
+                    let compare = vec![format!("{resolved_sha}^..{resolved_sha}")];
+                    ("diff", compare.clone(), Some(compare))
+                } else {
+                    ("show", vec![resolved_sha], None)
                 }
-                args.push(base.clone());
-                args.push(target.to_owned());
-            } else {
-                args.push(target.to_owned());
             }
-            if let Some(ref p) = normalized_path {
-                args.push("--".to_owned());
-                args.push(p.clone());
+            GitDiffScope::Checkpoint => {
+                let target = clean_target
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Checkpoint diff requires targetRef."))?;
+                let target_spec = format!("{target}^{{commit}}");
+                if !git_succeeds(root, &["rev-parse", "--verify", "--quiet", &target_spec]) {
+                    bail!("checkpoint ref {target} does not exist");
+                }
+                let compare = if let Some(ref base) = clean_base {
+                    let base_spec = format!("{base}^{{commit}}");
+                    if !git_succeeds(root, &["rev-parse", "--verify", "--quiet", &base_spec]) {
+                        bail!("base ref {base} does not exist");
+                    }
+                    vec![base.clone(), target.to_owned()]
+                } else {
+                    vec![target.to_owned()]
+                };
+                ("diff", compare.clone(), Some(compare))
             }
-            args
-        }
-    };
+        };
 
-    let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let output = run_git_output(root, &args)?;
-    if !output.status.success() {
-        return Err(command_failure(&args, &output));
+    let pathspecs: Vec<String> = normalized_path.iter().cloned().collect();
+    let args = build_review_diff_args(subcommand, ignore_whitespace, &compare_args, &pathspecs);
+    let (mut patch, mut truncated) = run_git_diff_patch(root, &args)?;
+    if let Some(ref rel) = normalized_path
+        && let Some(ref rename_compare) = rename_compare_args
+    {
+        apply_rename_pair_patch(
+            root,
+            subcommand,
+            ignore_whitespace,
+            rename_compare,
+            rel,
+            &mut patch,
+            &mut truncated,
+        );
     }
 
-    let raw_patch = String::from_utf8_lossy(&output.stdout).into_owned();
-    if raw_patch.is_empty()
+    if patch.is_empty()
         && matches!(scope, GitDiffScope::Unstaged | GitDiffScope::Working)
         && let Some(ref rel) = normalized_path
-        && !git_succeeds(root, &["ls-files", "--error-unmatch", "--", rel])
+        && !path_is_tracked(root, rel)
     {
         let preview = untracked_preview(root, rel)?;
         return Ok(VcsDiffSnapshot {
@@ -1521,8 +1748,7 @@ pub fn git_diff_scoped(
         });
     }
 
-    let binary = patch_is_binary(&raw_patch);
-    let (patch, truncated) = truncate_patch(raw_patch, false);
+    let binary = patch_is_binary(&patch);
     Ok(VcsDiffSnapshot {
         scope,
         path: normalized_path,

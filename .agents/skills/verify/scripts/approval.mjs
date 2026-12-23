@@ -130,6 +130,22 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       }
       await splitToggle.click();
       fs.writeFileSync(readme, original);
+      const large = "a-large-review.txt";
+      const literal = "z-review[1].txt";
+      const names = [large, literal, "z-review1.txt"];
+      fs.writeFileSync(path.join(projectDir, large), "large change 你好\n".repeat(65000));
+      fs.writeFileSync(path.join(projectDir, literal), "literal path selection\n");
+      fs.writeFileSync(path.join(projectDir, names[2]), "unrelated path\n");
+      git("--literal-pathspecs", "add", "--", ...names);
+      const diffApi = "threads/" + threadId + "/vcs/diff?scope=staged";
+      const aggregate = await request(diffApi);
+      const single = await request(diffApi + "&path=" + encodeURIComponent(literal));
+      record("diff-literal", aggregate.truncated && !aggregate.patch.includes("literal path selection") &&
+        !aggregate.patch.includes("\uFFFD") && Buffer.byteLength(aggregate.patch) <= 512 * 1024 &&
+        !single.truncated && single.patch.includes("+literal path selection") && !single.patch.includes("unrelated path"),
+        "literal file after a truncated 1 MiB change loads independently");
+      git("--literal-pathspecs", "restore", "--staged", "--", ...names);
+      for (const name of names) fs.unlinkSync(path.join(projectDir, name));
       await client.getByTestId("inspector-close").click();
       await changes.waitFor({ state: "detached" });
       const before = polls;
