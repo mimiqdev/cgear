@@ -3,6 +3,7 @@ import { describe, expect, test } from "nsh/test";
 import {
   buildFilesSearchRequest,
   buildSearchPreviewSegments,
+  contentLineNumberColumnWidth,
   contentMatchCountsByPath,
   contentSearchFileCount,
   countTextLines,
@@ -10,6 +11,9 @@ import {
   formatByteLength,
   groupContentMatches,
   IGNORED_FILES_LIMIT,
+  LINE_NUMBER_COLUMN_PADDING,
+  LINE_NUMBER_DIGIT_WIDTH,
+  MIN_LINE_NUMBER_COLUMN_WIDTH,
   moveSearchHighlight,
   nextVisibleMatchWindow,
   normalizeSearchQuery,
@@ -189,6 +193,28 @@ describe("grouped content matches", () => {
     expect(counts.get("b.ts")).toBe(1);
     expect(counts.get("missing.ts")).toBeUndefined();
     expect(contentMatchCountsByPath([]).size).toBe(0);
+  });
+
+  test("sizes the line number gutter from the widest visible line", () => {
+    expect(MIN_LINE_NUMBER_COLUMN_WIDTH).toBe(40);
+    expect(LINE_NUMBER_DIGIT_WIDTH).toBe(7);
+    expect(LINE_NUMBER_COLUMN_PADDING).toBe(4);
+    expect(contentLineNumberColumnWidth([])).toBe(40);
+    expect(contentLineNumberColumnWidth([{ line: 1 }, { line: 135 }])).toBe(40);
+    expect(
+      contentLineNumberColumnWidth([{ line: 7 }, { line: 99_999 }, { line: 42 }]),
+    ).toBe(40);
+    expect(
+      contentLineNumberColumnWidth([{ line: 100_000 }, { line: 7 }]),
+    ).toBe(46);
+    expect(contentLineNumberColumnWidth([{ line: 1_234_567 }])).toBe(53);
+    expect(
+      contentLineNumberColumnWidth([
+        { line: Number.NaN },
+        { line: -12 },
+        { line: 0 },
+      ]),
+    ).toBe(40);
   });
 
   test("windows content results in 100-match segments and grows for selection", () => {

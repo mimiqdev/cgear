@@ -2,10 +2,13 @@ import { expect, open, test } from "nsh/test";
 
 import { filesContextStorageKey } from "./filesSelection";
 
-async function openFilesFixture(storage?: Record<string, string>) {
+const LONG_SEARCH_PATH =
+  "packages/workspace-browser/src/features/deeply/nested/component/ExtremelyLongFileNameThatShouldRemainReadableInNarrowPanels.tsx";
+
+async function openFilesFixture(storage?: Record<string, string>, width = 1000) {
   const app = await open("./filesTab.fixture.tsx", {
     platform: "linux",
-    width: 1000,
+    width,
     height: 900,
     ...(storage !== undefined ? { storage } : {}),
   });
@@ -800,6 +803,116 @@ test("keyboard wrap extends the visible match window across file groups", async 
     expect(app.accessibility("id:files-editor")?.label).toContain(
       "later.ts, line 20",
     );
+  } finally {
+    app.dispose();
+  }
+});
+
+test("aligns grouped matches in a shared dynamic line number gutter with accessible previews", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "groups");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-src/app.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:3");
+
+    const shortLine = app.layout("id:files-search-line-3")!;
+    const firstLine = app.layout("id:files-search-line-0")!;
+    const readmeLine = app.layout("id:files-search-line-1")!;
+    const shortPreview = app.layout("id:files-search-preview-3")!;
+    const firstPreview = app.layout("id:files-search-preview-0")!;
+    expect(shortLine.width).toBe(40);
+    expect(firstLine.x).toBe(shortLine.x);
+    expect(firstLine.width).toBe(shortLine.width);
+    expect(readmeLine.x).toBe(shortLine.x);
+    expect(readmeLine.width).toBe(shortLine.width);
+    expect(firstPreview.x).toBe(shortPreview.x);
+    expect(shortPreview.x).toBeGreaterThan(shortLine.x + shortLine.width);
+    expect(
+      app.accessibility("id:files-search-result-src/app.ts:3")?.label,
+    ).toBe("Open src/app.ts, line 3");
+    expect(
+      app.accessibility("id:files-search-result-src/app.ts:3")?.description,
+    ).toBe("last groups");
+
+    // A 6-digit line widens the gutter for every visible group while staying aligned.
+    await app.clear("id:files-search-input");
+    await app.type("id:files-search-input", "longlines");
+    await app.submit("id:files-search-input");
+    await app.waitFor(`id:files-search-group-${LONG_SEARCH_PATH}`);
+    await app.waitFor("id:files-search-result-README.md:42");
+    const longLine = app.layout("id:files-search-line-1")!;
+    const longFirstLine = app.layout("id:files-search-line-0")!;
+    const longReadmeLine = app.layout("id:files-search-line-2")!;
+    expect(longLine.width).toBe(46);
+    expect(longFirstLine.width).toBe(46);
+    expect(longReadmeLine.width).toBe(46);
+    expect(longFirstLine.x).toBe(longReadmeLine.x);
+    expect(app.layout("id:files-search-preview-0")!.x).toBe(
+      app.layout("id:files-search-preview-2")!.x,
+    );
+    expect(
+      app.accessibility(`id:files-search-result-${LONG_SEARCH_PATH}:123456`)
+        ?.description,
+    ).toBe("long needle sixth line");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("stacks long search paths cleanly in narrow panels without losing accessibility", async () => {
+  const app = await openFilesFixture(undefined, 250);
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "longlines");
+    await app.submit("id:files-search-input");
+    await app.waitFor(`id:files-search-group-${LONG_SEARCH_PATH}`);
+    await app.waitFor(`id:files-search-result-${LONG_SEARCH_PATH}:123456`);
+    await app.waitFor(`id:files-search-group-directory-${LONG_SEARCH_PATH}`);
+
+    const scroll = app.layout("id:files-scroll")!;
+    const group = app.layout(`id:files-search-group-${LONG_SEARCH_PATH}`)!;
+    const name = app.layout(`id:files-search-group-name-${LONG_SEARCH_PATH}`)!;
+    const directory = app.layout(
+      `id:files-search-group-directory-${LONG_SEARCH_PATH}`,
+    )!;
+    expect(group.x).toBeGreaterThanOrEqual(scroll.x - 0.5);
+    expect(group.x + group.width).toBeLessThanOrEqual(
+      scroll.x + scroll.width + 0.5,
+    );
+    expect(name.x).toBeGreaterThanOrEqual(group.x - 0.5);
+    expect(name.x + name.width).toBeLessThanOrEqual(group.x + group.width + 0.5);
+    expect(directory.y).toBeGreaterThanOrEqual(name.y + name.height - 0.5);
+    expect(directory.x).toBeGreaterThanOrEqual(group.x - 0.5);
+    expect(directory.x + directory.width).toBeLessThanOrEqual(
+      group.x + group.width + 0.5,
+    );
+
+    const groupAccessibility = app.accessibility(
+      `id:files-search-group-${LONG_SEARCH_PATH}`,
+    );
+    expect(groupAccessibility?.label).toContain(
+      `Collapse ${LONG_SEARCH_PATH}, 2 matches`,
+    );
+    expect(groupAccessibility?.expanded).toBe(true);
+    const row = app.layout(
+      `id:files-search-result-${LONG_SEARCH_PATH}:123456`,
+    )!;
+    const preview = app.layout("id:files-search-preview-1")!;
+    expect(row.x + row.width).toBeLessThanOrEqual(
+      scroll.x + scroll.width + 0.5,
+    );
+    expect(preview.x + preview.width).toBeLessThanOrEqual(
+      row.x + row.width + 0.5,
+    );
+    const rowAccessibility = app.accessibility(
+      `id:files-search-result-${LONG_SEARCH_PATH}:123456`,
+    );
+    expect(rowAccessibility?.label).toBe(
+      `Open ${LONG_SEARCH_PATH}, line 123456`,
+    );
+    expect(rowAccessibility?.description).toBe("long needle sixth line");
   } finally {
     app.dispose();
   }

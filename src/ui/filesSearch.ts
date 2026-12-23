@@ -113,6 +113,9 @@ export const ENTRY_SEARCH_LIMIT = 80;
 export const IGNORED_FILES_LIMIT = 200;
 export const VISIBLE_MATCH_WINDOW = 100;
 export const SEARCH_LOAD_MORE_THRESHOLD = 80;
+export const MIN_LINE_NUMBER_COLUMN_WIDTH = 40;
+export const LINE_NUMBER_DIGIT_WIDTH = 7;
+export const LINE_NUMBER_COLUMN_PADDING = 4;
 // Matches the preview lengths the server returns; longer lines stay unhighlighted.
 export const MAX_HIGHLIGHTED_PREVIEW_CHARS = 1_000;
 export const MAX_HIGHLIGHT_RANGES = 50;
@@ -322,6 +325,23 @@ export function resolveSearchHighlightIndex(
   if (count <= 0) return null;
   if (current === null || !Number.isFinite(current)) return 0;
   return Math.min(count - 1, Math.max(0, Math.trunc(current)));
+}
+
+export function contentLineNumberColumnWidth(
+  matches: ReadonlyArray<{ readonly line: number }>,
+): number {
+  let maxDigits = 1;
+  for (const match of matches) {
+    const line = Number.isFinite(match.line)
+      ? Math.max(1, Math.trunc(match.line))
+      : 1;
+    const digits = String(line).length;
+    if (digits > maxDigits) maxDigits = digits;
+  }
+  return Math.max(
+    MIN_LINE_NUMBER_COLUMN_WIDTH,
+    maxDigits * LINE_NUMBER_DIGIT_WIDTH + LINE_NUMBER_COLUMN_PADDING,
+  );
 }
 
 export function contentSearchFileCount<
