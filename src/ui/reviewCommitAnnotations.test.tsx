@@ -134,6 +134,17 @@ diff --git a/src/other.ts b/src/other.ts
 +other added
 `;
 
+const WORK_DIFF_PATCH = `diff --git a/src/work.ts b/src/work.ts
+--- a/src/work.ts
++++ b/src/work.ts
+@@ -1,3 +1,4 @@
+ const first = 1;
+-const old = 2;
++const changed = 2;
+ const third = 3;
++const fourth = 4;
+`;
+
 interface NetState {
   commits: GitCommitSummary[];
   branchAutoPatch: string;
@@ -171,7 +182,9 @@ function makeNetwork() {
       hasPrimaryRemote: true, isDefaultRef: false, hasUpstream: false, aheadOfDefaultCount: 0,
       ahead: 0,
       behind: 0,
-      entries: [],
+      entries: [
+        { path: "src/work.ts", staged: false, unstaged: true, status: "modified" },
+      ],
     },
     "t-other": {
       rootPath: "/tmp/other-project",
@@ -350,6 +363,12 @@ function makeNetwork() {
   ] = () => ({
     status: 200,
     body: diffBody("branch_base", net.branchReleasePatch, { baseRef: "release" }),
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-review/vcs/diff?path=src%2Fwork.ts&scope=working&ignoreWhitespace=false`
+  ] = () => ({
+    status: 200,
+    body: diffBody("working", WORK_DIFF_PATCH, { path: "src/work.ts" }),
   });
   // A second isolated environment with the same thread/path shape for isolation checks.
   routes[`POST ${BASE_B}/api/pairing/exchange`] = () => ({
@@ -1247,6 +1266,148 @@ test("commit lists cap at 100 rows and mark truncation", async () => {
     await app.waitFor("text:+const addedA = 2;");
     await app.waitFor("id:vcs-commits-truncated");
     expect(app.texts()).toContain("Showing the latest 100 commits.");
+  } finally {
+    app.dispose();
+  }
+});
+
+async function openWorkingDiff(
+  app: Awaited<ReturnType<typeof open>>,
+): Promise<void> {
+  await selectScope(app, "Working Tree");
+  await app.waitFor("id:vcs-file-unstaged-src/work.ts");
+  await app.press("id:vcs-file-unstaged-src/work.ts");
+  await app.waitFor("text:+const changed = 2;");
+}
+
+function openedFilesText(app: Awaited<ReturnType<typeof open>>): string {
+  return app.texts().find((text) => text.startsWith("opened:")) ?? "";
+}
+
+async function waitForOpenedFiles(
+  app: Awaited<ReturnType<typeof open>>,
+  expected: string,
+): Promise<void> {
+  await app.waitUntil(() => openedFilesText(app) === `opened:${expected}`);
+}
+
+test("working tree annotations and composer open current files at line while refusing unsafe targets", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    // Historical commit lines must never be presented as the current workspace file.
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Historical note",
+    );
+    await app.press("label:Open src/alpha.ts:2 in Files");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("historical diff versions are not the current file")),
+    );
+    expect(openedFilesText(app)).toBe("opened:");
+
+    await openWorkingDiff(app);
+    await openDraft(
+      app,
+      "Add review comment on added line 2 in src/work.ts:2",
+      "Draft stays while opening",
+    );
+    await app.press("id:vcs-review-composer-open");
+    await waitForOpenedFiles(app, "src/work.ts@2");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Draft stays while opening");
+    await app.press("id:vcs-review-comment-cancel");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/work.ts:2",
+      "Line two note",
+    );
+    await app.press("label:Open src/work.ts:2 in Files");
+    await waitForOpenedFiles(app, "src/work.ts@2,src/work.ts@2");
+
+    // A stale current file (drift) is verified before jumping and refused instead of guessing.
+    await app.press("id:fix-drift-work");
+    await app.press("label:Open src/work.ts:2 in Files");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("Current file has drifted from this diff")),
+    );
+    expect(openedFilesText(app)).toBe("opened:src/work.ts@2,src/work.ts@2");
+    await app.press("id:fix-restore-work");
+    await app.press("label:Open src/work.ts:2 in Files");
+    await waitForOpenedFiles(app, "src/work.ts@2,src/work.ts@2,src/work.ts@2");
+
+    // Old-side deletion targets are refused in both annotations and the composer.
+    await openDraft(
+      app,
+      "Add review comment on deleted line 2 in src/work.ts:2",
+      "Old side draft",
+    );
+    await app.press("id:vcs-review-composer-open");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("Old-side lines are not in the current file.")),
+    );
+    expect(openedFilesText(app)).toBe(
+      "opened:src/work.ts@2,src/work.ts@2,src/work.ts@2",
+    );
+    await app.press("id:vcs-review-comment-cancel");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("RightPanel opens FilesTab at the working-tree line and restores drafts after tab switches", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await app.press("id:fix-shell-right");
+    await app.waitFor("id:vcs-scope-select");
+    await openWorkingDiff(app);
+    await openDraft(
+      app,
+      "Add review comment on added line 4 in src/work.ts:4",
+      "Draft through tab switch",
+    );
+    await app.press("id:vcs-review-composer-open");
+    await app.waitFor("id:files-editor");
+    await app.waitUntil(() =>
+      app.accessibility("id:files-editor")?.label?.includes("src/work.ts, line 4") === true,
+    );
+    expect(app.value("id:files-editor")).toContain("const fourth = 4;");
+    expect(openedFilesText(app)).toContain("src/work.ts@4");
+
+    // Returning to Changes restores the untouched composer draft and target.
+    await app.press("id:inspector-tab-changes");
+    await app.waitFor("id:vcs-scope-select");
+    await openWorkingDiff(app);
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Draft through tab switch");
+    expect(app.texts()).toContain("src/work.ts:4");
+
+    // A pending read from thread A cannot open a file after switching to thread B.
+    await app.press("id:vcs-review-comment-cancel");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/work.ts:2",
+      "Thread A source note",
+    );
+    await app.press("id:fix-hold-read");
+    await app.press("label:Open src/work.ts:2 in Files");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("held=1")),
+    );
+    await app.press("id:fix-thread-b");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:t-other")),
+    );
+    await app.press("id:fix-release-read");
+    await app.waitFor("id:vcs-scope-select");
+    expect(openedFilesText(app)).toBe("opened:src/work.ts@4");
   } finally {
     app.dispose();
   }

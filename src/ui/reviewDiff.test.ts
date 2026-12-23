@@ -4,12 +4,19 @@ import {
   adjacentReviewLine,
   createReviewAnnotation,
   formatReviewMessage,
+  normalizeReviewSourcePath,
   parseReviewPatchSections,
   resolveReviewAnnotations,
   reviewAnnotationKey,
   reviewLocationLabel,
+  reviewSourceJumpForResolved,
+  reviewSourceJumpForTarget,
+  reviewSourceJumpReasonMessage,
+  reviewSourceSnapshotsFromResolved,
+  reviewSourceSnapshotsFromTarget,
   selectReviewLineRange,
   unquoteGitPath,
+  verifyReviewSourceContent,
   type ReviewAnnotationContext,
   type ReviewDiffLine,
 } from "./reviewDiff";
@@ -141,6 +148,9 @@ describe("reviewDiff parsing", () => {
       ["old", 1, "gone one"],
       ["old", 2, "gone two"],
     ]);
+    expect(deleted.every((line) => line.fileDeleted)).toBe(true);
+    expect(renamedAdd.fileDeleted).toBe(false);
+    expect(annotatable.find((line) => line.filePath === "src/alpha.ts")!.fileDeleted).toBe(false);
 
     expect(lines.some((line) => line.kind === "meta" && line.annotatable)).toBe(false);
     expect(lines.some((line) => line.kind === "hunk" && line.annotatable)).toBe(false);
@@ -853,5 +863,235 @@ diff --git a/src/other.ts b/src/other.ts
     const webOne = lines.find((line) => line.lineText === "web one")!;
     expect(adjacentReviewLine(lines, rootTwo, 1)).toBeNull();
     expect(adjacentReviewLine(lines, webOne, -1)).toBeNull();
+  });
+});
+
+describe("review source jumps", () => {
+  const workPatch = `diff --git a/src/work.ts b/src/work.ts
+--- a/src/work.ts
++++ b/src/work.ts
+@@ -1,3 +1,4 @@
+ const first = 1;
+-const old = 2;
++const changed = 2;
+ const third = 3;
++const fourth = 4;
+`;
+  const workContext = context({
+    key: "ctx-work",
+    label: "Working Tree",
+    scope: "working",
+    targetRef: null,
+    baseRef: null,
+  });
+
+  test("plans current-worktree new-side annotations and composer targets with normalized paths", () => {
+    const lines = parseReviewPatchSections([{ patch: workPatch }]);
+    const changed = lines.find((line) => line.lineText === "const changed = 2;")!;
+    const annotation = annotate(changed, "Looks good", workContext);
+    const resolved = resolveReviewAnnotations([annotation], lines)[0]!;
+    expect(reviewSourceJumpForResolved("working", resolved)).toEqual({
+      target: { path: "src/work.ts", startLine: 2, endLine: 2 },
+      reason: null,
+    });
+    expect(
+      reviewSourceJumpForTarget("working", { line: changed, lines: [changed] }),
+    ).toEqual({
+      target: { path: "src/work.ts", startLine: 2, endLine: 2 },
+      reason: null,
+    });
+
+    const third = lines.find((line) => line.lineText === "const third = 3;")!;
+    const fourth = lines.find((line) => line.lineText === "const fourth = 4;")!;
+    const rangeSelection = selectReviewLineRange(lines, changed, fourth)!;
+    const rangeAnnotation = createReviewAnnotation({
+      id: "range-work",
+      context: workContext,
+      line: fourth,
+      selection: rangeSelection,
+      comment: "Range",
+    })!;
+    const rangeResolved = resolveReviewAnnotations([rangeAnnotation], lines)[0]!;
+    expect(reviewSourceJumpForResolved("working", rangeResolved).target).toEqual({
+      path: "src/work.ts",
+      startLine: 2,
+      endLine: 4,
+    });
+    expect(
+      reviewSourceJumpForTarget("unstaged", { line: third, lines: [changed, third, fourth] }).target,
+    ).toEqual({ path: "src/work.ts", startLine: 2, endLine: 4 });
+    expect(
+      reviewSourceJumpForTarget("staged", { line: changed, lines: [changed] }).target,
+    ).toEqual({ path: "src/work.ts", startLine: 2, endLine: 2 });
+
+    expect(normalizeReviewSourcePath("./src/work.ts")).toBe("src/work.ts");
+    expect(normalizeReviewSourcePath("src//nested/./file.ts")).toBe("src/nested/file.ts");
+  });
+
+  test("refuses historical, old-side, deleted, renamed, repository and unsafe-path targets", () => {
+    const lines = parseReviewPatchSections([{ patch: workPatch }]);
+    const changed = lines.find((line) => line.lineText === "const changed = 2;")!;
+    const oldLine = lines.find((line) => line.lineText === "const old = 2;")!;
+    const annotation = annotate(changed, "Check", workContext);
+    const resolved = resolveReviewAnnotations([annotation], lines)[0]!;
+    for (const scope of ["commit", "branch_base", "checkpoint"] as const) {
+      expect(reviewSourceJumpForResolved(scope, resolved)).toEqual({
+        target: null,
+        reason: "historical",
+      });
+    }
+    expect(reviewSourceJumpForTarget("working", { line: oldLine, lines: [oldLine] })).toEqual({
+      target: null,
+      reason: "old-side",
+    });
+
+    const renamedLines = parseReviewPatchSections([
+      {
+        patch:
+          "diff --git a/old.ts b/new.ts\nsimilarity index 80%\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n@@ -1 +1 @@\n-old\n+new\n",
+      },
+    ]);
+    const renamedLine = renamedLines.find((line) => line.lineText === "new")!;
+    expect(
+      reviewSourceJumpForTarget("working", { line: renamedLine, lines: [renamedLine] }),
+    ).toEqual({ target: null, reason: "renamed" });
+
+    const deletedLines = parseReviewPatchSections([
+      {
+        patch:
+          "diff --git a/gone.ts b/gone.ts\ndeleted file mode 100644\n--- a/gone.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+      },
+    ]);
+    const deletedLine = deletedLines.find((line) => line.annotatable)!;
+    expect(
+      reviewSourceJumpForTarget("working", { line: deletedLine, lines: [deletedLine] }),
+    ).toEqual({ target: null, reason: "deleted" });
+
+    const repoSpecific = parseReviewPatchSections([
+      {
+        patch: workPatch,
+        repositoryKey: "/work/web",
+        repositoryName: "web",
+        repositoryRelativePath: "packages/web",
+      },
+    ]);
+    const repoLine = repoSpecific.find((line) => line.lineText === "const changed = 2;")!;
+    expect(
+      reviewSourceJumpForTarget("working", { line: repoLine, lines: [repoLine] }),
+    ).toEqual({ target: null, reason: "different-repository" });
+
+    const unsafePaths = [
+      "../secret.ts",
+      "/etc/passwd",
+      "C:\\repo\\a.ts",
+      "a:1.ts",
+      "src\\..\\escape.ts",
+      "file:///tmp/a.ts",
+      "a\u0000b.ts",
+      ".",
+    ];
+    for (const path of unsafePaths) {
+      expect(normalizeReviewSourcePath(path)).toBeNull();
+      const unsafeLines = parseReviewPatchSections([
+        { patch: "@@ -0,0 +1 @@\n+unsafe\n", fallbackPath: path },
+      ]);
+      const unsafeLine = unsafeLines.find((line) => line.annotatable);
+      if (unsafeLine !== undefined) {
+        expect(
+          reviewSourceJumpForTarget("working", { line: unsafeLine, lines: [unsafeLine] }),
+        ).toEqual({ target: null, reason: "unsafe-path" });
+      }
+    }
+
+    const missing = resolveReviewAnnotations(
+      [annotation],
+      parseReviewPatchSections([
+        {
+          patch:
+            "diff --git a/src/work.ts b/src/work.ts\n--- a/src/work.ts\n+++ b/src/work.ts\n@@ -1 +1 @@\n-other\n+other\n",
+        },
+      ]),
+    )[0]!;
+    expect(reviewSourceJumpForResolved("working", missing)).toEqual({
+      target: null,
+      reason: "unresolved",
+    });
+
+    const fourth = lines.find((line) => line.lineText === "const fourth = 4;")!;
+    expect(
+      reviewSourceJumpForTarget("working", { line: fourth, lines: [changed, fourth] }),
+    ).toEqual({ target: null, reason: "invalid-line" });
+    expect(reviewSourceJumpReasonMessage("historical")).toContain("not the current file");
+  });
+
+  test("verifies current file content and rejects drift for single lines and ranges", () => {
+    const lines = parseReviewPatchSections([{ patch: workPatch }]);
+    const changed = lines.find((line) => line.lineText === "const changed = 2;")!;
+    const fourth = lines.find((line) => line.lineText === "const fourth = 4;")!;
+    const selection = selectReviewLineRange(lines, changed, fourth)!;
+    const annotation = createReviewAnnotation({
+      id: "range",
+      context: workContext,
+      line: fourth,
+      selection,
+      comment: "Check",
+    })!;
+    const resolved = resolveReviewAnnotations([annotation], lines)[0]!;
+    const target = reviewSourceJumpForResolved("working", resolved).target!;
+    const snapshots = reviewSourceSnapshotsFromResolved(resolved);
+    const content = [
+      "const first = 1;",
+      "const changed = 2;",
+      "const third = 3;",
+      "const fourth = 4;",
+      "",
+    ].join("\n");
+    expect(verifyReviewSourceContent({ target, snapshots, file: { content } })).toBeNull();
+    expect(
+      verifyReviewSourceContent({
+        target,
+        snapshots,
+        file: { content: content.replace(/\n/g, "\r\n") },
+      }),
+    ).toBeNull();
+    expect(
+      verifyReviewSourceContent({
+        target,
+        snapshots,
+        file: { content: content.replace("const changed = 2;", "const changed = 9;") },
+      }),
+    ).toBe("drifted");
+    expect(
+      verifyReviewSourceContent({
+        target,
+        snapshots,
+        file: { content: "inserted\n" + content },
+      }),
+    ).toBe("drifted");
+    expect(
+      verifyReviewSourceContent({
+        target,
+        snapshots,
+        file: { content: "const first = 1;\n" },
+      }),
+    ).toBe("drifted");
+    expect(
+      verifyReviewSourceContent({ target, snapshots, file: { content, binary: true } }),
+    ).toBe("drifted");
+    expect(verifyReviewSourceContent({ target, snapshots, file: null })).toBe("drifted");
+    expect(
+      verifyReviewSourceContent({
+        target: { path: "src/work.ts", startLine: 2, endLine: 2 },
+        snapshots: reviewSourceSnapshotsFromTarget({ lines: [changed] }),
+        file: { content, truncated: true },
+      }),
+    ).toBeNull();
+    expect(
+      verifyReviewSourceContent({
+        target,
+        snapshots: [],
+        file: { content },
+      }),
+    ).toBe("invalid-line");
   });
 });

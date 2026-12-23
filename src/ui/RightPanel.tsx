@@ -74,7 +74,7 @@ export interface RightPanelProps {
   onClearRequestedFile?: () => void;
   requestedSubagent?: { threadId: ThreadId | null } | null;
   onClearRequestedSubagent?: () => void;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
   autoFocusOnMount?: boolean;
   storage?: WebStorageLike;
   sessionCache?: ReturnType<typeof createRightPanelSessionCache>;
@@ -336,6 +336,12 @@ export function RightPanel(props: RightPanelProps) {
     closedSurfaces.update((stack) => stack.filter((entry) => entry.id !== surface.id));
     activeSurfaceId.set(surface.id);
     if (options?.focus) focusTab(surface.id);
+  };
+
+  const openPanelFile = (path: string, line?: number) => {
+    if (props.onOpenFile === undefined) return;
+    openOrActivateSurface({ id: "files", kind: "files" });
+    props.onOpenFile(path, line);
   };
 
   const closeSurfaceIds = (
@@ -1126,6 +1132,7 @@ export function RightPanel(props: RightPanelProps) {
             <ChangesTab
               registry={props.registry}
               onChangedFileCount={(count) => changedFileCount.set(count)}
+              onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
             />
           </If>
           <If when={activeSurface().kind === "files"}>
@@ -1146,7 +1153,7 @@ export function RightPanel(props: RightPanelProps) {
                 }
               }}
               onOpenInMainView={(subId) => props.registry.selectThread(subId)}
-              onOpenFile={props.onOpenFile}
+              onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
             />
           </If>
           <If when={activeSurface().kind === "preview"}>
@@ -1168,7 +1175,7 @@ export function RightPanel(props: RightPanelProps) {
                 }
                 onOpenInMainView={(targetId) => props.registry.selectThread(targetId)}
                 onClose={() => closeSurface(`thread:${subId()}`)}
-                onOpenFile={props.onOpenFile}
+                onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
               />
             )}
           </If>
