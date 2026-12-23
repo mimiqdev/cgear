@@ -104,6 +104,12 @@ const baseUrl = `http://127.0.0.1:${port}`;
 const serverLogPath = path.join(evidenceDir, "server.log");
 const logStream = fs.createWriteStream(serverLogPath, { flags: "a" });
 
+const fakePi = path.join(tmpRoot, "holding-pi.cjs");
+const promptLog = path.join(tmpRoot, "prompts");
+fs.copyFileSync(path.join(repoRoot, ".agents/skills/verify/scripts/holding-pi.cjs"), fakePi);
+fs.chmodSync(fakePi, 0o700);
+fs.writeFileSync(promptLog, "");
+
 function spawnServer() {
   const child = spawn(
     serverBin,
@@ -111,6 +117,9 @@ function spawnServer() {
       "--data-dir",
       dataDir,
       "serve",
+      "--pi-bin", fakePi,
+      "--agy-bin", "/bin/false",
+      "--codex-bin", "/bin/false",
       "--host",
       "127.0.0.1",
       "--port",
@@ -122,7 +131,7 @@ function spawnServer() {
       "--max-permission",
       "full-access",
     ],
-    { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+    { cwd: repoRoot, env: { ...process.env, VERIFY_PROMPTS: promptLog }, stdio: ["ignore", "pipe", "pipe"] },
   );
   child.stdout.pipe(logStream, { end: false });
   child.stderr.pipe(logStream, { end: false });
@@ -208,23 +217,26 @@ async function checkApi(invite) {
   record("seeded-project", projects.length === 1 && Boolean(project?.id), `project=${project?.id}`);
 
   const threadId = `thr_${crypto.randomUUID()}`;
-  const createRes = await fetch(`${baseUrl}/api/rpc/dispatch`, {
-    method: "POST",
-    headers: authHeaders,
-    body: JSON.stringify({
-      type: "threadCreate",
-      commandId: crypto.randomUUID(),
-      projectId: project.id,
-      threadId,
-      title: "Verify Thread",
-      modelSelection: { instanceId: "pi", model: "default", options: [] },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      createdBy: "user",
-      creationSource: "client",
-    }),
+  const dispatchCommand = async command => {
+    const response = await fetch(baseUrl + "/api/rpc/dispatch", {
+      method: "POST", headers: authHeaders, body: JSON.stringify(command),
+    });
+    if (!response.ok) throw new Error("Dispatch failed: " + response.status);
+    return response.json();
+  };
+  const createThread = threadId => dispatchCommand({
+    type: "threadCreate",
+    commandId: crypto.randomUUID(),
+    projectId: project.id,
+    threadId,
+    title: "Verify Thread",
+    modelSelection: { instanceId: "pi", model: "default", options: [] },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "user",
+    creationSource: "client",
   });
-  const createReceipt = await createRes.json();
+  const createReceipt = await createThread(threadId);
   record("thread-create", createReceipt.status === "accepted", `thread=${threadId}`);
 
   const pinRes = await fetch(`${baseUrl}/api/rpc/dispatch`, {
@@ -279,6 +291,24 @@ async function checkApi(invite) {
   const webInvite = await webInviteRes.json();
   record("settings-web-invite", webInviteRes.status === 200 && Boolean(webInvite.code), `code=${webInvite.code?.slice(0, 9)}…`);
 
+  const ordinaryId = "thr_" + crypto.randomUUID();
+  const ordinary = {
+    type: "runSendMessage", commandId: crypto.randomUUID(), threadId: ordinaryId,
+    runId: crypto.randomUUID(), text: "ordinary restart probe", createdBy: "user",
+    creationSource: "client", queueIfRunning: false,
+  };
+  await createThread(ordinaryId);
+  const receipt = await dispatchCommand(ordinary);
+  const prompts = () => fs.readFileSync(promptLog, "utf8").trim().split("\n").filter(Boolean);
+  async function waitForPrompts(count) {
+    for (let i = 0; i < 100; i++) {
+      if (prompts().length >= count) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error("Expected " + count + " synthetic provider calls, got " + prompts().length);
+  }
+  await waitForPrompts(1);
+
   // 7. /goal cross-restart continuation check (must have an active in-flight run when restarted)
   const goalRes = await fetch(`${baseUrl}/api/rpc/dispatch`, {
     method: "POST",
@@ -297,9 +327,19 @@ async function checkApi(invite) {
   const goalReceipt = await goalRes.json();
   record("goal-set", goalReceipt.status === "accepted", "active /goal run started");
 
+  await waitForPrompts(2);
   await stopChild(server);
   server = spawnServer();
   await waitForReady(baseUrl);
+
+  const replay = await dispatchCommand(ordinary);
+  await waitForPrompts(3);
+  const after = await (await fetch(baseUrl + "/api/threads/" + ordinaryId, { headers: authHeaders })).json();
+  record("ordinary-restart-receipt", receipt.status === "accepted"
+    && JSON.stringify(receipt) === JSON.stringify(replay)
+    && after.runs.length === 1 && after.runs[0].id === ordinary.runId
+    && after.runs[0].status === "interrupted" && !after.thread.activeRunId
+    && prompts().join(",") === "ordinary,goal,goal", "provider calls=" + prompts().join(","));
 
   const threadAfterRes = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(threadId)}`, {
     headers: authHeaders,

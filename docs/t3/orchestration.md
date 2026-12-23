@@ -1,5 +1,7 @@
 # 把工作台的编排能力交给 Agent
 
+2026-12-23 [审批联调](audit/phase1-approval-batch1.md)已覆盖双客户端同时答复。命令回执表示服务端已接受决定。投递失败时以请求最新状态为准，仍为 pending 时可用新命令 ID 重试。会话已丢失则不自动重发。重复命令 ID 的归属冲突返回 command_id_conflict。
+
 [设计总览](architecture.md) · [全部工具名](inventory.md) · [上游工具声明](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/toolkits/orchestrator/tools.ts) · [业务处理](https://github.com/pingdotgg/t3code/blob/64c0efd6cbbda6866586c0c70b358f1208014f77/apps/server/src/mcp/OrchestratorMcpService.ts#L3323)
 
 **移植目标**。同一任务从 NSH 或受管 Agent 发起，都应在同一线程树里出现，受同一权限机制管理。用户换到另一台设备能接着审批、发消息、看结果或停止。提供方无需修改自身源码，需要具备可配置的 MCP、桥接或扩展入口。没有这些能力时明确标为不支持。

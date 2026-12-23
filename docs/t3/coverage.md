@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+2026-12-23 阶段 1 联合复测通过。Rust 工作区 234 项通过，1 项真实 Codex 探测按配置跳过。[双客户端审批](audit/phase1-approval-batch1.md) 9 项通过。隔离 API 17 步和 Chromium 29 步通过。模拟 Pi 记录普通消息 1 次、显式 Goal 2 次，分别核对[重启行为](audit/phase1-restart-batch1.md)。阶段 2 先推进工具、模型目录和审批界面。阶段 1 的剩余缺口仍按逐项记录跟进。
+
 ## 本轮复核
 
 2026-12-23 阶段 1 的 19 项均已有局部实测记录。新增 [A21 远端线程](audit/a21-batch1.md)、[A49 上下文压缩](audit/a49-batch1.md) 和 [A51 额度恢复](audit/a51-batch1.md)。[双客户端审批](audit/phase1-approval-batch1.md)已验证并发单次投递，[磁盘重开](audit/phase1-restart-batch1.md)已核对回执与执行次数，[委派回执](audit/a24-batch1.md)已验证防重复投递。独立远端审批界面、后台预制摘要与跨重启额度定时器仍有缺口。

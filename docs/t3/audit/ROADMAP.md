@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-23 阶段 1 联合复测通过。Rust 工作区 234 项通过，1 项真实 Codex 探测按配置跳过。[双客户端审批](phase1-approval-batch1.md) 9 项通过。隔离 API 17 步和 Chromium 29 步通过。模拟 Pi 记录普通消息 1 次、显式 Goal 2 次，分别核对[重启行为](phase1-restart-batch1.md)。阶段 2 先推进工具、模型目录和审批界面。阶段 1 的剩余缺口仍按逐项记录跟进。
+
 基于 [existing.md](existing.md)（76 项已有模块差距）、[unstarted.md](unstarted.md)（50 项未开始模块）与 [rpc.csv](rpc.csv)（283 条上游 RPC）整理的执行清单。
 
 ## 2026-12-23 静态复核完成

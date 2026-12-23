@@ -1,5 +1,7 @@
 # 阶段 1 联合验证：双客户端审批竞态、重发回执与断线重连（第 1 批）
 
+**2026-12-23 集成复测**　[回执与权限](approval-scope-batch1.md)、[投递失败](approval-delivery-batch1.md)合并后，phase1_approval_race 共 9 项通过。以下 3 项差距是基线复现记录。已拒绝回执缺少请求 ID，无法区分同线程不同请求复用该 ID。真实服务商断管和跨机器审批仍待测。
+
 - 日期：2026-12-23
 - 基线：`5a58de3`（独立工作树分支 `mmq/305f9880`）
 - 阶段：`docs/t3/audit/delivery-matrix.md` 阶段 1 · `docs/t3/audit/ROADMAP.md` 阶段 1 验收条件（A18 / A42 / A36）

@@ -2551,31 +2551,100 @@ async fn execute_effect(
             Ok(EffectOutcome::Completed)
         }
         OutboxEffect::RespondRuntimeRequest {
+            session_id,
             thread_id,
             request_id,
             decision,
             feedback,
             answers,
-            ..
         } => {
-            let Some((session_id, adapter)) = session_manager.get_active(thread_id).await else {
-                return Ok(EffectOutcome::Completed);
+            let failure = match session_manager.get_active(thread_id).await {
+                None => Some((
+                    format!(
+                        "no active provider session for thread {thread_id}; response to runtime request {request_id} was not delivered"
+                    ),
+                    false,
+                    false,
+                )),
+                Some((active_session_id, _)) if active_session_id != *session_id => Some((
+                    format!(
+                        "active provider session {active_session_id} no longer matches expected session {session_id}; response to runtime request {request_id} was not delivered"
+                    ),
+                    false,
+                    false,
+                )),
+                Some((active_session_id, adapter)) => {
+                    let native_request_id = {
+                        let db = orchestrator.db().lock().expect("database mutex poisoned");
+                        ProjectionStore::get_runtime_request(db.connection(), request_id)?
+                            .and_then(|r| r.native_request_id)
+                    };
+                    match adapter
+                        .respond_to_request(ProviderRespondRequestInput {
+                            session_id: active_session_id,
+                            request_id: request_id.clone(),
+                            native_request_id,
+                            decision: *decision,
+                            feedback: feedback.clone(),
+                            answers: answers.clone(),
+                        })
+                        .await
+                    {
+                        Ok(()) => None,
+                        Err(err) => {
+                            let can_retry = match &err {
+                                cgear_contracts::ProviderAdapterError::SessionClosed(_) => false,
+                                cgear_contracts::ProviderAdapterError::RequestResponseFailed(
+                                    detail,
+                                ) => {
+                                    let lower = detail.to_ascii_lowercase();
+                                    !lower.contains("no pending")
+                                        && !lower.contains("unsupported")
+                                        && !lower.contains("not found")
+                                        && !lower.contains("already resolved")
+                                        && !lower.contains("session closed")
+                                }
+                                _ => true,
+                            };
+                            let has_active_session = session_manager
+                                .get_active(thread_id)
+                                .await
+                                .is_some_and(|(sid, _)| sid == *session_id);
+                            Some((
+                                format!(
+                                    "provider rejected response for runtime request {request_id}: {err}"
+                                ),
+                                can_retry,
+                                has_active_session,
+                            ))
+                        }
+                    }
+                }
             };
-            let native_request_id = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                ProjectionStore::get_runtime_request(db.connection(), request_id)?
-                    .and_then(|r| r.native_request_id)
-            };
-            adapter
-                .respond_to_request(ProviderRespondRequestInput {
-                    session_id,
-                    request_id: request_id.clone(),
-                    native_request_id,
-                    decision: *decision,
-                    feedback: feedback.clone(),
-                    answers: answers.clone(),
-                })
-                .await?;
+            if let Some((msg, can_retry, has_active_session)) = failure {
+                if let Err(record_err) = orchestrator
+                    .record_runtime_request_delivery_failure(
+                        thread_id,
+                        request_id,
+                        Some(session_id),
+                        *decision,
+                        feedback.as_deref(),
+                        answers.as_ref(),
+                        &msg,
+                        can_retry,
+                        has_active_session,
+                    )
+                    .await
+                {
+                    warn!(
+                        thread_id = %thread_id,
+                        request_id = %request_id,
+                        error = %record_err,
+                        "failed to record runtime request delivery failure"
+                    );
+                }
+                return Err(anyhow::anyhow!(msg));
+            }
             Ok(EffectOutcome::Completed)
         }
         OutboxEffect::CloseSession {

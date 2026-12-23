@@ -15,7 +15,7 @@ use cgear_contracts::{
     ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
     WorkspaceBinding, WorkspaceMode, narrow_runtime_mode,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -417,12 +417,22 @@ impl Orchestrator {
             }
             _ => {}
         }
+        let expected_receipt = CommandReceiptExpectation::from_command(&command);
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
             thread_id,
             run_id,
         } = command
         {
+            {
+                let db = self.db.lock().expect("database mutex poisoned");
+                if let Some(existing) =
+                    ProjectionStore::get_command_receipt(db.connection(), &command_id)?
+                {
+                    verify_existing_command_receipt(db.connection(), &expected_receipt, &existing)?;
+                    return Ok(existing);
+                }
+            }
             if let Some(origin) = caller_link_origin.as_ref().filter(|o| o.fenced) {
                 let allowed = {
                     let db = self.db.lock().expect("database mutex poisoned");
@@ -434,42 +444,60 @@ impl Orchestrator {
                         })
                 };
                 if !allowed {
-                    let outcome = self.sink.commit_command_with(&command_id, move |_| {
-                        Ok(CommandDecision::Reject {
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id: thread_id.to_string(),
-                            command_type: "checkpointRollback".to_owned(),
-                            error: "fenced peer link cannot roll back a thread owned by another origin".to_owned(),
-                        })
-                    })?;
+                    let outcome = self.sink.commit_command_checked(
+                        &command_id,
+                        |tx, existing| {
+                            verify_existing_command_receipt(tx, &expected_receipt, existing)
+                        },
+                        move |_| {
+                            Ok(CommandDecision::Reject {
+                                aggregate_kind: AggregateKind::Thread,
+                                aggregate_id: thread_id.to_string(),
+                                command_type: "checkpointRollback".to_owned(),
+                                error: "fenced peer link cannot roll back a thread owned by another origin".to_owned(),
+                            })
+                        },
+                    )?;
                     return Ok(outcome.receipt);
                 }
             }
             match self.execute_checkpoint_rollback(&thread_id, &run_id).await {
                 Ok(()) => {
                     let commit_cmd_id = command_id.clone();
-                    let outcome = self.sink.commit_command_with(&command_id, move |_| {
-                        Ok(CommandDecision::Commit(CommandCommit {
-                            command_id: commit_cmd_id,
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id: thread_id.to_string(),
-                            command_type: "checkpointRollback".to_owned(),
-                            events: Vec::new(),
-                            effects: Vec::new(),
-                            notifications: Vec::new(),
-                        }))
-                    })?;
+                    let outcome = self.sink.commit_command_checked(
+                        &command_id,
+                        |tx, existing| {
+                            verify_existing_command_receipt(tx, &expected_receipt, existing)
+                        },
+                        move |_| {
+                            Ok(CommandDecision::Commit(CommandCommit {
+                                command_id: commit_cmd_id,
+                                aggregate_kind: AggregateKind::Thread,
+                                aggregate_id: thread_id.to_string(),
+                                command_type: "checkpointRollback".to_owned(),
+                                events: Vec::new(),
+                                effects: Vec::new(),
+                                notifications: Vec::new(),
+                            }))
+                        },
+                    )?;
                     return Ok(outcome.receipt);
                 }
                 Err(err) => {
-                    let outcome = self.sink.commit_command_with(&command_id, move |_| {
-                        Ok(CommandDecision::Reject {
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id: thread_id.to_string(),
-                            command_type: "checkpointRollback".to_owned(),
-                            error: err.to_string(),
-                        })
-                    })?;
+                    let outcome = self.sink.commit_command_checked(
+                        &command_id,
+                        |tx, existing| {
+                            verify_existing_command_receipt(tx, &expected_receipt, existing)
+                        },
+                        move |_| {
+                            Ok(CommandDecision::Reject {
+                                aggregate_kind: AggregateKind::Thread,
+                                aggregate_id: thread_id.to_string(),
+                                command_type: "checkpointRollback".to_owned(),
+                                error: err.to_string(),
+                            })
+                        },
+                    )?;
                     return Ok(outcome.receipt);
                 }
             }
@@ -487,43 +515,51 @@ impl Orchestrator {
             Ok(ws) => ws,
             Err((aggregate_id, error)) => {
                 let command_type = command.command_type().to_owned();
-                let outcome = self.sink.commit_command_with(&command_id, move |_| {
-                    Ok(CommandDecision::Reject {
-                        aggregate_kind: AggregateKind::Thread,
-                        aggregate_id,
-                        command_type,
-                        error,
-                    })
-                })?;
+                let outcome = self.sink.commit_command_checked(
+                    &command_id,
+                    |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
+                    move |_| {
+                        Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id,
+                            command_type,
+                            error,
+                        })
+                    },
+                )?;
                 return Ok(outcome.receipt);
             }
         };
 
         let mut lifecycle_cleanup: Option<ThreadLifecycleCleanup> = None;
-        let outcome = self.sink.commit_command_with(&command_id, |tx| {
-            // Check the failed run in the same transaction that would start its continuation.
-            if let Some(failed) = usage_limit_run {
-                let OrchestrationCommand::RunSendMessage { thread_id, .. } = &command else {
-                    anyhow::bail!("usage-limit continuation requires a message");
-                };
-                if !crate::effect_worker::is_usage_limit_retry_eligible(tx, thread_id, failed)? {
-                    return Ok(CommandDecision::Reject {
-                        aggregate_kind: AggregateKind::Thread,
-                        aggregate_id: thread_id.to_string(),
-                        command_type: command.command_type().to_owned(),
-                        error: "Usage-limit continuation is no longer eligible.".to_owned(),
-                    });
+        let outcome = self.sink.commit_command_checked(
+            &command_id,
+            |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
+            |tx| {
+                // Check the failed run in the same transaction that would start its continuation.
+                if let Some(failed) = usage_limit_run {
+                    let OrchestrationCommand::RunSendMessage { thread_id, .. } = &command else {
+                        anyhow::bail!("usage-limit continuation requires a message");
+                    };
+                    if !crate::effect_worker::is_usage_limit_retry_eligible(tx, thread_id, failed)? {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type: command.command_type().to_owned(),
+                            error: "Usage-limit continuation is no longer eligible.".to_owned(),
+                        });
+                    }
                 }
-            }
-            build_command(
-                tx,
-                command,
-                max_mode,
-                caller_link_origin.as_ref(),
-                prepared_workspace,
-                &mut lifecycle_cleanup,
-            )
-        })?;
+                build_command(
+                    tx,
+                    command,
+                    max_mode,
+                    caller_link_origin.as_ref(),
+                    prepared_workspace,
+                    &mut lifecycle_cleanup,
+                )
+            },
+        )?;
         let cleanup = if !outcome.already_applied
             && outcome.receipt.status == CommandReceiptStatus::Accepted
         {
@@ -1085,6 +1121,192 @@ impl Orchestrator {
         })?;
 
         updated.context("failed to mark handoff failed")
+    }
+
+    /// Records a failed `RespondRuntimeRequest` provider delivery without auto-retrying.
+    ///
+    /// Reopens the request to `Pending` only when the failure is retryable, the same live
+    /// provider session is still active, and the owning thread/run are still active. Otherwise
+    /// marks the request `Cancelled` so it never stays falsely resolved, emits a deterministic
+    /// `TurnItem::Error`, and keeps request/item/thread/pending counts consistent without
+    /// resurrecting terminal or archived threads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_runtime_request_delivery_failure(
+        &self,
+        thread_id: &ThreadId,
+        request_id: &cgear_contracts::RequestId,
+        effect_session_id: Option<&cgear_contracts::SessionId>,
+        effect_decision: Option<ApprovalDecision>,
+        effect_feedback: Option<&str>,
+        effect_answers: Option<&serde_json::Value>,
+        message: &str,
+        can_retry: bool,
+        has_active_session: bool,
+    ) -> Result<()> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let message = message.to_owned();
+
+        self.sink.write_internal_with(|tx| {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            let Some(mut req) = ProjectionStore::get_runtime_request(tx, request_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            if req.thread_id != *thread_id {
+                return Ok(InternalWrite::default());
+            }
+            if req.status == RequestStatus::Pending {
+                return Ok(InternalWrite::default());
+            }
+
+            let matches_attempt = req.decision == effect_decision
+                && req.feedback.as_deref() == effect_feedback
+                && req.answers.as_ref() == effect_answers;
+            if !matches_attempt {
+                return Ok(InternalWrite::default());
+            }
+
+            let thread_is_active = thread.archived_at.is_none()
+                && matches!(
+                    thread.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                );
+            let run_is_active = match req.run_id.as_ref() {
+                Some(run_id) => {
+                    thread.active_run_id.as_ref() == Some(run_id)
+                        && ProjectionStore::get_run(tx, run_id)?
+                            .is_some_and(|run| !run.status.is_terminal())
+                }
+                None => thread.active_run_id.is_some(),
+            };
+            let session_is_active = has_active_session
+                && ProjectionStore::get_active_provider_session(tx, thread_id)?.is_some_and(
+                    |session| {
+                        effect_session_id
+                            .is_none_or(|expected| session.session_id == *expected)
+                    },
+                );
+
+            let mut events = Vec::new();
+            let retryable = if req.status == RequestStatus::Cancelled {
+                // Preserve requests already cancelled by turn failure/interrupt/restart;
+                // only surface a delivery error for an explicit user `Cancel` response.
+                if !(effect_decision == Some(ApprovalDecision::Cancel)
+                    && req.decision == Some(ApprovalDecision::Cancel))
+                {
+                    return Ok(InternalWrite::default());
+                }
+                false
+            } else {
+                let reopen = can_retry && thread_is_active && run_is_active && session_is_active;
+                let new_status = if reopen {
+                    RequestStatus::Pending
+                } else {
+                    RequestStatus::Cancelled
+                };
+                req.status = new_status;
+                req.decision = None;
+                req.feedback = None;
+                req.answers = None;
+                req.answered_by = None;
+                req.resolved_at = if reopen { None } else { Some(now.clone()) };
+                ProjectionStore::upsert_runtime_request(tx, &req)?;
+
+                if let Some(ref item_id) = req.turn_item_id
+                    && let Some(TurnItem::RuntimeRequest {
+                        id,
+                        thread_id: tid,
+                        run_id,
+                        request_id: rid,
+                        kind,
+                        prompt,
+                        reason,
+                        questions,
+                        created_at,
+                        ..
+                    }) = ProjectionStore::get_turn_item(tx, item_id)?
+                {
+                    let updated_item = TurnItem::RuntimeRequest {
+                        id,
+                        thread_id: tid,
+                        run_id,
+                        request_id: rid,
+                        kind,
+                        status: new_status,
+                        prompt,
+                        reason,
+                        questions,
+                        decision: None,
+                        answers: None,
+                        created_at,
+                        resolved_at: if reopen { None } else { Some(now.clone()) },
+                    };
+                    ProjectionStore::upsert_turn_item(tx, &updated_item)?;
+                    events.push(thread_event(
+                        thread_id,
+                        OrchestrationEvent::TurnItemUpserted { item: updated_item },
+                    ));
+                }
+
+                events.push(thread_event(
+                    thread_id,
+                    OrchestrationEvent::RuntimeRequestUpdated {
+                        request: req.clone(),
+                    },
+                ));
+                reopen
+            };
+
+            let err_item = TurnItem::Error {
+                id: TurnItemId::new(format!(
+                    "turn-item:runtime-request-delivery-failure:{request_id}"
+                )),
+                thread_id: thread_id.clone(),
+                run_id: req.run_id.clone(),
+                message: message.clone(),
+                code: Some("runtime_request_delivery_failed".to_owned()),
+                retryable,
+                created_at: now.clone(),
+            };
+            ProjectionStore::upsert_turn_item(tx, &err_item)?;
+            events.push(thread_event(
+                thread_id,
+                OrchestrationEvent::TurnItemUpserted { item: err_item },
+            ));
+
+            let remaining = ProjectionStore::count_pending_requests(tx, thread_id)?;
+            thread.pending_request_count = remaining;
+            thread.item_count = ProjectionStore::count_turn_items(tx, thread_id)?;
+            if retryable {
+                thread.status = ThreadStatus::WaitingApproval;
+                thread.last_error = Some(message);
+            } else if thread_is_active {
+                if remaining == 0 && thread.status == ThreadStatus::WaitingApproval {
+                    thread.status = if run_is_active {
+                        ThreadStatus::Running
+                    } else {
+                        ThreadStatus::Idle
+                    };
+                }
+                thread.last_error = Some(message);
+            } else if thread.last_error.is_none() {
+                thread.last_error = Some(message);
+            }
+            thread.updated_at = now;
+            events.push(thread_event(
+                thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            ));
+
+            Ok(InternalWrite {
+                events,
+                ..Default::default()
+            })
+        })?;
+
+        Ok(())
     }
 
     /// Idempotently adopts a transferred thread on this host (keyed by `payload.handoff_id`).
@@ -3710,6 +3932,302 @@ fn list_non_stopped_provider_session_ids(
     Ok(ids)
 }
 
+#[derive(Debug, Clone)]
+enum ExpectedAggregate {
+    Exact {
+        kind: AggregateKind,
+        id: String,
+    },
+    ThreadFork {
+        source_thread_id: String,
+        new_thread_id: String,
+    },
+    ThreadMergeFork {
+        fork_thread_id: String,
+        target_thread_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CommandReceiptExpectation {
+    command_type: &'static str,
+    aggregate: ExpectedAggregate,
+    runtime_request_id: Option<String>,
+}
+
+impl CommandReceiptExpectation {
+    fn from_command(command: &OrchestrationCommand) -> Self {
+        let command_type = command.command_type();
+        let (aggregate, runtime_request_id) = match command {
+            OrchestrationCommand::ProjectCreate { project_id, .. }
+            | OrchestrationCommand::ProjectUpdate { project_id, .. }
+            | OrchestrationCommand::ProjectDelete { project_id, .. } => (
+                ExpectedAggregate::Exact {
+                    kind: AggregateKind::Project,
+                    id: project_id.to_string(),
+                },
+                None,
+            ),
+            OrchestrationCommand::ThreadCreate { thread_id, .. }
+            | OrchestrationCommand::ThreadUpdate { thread_id, .. }
+            | OrchestrationCommand::ThreadArchive { thread_id, .. }
+            | OrchestrationCommand::ThreadUnarchive { thread_id, .. }
+            | OrchestrationCommand::ThreadDelete { thread_id, .. }
+            | OrchestrationCommand::RunSendMessage { thread_id, .. }
+            | OrchestrationCommand::RunSteer { thread_id, .. }
+            | OrchestrationCommand::RunInterrupt { thread_id, .. }
+            | OrchestrationCommand::QueueResume { thread_id, .. }
+            | OrchestrationCommand::RunStartQueued { thread_id, .. }
+            | OrchestrationCommand::RunCancelQueued { thread_id, .. }
+            | OrchestrationCommand::RunPromoteQueuedToSteer { thread_id, .. }
+            | OrchestrationCommand::RunEditQueued { thread_id, .. }
+            | OrchestrationCommand::RunReorderQueued { thread_id, .. }
+            | OrchestrationCommand::CheckpointRollback { thread_id, .. }
+            | OrchestrationCommand::ThreadGoalUpdate { thread_id, .. }
+            | OrchestrationCommand::ThreadCompact { thread_id, .. } => (
+                ExpectedAggregate::Exact {
+                    kind: AggregateKind::Thread,
+                    id: thread_id.to_string(),
+                },
+                None,
+            ),
+            OrchestrationCommand::RuntimeRequestRespond {
+                thread_id,
+                request_id,
+                ..
+            } => (
+                ExpectedAggregate::Exact {
+                    kind: AggregateKind::Thread,
+                    id: thread_id.to_string(),
+                },
+                Some(request_id.to_string()),
+            ),
+            OrchestrationCommand::DelegatedTaskCreate {
+                parent_thread_id, ..
+            }
+            | OrchestrationCommand::DelegatedTaskCancel {
+                parent_thread_id, ..
+            }
+            | OrchestrationCommand::DelegatedTaskUpdateWakePolicy {
+                parent_thread_id, ..
+            }
+            | OrchestrationCommand::DelegatedTaskDisposeNotification {
+                parent_thread_id, ..
+            } => (
+                ExpectedAggregate::Exact {
+                    kind: AggregateKind::Thread,
+                    id: parent_thread_id.to_string(),
+                },
+                None,
+            ),
+            OrchestrationCommand::ThreadFork {
+                source_thread_id,
+                new_thread_id,
+                ..
+            } => (
+                ExpectedAggregate::ThreadFork {
+                    source_thread_id: source_thread_id.to_string(),
+                    new_thread_id: new_thread_id.to_string(),
+                },
+                None,
+            ),
+            OrchestrationCommand::ThreadMergeFork {
+                fork_thread_id,
+                target_thread_id,
+                ..
+            } => (
+                ExpectedAggregate::ThreadMergeFork {
+                    fork_thread_id: fork_thread_id.to_string(),
+                    target_thread_id: target_thread_id.as_ref().map(ToString::to_string),
+                },
+                None,
+            ),
+        };
+        Self {
+            command_type,
+            aggregate,
+            runtime_request_id,
+        }
+    }
+}
+
+fn aggregate_kind_label(kind: AggregateKind) -> &'static str {
+    match kind {
+        AggregateKind::Project => "project",
+        AggregateKind::Thread => "thread",
+    }
+}
+
+fn runtime_mode_label(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::ApprovalRequired => "approval-required",
+        RuntimeMode::AutoAcceptEdits => "auto-accept-edits",
+        RuntimeMode::Auto => "auto",
+        RuntimeMode::FullAccess => "full-access",
+    }
+}
+
+fn approval_decision_label(decision: ApprovalDecision) -> &'static str {
+    match decision {
+        ApprovalDecision::Accept => "accept",
+        ApprovalDecision::AcceptForSession => "acceptForSession",
+        ApprovalDecision::AcceptAlways => "acceptAlways",
+        ApprovalDecision::Decline => "decline",
+        ApprovalDecision::Cancel => "cancel",
+    }
+}
+
+#[derive(Debug)]
+pub struct CommandIdConflict(String);
+
+impl std::fmt::Display for CommandIdConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CommandIdConflict {}
+
+fn verify_existing_command_receipt(
+    conn: &Connection,
+    expected: &CommandReceiptExpectation,
+    existing: &CommandReceipt,
+) -> Result<()> {
+    if existing.command_type != expected.command_type {
+        return Err(CommandIdConflict(format!(
+            "Command {} was already handled as {} for {} {} and cannot be replayed as {}.",
+            existing.command_id,
+            existing.command_type,
+            aggregate_kind_label(existing.aggregate_kind),
+            existing.aggregate_id,
+            expected.command_type,
+        )).into());
+    }
+
+    let aggregate_ok = match &expected.aggregate {
+        ExpectedAggregate::Exact { kind, id } => {
+            existing.aggregate_kind == *kind && existing.aggregate_id == *id
+        }
+        ExpectedAggregate::ThreadFork {
+            source_thread_id,
+            new_thread_id,
+        } => {
+            existing.aggregate_kind == AggregateKind::Thread
+                && (existing.aggregate_id == *new_thread_id
+                    || (existing.status == CommandReceiptStatus::Rejected
+                        && existing.aggregate_id == *source_thread_id))
+        }
+        ExpectedAggregate::ThreadMergeFork {
+            fork_thread_id,
+            target_thread_id,
+        } => {
+            if existing.aggregate_kind != AggregateKind::Thread {
+                false
+            } else if let Some(target) = target_thread_id {
+                existing.aggregate_id == *target
+                    || (existing.status == CommandReceiptStatus::Rejected
+                        && existing.aggregate_id == *fork_thread_id)
+            } else {
+                let parent_id = ProjectionStore::get_thread_shell(
+                    conn,
+                    &ThreadId::new(fork_thread_id.clone()),
+                )?
+                .and_then(|t| t.lineage.parent_thread_id);
+                parent_id
+                    .as_ref()
+                    .is_some_and(|parent| existing.aggregate_id == parent.as_str())
+                    || (existing.status == CommandReceiptStatus::Rejected
+                        && existing.aggregate_id == *fork_thread_id)
+            }
+        }
+    };
+
+    if !aggregate_ok {
+        let target_label = match &expected.aggregate {
+            ExpectedAggregate::Exact { kind, id } => {
+                format!("{} {}", aggregate_kind_label(*kind), id)
+            }
+            ExpectedAggregate::ThreadFork { new_thread_id, .. } => {
+                format!("thread {}", new_thread_id)
+            }
+            ExpectedAggregate::ThreadMergeFork {
+                fork_thread_id,
+                target_thread_id,
+            } => match target_thread_id {
+                Some(target) => format!("thread {}", target),
+                None => format!("thread (fork {})", fork_thread_id),
+            },
+        };
+        return Err(CommandIdConflict(format!(
+            "Command {} was already handled for {} {} and cannot be replayed for {}.",
+            existing.command_id,
+            aggregate_kind_label(existing.aggregate_kind),
+            existing.aggregate_id,
+            target_label,
+        )).into());
+    }
+
+    if let Some(ref request_id) = expected.runtime_request_id
+        && existing.status == CommandReceiptStatus::Accepted
+    {
+        let recorded_request_id = find_recorded_runtime_request_id(conn, &existing.command_id)?;
+        if let Some(recorded) = recorded_request_id
+            && recorded != *request_id
+        {
+            return Err(CommandIdConflict(format!(
+                "Command {} was already handled for runtime request {} on thread {} and cannot be replayed for {}.",
+                existing.command_id,
+                recorded,
+                existing.aggregate_id,
+                request_id,
+            )).into());
+        }
+    }
+
+    Ok(())
+}
+
+fn find_recorded_runtime_request_id(
+    conn: &Connection,
+    command_id: &CommandId,
+) -> Result<Option<String>> {
+    let event_payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM events
+             WHERE command_id = ?1 AND event_type = 'runtimeRequestUpdated'
+             ORDER BY sequence DESC LIMIT 1",
+            [command_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to query recorded runtimeRequestUpdated event")?;
+    if let Some(payload) = event_payload {
+        let event: OrchestrationEvent = serde_json::from_str(&payload)
+            .context("failed to parse recorded runtimeRequestUpdated event")?;
+        if let OrchestrationEvent::RuntimeRequestUpdated { request } = event {
+            return Ok(Some(request.id.to_string()));
+        }
+    }
+    let effect_payload: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM effect_outbox
+             WHERE command_id = ?1 AND effect_type = 'respondRuntimeRequest'
+             LIMIT 1",
+            [command_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to query recorded respondRuntimeRequest outbox payload")?;
+    if let Some(payload) = effect_payload {
+        let effect: OutboxEffect = serde_json::from_str(&payload)
+            .context("failed to parse recorded respondRuntimeRequest outbox payload")?;
+        if let OutboxEffect::RespondRuntimeRequest { request_id, .. } = effect {
+            return Ok(Some(request_id.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 fn build_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
@@ -6031,8 +6549,9 @@ fn build_command(
             answers,
             answered_by,
         } => {
-            if let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
-                && let Some(err) = check_link_origin_for_thread(fencing_origin, &thread)
+            let thread_shell = ProjectionStore::get_thread_shell(tx, &thread_id)?;
+            if let Some(ref thread) = thread_shell
+                && let Some(err) = check_link_origin_for_thread(fencing_origin, thread)
             {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -6066,6 +6585,46 @@ fn build_command(
                     error: format!("runtime request {request_id} is already resolved"),
                 });
             }
+            // Enforce caller runtime-mode ceiling against the asking turn's mode (upstream refuseAboveDispatchModeLimit).
+            let target_mode = if let Some(ref run_id) = req.run_id
+                && let Some(run) = ProjectionStore::get_run(tx, run_id)?
+            {
+                run.runtime_mode
+            } else if let Some(ref thread) = thread_shell {
+                thread.runtime_mode
+            } else {
+                RuntimeMode::ApprovalRequired
+            };
+            if target_mode.is_above(max_mode) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot respond to runtime request {request_id}: turn runtime mode {} exceeds caller ceiling {}",
+                        runtime_mode_label(target_mode),
+                        runtime_mode_label(max_mode),
+                    ),
+                });
+            }
+            // Persistent/session-wide approvals auto-approve future matching actions across all providers.
+            // Until AuthScope::AccessWrite (upstream CanRememberProjectApproval) is threaded into Orchestrator,
+            // require full-access matching settings_api::require_path_admin and handoff.rs.
+            if let Some(d @ (ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways)) =
+                decision
+                && max_mode != RuntimeMode::FullAccess
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot grant {} with caller runtime mode ceiling {}; full-access is required",
+                        approval_decision_label(d),
+                        runtime_mode_label(max_mode),
+                    ),
+                });
+            }
             let new_status = match (decision, answers.is_some()) {
                 (
                     Some(
@@ -6088,6 +6647,14 @@ fn build_command(
                 }
             };
 
+            let Some(session) = ProjectionStore::get_active_provider_session(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: "no active provider session for runtime request".to_owned(),
+                });
+            };
             req.status = new_status;
             req.decision = decision;
             req.feedback = feedback.clone();
@@ -6175,20 +6742,17 @@ fn build_command(
                 ));
             }
 
-            let mut effects = Vec::new();
-            if let Some(session) = ProjectionStore::get_active_provider_session(tx, &thread_id)? {
-                effects.push(PendingEffect::new(
-                    thread_id.clone(),
-                    OutboxEffect::RespondRuntimeRequest {
-                        session_id: session.session_id,
-                        thread_id,
-                        request_id,
-                        decision,
-                        feedback,
-                        answers,
-                    },
-                ));
-            }
+            let effects = vec![PendingEffect::new(
+                thread_id.clone(),
+                OutboxEffect::RespondRuntimeRequest {
+                    session_id: session.session_id,
+                    thread_id,
+                    request_id,
+                    decision,
+                    feedback,
+                    answers,
+                },
+            )];
 
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,

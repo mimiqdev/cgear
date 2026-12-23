@@ -194,6 +194,9 @@ struct FailingRespondAdapter {
     events: tokio::sync::Mutex<Option<UnboundedSender<ProviderEvent>>>,
     respond_calls: Arc<AtomicUsize>,
     next_native_id: String,
+    fail_remaining: AtomicUsize,
+    error_message: String,
+    gate: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
 }
 
 impl FailingRespondAdapter {
@@ -207,7 +210,47 @@ impl FailingRespondAdapter {
             events: tokio::sync::Mutex::new(None),
             respond_calls,
             next_native_id: next_native_id.to_owned(),
+            fail_remaining: AtomicUsize::new(usize::MAX),
+            error_message: "simulated provider transport error".to_owned(),
+            gate: None,
         }
+    }
+
+    fn with_fail_count(mut self, count: usize) -> Self {
+        self.fail_remaining = AtomicUsize::new(count);
+        self
+    }
+
+    fn with_error_message(mut self, message: &str) -> Self {
+        self.error_message = message.to_owned();
+        self
+    }
+
+    fn with_gate(
+        mut self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: Arc<tokio::sync::Barrier>,
+    ) -> Self {
+        self.gate = Some((entered, release));
+        self
+    }
+
+    async fn emit_turn_failed(&self, thread_id: &str, run_id: &str, message: &str) {
+        let tx = self
+            .events
+            .lock()
+            .await
+            .clone()
+            .expect("active event sink");
+        let _ = tx.send(ProviderEvent::TurnFailed {
+            thread_id: cgear_contracts::ThreadId::new(thread_id),
+            run_id: cgear_contracts::RunId::new(run_id),
+            native_turn_id: Some("turn-fail-1".to_owned()),
+            message: message.to_owned(),
+            code: Some("adapter_crash".to_owned()),
+            retryable: false,
+            failed_at: IsoDateTime::now(),
+        });
     }
 }
 
@@ -293,9 +336,27 @@ impl ProviderAdapter for FailingRespondAdapter {
         _input: ProviderRespondRequestInput,
     ) -> Result<(), ProviderAdapterError> {
         self.respond_calls.fetch_add(1, Ordering::SeqCst);
-        Err(ProviderAdapterError::RequestResponseFailed(
-            "simulated provider transport error".to_owned(),
-        ))
+        if let Some((ref entered, ref release)) = self.gate {
+            entered.wait().await;
+            release.wait().await;
+        }
+        let mut current = self.fail_remaining.load(Ordering::SeqCst);
+        while current > 0 {
+            match self.fail_remaining.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Err(ProviderAdapterError::RequestResponseFailed(
+                        self.error_message.clone(),
+                    ));
+                }
+                Err(actual) => current = actual,
+            }
+        }
+        Ok(())
     }
 
     async fn close_session(&self, _session_id: &SessionId) -> Result<(), ProviderAdapterError> {
@@ -1713,31 +1774,49 @@ async fn approval_edge_cases_cross_request_command_id_and_mode_ceiling() {
     assert_eq!(receipt_1["aggregateId"], thread_1);
     h.wait_for_approval_log_for("native-edge-1", 1).await;
 
-    // Reusing `cmd-edge-shared-id` on thread_2 / req_2 currently returns thread_1's cached Accepted
-    // receipt because `event_sink.rs:212` returns the existing receipt without verifying
-    // `aggregate_id` / `command_type` / payload match (gap vs upstream Orchestrator.ts:473).
+    // 5a: Cross-thread command_id reuse must fail with a conflict error without altering the
+    // original receipt or touching thread_2 (aligned with upstream Orchestrator.ts:473 / :19380).
     let (st2, reused_cross) = client_admin
         .dispatch_http(
             &respond_command("cmd-edge-shared-id", thread_2, &req_2_id, "decline"),
             &[],
         )
         .await;
-    assert_eq!(st2, 200);
-    assert_eq!(reused_cross["status"], "accepted");
-    assert_eq!(
-        reused_cross["aggregateId"], thread_1,
-        "documented gap: cross-thread command_id replay returns thread_1's cached receipt"
+    assert_eq!(st2, 409, "cross-thread command_id reuse must fail: {reused_cross}");
+    assert_eq!(reused_cross["code"], "command_id_conflict");
+    assert_eq!(reused_cross["retryable"], false);
+    let cross_msg = reused_cross["message"].as_str().unwrap_or_default();
+    assert!(
+        cross_msg.contains("cmd-edge-shared-id")
+            && cross_msg.contains(thread_1)
+            && cross_msg.contains(thread_2),
+        "unexpected cross-thread conflict error: {reused_cross}"
     );
     assert_eq!(
         h.approval_log_for("native-edge-2").len(),
         0,
-        "thread_2 provider must not receive a reply from the stale cached receipt"
+        "thread_2 provider must not receive a reply from the conflicting command_id"
     );
     let detail_2_pending = client_admin.get_thread_detail(thread_2).await;
     assert_eq!(detail_2_pending["thread"]["pendingRequestCount"], 1);
 
-    // 5b: Low-ceiling session (`ApprovalRequired`) sending `acceptAlways` (characterizes gap vs
-    // upstream Orchestrator.ts:13639 / refuseAboveDispatchModeLimit).
+    // Same-thread, same-request retry with original command_id must remain idempotent and return
+    // the exact original receipt untouched (even with a different decision payload).
+    let (st_retry_1, retry_receipt_1) = client_admin
+        .dispatch_http(
+            &respond_command("cmd-edge-shared-id", thread_1, &req_1_id, "decline"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_retry_1, 200);
+    assert_eq!(
+        retry_receipt_1, receipt_1,
+        "same-request retry must return the exact original receipt"
+    );
+
+    // 5b: Low-ceiling session (`ApprovalRequired`) sending `acceptAlways` or `acceptForSession`
+    // must be rejected without consuming the pending request (aligned with upstream
+    // Orchestrator.ts:13639 / C-Gear full-access ceiling policy).
     let (st_low, low_receipt) = client_low
         .dispatch_http(
             &respond_command("cmd-edge-low-accept-always", thread_2, &req_2_id, "acceptAlways"),
@@ -1746,9 +1825,62 @@ async fn approval_edge_cases_cross_request_command_id_and_mode_ceiling() {
         .await;
     assert_eq!(st_low, 200);
     assert_eq!(
-        low_receipt["status"], "accepted",
-        "documented gap: RuntimeRequestRespond does not enforce caller_max_mode / acceptAlways permission"
+        low_receipt["status"], "rejected",
+        "restricted session acceptAlways must be rejected: {low_receipt}"
     );
+    assert!(
+        low_receipt["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("acceptAlways") && e.contains("full-access")),
+        "unexpected acceptAlways rejection error: {low_receipt}"
+    );
+    // Retrying the rejected command_id on the same request returns the exact original rejection receipt.
+    let (st_low_retry, low_retry) = client_low
+        .dispatch_http(
+            &respond_command("cmd-edge-low-accept-always", thread_2, &req_2_id, "acceptAlways"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_low_retry, 200);
+    assert_eq!(low_retry, low_receipt);
+
+    let (st_low_sess, low_sess_receipt) = client_low
+        .dispatch_http(
+            &respond_command(
+                "cmd-edge-low-accept-session",
+                thread_2,
+                &req_2_id,
+                "acceptForSession",
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(st_low_sess, 200);
+    assert_eq!(
+        low_sess_receipt["status"], "rejected",
+        "restricted session acceptForSession must be rejected: {low_sess_receipt}"
+    );
+    assert!(
+        low_sess_receipt["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("acceptForSession") && e.contains("full-access")),
+        "unexpected acceptForSession rejection error: {low_sess_receipt}"
+    );
+    assert_eq!(h.approval_log_for("native-edge-2").len(), 0);
+    assert_eq!(
+        client_admin.get_thread_detail(thread_2).await["thread"]["pendingRequestCount"],
+        1
+    );
+
+    // Full-access admin session can still grant acceptAlways on the pending request.
+    let (st_admin_2, receipt_2) = client_admin
+        .dispatch_http(
+            &respond_command("cmd-edge-admin-2", thread_2, &req_2_id, "acceptAlways"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_admin_2, 200);
+    assert_eq!(receipt_2["status"], "accepted", "admin acceptAlways failed: {receipt_2}");
     let logged_2 = h.wait_for_approval_log_for("native-edge-2", 1).await;
     assert_eq!(logged_2.len(), 1);
     assert_eq!(logged_2[0]["confirmed"], true);
@@ -1757,6 +1889,75 @@ async fn approval_edge_cases_cross_request_command_id_and_mode_ceiling() {
     let detail_2_b = client_low.get_thread_detail(thread_2).await;
     assert_dual_detail_converged(&detail_2_a, &detail_2_b, &req_2_id, "approved", "acceptAlways");
 
+    // 5a-bis: Same-thread, cross-request command_id reuse on an accepted RuntimeRequestRespond
+    // must fail with a conflict error without altering the original receipt or answering the new request.
+    let req_2b = h
+        .trigger_approval(&client_admin, thread_2, "native-edge-2b")
+        .await;
+    let req_2b_id = req_2b["id"].as_str().unwrap().to_owned();
+    let (st_cross_req, cross_req_err) = client_admin
+        .dispatch_http(
+            &respond_command("cmd-edge-admin-2", thread_2, &req_2b_id, "decline"),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        st_cross_req, 409,
+        "same-thread cross-request command_id reuse must fail: {cross_req_err}"
+    );
+    let cross_req_msg = cross_req_err["message"].as_str().unwrap_or_default();
+    assert!(
+        cross_req_msg.contains("cmd-edge-admin-2")
+            && cross_req_msg.contains(&req_2_id)
+            && cross_req_msg.contains(&req_2b_id),
+        "unexpected cross-request conflict error: {cross_req_err}"
+    );
+    assert_eq!(h.approval_log_for("native-edge-2b").len(), 0);
+    assert_eq!(
+        client_admin.get_thread_detail(thread_2).await["thread"]["pendingRequestCount"],
+        1
+    );
+    let (st_retry_2, retry_receipt_2) = client_admin
+        .dispatch_http(
+            &respond_command("cmd-edge-admin-2", thread_2, &req_2_id, "acceptAlways"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_retry_2, 200);
+    assert_eq!(retry_receipt_2, receipt_2);
+
+    // 5b-bis: Restricted session (`ApprovalRequired`) cannot answer even a one-time `accept`
+    // on a turn whose runtime mode (`full-access`) exceeds its ceiling.
+    let thread_3 = "thread-edge-3-full";
+    h.create_project_and_thread(&client_admin, "pi", "proj-edge-3", thread_3, "full-access")
+        .await;
+    let req_3 = h
+        .trigger_approval(&client_admin, thread_3, "native-edge-3")
+        .await;
+    let req_3_id = req_3["id"].as_str().unwrap().to_owned();
+    let (st_low_above, low_above_receipt) = client_low
+        .dispatch_http(
+            &respond_command("cmd-edge-low-above-mode", thread_3, &req_3_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_low_above, 200);
+    assert_eq!(
+        low_above_receipt["status"], "rejected",
+        "restricted session responding to full-access turn must be rejected: {low_above_receipt}"
+    );
+    assert!(
+        low_above_receipt["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("full-access") && e.contains("approval-required")),
+        "unexpected mode ceiling rejection error: {low_above_receipt}"
+    );
+    assert_eq!(h.approval_log_for("native-edge-3").len(), 0);
+    assert_eq!(
+        client_admin.get_thread_detail(thread_3).await["thread"]["pendingRequestCount"],
+        1
+    );
+
     // Suppress unused env_id warning while verifying descriptor identity is initialized.
     assert!(h.env_id.as_str().starts_with("env_"));
 
@@ -1764,13 +1965,16 @@ async fn approval_edge_cases_cross_request_command_id_and_mode_ceiling() {
 }
 
 #[tokio::test]
-async fn provider_delivery_failure_marks_request_resolved_without_failure_event() {
+async fn provider_delivery_failure_reopens_pending_and_allows_explicit_retry() {
     let respond_calls = Arc::new(AtomicUsize::new(0));
-    let failing = Arc::new(FailingRespondAdapter::new(
-        ProviderInstanceId::new("failing-pi"),
-        Arc::clone(&respond_calls),
-        "native-delivery-fail-1",
-    ));
+    let failing = Arc::new(
+        FailingRespondAdapter::new(
+            ProviderInstanceId::new("failing-pi"),
+            Arc::clone(&respond_calls),
+            "native-delivery-fail-1",
+        )
+        .with_fail_count(1),
+    );
     let h = TestHarness::start_with_extra_provider(
         RuntimeMode::Auto,
         Some((failing, "Failing Pi")),
@@ -1807,7 +2011,7 @@ async fn provider_delivery_failure_marks_request_resolved_without_failure_event(
     assert_eq!(st, 200);
     assert_eq!(receipt["status"], "accepted");
 
-    // Wait for outbox effect to fail once (no automatic retry).
+    // Wait for outbox effect to fail once and confirm there is no silent auto-retry.
     let outbox = h.wait_for_outbox_settled(&request_id).await;
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].1, "failed");
@@ -1819,25 +2023,224 @@ async fn provider_delivery_failure_marks_request_resolved_without_failure_event(
             .is_some_and(|e| e.contains("simulated provider transport error")),
         "unexpected outbox error: {outbox:?}"
     );
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(respond_calls.load(Ordering::SeqCst), 1);
 
-    // Characterized gap vs upstream EffectWorker.ts:555 (`runtime-request.delivery.fail`):
-    // Even though delivery failed, runtime request remains marked `approved`, thread has no
-    // `lastError`, and no delivery-failure item is emitted.
+    // Request, turn item, thread, and pending count must all reflect retryable failure.
     let detail_a = client_a.get_thread_detail(thread_id).await;
     let detail_b = client_b.get_thread_detail(thread_id).await;
-    assert_dual_detail_converged(&detail_a, &detail_b, &request_id, "approved", "accept");
+    assert_eq!(detail_a, detail_b, "client A and B ThreadDetail diverged");
+    assert_eq!(detail_a["thread"]["status"], "waiting_approval");
+    assert_eq!(detail_a["thread"]["pendingRequestCount"], 1);
+    assert_eq!(
+        detail_a["thread"]["itemCount"].as_u64(),
+        Some(detail_a["items"].as_array().expect("items").len() as u64)
+    );
     assert!(
-        detail_a["thread"]["lastError"].is_null(),
-        "documented gap: no delivery failure surfaced to thread: {}",
+        detail_a["thread"]["lastError"]
+            .as_str()
+            .is_some_and(|e| e.contains("simulated provider transport error")),
+        "missing delivery failure lastError: {}",
         detail_a["thread"]
     );
-    assert_eq!(detail_a["thread"]["status"], "running");
+    let pending_list = detail_a["pendingRequests"]
+        .as_array()
+        .expect("pendingRequests");
+    assert_eq!(pending_list.len(), 1);
+    assert_eq!(pending_list[0]["id"], request_id);
+    assert_eq!(pending_list[0]["status"], "pending");
+    assert!(pending_list[0]["decision"].is_null());
+    assert!(pending_list[0]["resolvedAt"].is_null());
 
-    // Retrying with a new commandId is rejected because the DB already considers it resolved.
-    let (st_retry, retry_rej) = client_b
+    let req_item = find_request_item(&detail_a, &request_id);
+    assert_eq!(req_item["status"], "pending");
+    assert!(req_item["decision"].is_null());
+    assert!(req_item["resolvedAt"].is_null());
+
+    let expected_err_id = format!("turn-item:runtime-request-delivery-failure:{request_id}");
+    let err_item = detail_a["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|it| it["id"].as_str() == Some(expected_err_id.as_str()))
+        .unwrap_or_else(|| panic!("expected delivery failure item {expected_err_id} in {detail_a}"));
+    assert_eq!(err_item["type"], "error");
+    assert_eq!(err_item["code"], "runtime_request_delivery_failed");
+    assert_eq!(err_item["retryable"], true);
+    assert!(
+        err_item["message"]
+            .as_str()
+            .is_some_and(|e| e.contains("simulated provider transport error"))
+    );
+
+    // Explicit retry with a new commandId succeeds and delivers once more.
+    let (st_retry, retry_receipt) = client_b
         .dispatch_http(
             &respond_command("cmd-fail-delivery-retry", thread_id, &request_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_retry, 200);
+    assert_eq!(retry_receipt["status"], "accepted");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let final_outbox = loop {
+        let rows = h.outbox_rows_for_request(&request_id);
+        if rows.len() == 2 && rows.iter().all(|(_, s, _, _)| s == "succeeded" || s == "failed") {
+            break rows;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for retry outbox settlement: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(final_outbox[0].1, "failed");
+    assert_eq!(final_outbox[0].2, 1);
+    assert_eq!(final_outbox[1].1, "succeeded");
+    assert_eq!(final_outbox[1].2, 1);
+    assert_eq!(respond_calls.load(Ordering::SeqCst), 2);
+
+    let after_a = client_a.get_thread_detail(thread_id).await;
+    let after_b = client_b.get_thread_detail(thread_id).await;
+    assert_dual_detail_converged(&after_a, &after_b, &request_id, "approved", "accept");
+    assert_eq!(after_a["thread"]["status"], "running");
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_delivery_without_active_session_fails_without_fake_success() {
+    let respond_calls = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(FailingRespondAdapter::new(
+        ProviderInstanceId::new("failing-pi"),
+        Arc::clone(&respond_calls),
+        "native-no-session-1",
+    ));
+    let h = TestHarness::start_with_extra_provider(
+        RuntimeMode::Auto,
+        Some((failing, "Failing Pi")),
+    )
+    .await;
+
+    let client_a = h
+        .pair_client("nosess-a", default_scopes(), RuntimeMode::Auto)
+        .await;
+    let client_b = h
+        .pair_client("nosess-b", default_scopes(), RuntimeMode::Auto)
+        .await;
+
+    let thread_id = "thread-no-session-delivery";
+    h.create_project_and_thread(
+        &client_a,
+        "failing-pi",
+        "proj-no-session-delivery",
+        thread_id,
+        "approval-required",
+    )
+    .await;
+    let pending = h
+        .trigger_approval(&client_a, thread_id, "native-no-session-1")
+        .await;
+    let request_id = pending["id"].as_str().expect("request id").to_owned();
+
+    // Remove the live in-memory session while keeping the DB provider_sessions row marked
+    // active (simulating a stale DB session binding after session loss) so the outbox effect
+    // is still enqueued and exercises EffectWorker's missing-session branch.
+    let (active_session_id, _) = h
+        .worker
+        .session_manager()
+        .get_active(&cgear_contracts::ThreadId::new(thread_id))
+        .await
+        .expect("live session before removal");
+    h.worker
+        .session_manager()
+        .close_session(
+            &cgear_contracts::ThreadId::new(thread_id),
+            &active_session_id,
+        )
+        .await
+        .expect("close live session");
+    let (status, rejected) = client_a
+        .dispatch_http(
+            &respond_command("cmd-no-db-session", thread_id, &request_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(rejected["status"], "rejected");
+    let pending_detail = client_b.get_thread_detail(thread_id).await;
+    assert_eq!(pending_detail["thread"]["pendingRequestCount"], 1);
+    assert_eq!(pending_detail["pendingRequests"][0]["id"], request_id);
+    assert_eq!(respond_calls.load(Ordering::SeqCst), 0);
+    {
+        let db = h.orchestrator.db().lock().expect("db lock");
+        db.connection()
+            .execute(
+                "UPDATE provider_sessions SET status = 'ready', closed_at = NULL WHERE session_id = ?1",
+                [active_session_id.as_str()],
+            )
+            .expect("restore stale active session row");
+    }
+
+    let (st, receipt) = client_a
+        .dispatch_http(
+            &respond_command("cmd-no-session-delivery", thread_id, &request_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(receipt["status"], "accepted");
+
+    let outbox = h.wait_for_outbox_settled(&request_id).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].1, "failed");
+    assert_eq!(outbox[0].2, 1);
+    assert!(
+        outbox[0]
+            .3
+            .as_deref()
+            .is_some_and(|e| e.contains("no active provider session")),
+        "unexpected outbox error: {outbox:?}"
+    );
+    assert_eq!(respond_calls.load(Ordering::SeqCst), 0);
+
+    let detail_a = client_a.get_thread_detail(thread_id).await;
+    let detail_b = client_b.get_thread_detail(thread_id).await;
+    assert_eq!(detail_a, detail_b);
+    assert_eq!(detail_a["thread"]["pendingRequestCount"], 0);
+    assert_eq!(detail_a["thread"]["status"], "running");
+    assert!(
+        detail_a["pendingRequests"]
+            .as_array()
+            .expect("pendingRequests")
+            .is_empty()
+    );
+    assert!(
+        detail_a["thread"]["lastError"]
+            .as_str()
+            .is_some_and(|e| e.contains("no active provider session")),
+        "missing lastError: {}",
+        detail_a["thread"]
+    );
+    let req_item = find_request_item(&detail_a, &request_id);
+    assert_eq!(req_item["status"], "cancelled");
+    assert!(req_item["decision"].is_null());
+    assert!(req_item["resolvedAt"].is_string());
+
+    let expected_err_id = format!("turn-item:runtime-request-delivery-failure:{request_id}");
+    let err_item = detail_a["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|it| it["id"].as_str() == Some(expected_err_id.as_str()))
+        .expect("delivery failure error item");
+    assert_eq!(err_item["type"], "error");
+    assert_eq!(err_item["retryable"], false);
+
+    let (st_retry, retry_rej) = client_b
+        .dispatch_http(
+            &respond_command("cmd-no-session-retry", thread_id, &request_id, "accept"),
             &[],
         )
         .await;
@@ -1849,6 +2252,201 @@ async fn provider_delivery_failure_marks_request_resolved_without_failure_event(
             .is_some_and(|e| e.contains("already resolved")),
         "unexpected retry error: {retry_rej}"
     );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_delivery_failure_non_retryable_error_cancels_request() {
+    let respond_calls = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(
+        FailingRespondAdapter::new(
+            ProviderInstanceId::new("failing-pi"),
+            Arc::clone(&respond_calls),
+            "native-missing-req-1",
+        )
+        .with_error_message("no pending Pi request req-missing"),
+    );
+    let h = TestHarness::start_with_extra_provider(
+        RuntimeMode::Auto,
+        Some((failing, "Failing Pi")),
+    )
+    .await;
+
+    let client_a = h
+        .pair_client("nonretry-a", default_scopes(), RuntimeMode::Auto)
+        .await;
+
+    let thread_id = "thread-nonretry-delivery";
+    h.create_project_and_thread(
+        &client_a,
+        "failing-pi",
+        "proj-nonretry-delivery",
+        thread_id,
+        "approval-required",
+    )
+    .await;
+    let pending = h
+        .trigger_approval(&client_a, thread_id, "native-missing-req-1")
+        .await;
+    let request_id = pending["id"].as_str().expect("request id").to_owned();
+
+    let (st, receipt) = client_a
+        .dispatch_http(
+            &respond_command("cmd-nonretry-delivery", thread_id, &request_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(receipt["status"], "accepted");
+
+    let outbox = h.wait_for_outbox_settled(&request_id).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].1, "failed");
+    assert_eq!(outbox[0].2, 1);
+    assert_eq!(respond_calls.load(Ordering::SeqCst), 1);
+
+    let detail = client_a.get_thread_detail(thread_id).await;
+    assert_eq!(detail["thread"]["pendingRequestCount"], 0);
+    assert_eq!(detail["thread"]["status"], "running");
+    let req_item = find_request_item(&detail, &request_id);
+    assert_eq!(req_item["status"], "cancelled");
+    assert!(req_item["decision"].is_null());
+    assert!(req_item["resolvedAt"].is_string());
+
+    let expected_err_id = format!("turn-item:runtime-request-delivery-failure:{request_id}");
+    let err_item = detail["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|it| it["id"].as_str() == Some(expected_err_id.as_str()))
+        .expect("delivery failure error item");
+    assert_eq!(err_item["retryable"], false);
+
+    let (st_retry, retry_rej) = client_a
+        .dispatch_http(
+            &respond_command("cmd-nonretry-delivery-retry", thread_id, &request_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_retry, 200);
+    assert_eq!(retry_rej["status"], "rejected");
+    assert_eq!(respond_calls.load(Ordering::SeqCst), 1);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_delivery_failure_does_not_resurrect_terminal_thread() {
+    let respond_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Barrier::new(2));
+    let release = Arc::new(tokio::sync::Barrier::new(2));
+    let failing = Arc::new(
+        FailingRespondAdapter::new(
+            ProviderInstanceId::new("failing-pi"),
+            Arc::clone(&respond_calls),
+            "native-terminal-1",
+        )
+        .with_gate(Arc::clone(&entered), Arc::clone(&release)),
+    );
+    let failing_ref = Arc::clone(&failing);
+    let h = TestHarness::start_with_extra_provider(
+        RuntimeMode::Auto,
+        Some((failing, "Failing Pi")),
+    )
+    .await;
+
+    let client_a = h
+        .pair_client("term-a", default_scopes(), RuntimeMode::Auto)
+        .await;
+
+    let thread_id = "thread-terminal-delivery";
+    h.create_project_and_thread(
+        &client_a,
+        "failing-pi",
+        "proj-terminal-delivery",
+        thread_id,
+        "approval-required",
+    )
+    .await;
+    let pending = h
+        .trigger_approval(&client_a, thread_id, "native-terminal-1")
+        .await;
+    let request_id = pending["id"].as_str().expect("request id").to_owned();
+    let run_id = pending["runId"].as_str().expect("runId").to_owned();
+
+    let (st, receipt) = client_a
+        .dispatch_http(
+            &respond_command("cmd-terminal-delivery", thread_id, &request_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(receipt["status"], "accepted");
+
+    // Wait until respond_to_request is paused inside the adapter, then fail the turn.
+    tokio::time::timeout(Duration::from_secs(5), entered.wait())
+        .await
+        .expect("adapter respond_to_request should enter gate");
+    failing_ref
+        .emit_turn_failed(thread_id, &run_id, "upstream run crashed")
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let detail = client_a.get_thread_detail(thread_id).await;
+        if detail["thread"]["status"] == "error" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for thread error status: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Release the adapter so delivery fails with a retryable transport error after turn failure.
+    tokio::time::timeout(Duration::from_secs(5), release.wait())
+        .await
+        .expect("adapter respond_to_request should release gate");
+    let outbox = h.wait_for_outbox_settled(&request_id).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].1, "failed");
+    assert_eq!(outbox[0].2, 1);
+    assert_eq!(respond_calls.load(Ordering::SeqCst), 1);
+
+    let detail = client_a.get_thread_detail(thread_id).await;
+    assert_eq!(detail["thread"]["status"], "error");
+    assert_eq!(detail["thread"]["pendingRequestCount"], 0);
+    assert_eq!(detail["thread"]["lastError"], "upstream run crashed");
+    assert!(
+        detail["pendingRequests"]
+            .as_array()
+            .expect("pendingRequests")
+            .is_empty()
+    );
+    let req_item = find_request_item(&detail, &request_id);
+    assert_eq!(req_item["status"], "cancelled");
+    assert!(req_item["decision"].is_null());
+    assert!(req_item["resolvedAt"].is_string());
+
+    let expected_err_id = format!("turn-item:runtime-request-delivery-failure:{request_id}");
+    let err_item = detail["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|it| it["id"].as_str() == Some(expected_err_id.as_str()))
+        .expect("delivery failure error item");
+    assert_eq!(err_item["retryable"], false);
+
+    let (st_retry, retry_rej) = client_a
+        .dispatch_http(
+            &respond_command("cmd-terminal-delivery-retry", thread_id, &request_id, "accept"),
+            &[],
+        )
+        .await;
+    assert_eq!(st_retry, 200);
+    assert_eq!(retry_rej["status"], "rejected");
     assert_eq!(respond_calls.load(Ordering::SeqCst), 1);
 
     h.shutdown().await;

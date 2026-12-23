@@ -363,6 +363,9 @@ async fn post_rpc_dispatch(
         }
     }
     .map_err(|err| {
+        if err.is::<cgear_core::orchestrator::CommandIdConflict>() {
+            return ApiError::new(StatusCode::CONFLICT, "command_id_conflict", err.to_string(), false);
+        }
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "dispatch_failed",
@@ -828,6 +831,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                         {
                                             Ok(receipt) => {
                                                 queue_frame(&out_tx, &WsServerFrame::CommandResult { request_id, receipt });
+                                            }
+                                            Err(err) if err.is::<cgear_core::orchestrator::CommandIdConflict>() => {
+                                                queue_error(&out_tx, Some(request_id), "command_id_conflict", err.to_string(), false)
                                             }
                                             Err(err) => queue_error(&out_tx, Some(request_id), "dispatch_failed", err.to_string(), true),
                                         }

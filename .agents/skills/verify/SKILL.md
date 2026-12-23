@@ -52,7 +52,7 @@ The driver exercises the real user path on an isolated server:
 2. Runs `doctor.mjs` against the launched instance.
 3. Mints a real one-time pairing invite via `cgear-server --data-dir ... invite --json` and exchanges it via `POST /api/pairing/exchange`.
 4. Checks the seeded project and command receipts for thread creation, rename and pin. Creates a branch, checks the current branch, discards a file edit and verifies its contents on disk. Reads settings and creates a web invite.
-5. Sends a goal, restarts the isolated server and verifies that the goal remains active with a server-created agent run. Checks older pages one item at a time, then archives, restores and deletes that isolated thread and replays its deletion receipt. Provider completion, thread forks, MCP configuration, scheduler changes and session management require separate checks.
+5. Uses a synthetic Pi with held prompts and disables the other provider executables. Sends an ordinary message and a goal, replays the ordinary command after restart to check its receipt and single delivery, and verifies that the goal remains active with a server-created agent run. Checks older pages one item at a time, then archives, restores and deletes that isolated thread and replays its deletion receipt. Provider completion, thread forks, MCP configuration, scheduler changes and session management require separate checks.
 6. Tears down ONLY the PID(s) it started and removes the temp `--data-dir`.
 
 ## Composer browser check

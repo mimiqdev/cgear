@@ -203,6 +203,23 @@ impl EventSink {
     where
         F: FnOnce(&Transaction<'_>) -> Result<CommandDecision>,
     {
+        self.commit_command_checked(command_id, |_, _| Ok(()), build)
+    }
+
+    /// Commits a command like `commit_command_with`, but validates any existing
+    /// receipt for `command_id` inside the same transaction before returning it.
+    /// Returning `Err` from `verify_existing` rolls back without modifying the
+    /// stored receipt or broadcasting events.
+    pub fn commit_command_checked<V, F>(
+        &self,
+        command_id: &CommandId,
+        verify_existing: V,
+        build: F,
+    ) -> Result<CommitOutcome>
+    where
+        V: FnOnce(&Transaction<'_>, &CommandReceipt) -> Result<()>,
+        F: FnOnce(&Transaction<'_>) -> Result<CommandDecision>,
+    {
         let now = IsoDateTime::now();
         let retention = self.event_retention;
 
@@ -210,6 +227,7 @@ impl EventSink {
             let mut db = self.db.lock().expect("database mutex poisoned");
             db.transaction(|tx| -> Result<(CommitOutcome, Vec<EffectLane>)> {
                 if let Some(existing) = ProjectionStore::get_command_receipt(tx, command_id)? {
+                    verify_existing(tx, &existing)?;
                     return Ok((
                         CommitOutcome {
                             receipt: existing,
