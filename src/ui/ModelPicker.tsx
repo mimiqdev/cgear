@@ -272,7 +272,7 @@ export function ModelPicker(props: ModelPickerProps) {
         testID="model-picker-dialog"
         class="m-auto w-full max-w-2xl rounded-xl border border-border bg-card text-card-foreground shadow-xl"
       >
-        <View class="gap-3 p-4" style={{ maxHeight: 560 }}>
+        <View class="gap-3 p-4" style={{ height: 540 }}>
           <View class="flex-row items-center gap-2">
             <Text class="text-sm font-semibold text-foreground">Select model</Text>
             <UiBadge label={`${filteredEntries().length} of ${catalog().length}`} tone="neutral" mono />
@@ -330,7 +330,7 @@ export function ModelPicker(props: ModelPickerProps) {
             </Each>
           </View>
 
-          <Scroll class="flex-1 min-h-0" contentClass="gap-3 pr-1" style={{ maxHeight: 380 }}>
+          <Scroll class="flex-1 min-h-0" contentClass="gap-3 pr-1">
             <If when={recentEntries().length > 0}>
               <View class="gap-1">
                 <Text class="px-1 text-xs font-medium text-muted-foreground">Recent</Text>
