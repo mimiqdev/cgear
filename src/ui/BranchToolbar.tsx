@@ -1,8 +1,44 @@
-import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type InputRef,
+  type ViewRef,
+} from "nsh";
 import { Button, Input, Popover } from "nsh/base";
 
-import type { GitBranchInfo, GitBranchesSnapshot, GitRefKind } from "../contracts";
+import type {
+  EnvironmentId,
+  GitBranchInfo,
+  GitBranchesSnapshot,
+  GitRefKind,
+  ThreadId,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import {
+  branchListQueryKey,
+  branchRefAccessibilityLabel,
+  branchRefBadge,
+  branchRefKey,
+  branchRefUpstreamLabel,
+  buildBranchListRequestOptions,
+  canRequestBranchLoadMore,
+  filterBranchesForView,
+  formatBranchLoadError,
+  isCurrentLocalBranch,
+  mergeBranchSnapshot,
+  moveBranchHighlightIndex,
+  resolveBranchHighlightIndex,
+  resolveCurrentBranchName,
+  shouldRestoreBranchTriggerFocus,
+  snapshotCurrentBranchName,
+  sortBranchesForDisplay,
+} from "./branchToolbar";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, environmentById } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
@@ -11,7 +47,11 @@ export interface BranchToolbarProps {
   registry: ClientRegistry;
 }
 
-const BRANCH_PAGE_LIMIT = 50;
+interface FailedBranchLoad {
+  readonly key: string;
+  readonly append: boolean;
+  readonly cursor: number;
+}
 
 const REF_KIND_OPTIONS: ReadonlyArray<{ value: GitRefKind; label: string; testID: string }> = [
   { value: "all", label: "All", testID: "branch-filter-all" },
@@ -22,19 +62,30 @@ const REF_KIND_OPTIONS: ReadonlyArray<{ value: GitRefKind; label: string; testID
 export function BranchToolbar(props: BranchToolbarProps) {
   const open = signal(false);
   const branches = signal<GitBranchesSnapshot | null>(null);
+  const loadedKey = signal<string | null>(null);
   const hasGitRepo = signal(false);
   const lastKnownBranch = signal<string | null>(null);
   const loading = signal(false);
   const loadingMore = signal(false);
   const busy = signal(false);
-  const error = signal<string | null>(null);
+  const actionError = signal<string | null>(null);
+  const loadError = signal<string | null>(null);
+  const failedLoad = signal<FailedBranchLoad | null>(null);
   const searchQuery = signal("");
   const refKind = signal<GitRefKind>("local");
+  const highlightedIndex = signal<number | null>(null);
+  const imeComposing = signal(false);
   const newBranchOpen = signal(false);
   const newBranchName = signal("");
 
   let generation = 0;
+  let contextEpoch = 0;
+  let actionGeneration = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let focusRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+  let triggerRef: ViewRef | null = null;
+  let searchInputRef: InputRef | null = null;
+  const branchRowRefs = new Map<string, ViewRef>();
 
   const clearSearchTimer = () => {
     if (searchTimer !== null) {
@@ -43,8 +94,19 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }
   };
 
+  const clearFocusRestoreTimer = () => {
+    if (focusRestoreTimer !== null) {
+      clearTimeout(focusRestoreTimer);
+      focusRestoreTimer = null;
+    }
+  };
+
   cleanup(() => {
     clearSearchTimer();
+    clearFocusRestoreTimer();
+    branchRowRefs.clear();
+    triggerRef = null;
+    searchInputRef = null;
   });
 
   const store = computed(() => props.registry.activeStore());
@@ -76,61 +138,83 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const isWorktree = computed(() => activeThread()?.workspace?.mode === "worktree");
   const workspaceModeLabel = computed(() => (isWorktree() ? "Worktree" : "Local"));
 
-  const currentBranch = computed(() => {
-    const snap = branches();
-    if (snap !== null) {
-      if (snap.current && snap.current.trim() !== "") return snap.current;
-      const marked = snap.branches.find((b) => b.current && !b.isRemote);
-      if (marked !== undefined) return marked.name;
-    }
-    const known = lastKnownBranch();
-    if (known !== null && known.trim() !== "") return known;
-    const threadBranch = activeThread()?.workspace?.branch;
-    if (threadBranch !== undefined && threadBranch.trim() !== "") return threadBranch;
-    return null;
-  });
+  const currentBranch = computed(() =>
+    resolveCurrentBranchName({
+      snapshot: branches(),
+      lastKnownBranch: lastKnownBranch(),
+      threadBranch: activeThread()?.workspace?.branch,
+    }),
+  );
+
+  const currentQueryKey = computed(() =>
+    branchListQueryKey(refKind(), searchQuery()),
+  );
 
   const branchList = computed<GitBranchInfo[]>(() => {
-    const list = branches()?.branches ?? [];
-    const q = searchQuery().trim().toLowerCase();
-    const kind = refKind();
-    const filtered = q === "" ? list : list.filter((b) => b.name.toLowerCase().includes(q));
-    if (kind === "remote") {
-      return filtered.filter((b) => b.isRemote === true);
-    }
-    if (kind === "local" && q === "") {
-      return filtered.filter((b) => b.isRemote !== true);
-    }
-    return filtered;
+    const filtered = filterBranchesForView(branches()?.branches ?? [], {
+      refKind: refKind(),
+      query: searchQuery(),
+    });
+    return sortBranchesForDisplay(filtered, currentBranch());
   });
 
-  const hasMoreBranches = computed(
-    () => branches()?.hasMore === true && branches()?.nextCursor !== undefined,
+  const activeHighlightIndex = computed(() =>
+    resolveBranchHighlightIndex({
+      requested: highlightedIndex(),
+      branches: branchList(),
+      currentBranch: currentBranch(),
+    }),
   );
+
+  const hasMoreBranches = computed(
+    () =>
+      loadedKey() === currentQueryKey() &&
+      loadError() === null &&
+      branches()?.hasMore === true &&
+      branches()?.nextCursor !== undefined,
+  );
+
+  const canLoadMoreNow = computed(() =>
+    canRequestBranchLoadMore({
+      snapshot: branches(),
+      loadedKey: loadedKey(),
+      currentKey: currentQueryKey(),
+      loadError: loadError(),
+      loading: loading(),
+      loadingMore: loadingMore(),
+      busy: busy(),
+    }),
+  );
+
+  const hasBranchContext = computed(() => hasGitRepo() || loadError() !== null);
 
   const showBranchSwitcher = computed(
-    () => activeThread() !== null && hasGitRepo() && currentBranch() !== null,
+    () => activeThread() !== null && hasBranchContext(),
   );
 
+  const isCurrentContext = (env: EnvironmentId, tid: ThreadId, epoch: number) =>
+    epoch === contextEpoch && environmentId() === env && threadId() === tid;
+
   const loadBranches = async (
-    env: string,
-    tid: string,
+    env: EnvironmentId,
+    tid: ThreadId,
     opts?: {
       showSpinner?: boolean;
       refKind?: GitRefKind;
       query?: string;
       cursor?: number;
       append?: boolean;
-      refresh?: boolean;
     },
   ) => {
+    const epoch = contextEpoch;
+    if (!isCurrentContext(env, tid, epoch)) return;
     const mine = ++generation;
     const showSpinner = opts?.showSpinner ?? false;
     const append = opts?.append ?? false;
     const kind = opts?.refKind ?? refKind();
     const query = (opts?.query ?? searchQuery()).trim();
     const cursor = opts?.cursor ?? 0;
-    const refresh = opts?.refresh ?? false;
+    const key = branchListQueryKey(kind, query);
     const isUnfiltered = !append && kind === "local" && query === "";
     if (append) {
       loadingMore.set(true);
@@ -139,63 +223,40 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }
     try {
       const snap = await props.registry.listVcsBranches(env, tid, undefined, {
-        refKind: kind,
-        cursor,
-        limit: BRANCH_PAGE_LIMIT,
-        ...(refresh ? { refresh: true } : {}),
-        ...(kind === "local" && query !== "" ? { includeMatchingRemoteRefs: true } : {}),
-        ...(query !== "" ? { query } : {}),
+        ...buildBranchListRequestOptions({ refKind: kind, query, cursor }),
       });
-      if (mine !== generation) return;
-      const detectedCurrent =
-        snap.current && snap.current.trim() !== ""
-          ? snap.current
-          : (snap.branches.find((b) => b.current && !b.isRemote)?.name ?? null);
+      if (mine !== generation || !isCurrentContext(env, tid, epoch)) return;
+      const detectedCurrent = snapshotCurrentBranchName(snap);
       if (detectedCurrent !== null) {
         lastKnownBranch.set(detectedCurrent);
+      } else if (!append) {
+        lastKnownBranch.set(null);
       }
       if (isUnfiltered && detectedCurrent === null && snap.branches.length === 0) {
         branches.set(null);
+        loadedKey.set(null);
         hasGitRepo.set(false);
+        loadError.set(null);
+        failedLoad.set(null);
         return;
       }
       if (append) {
-        const existing = branches();
-        const seen = new Set(
-          (existing?.branches ?? []).map((b) => `${b.isRemote ? "remote:" : "local:"}${b.name}`),
-        );
-        const merged = [...(existing?.branches ?? [])];
-        for (const item of snap.branches) {
-          const key = `${item.isRemote ? "remote:" : "local:"}${item.name}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(item);
-          }
-        }
-        branches.set({
-          current: snap.current ?? existing?.current,
-          branches: merged,
-          hasMore: snap.hasMore,
-          nextCursor: snap.nextCursor,
-          totalCount: snap.totalCount,
-        });
+        branches.set(mergeBranchSnapshot(branches(), snap));
       } else {
         branches.set(snap);
       }
+      loadedKey.set(key);
       if (detectedCurrent !== null || snap.branches.length > 0) {
         hasGitRepo.set(true);
       }
-      error.set(null);
-    } catch {
-      if (mine !== generation) return;
-      if (isUnfiltered) {
-        branches.set(null);
-        hasGitRepo.set(false);
-      } else {
-        error.set("Failed to load branches.");
-      }
+      loadError.set(null);
+      failedLoad.set(null);
+    } catch (loadFailure) {
+      if (mine !== generation || !isCurrentContext(env, tid, epoch)) return;
+      loadError.set(formatBranchLoadError(loadFailure));
+      failedLoad.set({ key, append, cursor });
     } finally {
-      if (mine === generation) {
+      if (mine === generation && isCurrentContext(env, tid, epoch)) {
         if (append) loadingMore.set(false);
         if (showSpinner) loading.set(false);
       }
@@ -205,33 +266,85 @@ export function BranchToolbar(props: BranchToolbarProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
+    contextEpoch += 1;
+    actionGeneration += 1;
+    generation += 1;
     clearSearchTimer();
     open.set(false);
     searchQuery.set("");
     refKind.set("local");
+    highlightedIndex.set(null);
+    imeComposing.set(false);
     loadingMore.set(false);
+    loading.set(false);
     newBranchOpen.set(false);
     newBranchName.set("");
-    error.set(null);
+    actionError.set(null);
+    loadError.set(null);
+    failedLoad.set(null);
+    loadedKey.set(null);
+    branches.set(null);
+    hasGitRepo.set(false);
     lastKnownBranch.set(null);
+    busy.set(false);
+    branchRowRefs.clear();
     if (env === null || tid === null) {
-      generation += 1;
-      branches.set(null);
-      hasGitRepo.set(false);
-      loading.set(false);
       return;
     }
-    void loadBranches(env, tid, { showSpinner: false, refKind: "local", query: "" });
+    void loadBranches(env, tid, {
+      showSpinner: false,
+      refKind: "local",
+      query: "",
+    });
+  });
+
+  effect(() => {
+    if (!open()) return;
+    const timer = setTimeout(() => {
+      if (open()) searchInputRef?.focus();
+    }, 0);
+    cleanup(() => clearTimeout(timer));
+  });
+
+  effect(() => {
+    if (!open() || newBranchOpen()) return;
+    const unbinders = [
+      keymap.bind(
+        "down",
+        () => {
+          if (imeComposing()) return;
+          moveHighlight(1);
+        },
+        { when: "always", overFocused: true },
+      ),
+      keymap.bind(
+        "up",
+        () => {
+          if (imeComposing()) return;
+          moveHighlight(-1);
+        },
+        { when: "always", overFocused: true },
+      ),
+    ];
+    cleanup(() => {
+      for (const unbind of unbinders) unbind();
+    });
   });
 
   const handleSearchChange = (value: string) => {
+    if (busy()) return;
     searchQuery.set(value);
+    highlightedIndex.set(null);
+    loadError.set(null);
+    failedLoad.set(null);
     clearSearchTimer();
     const env = environmentId();
     const tid = threadId();
+    const epoch = contextEpoch;
     if (env === null || tid === null) return;
     searchTimer = setTimeout(() => {
       searchTimer = null;
+      if (!isCurrentContext(env, tid, epoch)) return;
       void loadBranches(env, tid, {
         showSpinner: true,
         refKind: refKind(),
@@ -240,9 +353,40 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }, 150);
   };
 
+  const moveHighlight = (delta: number) => {
+    const list = branchList();
+    if (list.length === 0) return;
+    const next = moveBranchHighlightIndex(
+      activeHighlightIndex(),
+      delta,
+      list.length,
+    );
+    if (next < 0) return;
+    highlightedIndex.set(next);
+    const branch = list[next];
+    if (branch === undefined) return;
+    const key = branchRefKey(branch);
+    queueMicrotask(() => {
+      if (!open()) return;
+      branchRowRefs.get(key)?.reveal({ vertical: "nearest", animated: false });
+    });
+  };
+
+  const selectHighlightedBranch = () => {
+    if (imeComposing() || busy() || loading() || loadingMore()) return;
+    const list = branchList();
+    const index = activeHighlightIndex();
+    const branch = index >= 0 ? list[index] : undefined;
+    if (branch !== undefined) void switchBranch(branch);
+  };
+
   const handleSelectRefKind = (next: GitRefKind) => {
-    if (refKind() === next) return;
+    if (refKind() === next || busy()) return;
     refKind.set(next);
+    highlightedIndex.set(null);
+    actionError.set(null);
+    loadError.set(null);
+    failedLoad.set(null);
     clearSearchTimer();
     const env = environmentId();
     const tid = threadId();
@@ -257,10 +401,22 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const handleLoadMore = () => {
     const env = environmentId();
     const tid = threadId();
-    const nextCursor = branches()?.nextCursor;
-    if (env === null || tid === null || nextCursor === undefined || busy() || loadingMore()) {
+    if (env === null || tid === null) return;
+    if (
+      !canRequestBranchLoadMore({
+        snapshot: branches(),
+        loadedKey: loadedKey(),
+        currentKey: currentQueryKey(),
+        loadError: loadError(),
+        loading: loading(),
+        loadingMore: loadingMore(),
+        busy: busy(),
+      })
+    ) {
       return;
     }
+    const nextCursor = branches()?.nextCursor;
+    if (nextCursor === undefined) return;
     void loadBranches(env, tid, {
       refKind: refKind(),
       query: searchQuery(),
@@ -273,75 +429,56 @@ export function BranchToolbar(props: BranchToolbarProps) {
     clearSearchTimer();
     const env = environmentId();
     const tid = threadId();
-    if (env === null || tid === null || busy()) return;
+    if (env === null || tid === null || busy() || loading() || loadingMore()) {
+      return;
+    }
+    loadError.set(null);
+    failedLoad.set(null);
     void loadBranches(env, tid, {
       showSpinner: true,
       refKind: refKind(),
       query: searchQuery(),
-      refresh: true,
+      cursor: 0,
     });
   };
 
-  const switchBranch = async (branch: GitBranchInfo) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || busy()) return;
-    if (!branch.isRemote && branch.name === currentBranch()) {
-      open.set(false);
-      return;
-    }
-    busy.set(true);
-    error.set(null);
-    try {
-      await props.registry.checkoutVcsBranch(env, tid, branch.name, false);
-      open.set(false);
-      searchQuery.set("");
-      await loadBranches(env, tid, {
-        showSpinner: false,
-        refKind: refKind(),
-        query: "",
-      });
-    } catch (checkoutError) {
-      error.set(describeError(checkoutError));
-    } finally {
-      busy.set(false);
-    }
-  };
-
-  const createBranch = async () => {
-    const env = environmentId();
-    const tid = threadId();
-    const name = newBranchName().trim();
-    if (env === null || tid === null || busy()) return;
-    if (name === "") {
-      error.set("Enter a branch name.");
-      return;
-    }
-    busy.set(true);
-    error.set(null);
-    try {
-      await props.registry.checkoutVcsBranch(env, tid, name, true);
-      newBranchOpen.set(false);
-      newBranchName.set("");
-      searchQuery.set("");
-      open.set(false);
-      await loadBranches(env, tid, {
-        showSpinner: false,
-        refKind: refKind(),
-        query: "",
-      });
-    } catch (createError) {
-      error.set(describeError(createError));
-    } finally {
-      busy.set(false);
-    }
-  };
-
-  const handleOpenChange = (nextOpen: boolean) => {
+  const handleRetryLoad = () => {
     clearSearchTimer();
-    open.set(nextOpen);
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || busy() || loading() || loadingMore()) {
+      return;
+    }
+    const key = currentQueryKey();
+    const failed = failedLoad();
+    loadError.set(null);
+    failedLoad.set(null);
+    if (failed !== null && failed.key === key && failed.append) {
+      void loadBranches(env, tid, {
+        refKind: refKind(),
+        query: searchQuery(),
+        cursor: failed.cursor,
+        append: true,
+      });
+      return;
+    }
+    void loadBranches(env, tid, {
+      showSpinner: true,
+      refKind: refKind(),
+      query: searchQuery(),
+      cursor: 0,
+    });
+  };
+
+  const handleOpenChange = (nextOpen: boolean, reason?: string) => {
+    clearSearchTimer();
     if (nextOpen) {
-      error.set(null);
+      open.set(true);
+      actionError.set(null);
+      loadError.set(null);
+      failedLoad.set(null);
+      highlightedIndex.set(null);
+      imeComposing.set(false);
       const env = environmentId();
       const tid = threadId();
       if (env !== null && tid !== null) {
@@ -351,11 +488,106 @@ export function BranchToolbar(props: BranchToolbarProps) {
           query: searchQuery(),
         });
       }
-    } else {
+      return;
+    }
+    const wasOpen = open();
+    const focusEnv = environmentId();
+    const focusTid = threadId();
+    open.set(false);
+    newBranchOpen.set(false);
+    newBranchName.set("");
+    searchQuery.set("");
+    highlightedIndex.set(null);
+    imeComposing.set(false);
+    actionError.set(null);
+    loadError.set(null);
+    failedLoad.set(null);
+    if (wasOpen && shouldRestoreBranchTriggerFocus(reason)) {
+      const trigger = triggerRef;
+      clearFocusRestoreTimer();
+      focusRestoreTimer = setTimeout(() => {
+        focusRestoreTimer = null;
+        if (
+          !open() &&
+          environmentId() === focusEnv &&
+          threadId() === focusTid
+        ) {
+          trigger?.focus();
+        }
+      }, 0);
+    }
+  };
+
+  const switchBranch = async (branch: GitBranchInfo) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || busy()) return;
+    const epoch = contextEpoch;
+    if (isCurrentLocalBranch(branch, currentBranch())) {
+      handleOpenChange(false, "select");
+      return;
+    }
+    const actionToken = ++actionGeneration;
+    busy.set(true);
+    actionError.set(null);
+    try {
+      await props.registry.checkoutVcsBranch(env, tid, branch.name, false);
+      if (!isCurrentContext(env, tid, epoch) || actionToken !== actionGeneration) {
+        return;
+      }
+      handleOpenChange(false, "select");
+      await loadBranches(env, tid, {
+        showSpinner: false,
+        refKind: refKind(),
+        query: "",
+      });
+    } catch (checkoutError) {
+      if (!isCurrentContext(env, tid, epoch) || actionToken !== actionGeneration) {
+        return;
+      }
+      actionError.set(describeError(checkoutError));
+    } finally {
+      if (isCurrentContext(env, tid, epoch) && actionToken === actionGeneration) {
+        busy.set(false);
+      }
+    }
+  };
+
+  const createBranch = async () => {
+    const env = environmentId();
+    const tid = threadId();
+    const name = newBranchName().trim();
+    if (env === null || tid === null || busy()) return;
+    if (name === "") {
+      actionError.set("Enter a branch name.");
+      return;
+    }
+    const epoch = contextEpoch;
+    const actionToken = ++actionGeneration;
+    busy.set(true);
+    actionError.set(null);
+    try {
+      await props.registry.checkoutVcsBranch(env, tid, name, true);
+      if (!isCurrentContext(env, tid, epoch) || actionToken !== actionGeneration) {
+        return;
+      }
       newBranchOpen.set(false);
       newBranchName.set("");
-      searchQuery.set("");
-      error.set(null);
+      handleOpenChange(false, "select");
+      await loadBranches(env, tid, {
+        showSpinner: false,
+        refKind: refKind(),
+        query: "",
+      });
+    } catch (createError) {
+      if (!isCurrentContext(env, tid, epoch) || actionToken !== actionGeneration) {
+        return;
+      }
+      actionError.set(describeError(createError));
+    } finally {
+      if (isCurrentContext(env, tid, epoch) && actionToken === actionGeneration) {
+        busy.set(false);
+      }
     }
   };
 
@@ -393,21 +625,34 @@ export function BranchToolbar(props: BranchToolbarProps) {
         <If when={showBranchSwitcher()}>
           <Popover
             open={open()}
-            onOpenChange={({ open: nextOpen }) => handleOpenChange(nextOpen)}
+            onOpenChange={({ open: nextOpen, reason }) =>
+              handleOpenChange(nextOpen, reason)
+            }
+            onOpen={() => {
+              searchInputRef?.focus();
+            }}
             placement="top"
             align="end"
             offset={6}
             popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
             trigger={
               <Button
-                accessibilityLabel="Switch branch"
+                ref={(el) => {
+                  triggerRef = el;
+                }}
+                accessibilityLabel={
+                  currentBranch() !== null
+                    ? `Current branch ${currentBranch()}, switch branch`
+                    : "Select branch"
+                }
                 testID="branch-toolbar-trigger"
                 class="h-6 min-w-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
                 style={{ maxWidth: 240 }}
               >
                 <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
                 <Text class="min-w-0 truncate text-xs text-muted-foreground">
-                  {currentBranch() ?? ""}
+                  {currentBranch() ??
+                    (loadError() !== null ? "Retry branches" : "Select branch")}
                 </Text>
                 <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
               </Button>
@@ -445,8 +690,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   <UiIconButton
                     icon="refresh"
                     size="xs"
-                    disabled={busy() || loading()}
-                    accessibilityLabel="Refresh branches"
+                    disabled={busy() || loading() || loadingMore()}
+                    accessibilityLabel="Refresh local branches"
                     onPress={handleRefresh}
                     testID="branch-refresh"
                   />
@@ -456,10 +701,19 @@ export function BranchToolbar(props: BranchToolbarProps) {
               <View class="flex-row items-center gap-1.5 rounded-md border border-input bg-background px-2">
                 <UiIcon name="search" class="size-3 shrink-0 tint-muted-foreground" />
                 <Input
+                  ref={(el) => {
+                    searchInputRef = el;
+                  }}
                   value={searchQuery()}
+                  disabled={busy()}
                   onChange={({ value }) => handleSearchChange(value)}
+                  onCompositionChange={({ composing }) =>
+                    imeComposing.set(composing)
+                  }
+                  onSubmit={() => selectHighlightedBranch()}
                   placeholder="Filter branches…"
                   autoFocus
+                  submitBehavior="submit"
                   autoCapitalize="none"
                   autoCorrect={false}
                   testID="branch-search"
@@ -469,16 +723,39 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   <UiIconButton
                     icon="x"
                     size="xs"
+                    disabled={busy()}
                     accessibilityLabel="Clear branch filter"
                     onPress={() => handleSearchChange("")}
                   />
                 </If>
               </View>
 
-              <If when={branchList().length === 0}>
+              <If when={loadError() !== null}>
+                <View
+                  testID="branch-list-error"
+                  role="alert"
+                  class="flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-red-700 dark:border-red-400/30 dark:text-red-300"
+                >
+                  <Text class="flex-1 text-xs leading-relaxed">{loadError()}</Text>
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    label="Retry"
+                    disabled={busy() || loading() || loadingMore()}
+                    onPress={handleRetryLoad}
+                    testID="branch-list-retry"
+                  />
+                </View>
+              </If>
+
+              <If when={branchList().length === 0 && loadError() === null}>
                 <View class="px-2 py-3 items-center">
                   <Text class="text-xs text-muted-foreground">
-                    {loading() ? "Loading branches…" : "No matching branches."}
+                    {loading()
+                      ? "Loading branches…"
+                      : branches() === null
+                        ? "Loading branches…"
+                        : "No matching branches."}
                   </Text>
                 </View>
               </If>
@@ -487,21 +764,47 @@ export function BranchToolbar(props: BranchToolbarProps) {
                 <Scroll style={{ maxHeight: 220 }} contentClass="gap-0.5">
                   <Each
                     of={branchList()}
-                    key={(branch) => `${branch.isRemote ? "remote:" : "local:"}${branch.name}`}
+                    key={(branch) => branchRefKey(branch)}
                   >
-                    {(branch) => {
+                    {(branch, index) => {
+                      const itemKey = branchRefKey(branch());
                       const isCurrent = () =>
-                        branch().isRemote !== true && branch().name === currentBranch();
+                        isCurrentLocalBranch(branch(), currentBranch());
+                      const isHighlighted = () =>
+                        activeHighlightIndex() === index();
+                      const badge = () => branchRefBadge(branch(), currentBranch());
+                      const upstream = () => branchRefUpstreamLabel(branch());
+                      const badgeTestID = () =>
+                        badge().kind === "current"
+                          ? `branch-current-badge-${branch().name}`
+                          : `branch-source-badge-${badge().kind}-${branch().name}`;
                       return (
                         <Button
-                          disabled={busy()}
+                          ref={(el) => {
+                            if (el === null || el === undefined) {
+                              branchRowRefs.delete(itemKey);
+                            } else {
+                              branchRowRefs.set(itemKey, el);
+                            }
+                          }}
+                          disabled={busy() || loading() || loadingMore()}
                           selected={isCurrent()}
+                          accessibilityLabel={branchRefAccessibilityLabel(
+                            branch(),
+                            currentBranch(),
+                          )}
                           onPress={() => void switchBranch(branch())}
+                          onMouseEnter={() => highlightedIndex.set(index())}
+                          onFocusIn={() => highlightedIndex.set(index())}
                           testID={`branch-toolbar-option-${branch().name}`}
-                          class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                          class="min-h-7 w-full flex-row items-center gap-2 rounded-md px-2 py-1 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
                           classList={{
-                            "bg-accent/60 text-foreground": isCurrent(),
-                            "text-foreground/90": !isCurrent(),
+                            "bg-accent text-foreground ring-1 ring-inset ring-ring":
+                              isHighlighted(),
+                            "bg-accent/60 text-foreground":
+                              !isHighlighted() && isCurrent(),
+                            "text-foreground/90":
+                              !isHighlighted() && !isCurrent(),
                           }}
                         >
                           <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
@@ -509,19 +812,24 @@ export function BranchToolbar(props: BranchToolbarProps) {
                               name="gitBranch"
                               class="size-3 shrink-0 tint-muted-foreground"
                             />
-                            <Text class="min-w-0 flex-1 truncate text-xs font-medium">
-                              {branch().name}
-                            </Text>
-                            <If when={branch().isRemote === true}>
-                              <UiBadge
-                                label={branch().remoteName ?? "remote"}
-                                tone="neutral"
-                                mono
-                              />
-                            </If>
-                            <If when={isCurrent()}>
-                              <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
-                            </If>
+                            <View class="min-w-0 flex-1 flex-col">
+                              <Text class="min-w-0 truncate text-xs font-medium">
+                                {branch().name}
+                              </Text>
+                              <If when={upstream()}>
+                                {(value) => (
+                                  <Text class="truncate text-[10px] leading-tight text-muted-foreground">
+                                    {`tracks ${value()}`}
+                                  </Text>
+                                )}
+                              </If>
+                            </View>
+                            <UiBadge
+                              label={badge().label}
+                              tone={badge().tone}
+                              mono={branch().isRemote === true}
+                              testID={badgeTestID()}
+                            />
                           </View>
                         </Button>
                       );
@@ -533,20 +841,27 @@ export function BranchToolbar(props: BranchToolbarProps) {
               <If when={hasMoreBranches()}>
                 <View class="flex-row items-center justify-between gap-2 px-1.5 py-0.5">
                   <Text class="text-xs text-muted-foreground">
-                    {`Showing ${branchList().length} of ${branches()?.totalCount ?? branchList().length}`}
+                    {`Showing ${branchList().length} of ${Math.max(
+                      branchList().length,
+                      branches()?.totalCount ?? branchList().length,
+                    )}`}
                   </Text>
                   <UiButton
                     size="xs"
                     variant="ghost"
                     label={loadingMore() ? "Loading…" : "Load more"}
-                    disabled={busy() || loadingMore()}
+                    disabled={!canLoadMoreNow()}
                     onPress={handleLoadMore}
                     testID="branch-load-more"
                   />
                 </View>
               </If>
 
-              <UiErrorBanner message={error()} />
+              <If when={actionError() !== null}>
+                <View testID="branch-action-error">
+                  <UiErrorBanner message={actionError()} />
+                </View>
+              </If>
 
               <View class="my-0.5 border-t border-border/60" />
 
@@ -554,7 +869,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                 <Button
                   disabled={busy()}
                   onPress={() => {
-                    error.set(null);
+                    actionError.set(null);
                     newBranchOpen.set(true);
                   }}
                   testID="branch-toolbar-new-toggle"
@@ -569,6 +884,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                 <View class="flex-row items-center gap-1 px-1 py-0.5">
                   <Input
                     value={newBranchName()}
+                    disabled={busy()}
                     onChange={({ value }) => newBranchName.set(value)}
                     onSubmit={() => void createBranch()}
                     placeholder="feature/my-branch"
@@ -594,7 +910,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     onPress={() => {
                       newBranchOpen.set(false);
                       newBranchName.set("");
-                      error.set(null);
+                      actionError.set(null);
                     }}
                   />
                 </View>

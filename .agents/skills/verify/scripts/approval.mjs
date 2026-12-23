@@ -118,6 +118,27 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       await client.waitForTimeout(1800);
       record("changes-pause", polls === before, "no status reads while inspector is closed");
       client.off("request", countStatus);
+      const refs = Array.from({length: 53}, (_, i) => "create refs/heads/page-" + String(i).padStart(2, "0") + " HEAD");
+      refs.push("create refs/heads/café HEAD", "create refs/remotes/origin/remote-only HEAD");
+      execFileSync("git", ["update-ref", "--stdin"], {cwd: projectDir, input: refs.join("\n") + "\n"});
+      const trigger = client.getByTestId("branch-toolbar-trigger");
+      await trigger.click();
+      await client.getByTestId("branch-load-more").click();
+      await client.getByTestId("branch-toolbar-option-page-52").waitFor();
+      record("branch-page", await client.getByTestId(/^branch-toolbar-option-/).count() === 56,
+        "all 56 local branches across two pages");
+      await client.getByTestId("branch-filter-remote").click();
+      await client.getByTestId("branch-source-badge-remote-origin/remote-only").waitFor();
+      record("branch-remote", await client.getByTestId(/^branch-toolbar-option-/).count() === 1,
+        "only the local remote-tracking ref is shown");
+      await client.getByTestId("branch-filter-local").click();
+      const filter = client.getByTestId("branch-search").locator("input, textarea");
+      await filter.fill("CAFE");
+      await client.getByTestId("branch-toolbar-option-café").waitFor();
+      await filter.press("Escape");
+      await client.getByTestId("branch-search").waitFor({state:"detached"});
+      await client.waitForFunction(() => document.activeElement?.closest('[data-testid="branch-toolbar-trigger"]'));
+      record("branch-focus", true, "accented branch found and Escape restored trigger focus");
       if (initiallyOpen) await toggle.click();
     }
     await request("rpc/dispatch", {
