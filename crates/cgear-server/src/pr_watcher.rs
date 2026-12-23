@@ -82,7 +82,8 @@ struct CachedSnapshot {
 
 #[derive(Default)]
 struct PrWatcherState {
-    cache: HashMap<String, CachedSnapshot>,
+    cache: HashMap<(String, Option<String>), CachedSnapshot>,
+    pending: HashMap<(String, Option<String>), Arc<()>>,
     watches: HashMap<String, WatchEntry>,
 }
 
@@ -104,18 +105,30 @@ impl PrWatcher {
         branch_override: Option<String>,
         refresh: bool,
     ) -> ThreadPullRequestSnapshot {
-        let cache_key = format!(
-            "{}::{}",
-            workspace_root,
-            branch_override.as_deref().unwrap_or("")
-        );
-        if !refresh {
-            let guard = self.state.lock().expect("pr_watcher mutex poisoned");
-            if let Some(entry) = guard.cache.get(&cache_key) {
-                if entry.cached_at.elapsed() < SNAPSHOT_CACHE_TTL {
+        // A thread's creation-time branch can outlive an external checkout.
+        let branch_override = match branch_override.filter(|b| !b.trim().is_empty()) {
+            Some(branch) => Some(branch),
+            None => {
+                let root = workspace_root.clone();
+                tokio::task::spawn_blocking(move || forge::current_branch(root))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
+        let cache_key = (workspace_root.clone(), branch_override.clone());
+        let request = Arc::new(());
+        {
+            let mut guard = self.state.lock().expect("pr_watcher mutex poisoned");
+            guard
+                .cache
+                .retain(|_, entry| entry.cached_at.elapsed() < SNAPSHOT_CACHE_TTL);
+            if !refresh {
+                if let Some(entry) = guard.cache.get(&cache_key) {
                     return entry.snapshot.clone();
                 }
             }
+            guard.pending.insert(cache_key.clone(), request.clone());
         }
 
         let root_clone = workspace_root.clone();
@@ -134,6 +147,14 @@ impl PrWatcher {
         });
 
         let mut guard = self.state.lock().expect("pr_watcher mutex poisoned");
+        if !guard
+            .pending
+            .get(&cache_key)
+            .is_some_and(|current| Arc::ptr_eq(current, &request))
+        {
+            return snapshot;
+        }
+        guard.pending.remove(&cache_key);
         guard.cache.insert(
             cache_key,
             CachedSnapshot {
@@ -145,9 +166,9 @@ impl PrWatcher {
     }
 
     pub fn invalidate_workspace(&self, workspace_root: &str) {
-        let prefix = format!("{workspace_root}::");
         let mut guard = self.state.lock().expect("pr_watcher mutex poisoned");
-        guard.cache.retain(|k, _| !k.starts_with(&prefix));
+        guard.cache.retain(|(root, _), _| root != workspace_root);
+        guard.pending.retain(|(root, _), _| root != workspace_root);
     }
 
     /// Registers (or replaces an existing active watch for the same thread+branch) a PR watch.
@@ -168,10 +189,7 @@ impl PrWatcher {
         let resolved_branch = initial.branch.clone().or(branch);
         let pr_number = initial.pull_request.as_ref().map(|pr| pr.number);
         let pr_url = initial.pull_request.as_ref().map(|pr| pr.url.clone());
-        let last_fingerprint = initial
-            .pull_request
-            .as_ref()
-            .map(PrFingerprint::from_pr);
+        let last_fingerprint = initial.pull_request.as_ref().map(PrFingerprint::from_pr);
 
         let now = IsoDateTime::now();
         let watch_id = format!("prw_{}", Uuid::new_v4());
@@ -213,9 +231,7 @@ impl PrWatcher {
         let mut out: Vec<PrWatchRecord> = guard
             .watches
             .values()
-            .filter(|entry| {
-                thread_id.is_none_or(|tid| &entry.record.thread_id == tid)
-            })
+            .filter(|entry| thread_id.is_none_or(|tid| &entry.record.thread_id == tid))
             .map(|entry| entry.record.clone())
             .collect();
         out.sort_by(|a, b| a.created_at.as_str().cmp(b.created_at.as_str()));
@@ -248,10 +264,7 @@ impl PrWatcher {
                 .get_snapshot_cached(record.workspace_root.clone(), record.branch.clone(), true)
                 .await;
             let now_iso = IsoDateTime::now();
-            let next_fp = snapshot
-                .pull_request
-                .as_ref()
-                .map(PrFingerprint::from_pr);
+            let next_fp = snapshot.pull_request.as_ref().map(PrFingerprint::from_pr);
 
             let changed = match (&record.last_fingerprint, &next_fp) {
                 (Some(prev), Some(curr)) => prev != curr,

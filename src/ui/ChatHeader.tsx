@@ -220,7 +220,8 @@ export function ChatHeader(props: ChatHeaderProps) {
   const scriptsBusy = signal(false);
   const scriptNotice = signal<{ ok: boolean; message: string } | null>(null);
 
-  let lastThreadId: string | null = null;
+  let lastThreadScope = "";
+  let prGeneration = 0;
   let lastScriptsCacheKey: string | null = null;
   let scriptsGeneration = 0;
   const scriptsCache = new Map<string, ProjectScript[]>();
@@ -333,6 +334,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return;
+    const generation = prGeneration;
     if (force) {
       prRefreshing.set(true);
       prActionError.set(null);
@@ -340,14 +342,17 @@ export function ChatHeader(props: ChatHeaderProps) {
     try {
       await props.registry.fetchThreadPullRequest(envId, threadId, force);
     } catch (err) {
-      if (force) prActionError.set(describeError(err));
+      if (force && generation === prGeneration) prActionError.set(describeError(err));
       // Non-fatal on background load: workspaces without a remote or offline gh should not block chat.
     } finally {
-      if (force) prRefreshing.set(false);
+      if (force && generation === prGeneration) prRefreshing.set(false);
     }
   };
 
   const resetPrUiState = () => {
+    prGeneration += 1;
+    createPrBusy.set(false);
+    prRefreshing.set(false);
     ciLogsGeneration += 1;
     prDialogOpen.set(false);
     prActionError.set(null);
@@ -501,6 +506,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null || ciRerunBusy()) return;
+    const generation = prGeneration;
     const failing = firstFailingCheck();
     ciRerunBusy.set(true);
     ciRerunFeedback.set(null);
@@ -510,14 +516,16 @@ export function ChatHeader(props: ChatHeaderProps) {
         failedOnly: true,
         ...(failing?.runId ? { runId: failing.runId } : {}),
       });
+      if (generation !== prGeneration) return;
       ciRerunFeedback.set({
         ok: result.ok,
         message: result.summary || (result.ok ? "Triggered CI rerun." : "CI rerun failed."),
       });
     } catch (err) {
+      if (generation !== prGeneration) return;
       ciRerunFeedback.set({ ok: false, message: describeError(err) });
     } finally {
-      ciRerunBusy.set(false);
+      if (generation === prGeneration) ciRerunBusy.set(false);
     }
   };
 
@@ -532,6 +540,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
     const body = createPrBody().trim();
     const base = createPrBase().trim();
+    const generation = prGeneration;
     createPrBusy.set(true);
     createPrError.set(null);
     try {
@@ -541,12 +550,13 @@ export function ChatHeader(props: ChatHeaderProps) {
         ...(base !== "" ? { base } : {}),
         draft: createPrDraft(),
       });
+      if (generation !== prGeneration) return;
       createPrDialogOpen.set(false);
       prDialogOpen.set(true);
     } catch (err) {
-      createPrError.set(describeError(err));
+      if (generation === prGeneration) createPrError.set(describeError(err));
     } finally {
-      createPrBusy.set(false);
+      if (generation === prGeneration) createPrBusy.set(false);
     }
   };
 
@@ -557,8 +567,9 @@ export function ChatHeader(props: ChatHeaderProps) {
   effect(() => {
     const threadId = props.registry.activeThreadId();
     const envId = props.registry.activeEnvironmentId();
-    if (threadId !== lastThreadId) {
-      lastThreadId = threadId;
+    const scope = JSON.stringify([envId, threadId]);
+    if (scope !== lastThreadScope) {
+      lastThreadScope = scope;
       clearTitleClickTimer();
       clearScriptNoticeTimer();
       scriptNotice.set(null);
@@ -576,6 +587,13 @@ export function ChatHeader(props: ChatHeaderProps) {
         void refreshPullRequest(false);
       }
     }
+  });
+
+  let previousBranch: string | undefined;
+  effect(() => {
+    const branch = prSnapshot()?.branch;
+    if (previousBranch !== undefined && branch !== previousBranch) resetPrUiState();
+    previousBranch = branch;
   });
 
   effect(() => {

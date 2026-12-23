@@ -686,7 +686,9 @@ fn fetch_github_pr(root: &Path, remote: &ForgeRemote, branch: &str) -> Result<Op
         bail!("gh pr view failed: {}", stderr.trim());
     }
     let value: Value = serde_json::from_str(&stdout).context("invalid JSON from gh pr view")?;
-    Ok(Some(parse_github_pr_json(&remote.slug(), &value)?))
+    let pr = parse_github_pr_json(&remote.slug(), &value)?;
+    // gh also accepts PR numbers, so a numeric branch can resolve to another head.
+    Ok((pr.head_branch == branch).then_some(pr))
 }
 
 fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullRequestInfo>> {

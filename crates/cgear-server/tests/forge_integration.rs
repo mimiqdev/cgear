@@ -10,8 +10,8 @@ use cgear_contracts::{
 };
 use cgear_core::{Database, Orchestrator, OrchestratorConfig, ProviderRegistry};
 use cgear_server::auth::{create_invite, default_scopes};
-use cgear_server::{AppState, McpRunScope, OrchestratorMcpService, start_server};
-use serde_json::{Value, json};
+use cgear_server::{start_server, AppState, McpRunScope, OrchestratorMcpService};
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -208,7 +208,11 @@ exit 1
     let registry = ProviderRegistry::new();
     let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
         .with_binary_path("/bin/false".to_owned());
-    registry.register(std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)), "Pi", true);
+    registry.register(
+        std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)),
+        "Pi",
+        true,
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -303,6 +307,34 @@ exit 1
     assert_eq!(pr_snap["pullRequest"]["number"], 101);
     assert_eq!(pr_snap["pullRequest"]["ciStatus"], "pending");
 
+    // External checkout must bypass the old cache even within its TTL.
+    for (args, expected) in [
+        (vec!["checkout", "--detach"], None),
+        (vec!["checkout", "-b", "other"], Some("other")),
+        (vec!["checkout", "feat/forge-e2e"], Some("feat/forge-e2e")),
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let (status, snapshot) = http_json(
+            addr,
+            "GET",
+            &format!("/api/threads/{thread_id}/pull-request"),
+            Some(&bearer),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(snapshot["branch"].as_str(), expected);
+        if expected != Some("feat/forge-e2e") {
+            assert!(snapshot["pullRequest"].is_null());
+        }
+    }
+
     // 2. MCP tool_search finds all 4 deferred forge/PR tools.
     let scope = McpRunScope {
         parent_thread_id: thread_id.clone(),
@@ -353,10 +385,7 @@ exit 1
     assert_eq!(created["number"], 101);
 
     let logs = mcp
-        .call_tool(
-            "tool_call",
-            &json!({ "name": "ci_logs", "arguments": {} }),
-        )
+        .call_tool("tool_call", &json!({ "name": "ci_logs", "arguments": {} }))
         .await
         .expect("ci_logs");
     assert_eq!(logs["runId"], "777");

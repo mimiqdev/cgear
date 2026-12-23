@@ -468,6 +468,8 @@ export class ClientRegistry {
     Record<EnvironmentId, Record<ProjectId, ModelSelection>>
   >({});
   private readonly runtimeModesByEnv = signal<Record<EnvironmentId, RuntimeMode>>({});
+  private readonly prReads = new Map<string, object>();
+  private readonly statusReads = new Map<string, object>();
   private readonly pullRequestsByThread = signal<Record<string, ThreadPullRequestSnapshot>>({});
   private readonly drafts = new Map<string, string>();
   private lastSelection: LastSelection = {
@@ -1280,6 +1282,13 @@ export class ClientRegistry {
   ): void {
     const nextEpoch = (this.environmentStateEpoch.get(environmentId) ?? 0) + 1;
     this.environmentStateEpoch.set(environmentId, nextEpoch);
+    const prPrefix = JSON.stringify([environmentId]).slice(0, -1) + ",";
+    for (const reads of [this.prReads, this.statusReads]) {
+      for (const key of reads.keys()) if (key.startsWith(prPrefix)) reads.delete(key);
+    }
+    this.pullRequestsByThread.update((current) =>
+      Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(prPrefix))),
+    );
     this.latestProvidersRefreshSeq.delete(environmentId);
     this.latestProvidersAppliedSeq.delete(environmentId);
 
@@ -1658,7 +1667,7 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
   ): ThreadPullRequestSnapshot | null {
-    return this.pullRequestsByThread()[`${environmentId}:${threadId}`] ?? null;
+    return this.pullRequestsByThread()[JSON.stringify([environmentId, threadId])] ?? null;
   }
 
   async fetchThreadPullRequest(
@@ -1668,6 +1677,9 @@ export class ClientRegistry {
     signal?: AbortSignal,
   ): Promise<ThreadPullRequestSnapshot> {
     const connection = this.requireConnection(environmentId);
+    const key = JSON.stringify([environmentId, threadId]);
+    const read = {};
+    this.prReads.set(key, read);
     const snapshot = await fetchThreadPullRequestHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
@@ -1675,10 +1687,10 @@ export class ClientRegistry {
       refresh,
       signal,
     );
-    if (this.connections.get(environmentId) === connection) {
+    if (!signal?.aborted && this.prReads.get(key) === read && this.connections.get(environmentId) === connection) {
       this.pullRequestsByThread.update((current) => ({
         ...current,
-        [`${environmentId}:${threadId}`]: snapshot,
+        [key]: snapshot,
       }));
     }
     return snapshot;
@@ -1696,7 +1708,9 @@ export class ClientRegistry {
       threadId,
       request,
     );
-    await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    if (this.connections.get(environmentId) === connection) {
+      await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    }
     return pr;
   }
 
@@ -1736,7 +1750,9 @@ export class ClientRegistry {
       threadId,
       options,
     );
-    await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    if (this.connections.get(environmentId) === connection) {
+      await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    }
     return result;
   }
 
@@ -1746,12 +1762,31 @@ export class ClientRegistry {
     signal?: AbortSignal,
   ): Promise<GitStatusSnapshot> {
     const connection = this.requireConnection(environmentId);
-    return fetchVcsStatusHttp(
+    const key = JSON.stringify([environmentId, threadId]);
+    const read = {};
+    this.statusReads.set(key, read);
+    const status = await fetchVcsStatusHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       threadId,
       signal,
     );
+    if (!signal?.aborted && this.statusReads.get(key) === read && this.connections.get(environmentId) === connection) {
+      const previous = this.getThreadPullRequest(environmentId, threadId);
+      if (previous && previous.branch !== status.branch) this.reloadBranchPr(environmentId, threadId);
+    }
+    return status;
+  }
+
+  private reloadBranchPr(environmentId: EnvironmentId, threadId: ThreadId): void {
+    const key = JSON.stringify([environmentId, threadId]);
+    this.statusReads.delete(key);
+    this.pullRequestsByThread.update((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    void this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
   }
 
   async fetchVcsDiff(
@@ -1911,13 +1946,15 @@ export class ClientRegistry {
     create?: boolean,
   ): Promise<GitStatusSnapshot> {
     const connection = this.requireConnection(environmentId);
-    return checkoutVcsBranchHttp(
+    const status = await checkoutVcsBranchHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       threadId,
       branch,
       create,
     );
+    if (this.connections.get(environmentId) === connection) this.reloadBranchPr(environmentId, threadId);
+    return status;
   }
 
   async commitChanges(

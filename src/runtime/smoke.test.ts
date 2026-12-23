@@ -2309,7 +2309,19 @@ test("phase 1 git, diff, commits, stacked action, and PR CI runtime helpers", as
       ),
     ).toBe(true);
 
+    // A68: an old branch read must never replace a newer PR, even when fetch ignores abort.
+    let release!: (value: Response) => void;
+    const stalled = new Promise<Response>((resolve) => { release = resolve; });
+    const fetchStub = globalThis.fetch;
+    globalThis.fetch = async () => stalled;
+    const late = registry.fetchThreadPullRequest("env-1", "t1");
+    globalThis.fetch = fetchStub;
+    await registry.fetchThreadPullRequest("env-1", "t1", true);
+    release(new Response(JSON.stringify({ branch: "old" }), { status: 200 }));
+    await late;
+    expect(registry.getThreadPullRequest("env-1", "t1")?.branch).toBe("feat/demo");
     await registry.forgetEnvironment("env-1");
+    expect(registry.getThreadPullRequest("env-1", "t1")).toBe(null);
   } finally {
     globalThis.fetch = originalFetch;
   }

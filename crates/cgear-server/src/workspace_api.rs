@@ -1275,14 +1275,9 @@ pub(crate) async fn get_thread_pull_request(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
     let root = resolve_thread_workspace_root(&state, &tid)?;
-    let branch_hint = state
-        .orchestrator
-        .get_thread_shell(&tid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .and_then(|thread| thread.workspace.and_then(|ws| ws.branch));
     let snapshot = state
         .pr_watcher
-        .get_snapshot_cached(root, branch_hint, query.refresh)
+        .get_snapshot_cached(root, None, query.refresh)
         .await;
     Ok(Json(snapshot))
 }

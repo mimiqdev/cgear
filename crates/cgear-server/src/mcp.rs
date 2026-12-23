@@ -714,7 +714,7 @@ impl OrchestratorMcpService {
         }
     }
 
-    fn resolve_workspace_root_for_mcp(&self, thread_id: &ThreadId) -> Result<(String, Option<String>), McpToolError> {
+    fn resolve_workspace_root_for_mcp(&self, thread_id: &ThreadId) -> Result<String, McpToolError> {
         let db = self
             .orchestrator
             .db()
@@ -724,14 +724,13 @@ impl OrchestratorMcpService {
         let thread = ProjectionStore::get_thread_shell(conn, thread_id)
             .map_err(|e| McpToolError::internal(e.to_string()))?
             .ok_or_else(|| McpToolError::not_found(format!("Thread {thread_id} not found.")))?;
-        let branch = thread.workspace.as_ref().and_then(|ws| ws.branch.clone());
         if let Some(root) = thread
             .workspace
             .as_ref()
             .map(|ws| ws.root_path.trim())
             .filter(|root| !root.is_empty())
         {
-            return Ok((root.to_owned(), branch));
+            return Ok(root.to_owned());
         }
         let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
             .map_err(|e| McpToolError::internal(e.to_string()))?
@@ -747,7 +746,7 @@ impl OrchestratorMcpService {
                 "Thread {thread_id} has no configured workspace root."
             )));
         }
-        Ok((root.to_owned(), branch))
+        Ok(root.to_owned())
     }
 
     async fn pull_request_create(&self, args: &Value) -> Result<Value, McpToolError> {
@@ -760,7 +759,7 @@ impl OrchestratorMcpService {
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_thread_accessible(&thread_id)?;
-        let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let req = cgear_contracts::PullRequestCreateRequest {
             title,
             body,
@@ -789,7 +788,7 @@ impl OrchestratorMcpService {
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_thread_in_project(&thread_id)?;
-        let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let result = tokio::task::spawn_blocking(move || {
             cgear_workspace::forge::fetch_ci_logs(
                 root,
@@ -811,7 +810,7 @@ impl OrchestratorMcpService {
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_thread_accessible(&thread_id)?;
-        let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let root_for_call = root.clone();
         let result = tokio::task::spawn_blocking(move || {
             cgear_workspace::forge::rerun_ci(root_for_call, run_id.as_deref(), failed_only)
@@ -834,8 +833,8 @@ impl OrchestratorMcpService {
         match action.as_str() {
             "start" => {
                 self.ensure_thread_accessible(&thread_id)?;
-                let (root, branch_hint) = self.resolve_workspace_root_for_mcp(&thread_id)?;
-                let branch = optional_str(args, &["branch"])?.or(branch_hint);
+                let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+                let branch = optional_str(args, &["branch"])?;
                 let interval_secs = optional_u64(args, &["intervalSecs", "interval_secs"])?;
                 let once = optional_bool(args, &["once"])?.unwrap_or(false);
                 let record = self
