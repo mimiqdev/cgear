@@ -124,7 +124,7 @@ function seedDatasets(): Map<string, GitBranchInfo[]> {
   for (let index = 1; index <= 50; index += 1) {
     a1.push({
       name: `feature/${String(index).padStart(3, "0")}`,
-      current: false, isDefault: false, worktreePath: index === 2 ? "/tmp/other tree" : null,
+      current: false, isDefault: false, worktreePath: index === 2 ? "/tmp/other tree" : index === 3 || index === 4 ? "/tmp/owner" : index === 5 ? "/tmp/shared" : null,
       isRemote: false,
     });
   }
@@ -154,6 +154,7 @@ function seedDatasets(): Map<string, GitBranchInfo[]> {
     remoteName: "origin",
   });
   datasets.set("env-a:t-a1", a1);
+  datasets.set("env-a:owner", [{name: "feature/003", current: true, isDefault: false, worktreePath: "/tmp/owner", isRemote: false}]);
 
   datasets.set("env-a:t-a2", [
     { name: "alpha", current: false, isDefault: false, worktreePath: null, isRemote: false },
@@ -387,13 +388,21 @@ export function BranchToolbarFixture() {
 
     const threadA1 = makeThread("t-a1", "proj-a", "Alpha One", "main");
     const threadA2 = makeThread("t-a2", "proj-a", "Alpha Two", "feature/alpha");
+    const owner = makeThread("owner", "proj-a", "Other worktree", "feature/003");
+    owner.workspace = {mode:"worktree", backend:"git-worktree", rootPath:"/tmp/owner", branch:"feature/003"};
+    const shared = ["shared-one", "shared-two"].map(id => {
+      const thread = makeThread(id, "proj-a", id, "feature/005");
+      thread.workspace = { mode: "shared", backend: "git-worktree", rootPath: "/tmp/shared", branch: "feature/005" };
+      return thread;
+    });
     const storeA = registry.getStore(savedA.environmentId)!;
     storeA.applyShellMessage({
       type: "snapshot",
       seq: 10,
       projects: [projectA],
-      threads: [threadA1, threadA2],
+      threads: [threadA1, threadA2, owner, ...shared],
     });
+    storeA.applyThreadMessage("owner", {type:"snapshot", seq:2, detail:makeDetail(owner)});
     storeA.applyThreadMessage("t-a1", {
       type: "snapshot",
       seq: 2,
@@ -599,6 +608,7 @@ export function BranchToolbarFixture() {
         <Text testID="fixture-held" class="text-xs font-mono text-muted-foreground">
           {`held:list=${heldListCount()},checkout=${heldCheckoutCount()}`}
         </Text>
+        <Text>{`active=${registry.activeThreadId()}`}</Text>
         <Text testID="fixture-last-request" class="text-xs font-mono text-muted-foreground">
           {lastRequest()}
         </Text>

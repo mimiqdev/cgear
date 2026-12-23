@@ -511,6 +511,7 @@ test("linked worktree branch reports its checkout path without switching the act
     await app.press("id:branch-toolbar-option-feature/002");
     await app.waitUntil(() => app.texts().some(t => t.includes("Already checked out at /tmp/other tree")));
     expect(app.texts().some(t => t.includes("|feature/002|checkout"))).toBe(false);
+    expect(app.shows("id:branch-open-owner")).toBe(false);
     expect(app.shows("id:branch-search")).toBe(true);
   } finally {
     app.dispose();
@@ -532,6 +533,50 @@ test("switching HEAD between branch pages restarts pagination at the first page"
     await app.press("id:branch-load-more");
     await app.waitFor("id:branch-toolbar-option-release/v1");
     expect(app.shows("id:branch-current-badge-main")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("occupied branches recheck the destination HEAD and open only the confirmed owner without checkout", async () => {
+  const app = await openFixture();
+  try {
+    await app.press("id:fixture-select-a1");
+    await app.waitUntil(() => lastRequestText(app).startsWith("env-a|t-a1|"));
+    await app.press("id:branch-toolbar-trigger");
+    await app.waitFor("id:branch-toolbar-option-feature/004");
+    await app.press("id:branch-toolbar-option-feature/005");
+    expect(app.shows("id:branch-open-owner")).toBe(false);
+    await app.press("id:branch-toolbar-option-feature/004");
+    await app.press("id:branch-open-owner");
+    await app.waitUntil(() => app.texts().some(t => t.includes("Worktree changed")));
+    expect(app.texts().includes("active=t-a1")).toBe(true);
+    await app.press("id:branch-toolbar-option-feature/003");
+    await app.press("id:branch-open-owner");
+    await app.waitUntil(() => app.texts().includes("active=owner"));
+    expect(app.shows("id:branch-search")).toBe(false);
+    expect(app.texts().some(t => t.includes("|checkout"))).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("closing the picker cancels pending worktree navigation", async () => {
+  const app = await openFixture();
+  try {
+    await app.press("id:fixture-select-a1");
+    await app.waitUntil(() => lastRequestText(app).startsWith("env-a|t-a1|"));
+    await app.press("id:branch-toolbar-trigger");
+    await app.waitFor("id:branch-toolbar-option-feature/003");
+    await app.press("id:branch-toolbar-option-feature/003");
+    await app.keyboard.press("mod+alt+2");
+    await app.press("id:branch-open-owner");
+    await app.waitUntil(() => app.texts().includes("held:list=1,checkout=0"));
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:branch-search", { state: "gone" });
+    await app.keyboard.press("mod+alt+3");
+    await app.waitUntil(() => app.texts().includes("held:list=0,checkout=0"));
+    expect(app.texts().includes("active=t-a1")).toBe(true);
   } finally {
     app.dispose();
   }

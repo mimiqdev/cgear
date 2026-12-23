@@ -67,6 +67,14 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const loading = signal(false);
   const loadingMore = signal(false);
   const busy = signal(false);
+  const occupied = signal<GitBranchInfo | null>(null);
+  const checkingTarget = signal(false);
+  let targetGeneration = 0;
+  const clearTarget = () => {
+    targetGeneration++;
+    occupied.set(null);
+    checkingTarget.set(false);
+  };
   const actionError = signal<string | null>(null);
   const loadError = signal<string | null>(null);
   const failedLoad = signal<FailedBranchLoad | null>(null);
@@ -101,6 +109,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   };
 
   cleanup(() => {
+    targetGeneration++;
     clearSearchTimer();
     clearFocusRestoreTimer();
     branchRowRefs.clear();
@@ -206,6 +215,10 @@ export function BranchToolbar(props: BranchToolbarProps) {
   ) => {
     const epoch = contextEpoch;
     if (!isCurrentContext(env, tid, epoch)) return;
+    if (untracked(() => occupied()) !== null) {
+      clearTarget();
+      actionError.set(null);
+    }
     const mine = ++generation;
     const showSpinner = opts?.showSpinner ?? false;
     const append = opts?.append ?? false;
@@ -262,6 +275,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     loading.set(false);
     newBranchOpen.set(false);
     newBranchName.set("");
+    clearTarget();
     actionError.set(null);
     loadError.set(null);
     failedLoad.set(null);
@@ -330,6 +344,10 @@ export function BranchToolbar(props: BranchToolbarProps) {
 
   const handleSearchChange = (value: string) => {
     if (busy()) return;
+    if (occupied()) {
+      clearTarget();
+      actionError.set(null);
+    }
     searchQuery.set(value);
     highlightedIndex.set(null);
     loadError.set(null);
@@ -381,6 +399,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (refKind() === next || busy()) return;
     refKind.set(next);
     highlightedIndex.set(null);
+    clearTarget();
     actionError.set(null);
     loadError.set(null);
     failedLoad.set(null);
@@ -471,6 +490,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     clearSearchTimer();
     if (nextOpen) {
       open.set(true);
+      clearTarget();
       actionError.set(null);
       loadError.set(null);
       failedLoad.set(null);
@@ -496,6 +516,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     searchQuery.set("");
     highlightedIndex.set(null);
     imeComposing.set(false);
+    clearTarget();
     actionError.set(null);
     loadError.set(null);
     failedLoad.set(null);
@@ -515,6 +536,48 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }
   };
 
+  // C-Gear binds running sessions to a checkout. Offer navigation only when
+  // exactly one visible project thread owns that path in this environment.
+  const occupiedThread = computed(() => {
+    const path = occupied()?.worktreePath;
+    const source = activeThread();
+    if (!source || !path || source.workspace?.rootPath === path) return null;
+    const owners = threads().filter(t =>
+      t.id !== source.id && t.projectId === source.projectId && t.archivedAt === null &&
+      t.workspace?.rootPath === path,
+    );
+    return owners.length === 1 ? owners[0]! : null;
+  });
+
+  const openOccupiedThread = async () => {
+    const branch = occupied();
+    const target = occupiedThread();
+    const env = environmentId();
+    const tid = threadId();
+    if (!open() || !branch || !target || !env || !tid || busy() || checkingTarget()) return;
+    const epoch = contextEpoch;
+    const token = ++targetGeneration;
+    checkingTarget.set(true);
+    const current = () => token === targetGeneration && open() && isCurrentContext(env, tid, epoch);
+    try {
+      const snapshot = await props.registry.listVcsBranches(env, target.id, undefined, {
+        refKind: "local", query: branch.name, cursor: 0, limit: 1,
+      });
+      if (!current()) return;
+      if (occupiedThread()?.id !== target.id || !snapshot.isRepo || snapshot.current !== branch.name) {
+        clearTarget();
+        actionError.set("Worktree changed. Refresh the branch list before opening it.");
+        return;
+      }
+      handleOpenChange(false, "select");
+      props.registry.selectEnvironmentProjectThread(env, target.projectId, target.id);
+    } catch (error) {
+      if (current()) actionError.set(describeError(error));
+    } finally {
+      if (current()) checkingTarget.set(false);
+    }
+  };
+
   const switchBranch = async (branch: GitBranchInfo) => {
     const env = environmentId();
     const tid = threadId();
@@ -525,11 +588,14 @@ export function BranchToolbar(props: BranchToolbarProps) {
       return;
     }
     if (!branch.isRemote && branch.worktreePath) {
+      clearTarget();
+      occupied.set(branch);
       actionError.set(`Already checked out at ${branch.worktreePath}. Refresh if the worktree has moved.`);
       return;
     }
     const actionToken = ++actionGeneration;
     busy.set(true);
+    clearTarget();
     actionError.set(null);
     try {
       await props.registry.checkoutVcsBranch(env, tid, branch.name, false);
@@ -566,6 +632,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const epoch = contextEpoch;
     const actionToken = ++actionGeneration;
     busy.set(true);
+    clearTarget();
     actionError.set(null);
     try {
       await props.registry.checkoutVcsBranch(env, tid, name, true);
@@ -861,6 +928,16 @@ export function BranchToolbar(props: BranchToolbarProps) {
               <If when={actionError() !== null}>
                 <View testID="branch-action-error">
                   <UiErrorBanner message={actionError()} />
+                  <If when={occupiedThread() !== null}>
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      label={checkingTarget() ? "Checking worktree…" : `Open thread · ${occupiedThread()?.title ?? ""}`}
+                      disabled={checkingTarget() || busy() || loading() || loadingMore()}
+                      onPress={() => void openOccupiedThread()}
+                      testID="branch-open-owner"
+                    />
+                  </If>
                 </View>
               </If>
 
@@ -870,6 +947,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                 <Button
                   disabled={busy()}
                   onPress={() => {
+                    clearTarget();
                     actionError.set(null);
                     newBranchOpen.set(true);
                   }}
@@ -911,6 +989,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     onPress={() => {
                       newBranchOpen.set(false);
                       newBranchName.set("");
+                      clearTarget();
                       actionError.set(null);
                     }}
                   />
