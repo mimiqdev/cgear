@@ -303,7 +303,7 @@ function ProjectFolders(props: {
             <View class="gap-1">
               <Text class="text-xs font-medium">{folder().name}</Text>
               <Text class="text-xs text-muted-foreground select-text">
-                {`${folder().isGitRepository ? "Git repository" : "Folder"} · ${folder().source} · ${folder().path}`}
+                {`${folder().isGitRepository ? (folder().hasCommits ? "Git repository" : "Git repository · No commits") : "Folder"} · ${folder().source} · ${folder().path}`}
               </Text>
             </View>
           )}</Each>

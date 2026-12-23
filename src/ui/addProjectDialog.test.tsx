@@ -171,6 +171,13 @@ function makeNetwork(recorded: RecordedCommand[], options?: FixtureNetworkOption
       handleScratch("alpha", req),
     "POST http://127.0.0.1:7372/api/projects/scratch": (req: { body?: string }) =>
       handleScratch("beta", req),
+    "GET http://127.0.0.1:7371/api/projects/proj-a1/folders/scan": () => ({
+      status: 200,
+      body: { workspaceRoot: "/srv/work/app", isGitRepository: true, codeWorkspaceFile: null,
+        folders: ["api", "packages/web", "empty"].map(name => ({
+          path: "/srv/work/app/" + name, name, isGitRepository: true, hasCommits: name !== "empty", source: "child",
+        })) },
+    }),
     "GET http://127.0.0.1:7371/api/projects/proj-a1/vcs/branches*": (req: { url: string }) => {
       const more = req.url.includes("cursor=1");
       return {
@@ -461,11 +468,15 @@ test("restores keyboard focus on Escape and routes new threads to exact (env, pr
     expect(recorded.length).toBe(1);
     await app.press("id:new-worktree-thread-proj-a1");
     await app.waitFor("id:worktree-base-more");
+    await app.waitFor("id:worktree-repository-api");
+    expect(app.shows("id:worktree-repository-empty")).toBe(false);
+    await app.press("id:worktree-repository-api");
     await app.press("id:worktree-base-more");
     await app.waitFor("id:worktree-base-refs/remotes/origin/topic");
     await app.press("id:worktree-base-refs/remotes/origin/topic");
     await app.press("id:worktree-base-create");
     await app.waitUntil(() => recorded.length === 2, { timeout: 2000 });
+    expect(recorded[1]!.command.worktreeRepositories).toEqual(["packages/web"]);
     expect(recorded[1]!.command.worktreeBaseRef).toBe("refs/remotes/origin/topic");
     expect(recorded[1]!.env).toBe("alpha");
     expect(recorded[1]!.command.projectId).toBe("proj-a1");
@@ -486,6 +497,47 @@ test("restores keyboard focus on Escape and routes new threads to exact (env, pr
     await app.press("id:fixture-beta-offline");
     await app.press("id:sidebar-add-project");
     await app.waitFor("id:add-project-env-offline-note");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("plain projects with nine committed repositories require an explicit choice", async () => {
+  const recorded: RecordedCommand[] = [];
+  const app = await open("./addProjectDialog.fixture.tsx", {
+    platform: "linux", width: 1120, height: 760,
+    network: {
+      ...makeNetwork(recorded),
+      "GET http://127.0.0.1:7371/api/projects/proj-a1/folders/scan": () => ({
+        status: 200,
+        body: {
+          workspaceRoot: "/srv/work/app", isGitRepository: false, codeWorkspaceFile: null,
+          folders: Array.from({length: 9}, (_, i) => ({
+            path: "/srv/work/app/pkg/repo" + i, name: "repo" + i,
+            isGitRepository: true, hasCommits: true, source: "child",
+          })),
+        },
+      }),
+      "GET http://127.0.0.1:7371/api/projects/proj-a1/vcs/branches*": () => ({
+        status: 200,
+        body: {isRepo: false, hasPrimaryRemote: false, totalCount: 0, branches: [], hasMore: false},
+      }),
+    },
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.rightClick("id:project-proj-a1");
+    await app.press("id:sidebar-menu-project-new-worktree");
+    await app.waitFor("id:worktree-repositories-filter");
+    expect(app.texts().some(t => t.includes("0/9"))).toBe(true);
+    expect(app.shows("id:worktree-base-head")).toBe(false);
+    await app.type("id:worktree-repositories-filter", "REPO8");
+    await app.waitUntil(() => !app.shows("id:worktree-repository-pkg/repo1"));
+    await app.press("id:worktree-repository-pkg/repo8");
+    await app.press("id:worktree-base-create");
+    await app.waitUntil(() => recorded.length === 1);
+    expect(recorded[0]!.command.worktreeRepositories).toEqual(["pkg/repo8"]);
+    expect(recorded[0]!.command.worktreeBaseRef).toBe(undefined);
   } finally {
     app.dispose();
   }

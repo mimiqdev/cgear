@@ -611,7 +611,7 @@ export interface HandoffPreviewRequest {
 }
 
 export interface HandoffPreviewResponse {
-  source: HandoffWorkspaceSummary;
+  source: HandoffWorkspaceSummary | null;
   targetEnvironmentId: EnvironmentId;
   targetProjects?: ProjectShell[];
 }

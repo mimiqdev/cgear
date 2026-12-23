@@ -20,7 +20,7 @@ export function WorktreeBaseDialog(props: {
   registry: ClientRegistry;
   target: WorktreeTarget;
   onClose: () => void;
-  onCreate: (ref?: string) => Promise<void>;
+  onCreate: (ref?: string, repositories?: string[]) => Promise<void>;
 }) {
   const { environmentId, projectId } = props.target;
   const store = props.registry.getStore(environmentId);
@@ -34,9 +34,40 @@ export function WorktreeBaseDialog(props: {
   const failedPage = signal<number | null>(null);
   let request: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const choices = signal<string[]>([]);
+  const selected = signal<string[]>([]);
+  const folderError = signal("");
+  const scanning = signal(true);
+  const filter = signal("");
+  const visibleChoices = computed(() => choices().filter(path =>
+    path.toLowerCase().includes(filter().trim().toLowerCase())));
+  const plain = signal(false);
+  let folderRequest: AbortController | undefined;
+  async function scan() {
+    folderRequest?.abort();
+    const controller = new AbortController();
+    folderRequest = controller;
+    scanning.set(true);
+    folderError.set("");
+    try {
+      const data = await props.registry.scanProjectFolders(environmentId, projectId, controller.signal);
+      if (controller.signal.aborted) return;
+      const prefix = data.workspaceRoot.replace(/\/$/, "") + "/";
+      const paths = data.folders.filter(folder => folder.isGitRepository && folder.hasCommits &&
+        folder.path.startsWith(prefix)).map(folder => folder.path.slice(prefix.length));
+      choices.set(paths);
+      selected.set(paths.length <= 8 ? paths : []);
+      plain.set(!data.isGitRepository);
+    } catch (err) {
+      if (!controller.signal.aborted) folderError.set(describeError(err));
+    } finally {
+      if (!controller.signal.aborted) scanning.set(false);
+    }
+  }
   let disposed = false;
   cleanup(() => {
     disposed = true;
+    folderRequest?.abort();
     request?.abort();
     clearTimeout(timer);
   });
@@ -68,15 +99,17 @@ export function WorktreeBaseDialog(props: {
     }
   }
   void load();
+  void scan();
 
-  const unavailable = computed(() => busy() || loading() || !project() || !page()?.isRepo ||
-    (!selection() && !page()?.current && !page()?.branches.length));
+  const unavailable = computed(() => busy() || scanning() || !!folderError() || !project() ||
+    (plain() && choices().length > 0 ? selected().length === 0 :
+      loading() || !page()?.isRepo || (!selection() && !page()?.current && !page()?.branches.length)));
   async function submit() {
     if (unavailable() || disposed) return;
     busy.set(true);
     error.set("");
     try {
-      await props.onCreate(selection());
+      await props.onCreate(plain() && selected().length ? undefined : selection(), selected().length ? selected() : undefined);
     } catch (err) {
       if (!disposed) error.set(describeError(err));
     } finally {
@@ -87,52 +120,80 @@ export function WorktreeBaseDialog(props: {
     <Dialog open={true} onClose={() => { if (!busy()) props.onClose(); }}
       accessibilityLabel="New worktree thread" backdropClass="bg-black/40"
       class="w-full max-w-lg rounded-xl border border-border bg-popover p-4 shadow-xl">
-      <View testID="worktree-base-dialog" class="gap-2" style={{ height: 420 }}>
+      <View testID="worktree-base-dialog" class="gap-2" style={{ height: choices().length ? 540 : 420 }}>
         <Text class="text-sm font-semibold text-foreground">New worktree thread</Text>
         <Text class="text-xs text-muted-foreground truncate">
           {project()?.workspaceRoot ?? "Project no longer available"}
         </Text>
-        <Input autoFocus testID="worktree-base-search" accessibilityLabel="Search base branches"
-          placeholder="Search local and remote branches" value={query()} disabled={busy()}
-          onChange={({ value }) => {
-            request?.abort();
-            clearTimeout(timer);
-            query.set(value);
-            selection.set(undefined);
-            page.set(null);
-            error.set("");
-            failedPage.set(null);
-            loading.set(true);
-            timer = setTimeout(() => void load(), 150);
-          }} />
-        <Scroll class="flex-1">
-          <Button testID="worktree-base-head" disabled={busy()} onPress={() => selection.set(undefined)}
-            accessibilityState={{ selected: !selection() }} class="rounded-md p-2 hover:bg-accent"
-            classList={{ "bg-accent": !selection() }}>
-            <Text class="text-sm text-foreground">{`HEAD · ${page()?.current ?? "Current checkout"}`}</Text>
-          </Button>
-          <Each of={page()?.branches ?? []} key={qualified}>
-            {(branch) => (
-              <Button testID={`worktree-base-${qualified(branch())}`} disabled={busy()}
-                class="flex-row items-center gap-2 rounded-md p-2 hover:bg-accent"
-                classList={{ "bg-accent": selection() === qualified(branch()) }}
-                accessibilityState={{ selected: selection() === qualified(branch()) }}
-                onPress={() => selection.set(qualified(branch()))}>
-                <Text class="flex-1 text-sm text-foreground truncate">{branch().name}</Text>
-                <Text class="text-xs text-muted-foreground">
-                  {[(branch().isRemote ? "Remote" : "Local"), branch().current && "Current", branch().isDefault && "Default"].filter(Boolean).join(" · ")}
-                </Text>
+        <If when={scanning()}><Text class="text-xs text-muted-foreground">Checking repositories…</Text></If>
+        <If when={!!folderError()}>
+          <Text role="alert" class="text-xs text-destructive">{folderError()}</Text>
+          <UiButton label="Retry scan" onPress={() => void scan()} />
+        </If>
+        <If when={choices().length > 0}>
+          <Text class="text-xs text-muted-foreground">
+            {`Repositories · ${selected().length}/${choices().length} · Each starts at HEAD`}
+          </Text>
+          <If when={plain()}>
+            <Text class="text-xs text-muted-foreground">Only the selected checkouts will be included. Other files stay in the original folder.</Text>
+          </If>
+          <If when={choices().length > 8}>
+            <Input testID="worktree-repositories-filter" accessibilityLabel="Filter repositories" placeholder="Filter repositories" value={filter()} onChange={({ value }) => filter.set(value)} />
+          </If>
+          <Scroll style={{ height: 88 }}>
+            <Each of={visibleChoices()} key={(path) => path}>{(path) => (
+              <Button testID={`worktree-repository-${path()}`} disabled={busy()}
+                class="rounded-md p-2 hover:bg-accent" accessibilityState={{ selected: selected().includes(path()) }}
+                onPress={() => selected.set(selected().includes(path())
+                  ? selected().filter(id => id !== path()) : [...selected(), path()])}>
+                <Text class="text-xs text-foreground">{`${selected().includes(path()) ? "☑" : "☐"} ${path()}`}</Text>
               </Button>
-            )}
-          </Each>
-          <If when={!loading() && page()?.nextCursor != null && failedPage() === null}>
-            <UiButton label="Load more" testID="worktree-base-more" disabled={busy()} onPress={() => void load(page()?.nextCursor)} />
-          </If>
-          <If when={loading()}><Text class="text-xs text-muted-foreground">Loading branches…</Text></If>
-          <If when={page() !== null && !page()?.branches.length}>
-            <Text class="text-xs text-muted-foreground">{!page()?.isRepo ? "Not a Git repository" : query().trim() ? "No matching branches" : "No branches found"}</Text>
-          </If>
-        </Scroll>
+            )}</Each>
+          </Scroll>
+        </If>
+        <If when={!plain() || choices().length === 0}>
+          <Input autoFocus testID="worktree-base-search" accessibilityLabel="Search base branches"
+            placeholder="Search local and remote branches" value={query()} disabled={busy()}
+            onChange={({ value }) => {
+              request?.abort();
+              clearTimeout(timer);
+              query.set(value);
+              selection.set(undefined);
+              page.set(null);
+              error.set("");
+              failedPage.set(null);
+              loading.set(true);
+              timer = setTimeout(() => void load(), 150);
+            }} />
+          <Scroll class="flex-1">
+            <Button testID="worktree-base-head" disabled={busy()} onPress={() => selection.set(undefined)}
+              accessibilityState={{ selected: !selection() }} class="rounded-md p-2 hover:bg-accent"
+              classList={{ "bg-accent": !selection() }}>
+              <Text class="text-sm text-foreground">{`HEAD · ${page()?.current ?? "Current checkout"}`}</Text>
+            </Button>
+            <Each of={page()?.branches ?? []} key={qualified}>
+              {(branch) => (
+                <Button testID={`worktree-base-${qualified(branch())}`} disabled={busy()}
+                  class="flex-row items-center gap-2 rounded-md p-2 hover:bg-accent"
+                  classList={{ "bg-accent": selection() === qualified(branch()) }}
+                  accessibilityState={{ selected: selection() === qualified(branch()) }}
+                  onPress={() => selection.set(qualified(branch()))}>
+                  <Text class="flex-1 text-sm text-foreground truncate">{branch().name}</Text>
+                  <Text class="text-xs text-muted-foreground">
+                    {[(branch().isRemote ? "Remote" : "Local"), branch().current && "Current", branch().isDefault && "Default"].filter(Boolean).join(" · ")}
+                  </Text>
+                </Button>
+              )}
+            </Each>
+            <If when={!loading() && page()?.nextCursor != null && failedPage() === null}>
+              <UiButton label="Load more" testID="worktree-base-more" disabled={busy()} onPress={() => void load(page()?.nextCursor)} />
+            </If>
+            <If when={loading()}><Text class="text-xs text-muted-foreground">Loading branches…</Text></If>
+            <If when={page() !== null && !page()?.branches.length}>
+              <Text class="text-xs text-muted-foreground">{!page()?.isRepo ? "Not a Git repository" : query().trim() ? "No matching branches" : "No branches found"}</Text>
+            </If>
+          </Scroll>
+        </If>
         <If when={!!error()}><Text role="alert" class="text-xs text-destructive">{error()}</Text></If>
         <View class="flex-row justify-end items-center gap-2">
           <If when={failedPage() !== null}>

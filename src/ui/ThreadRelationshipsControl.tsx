@@ -24,6 +24,13 @@ export function ThreadRelationshipsControl(props: {
     open() ? registry.activeStore() : null, registry.activeThreadId(),
   ));
   const previousCount = computed(() => agents().totalCount - agents().runningCount);
+  const repositories = computed(() => {
+    const store = registry.activeStore();
+    const id = registry.activeThreadId();
+    if (!open() || !store || !id) return [];
+    const thread = store.getThreadDetail(id)?.thread ?? store.threads().find(t => t.id === id);
+    return thread?.workspace?.repositories ?? [];
+  });
   const related = computed(() => {
     const store = registry.activeStore();
     const id = registry.activeThreadId();
@@ -135,6 +142,16 @@ export function ThreadRelationshipsControl(props: {
               </View>
             )}
           </Each>
+          <If when={repositories().length > 0}>
+            <View class="gap-1 px-2 py-1" testID="thread-repositories">
+              <Text class="text-xs font-medium text-muted-foreground">
+                {`Isolated repositories (${repositories().length})`}
+              </Text>
+              <Each of={repositories()} key={(path) => path}>
+                {(path) => <Text class="text-xs font-mono text-foreground select-text">{path()}</Text>}
+              </Each>
+            </View>
+          </If>
         </Scroll>
       </View>
     </Popover>

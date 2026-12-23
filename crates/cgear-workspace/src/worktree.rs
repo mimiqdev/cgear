@@ -332,6 +332,17 @@ impl WorkspaceBackend for GitWorktreeBackend {
         WorkspaceBackendKind::GitWorktree
     }
 
+    async fn prepare_task_folder(
+        &self,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        base_ref: Option<&str>,
+        repositories: &[String],
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        GitWorktreeBackend::prepare_task_folder(self, repo_root, thread_id, base_ref, repositories)
+            .await
+    }
+
     async fn prepare_worktree(
         &self,
         repo_root: &str,
@@ -442,6 +453,11 @@ impl WorkspaceBackend for GitWorktreeBackend {
         &self,
         binding: &WorkspaceBinding,
     ) -> Result<(), WorkspaceBackendError> {
+        if !binding.repositories.is_empty() {
+            return Err(WorkspaceBackendError::CommandFailed(
+                "refusing single-worktree removal of a multi-repository task folder".into(),
+            ));
+        }
         let path = Path::new(&binding.root_path);
         if fs::symlink_metadata(path).is_err() {
             return Ok(());

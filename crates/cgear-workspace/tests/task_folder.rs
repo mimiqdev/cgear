@@ -141,6 +141,9 @@ async fn prepare_task_folder_isolates_plain_container_and_preserves_hierarchy() 
     assert_eq!(PathBuf::from(&binding.root_path), expected_root);
     assert_eq!(binding.branch, Some(branch.clone()));
     assert_eq!(binding.base_commit, None);
+    assert_eq!(binding.repositories, repositories);
+    assert!(cgear_contracts::WorkspaceBackend::remove_worktree(&backend, &binding)
+        .await.unwrap_err().to_string().contains("multi-repository"));
 
     let root = PathBuf::from(&binding.root_path);
     assert!(root.is_dir());

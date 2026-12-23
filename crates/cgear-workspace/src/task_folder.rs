@@ -98,6 +98,11 @@ impl GitWorktreeBackend {
             root_path: target.to_string_lossy().into_owned(),
             branch: Some(branch),
             base_commit: plan.project_base_commit,
+            repositories: plan
+                .repositories
+                .iter()
+                .map(|repo| repo.relative.to_string_lossy().into_owned())
+                .collect(),
         })
     }
 }
@@ -113,9 +118,8 @@ fn plan_task_folder(
         ));
     }
 
-    let scan = scan_project_folders(repo_root).map_err(|error| {
-        WorkspaceBackendError::NotARepository(format!("{repo_root}: {error}"))
-    })?;
+    let scan = scan_project_folders(repo_root)
+        .map_err(|error| WorkspaceBackendError::NotARepository(format!("{repo_root}: {error}")))?;
     let project_root = PathBuf::from(&scan.workspace_root);
     if !project_root.is_dir() {
         return Err(WorkspaceBackendError::NotARepository(
@@ -157,7 +161,8 @@ fn plan_task_folder(
                     existing_raw
                 )));
             }
-            if existing_relative.starts_with(&normalized) || normalized.starts_with(existing_relative)
+            if existing_relative.starts_with(&normalized)
+                || normalized.starts_with(existing_relative)
             {
                 return Err(WorkspaceBackendError::CommandFailed(format!(
                     "overlapping repository paths '{}' and '{}'",
@@ -235,11 +240,11 @@ fn plan_task_folder(
         let canonical = validate_repository_root(&candidate)?;
         let base_commit = run_git_stdout(&canonical, &["rev-parse", "--verify", "HEAD^{commit}"])
             .map_err(|error| {
-                WorkspaceBackendError::CommandFailed(format!(
-                    "repository {} has no commits to branch from: {error}",
-                    canonical.display()
-                ))
-            })?;
+            WorkspaceBackendError::CommandFailed(format!(
+                "repository {} has no commits to branch from: {error}",
+                canonical.display()
+            ))
+        })?;
         let common_dir = git_common_dir(&canonical)?;
         if let Some(previous) = common_dirs.get(&common_dir) {
             return Err(WorkspaceBackendError::CommandFailed(format!(
@@ -351,13 +356,7 @@ fn create_task_layout(
             WorkspaceBackendError::CommandFailed("missing project base commit".into())
         })?;
         ensure_target_absent(target, "task folder path")?;
-        create_branch_and_worktree(
-            &plan.project_root,
-            target,
-            branch,
-            &base_commit,
-            started,
-        )?;
+        create_branch_and_worktree(&plan.project_root, target, branch, &base_commit, started)?;
     } else {
         match fs::create_dir(target) {
             Ok(()) => created_dirs.push(target.to_path_buf()),
@@ -398,11 +397,8 @@ fn create_branch_and_worktree(
     base_commit: &str,
     started: &mut Vec<StartedWorktree>,
 ) -> Result<(), WorkspaceBackendError> {
-    let branch_output = run_git_output(
-        repo,
-        &["branch", "--no-track", "--", branch, base_commit],
-    )
-    .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    let branch_output = run_git_output(repo, &["branch", "--no-track", "--", branch, base_commit])
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
     if !branch_output.status.success() {
         let detail = String::from_utf8_lossy(&branch_output.stderr)
             .trim()
@@ -551,10 +547,7 @@ fn rollback_task_folder(
     hints
 }
 
-fn attach_cleanup(
-    error: WorkspaceBackendError,
-    cleanup: Vec<String>,
-) -> WorkspaceBackendError {
+fn attach_cleanup(error: WorkspaceBackendError, cleanup: Vec<String>) -> WorkspaceBackendError {
     if cleanup.is_empty() {
         return error;
     }

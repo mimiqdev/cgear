@@ -216,10 +216,16 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       const retryBody = (await retried).postDataJSON();
       await retry.waitFor({ state: "detached" });
       const phases = id => progressFrames.filter(x => x.frame.actionId === id).map(x => x.frame.phase).join("/");
+      // The retry control can disappear before HTTP settles, and WebSocket
+      // delivery is independent of both the response and the DOM update.
+      await progress.waitFor({state: "detached"});
+      for (let n = 0; n < 100 && !phases(retryBody.actionId).endsWith("push"); n++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
       record("stacked-progress", firstRequest.actionId !== retryBody.actionId &&
         phases(firstRequest.actionId) === "prepare/commit/push" && phases(retryBody.actionId) === "prepare/push" &&
         progressFrames.every(x => x.page === client && x.frame.threadId === threadId) && await progress.count() === 0,
-        "commit progress and elapsed time, session isolation, push-only retry and cleanup");
+        `commit and retry progress (${phases(firstRequest.actionId)}, ${phases(retryBody.actionId)}), elapsed time, session isolation and cleanup`);
       record("stacked-retry", firstRequest.expectedBranch === "external-change" &&
         retryBody.resume?.step === "push" && retryBody.resume?.commit === committed &&
         gitRead("rev-parse", "origin/external-change") === committed && gitRead("rev-parse", "HEAD") === committed &&
@@ -1475,6 +1481,40 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     await removeConfig.waitFor({state: "detached"});
     record("mcp-confirm", !(await request("mcp-servers")).some(row => row.id === config.id),
       "cancel keeps the entry until explicit deletion");
+
+    await page.getByTestId("settings-close").click();
+    const initCheckout = (dir) => {
+      fs.writeFileSync(path.join(dir, "README.md"), "committed\n");
+      execFileSync("git", ["add", "README.md"], {cwd: dir});
+      execFileSync("git", ["-c", "user.name=Verify", "-c", "user.email=verify@example.invalid",
+        "commit", "-qm", "fixture"], {cwd: dir});
+    };
+    initCheckout(folder);
+    const extra = fs.mkdtempSync(path.join(project.workspaceRoot, "omit-"));
+    execFileSync("git", ["init", "-q"], {cwd: extra});
+    initCheckout(extra);
+    fs.writeFileSync(path.join(folder, "README.md"), "private edit\n");
+    await page.getByTestId("project-" + project.id).click({button: "right"});
+    await page.getByTestId("sidebar-menu-project-new-worktree").click();
+    await page.getByTestId("worktree-repository-" + path.basename(extra)).click();
+    await page.getByTestId("worktree-base-create").click();
+    await page.getByTestId("worktree-base-dialog").waitFor({state: "detached"});
+    const taskCreation = creations.at(-1);
+    const taskDetail = await request("threads/" + taskCreation.threadId);
+    const binding = taskDetail.thread.workspace;
+    record("task-folder", taskCreation.projectId === project.id && binding.repositories.length === 1 &&
+      binding.repositories[0] === path.basename(folder) &&
+      !fs.existsSync(path.join(binding.rootPath, path.basename(extra))) &&
+      fs.readFileSync(path.join(binding.rootPath, path.basename(folder), "README.md"), "utf8") === "committed\n" &&
+      fs.readFileSync(path.join(folder, "README.md"), "utf8") === "private edit\n",
+      "a plain project isolates the chosen checkout only and leaves the dirty source intact");
+    await page.getByTestId("header-thread-details").click();
+    await page.getByTestId("thread-repositories").filter({hasText: path.basename(folder)}).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("header-open-handoff").click();
+    await page.getByTestId("handoff-repositories-notice").waitFor();
+    record("task-folder-handoff", await page.getByTestId("handoff-mode-workspace").isDisabled(),
+      "thread details list the checkout and the single-bundle handoff is disabled");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

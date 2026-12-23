@@ -1,6 +1,6 @@
 # 把工作台的编排能力交给 Agent
 
-2026-12-24 [B44 创建契约](audit/b44-folders.md) 通过 threadCreate.worktreeRepositories 传入项目内相对路径，拒绝共享模式、超限和不支持的后端。多仓绑定禁止单仓打包交接。创建及清理尚待联合验收。
+2026-12-24 [B44 多仓工作树](audit/b44-worktree.md) 已联测。新建工作树时可勾选项目内仓库，threadCreate.worktreeRepositories 传入相对路径，workspace.repositories 保存实际布局。普通容器和 Git 项目根都已验证分仓比较与回退。多仓交接仅传对话，预览 source 为 null。创建失败时按归属清理，线程结束后的目录回收仍待实现。
 
 2026-12-24 [委派恢复](audit/a24-batch1.md) 未启动的唤醒可在核实后用 Resume queue 恢复。投递中进程中断且无法确认收件时，先查看子线程结果，系统不会自动重发。
 

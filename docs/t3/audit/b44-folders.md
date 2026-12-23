@@ -19,3 +19,5 @@
 继续对照同一上游的 `TaskFolders.ts:plan`、`packages/client-runtime/src/state/threadRepositories.ts` 和 `WorktreeRepositoriesControl.tsx`。扫描增加 hasCommits。threadCreate.worktreeRepositories 保存显式选择的项目内相对路径，最多 128 项。仅隔离模式能提交非空列表，工作区后端未支持多仓时拒绝请求，不得丢掉选择继续启动。成功的绑定通过 workspace.repositories 存入已有 workspace_json。WithWorkspace 尚只能传输单仓，遇到多仓绑定直接拒绝。
 
 `cargo check --offline --workspace --tests` 和 `cargo test --offline -p cgear-core -- --test-threads=1` 通过 182 项，补充拒绝与重放用例后 p2b_state_machines 单跑 6 项通过。首次 HTTP 创建用例在 Git 具体实现接线前按预期返回不支持，不能据此认定创建已验收。
+
+后续[主线集成](b44-worktree.md)接入 Git 后端后，同一 HTTP 用例已通过，并补测两种根目录的检查点恢复。

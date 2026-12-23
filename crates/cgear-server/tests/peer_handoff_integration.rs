@@ -1177,6 +1177,52 @@ async fn phase3_peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
     assert_eq!(cancel_res["isError"], false, "cancel_res: {cancel_res}");
     assert_eq!(cancel_res["structuredContent"]["cancelled"], true);
 
+    // A plain task folder has no root HEAD, but still supports conversation transfer.
+    let container = tmp.path().join("container");
+    init_git_repo(&container.join("api"));
+    let project = create_project(&client, &srv_a, &container, "Container").await?;
+    let task = ThreadId::generate();
+    let created: Value = client.post(&format!("{}/api/rpc/dispatch", srv_a.base_url))
+        .bearer_auth(&srv_a.admin_token)
+        .json(&json!({
+            "type":"threadCreate", "commandId":CommandId::generate(), "threadId":task,
+            "projectId":project, "title":"Task", "workspaceMode":"worktree","worktreeRepositories":["api"],
+            "modelSelection":{"instanceId":"pi","model":"inherit","options":[]},
+            "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
+        })).send().await?.error_for_status()?.json()?;
+    assert_eq!(created["status"], "accepted", "{created}");
+    let url = format!("{}/api/threads/{task}/handoff", srv_a.base_url);
+    let mut request = json!({"linkId":link_id_a_to_b, "targetProjectId":project_b});
+    let preview: Value = client
+        .post(&format!("{url}/preview"))
+        .bearer_auth(&srv_a.admin_token)
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(preview.get("source"), Some(&Value::Null));
+    assert_eq!(preview["targetEnvironmentId"], srv_b.env_id);
+    request["mode"] = json!("conversation-only");
+    let sent: Value = client
+        .post(&format!("{url}/start"))
+        .bearer_auth(&srv_a.admin_token)
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(sent["status"], "released");
+    let received: Value = client
+        .get(&format!("{}/api/threads/{task}", srv_b.base_url))
+        .bearer_auth(&srv_b.admin_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(received["thread"]["id"], json!(task));
+    assert!(received["thread"]["workspace"].is_null());
+
     // 5. ThreadHandoff with-workspace: unpushed commit + dirty edit + untracked file A -> B -> A.
     let (handoff_thread_id, wt_a_root) =
         create_worktree_thread(&client, &srv_a, &project_a, "Portable Thread").await?;
@@ -1514,5 +1560,136 @@ async fn project_folder_discovery_is_scoped_and_read_only() -> Result<()> {
     assert_eq!(folders[1]["isGitRepository"], false);
     assert_eq!(folders[2]["source"], "child");
     assert!(!root.join(".git").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result<()> {
+    let tmp = TempDir::new("task-folder");
+    let server = tmp.path().join("server");
+    let srv = spawn_test_server(&server, "Task folder").await?;
+    let client = PeerHttpClient::default();
+    for git_root in [false, true] {
+        let project = tmp.path().join(if git_root { "repo" } else { "plain" });
+        if git_root {
+            init_git_repo(&project);
+        }
+        let a = project.join("packages/api");
+        let b = project.join("web");
+        let api_head = init_git_repo(&a);
+        let web_head = init_git_repo(&b);
+        std::fs::write(a.join("README.md"), "private local edit")?;
+        let pid = create_project(&client, &srv, &project, "Demo").await?;
+        for (mode, paths, accept) in [
+            ("shared", json!(["web"]), false),
+            ("worktree", json!(["../other"]), false),
+            ("worktree", json!(["web", "web"]), false),
+            ("worktree", json!(["packages/api", "web"]), true),
+        ] {
+            let tid = ThreadId::generate();
+            let command = json!({
+                "type": "threadCreate", "commandId": CommandId::generate(), "threadId": tid,
+                "projectId": pid, "title": "Task", "workspaceMode": mode, "worktreeRepositories":paths,
+                "modelSelection":{"instanceId":"pi", "model":"inherit","options":[]},
+                "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
+            });
+            for _ in 0..2 {
+                let receipt: Value = client
+                    .post(&format!("{}/api/rpc/dispatch", srv.base_url))
+                    .bearer_auth(&srv.admin_token)
+                    .json(&command)
+                    .send()
+                    .await?
+                    .json()?;
+                assert_eq!(
+                    receipt["status"],
+                    if accept { "accepted" } else { "rejected" },
+                    "{receipt}"
+                );
+            }
+            if !accept {
+                for path in [&a, &b] {
+                    assert_eq!(run_git(path, &["worktree", "list"]).lines().count(), 1);
+                }
+                continue;
+            }
+            let detail: Value = client
+                .get(&format!("{}/api/threads/{tid}", srv.base_url))
+                .bearer_auth(&srv.admin_token)
+                .send()
+                .await?
+                .json()?;
+            let binding = &detail["thread"]["workspace"];
+            assert_eq!(binding["repositories"], paths);
+            let root = Path::new(binding["rootPath"].as_str().unwrap());
+            assert!(root.starts_with(server.join("worktrees")));
+            assert_eq!(run_git(&root.join("web"), &["rev-parse", "HEAD"]), web_head);
+            assert_eq!(
+                run_git(&root.join("packages/api"), &["rev-parse", "HEAD"]),
+                api_head
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("packages/api/README.md"))?,
+                "hello world\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(a.join("README.md"))?,
+                "private local edit"
+            );
+
+            // Exercise checkpoint membership against actual linked worktrees, not
+            // stand-alone repositories. The source checkouts must stay untouched.
+            use cgear_workspace::checkpoint::{
+                capture_checkpoint, check_rollback_safety, diff_thread_repositories,
+                rollback_to_checkpoint,
+            };
+            let (before, _) = capture_checkpoint(root, &tid, &RunId::generate())?;
+            for repo in ["packages/api", "web"] {
+                std::fs::write(
+                    root.join(repo).join("README.md"),
+                    format!("edited {repo}\n"),
+                )?;
+            }
+            let (after, _) = capture_checkpoint(root, &tid, &RunId::generate())?;
+            let (_, truncated, diffs) =
+                diff_thread_repositories(root, &tid, Some(&before), &after, &before, false)?;
+            assert!(!truncated);
+            assert_eq!(diffs.len(), 2);
+            for repo in ["packages/api", "web"] {
+                assert!(diffs.iter().any(
+                    |d| d.relative_path == repo && d.diff.contains(&format!("+edited {repo}"))
+                ));
+            }
+            let safety = check_rollback_safety(root, &before)?;
+            assert!(safety.safe, "{safety:?}");
+            rollback_to_checkpoint(root, &before)?;
+            for repo in ["packages/api", "web"] {
+                assert_eq!(
+                    std::fs::read_to_string(root.join(repo).join("README.md"))?,
+                    "hello world\n"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(a.join("README.md"))?,
+                "private local edit"
+            );
+            let error = srv
+                .state
+                .orchestrator
+                .offer_handoff(
+                    &tid,
+                    ThreadHandoffMode::WithWorkspace,
+                    cgear_contracts::EnvironmentId::new("remote"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("multiple repositories"),
+                "{error}"
+            );
+        }
+    }
     Ok(())
 }

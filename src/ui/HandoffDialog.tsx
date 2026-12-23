@@ -126,7 +126,8 @@ export function HandoffDialog(props: HandoffDialogProps) {
       thread.activeRunId !== null
     );
   });
-  const bundleEstimate = computed(() => preview()?.source.bundleBytesEstimate ?? null);
+  const bundleEstimate = computed(() => preview()?.source?.bundleBytesEstimate ?? null);
+  const multiRepo = computed(() => preview()?.source === null || (activeThread()?.workspace?.repositories?.length ?? 0) > 0);
   const bundleTooLarge = computed(() => {
     const estimate = bundleEstimate();
     return estimate !== null && estimate > MAX_HANDOFF_BUNDLE_BYTES;
@@ -156,6 +157,9 @@ export function HandoffDialog(props: HandoffDialogProps) {
     }
     if (preview() === null) {
       return "Preview the handoff to inspect the source workspace before starting.";
+    }
+    if (mode() === "with-workspace" && multiRepo()) {
+      return "Multiple repository checkouts cannot be transferred in one Git bundle.";
     }
     if (mode() === "with-workspace" && bundleTooLarge()) {
       return "Estimated workspace bundle exceeds the 50 MiB handoff limit.";
@@ -671,44 +675,50 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   testID="handoff-preview-summary"
                   class="gap-1.5 rounded-md border border-border bg-background p-2.5"
                 >
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    Source workspace
-                  </Text>
-                  <Text class="text-xs font-mono text-foreground select-text">
-                    {response().source.rootPath}
-                  </Text>
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    <UiBadge
-                      label={response().source.branch ?? "detached"}
-                      tone="info"
-                    />
-                    <Text class="text-xs text-muted-foreground">
-                      {`HEAD ${shortCommit(response().source.headCommit)}`}
-                    </Text>
-                    <Text class="text-xs text-muted-foreground">
-                      {`Unpushed commits: ${response().source.unpushedCommits}`}
-                    </Text>
-                  </View>
-                  <View class="gap-0.5">
-                    <Text class="text-xs font-medium text-muted-foreground">
-                      {`Dirty files (${response().source.dirtyFiles.length})`}
-                    </Text>
-                    <If when={response().source.dirtyFiles.length === 0}>
-                      <Text class="text-xs text-muted-foreground">
-                        No uncommitted changes.
-                      </Text>
-                    </If>
-                    <Each of={response().source.dirtyFiles} key="index">
-                      {(file) => (
-                        <Text class="text-xs font-mono text-foreground truncate">
-                          {file()}
+                  <If when={response().source}>
+                    {(source) => (
+                      <View class="gap-1.5">
+                        <Text class="text-xs font-medium text-muted-foreground">
+                          Source workspace
                         </Text>
-                      )}
-                    </Each>
-                  </View>
-                  <Text class="text-xs text-muted-foreground">
-                    {`Estimated workspace bundle: ${bundleEstimateLabel()}`}
-                  </Text>
+                        <Text class="text-xs font-mono text-foreground select-text">
+                          {source().rootPath}
+                        </Text>
+                        <View class="flex-row flex-wrap items-center gap-1.5">
+                          <UiBadge
+                            label={source().branch ?? "detached"}
+                            tone="info"
+                          />
+                          <Text class="text-xs text-muted-foreground">
+                            {`HEAD ${shortCommit(source().headCommit)}`}
+                          </Text>
+                          <Text class="text-xs text-muted-foreground">
+                            {`Unpushed commits: ${source().unpushedCommits}`}
+                          </Text>
+                        </View>
+                        <View class="gap-0.5">
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            {`Dirty files (${source().dirtyFiles.length})`}
+                          </Text>
+                          <If when={source().dirtyFiles.length === 0}>
+                            <Text class="text-xs text-muted-foreground">
+                              No uncommitted changes.
+                            </Text>
+                          </If>
+                          <Each of={source().dirtyFiles} key="index">
+                            {(file) => (
+                              <Text class="text-xs font-mono text-foreground truncate">
+                                {file()}
+                              </Text>
+                            )}
+                          </Each>
+                        </View>
+                        <Text class="text-xs text-muted-foreground">
+                          {`Estimated workspace bundle: ${bundleEstimateLabel()}`}
+                        </Text>
+                      </View>
+                    )}
+                  </If>
                   <Text class="text-xs text-muted-foreground">
                     {`Target environment: ${response().targetEnvironmentId}`}
                   </Text>
@@ -740,11 +750,17 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   size="sm"
                   variant={mode() === "with-workspace" ? "primary" : "secondary"}
                   selected={mode() === "with-workspace"}
+                  disabled={multiRepo()}
                   label="With workspace (Git bundle ≤ 50 MiB)"
                   onPress={() => mode.set("with-workspace")}
                   testID="handoff-mode-workspace"
                 />
               </View>
+              <If when={multiRepo()}>
+                <Text class="text-xs text-muted-foreground" testID="handoff-repositories-notice">
+                  Only the conversation can move. A single Git bundle cannot include the separate checkouts.
+                </Text>
+              </If>
               <UiErrorBanner
                 tone={mode() === "conversation-only" ? "warning" : "info"}
                 message={

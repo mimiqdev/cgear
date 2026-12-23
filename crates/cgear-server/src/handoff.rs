@@ -35,7 +35,7 @@ pub struct HandoffPreviewRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffPreviewResponse {
-    pub source: HandoffWorkspaceSummary,
+    pub source: Option<HandoffWorkspaceSummary>,
     pub target_environment_id: EnvironmentId,
     pub target_projects: Vec<ProjectShell>,
 }
@@ -73,17 +73,30 @@ pub(crate) async fn post_handoff_preview(
         get_active_peer_link_with_token(&db, &req.link_id)?
     };
 
-    let source = tokio::task::spawn_blocking(move || vcs::summarize_handoff_workspace(root))
-        .await
+    // A task folder may have no Git root. A root-only summary would also
+    // misrepresent the other checkouts when the project itself is Git.
+    let thread = state
+        .orchestrator
+        .get_thread_shell(&tid)
         .map_err(|err| ApiError::internal(err.to_string()))?
-        .map_err(|err| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "handoff_summary_failed",
-                err.to_string(),
-                false,
-            )
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+    let source = if thread.workspace.is_some_and(|w| !w.repositories.is_empty()) {
+        None
+    } else {
+        Some(
+            tokio::task::spawn_blocking(move || vcs::summarize_handoff_workspace(root))
+                .await
+                .map_err(|err| ApiError::internal(err.to_string()))?
+                .map_err(|err| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "handoff_summary_failed",
+                        err.to_string(),
+                        false,
+                    )
+                })?,
+        )
+    };
 
     let target_projects =
         peer_get_projects(&state.http_client, &link.peer_base_url, &peer_token)
@@ -231,6 +244,9 @@ pub(crate) async fn post_handoff_start(
         let mut handoff_meta = offered.clone();
         handoff_meta.summary = summary;
         thread_shell.handoff = Some(handoff_meta);
+        if workspace_bundle.is_none() {
+            thread_shell.workspace = None;
+        }
 
         Ok(HandoffTransferPayload {
             handoff_id: offered.id.clone(),

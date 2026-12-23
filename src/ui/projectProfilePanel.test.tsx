@@ -481,7 +481,7 @@ test("folder scans are explicit, retryable, and isolated by environment", async 
       workspaceRoot: "/work/repo",
       isGitRepository: false,
       codeWorkspaceFile: null,
-      folders: [{ name, path: "/work/repo/api", isGitRepository: true, source: "child" }],
+      folders: [{ name, path: "/work/repo/api", isGitRepository: true, hasCommits: true, source: "child" }],
     },
   });
   const app = await open("./projectProfilePanel.fixture.tsx", {

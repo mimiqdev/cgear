@@ -745,10 +745,7 @@ impl Orchestrator {
                     return Err((target_thread_id.to_string(), "select at most 128 repositories".to_owned()));
                 }
                 backend.prepare_task_folder(&repo_root, &target_thread_id, base_ref, worktree_repositories)
-                    .await.map(|mut binding| {
-                        binding.repositories = worktree_repositories.clone();
-                        binding
-                    })
+                    .await
             }
             _ => backend.prepare_worktree(&repo_root, &target_thread_id, base_ref).await,
         };

@@ -87,7 +87,7 @@
 | [A60 Git 基本操作](review-workspace.md#L14) | 工作区 | [Web 部分已测](a60-batch1.md) | A04 | 本地状态、上游分歧、默认分支差距和检查点已接入 WS，断线恢复和退订已测，远端轮询待补 |
 | [A62 分支选择](review-workspace.md#L16) | 工作区 | [Web 部分已测](a62-ui-batch1.md) | A60 | 本地远程筛选、分页、仓库状态、默认分支与变基或二分查找时的工作树归属已测，跨工作树切换待补 |
 | [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [基准选择部分已测](a63-batch1.md) | A62 | 基准、分支与隔离目录选择 |
-| [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | [目录扫描已测](b44-folders.md) | A63 | 多仓绑定、任务目录和清理 |
+| [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | [扫描](b44-folders.md)与[创建、失败恢复和检查点联测](b44-worktree.md)通过 | A63 | 生命周期回收、增删仓库和布局命令审批 |
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围和多仓预检已测](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
 | [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，跨重载持久化待补 |
