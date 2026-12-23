@@ -1,5 +1,5 @@
 import type { InputRef } from "nsh";
-import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
 import { Button, Input, Select } from "nsh/base";
 
 import type {
@@ -120,6 +120,141 @@ function parseImageAttachmentInput(
   };
 }
 
+interface WebFileLike {
+  name?: string;
+  type?: string;
+  size?: number;
+}
+
+interface WebClipboardItemLike {
+  type?: string;
+  getAsFile?: () => WebFileLike | null;
+}
+
+interface WebClipboardDataLike {
+  items?: ArrayLike<WebClipboardItemLike> | null;
+  files?: ArrayLike<WebFileLike> | null;
+}
+
+interface WebPasteEventLike {
+  clipboardData?: WebClipboardDataLike | null;
+  preventDefault?: () => void;
+}
+
+interface WebFileReaderLike {
+  result?: string | ArrayBuffer | null;
+  onload?: (() => void) | null;
+  onerror?: (() => void) | null;
+  readAsDataURL(blob: WebFileLike): void;
+}
+
+interface WebFileReaderConstructor {
+  new (): WebFileReaderLike;
+}
+
+interface WebFileInputLike {
+  type: string;
+  accept: string;
+  multiple: boolean;
+  files?: ArrayLike<WebFileLike> | null;
+  style?: Record<string, string>;
+  onchange?: ((event: unknown) => void) | null;
+  click?: () => void;
+  remove?: () => void;
+}
+
+interface WebElementLike {
+  appendChild?: (child: unknown) => void;
+}
+
+interface WebDocumentLike {
+  createElement?: (tagName: string) => unknown;
+  body?: WebElementLike | null;
+}
+
+interface WebHostGlobals {
+  addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  document?: WebDocumentLike;
+  FileReader?: WebFileReaderConstructor;
+}
+
+function isImageMimeType(mimeType: string | undefined): boolean {
+  return (mimeType ?? "").trim().toLowerCase().startsWith("image/");
+}
+
+function hasImagePreview(attachment: ChatAttachment): boolean {
+  return (
+    isImageMimeType(attachment.mimeType) &&
+    attachment.dataBase64 !== undefined &&
+    attachment.dataBase64.trim() !== ""
+  );
+}
+
+function isSelectableImageFile(file: WebFileLike): boolean {
+  if (isImageMimeType(file.type)) return true;
+  if ((file.type ?? "").trim() === "" && file.name !== undefined) {
+    return isImageMimeType(guessMimeType(file.name));
+  }
+  return false;
+}
+
+function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
+  const files: WebFileLike[] = [];
+  const seen = new Set<WebFileLike>();
+  const push = (file: WebFileLike | null | undefined) => {
+    if (file === null || file === undefined) return;
+    if (!isImageMimeType(file.type)) return;
+    if (seen.has(file)) return;
+    seen.add(file);
+    files.push(file);
+  };
+
+  const items = event.clipboardData?.items;
+  if (items !== null && items !== undefined) {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      if (item === null || item === undefined) continue;
+      if (!isImageMimeType(item.type)) continue;
+      push(item.getAsFile?.());
+    }
+  }
+
+  if (files.length === 0) {
+    const clipboardFiles = event.clipboardData?.files;
+    if (clipboardFiles !== null && clipboardFiles !== undefined) {
+      for (let index = 0; index < clipboardFiles.length; index += 1) {
+        push(clipboardFiles[index]);
+      }
+    }
+  }
+
+  return files;
+}
+
+function readImageFileAsDataUrl(
+  globals: WebHostGlobals,
+  file: WebFileLike,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const Reader = globals.FileReader;
+    if (Reader === undefined) {
+      reject(new Error("FileReader is unavailable."));
+      return;
+    }
+    const reader = new Reader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("The image could not be read."));
+      }
+    };
+    reader.onerror = () => reject(new Error("The image could not be read."));
+    reader.readAsDataURL(file);
+  });
+}
+
 export function ChatComposer(props: ChatComposerProps) {
   const draft = signal("");
   const busyAction = signal<string | null>(null);
@@ -142,6 +277,8 @@ export function ChatComposer(props: ChatComposerProps) {
   let mentionGeneration = 0;
   let lastMentionContext = "";
   let composerInput: InputRef | undefined;
+  const webHost = globalThis as unknown as WebHostGlobals;
+  let imagePickerInput: WebFileInputLike | null = null;
 
   const store = computed(() => props.registry.activeStore());
   const detail = computed(() => store()?.activeThreadDetail() ?? null);
@@ -386,6 +523,137 @@ export function ChatComposer(props: ChatComposerProps) {
     attachImageData.set("");
     attachImageName.set("");
   };
+
+  const addImageFiles = async (files: readonly WebFileLike[]) => {
+    if (files.length === 0) return;
+    const accepted: ChatAttachment[] = [];
+    let failedCount = 0;
+    for (const file of files) {
+      try {
+        const dataUrl = await readImageFileAsDataUrl(webHost, file);
+        const parsed = parseImageAttachmentInput(dataUrl, file.name ?? "");
+        if ("error" in parsed) {
+          failedCount += 1;
+          continue;
+        }
+        const attachment = parsed.attachment;
+        if (!isImageMimeType(attachment.mimeType)) {
+          const guessed = file.name !== undefined ? guessMimeType(file.name) : "image/png";
+          if (!isImageMimeType(guessed)) {
+            failedCount += 1;
+            continue;
+          }
+          attachment.mimeType = guessed;
+        }
+        if (
+          typeof file.size === "number" &&
+          Number.isFinite(file.size) &&
+          file.size >= 0
+        ) {
+          attachment.sizeBytes = file.size;
+        }
+        accepted.push(attachment);
+      } catch {
+        failedCount += 1;
+      }
+    }
+    if (accepted.length > 0) {
+      attachError.set(null);
+      attachments.update((list) => [...list, ...accepted]);
+    }
+    if (failedCount > 0) {
+      attachError.set(
+        accepted.length > 0
+          ? `Could not read ${failedCount} image${failedCount === 1 ? "" : "s"}.`
+          : "Could not read the selected image.",
+      );
+    }
+  };
+
+  const pickImageFiles = () => {
+    const fallbackMessage =
+      "Local image picking is only available in the web app. Paste a data URL or base64 image instead.";
+    const openFallback = () => {
+      attachPanelOpen.set(true);
+      attachTab.set("image");
+      attachError.set(fallbackMessage);
+    };
+    const doc = webHost.document;
+    if (doc === undefined || typeof doc.createElement !== "function") {
+      openFallback();
+      return;
+    }
+    const created = doc.createElement("input");
+    if (created === null || created === undefined) {
+      openFallback();
+      return;
+    }
+    const input = created as WebFileInputLike;
+    imagePickerInput?.remove?.();
+    imagePickerInput = input;
+    input.type = "file";
+    input.accept = "image/*";
+    input.multiple = true;
+    if (input.style !== undefined) {
+      input.style.display = "none";
+      input.style.position = "fixed";
+    }
+    input.onchange = () => {
+      const selected: WebFileLike[] = [];
+      const selectedFiles = input.files;
+      if (selectedFiles !== null && selectedFiles !== undefined) {
+        for (let index = 0; index < selectedFiles.length; index += 1) {
+          const file = selectedFiles[index];
+          if (file !== null && file !== undefined && isSelectableImageFile(file)) {
+            selected.push(file);
+          }
+        }
+      }
+      input.remove?.();
+      if (imagePickerInput === input) imagePickerInput = null;
+      if (selected.length === 0) {
+        if (
+          selectedFiles !== null &&
+          selectedFiles !== undefined &&
+          selectedFiles.length > 0
+        ) {
+          attachError.set("Select an image file (PNG, JPEG, GIF, WebP, or SVG).");
+        }
+        return;
+      }
+      void addImageFiles(selected);
+    };
+    const body = doc.body;
+    if (body !== null && body !== undefined && typeof body.appendChild === "function") {
+      body.appendChild(input);
+    }
+    if (typeof input.click !== "function") {
+      input.remove?.();
+      if (imagePickerInput === input) imagePickerInput = null;
+      openFallback();
+      return;
+    }
+    input.click();
+  };
+
+  if (
+    typeof webHost.addEventListener === "function" &&
+    typeof webHost.removeEventListener === "function"
+  ) {
+    const onPaste = (raw: unknown) => {
+      const event = raw as WebPasteEventLike;
+      const files = extractClipboardImageFiles(event);
+      if (files.length === 0) return;
+      event.preventDefault?.();
+      void addImageFiles(files);
+    };
+    webHost.addEventListener("paste", onPaste);
+    cleanup(() => webHost.removeEventListener?.("paste", onPaste));
+  }
+  cleanup(() => {
+    imagePickerInput?.remove?.();
+    imagePickerInput = null;
+  });
 
   const removeAttachment = (id: string) => {
     attachments.update((list) => list.filter((entry) => entry.id !== id));
@@ -708,6 +976,19 @@ export function ChatComposer(props: ChatComposerProps) {
             <If when={attachTab() === "image"}>
               <View class="gap-1.5">
                 <View class="flex-row items-center gap-2">
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    label="Choose image"
+                    accessibilityLabel="Choose local image files"
+                    onPress={pickImageFiles}
+                    testID="composer-pick-image"
+                  />
+                  <Text class="flex-1 text-xs text-muted-foreground">
+                    Pick local images, or paste a data URL / raw base64 string
+                  </Text>
+                </View>
+                <View class="flex-row items-center gap-2">
                   <Input
                     value={attachImageName()}
                     onChange={({ value }) => attachImageName.set(value)}
@@ -784,10 +1065,18 @@ export function ChatComposer(props: ChatComposerProps) {
                   <Each of={attachments()} key={(item) => item.id}>
                     {(item) => (
                       <View class="h-6 flex-row items-center gap-1.5 rounded-full border border-border/70 bg-muted/50 pl-2 pr-0.5">
-                        <UiIcon
-                          name={item().filePath !== undefined ? "fileCode" : "paperclip"}
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
+                        <If when={hasImagePreview(item())}>
+                          <Image
+                            src={`data:${item().mimeType};base64,${item().dataBase64 ?? ""}`}
+                            class="size-4 shrink-0 rounded-sm object-cover"
+                          />
+                        </If>
+                        <If when={!hasImagePreview(item())}>
+                          <UiIcon
+                            name={item().filePath !== undefined ? "fileCode" : "paperclip"}
+                            class="size-3 shrink-0 tint-muted-foreground"
+                          />
+                        </If>
                         <Text class="max-w-44 truncate text-xs font-mono text-foreground">
                           {item().name}
                         </Text>

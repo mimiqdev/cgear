@@ -15,6 +15,7 @@ import {
   checkpointStatusMeta,
   classifyDiffLines,
   describeError,
+  dispatchChecked,
   formatClock,
   shortCommit,
   vcsEntryRows,
@@ -53,14 +54,175 @@ function vcsStatusClassList(status: GitChangeStatus): Record<string, boolean> {
   };
 }
 
-function diffLineClassList(kind: DiffDisplayLine["kind"]): Record<string, boolean> {
+function diffLineClassList(
+  kind: DiffDisplayLine["kind"],
+  highlighted = false,
+): Record<string, boolean> {
   return {
-    "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300": kind === "add",
-    "bg-red-500/10 text-red-700 dark:text-red-300": kind === "del",
-    "bg-sky-500/10 text-sky-700 dark:text-sky-300": kind === "hunk",
+    "bg-emerald-500/10": kind === "add" && !highlighted,
+    "bg-red-500/10": kind === "del" && !highlighted,
+    "bg-sky-500/10": kind === "hunk" && !highlighted,
+    "bg-primary/10": highlighted,
+    "text-emerald-700 dark:text-emerald-300": kind === "add",
+    "text-red-700 dark:text-red-300": kind === "del",
+    "text-sky-700 dark:text-sky-300": kind === "hunk",
     "text-muted-foreground": kind === "meta",
     "text-foreground": kind === "context",
   };
+}
+
+type ReviewSide = "staged" | "unstaged";
+type ReviewLineKind = "add" | "del" | "context";
+
+interface ReviewDiffLine {
+  readonly text: string;
+  readonly kind: DiffDisplayLine["kind"];
+  readonly filePath: string;
+  readonly side: ReviewSide | null;
+  readonly lineNumber: number | null;
+  readonly lineText: string;
+  readonly annotationKey: string | null;
+}
+
+interface ReviewAnnotation {
+  readonly id: string;
+  readonly filePath: string;
+  readonly side: ReviewSide;
+  readonly lineNumber: number;
+  readonly lineKind: ReviewLineKind;
+  readonly lineText: string;
+  readonly comment: string;
+}
+
+interface ReviewCommentTarget {
+  readonly annotationKey: string;
+  readonly filePath: string;
+  readonly side: ReviewSide;
+  readonly lineNumber: number;
+  readonly lineKind: ReviewLineKind;
+  readonly lineText: string;
+}
+
+function isReviewLineKind(kind: DiffDisplayLine["kind"]): kind is ReviewLineKind {
+  return kind === "add" || kind === "del" || kind === "context";
+}
+
+function reviewAnnotationKey(
+  filePath: string,
+  side: ReviewSide,
+  lineNumber: number,
+  lineKind: ReviewLineKind,
+): string {
+  return JSON.stringify([side, filePath, lineNumber, lineKind]);
+}
+
+function annotationKeyOf(annotation: ReviewAnnotation): string {
+  return reviewAnnotationKey(
+    annotation.filePath,
+    annotation.side,
+    annotation.lineNumber,
+    annotation.lineKind,
+  );
+}
+
+function annotateDiffLines(
+  lines: readonly DiffDisplayLine[],
+  filePath: string,
+  side: ReviewSide,
+): ReviewDiffLine[] {
+  let oldLine = 1;
+  let newLine = 1;
+  return lines.map((line) => {
+    if (line.kind === "hunk") {
+      const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line.text);
+      if (match !== null) {
+        oldLine = Number(match[1]);
+        newLine = Number(match[3]);
+      }
+      return {
+        text: line.text,
+        kind: line.kind,
+        filePath,
+        side: null,
+        lineNumber: null,
+        lineText: line.text,
+        annotationKey: null,
+      };
+    }
+    if (!isReviewLineKind(line.kind)) {
+      return {
+        text: line.text,
+        kind: line.kind,
+        filePath,
+        side: null,
+        lineNumber: null,
+        lineText: line.text,
+        annotationKey: null,
+      };
+    }
+    let lineNumber: number;
+    let lineText: string;
+    if (line.kind === "del") {
+      lineNumber = oldLine;
+      oldLine += 1;
+      lineText = line.text.startsWith("-") ? line.text.slice(1) : line.text;
+    } else if (line.kind === "add") {
+      lineNumber = newLine;
+      newLine += 1;
+      lineText = line.text.startsWith("+") ? line.text.slice(1) : line.text;
+    } else {
+      lineNumber = newLine;
+      oldLine += 1;
+      newLine += 1;
+      lineText = line.text.startsWith(" ") ? line.text.slice(1) : line.text;
+    }
+    return {
+      text: line.text,
+      kind: line.kind,
+      filePath,
+      side,
+      lineNumber,
+      lineText,
+      annotationKey: reviewAnnotationKey(filePath, side, lineNumber, line.kind),
+    };
+  });
+}
+
+function reviewLineHighlightClassList(
+  annotated: boolean,
+  commenting: boolean,
+): Record<string, boolean> {
+  return {
+    "ring-1 ring-inset ring-primary/30": annotated && !commenting,
+    "ring-1 ring-inset ring-primary/60": commenting,
+  };
+}
+
+function markdownFence(contents: string): string {
+  let longest = 0;
+  for (const match of contents.matchAll(/`+/g)) {
+    longest = Math.max(longest, match[0].length);
+  }
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
+function formatReviewMessage(annotations: readonly ReviewAnnotation[]): string {
+  const sections = annotations.map((annotation) => {
+    const fence = markdownFence(annotation.lineText);
+    const kindLabel =
+      annotation.lineKind === "add"
+        ? "added"
+        : annotation.lineKind === "del"
+          ? "deleted"
+          : "context";
+    const snippet = annotation.lineText === "" ? " " : annotation.lineText;
+    return [
+      `### \`${annotation.filePath}:${annotation.lineNumber}\` · ${annotation.side} · ${kindLabel}`,
+      `${fence}\n${snippet}\n${fence}`,
+      annotation.comment,
+    ].join("\n\n");
+  });
+  return ["## Review annotations", ...sections].join("\n\n");
 }
 
 interface VcsFileRowProps {
@@ -209,6 +371,11 @@ export function ChangesTab(props: ChangesTabProps) {
   const diffLoading = signal(false);
   const diffError = signal<string | null>(null);
 
+  const annotations = signal<ReviewAnnotation[]>([]);
+  const commentTarget = signal<ReviewCommentTarget | null>(null);
+  const commentDraft = signal("");
+  const reviewBusy = signal(false);
+
   const stagingKey = signal<string | null>(null);
   const discardingKey = signal<string | null>(null);
   const confirmDiscardKey = signal<string | null>(null);
@@ -216,6 +383,7 @@ export function ChangesTab(props: ChangesTabProps) {
 
   let generation = 0;
   let diffGeneration = 0;
+  let reviewGeneration = 0;
 
   const rows = computed(() => vcsEntryRows(status()));
   const unstagedRows = computed(() => rows().filter((row) => !row.staged));
@@ -225,6 +393,22 @@ export function ChangesTab(props: ChangesTabProps) {
     if (patch === null) return [];
     return classifyDiffLines(patch.patch);
   });
+  const reviewDiffLines = computed(() => {
+    const patch = diff();
+    if (patch === null) return [];
+    const side: ReviewSide = patch.staged ? "staged" : "unstaged";
+    return annotateDiffLines(diffLines(), patch.path, side);
+  });
+  const annotationKeys = computed(
+    () => new Set(annotations().map(annotationKeyOf)),
+  );
+  const canSendReview = computed(
+    () =>
+      annotations().length > 0 &&
+      environmentId() !== null &&
+      threadId() !== null &&
+      !reviewBusy(),
+  );
   const currentBranch = computed(() => {
     const fromStatus = status()?.branch;
     if (fromStatus !== undefined && fromStatus !== "") return fromStatus;
@@ -249,6 +433,8 @@ export function ChangesTab(props: ChangesTabProps) {
     selectedKey.set(null);
     diff.set(null);
     diffError.set(null);
+    commentTarget.set(null);
+    commentDraft.set("");
     diffGeneration += 1;
     diffLoading.set(false);
   };
@@ -291,6 +477,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const tid = threadId();
     generation += 1;
     diffGeneration += 1;
+    reviewGeneration += 1;
     status.set(null);
     checkpoints.set([]);
     branches.set(null);
@@ -307,6 +494,10 @@ export function ChangesTab(props: ChangesTabProps) {
     diff.set(null);
     diffError.set(null);
     diffLoading.set(false);
+    annotations.set([]);
+    commentTarget.set(null);
+    commentDraft.set("");
+    reviewBusy.set(false);
     stagingKey.set(null);
     discardingKey.set(null);
     confirmDiscardKey.set(null);
@@ -325,6 +516,8 @@ export function ChangesTab(props: ChangesTabProps) {
     selectedKey.set(row.key);
     diff.set(null);
     diffError.set(null);
+    commentTarget.set(null);
+    commentDraft.set("");
     diffLoading.set(true);
     try {
       const patch = await props.registry.fetchVcsDiff(env, tid, row.path, row.staged);
@@ -483,6 +676,95 @@ export function ChangesTab(props: ChangesTabProps) {
       actionError.set(describeError(rollbackError));
     } finally {
       rollingBackId.set(null);
+    }
+  };
+
+  const openCommentComposer = (line: ReviewDiffLine) => {
+    if (
+      line.annotationKey === null ||
+      line.side === null ||
+      line.lineNumber === null ||
+      !isReviewLineKind(line.kind)
+    ) {
+      return;
+    }
+    const current = commentTarget();
+    if (current !== null && current.annotationKey === line.annotationKey) return;
+    commentTarget.set({
+      annotationKey: line.annotationKey,
+      filePath: line.filePath,
+      side: line.side,
+      lineNumber: line.lineNumber,
+      lineKind: line.kind,
+      lineText: line.lineText,
+    });
+    commentDraft.set("");
+  };
+
+  const cancelComment = () => {
+    commentTarget.set(null);
+    commentDraft.set("");
+  };
+
+  const addAnnotation = () => {
+    const target = commentTarget();
+    const comment = commentDraft().trim();
+    if (target === null || comment === "") return;
+    annotations.update((list) => [
+      ...list,
+      {
+        id: crypto.randomUUID(),
+        filePath: target.filePath,
+        side: target.side,
+        lineNumber: target.lineNumber,
+        lineKind: target.lineKind,
+        lineText: target.lineText,
+        comment,
+      },
+    ]);
+    commentTarget.set(null);
+    commentDraft.set("");
+  };
+
+  const removeAnnotation = (id: string) => {
+    annotations.update((list) => list.filter((annotation) => annotation.id !== id));
+  };
+
+  const clearAnnotations = () => {
+    annotations.set([]);
+    commentTarget.set(null);
+    commentDraft.set("");
+  };
+
+  const sendReview = async () => {
+    const env = environmentId();
+    const tid = threadId();
+    const pending = annotations();
+    if (env === null || tid === null || pending.length === 0 || reviewBusy()) return;
+    const mine = ++reviewGeneration;
+    reviewBusy.set(true);
+    actionError.set(null);
+    try {
+      await dispatchChecked(props.registry, env, {
+        type: "runSendMessage",
+        threadId: tid,
+        runId: crypto.randomUUID(),
+        text: formatReviewMessage(pending),
+        createdBy: "user",
+        creationSource: "client",
+        queueIfRunning: threadBusy(),
+      });
+      if (mine === reviewGeneration) {
+        annotations.set([]);
+        commentTarget.set(null);
+        commentDraft.set("");
+      }
+    } catch (sendError) {
+      if (mine === reviewGeneration) {
+        actionError.set(describeError(sendError));
+      }
+    } finally {
+      if (mine === reviewGeneration) reviewBusy.set(false);
     }
   };
 
@@ -662,21 +944,121 @@ export function ChangesTab(props: ChangesTabProps) {
                 <If when={diff()?.binary !== true && diffLines().length === 0}>
                   <Text class="px-1 text-xs text-muted-foreground">No diff output.</Text>
                 </If>
-                <If when={diff()?.binary !== true && diffLines().length > 0}>
+                <If when={diff()?.binary !== true && reviewDiffLines().length > 0}>
                   <View class="overflow-hidden rounded-md border border-border/60 bg-background">
                     <Scroll style={{ maxHeight: 320 }} contentClass="py-1">
                       <View class="min-w-full">
-                        <Each of={diffLines()} key="index">
-                          {(line) => (
-                            <View class="px-2" classList={diffLineClassList(line().kind)}>
-                              <Text
-                                class="text-xs font-mono select-text"
-                                classList={diffLineClassList(line().kind)}
-                              >
-                                {line().text === "" ? " " : line().text}
-                              </Text>
-                            </View>
-                          )}
+                        <Each of={reviewDiffLines()} key="index">
+                          {(line) => {
+                            const clickable = computed(
+                              () =>
+                                line().annotationKey !== null &&
+                                line().side !== null &&
+                                line().lineNumber !== null,
+                            );
+                            const annotated = computed(() => {
+                              const key = line().annotationKey;
+                              return key !== null && annotationKeys().has(key);
+                            });
+                            const commenting = computed(() => {
+                              const target = commentTarget();
+                              return (
+                                target !== null &&
+                                line().annotationKey !== null &&
+                                target.annotationKey === line().annotationKey
+                              );
+                            });
+                            const highlighted = () => annotated() || commenting();
+                            const rowClassList = () => ({
+                              ...diffLineClassList(line().kind, highlighted()),
+                              ...reviewLineHighlightClassList(annotated(), commenting()),
+                            });
+                            return (
+                              <View class="flex-col">
+                                <If when={clickable()}>
+                                  <Button
+                                    onPress={() => openCommentComposer(line())}
+                                    accessibilityLabel={
+                                      line().lineNumber === null
+                                        ? "Add review comment"
+                                        : `Add review comment on line ${line().lineNumber}`
+                                    }
+                                    testID={
+                                      line().lineNumber === null
+                                        ? `vcs-diff-line-${line().kind}`
+                                        : `vcs-diff-line-${line().kind}-${line().lineNumber}`
+                                    }
+                                    class="w-full min-h-5 flex-row items-start gap-1.5 px-2 active:opacity-80"
+                                    classList={rowClassList()}
+                                  >
+                                    <Text class="w-8 shrink-0 text-right text-xs font-mono text-muted-foreground/60 select-text">
+                                      {line().lineNumber === null
+                                        ? ""
+                                        : String(line().lineNumber)}
+                                    </Text>
+                                    <Text
+                                      class="flex-1 min-w-0 text-xs font-mono select-text"
+                                      classList={diffLineClassList(line().kind, highlighted())}
+                                    >
+                                      {line().text === "" ? " " : line().text}
+                                    </Text>
+                                  </Button>
+                                </If>
+                                <If when={!clickable()}>
+                                  <View class="px-2" classList={diffLineClassList(line().kind)}>
+                                    <Text
+                                      class="text-xs font-mono select-text"
+                                      classList={diffLineClassList(line().kind)}
+                                    >
+                                      {line().text === "" ? " " : line().text}
+                                    </Text>
+                                  </View>
+                                </If>
+                                <If when={commenting()}>
+                                  <View
+                                    class="gap-1.5 border-l-2 border-primary/60 bg-primary/5 px-2 py-2"
+                                    testID="vcs-review-composer"
+                                  >
+                                    <View class="flex-row items-center gap-1.5">
+                                      <UiIcon name="quote" class="size-3 shrink-0 tint-primary" />
+                                      <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground">
+                                        {`${commentTarget()?.filePath ?? ""}:${commentTarget()?.lineNumber ?? ""}`}
+                                      </Text>
+                                    </View>
+                                    <Input
+                                      value={commentDraft()}
+                                      onChange={({ value }) => commentDraft.set(value)}
+                                      onSubmit={() => addAnnotation()}
+                                      placeholder="Add a review comment…"
+                                      autoFocus
+                                      autoCapitalize="none"
+                                      autoCorrect={false}
+                                      submitBehavior="submit"
+                                      testID="vcs-review-comment-input"
+                                      class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                                    />
+                                    <View class="flex-row items-center justify-end gap-1.5">
+                                      <UiButton
+                                        size="xs"
+                                        variant="ghost"
+                                        label="Cancel"
+                                        onPress={cancelComment}
+                                        testID="vcs-review-comment-cancel"
+                                      />
+                                      <UiButton
+                                        size="xs"
+                                        variant="primary"
+                                        label="Add comment"
+                                        disabled={commentDraft().trim() === ""}
+                                        onPress={addAnnotation}
+                                        testID="vcs-review-comment-submit"
+                                      />
+                                    </View>
+                                  </View>
+                                </If>
+                              </View>
+                            );
+                          }}
                         </Each>
                       </View>
                     </Scroll>
@@ -686,6 +1068,80 @@ export function ChangesTab(props: ChangesTabProps) {
             </If>
           </View>
         </If>
+
+        <View
+          class="gap-1.5 rounded-md border border-border/60 bg-muted/20 p-2"
+          testID="vcs-review-panel"
+        >
+          <View class="flex-row items-center gap-1.5">
+            <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
+            <Text class="flex-1 min-w-0 text-xs font-medium text-muted-foreground">
+              {`Review annotations (${annotations().length})`}
+            </Text>
+            <If when={annotations().length > 0}>
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="Clear all"
+                onPress={clearAnnotations}
+                testID="vcs-clear-review"
+              />
+            </If>
+            <UiButton
+              size="xs"
+              variant="primary"
+              label={reviewBusy() ? "Sending…" : "Send review"}
+              busy={reviewBusy()}
+              disabled={!canSendReview()}
+              onPress={() => void sendReview()}
+              testID="vcs-send-review"
+            />
+          </View>
+          <If when={annotations().length === 0}>
+            <Text class="px-0.5 text-xs text-muted-foreground/70">
+              Click a line in a diff to add a review comment.
+            </Text>
+          </If>
+          <If when={annotations().length > 0}>
+            <View class="gap-1" testID="vcs-review-annotations">
+              <Each of={annotations()} key={(annotation) => annotation.id}>
+                {(annotation) => (
+                  <View class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5">
+                    <View class="flex-row items-center gap-1.5">
+                      <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                      <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
+                        {`${annotation().filePath}:${annotation().lineNumber}`}
+                      </Text>
+                      <Text class="shrink-0 text-xs text-muted-foreground/60">
+                        {`${annotation().side} · ${
+                          annotation().lineKind === "add"
+                            ? "added"
+                            : annotation().lineKind === "del"
+                              ? "deleted"
+                              : "context"
+                        }`}
+                      </Text>
+                      <UiIconButton
+                        icon="trash"
+                        size="xs"
+                        tone="danger"
+                        accessibilityLabel={`Delete review comment on ${annotation().filePath}:${annotation().lineNumber}`}
+                        onPress={() => removeAnnotation(annotation().id)}
+                        testID={`vcs-review-annotation-delete-${annotation().id}`}
+                      />
+                    </View>
+                    <Text class="truncate text-xs font-mono text-muted-foreground">
+                      {annotation().lineText === "" ? " " : annotation().lineText}
+                    </Text>
+                    <Text class="text-xs text-foreground select-text">
+                      {annotation().comment}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+        </View>
 
         <If when={status() !== null}>
           <View class="gap-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
