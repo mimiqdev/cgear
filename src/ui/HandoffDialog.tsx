@@ -1,8 +1,20 @@
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Dialog } from "nsh/base";
 
-import type { ProjectShell, ThreadHandoffMode, ThreadHandoffRecord } from "../contracts";
-import { isAuthHttpError, type ClientRegistry, type HandoffPreviewResponse } from "../runtime";
+import type {
+  PeerLinkRecord,
+  ProjectShell,
+  ThreadHandoffMode,
+  ThreadHandoffRecord,
+  ThreadShell,
+} from "../contracts";
+import {
+  buildHttpBaseUrl,
+  isAuthHttpError,
+  RpcHttpError,
+  type ClientRegistry,
+  type HandoffPreviewResponse,
+} from "../runtime";
 import {
   MAX_HANDOFF_BUNDLE_BYTES,
   describeError,
@@ -29,6 +41,56 @@ function formatAdoptHandoffError(error: unknown): string {
     isAuthHttpError(error) && !/full[- ]access/i.test(detail);
   const suffix = needsPermissionNote ? " (full-access permission required)" : "";
   return `Could not make it a normal thread: ${detail}${suffix}`;
+}
+
+function hasHandoffError(record: ThreadHandoffRecord): boolean {
+  return typeof record.error === "string" && record.error.trim() !== "";
+}
+
+function isUnknownHandoffResult(
+  record: ThreadHandoffRecord | null | undefined,
+): record is ThreadHandoffRecord {
+  return (
+    record !== null &&
+    record !== undefined &&
+    record.status === "released" &&
+    hasHandoffError(record)
+  );
+}
+
+function httpStatusOf(error: unknown): number | null {
+  if (error instanceof RpcHttpError) return error.status;
+  if (typeof error === "object" && error !== null && "status" in error) {
+    const status = (error as { status?: unknown }).status;
+    return typeof status === "number" ? status : null;
+  }
+  return null;
+}
+
+function extractThreadShell(payload: unknown, threadId: string): ThreadShell | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const candidate = payload as { thread?: unknown };
+  if (typeof candidate.thread !== "object" || candidate.thread === null) return null;
+  const thread = candidate.thread as {
+    id?: unknown;
+    updatedAt?: unknown;
+    handoff?: unknown;
+  };
+  if (thread.id !== threadId || typeof thread.updatedAt !== "string") return null;
+  if (
+    thread.handoff !== undefined &&
+    (typeof thread.handoff !== "object" || thread.handoff === null)
+  ) {
+    return null;
+  }
+  return candidate.thread as ThreadShell;
+}
+
+function clearResolvedRetryError(record: ThreadHandoffRecord): ThreadHandoffRecord {
+  if (record.status !== "released" || !hasHandoffError(record)) return record;
+  const next: ThreadHandoffRecord = { ...record };
+  delete next.error;
+  return next;
 }
 
 export function HandoffDialog(props: HandoffDialogProps) {
@@ -71,7 +133,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
   const previewLoading = signal(false);
   const previewError = signal<string | null>(null);
   const actionError = signal<string | null>(null);
-  const actionBusy = signal<"start" | "cancel" | "adopt" | null>(null);
+  const actionBusy = signal<"start" | "cancel" | "adopt" | "retry" | null>(null);
   const adoptConfirming = signal(false);
   const adoptError = signal<string | null>(null);
   const adoptSuccess = signal(false);
@@ -171,6 +233,34 @@ export function HandoffDialog(props: HandoffDialogProps) {
   const bundleEstimateLabel = computed(() => {
     const estimate = bundleEstimate();
     return estimate === null ? "Not reported" : formatBytes(estimate);
+  });
+  const retryTargetLink = computed<PeerLinkRecord | null>(() => {
+    const record = currentHandoff();
+    if (!isUnknownHandoffResult(record)) return null;
+    const matches = links().filter(
+      (link) => link.peerEnvironmentId === record.targetEnvironmentId,
+    );
+    return matches.length === 1 ? matches[0] ?? null : null;
+  });
+  const retryBlocker = computed<string | null>(() => {
+    const record = currentHandoff();
+    if (!isUnknownHandoffResult(record)) return null;
+    if (isOriginFenced()) {
+      return "This thread arrived over a limited link. Make it a normal thread before handing it off again.";
+    }
+    if (record.targetProjectId === undefined || record.targetProjectId.trim() === "") {
+      return "The target project for this handoff is missing, so it cannot be retried.";
+    }
+    const matches = links().filter(
+      (link) => link.peerEnvironmentId === record.targetEnvironmentId,
+    );
+    if (matches.length === 0) {
+      return `No active peer link targets ${record.targetEnvironmentId}. Restore the original link to retry this handoff.`;
+    }
+    if (matches.length > 1) {
+      return `Multiple active peer links target ${record.targetEnvironmentId}. Keep only the original link to retry this handoff.`;
+    }
+    return null;
   });
   const startBlocker = computed<string | null>(() => {
     const thread = activeThread();
@@ -389,6 +479,69 @@ export function HandoffDialog(props: HandoffDialogProps) {
     void runPreview();
   };
 
+  const localThreadHasUnknownResult = (env: string, tid: string): boolean => {
+    const connection = props.registry.getConnection(env);
+    if (connection === null) return false;
+    const thread =
+      connection.store.getThreadDetail(tid)?.thread ??
+      connection.store.threads().find((entry) => entry.id === tid);
+    return isUnknownHandoffResult(thread?.handoff);
+  };
+
+  const refreshThreadAfterUnknownStart = async (
+    env: string,
+    tid: string,
+    epoch: number,
+    token: number,
+  ): Promise<boolean> => {
+    const connection = props.registry.getConnection(env);
+    if (connection === null) return false;
+    if (localThreadHasUnknownResult(env, tid)) return true;
+    const isCurrent = () =>
+      props.open &&
+      epoch === dialogEpoch &&
+      token === actionToken &&
+      environmentId() === env &&
+      threadId() === tid &&
+      props.registry.getConnection(env) === connection;
+    if (!isCurrent()) return false;
+    try {
+      const response = await fetch(
+        `${buildHttpBaseUrl(connection.saved)}/api/threads/${encodeURIComponent(tid)}`,
+        {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${connection.saved.token}`,
+            Accept: "application/json",
+          },
+        },
+      );
+      if (!response.ok || !isCurrent()) return false;
+      const payload: unknown = await response.json();
+      if (!isCurrent()) return false;
+      const updatedThread = extractThreadShell(payload, tid);
+      if (updatedThread === null) return false;
+      connection.store.reconcileThreadShell(updatedThread);
+      return localThreadHasUnknownResult(env, tid);
+    } catch {
+      return false;
+    }
+  };
+
+  const reconcileThreadHandoff = (
+    env: string,
+    tid: string,
+    record: ThreadHandoffRecord,
+  ) => {
+    const store = props.registry.getConnection(env)?.store;
+    if (store === undefined) return;
+    const thread =
+      store.getThreadDetail(tid)?.thread ??
+      store.threads().find((entry) => entry.id === tid);
+    if (thread === undefined) return;
+    store.reconcileThreadShell({ ...thread, handoff: record });
+  };
+
   const start = async () => {
     if (actionBusy() !== null) return;
     const env = environmentId();
@@ -423,6 +576,76 @@ export function HandoffDialog(props: HandoffDialogProps) {
       if (environmentId() !== env || threadId() !== tid) return;
       if (JSON.stringify([linkId(), targetProjectId().trim(), mode()]) !== formKey) return;
       actionError.set(describeError(handoffError));
+      if (httpStatusOf(handoffError) === 502) {
+        const refreshed = await refreshThreadAfterUnknownStart(env, tid, epoch, token);
+        if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+        if (environmentId() !== env || threadId() !== tid) return;
+        if (refreshed) actionError.set(null);
+      }
+    } finally {
+      if (
+        token === actionToken &&
+        epoch === dialogEpoch &&
+        props.open &&
+        environmentId() === env &&
+        threadId() === tid
+      ) {
+        actionBusy.set(null);
+      }
+    }
+  };
+
+  const retry = async () => {
+    if (actionBusy() !== null) return;
+    const env = environmentId();
+    const tid = threadId();
+    const record = currentHandoff();
+    if (env === null || tid === null || !isUnknownHandoffResult(record)) return;
+    if (retryBlocker() !== null) return;
+    const link = retryTargetLink();
+    const targetProject = record.targetProjectId;
+    if (
+      link === null ||
+      targetProject === undefined ||
+      targetProject.trim() === ""
+    ) {
+      return;
+    }
+    const requestMode = record.mode;
+    const epoch = dialogEpoch;
+    const token = ++actionToken;
+    actionBusy.set("retry");
+    actionError.set(null);
+    adoptSuccess.set(false);
+    try {
+      const updated = await props.registry.startHandoff(env, tid, {
+        linkId: link.id,
+        targetProjectId: targetProject,
+        mode: requestMode,
+      });
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      const current = currentHandoff();
+      if (
+        current === null ||
+        current.id !== record.id ||
+        current.targetEnvironmentId !== record.targetEnvironmentId ||
+        current.targetProjectId !== record.targetProjectId ||
+        current.mode !== record.mode
+      ) {
+        return;
+      }
+      const nextRecord = clearResolvedRetryError(updated);
+      localRecord.set({ environmentId: env, threadId: tid, record: nextRecord });
+      reconcileThreadHandoff(env, tid, nextRecord);
+      actionError.set(null);
+    } catch (retryError) {
+      if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
+      if (environmentId() !== env || threadId() !== tid) return;
+      const current = currentHandoff();
+      if (current === null || current.id !== record.id) return;
+      if (!isUnknownHandoffResult(current)) return;
+      actionError.set(describeError(retryError));
     } finally {
       if (
         token === actionToken &&
@@ -695,12 +918,52 @@ export function HandoffDialog(props: HandoffDialogProps) {
                   >
                     <UiBadge label="Read-only" tone="warning" />
                     <Text class="flex-1 text-xs text-amber-800 dark:text-amber-200">
-                      {`This thread has been released to ${record().targetEnvironmentId} and is read-only on this host. ${
-                        record().mode === "conversation-only"
-                          ? "The workspace and files stay on the origin host."
-                          : "The workspace was moved with the handoff."
-                      }`}
+                      {isUnknownHandoffResult(record())
+                        ? `This host could not confirm whether the handoff to ${record().targetEnvironmentId} completed. This thread stays read-only and locked here; cancelling cannot unlock it.`
+                        : `This thread has been released to ${record().targetEnvironmentId} and is read-only on this host. ${
+                            record().mode === "conversation-only"
+                              ? "The workspace and files stay on the origin host."
+                              : "The workspace was moved with the handoff."
+                          }`}
                     </Text>
+                  </View>
+                </If>
+
+                <If when={isUnknownHandoffResult(record())}>
+                  <View
+                    testID="handoff-unknown-result"
+                    class="gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5"
+                  >
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <UiBadge label="Unknown result" tone="warning" />
+                      <Text class="flex-1 min-w-0 text-xs font-medium text-amber-900 dark:text-amber-100">
+                        Retry the handoff manually to the same target project and mode.
+                      </Text>
+                    </View>
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <UiButton
+                        size="sm"
+                        variant="primary"
+                        label={actionBusy() === "retry" ? "Retrying…" : "Retry handoff"}
+                        busy={actionBusy() === "retry"}
+                        disabled={actionBusy() !== null || retryBlocker() !== null}
+                        onPress={() => void retry()}
+                        testID="handoff-retry"
+                      />
+                      <If when={retryBlocker() === null}>
+                        <Text class="flex-1 text-xs text-muted-foreground">
+                          Retrying sends the same target project and mode again. The server reuses this handoff.
+                        </Text>
+                      </If>
+                    </View>
+                    <If when={retryBlocker() !== null}>
+                      <Text
+                        testID="handoff-retry-blocker"
+                        class="text-xs text-amber-800 dark:text-amber-200"
+                      >
+                        {retryBlocker()}
+                      </Text>
+                    </If>
                   </View>
                 </If>
 

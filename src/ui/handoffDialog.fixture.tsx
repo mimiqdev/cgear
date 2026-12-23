@@ -92,6 +92,7 @@ function makeHandoff(
   targetEnvironmentId: string,
   targetProjectId: string,
   updatedAt = "2026-01-01T00:01:00Z",
+  overrides: Partial<ThreadHandoffRecord> = {},
 ): ThreadHandoffRecord {
   return {
     id,
@@ -103,6 +104,7 @@ function makeHandoff(
     targetProjectId,
     createdAt: "2026-01-01T00:00:30Z",
     updatedAt,
+    ...overrides,
   };
 }
 
@@ -359,6 +361,29 @@ function HandoffDialogFixture() {
           projectA.id,
         ),
       }),
+      makeThread("t-released", projectA.id, "Released Thread", {
+        handoff: makeHandoff(
+          "ho-released-a",
+          "t-released",
+          "released",
+          "env-a",
+          "env-peer-a",
+          "proj-one",
+          "2026-01-01T00:05:00Z",
+          { mode: "with-workspace", error: "peer connection lost after release" },
+        ),
+      }),
+      makeThread("t-released-clean", projectA.id, "Released Clean", {
+        handoff: makeHandoff(
+          "ho-released-clean",
+          "t-released-clean",
+          "released",
+          "env-a",
+          "env-peer-a",
+          "proj-one",
+          "2026-01-01T00:06:00Z",
+        ),
+      }),
     ];
     const threadsB: ThreadShell[] = [
       makeThread("t-shared", projectB.id, "Shared Title"),
@@ -385,6 +410,18 @@ function HandoffDialogFixture() {
           "env-peer-b",
           "env-b",
           projectB.id,
+        ),
+      }),
+      makeThread("t-released", projectB.id, "Released Thread", {
+        handoff: makeHandoff(
+          "ho-released-b",
+          "t-released",
+          "released",
+          "env-b",
+          "env-peer-b",
+          "proj-two",
+          "2026-01-01T00:07:00Z",
+          { mode: "with-workspace", error: "env-b source connection reset" },
         ),
       }),
     ];
@@ -427,9 +464,12 @@ function HandoffDialogFixture() {
   const selectASecond = () => selectThread(envAId(), "t-second");
   const selectAOffered = () => selectThread(envAId(), "t-offered");
   const selectAFenced = () => selectThread(envAId(), "t-fenced");
+  const selectAReleased = () => selectThread(envAId(), "t-released");
+  const selectAReleasedClean = () => selectThread(envAId(), "t-released-clean");
   const selectBShared = () => selectThread(envBId(), "t-shared");
   const selectBOffered = () => selectThread(envBId(), "t-offered");
   const selectBFenced = () => selectThread(envBId(), "t-fenced");
+  const selectBReleased = () => selectThread(envBId(), "t-released");
 
   const bind = (keys: string, action: () => void) => {
     cleanup(keymap.bind(keys, action, { when: "always", repeat: false }));
@@ -441,6 +481,9 @@ function HandoffDialogFixture() {
   bind("mod+alt+5", selectBShared);
   bind("mod+alt+6", selectBOffered);
   bind("mod+alt+7", selectBFenced);
+  bind("mod+alt+r", selectAReleased);
+  bind("mod+alt+t", selectAReleasedClean);
+  bind("mod+alt+g", selectBReleased);
   bind("mod+alt+p", () => holdPreview.update((value) => !value));
   bind("mod+alt+s", () => holdStart.update((value) => !value));
   bind("mod+alt+x", () => holdCancel.update((value) => !value));
@@ -472,6 +515,12 @@ function HandoffDialogFixture() {
         <Button testID="fixture-select-a-fenced" onPress={selectAFenced}>
           <Text class="text-xs">A fenced</Text>
         </Button>
+        <Button testID="fixture-select-a-released" onPress={selectAReleased}>
+          <Text class="text-xs">A released</Text>
+        </Button>
+        <Button testID="fixture-select-a-released-clean" onPress={selectAReleasedClean}>
+          <Text class="text-xs">A released clean</Text>
+        </Button>
         <Button testID="fixture-select-b-shared" onPress={selectBShared}>
           <Text class="text-xs">B shared</Text>
         </Button>
@@ -480,6 +529,9 @@ function HandoffDialogFixture() {
         </Button>
         <Button testID="fixture-select-b-fenced" onPress={selectBFenced}>
           <Text class="text-xs">B fenced</Text>
+        </Button>
+        <Button testID="fixture-select-b-released" onPress={selectBReleased}>
+          <Text class="text-xs">B released</Text>
         </Button>
         <Button testID="fixture-open-handoff" onPress={() => handoffOpen.set(true)}>
           <Text class="text-xs">Open handoff</Text>
