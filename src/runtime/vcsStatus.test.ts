@@ -1,0 +1,63 @@
+import { expect, test } from "nsh/test";
+import { VcsStatusStreams } from "./vcsStatus";
+
+function transport() {
+  const calls: string[] = [];
+  return {
+    calls,
+    async subscribeVcsStatus(thread: string, id: string) { calls.push(`+${thread}/${id}`); },
+    async unsubscribeVcsStatus(thread: string, id: string) { calls.push(`-${thread}/${id}`); },
+  };
+}
+
+function frame(subscriptionId: string, threadId = "t") {
+  return {
+    type: "vcsStatus" as const, threadId, subscriptionId,
+    snapshot: {
+      status: { rootPath: "/repo", branch: "main", ahead: 0, behind: 0, entries: [] },
+      branches: { current: "main", isRepo: true, hasPrimaryRemote: false, branches: [] },
+      checkpoints: [],
+    },
+  };
+}
+
+test("VCS viewers share a subscription, replay the latest value and release once", () => {
+  const stream = new VcsStatusStreams();
+  const socket = transport();
+  const events: string[] = [];
+  const first = stream.watch("t", value => events.push(value?.status.branch ?? "fallback"));
+  stream.connect(socket);
+  stream.connect(socket);
+  stream.apply(frame("1", "other"));
+  stream.apply(frame("1"));
+  const second = stream.watch("t", value => events.push(value?.branches.current ?? "offline"));
+  first();
+  first();
+  expect(socket.calls).toEqual(["+t/1"]);
+  stream.apply({ ...frame("1"), snapshot: null });
+  second();
+  second();
+  stream.apply(frame("1"));
+  expect(events).toEqual(["main", "main", "offline"]);
+  expect(socket.calls).toEqual(["+t/1", "-t/1"]);
+});
+
+test("VCS reconnect drops old frames, late disconnects and forgotten targets", () => {
+  const stream = new VcsStatusStreams();
+  const old = transport();
+  const current = transport();
+  const events: string[] = [];
+  stream.connect(old);
+  const release = stream.watch("t", value => events.push(value?.status.branch ?? "fallback"));
+  stream.connect(current);
+  stream.disconnect(old);
+  stream.apply(frame("1"));
+  stream.apply(frame("2"));
+  stream.reset();
+  stream.connect(old);
+  stream.apply(frame("2"));
+  release();
+  expect(events).toEqual(["fallback", "main", "fallback"]);
+  expect(old.calls).toEqual(["+t/1"]);
+  expect(current.calls).toEqual(["+t/2"]);
+});

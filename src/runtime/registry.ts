@@ -1775,6 +1775,11 @@ export class ClientRegistry {
     return result;
   }
 
+  observeVcsBranch(environmentId: EnvironmentId, threadId: ThreadId, status: GitStatusSnapshot) {
+    const previous = this.getThreadPullRequest(environmentId, threadId);
+    if (previous && previous.branch !== status.branch) this.reloadBranchPr(environmentId, threadId);
+  }
+
   async fetchVcsStatus(
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -1791,8 +1796,7 @@ export class ClientRegistry {
       signal,
     );
     if (!signal?.aborted && this.statusReads.get(key) === read && this.connections.get(environmentId) === connection) {
-      const previous = this.getThreadPullRequest(environmentId, threadId);
-      if (previous && previous.branch !== status.branch) this.reloadBranchPr(environmentId, threadId);
+      this.observeVcsBranch(environmentId, threadId, status);
     }
     return status;
   }

@@ -18,6 +18,7 @@ import type {
   ThreadShell,
   ThreadTurnDiff,
   VcsDiffSnapshot,
+  VcsStatusSnapshot,
 } from "../contracts";
 import { RpcHttpError, type ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
@@ -749,6 +750,7 @@ export function ChangesTab(props: ChangesTabProps) {
     readonly controller: AbortController;
   } | null = null;
   let lastRefreshCompletedAt = 0;
+  let receivingVcs = false;
 
   const rows = computed(() => vcsEntryRows(status()));
   const unstagedRows = computed(() => rows().filter((row) => !row.staged));
@@ -1981,7 +1983,7 @@ export function ChangesTab(props: ChangesTabProps) {
   }
 
   function ensureAutoRefreshScheduled(delay = CHANGES_AUTO_REFRESH_INTERVAL_MS) {
-    if (!mounted || autoRefreshTimer !== null || activeRefresh !== null) return;
+    if (!mounted || receivingVcs || autoRefreshTimer !== null || activeRefresh !== null) return;
     if (!isChangesRefreshVisible(lifecycleState)) return;
     const env = environmentId();
     const tid = threadId();
@@ -1998,7 +2000,7 @@ export function ChangesTab(props: ChangesTabProps) {
     }, Math.max(0, delay));
   }
 
-  async function refresh(mode: ChangesRefreshMode = "manual"): Promise<boolean> {
+  async function refresh(mode: ChangesRefreshMode = "manual", pushed?: VcsStatusSnapshot): Promise<boolean> {
     if (!mounted) return false;
     const env = environmentId();
     const tid = threadId();
@@ -2027,7 +2029,7 @@ export function ChangesTab(props: ChangesTabProps) {
       error.set(null);
     }
     let branchFetchError: string | null = null;
-    const branchesPromise = Promise.resolve()
+    const branchesPromise = pushed ? Promise.resolve(pushed.branches) : Promise.resolve()
       .then(() => props.registry.listVcsBranches(env, tid, controller.signal))
       .catch((fetchError) => {
         if (controller.signal.aborted) return null;
@@ -2036,7 +2038,9 @@ export function ChangesTab(props: ChangesTabProps) {
         return null;
       });
     try {
-      const [nextStatus, nextCheckpoints, nextBranches] = await Promise.all([
+      const [nextStatus, nextCheckpoints, nextBranches] = pushed
+        ? [pushed.status, pushed.checkpoints, pushed.branches] as const
+        : await Promise.all([
         props.registry.fetchVcsStatus(env, tid, controller.signal),
         props.registry.fetchCheckpoints(env, tid, controller.signal),
         branchesPromise,
@@ -2052,6 +2056,7 @@ export function ChangesTab(props: ChangesTabProps) {
       }
       // A mutation or rollback confirmation may have started after this poll.
       if (mode === "background" && backgroundRefreshMutationBusy()) return false;
+      if (pushed) props.registry.observeVcsBranch(env, tid, nextStatus);
       lastRefreshCompletedAt = Date.now();
       if (isStatusNotRepo(nextStatus)) {
         const hadRepo = status() !== null || !notAGitRepo();
@@ -2389,7 +2394,39 @@ export function ChangesTab(props: ChangesTabProps) {
     });
   });
 
-  // Polling fallback only: C-Gear has no server-pushed VCS status stream yet.
+  // Resubscribe after foreground mutations and confirmation dialogs so the
+  // first snapshot cannot overwrite a newer manual read with pre-action state.
+  effect(() => {
+    const current = store();
+    const tid = threadId();
+    const env = environmentId();
+    if (!current || !tid || !env || !isChangesRefreshVisible(lifecycle()) ||
+        loading() || backgroundRefreshMutationBusy()) return;
+    const release = untracked(() => current.vcsStatusStreams.watch(tid, snapshot => {
+      if (!mounted || tid !== threadId() || env !== environmentId() || store() !== current) return;
+      if (!snapshot) {
+        receivingVcs = false;
+        ensureAutoRefreshScheduled();
+        return;
+      }
+      if (loading() || backgroundRefreshMutationBusy() || !isChangesRefreshVisible(lifecycleState)) return;
+      receivingVcs = true;
+      clearAutoRefreshTimer();
+      if (activeRefresh?.mode === "background") {
+        generation += 1;
+        activeRefresh.controller.abort();
+        activeRefresh = null;
+      }
+      void refresh("background", snapshot);
+    }));
+    return () => {
+      receivingVcs = false;
+      release();
+      untracked(() => ensureAutoRefreshScheduled());
+    };
+  });
+
+  // Keep HTTP recovery active until the first snapshot and during disconnects.
   effect(() => {
     const state = lifecycle();
     const wasHidden = lifecycleState === "background";

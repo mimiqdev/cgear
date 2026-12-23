@@ -1,3 +1,4 @@
+import { VcsStatusStreams } from "./vcsStatus";
 import { trimTerminalChunks } from "./terminalHistory";
 import { CommandOutputStreams } from "./commandOutput";
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
@@ -102,6 +103,7 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
  * selection can never overwrite the newly selected thread.
  */
 export class EnvironmentStore {
+  readonly vcsStatusStreams = new VcsStatusStreams();
   readonly commandOutputs = new CommandOutputStreams();
   readonly environmentId: EnvironmentId;
 
@@ -905,6 +907,7 @@ export class EnvironmentStore {
 
   /** Clears all cached server data (used when an environment is forgotten). */
   reset(): void {
+    this.vcsStatusStreams.reset();
     this.commandOutputs.reset();
     batch(() => {
       this.sessionScopes.set([]);

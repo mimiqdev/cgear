@@ -54,6 +54,7 @@ pub struct AppState {
     pub worktrees_root: PathBuf,
     pub attachment_store: Arc<AttachmentStore>,
     pub pr_watcher: PrWatcher,
+    vcs_streams: crate::vcs_stream::Streams,
     pub web_dir: Option<PathBuf>,
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
@@ -111,6 +112,7 @@ impl AppState {
             worktrees_root,
             attachment_store,
             pr_watcher: PrWatcher::new(),
+            vcs_streams: Default::default(),
             web_dir: None,
             http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
@@ -667,6 +669,7 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let mut shell_task: Option<JoinHandle<()>> = None;
     let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
+    let mut vcs_tasks = HashMap::<ThreadId, (String, JoinHandle<()>)>::new();
     let mut command_output_tasks: HashMap<(ThreadId, TurnItemId), JoinHandle<()>> = HashMap::new();
     let mut terminal_tasks: HashMap<TerminalId, JoinHandle<()>> = HashMap::new();
     let mut peer_thread_tasks: HashMap<(PeerLinkId, ThreadId), JoinHandle<()>> = HashMap::new();
@@ -824,6 +827,33 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                 }
                                 WsClientFrame::UnsubscribeThread { thread_id } => {
                                     if let Some(handle) = thread_tasks.remove(&thread_id) {
+                                        handle.abort();
+                                    }
+                                }
+                                WsClientFrame::SubscribeVcsStatus { thread_id, subscription_id } => {
+                                    vcs_tasks.retain(|_, (_, handle)| !handle.is_finished());
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else if subscription_id.is_empty() || subscription_id.len() > 128 {
+                                        queue_error(&out_tx, None, "invalid_subscription", "Invalid subscription ID.", false);
+                                    } else if !vcs_tasks.contains_key(&thread_id) && vcs_tasks.len() >= 32 {
+                                        queue_error(&out_tx, None, "subscription_limit", "Too many VCS subscriptions.", false);
+                                    } else {
+                                        if let Some((_, old)) = vcs_tasks.remove(&thread_id) {
+                                            old.abort();
+                                        }
+                                        match workspace_api::resolve_thread_workspace_root(&state, &thread_id) {
+                                            Ok(root) => {
+                                                let handle = state.vcs_streams.start(&state, root, thread_id.clone(), subscription_id.clone(), out_tx.clone());
+                                                vcs_tasks.insert(thread_id, (subscription_id, handle));
+                                            }
+                                            Err(err) => queue_error(&out_tx, None, err.code, err.message, err.retryable),
+                                        }
+                                    }
+                                }
+                                WsClientFrame::UnsubscribeVcsStatus { thread_id, subscription_id } => {
+                                    if vcs_tasks.get(&thread_id).is_some_and(|(id, _)| *id == subscription_id)
+                                        && let Some((_, handle)) = vcs_tasks.remove(&thread_id) {
                                         handle.abort();
                                     }
                                 }
@@ -997,6 +1027,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
         handle.abort();
     }
     for (_, handle) in thread_tasks.drain() {
+        handle.abort();
+    }
+    for (_, handle) in vcs_tasks.into_values() {
         handle.abort();
     }
     for (_, handle) in command_output_tasks.drain() {

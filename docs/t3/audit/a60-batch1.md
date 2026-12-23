@@ -100,3 +100,13 @@ nsh test src/ui/checkpointRollback.test.tsx
 3. **后台刷新范围限制**：后台轮询只更新状态、分支列表与检查点列表；commit/branch_base/检查点 diff 内容与文件内容变化仍需手动刷新或重新选择，避免无人请求时反复拉取大 diff。A66 的按需分组加载/缓存/续读未覆盖。
 4. **真实浏览器与服务端端到端**：未跑真实 `cgear-server` + 浏览器 Web 宿主联合验证；隐藏/恢复由 NSH `lifecycle()` 与手动时钟驱动，原生桌面最小化/休眠唤醒、真实网络延迟与并发重排留待集成验证。
 5. **未运行全量套件**：仅运行上述对应检查与测试，未执行全量 `nsh test`、Web 打包或 Rust 测试；若协调者集成时需要可补跑。
+
+## 2026-12-24 本地 Git 状态订阅
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/contracts/src/git.ts`、`apps/server/src/ws.ts`、`apps/server/src/vcs/VcsStatusBroadcaster.ts` 与 `apps/web/src/components/GitActionsControl.tsx`。此前“无推送”仅描述首批实现。
+
+- `subscribeVcsStatus` 需要 OrchestrationRead。每连接最多 32 个线程，服务端从线程解析工作区。相同根目录共享本地 Git 读取，成功后间隔 1 秒，失败后间隔 3 秒。每个订阅单独校验线程绑定与读取检查点。最后一个订阅释放后停止采样。
+- `vcsStatus` 携带线程与订阅 ID。新订阅等待新采样，后续只推送变化快照。旧连接和旧订阅的迟到帧不覆盖新结果。不可用时发送空快照，Changes 恢复 1.5 秒 HTTP 回退。面板卸载、进入后台、确认回退或执行前台操作时释放订阅。
+- 未执行 fetch。未实现原生 HEAD 监视、后台远端轮询、独立分支订阅、按需省略文件列表或 refsRevision。变更时发送完整快照，不自动重读大 diff。
+- `nsh check`、`nsh test` 全部 522 项通过。隔离 Web 打包与 `drive.mjs --approval` 首轮通过 96 项，外部编辑 1281 ms，切分支并提交 779 ms，期间无新增状态 HTTP 读取，关闭确认退订。单机测量不代表远程延迟。
+- 修正共享订阅重连可能重放上次采样的问题后，`cargo test --offline --workspace -- --test-threads=1` 365 通过、1 忽略、0 警告，含另一客户端在线时的重连测试。重建 release 后 Chromium 再测 96 项通过，编辑 1280 ms，切分支并提交 780 ms。证据目录 `2026-12-23T18-28-26-921Z-d8684d4e-ce1a-490e-9f26-4e727035789c`。

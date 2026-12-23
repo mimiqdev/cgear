@@ -16,6 +16,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     let threadDeletes = 0;
     let interrupts = 0;
     const outputSubscriptions = [];
+    const vcsFrames = [];
     const creations = [];
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -29,6 +30,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         const approvalRequests = new Set();
         ws.onMessage(message => {
           const frame = JSON.parse(message.toString());
+          if (page === pages[0] && ["subscribeVcsStatus", "unsubscribeVcsStatus"].includes(frame.type)) vcsFrames.push(frame);
           if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
             outputSubscriptions.push(frame);
           }
@@ -50,6 +52,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         });
         server.onMessage(message => {
           const frame = JSON.parse(message.toString());
+          if (page === pages[0] && frame.type === "vcsStatus") vcsFrames.push(frame);
           if (frame.type === "commandResult" && approvalRequests.has(frame.requestId)) {
             replies.push(frame.receipt.status);
           }
@@ -104,6 +107,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       client.on("request", countStatus);
       const git = (...args) => execFileSync("git", args, { cwd: projectDir, stdio: "ignore" });
       const row = client.getByTestId("vcs-file-unstaged-README.md");
+      for (let i = 0; i < 100 && !vcsFrames.some(f => f.threadId === threadId && f.snapshot); i++) await client.waitForTimeout(30);
+      const readsAtStart = polls;
       const editAt = Date.now();
       fs.appendFileSync(path.join(projectDir, "README.md"), "External edit\n");
       await row.waitFor();
@@ -114,7 +119,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await branch.getByText("external-change", { exact: true }).waitFor();
       await row.waitFor({ state: "detached" });
       const commitMs = Date.now() - commitAt;
-      record("changes-auto", editMs <= 2000 && commitMs <= 2000 && polls >= 2,
+      record("changes-auto", editMs <= 2000 && commitMs <= 2000 && polls === readsAtStart &&
+        vcsFrames.some(f => f.threadId === threadId && f.snapshot?.status.branch === "external-change"),
         "external edit " + editMs + "ms, branch and commit " + commitMs + "ms");
       const readme = path.join(projectDir, "README.md");
       // No remote exists until after the first push fails. The retry must
@@ -433,7 +439,9 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       const before = polls;
       git("switch", "main");
       await client.waitForTimeout(1800);
-      record("changes-pause", polls === before, "no status reads while inspector is closed");
+      const lastVcs = vcsFrames.filter(f => f.threadId === threadId && f.type !== "vcsStatus").at(-1);
+      record("changes-pause", polls === before && lastVcs?.type === "unsubscribeVcsStatus",
+        "subscription released and no status reads while inspector is closed");
       client.off("request", countStatus);
       const refs = Array.from({length: 53}, (_, i) => "create refs/heads/page-" + String(i).padStart(2, "0") + " HEAD");
       refs.push("create refs/heads/café HEAD", "create refs/remotes/origin/remote-only HEAD");

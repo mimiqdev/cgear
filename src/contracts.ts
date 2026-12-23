@@ -1549,7 +1549,15 @@ export interface TerminalReplayOptions {
   maxHistoryBytes?: number;
 }
 
+export interface VcsStatusSnapshot {
+  status: GitStatusSnapshot;
+  branches: GitBranchesSnapshot;
+  checkpoints: CheckpointRecord[];
+}
+
 export type WsClientFrame =
+  | { type: "subscribeVcsStatus"; threadId: ThreadId; subscriptionId: string }
+  | { type: "unsubscribeVcsStatus"; threadId: ThreadId; subscriptionId: string }
   | { type: "subscribeShell"; afterSeq?: number }
   | { type: "unsubscribeShell" }
   | { type: "subscribeThread"; threadId: ThreadId; afterSeq?: number }
@@ -1584,6 +1592,7 @@ export type WsClientFrame =
   | { type: "ping"; ts: number };
 
 export type WsServerFrame =
+  | { type: "vcsStatus"; threadId: ThreadId; subscriptionId: string; snapshot: VcsStatusSnapshot | null }
   | { type: "shellEvent"; message: ShellStreamMessage }
   | { type: "threadEvent"; threadId: ThreadId; message: ThreadStreamMessage }
   | {

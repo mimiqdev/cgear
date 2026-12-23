@@ -4,10 +4,7 @@ import type {
   GitStatusSnapshot,
 } from "../contracts";
 
-// A60 batch 1: C-Gear does not expose a server-pushed VCS status/branch stream yet
-// (no `vcsSubscribeStatus` / `vcsSubscribeBranch` in the shared contracts or server).
-// ChangesTab uses this bounded, visibility-aware polling fallback against the existing
-// HTTP read APIs; do not label it as push or real-time subscription.
+// HTTP fallback while the local VCS stream is unavailable.
 export const CHANGES_AUTO_REFRESH_INTERVAL_MS = 1_500;
 
 export type ChangesRefreshMode = "manual" | "background";

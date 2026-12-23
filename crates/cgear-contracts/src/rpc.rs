@@ -133,6 +133,10 @@ pub enum WsClientFrame {
     #[serde(rename_all = "camelCase")]
     UnsubscribeThread { thread_id: ThreadId },
     #[serde(rename_all = "camelCase")]
+    SubscribeVcsStatus { thread_id: ThreadId, subscription_id: String },
+    #[serde(rename_all = "camelCase")]
+    UnsubscribeVcsStatus { thread_id: ThreadId, subscription_id: String },
+    #[serde(rename_all = "camelCase")]
     SubscribeCommandOutput {
         thread_id: ThreadId,
         item_id: TurnItemId,
@@ -234,6 +238,12 @@ pub enum WsServerFrame {
         message: ThreadStreamMessage,
     },
     #[serde(rename_all = "camelCase")]
+    VcsStatus {
+        thread_id: ThreadId,
+        subscription_id: String,
+        snapshot: Option<Box<VcsStatusSnapshot>>,
+    },
+    #[serde(rename_all = "camelCase")]
     CommandOutput {
         thread_id: ThreadId,
         item_id: TurnItemId,
@@ -278,4 +288,12 @@ pub enum WsServerFrame {
     },
     #[serde(rename_all = "camelCase")]
     Pong { ts: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsStatusSnapshot {
+    pub status: crate::workspace::GitStatusSnapshot,
+    pub branches: crate::workspace::GitBranchesSnapshot,
+    pub checkpoints: Vec<crate::workspace::CheckpointRecord>,
 }

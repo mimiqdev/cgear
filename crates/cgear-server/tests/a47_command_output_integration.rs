@@ -990,3 +990,92 @@ async fn bounded_tail_truncation_coalescing_and_future_cursor_resync() -> Result
     srv.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn vcs_status_readers_share_local_changes_and_reconnect_with_fresh_snapshot() -> Result<()> {
+    let srv = TestServer::start().await?;
+    let (_, token) = srv.exchange_token(vec![AuthScope::OrchestrationRead], "viewer")?;
+    let (_, thread_id) = srv.create_project_and_thread("vcs-status").await?;
+    let root = srv._temp.path().join("vcs-status");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "first",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let mut a = srv.connect_ws(&token).await?;
+    let mut b = srv.connect_ws(&token).await?;
+    let subscribe = |id: &str| WsClientFrame::SubscribeVcsStatus {
+        thread_id: thread_id.clone(),
+        subscription_id: id.into(),
+    };
+    let unsubscribe = |id: &str| WsClientFrame::UnsubscribeVcsStatus {
+        thread_id: thread_id.clone(),
+        subscription_id: id.into(),
+    };
+    let timeout = Duration::from_secs(5);
+    send_frame(&mut a, &subscribe("a")).await?;
+    send_frame(&mut b, &subscribe("b")).await?;
+    for (socket, id) in [(&mut a, "a"), (&mut b, "b")] {
+        let frame = recv_raw_json(socket, timeout).await?;
+        assert_eq!(frame["type"], "vcsStatus", "{frame}");
+        assert_eq!(frame["subscriptionId"], id);
+        assert_eq!(frame["snapshot"]["status"]["branch"], "main");
+        assert_eq!(frame["snapshot"]["branches"]["current"], "main");
+        assert_eq!(frame["snapshot"]["checkpoints"], json!([]));
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), a.next())
+            .await
+            .is_err()
+    );
+    send_frame(&mut a, &unsubscribe("a")).await?;
+    send_frame(&mut b, &unsubscribe("obsolete")).await?;
+    std::fs::write(root.join("new.txt"), "new")?;
+    let changed = recv_raw_json(&mut b, timeout).await?;
+    assert_eq!(
+        changed["snapshot"]["status"]["entries"][0]["path"],
+        "new.txt"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), a.next())
+            .await
+            .is_err()
+    );
+    // Keep b subscribed so c reconnects to an existing shared feed.
+    std::fs::remove_file(root.join("new.txt"))?;
+    let mut c = srv.connect_ws(&token).await?;
+    send_frame(&mut c, &subscribe("c")).await?;
+    let fresh = recv_raw_json(&mut c, timeout).await?;
+    assert_eq!(fresh["subscriptionId"], "c");
+    assert_eq!(fresh["snapshot"]["status"]["entries"], json!([]), "{fresh}");
+    send_frame(
+        &mut c,
+        &WsClientFrame::SubscribeVcsStatus {
+            thread_id: ThreadId::generate(),
+            subscription_id: "missing".into(),
+        },
+    )
+    .await?;
+    let missing = recv_raw_json(&mut c, timeout).await?;
+    assert_eq!(missing["type"], "error");
+    b.close(None).await?;
+    srv.shutdown().await;
+    Ok(())
+}
