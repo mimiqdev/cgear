@@ -1,6 +1,6 @@
 import type { PressEvent } from "nsh";
 import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Button, Dialog, Input } from "nsh/base";
+import { Button, Dialog, Input, Select } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 
 import type {
@@ -19,7 +19,7 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { ICONS, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked, type Tone } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
+import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
 
 export interface ChatHeaderProps {
   registry: ClientRegistry;
@@ -198,6 +198,7 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   const mergeForkDialogOpen = signal(false);
   const mergeForkSummary = signal("");
+  const mergeForkSourceRunId = signal("latest");
   const mergeForkBusy = signal(false);
   const mergeForkError = signal<string | null>(null);
 
@@ -329,15 +330,55 @@ export function ChatHeader(props: ChatHeaderProps) {
     createPrError.set(null);
   };
 
+  const mergeForkTurnItems = computed(() => {
+    const items: Array<{ value: string; title: string }> = [
+      { value: "latest", title: "Latest (entire fork)" },
+    ];
+    const currentDetail = detail();
+    const thread = activeThread();
+    if (currentDetail === null || thread === null || currentDetail.thread.id !== thread.id) {
+      return items;
+    }
+    const assistantByRun = new Map<string, string>();
+    for (const item of currentDetail.items) {
+      if (item.type === "assistant_message" && item.runId !== null) {
+        const trimmed = item.text.trim();
+        if (trimmed !== "") assistantByRun.set(item.runId, trimmed);
+      }
+    }
+    const completedRuns = currentDetail.runs.filter(
+      (run) => run.status === "completed" && assistantByRun.has(run.id),
+    );
+    for (const run of completedRuns) {
+      const reply = assistantByRun.get(run.id) ?? "";
+      const snippet = reply.replace(/\s+/g, " ").slice(0, 48);
+      items.push({
+        value: run.id,
+        title: `Turn ${run.ordinal}: ${snippet}${reply.length > 48 ? "…" : ""}`,
+      });
+    }
+    return items;
+  });
+
+  const mergeForkTurnLabel = computed(() => {
+    const selected = mergeForkSourceRunId();
+    return (
+      mergeForkTurnItems().find((item) => item.value === selected)?.title ??
+      "Latest (entire fork)"
+    );
+  });
+
   const resetMergeForkState = () => {
     mergeForkDialogOpen.set(false);
     mergeForkSummary.set("");
+    mergeForkSourceRunId.set("latest");
     mergeForkBusy.set(false);
     mergeForkError.set(null);
   };
 
   const openMergeForkDialog = () => {
     mergeForkSummary.set("");
+    mergeForkSourceRunId.set("latest");
     mergeForkError.set(null);
     mergeForkDialogOpen.set(true);
   };
@@ -348,6 +389,8 @@ export function ChatHeader(props: ChatHeaderProps) {
     const targetParentId = parentId();
     if (envId === null || thread === null || targetParentId === null || mergeForkBusy()) return;
     const summary = mergeForkSummary().trim();
+    const selectedRunId = mergeForkSourceRunId();
+    const sourcePoint = selectedRunId !== "latest" ? { sourceRunId: selectedRunId } : undefined;
     mergeForkBusy.set(true);
     mergeForkError.set(null);
     try {
@@ -356,6 +399,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         thread.id,
         targetParentId,
         summary || undefined,
+        sourcePoint,
       );
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected the merge fork command.");
@@ -660,6 +704,27 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   };
 
+  const createProjectFromCurrentThread = async () => {
+    if (actionBusy() !== null) return;
+    const thread = activeThread();
+    const environmentId = props.registry.activeEnvironmentId();
+    if (thread === null || environmentId === null) return;
+    actionError.set(null);
+    actionBusy.set("create-project");
+    try {
+      const response = await props.registry.createProjectFromThread(environmentId, thread.id);
+      props.registry.selectEnvironmentProjectThread(
+        environmentId,
+        response.project.id,
+        null,
+      );
+    } catch (createError) {
+      actionError.set(describeError(createError));
+    } finally {
+      actionBusy.set(null);
+    }
+  };
+
   const toggleArchive = async () => {
     if (actionBusy() !== null) return;
     const thread = activeThread();
@@ -729,6 +794,12 @@ export function ChatHeader(props: ChatHeaderProps) {
         icon: ICONS.gitPullRequest,
         disabled: actionBusy() !== null,
         onSelect: () => openCreatePrDialog(),
+      },
+      {
+        label: "Create project from thread",
+        icon: ICONS.folderOpen,
+        disabled: actionBusy() !== null,
+        onSelect: () => void createProjectFromCurrentThread(),
       },
       {
         label: isArchived() ? "Restore" : "Archive",
@@ -1367,6 +1438,28 @@ export function ChatHeader(props: ChatHeaderProps) {
               parentThread()?.title ? `"${parentThread()!.title}"` : "the parent thread"
             }.`}
           </Text>
+
+          <View class="gap-1 min-w-0">
+            <Text class="text-xs font-medium text-muted-foreground">Merge up to turn</Text>
+            <Select
+              items={mergeForkTurnItems()}
+              value={mergeForkSourceRunId()}
+              onChange={({ value }) => {
+                if (value !== null) mergeForkSourceRunId.set(value);
+              }}
+              accessibilityLabel="Merge up to turn"
+              testID="merge-fork-source-turn"
+              trigger={
+                <SelectTrigger
+                  label={mergeForkTurnLabel()}
+                  minWidth={220}
+                  maxWidth={440}
+                />
+              }
+              popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+              itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+            />
+          </View>
 
           <View class="gap-1 min-w-0">
             <Text class="text-xs font-medium text-muted-foreground">Summary (optional)</Text>

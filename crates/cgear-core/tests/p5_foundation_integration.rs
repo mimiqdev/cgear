@@ -146,6 +146,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         agy_gemini_dir: Some("/tmp/agy".to_owned()),
         custom_instructions: Some("Be concise.".to_owned()),
         auto_compact_threshold_tokens: None,
+        auto_compact_idle_minutes: None,
     };
     SettingsStore::save_server_settings(db.connection(), &settings).expect("save settings");
     assert_eq!(

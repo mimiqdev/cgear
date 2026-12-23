@@ -153,6 +153,7 @@ CREATE TABLE IF NOT EXISTS delegated_tasks (
     client_request_id TEXT,
     wake_policy TEXT NOT NULL DEFAULT 'on_complete',
     observed_by_parent_run_id TEXT,
+    notification_disposed_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT

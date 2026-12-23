@@ -16,8 +16,8 @@ use cgear_workspace::{
     git_file_diff, git_init, git_list_branch_commits, git_list_branches,
     git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_file,
     git_status, git_unstage_file, list_entries, read_file, resolve_safe_path,
-    rollback_to_checkpoint, search_file_entries, search_files, search_files_with_options,
-    summarize_handoff_workspace, write_file,
+    rollback_to_checkpoint, search_file_entries, search_files, search_files_advanced,
+    search_files_with_options, summarize_handoff_workspace, write_file,
 };
 
 struct TestDir {
@@ -1275,4 +1275,77 @@ fn diff_checkpoint_refs_supports_turn_ranges_full_thread_and_whitespace() {
     let (wt_diff, _) =
         diff_checkpoint_refs(&repo, &cp2, None, false).expect("checkpoint vs working tree");
     assert!(wt_diff.contains("turn two edited"));
+}
+
+#[test]
+fn search_files_advanced_supports_regex_and_rejects_invalid_patterns() {
+    let temp = TestDir::new("regex-search");
+    let root = temp.path();
+    fs::write(
+        root.join("sample.txt"),
+        [
+            "fn main() { let count = 42; }",
+            "const foo_123 = \"bar\";",
+            "alpha beta gamma",
+            "ERROR: timeout after 30s",
+            "cat scatter category",
+            "literal a.b*c? (ok)",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac",
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    // \s, \d+, anchors ^ and $
+    let fn_hits = search_files_advanced(root, r"^fn\s+\w+\(\).*\d+\s*;\s*\}$", 20, true, false, true)
+        .expect("fn regex");
+    assert_eq!(fn_hits.len(), 1);
+    assert_eq!(fn_hits[0].line, 1);
+
+    // Character classes, ranges, negated class, alternation, grouping, quantifiers
+    let cls_hits =
+        search_files_advanced(root, r"(foo|baz)_[a-z0-9]+", 20, true, false, true).expect("cls");
+    assert_eq!(cls_hits.len(), 1);
+    assert_eq!(cls_hits[0].line, 2);
+
+    let neg_hits = search_files_advanced(root, r"ERROR:\s[^0-9]+30s", 20, true, false, true)
+        .expect("negated class");
+    assert_eq!(neg_hits.len(), 1);
+    assert_eq!(neg_hits[0].line, 4);
+
+    // Case-insensitive vs case-sensitive
+    let ci_hits = search_files_advanced(root, r"^error:", 20, false, false, true).expect("ci");
+    assert_eq!(ci_hits.len(), 1);
+    let cs_hits = search_files_advanced(root, r"^error:", 20, true, false, true).expect("cs");
+    assert!(cs_hits.is_empty());
+
+    // Word boundary \b and whole_word flag
+    let wb_hits = search_files_advanced(root, r"\bcat\b", 20, true, false, true).expect("wb");
+    assert_eq!(wb_hits.len(), 1);
+    assert_eq!(wb_hits[0].line, 5);
+    let ww_hits = search_files_advanced(root, r"alpha", 20, true, true, true).expect("ww");
+    assert_eq!(ww_hits.len(), 1);
+    assert_eq!(ww_hits[0].line, 3);
+    let ww_miss = search_files_advanced(root, r"scat", 20, true, true, true).expect("ww miss");
+    assert!(ww_miss.is_empty());
+
+    // Literal escapes
+    let esc_hits =
+        search_files_advanced(root, r"a\.b\*c\?", 20, true, false, true).expect("escapes");
+    assert_eq!(esc_hits.len(), 1);
+    assert_eq!(esc_hits[0].line, 6);
+
+    // Catastrophic-backtracking pattern completes linearly without hanging
+    let evil_hits = search_files_advanced(root, r"(a+)+b", 20, true, false, true).expect("evil");
+    assert!(evil_hits.is_empty());
+
+    // Invalid regex patterns return errors
+    for bad in ["(unclosed", "unmatched)", "[abc", "[z-a]", "*leading", r"trailing\", "a**"] {
+        let err = search_files_advanced(root, bad, 20, true, false, true)
+            .expect_err(&format!("expected error for pattern `{bad}`"));
+        assert!(
+            err.to_string().contains("invalid regex"),
+            "unexpected error for `{bad}`: {err}"
+        );
+    }
 }

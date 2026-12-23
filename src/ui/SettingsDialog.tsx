@@ -90,6 +90,13 @@ interface SectionNavItem {
   readonly keywords: string;
 }
 
+interface SectionNavGroup {
+  readonly id: string;
+  readonly heading: string;
+  readonly headingHidden?: boolean;
+  readonly items: readonly SettingsSection[];
+}
+
 const SECTION_NAV: readonly SectionNavItem[] = [
   {
     id: "general",
@@ -97,7 +104,7 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     description: "Theme & server defaults",
     icon: "slidersHorizontal",
     keywords:
-      "theme appearance dark light system auto runtime mode workspace shared worktree auto title instructions server defaults",
+      "theme appearance dark light system auto runtime mode workspace shared worktree auto title instructions server defaults auto compact idle",
   },
   {
     id: "projects",
@@ -118,11 +125,11 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     label: "MCP Servers",
     description: "stdio & HTTP tools",
     icon: "server",
-    keywords: "mcp servers tools stdio http command args env headers url add delete",
+    keywords: "mcp servers tools stdio http command args env headers url add delete edit",
   },
   {
     id: "environments",
-    label: "Environments",
+    label: "Environments & Sessions",
     description: "Invites & sessions",
     icon: "shield",
     keywords: "environments sessions invites pairing code ttl revoke device pair machine",
@@ -132,16 +139,52 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     label: "Scheduled Tasks",
     description: "Cron & one-shot jobs",
     icon: "clock",
-    keywords: "scheduled tasks cron one-shot prompt run now schedule automation",
+    keywords: "scheduled tasks cron one-shot prompt run now schedule automation edit",
   },
   {
     id: "diagnostics",
-    label: "Diagnostics",
+    label: "Keybindings & Diagnostics",
     description: "Shortcuts & status",
     icon: "command",
     keywords: "diagnostics shortcuts keybindings status protocol version connection server",
   },
 ];
+
+const NAV_GROUPS: readonly SectionNavGroup[] = [
+  {
+    id: "preferences",
+    heading: "Preferences",
+    headingHidden: true,
+    items: ["general"],
+  },
+  {
+    id: "agents",
+    heading: "Agents",
+    items: ["providers", "mcp", "scheduler"],
+  },
+  {
+    id: "code",
+    heading: "Code",
+    items: ["projects"],
+  },
+  {
+    id: "connections",
+    heading: "Connections",
+    items: ["environments"],
+  },
+  {
+    id: "system",
+    heading: "More",
+    headingHidden: true,
+    items: ["diagnostics"],
+  },
+];
+
+function navItemFor(id: SettingsSection): SectionNavItem {
+  return SECTION_NAV.find((item) => item.id === id) ?? SECTION_NAV[0]!;
+}
+
+const ALL_PROJECTS_SCOPE_VALUE = "__all_projects__";
 
 function matchesSectionQuery(item: SectionNavItem, query: string): boolean {
   const q = query.trim().toLowerCase();
@@ -203,6 +246,26 @@ function autoCompactLabel(tokens: number | null): string {
   const match = AUTO_COMPACT_ITEMS.find((item) => item.value === String(tokens));
   if (match !== undefined) return match.title;
   return `${Math.round(tokens / 1000)}k tokens`;
+}
+
+const AUTO_COMPACT_IDLE_ITEMS = [
+  { value: "off", title: "Off" },
+  { value: "5", title: "5 min" },
+  { value: "15", title: "15 min" },
+  { value: "30", title: "30 min" },
+  { value: "60", title: "60 min" },
+];
+
+function autoCompactIdleValue(minutes: number | null): string {
+  if (minutes === null || minutes <= 0) return "off";
+  return String(minutes);
+}
+
+function autoCompactIdleLabel(minutes: number | null): string {
+  if (minutes === null || minutes <= 0) return "Off";
+  const match = AUTO_COMPACT_IDLE_ITEMS.find((item) => item.value === String(minutes));
+  if (match !== undefined) return match.title;
+  return `${minutes} min`;
 }
 
 const SCHEDULED_THREAD_STRATEGY_ITEMS = [
@@ -296,6 +359,7 @@ const DEFAULT_SETTINGS: ServerSettings = {
   agyGeminiDir: null,
   customInstructions: null,
   autoCompactThresholdTokens: null,
+  autoCompactIdleMinutes: null,
 };
 
 function workspaceModeLabel(mode: WorkspaceMode): string {
@@ -627,10 +691,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
     });
   });
 
-  const filteredSections = computed(() => {
+  const filteredNavGroups = computed(() => {
     const q = searchQuery();
-    return SECTION_NAV.filter((item) => matchesSectionQuery(item, q));
+    return NAV_GROUPS.map((group) => ({
+      ...group,
+      entries: group.items
+        .map((id) => navItemFor(id))
+        .filter((item) => matchesSectionQuery(item, q)),
+    })).filter((group) => group.entries.length > 0);
   });
+
+  const activeSectionItem = computed(() => navItemFor(section()));
 
   const activeEnvironmentId = computed(() => props.registry.activeEnvironmentId());
   const environments = computed(() => props.registry.environments());
@@ -665,6 +736,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const autoCompactThresholdTokens = signal<number | null>(
     DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
   );
+  const autoCompactIdleMinutes = signal<number | null>(
+    DEFAULT_SETTINGS.autoCompactIdleMinutes ?? null,
+  );
   const customInstructions = signal("");
   const generalError = signal<string | null>(null);
   const generalSuccess = signal<string | null>(null);
@@ -678,8 +752,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const pathsError = signal<string | null>(null);
   const pathsSuccess = signal<string | null>(null);
 
-  // Projects state.
-  const selectedProjectId = signal<ProjectId | null>(null);
+  // Projects state (null = "All projects" scope / Choose a project view).
+  const scopedProjectId = signal<ProjectId | null>(null);
   const projectTitleDraft = signal("");
   const projectPathDraft = signal("");
   const projectTitleSaving = signal(false);
@@ -776,6 +850,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     defaultWorkspaceMode.set(loaded.defaultWorkspaceMode);
     autoTitleEnabled.set(loaded.autoTitleEnabled);
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
+    autoCompactIdleMinutes.set(loaded.autoCompactIdleMinutes ?? null);
     customInstructions.set(loaded.customInstructions ?? "");
     piBin.set(loaded.piBin ?? "");
     codexBin.set(loaded.codexBin ?? "");
@@ -896,14 +971,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
       if (targetSection !== null) {
         section.set(targetSection);
       }
-      if (initialProj !== null) {
-        selectedProjectId.set(initialProj);
-        lastSyncedProjectKey = "";
-      }
+      scopedProjectId.set(initialProj);
+      lastSyncedProjectKey = "";
       projectDeleteConfirmId.set(null);
     }
     const key = envId ?? "__none__";
     if (key === lastLoadKey) return;
+    const isInitialOpenLoad = lastLoadKey === "";
     lastLoadKey = key;
     generatedInvite.set(null);
     editingMcpId.set(null);
@@ -914,48 +988,39 @@ export function SettingsDialog(props: SettingsDialogProps) {
       mcpServers.set([]);
       sessions.set([]);
       scheduledTasks.set([]);
-      selectedProjectId.set(null);
+      scopedProjectId.set(null);
       lastSyncedProjectKey = "";
       return;
     }
-    const defaultProject =
+    const defaultTaskProject =
       initialProj ?? props.registry.activeProjectId() ?? projects()[0]?.id ?? null;
-    taskNewProjectId.set(defaultProject);
-    if (initialProj !== null) {
-      selectedProjectId.set(initialProj);
-    } else if (selectedProjectId() === null) {
-      selectedProjectId.set(defaultProject);
+    taskNewProjectId.set(defaultTaskProject);
+    if (!isInitialOpenLoad) {
+      // Environment changed while Settings stayed open: clear stale project scope.
+      scopedProjectId.set(null);
+      lastSyncedProjectKey = "";
+      projectDeleteConfirmId.set(null);
+    } else if (initialProj !== null) {
+      scopedProjectId.set(initialProj);
     }
     loadAll(envId);
   });
 
-  // Keep selected project and draft fields aligned with loaded projects.
-  const selectedProject = computed<ProjectShell | null>(() => {
-    const list = projects();
-    if (list.length === 0) return null;
-    const id = selectedProjectId();
-    if (id !== null) {
-      const found = list.find((project) => project.id === id);
-      if (found !== undefined) return found;
-    }
-    const activeId = props.registry.activeProjectId();
-    if (activeId !== null) {
-      const active = list.find((project) => project.id === activeId);
-      if (active !== undefined) return active;
-    }
-    return list[0] ?? null;
+  // Keep scoped project and draft fields aligned with loaded projects.
+  // When scopedProjectId is null, stay unscoped ("Choose a project" view).
+  const scopedProject = computed<ProjectShell | null>(() => {
+    const id = scopedProjectId();
+    if (id === null) return null;
+    return projects().find((project) => project.id === id) ?? null;
   });
 
   effect(() => {
-    const project = selectedProject();
+    const project = scopedProject();
     if (project === null) {
       lastSyncedProjectKey = "";
       projectTitleDraft.set("");
       projectPathDraft.set("");
       return;
-    }
-    if (selectedProjectId() !== project.id) {
-      selectedProjectId.set(project.id);
     }
     const syncKey = `${project.id}:${project.title}:${project.workspaceRoot}`;
     if (syncKey !== lastSyncedProjectKey) {
@@ -970,20 +1035,44 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   const projectDefaultModelItems = computed(() => [
     { value: DEFAULT_OVERRIDE_VALUE, title: "None (server default)" },
-    ...modelSelectItems(activeStore(), selectedProject()?.defaultModelSelection ?? null),
+    ...modelSelectItems(activeStore(), scopedProject()?.defaultModelSelection ?? null),
   ]);
 
   const projectDefaultModelValue = computed(() => {
-    const selection = selectedProject()?.defaultModelSelection ?? null;
+    const selection = scopedProject()?.defaultModelSelection ?? null;
     if (selection === null) return DEFAULT_OVERRIDE_VALUE;
     return encodeModelValue(selection.instanceId, selection.model);
   });
 
   const projectDefaultModelLabel = computed(() => {
-    const selection = selectedProject()?.defaultModelSelection ?? null;
+    const selection = scopedProject()?.defaultModelSelection ?? null;
     if (selection === null) return "None (server default)";
     return modelLabelForSelection(activeStore(), selection);
   });
+
+  const environmentScopeItems = computed(() =>
+    environments().map((env) => ({
+      value: env.environmentId,
+      title: env.displayName,
+    })),
+  );
+
+  const projectScopeItems = computed(() => [
+    { value: ALL_PROJECTS_SCOPE_VALUE, title: "All projects" },
+    ...projects().map((project) => ({ value: project.id, title: project.title })),
+  ]);
+
+  const projectScopeLabel = computed(() => {
+    const project = scopedProject();
+    return project !== null ? project.title : "All projects";
+  });
+
+  const selectProjectScope = (projectId: ProjectId | null) => {
+    scopedProjectId.set(projectId);
+    projectDeleteConfirmId.set(null);
+    projectsError.set(null);
+    projectsSuccess.set(null);
+  };
 
   // Ensure default project selection tracks available projects once loaded.
   effect(() => {
@@ -1091,6 +1180,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
           defaultWorkspaceMode: defaultWorkspaceMode(),
           autoTitleEnabled: autoTitleEnabled(),
           autoCompactThresholdTokens: autoCompactThresholdTokens(),
+          autoCompactIdleMinutes: autoCompactIdleMinutes(),
         };
         const saved = await props.registry.saveServerSettings(envId, payload);
         settingsBase.set(saved);
@@ -1166,10 +1256,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
     projectsSuccess.set(null);
     clearSavedPill();
     if (value === DEFAULT_OVERRIDE_VALUE) {
-      if (project.defaultModelSelection !== null) {
-        projectsError.set(
-          "Clearing an existing default model is not yet supported by cgear-server (projectUpdate ignores null).",
-        );
+      if (project.defaultModelSelection === null) return;
+      projectModelSaving.set(true);
+      try {
+        await dispatchChecked(props.registry, envId, {
+          type: "projectUpdate",
+          projectId: project.id,
+          clearDefaultModel: true,
+        });
+        projectsSuccess.set(`Cleared default model for “${project.title}”.`);
+        flashSavedPill();
+      } catch (error) {
+        projectsError.set(describeError(error));
+      } finally {
+        projectModelSaving.set(false);
       }
       return;
     }
@@ -1221,7 +1321,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       if (props.registry.activeProjectId() === project.id) {
         props.registry.selectEnvironmentProjectThread(envId, remaining[0]?.id ?? null, null);
       }
-      selectedProjectId.set(remaining[0]?.id ?? null);
+      scopedProjectId.set(null);
       projectsSuccess.set(`Deleted project “${project.title}”.`);
     } catch (error) {
       projectsError.set(describeError(error));
@@ -1715,49 +1815,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
       testID="settings-dialog"
       onOpenChange={({ open }) => props.onOpenChange(open)}
       backdropClass="bg-black/45"
-      class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+      class="m-auto w-full max-w-5xl overflow-hidden rounded-2xl border border-border/80 bg-background text-foreground shadow-2xl"
     >
-      <View style={{ height: 580 }}>
-        {/* Header */}
-        <View class="shrink-0 flex-row items-center justify-between gap-3 border-b border-border px-5 py-3">
-          <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
-            <View class="size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/40">
-              <UiIcon name="settings" class="size-4 tint-foreground" />
-            </View>
-            <View class="flex-1 min-w-0 gap-0.5">
-              <View class="flex-row items-center gap-2">
-                <Text class="text-base font-semibold text-foreground">Settings</Text>
-                <If when={activeEnvironment() !== null}>
-                  <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
-                </If>
-                <If when={savedPill()}>
-                  <UiBadge label="Saved" tone="success" testID="settings-saved-pill" />
-                </If>
-              </View>
-              <Text class="text-xs text-muted-foreground truncate">
-                {activeEnvironment() !== null
-                  ? `${activeEnvironment()?.displayName ?? ""} · ${formatHostPort(activeEnvironment()!)}`
-                  : "No active server connected"}
-              </Text>
-            </View>
-          </View>
-          <UiButton
-            variant="ghost"
-            size="sm"
-            label="Close"
-            accessibilityLabel="Close settings dialog"
-            onPress={() => props.onOpenChange(false)}
-            testID="settings-close"
-          />
-        </View>
-
-        {/* Body: left rail + scrollable content pane */}
-        <View class="flex-row flex-1 min-h-0">
-          <View
-            class="shrink-0 border-r border-border/70 bg-muted/20 p-2.5 gap-2"
-            style={{ width: 224 }}
-          >
-            <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-lg border border-border/70 bg-background px-2.5">
+      <View class="flex-row" style={{ height: 680 }}>
+        {/* Left SettingsSidebarNav (1:1 T3 AppRouteModal layout) */}
+        <View
+          class="shrink-0 border-r border-sidebar-border bg-sidebar"
+          style={{ width: 240 }}
+        >
+          <View class="gap-2.5 p-2.5 pb-2">
+            {/* Search bar */}
+            <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-md border border-sidebar-border/80 bg-background/70 px-2">
               <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
               <Input
                 value={searchQuery()}
@@ -1792,71 +1860,232 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </If>
             </View>
 
+            {/* Settings Scope Switcher */}
+            <View class="gap-1.5 rounded-lg border border-sidebar-border/70 bg-background/40 p-2">
+              <If
+                when={environments().length > 1}
+                else={
+                  <View class="flex-row items-center gap-1.5 px-1 py-0.5">
+                    <UiIcon name="monitor" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                      {activeEnvironment()?.displayName ?? "No environment"}
+                    </Text>
+                    <If when={activeEnvironment() !== null}>
+                      <UiBadge
+                        label={connectionStatus().label}
+                        tone={connectionStatus().tone}
+                      />
+                    </If>
+                  </View>
+                }
+              >
+                <View class="gap-0.5">
+                  <Text class="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Environment
+                  </Text>
+                  <Select
+                    items={environmentScopeItems()}
+                    value={activeEnvironmentId()}
+                    onChange={({ value }) => {
+                      if (value !== null) {
+                        props.registry.selectEnvironment(value as EnvironmentId);
+                        selectProjectScope(null);
+                      }
+                    }}
+                    accessibilityLabel="Environment scope"
+                    testID="settings-scope-environment"
+                    trigger={
+                      <View class="h-7 flex-row items-center gap-1.5 rounded-md border border-border/60 bg-background px-2 hover:bg-accent/60">
+                        <UiIcon name="monitor" class="size-3 shrink-0 tint-muted-foreground" />
+                        <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                          {activeEnvironment()?.displayName ?? "Select environment"}
+                        </Text>
+                        <UiIcon
+                          name="chevronDown"
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                      </View>
+                    }
+                    popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                    itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                  />
+                </View>
+              </If>
+
+              <If when={activeEnvironmentId() !== null}>
+                <View class="gap-0.5">
+                  <Text class="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Project scope
+                  </Text>
+                  <Select
+                    items={projectScopeItems()}
+                    value={scopedProject()?.id ?? ALL_PROJECTS_SCOPE_VALUE}
+                    onChange={({ value }) => {
+                      if (value === null || value === ALL_PROJECTS_SCOPE_VALUE) {
+                        selectProjectScope(null);
+                      } else {
+                        selectProjectScope(value as ProjectId);
+                      }
+                    }}
+                    accessibilityLabel="Project scope"
+                    testID="settings-scope-project"
+                    trigger={
+                      <View class="h-7 flex-row items-center gap-1.5 rounded-md border border-border/60 bg-background px-2 hover:bg-accent/60">
+                        <UiIcon
+                          name={scopedProject() !== null ? "folderOpen" : "folder"}
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                        <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                          {projectScopeLabel()}
+                        </Text>
+                        <UiIcon
+                          name="chevronDown"
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                      </View>
+                    }
+                    popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                    itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                  />
+                </View>
+              </If>
+            </View>
+          </View>
+
+          <Scroll class="flex-1 min-h-0" contentClass="gap-4 px-2.5 pb-3 pt-1">
             <Tabs
               orientation="vertical"
-              class="gap-1"
+              class="gap-4"
               accessibilityLabel="Settings sections"
             >
-              <Each of={filteredSections()} key={(item) => item.id}>
-                {(item) => (
-                  <Tab
-                    selected={section() === item().id}
-                    onPress={() => section.set(item().id)}
-                    testID={
-                      item().id === "projects"
-                        ? "settings-tab-projects"
-                        : `settings-nav-${item().id}`
-                    }
-                    class="w-full rounded-lg px-2.5 py-2 text-left transition hover:bg-accent/70"
-                    classList={{
-                      "bg-background border border-border/80 shadow-sm":
-                        section() === item().id,
-                      "border border-transparent": section() !== item().id,
-                    }}
-                  >
-                    <View class="flex-row items-center gap-2">
-                      <UiIcon
-                        name={item().icon}
-                        class={`size-3.5 shrink-0 ${
-                          section() === item().id ? "tint-foreground" : "tint-muted-foreground"
-                        }`}
-                      />
-                      <View class="flex-1 min-w-0 gap-0.5">
-                        <View class="flex-row items-center justify-between gap-1.5">
-                          <Text
-                            class="text-xs font-medium truncate"
+              <Each of={filteredNavGroups()} key={(group) => group.id}>
+                {(group) => (
+                  <View class="gap-1">
+                    <If when={!group().headingHidden}>
+                      <Text class="px-2 pb-0.5 text-[11px] font-medium text-muted-foreground/80">
+                        {group().heading}
+                      </Text>
+                    </If>
+                    <View class="gap-0.5">
+                      <Each of={group().entries} key={(item) => item.id}>
+                        {(item) => (
+                          <Tab
+                            selected={section() === item().id}
+                            onPress={() => section.set(item().id)}
+                            testID={
+                              item().id === "projects"
+                                ? "settings-tab-projects"
+                                : `settings-nav-${item().id}`
+                            }
+                            class="w-full rounded-md px-2 py-1.5 text-left transition hover:bg-accent/60"
                             classList={{
-                              "text-foreground": section() === item().id,
-                              "text-muted-foreground": section() !== item().id,
+                              "bg-accent text-foreground": section() === item().id,
                             }}
                           >
-                            {item().label}
-                          </Text>
-                          <If when={navBadgeFor(item().id)}>
-                            {(count) => (
-                              <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-mono leading-none text-muted-foreground">
-                                {count()}
+                            <View class="flex-row items-center gap-2">
+                              <UiIcon
+                                name={item().icon}
+                                class={`size-4 shrink-0 ${
+                                  section() === item().id
+                                    ? "tint-foreground"
+                                    : "tint-muted-foreground"
+                                }`}
+                              />
+                              <Text
+                                class="flex-1 min-w-0 truncate text-xs font-medium"
+                                classList={{
+                                  "text-foreground": section() === item().id,
+                                  "text-muted-foreground": section() !== item().id,
+                                }}
+                              >
+                                {item().label}
                               </Text>
-                            )}
-                          </If>
-                        </View>
-                        <Text class="text-[11px] text-muted-foreground truncate">
-                          {item().description}
-                        </Text>
-                      </View>
+                              <If when={navBadgeFor(item().id)}>
+                                {(count) => (
+                                  <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-mono leading-none text-muted-foreground">
+                                    {count()}
+                                  </Text>
+                                )}
+                              </If>
+                            </View>
+                          </Tab>
+                        )}
+                      </Each>
                     </View>
-                  </Tab>
+                  </View>
                 )}
               </Each>
             </Tabs>
-            <If when={filteredSections().length === 0}>
-              <Text class="px-2 py-3 text-xs text-muted-foreground">
-                No matching settings.
+            <If when={filteredNavGroups().length === 0}>
+              <Text class="px-2 py-6 text-center text-xs text-muted-foreground">
+                No settings found
               </Text>
             </If>
+          </Scroll>
+
+          <If when={activeEnvironment() !== null}>
+            <View class="shrink-0 border-t border-sidebar-border/70 px-3 py-2">
+              <Text class="truncate font-mono text-[11px] text-muted-foreground">
+                {formatHostPort(activeEnvironment()!)}
+              </Text>
+            </View>
+          </If>
+        </View>
+
+        {/* Right content column: h-12 SettingsBreadcrumb header + scrollable content */}
+        <View class="flex-1 min-w-0 min-h-0 bg-background">
+          <View class="h-12 shrink-0 border-b border-border/60 px-5 flex-row items-center justify-between gap-3">
+            {/* SettingsBreadcrumb */}
+            <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+              <Text class="shrink-0 text-sm text-muted-foreground">Settings</Text>
+              <Text class="shrink-0 text-sm text-muted-foreground/60">/</Text>
+              <If
+                when={section() === "projects" && scopedProject() !== null}
+                else={
+                  <Text
+                    class="truncate text-sm font-medium text-foreground"
+                    testID="settings-breadcrumb-section"
+                  >
+                    {activeSectionItem().label}
+                  </Text>
+                }
+              >
+                <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                  <Button
+                    onPress={() => selectProjectScope(null)}
+                    testID="settings-breadcrumb-projects"
+                    class="shrink-0 rounded px-1 py-0.5 transition hover:bg-accent/70"
+                  >
+                    <Text class="text-sm text-muted-foreground hover:text-foreground">
+                      Projects
+                    </Text>
+                  </Button>
+                  <Text class="shrink-0 text-sm text-muted-foreground/60">/</Text>
+                  <Text
+                    class="flex-1 min-w-0 truncate text-sm font-medium text-foreground"
+                    testID="settings-breadcrumb-project"
+                  >
+                    {scopedProject()?.title ?? ""}
+                  </Text>
+                </View>
+              </If>
+            </View>
+
+            <View class="shrink-0 flex-row items-center gap-2">
+              <If when={savedPill()}>
+                <UiBadge label="Saved" tone="success" testID="settings-saved-pill" />
+              </If>
+              <UiIconButton
+                icon="x"
+                size="sm"
+                accessibilityLabel="Close settings dialog"
+                onPress={() => props.onOpenChange(false)}
+                testID="settings-close"
+              />
+            </View>
           </View>
 
-          <Scroll class="flex-1 min-w-0 min-h-0" contentClass="gap-5 p-5">
+          <Scroll class="flex-1 min-w-0 min-h-0" contentClass="gap-5 p-6">
             {/* 1. General & Appearance */}
             <If when={section() === "general"}>
               <View class="gap-5">
@@ -2024,6 +2253,40 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           />
                         }
                       />
+                      <SettingsRow
+                        title="Auto-compact idle window"
+                        description="Wait this long after the latest completed turn before auto-compacting an idle thread."
+                        control={
+                          <Select
+                            items={AUTO_COMPACT_IDLE_ITEMS}
+                            value={autoCompactIdleValue(autoCompactIdleMinutes())}
+                            onChange={({ value }) => {
+                              if (value === null) return;
+                              if (value === "off") {
+                                autoCompactIdleMinutes.set(null);
+                                saveGeneralDefaults();
+                                return;
+                              }
+                              const parsed = Number(value);
+                              if (Number.isFinite(parsed) && parsed > 0) {
+                                autoCompactIdleMinutes.set(parsed);
+                                saveGeneralDefaults();
+                              }
+                            }}
+                            accessibilityLabel="Auto-compact idle window"
+                            testID="settings-auto-compact-idle"
+                            trigger={
+                              <SelectTrigger
+                                label={autoCompactIdleLabel(autoCompactIdleMinutes())}
+                                minWidth={140}
+                                maxWidth={190}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                        }
+                      />
                     </SettingsGroup>
 
                     <SettingsGroup label="Custom Instructions">
@@ -2059,23 +2322,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </View>
             </If>
 
-            {/* 2. Projects */}
+            {/* 2. Projects (1:1 T3 ProjectsSettings + ProjectSettingsPanel) */}
             <If when={section() === "projects"}>
               <View class="gap-5">
-                <SettingsSectionHeading
-                  title="Projects"
-                  description="Manage project titles, inspect workspace roots, set default models, or remove projects on the active server."
-                  actionLabel="Add project…"
-                  actionDisabled={
-                    activeEnvironmentId() === null || props.onOpenAddProject === undefined
-                  }
-                  onAction={() => {
-                    props.onOpenChange(false);
-                    props.onOpenAddProject?.();
-                  }}
-                  actionTestID="settings-projects-add"
-                />
-
                 <If
                   when={activeEnvironmentId() !== null}
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
@@ -2084,90 +2333,109 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     <UiErrorBanner message={projectsError()} />
                     <UiErrorBanner message={projectsSuccess()} tone="success" />
 
-                    <SettingsGroup
-                      label={`Projects (${projects().length})`}
-                      description="Select a project to inspect or edit its settings."
-                    >
-                      <If
-                        when={projects().length > 0}
-                        else={
-                          <View class="px-3.5 py-3 gap-2">
-                            <Text class="text-xs text-muted-foreground">
-                              No projects registered on this server yet.
-                            </Text>
-                            <If when={props.onOpenAddProject !== undefined}>
-                              <View class="flex-row">
-                                <UiButton
-                                  size="xs"
-                                  variant="secondary"
-                                  label="Add project…"
-                                  onPress={() => {
-                                    props.onOpenChange(false);
-                                    props.onOpenAddProject?.();
-                                  }}
-                                  testID="settings-projects-empty-add"
-                                />
-                              </View>
-                            </If>
+                    <If
+                      when={scopedProject()}
+                      else={
+                        <View class="gap-6 py-4">
+                          {/* PageEmptyState: Choose a project */}
+                          <View class="mx-auto w-full max-w-lg items-center gap-5 py-4 text-center">
+                            <View class="size-11 items-center justify-center rounded-xl border border-border/70 bg-muted/40">
+                              <UiIcon
+                                name="folderOpen"
+                                class="size-5 shrink-0 tint-muted-foreground"
+                              />
+                            </View>
+                            <View class="max-w-md items-center gap-1.5">
+                              <Text class="text-sm font-semibold text-foreground">
+                                Choose a project
+                              </Text>
+                              <Text class="text-center text-sm text-muted-foreground">
+                                Choose a project to manage its name, workspace path, default model, and actions.
+                              </Text>
+                            </View>
+                            <UiButton
+                              size="sm"
+                              variant="secondary"
+                              disabled={props.onOpenAddProject === undefined}
+                              onPress={() => {
+                                props.onOpenChange(false);
+                                props.onOpenAddProject?.();
+                              }}
+                              testID="settings-projects-add"
+                            >
+                              <UiIcon name="plus" class="size-3.5 shrink-0 tint-foreground" />
+                              <Text class="text-xs font-medium text-foreground">Add project</Text>
+                            </UiButton>
                           </View>
-                        }
-                      >
-                        <Each of={projects()} key={(project) => project.id}>
-                          {(project) => {
-                            const isSelected = computed(
-                              () => selectedProject()?.id === project().id,
-                            );
-                            const count = computed(() => threadCountForProject(project().id));
-                            return (
-                              <View
-                                class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-2.5 last:border-b-0 transition"
-                                classList={{
-                                  "bg-accent/60": isSelected(),
-                                  "hover:bg-accent/35": !isSelected(),
-                                }}
-                              >
-                                <Button
-                                  selected={isSelected()}
-                                  onPress={() => {
-                                    selectedProjectId.set(project().id);
-                                    projectDeleteConfirmId.set(null);
-                                    projectsError.set(null);
-                                    projectsSuccess.set(null);
-                                  }}
-                                  testID={`settings-project-item-${project().id}`}
-                                  class="flex-1 min-w-0 flex-row items-center gap-2.5 text-left"
-                                >
-                                  <UiIcon
-                                    name={isSelected() ? "folderOpen" : "folder"}
-                                    class={`size-4 shrink-0 ${
-                                      isSelected() ? "tint-foreground" : "tint-muted-foreground"
-                                    }`}
-                                  />
-                                  <View class="flex-1 min-w-0 gap-0.5">
-                                    <Text class="truncate text-sm font-medium text-foreground">
-                                      {project().title}
-                                    </Text>
-                                    <Text class="truncate font-mono text-xs text-muted-foreground">
-                                      {project().workspaceRoot}
-                                    </Text>
-                                  </View>
-                                  <UiBadge
-                                    label={`${count()} ${count() === 1 ? "thread" : "threads"}`}
-                                    tone="neutral"
-                                  />
-                                </Button>
-                              </View>
-                            );
-                          }}
-                        </Each>
-                      </If>
-                    </SettingsGroup>
 
-                    <If when={selectedProject()}>
+                          {/* Your projects list */}
+                          <If
+                            when={projects().length > 0}
+                            else={
+                              <SettingsGroup label="Your projects">
+                                <View class="px-3.5 py-4 items-center gap-2">
+                                  <Text class="text-xs text-muted-foreground">
+                                    No projects registered on this environment yet.
+                                  </Text>
+                                </View>
+                              </SettingsGroup>
+                            }
+                          >
+                            <SettingsGroup label="Your projects">
+                              <Each of={projects()} key={(project) => project.id}>
+                                {(project) => {
+                                  const count = computed(() =>
+                                    threadCountForProject(project().id),
+                                  );
+                                  return (
+                                    <Button
+                                      onPress={() => selectProjectScope(project().id)}
+                                      testID={`settings-project-item-${project().id}`}
+                                      class="w-full flex-row items-center gap-3 border-b border-border/50 px-3.5 py-2.5 text-left last:border-b-0 transition hover:bg-accent/50"
+                                    >
+                                      <UiIcon
+                                        name="folder"
+                                        class="size-4 shrink-0 tint-muted-foreground"
+                                      />
+                                      <View class="flex-1 min-w-0 gap-0.5">
+                                        <Text class="truncate text-sm font-medium text-foreground">
+                                          {project().title}
+                                        </Text>
+                                        <Text class="truncate font-mono text-xs text-muted-foreground">
+                                          {project().workspaceRoot}
+                                        </Text>
+                                      </View>
+                                      <UiBadge
+                                        label={`${count()} ${count() === 1 ? "thread" : "threads"}`}
+                                        tone="neutral"
+                                      />
+                                      <UiIcon
+                                        name="chevronRight"
+                                        class="size-3.5 shrink-0 tint-muted-foreground"
+                                      />
+                                    </Button>
+                                  );
+                                }}
+                              </Each>
+                            </SettingsGroup>
+                          </If>
+                        </View>
+                      }
+                    >
                       {(project) => (
                         <View class="gap-5">
+                          <View class="flex-row items-center gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-2">
+                            <UiIcon
+                              name="alertCircle"
+                              class="size-3.5 shrink-0 tint-sky-700 dark:tint-sky-300"
+                            />
+                            <Text class="flex-1 text-xs text-sky-900 dark:text-sky-200">
+                              Can&apos;t find a setting? Keep this project picked in the sidebar and hop to any other settings page.
+                            </Text>
+                          </View>
+
                           <SettingsGroup
-                            label="Project Settings"
+                            label="Project"
                             description={`Editing “${project().title}” on ${activeEnvironment()?.displayName ?? "active server"}.`}
                           >
                             <SettingsRow
@@ -2180,7 +2448,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                     onChange={projectTitleDraft.set}
                                     placeholder="Project title"
                                     testID="settings-project-title"
-                                    width={210}
+                                    width={220}
                                   />
                                   <UiButton
                                     variant="primary"
@@ -2205,7 +2473,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                 <View class="flex-row items-center gap-2">
                                   <View
                                     class="h-7 justify-center rounded-md border border-input bg-muted/40 px-2.5"
-                                    style={{ width: 210 }}
+                                    style={{ width: 220 }}
                                   >
                                     <Text
                                       class="truncate font-mono text-xs text-muted-foreground select-text"

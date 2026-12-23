@@ -10,6 +10,9 @@ import type {
   CommandId,
   CommandReceipt,
   CreateInviteResponse,
+  CreateProjectFromThreadResponse,
+  DelegatedTaskId,
+  DelegatedWakePolicy,
   EnsureScratchProjectRequest,
   EnsureScratchProjectResponse,
   EnvironmentId,
@@ -58,6 +61,7 @@ import type {
   ThreadPullRequestSnapshot,
   ThreadSearchResult,
   ThreadTurnDiff,
+  TurnItemId,
   WorkspaceMode,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
@@ -70,6 +74,7 @@ import {
   commitVcsChanges as commitVcsChangesHttp,
   createMcpServer as createMcpServerHttp,
   createPairingInvite as createPairingInviteHttp,
+  createProjectFromThread as createProjectFromThreadHttp,
   createScheduledTask as createScheduledTaskHttp,
   createTerminal as createTerminalHttp,
   createThreadPullRequest as createThreadPullRequestHttp,
@@ -257,6 +262,7 @@ export class ClientRegistry {
   >({});
   readonly canGoBack: Accessor<boolean>;
   readonly canGoForward: Accessor<boolean>;
+  readonly draftRevision: Signal<number> = signal<number>(0);
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
   private readonly connectionsRevision = signal<number>(0);
@@ -1305,6 +1311,20 @@ export class ClientRegistry {
     );
   }
 
+  async createProjectFromThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    title?: string,
+  ): Promise<CreateProjectFromThreadResponse> {
+    const connection = this.requireConnection(environmentId);
+    return createProjectFromThreadHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      title,
+    );
+  }
+
   async searchFileEntries(
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -1865,6 +1885,7 @@ export class ClientRegistry {
     forkThreadId: ThreadId,
     targetThreadId?: ThreadId,
     summary?: string,
+    sourcePoint?: { sourceRunId?: RunId; sourceItemId?: TurnItemId },
   ): Promise<CommandReceipt> {
     const command: OrchestrationCommandInput = {
       type: "threadMergeFork",
@@ -1872,7 +1893,39 @@ export class ClientRegistry {
     };
     if (targetThreadId !== undefined) command.targetThreadId = targetThreadId;
     if (summary !== undefined) command.summary = summary;
+    if (sourcePoint?.sourceRunId !== undefined) {
+      command.sourceRunId = sourcePoint.sourceRunId;
+    }
+    if (sourcePoint?.sourceItemId !== undefined) {
+      command.sourceItemId = sourcePoint.sourceItemId;
+    }
     return this.dispatchCommand(environmentId, command);
+  }
+
+  async updateDelegatedTaskWakePolicy(
+    environmentId: EnvironmentId,
+    parentThreadId: ThreadId,
+    taskId: DelegatedTaskId,
+    wakePolicy: DelegatedWakePolicy,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "delegatedTaskUpdateWakePolicy",
+      parentThreadId,
+      taskId,
+      wakePolicy,
+    });
+  }
+
+  async disposeDelegatedTaskNotification(
+    environmentId: EnvironmentId,
+    parentThreadId: ThreadId,
+    taskId: DelegatedTaskId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "delegatedTaskDisposeNotification",
+      parentThreadId,
+      taskId,
+    });
   }
 
   async forkThread(
@@ -1977,11 +2030,13 @@ export class ClientRegistry {
     const key = draftKey(environmentId, threadId);
     if (text === "") this.drafts.delete(key);
     else this.drafts.set(key, text);
+    this.draftRevision.update((rev) => rev + 1);
     await persistDraft(environmentId, threadId, text);
   }
 
   async clearDraft(environmentId: EnvironmentId, threadId: ThreadId): Promise<void> {
     this.drafts.delete(draftKey(environmentId, threadId));
+    this.draftRevision.update((rev) => rev + 1);
     await clearPersistedDraft(environmentId, threadId);
   }
 }

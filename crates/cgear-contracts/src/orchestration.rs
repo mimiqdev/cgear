@@ -179,6 +179,7 @@ pub enum SystemNoteLevel {
 pub enum DelegatedWakePolicy {
     #[default]
     OnComplete,
+    SettledOnly,
     Silent,
 }
 
@@ -473,6 +474,8 @@ pub struct DelegatedTaskRecord {
     pub wake_policy: DelegatedWakePolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_by_parent_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_disposed_at: Option<IsoDateTime>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
     pub completed_at: Option<IsoDateTime>,
@@ -561,6 +564,8 @@ pub enum OrchestrationCommand {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_model_selection: Option<ModelSelection>,
+        #[serde(default)]
+        clear_default_model: bool,
     },
     #[serde(rename_all = "camelCase")]
     ProjectDelete {
@@ -620,6 +625,10 @@ pub enum OrchestrationCommand {
         target_thread_id: Option<ThreadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_run_id: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_item_id: Option<TurnItemId>,
     },
     #[serde(rename_all = "camelCase")]
     ThreadArchive {
@@ -755,6 +764,19 @@ pub enum OrchestrationCommand {
         reason: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
+    DelegatedTaskUpdateWakePolicy {
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        task_id: DelegatedTaskId,
+        wake_policy: DelegatedWakePolicy,
+    },
+    #[serde(rename_all = "camelCase")]
+    DelegatedTaskDisposeNotification {
+        command_id: CommandId,
+        parent_thread_id: ThreadId,
+        task_id: DelegatedTaskId,
+    },
+    #[serde(rename_all = "camelCase")]
     CheckpointRollback {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -800,6 +822,8 @@ impl OrchestrationCommand {
             | Self::RuntimeRequestRespond { command_id, .. }
             | Self::DelegatedTaskCreate { command_id, .. }
             | Self::DelegatedTaskCancel { command_id, .. }
+            | Self::DelegatedTaskUpdateWakePolicy { command_id, .. }
+            | Self::DelegatedTaskDisposeNotification { command_id, .. }
             | Self::CheckpointRollback { command_id, .. }
             | Self::ThreadGoalUpdate { command_id, .. }
             | Self::ThreadCompact { command_id, .. } => command_id,
@@ -830,6 +854,8 @@ impl OrchestrationCommand {
             Self::RuntimeRequestRespond { .. } => "runtimeRequestRespond",
             Self::DelegatedTaskCreate { .. } => "delegatedTaskCreate",
             Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",
+            Self::DelegatedTaskUpdateWakePolicy { .. } => "delegatedTaskUpdateWakePolicy",
+            Self::DelegatedTaskDisposeNotification { .. } => "delegatedTaskDisposeNotification",
             Self::CheckpointRollback { .. } => "checkpointRollback",
             Self::ThreadGoalUpdate { .. } => "threadGoalUpdate",
             Self::ThreadCompact { .. } => "threadCompact",
@@ -1000,6 +1026,19 @@ pub struct EnsureScratchProjectRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnsureScratchProjectResponse {
+    pub project: ProjectShell,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectFromThreadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectFromThreadResponse {
     pub project: ProjectShell,
 }
 

@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, signal, Text, View, windowSize } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
-import type { ProjectId, ThreadId } from "../contracts";
+import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { clientRegistry } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
@@ -196,6 +196,7 @@ export function Workspace(props: WorkspaceProps) {
   const openAddProjectCounter = signal(0);
   const requestedFilePath = signal<string | null>(null);
   const requestedSubagentId = signal<ThreadId | null>(null);
+  const requestedItemId = signal<TurnItemId | null>(null);
   const pendingQuote = signal<QuotedSnippet | null>(null);
   const initError = signal<string | null>(null);
 
@@ -436,6 +437,8 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenFile={openFileInInspector}
                 onOpenSubagent={openSubagentInInspector}
                 onQuoteText={(quote) => pendingQuote.set(quote)}
+                requestedItemId={requestedItemId()}
+                onClearRequestedItem={() => requestedItemId.set(null)}
               />
               <ApprovalBar registry={registry} />
               <ChatComposer
@@ -510,6 +513,10 @@ export function Workspace(props: WorkspaceProps) {
         onOpenSettings={openGeneralSettings}
         onOpenAddProject={openAddProject}
         onCreateScratchProject={createScratchProject}
+        onSelectSearchHit={(envId, projectId, threadId, itemId) => {
+          registry.selectEnvironmentProjectThread(envId, projectId, threadId);
+          requestedItemId.set(itemId);
+        }}
       />
       <SettingsDialog
         registry={registry}

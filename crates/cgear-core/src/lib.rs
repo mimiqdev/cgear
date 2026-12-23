@@ -12,11 +12,12 @@ pub mod workspace_hooks;
 pub use attachments::{AttachmentStore, MAX_ATTACHMENT_BYTES, is_valid_attachment_id};
 pub use effect_worker::{
     EffectWorker, MAX_RESTART_RESENDS, MAX_RESTART_RESUME_AGE_SECS, MAX_USAGE_LIMIT_RETRIES,
-    McpEnvInjection, McpSessionFactory, ProviderEventIngestor, ProviderRegistry,
-    ProviderRuntimeRecoveryService, ProviderSessionManager, ProviderSessionTransition,
-    ProviderSessionTransitionInput, RecoverySummary, RegisteredProvider,
-    USAGE_LIMIT_RETRY_NOTE_PREFIX, build_orchestration_instructions,
-    classify_usage_limit_retry_secs, decide_session_transition,
+    McpEnvInjection, McpSessionFactory, ProviderContinuationIdentity, ProviderEventIngestor,
+    ProviderRegistry, ProviderRuntimeRecoveryService, ProviderSessionManager,
+    ProviderSessionTransition, ProviderSessionTransitionInput, ProviderSessionTransitionState,
+    RecoverySummary, RegisteredProvider, USAGE_LIMIT_RETRY_NOTE_PREFIX,
+    build_orchestration_instructions, classify_usage_limit_retry_secs, decide_session_transition,
+    model_selections_equal,
 };
 pub use event_sink::{
     CommandCommit, CommandDecision, CommitOutcome, EventSink, InternalWrite, PendingEffect,

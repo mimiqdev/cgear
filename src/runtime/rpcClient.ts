@@ -8,6 +8,8 @@ import type {
   CiRerunResponse,
   CommandReceipt,
   CreateInviteResponse,
+  CreateProjectFromThreadRequest,
+  CreateProjectFromThreadResponse,
   EnsureScratchProjectRequest,
   EnsureScratchProjectResponse,
   EnvironmentDescriptor,
@@ -977,6 +979,7 @@ export async function writeRemoteFile(
 export interface FileSearchOptions {
   caseSensitive?: boolean;
   wholeWord?: boolean;
+  regex?: boolean;
 }
 
 export interface ThreadSearchOptions {
@@ -1008,6 +1011,21 @@ export async function ensureScratchProject(
     postJsonInit(token, request ?? {}),
   );
   return expectRecord<EnsureScratchProjectResponse>(payload, "scratch project");
+}
+
+export async function createProjectFromThread(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  title?: string,
+): Promise<CreateProjectFromThreadResponse> {
+  const body: CreateProjectFromThreadRequest =
+    title !== undefined && title.trim() !== "" ? { title: title.trim() } : {};
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/create-project"),
+    postJsonInit(token, body),
+  );
+  return expectRecord<CreateProjectFromThreadResponse>(payload, "create project from thread");
 }
 
 export async function searchFileEntries(
@@ -1046,6 +1064,10 @@ export async function searchRemoteFiles(
     [
       "wholeWord",
       options?.wholeWord !== undefined ? (options.wholeWord ? "true" : "false") : undefined,
+    ],
+    [
+      "regex",
+      options?.regex !== undefined ? (options.regex ? "true" : "false") : undefined,
     ],
   ]);
   const payload = await requestJson<unknown>(

@@ -8,16 +8,19 @@ use cgear_contracts::{
     ProjectId, ProviderAdapter, ProviderAdapterError, ProviderApprovalCapabilities,
     ProviderCapabilities, ProviderDriverKind, ProviderEvent, ProviderInstanceId,
     ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+    ProviderOptionSelection, ProviderOptionValue,
     ProviderRespondRequestInput, ProviderSessionCapabilities, ProviderStartTurnInput,
     ProviderSteerTurnInput, ProviderStreamingCapabilities, ProviderToolCapabilities,
     ProviderTurnCapabilities, RunId, RunStatus, RuntimeMode, RuntimePolicyEnforcement,
+    RuntimeRequest, RuntimeRequestKind, RequestId, RequestStatus,
     ServerSettings, SessionId, ThreadId, ThreadStatus, TokenUsage, TurnItem, TurnItemId,
 };
 use cgear_core::{
     CreateDelegatedTaskInput, Database, EffectWorker, INITIAL_THREAD_HISTORY_POLICY,
     OLDER_THREAD_HISTORY_POLICY, Orchestrator, OrchestratorConfig, ProjectionStore,
-    ProviderRegistry, ProviderSessionTransition, ProviderSessionTransitionInput, SettingsStore,
-    ThreadHistoryPagePolicy, decide_session_transition,
+    ProviderContinuationIdentity, ProviderRegistry, ProviderSessionTransition,
+    ProviderSessionTransitionInput, ProviderSessionTransitionState, SettingsStore,
+    ThreadHistoryPagePolicy, decide_session_transition, model_selections_equal,
 };
 use tokio::sync::mpsc;
 
@@ -271,54 +274,232 @@ async fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) {
 fn decide_session_transition_covers_all_cases() {
     let prov_a = ProviderInstanceId::new("a");
     let prov_b = ProviderInstanceId::new("b");
+    let sel_m1 = model_selection("a", "m1");
+    let sel_m2 = model_selection("a", "m2");
+    let sel_m1_high = ModelSelection {
+        instance_id: prov_a.clone(),
+        model: "m1".to_owned(),
+        options: vec![ProviderOptionSelection {
+            id: "thinking".to_owned(),
+            value: ProviderOptionValue::String("high".to_owned()),
+        }],
+    };
+    let sel_m1_low = ModelSelection {
+        instance_id: prov_a.clone(),
+        model: "m1".to_owned(),
+        options: vec![ProviderOptionSelection {
+            id: "thinking".to_owned(),
+            value: ProviderOptionValue::String("low".to_owned()),
+        }],
+    };
+    let sel_m1_reordered = ModelSelection {
+        instance_id: prov_a.clone(),
+        model: "m1".to_owned(),
+        options: vec![
+            ProviderOptionSelection {
+                id: "verbose".to_owned(),
+                value: ProviderOptionValue::Bool(true),
+            },
+            ProviderOptionSelection {
+                id: "thinking".to_owned(),
+                value: ProviderOptionValue::String("high".to_owned()),
+            },
+        ],
+    };
+    let sel_m1_ordered = ModelSelection {
+        instance_id: prov_a.clone(),
+        model: "m1".to_owned(),
+        options: vec![
+            ProviderOptionSelection {
+                id: "thinking".to_owned(),
+                value: ProviderOptionValue::String("high".to_owned()),
+            },
+            ProviderOptionSelection {
+                id: "verbose".to_owned(),
+                value: ProviderOptionValue::Bool(true),
+            },
+        ],
+    };
+    let sel_b_m1 = model_selection("b", "m1");
+    let id_a = ProviderContinuationIdentity::new(ProviderDriverKind::Pi, "a");
+    let id_b = ProviderContinuationIdentity::new(ProviderDriverKind::Pi, "b");
+    let id_a_alt = ProviderContinuationIdentity::new(ProviderDriverKind::Pi, "a-alt");
 
-    // Reuse in place when everything matches.
-    assert_eq!(
-        decide_session_transition(&ProviderSessionTransitionInput {
-            active_provider_instance_id: Some(&prov_a),
-            active_model: Some("m1"),
-            active_runtime_mode: Some(RuntimeMode::FullAccess),
-            active_cwd: Some("/repo"),
-            last_session_provider_instance_id: Some(&prov_a),
-            target_provider_instance_id: &prov_a,
-            target_model: "m1",
-            target_runtime_mode: RuntimeMode::FullAccess,
-            target_cwd: Some("/repo"),
-            supports_model_switch_in_session: false,
-        }),
-        ProviderSessionTransition::ReuseInPlace
-    );
+    assert!(model_selections_equal(&sel_m1_ordered, &sel_m1_reordered));
+    assert!(!model_selections_equal(&sel_m1_high, &sel_m1_low));
 
-    // Model switch allowed in session -> ReuseInPlace.
-    assert_eq!(
+    // Target unavailable -> Reject.
+    assert!(matches!(
         decide_session_transition(&ProviderSessionTransitionInput {
-            active_provider_instance_id: Some(&prov_a),
-            active_model: Some("m1"),
-            active_runtime_mode: Some(RuntimeMode::FullAccess),
-            active_cwd: Some("/repo"),
-            last_session_provider_instance_id: Some(&prov_a),
-            target_provider_instance_id: &prov_a,
-            target_model: "m2",
-            target_runtime_mode: RuntimeMode::FullAccess,
-            target_cwd: Some("/repo"),
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: false,
             supports_model_switch_in_session: true,
         }),
-        ProviderSessionTransition::ReuseInPlace
+        ProviderSessionTransition::Reject { .. }
+    ));
+
+    // No current session -> CreateWithHandoff.
+    assert_eq!(
+        decide_session_transition(&ProviderSessionTransitionInput {
+            current: None,
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
+            supports_model_switch_in_session: true,
+        }),
+        ProviderSessionTransition::CreateWithHandoff
+    );
+
+    // Everything matches (including option order-insensitivity) -> Reuse.
+    assert_eq!(
+        decide_session_transition(&ProviderSessionTransitionInput {
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1_ordered,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1_reordered,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
+            supports_model_switch_in_session: false,
+        }),
+        ProviderSessionTransition::Reuse
+    );
+
+    // Model switch allowed in session -> SwitchModelInSession.
+    assert_eq!(
+        decide_session_transition(&ProviderSessionTransitionInput {
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m2,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
+            supports_model_switch_in_session: true,
+        }),
+        ProviderSessionTransition::SwitchModelInSession
+    );
+
+    // Option-level ModelSelection diff (thinking high -> low) -> SwitchModelInSession / RestartAndResume.
+    assert_eq!(
+        decide_session_transition(&ProviderSessionTransitionInput {
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1_high,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1_low,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
+            supports_model_switch_in_session: true,
+        }),
+        ProviderSessionTransition::SwitchModelInSession
+    );
+    assert_eq!(
+        decide_session_transition(&ProviderSessionTransitionInput {
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1_high,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1_low,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
+            supports_model_switch_in_session: false,
+        }),
+        ProviderSessionTransition::RestartAndResume
     );
 
     // Model switch NOT allowed in session -> RestartAndResume.
     assert_eq!(
         decide_session_transition(&ProviderSessionTransitionInput {
-            active_provider_instance_id: Some(&prov_a),
-            active_model: Some("m1"),
-            active_runtime_mode: Some(RuntimeMode::FullAccess),
-            active_cwd: Some("/repo"),
-            last_session_provider_instance_id: Some(&prov_a),
-            target_provider_instance_id: &prov_a,
-            target_model: "m2",
-            target_runtime_mode: RuntimeMode::FullAccess,
-            target_cwd: Some("/repo"),
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m2,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
             supports_model_switch_in_session: false,
+        }),
+        ProviderSessionTransition::RestartAndResume
+    );
+
+    // Same continuation_identity, different instance_id -> RestartAndResume.
+    assert_eq!(
+        decide_session_transition(&ProviderSessionTransitionInput {
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_b_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
+            supports_model_switch_in_session: true,
         }),
         ProviderSessionTransition::RestartAndResume
     );
@@ -326,15 +507,21 @@ fn decide_session_transition_covers_all_cases() {
     // Runtime mode changed -> RestartAndResume.
     assert_eq!(
         decide_session_transition(&ProviderSessionTransitionInput {
-            active_provider_instance_id: Some(&prov_a),
-            active_model: Some("m1"),
-            active_runtime_mode: Some(RuntimeMode::FullAccess),
-            active_cwd: Some("/repo"),
-            last_session_provider_instance_id: Some(&prov_a),
-            target_provider_instance_id: &prov_a,
-            target_model: "m1",
-            target_runtime_mode: RuntimeMode::ApprovalRequired,
-            target_cwd: Some("/repo"),
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
             supports_model_switch_in_session: true,
         }),
         ProviderSessionTransition::RestartAndResume
@@ -343,53 +530,72 @@ fn decide_session_transition_covers_all_cases() {
     // Cwd changed -> RestartAndResume.
     assert_eq!(
         decide_session_transition(&ProviderSessionTransitionInput {
-            active_provider_instance_id: Some(&prov_a),
-            active_model: Some("m1"),
-            active_runtime_mode: Some(RuntimeMode::FullAccess),
-            active_cwd: Some("/repo-a"),
-            last_session_provider_instance_id: Some(&prov_a),
-            target_provider_instance_id: &prov_a,
-            target_model: "m1",
-            target_runtime_mode: RuntimeMode::FullAccess,
-            target_cwd: Some("/repo-b"),
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo-a"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo-b"),
+            },
+            target_available: true,
             supports_model_switch_in_session: true,
         }),
         ProviderSessionTransition::RestartAndResume
     );
 
-    // Provider instance changed -> HandoffFreshSession.
+    // Continuation identity mismatch -> CreateWithHandoff.
     assert_eq!(
         decide_session_transition(&ProviderSessionTransitionInput {
-            active_provider_instance_id: Some(&prov_a),
-            active_model: Some("m1"),
-            active_runtime_mode: Some(RuntimeMode::FullAccess),
-            active_cwd: Some("/repo"),
-            last_session_provider_instance_id: Some(&prov_a),
-            target_provider_instance_id: &prov_b,
-            target_model: "m1",
-            target_runtime_mode: RuntimeMode::FullAccess,
-            target_cwd: Some("/repo"),
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a.clone(),
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a_alt,
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
             supports_model_switch_in_session: true,
         }),
-        ProviderSessionTransition::HandoffFreshSession
+        ProviderSessionTransition::CreateWithHandoff
     );
 
-    // No live session, prior session on different provider -> HandoffFreshSession.
+    // Driver mismatch -> CreateWithHandoff.
     assert_eq!(
         decide_session_transition(&ProviderSessionTransitionInput {
-            active_provider_instance_id: None,
-            active_model: None,
-            active_runtime_mode: None,
-            active_cwd: None,
-            last_session_provider_instance_id: Some(&prov_a),
-            target_provider_instance_id: &prov_b,
-            target_model: "m1",
-            target_runtime_mode: RuntimeMode::FullAccess,
-            target_cwd: Some("/repo"),
+            current: Some(ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Pi,
+                continuation_identity: id_a,
+                model_selection: &sel_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            }),
+            target: ProviderSessionTransitionState {
+                driver: ProviderDriverKind::Codex,
+                continuation_identity: id_b,
+                model_selection: &sel_b_m1,
+                runtime_mode: RuntimeMode::FullAccess,
+                cwd: Some("/repo"),
+            },
+            target_available: true,
             supports_model_switch_in_session: true,
         }),
-        ProviderSessionTransition::HandoffFreshSession
+        ProviderSessionTransition::CreateWithHandoff
     );
+    let _ = (prov_a, prov_b);
 }
 
 #[tokio::test]
@@ -817,6 +1023,8 @@ async fn fork_merge_back_appends_structured_system_note() {
             fork_thread_id: fork_id.clone(),
             target_thread_id: None,
             summary: None,
+            source_run_id: None,
+            source_item_id: None,
         })
         .await
         .unwrap();
@@ -840,6 +1048,8 @@ async fn fork_merge_back_appends_structured_system_note() {
             fork_thread_id: fork_id,
             target_thread_id: Some(parent_id.clone()),
             summary: Some("TL;DR: ship it.".to_owned()),
+            source_run_id: None,
+            source_item_id: None,
         })
         .await
         .unwrap();
@@ -1357,4 +1567,400 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         .unwrap();
     assert_eq!(single_page.items.len(), 1);
     assert!(single_page.has_earlier_items);
+}
+
+#[tokio::test]
+async fn thread_merge_fork_source_point_slices_and_rejects_invalid() {
+    let orch = make_orchestrator();
+    let (_project_id, parent_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let fork_id = ThreadId::generate();
+    let r = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: fork_id.clone(),
+            up_to_run_id: None,
+            title: Some("Sliceable Fork".to_owned()),
+            workspace_mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.status, CommandReceiptStatus::Accepted);
+
+    let run1 = send_msg(&orch, &fork_id, "step 1", false).await;
+    let item1 = TurnItemId::new("slice_a1");
+    let item2 = TurnItemId::new("slice_a2");
+    let now = IsoDateTime::now();
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::AssistantMessage {
+                    id: item1.clone(),
+                    thread_id: fork_id.clone(),
+                    run_id: Some(run1.clone()),
+                    text: "early finding alpha".to_owned(),
+                    streaming: false,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: fork_id.clone(),
+        run_id: run1.clone(),
+        native_turn_id: None,
+        summary: None,
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let run2 = send_msg(&orch, &fork_id, "step 2", false).await;
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::AssistantMessage {
+                    id: item2.clone(),
+                    thread_id: fork_id.clone(),
+                    run_id: Some(run2.clone()),
+                    text: "later finding beta".to_owned(),
+                    streaming: false,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: fork_id.clone(),
+        run_id: run2.clone(),
+        native_turn_id: None,
+        summary: None,
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Slice by source_run_id = run1: should include alpha and exclude beta.
+    let by_run = orch
+        .dispatch(OrchestrationCommand::ThreadMergeFork {
+            command_id: CommandId::generate(),
+            fork_thread_id: fork_id.clone(),
+            target_thread_id: Some(parent_id.clone()),
+            summary: None,
+            source_run_id: Some(run1.clone()),
+            source_item_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_run.status, CommandReceiptStatus::Accepted);
+    let parent_detail = orch.get_thread_detail(&parent_id).unwrap().unwrap();
+    let run_note = parent_detail
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            TurnItem::SystemNote { message, .. } if message.contains(run1.as_str()) => {
+                Some(message.as_str())
+            }
+            _ => None,
+        })
+        .expect("merge note should record source_run_id");
+    assert!(run_note.contains("early finding alpha"));
+    assert!(!run_note.contains("later finding beta"));
+
+    // Slice by source_item_id = item1: should include alpha and exclude beta.
+    let by_item = orch
+        .dispatch(OrchestrationCommand::ThreadMergeFork {
+            command_id: CommandId::generate(),
+            fork_thread_id: fork_id.clone(),
+            target_thread_id: Some(parent_id.clone()),
+            summary: None,
+            source_run_id: None,
+            source_item_id: Some(item1.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_item.status, CommandReceiptStatus::Accepted);
+    let parent_detail = orch.get_thread_detail(&parent_id).unwrap().unwrap();
+    let item_note = parent_detail
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            TurnItem::SystemNote { message, .. } if message.contains(item1.as_str()) => {
+                Some(message.as_str())
+            }
+            _ => None,
+        })
+        .expect("merge note should record source_item_id");
+    assert!(item_note.contains("early finding alpha"));
+    assert!(!item_note.contains("later finding beta"));
+
+    // Invalid source_run_id and source_item_id must be rejected.
+    let bad_run = orch
+        .dispatch(OrchestrationCommand::ThreadMergeFork {
+            command_id: CommandId::generate(),
+            fork_thread_id: fork_id.clone(),
+            target_thread_id: Some(parent_id.clone()),
+            summary: None,
+            source_run_id: Some(RunId::new("run_missing")),
+            source_item_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bad_run.status, CommandReceiptStatus::Rejected);
+
+    let bad_item = orch
+        .dispatch(OrchestrationCommand::ThreadMergeFork {
+            command_id: CommandId::generate(),
+            fork_thread_id: fork_id,
+            target_thread_id: Some(parent_id),
+            summary: None,
+            source_run_id: None,
+            source_item_id: Some(TurnItemId::new("item_missing")),
+        })
+        .await
+        .unwrap();
+    assert_eq!(bad_item.status, CommandReceiptStatus::Rejected);
+}
+
+#[tokio::test]
+async fn delegated_wake_policy_settled_only_mutation_and_dispose() {
+    let orch = make_orchestrator();
+    let (_project_id, parent_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let parent_run = send_msg(&orch, &parent_id, "parent busy", false).await;
+
+    // Task 1: SettledOnly completes while parent is busy -> no wake queued.
+    let (busy_task, _) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: parent_id.clone(),
+            parent_run_id: parent_run.clone(),
+            title: "SettledOnly Busy".to_owned(),
+            task: "do work".to_owned(),
+            role: None,
+            model_selection: model_selection("mock", "m1"),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: DelegatedWakePolicy::SettledOnly,
+        })
+        .await
+        .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: busy_task.child_thread_id.clone(),
+        run_id: busy_task.child_run_id.clone().unwrap(),
+        native_turn_id: None,
+        summary: Some("busy child result".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let pending_while_busy = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_pending_notifications(db.connection(), &parent_id).unwrap()
+    };
+    assert!(
+        pending_while_busy.is_empty(),
+        "SettledOnly must not queue wake while parent is running"
+    );
+    let busy_loaded = orch.get_delegated_task(&busy_task.task_id).unwrap().unwrap();
+    assert_eq!(busy_loaded.work_state, DelegatedTaskWorkState::ResultAvailable);
+
+    // Dispose notification stamps notification_disposed_at and transitions to Completed.
+    let dispose_r = orch
+        .dispose_delegated_task_notification(parent_id.clone(), busy_task.task_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(dispose_r.status, CommandReceiptStatus::Accepted);
+    let disposed = orch.get_delegated_task(&busy_task.task_id).unwrap().unwrap();
+    assert!(disposed.notification_disposed_at.is_some());
+    assert_eq!(disposed.work_state, DelegatedTaskWorkState::Completed);
+
+    // Settle parent so it is now idle.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: parent_id.clone(),
+        run_id: parent_run.clone(),
+        native_turn_id: None,
+        summary: Some("parent done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Task 2: Created Silent, mutated to SettledOnly, completes while parent is idle -> wake IS queued.
+    let (mut_task, _) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: parent_id.clone(),
+            parent_run_id: parent_run,
+            title: "Mutated SettledOnly".to_owned(),
+            task: "do work 2".to_owned(),
+            role: None,
+            model_selection: model_selection("mock", "m1"),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: DelegatedWakePolicy::Silent,
+        })
+        .await
+        .unwrap();
+    let update_r = orch
+        .update_delegated_task_wake_policy(
+            parent_id.clone(),
+            mut_task.task_id.clone(),
+            DelegatedWakePolicy::SettledOnly,
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_r.status, CommandReceiptStatus::Accepted);
+    assert_eq!(
+        orch.get_delegated_task(&mut_task.task_id)
+            .unwrap()
+            .unwrap()
+            .wake_policy,
+        DelegatedWakePolicy::SettledOnly
+    );
+
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: mut_task.child_thread_id.clone(),
+        run_id: mut_task.child_run_id.clone().unwrap(),
+        native_turn_id: None,
+        summary: Some("idle child result".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let pending_when_idle = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_pending_notifications(db.connection(), &parent_id).unwrap()
+    };
+    assert_eq!(
+        pending_when_idle.len(),
+        1,
+        "SettledOnly must queue wake when parent is idle"
+    );
+}
+
+#[tokio::test]
+async fn maybe_idle_compact_honors_idle_window_and_pending_requests() {
+    let orch = make_orchestrator();
+    {
+        let db = orch.db().lock().unwrap();
+        SettingsStore::save_server_settings(
+            db.connection(),
+            &ServerSettings {
+                auto_compact_threshold_tokens: Some(1_000),
+                auto_compact_idle_minutes: Some(15),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let run1 = send_msg(&orch, &thread_id, "heavy context", false).await;
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run1.clone(),
+        native_turn_id: Some("native_idle_1".to_owned()),
+        summary: Some("done".to_owned()),
+        usage: Some(TokenUsage {
+            input_tokens: 900,
+            output_tokens: 300,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 1_200,
+        }),
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Fresh run must NOT be compacted immediately when idle window is set.
+    assert_eq!(orch.maybe_idle_compact().await.unwrap(), 0);
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert!(detail.thread.active_provider_thread_id.is_some());
+
+    // Backdate completed_at by 20 minutes, but add a pending runtime_request -> must skip!
+    let old_ts = IsoDateTime::new("2020-01-01T00:00:00.000Z");
+    let req_id = RequestId::generate();
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            tx.execute(
+                "UPDATE runs SET completed_at = ?1 WHERE id = ?2",
+                rusqlite::params![old_ts.as_str(), run1.as_str()],
+            )?;
+            ProjectionStore::upsert_runtime_request(
+                tx,
+                &RuntimeRequest {
+                    id: req_id.clone(),
+                    thread_id: thread_id.clone(),
+                    run_id: Some(run1.clone()),
+                    turn_item_id: None,
+                    native_request_id: None,
+                    kind: RuntimeRequestKind::Permission,
+                    status: RequestStatus::Pending,
+                    prompt: Some("approve?".to_owned()),
+                    reason: None,
+                    tool_name: None,
+                    input: None,
+                    questions: Vec::new(),
+                    decision: None,
+                    feedback: None,
+                    answers: None,
+                    answered_by: None,
+                    created_at: old_ts.clone(),
+                    resolved_at: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        orch.maybe_idle_compact().await.unwrap(),
+        0,
+        "must skip threads with pending runtime_requests"
+    );
+
+    // Resolve the pending request -> now idle window elapsed & clean -> compacts exactly once.
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            tx.execute(
+                "UPDATE runtime_requests SET status = 'approved', resolved_at = ?1 WHERE id = ?2",
+                rusqlite::params![old_ts.as_str(), req_id.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(orch.maybe_idle_compact().await.unwrap(), 1);
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert!(detail.thread.active_provider_thread_id.is_none());
+    assert!(detail.items.iter().any(|i| matches!(
+        i,
+        TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted")
+    )));
+    // Second call must NOT double-compact.
+    assert_eq!(orch.maybe_idle_compact().await.unwrap(), 0);
 }

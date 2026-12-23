@@ -41,6 +41,8 @@ pub struct ServerSettings {
     pub custom_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_threshold_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_idle_minutes: Option<u32>,
 }
 
 impl Default for ServerSettings {
@@ -55,6 +57,7 @@ impl Default for ServerSettings {
             agy_gemini_dir: None,
             custom_instructions: None,
             auto_compact_threshold_tokens: None,
+            auto_compact_idle_minutes: None,
         }
     }
 }

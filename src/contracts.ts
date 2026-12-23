@@ -680,7 +680,7 @@ export interface UserInputQuestion {
 
 export type SystemNoteLevel = "info" | "warning" | "error";
 
-export type DelegatedWakePolicy = "on_complete" | "silent";
+export type DelegatedWakePolicy = "on_complete" | "settled_only" | "silent";
 
 export type DelegatedTaskWorkState =
   | "working"
@@ -728,6 +728,14 @@ export interface EnsureScratchProjectRequest {
 }
 
 export interface EnsureScratchProjectResponse {
+  project: ProjectShell;
+}
+
+export interface CreateProjectFromThreadRequest {
+  title?: string;
+}
+
+export interface CreateProjectFromThreadResponse {
   project: ProjectShell;
 }
 
@@ -921,6 +929,7 @@ export interface DelegatedTaskRecord {
   clientRequestId?: string;
   wakePolicy?: DelegatedWakePolicy;
   observedByParentRunId?: RunId;
+  notificationDisposedAt?: IsoDateTime | null;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   completedAt: IsoDateTime | null;
@@ -978,6 +987,7 @@ export type OrchestrationCommand =
       projectId: ProjectId;
       title?: string;
       defaultModelSelection?: ModelSelection;
+      clearDefaultModel?: boolean;
     }
   | {
       type: "projectDelete";
@@ -1024,6 +1034,8 @@ export type OrchestrationCommand =
       forkThreadId: ThreadId;
       targetThreadId?: ThreadId;
       summary?: string;
+      sourceRunId?: RunId;
+      sourceItemId?: TurnItemId;
     }
   | {
       type: "threadArchive";
@@ -1141,6 +1153,19 @@ export type OrchestrationCommand =
       parentThreadId: ThreadId;
       taskId: DelegatedTaskId;
       reason?: string;
+    }
+  | {
+      type: "delegatedTaskUpdateWakePolicy";
+      commandId: CommandId;
+      parentThreadId: ThreadId;
+      taskId: DelegatedTaskId;
+      wakePolicy: DelegatedWakePolicy;
+    }
+  | {
+      type: "delegatedTaskDisposeNotification";
+      commandId: CommandId;
+      parentThreadId: ThreadId;
+      taskId: DelegatedTaskId;
     }
   | {
       type: "checkpointRollback";
@@ -1381,6 +1406,7 @@ export interface ServerSettings {
   agyGeminiDir: string | null;
   customInstructions: string | null;
   autoCompactThresholdTokens?: number | null;
+  autoCompactIdleMinutes?: number | null;
 }
 
 export type McpTransport =

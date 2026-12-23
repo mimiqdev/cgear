@@ -53,6 +53,8 @@ pub const EAGER_TOOL_NAMES: &[&str] = &[
 /// Tools discovered through `tool_search` and invoked through `tool_call` (or directly).
 pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "task_cancel",
+    "cgear_task_wake_policy",
+    "cgear_task_dispose",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_send",
@@ -74,6 +76,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "tool_search",
     "tool_call",
     "task_cancel",
+    "cgear_task_wake_policy",
+    "cgear_task_dispose",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_send",
@@ -298,6 +302,8 @@ impl OrchestratorMcpService {
             "delegate_task" => self.delegate_task(args).await,
             "task_status" => self.task_status(args).await,
             "task_cancel" => self.task_cancel(args).await,
+            "cgear_task_wake_policy" => self.task_wake_policy(args).await,
+            "cgear_task_dispose" => self.task_dispose(args).await,
             "tool_search" => self.tool_search(args),
             "tool_call" => Err(McpToolError::invalid(
                 "Cannot invoke `tool_call` via tool_call.",
@@ -533,10 +539,13 @@ impl OrchestratorMcpService {
                 "on_complete" | "oncomplete" | "always" => {
                     cgear_contracts::DelegatedWakePolicy::OnComplete
                 }
+                "settled_only" | "settledonly" => {
+                    cgear_contracts::DelegatedWakePolicy::SettledOnly
+                }
                 "silent" | "none" => cgear_contracts::DelegatedWakePolicy::Silent,
                 other => {
                     return Err(McpToolError::invalid(format!(
-                        "Invalid wakePolicy `{other}`; expected `on_complete` or `silent`."
+                        "Invalid wakePolicy `{other}`; expected `on_complete`, `settled_only`, or `silent`."
                     )));
                 }
             },
@@ -959,6 +968,102 @@ impl OrchestratorMcpService {
             .unwrap_or(remote)
         };
         Ok(remote_delegation_json(&updated))
+    }
+
+    async fn task_wake_policy(&self, args: &Value) -> Result<Value, McpToolError> {
+        let task_id = DelegatedTaskId::new(required_str(args, &["taskId", "task_id"])?);
+        let raw_policy = required_str(args, &["wakePolicy", "wake_policy"])?;
+        let wake_policy = match raw_policy.trim().to_ascii_lowercase().as_str() {
+            "on_complete" | "oncomplete" | "always" => {
+                cgear_contracts::DelegatedWakePolicy::OnComplete
+            }
+            "settled_only" | "settledonly" => cgear_contracts::DelegatedWakePolicy::SettledOnly,
+            "silent" | "none" => cgear_contracts::DelegatedWakePolicy::Silent,
+            other => {
+                return Err(McpToolError::invalid(format!(
+                    "Invalid wakePolicy `{other}`; expected `on_complete`, `settled_only`, or `silent`."
+                )));
+            }
+        };
+        let task = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::not_found(format!("Delegated task {task_id} not found.")))?;
+        if task.parent_thread_id != self.scope.parent_thread_id {
+            return Err(McpToolError::forbidden(
+                "Delegated task belongs to a different parent thread.",
+            ));
+        }
+        let receipt = self
+            .orchestrator
+            .update_delegated_task_wake_policy(
+                task.parent_thread_id.clone(),
+                task_id.clone(),
+                wake_policy,
+            )
+            .await
+            .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;
+        if receipt.status == CommandReceiptStatus::Rejected {
+            return Err(McpToolError::new(
+                "orchestration_error",
+                receipt
+                    .error
+                    .unwrap_or_else(|| "wake policy update was rejected".to_owned()),
+            ));
+        }
+        let updated = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .unwrap_or(task);
+        task_json_with(
+            &updated,
+            json!({
+                "commandId": receipt.command_id,
+                "receiptStatus": receipt.status,
+            }),
+        )
+    }
+
+    async fn task_dispose(&self, args: &Value) -> Result<Value, McpToolError> {
+        let task_id = DelegatedTaskId::new(required_str(args, &["taskId", "task_id"])?);
+        let task = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::not_found(format!("Delegated task {task_id} not found.")))?;
+        if task.parent_thread_id != self.scope.parent_thread_id {
+            return Err(McpToolError::forbidden(
+                "Delegated task belongs to a different parent thread.",
+            ));
+        }
+        let receipt = self
+            .orchestrator
+            .dispose_delegated_task_notification(task.parent_thread_id.clone(), task_id.clone())
+            .await
+            .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;
+        if receipt.status == CommandReceiptStatus::Rejected {
+            return Err(McpToolError::new(
+                "orchestration_error",
+                receipt
+                    .error
+                    .unwrap_or_else(|| "notification dispose was rejected".to_owned()),
+            ));
+        }
+        let updated = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .unwrap_or(task);
+        task_json_with(
+            &updated,
+            json!({
+                "disposed": true,
+                "commandId": receipt.command_id,
+                "receiptStatus": receipt.status,
+            }),
+        )
     }
 
     async fn task_cancel(&self, args: &Value) -> Result<Value, McpToolError> {
@@ -2113,7 +2218,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "runtimeMode": { "type": "string", "enum": ["approval-required", "auto-accept-edits", "auto", "full-access"], "description": "Omit to inherit the parent run's runtimeMode. Narrower modes pause for human approval; only set when the user asks for a supervised child." },
                     "interactionMode": { "type": "string", "enum": ["default", "plan"] },
                     "isolation": { "type": "string", "enum": ["shared", "worktree"] },
-                    "wakePolicy": { "type": "string", "enum": ["on_complete", "silent"], "description": "Whether completing this task wakes the parent thread (default on_complete)." },
+                    "wakePolicy": { "type": "string", "enum": ["on_complete", "settled_only", "silent"], "description": "Whether completing this task wakes the parent thread (default on_complete)." },
                     "environmentId": { "type": "string", "description": "Optional linked peer environment id or link id for cross-machine delegation." },
                     "linkId": { "type": "string", "description": "Alias for environmentId." },
                     "projectId": { "type": "string", "description": "Optional target project id on the remote peer." }
@@ -2195,6 +2300,41 @@ pub fn all_tool_definitions() -> Vec<Value> {
             "annotations": {
                 "title": "Cancel delegated task",
                 "destructiveHint": true
+            }
+        }),
+        json!({
+            "name": "cgear_task_wake_policy",
+            "description": "Update the wake policy of an existing delegated task (`on_complete`, `settled_only`, or `silent`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "wakePolicy": { "type": "string", "enum": ["on_complete", "settled_only", "silent"] }
+                },
+                "required": ["taskId", "wakePolicy"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Update delegated task wake policy",
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "cgear_task_dispose",
+            "description": "Dispose a delegated task's completion notification and mark a result-available task as completed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" }
+                },
+                "required": ["taskId"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Dispose delegated task notification",
+                "destructiveHint": false,
+                "idempotentHint": true
             }
         }),
         json!({

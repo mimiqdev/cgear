@@ -6,63 +6,109 @@ use anyhow::Result;
 use async_trait::async_trait;
 use cgear_contracts::{
     Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CommandReceiptStatus, CreationSource,
-    DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState, EffectLane, IsoDateTime,
-    OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProviderAdapter, ProviderEvent,
-    ProviderInstanceDescriptor, ProviderInstanceId, ProviderInterruptTurnInput,
-    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
-    ProviderStartTurnInput, ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage,
-    RequestStatus, RunId, RunStatus, RuntimeMode, RuntimeRequest, SessionId, SystemNoteLevel,
-    ThreadGoalStatus, ThreadHandoffStatus, ThreadId, ThreadRelationship, ThreadStatus, TurnItem,
-    TurnItemId, WorkspaceBackend,
+    DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane,
+    IsoDateTime, ModelSelection, OrchestrationCommand, OrchestrationEvent, OutboxEffect,
+    ProviderAdapter, ProviderDriverKind, ProviderEvent, ProviderInstanceDescriptor,
+    ProviderInstanceId, ProviderInterruptTurnInput, ProviderOpenSessionInput, ProviderOptionValue,
+    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput, ProviderStatus,
+    ProviderSteerTurnInput, ProviderTurnMessage, RequestStatus, RunId, RunStatus, RuntimeMode,
+    RuntimeRequest, SessionId, SystemNoteLevel, ThreadGoalStatus, ThreadHandoffStatus, ThreadId,
+    ThreadRelationship, ThreadStatus, TurnItem, TurnItemId, WorkspaceBackend,
 };
 
-/// Explicit transition policy for deciding how a provider session should be updated
-/// before executing a turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Continuation identity used to verify whether two provider sessions can resume
+/// the same native conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderContinuationIdentity {
+    pub driver: ProviderDriverKind,
+    pub continuation_key: String,
+}
+
+impl ProviderContinuationIdentity {
+    pub fn new(driver: ProviderDriverKind, continuation_key: impl Into<String>) -> Self {
+        Self {
+            driver,
+            continuation_key: continuation_key.into(),
+        }
+    }
+}
+
+/// Returns `true` when two `ModelSelection` values match across `instance_id`, `model`,
+/// and exact option key/value pairs (order-insensitive).
+pub fn model_selections_equal(a: &ModelSelection, b: &ModelSelection) -> bool {
+    if a.instance_id != b.instance_id || a.model != b.model || a.options.len() != b.options.len() {
+        return false;
+    }
+    let mut a_opts: Vec<(&str, &ProviderOptionValue)> =
+        a.options.iter().map(|o| (o.id.as_str(), &o.value)).collect();
+    let mut b_opts: Vec<(&str, &ProviderOptionValue)> =
+        b.options.iter().map(|o| (o.id.as_str(), &o.value)).collect();
+    a_opts.sort_by_key(|(id, _)| *id);
+    b_opts.sort_by_key(|(id, _)| *id);
+    a_opts == b_opts
+}
+
+/// Explicit 5-way transition policy mirroring T3 Code's `ProviderSessionTransitionPolicy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderSessionTransition {
-    ReuseInPlace,
+    Reuse,
+    SwitchModelInSession,
     RestartAndResume,
-    HandoffFreshSession,
+    CreateWithHandoff,
+    Reject { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSessionTransitionState<'a> {
+    pub driver: ProviderDriverKind,
+    pub continuation_identity: ProviderContinuationIdentity,
+    pub model_selection: &'a ModelSelection,
+    pub runtime_mode: RuntimeMode,
+    pub cwd: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderSessionTransitionInput<'a> {
-    pub active_provider_instance_id: Option<&'a ProviderInstanceId>,
-    pub active_model: Option<&'a str>,
-    pub active_runtime_mode: Option<RuntimeMode>,
-    pub active_cwd: Option<&'a str>,
-    pub last_session_provider_instance_id: Option<&'a ProviderInstanceId>,
-    pub target_provider_instance_id: &'a ProviderInstanceId,
-    pub target_model: &'a str,
-    pub target_runtime_mode: RuntimeMode,
-    pub target_cwd: Option<&'a str>,
+    pub current: Option<ProviderSessionTransitionState<'a>>,
+    pub target: ProviderSessionTransitionState<'a>,
+    pub target_available: bool,
     pub supports_model_switch_in_session: bool,
 }
 
 pub fn decide_session_transition(
     input: &ProviderSessionTransitionInput<'_>,
 ) -> ProviderSessionTransition {
-    if let Some(last_prov) = input.last_session_provider_instance_id
-        && last_prov != input.target_provider_instance_id
-    {
-        return ProviderSessionTransition::HandoffFreshSession;
+    if !input.target_available {
+        return ProviderSessionTransition::Reject {
+            reason: "The target provider instance is unavailable.".to_owned(),
+        };
     }
-    let Some(active_prov) = input.active_provider_instance_id else {
-        return ProviderSessionTransition::RestartAndResume;
+    let Some(current) = input.current.as_ref() else {
+        return ProviderSessionTransition::CreateWithHandoff;
     };
-    if active_prov != input.target_provider_instance_id {
-        return ProviderSessionTransition::HandoffFreshSession;
+    let target = &input.target;
+    let continuation_compatible =
+        current.continuation_identity == target.continuation_identity
+            && current.driver == target.driver;
+    if !continuation_compatible {
+        return ProviderSessionTransition::CreateWithHandoff;
     }
-    let runtime_changed = input.active_runtime_mode != Some(input.target_runtime_mode);
-    let cwd_changed = input.active_cwd != input.target_cwd;
-    if runtime_changed || cwd_changed {
+
+    let instance_changed = current.model_selection.instance_id != target.model_selection.instance_id;
+    let runtime_mode_changed = current.runtime_mode != target.runtime_mode;
+    let cwd_changed = current.cwd != target.cwd;
+    let selection_changed = !model_selections_equal(current.model_selection, target.model_selection);
+    if instance_changed || runtime_mode_changed || cwd_changed {
         return ProviderSessionTransition::RestartAndResume;
     }
-    let model_changed = input.active_model.is_some_and(|m| m != input.target_model);
-    if model_changed && !input.supports_model_switch_in_session {
-        return ProviderSessionTransition::RestartAndResume;
+    if selection_changed {
+        return if input.supports_model_switch_in_session {
+            ProviderSessionTransition::SwitchModelInSession
+        } else {
+            ProviderSessionTransition::RestartAndResume
+        };
     }
-    ProviderSessionTransition::ReuseInPlace
+    ProviderSessionTransition::Reuse
 }
 use rusqlite::params;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -382,8 +428,9 @@ async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanc
 
 struct ActiveSession {
     session_id: SessionId,
+    driver: ProviderDriverKind,
     provider_instance_id: ProviderInstanceId,
-    model: String,
+    model_selection: ModelSelection,
     runtime_mode: RuntimeMode,
     cwd: Option<String>,
     adapter: Arc<dyn ProviderAdapter>,
@@ -426,18 +473,36 @@ impl ProviderSessionManager {
         let mut map = self.sessions.lock().await;
         let requested_runtime_mode = input.runtime_policy.runtime_mode;
         let requested_cwd = input.runtime_policy.cwd.clone();
-        let requested_model = input.model_selection.model.clone();
+        let requested_model_selection = input.model_selection.clone();
+        let target_registered = self.registry.get(provider_instance_id);
+        let target_available = target_registered.as_ref().is_some_and(|r| r.enabled);
+        let target_driver = target_registered
+            .as_ref()
+            .map(|r| r.adapter.driver());
         if let Some(existing) = map.get(thread_id) {
+            let driver_for_target = target_driver.unwrap_or(existing.driver);
             let transition = decide_session_transition(&ProviderSessionTransitionInput {
-                active_provider_instance_id: Some(&existing.provider_instance_id),
-                active_model: Some(&existing.model),
-                active_runtime_mode: Some(existing.runtime_mode),
-                active_cwd: existing.cwd.as_deref(),
-                last_session_provider_instance_id: Some(&existing.provider_instance_id),
-                target_provider_instance_id: provider_instance_id,
-                target_model: &requested_model,
-                target_runtime_mode: requested_runtime_mode,
-                target_cwd: requested_cwd.as_deref(),
+                current: Some(ProviderSessionTransitionState {
+                    driver: existing.driver,
+                    continuation_identity: ProviderContinuationIdentity::new(
+                        existing.driver,
+                        existing.provider_instance_id.as_str(),
+                    ),
+                    model_selection: &existing.model_selection,
+                    runtime_mode: existing.runtime_mode,
+                    cwd: existing.cwd.as_deref(),
+                }),
+                target: ProviderSessionTransitionState {
+                    driver: driver_for_target,
+                    continuation_identity: ProviderContinuationIdentity::new(
+                        driver_for_target,
+                        provider_instance_id.as_str(),
+                    ),
+                    model_selection: &requested_model_selection,
+                    runtime_mode: requested_runtime_mode,
+                    cwd: requested_cwd.as_deref(),
+                },
+                target_available,
                 supports_model_switch_in_session: existing
                     .adapter
                     .capabilities()
@@ -445,14 +510,25 @@ impl ProviderSessionManager {
                     .supports_model_switch_in_session,
             });
             match transition {
-                ProviderSessionTransition::ReuseInPlace => {
+                ProviderSessionTransition::Reuse => {
                     return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
+                }
+                ProviderSessionTransition::SwitchModelInSession => {
+                    let session_id = existing.session_id.clone();
+                    let adapter = Arc::clone(&existing.adapter);
+                    if let Some(existing_mut) = map.get_mut(thread_id) {
+                        existing_mut.model_selection = requested_model_selection;
+                    }
+                    return Ok((session_id, adapter));
                 }
                 ProviderSessionTransition::RestartAndResume => {
                     // Close live process and resume native_thread_id.
                 }
-                ProviderSessionTransition::HandoffFreshSession => {
+                ProviderSessionTransition::CreateWithHandoff => {
                     input.native_thread_id = None;
+                }
+                ProviderSessionTransition::Reject { reason } => {
+                    anyhow::bail!("{reason}");
                 }
             }
         }
@@ -463,9 +539,7 @@ impl ProviderSessionManager {
             mark_session_stopped(&self.orchestrator, &stale.session_id);
         }
 
-        let registered = self
-            .registry
-            .get(provider_instance_id)
+        let registered = target_registered
             .ok_or_else(|| anyhow::anyhow!("provider instance {provider_instance_id} not registered"))?;
         if !registered.enabled {
             anyhow::bail!("provider instance {provider_instance_id} is disabled");
@@ -519,8 +593,9 @@ impl ProviderSessionManager {
             thread_id.clone(),
             ActiveSession {
                 session_id: session_id.clone(),
+                driver: adapter.driver(),
                 provider_instance_id: provider_instance_id.clone(),
-                model: requested_model,
+                model_selection: requested_model_selection,
                 runtime_mode,
                 cwd: requested_cwd,
                 adapter: Arc::clone(&adapter),
@@ -1216,28 +1291,53 @@ async fn execute_effect(
                 env,
             };
 
-            let supports_model_switch = registry
-                .get(&run.provider_instance_id)
-                .is_some_and(|reg| reg.adapter.capabilities().sessions.supports_model_switch_in_session);
+            let target_reg = registry.get(&run.provider_instance_id);
+            let target_available = target_reg.as_ref().is_some_and(|reg| reg.enabled);
+            let supports_model_switch = target_reg.as_ref().is_some_and(|reg| {
+                reg.adapter
+                    .capabilities()
+                    .sessions
+                    .supports_model_switch_in_session
+            });
+            let target_driver = target_reg
+                .as_ref()
+                .map(|reg| reg.adapter.driver())
+                .or_else(|| latest_session.as_ref().map(|s| s.driver))
+                .unwrap_or(ProviderDriverKind::Pi);
+            let current_state = latest_session.as_ref().map(|session| {
+                ProviderSessionTransitionState {
+                    driver: session.driver,
+                    continuation_identity: ProviderContinuationIdentity::new(
+                        session.driver,
+                        session.provider_instance_id.as_str(),
+                    ),
+                    model_selection: &run.model_selection,
+                    runtime_mode: session.runtime_mode,
+                    cwd: policy.cwd.as_deref(),
+                }
+            });
             let transition = decide_session_transition(&ProviderSessionTransitionInput {
-                active_provider_instance_id: None,
-                active_model: None,
-                active_runtime_mode: None,
-                active_cwd: None,
-                last_session_provider_instance_id: latest_session
-                    .as_ref()
-                    .map(|session| &session.provider_instance_id),
-                target_provider_instance_id: &run.provider_instance_id,
-                target_model: &run.model_selection.model,
-                target_runtime_mode: run.runtime_mode,
-                target_cwd: policy.cwd.as_deref(),
+                current: current_state,
+                target: ProviderSessionTransitionState {
+                    driver: target_driver,
+                    continuation_identity: ProviderContinuationIdentity::new(
+                        target_driver,
+                        run.provider_instance_id.as_str(),
+                    ),
+                    model_selection: &run.model_selection,
+                    runtime_mode: run.runtime_mode,
+                    cwd: policy.cwd.as_deref(),
+                },
+                target_available,
                 supports_model_switch_in_session: supports_model_switch,
             });
-            let is_provider_switch =
-                transition == ProviderSessionTransition::HandoffFreshSession;
+            let is_provider_switch = latest_session.is_some()
+                && transition == ProviderSessionTransition::CreateWithHandoff;
             let resume_native_thread_id = match transition {
-                ProviderSessionTransition::HandoffFreshSession => None,
-                ProviderSessionTransition::ReuseInPlace
+                ProviderSessionTransition::CreateWithHandoff
+                | ProviderSessionTransition::Reject { .. } => None,
+                ProviderSessionTransition::Reuse
+                | ProviderSessionTransition::SwitchModelInSession
                 | ProviderSessionTransition::RestartAndResume => {
                     if latest_session.is_none()
                         && thread.provider_instance_id != run.provider_instance_id
@@ -1528,11 +1628,17 @@ async fn execute_effect(
                 // Never skip `Failed`: `TurnFailed` sets `work_state = Failed` immediately
                 // before the parent has been woken to handle the failure!
                 let delivered = task.as_ref().is_some_and(|t| {
-                    matches!(
-                        t.work_state,
-                        cgear_contracts::DelegatedTaskWorkState::Completed
-                            | cgear_contracts::DelegatedTaskWorkState::Cancelled
-                    )
+                    t.notification_disposed_at.is_some()
+                        || t.wake_policy == DelegatedWakePolicy::Silent
+                        || matches!(
+                            t.work_state,
+                            cgear_contracts::DelegatedTaskWorkState::Completed
+                                | cgear_contracts::DelegatedTaskWorkState::Cancelled
+                        )
+                        || (t.wake_policy == DelegatedWakePolicy::SettledOnly
+                            && parent
+                                .as_ref()
+                                .is_some_and(|p| p.active_run_id.is_some()))
                 });
                 (parent, task, delivered)
             };

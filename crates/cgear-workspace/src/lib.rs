@@ -30,7 +30,8 @@ pub use checkpoint::{
 };
 pub use filesystem::{
     browse_directory, discover_project_scripts, list_entries, read_file, resolve_safe_path,
-    search_file_entries, search_files, search_files_with_options, write_file,
+    search_file_entries, search_files, search_files_advanced, search_files_with_options,
+    write_file,
 };
 pub use forge::{
     DEFAULT_MAX_CI_LOG_BYTES, ForgeRemote, create_pull_request, current_branch,

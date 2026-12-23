@@ -805,6 +805,8 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         vec![
             "cgear_pending_request_list",
             "cgear_pending_request_respond",
+            "cgear_task_dispose",
+            "cgear_task_wake_policy",
             "cgear_thread_interrupt",
             "cgear_thread_list",
             "cgear_thread_read",

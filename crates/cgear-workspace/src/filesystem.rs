@@ -306,6 +306,18 @@ pub fn search_files_with_options(
     case_sensitive: bool,
     whole_word: bool,
 ) -> Result<Vec<FileSearchMatch>> {
+    search_files_advanced(root_path, query, max_results, case_sensitive, whole_word, false)
+}
+
+/// Bounded text search across workspace files with optional case-sensitive, whole-word, and regex matching.
+pub fn search_files_advanced(
+    root_path: impl AsRef<Path>,
+    query: &str,
+    max_results: usize,
+    case_sensitive: bool,
+    whole_word: bool,
+    use_regex: bool,
+) -> Result<Vec<FileSearchMatch>> {
     if query.is_empty() || max_results == 0 {
         return Ok(Vec::new());
     }
@@ -314,17 +326,21 @@ pub fn search_files_with_options(
     if !root.is_dir() {
         bail!("workspace root is not a directory: {}", root.display());
     }
-    let needle = if case_sensitive {
-        query.to_owned()
+    let matcher = if use_regex {
+        SearchMatcher::Regex(Regex::compile(query, case_sensitive)?)
     } else {
-        query.to_lowercase()
+        SearchMatcher::Literal(if case_sensitive {
+            query.to_owned()
+        } else {
+            query.to_lowercase()
+        })
     };
     let mut matches = Vec::new();
     let mut rel_prefix = PathBuf::new();
     walk_search(
         &root,
         &mut rel_prefix,
-        &needle,
+        &matcher,
         case_sensitive,
         whole_word,
         max_results,
@@ -337,7 +353,21 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn line_matches(line: &str, needle: &str, case_sensitive: bool, whole_word: bool) -> bool {
+enum SearchMatcher {
+    Literal(String),
+    Regex(Regex),
+}
+
+impl SearchMatcher {
+    fn matches(&self, line: &str, case_sensitive: bool, whole_word: bool) -> bool {
+        match self {
+            Self::Literal(needle) => literal_line_matches(line, needle, case_sensitive, whole_word),
+            Self::Regex(regex) => regex.is_match(line, whole_word),
+        }
+    }
+}
+
+fn literal_line_matches(line: &str, needle: &str, case_sensitive: bool, whole_word: bool) -> bool {
     let owned_lower;
     let haystack = if case_sensitive {
         line
@@ -364,10 +394,516 @@ fn line_matches(line: &str, needle: &str, case_sensitive: bool, whole_word: bool
     false
 }
 
+#[derive(Debug, Clone)]
+enum CharAtom {
+    Literal(char),
+    Digit,
+    Word,
+    Space,
+    NotDigit,
+    NotWord,
+    NotSpace,
+    Range(char, char),
+}
+
+impl CharAtom {
+    fn matches(&self, ch: char, case_sensitive: bool) -> bool {
+        match *self {
+            Self::Literal(expected) => char_eq(ch, expected, case_sensitive),
+            Self::Digit => ch.is_ascii_digit(),
+            Self::Word => is_word_char(ch),
+            Self::Space => ch.is_whitespace(),
+            Self::NotDigit => !ch.is_ascii_digit(),
+            Self::NotWord => !is_word_char(ch),
+            Self::NotSpace => !ch.is_whitespace(),
+            Self::Range(start, end) => {
+                if case_sensitive {
+                    ch >= start && ch <= end
+                } else {
+                    (ch >= start && ch <= end)
+                        || ch.to_lowercase().any(|c| c >= start && c <= end)
+                        || ch.to_uppercase().any(|c| c >= start && c <= end)
+                }
+            }
+        }
+    }
+}
+
+fn char_eq(a: char, b: char, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        a == b || a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CharMatcher {
+    Any,
+    Atom(CharAtom),
+    Class { negated: bool, atoms: Vec<CharAtom> },
+}
+
+impl CharMatcher {
+    fn matches(&self, ch: char, case_sensitive: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Atom(atom) => atom.matches(ch, case_sensitive),
+            Self::Class { negated, atoms } => {
+                let hit = atoms.iter().any(|atom| atom.matches(ch, case_sensitive));
+                if *negated { !hit } else { hit }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Assertion {
+    StartOfLine,
+    EndOfLine,
+    WordBoundary,
+    NonWordBoundary,
+}
+
+impl Assertion {
+    fn holds(self, chars: &[char], pos: usize) -> bool {
+        match self {
+            Self::StartOfLine => pos == 0,
+            Self::EndOfLine => pos == chars.len(),
+            Self::WordBoundary => is_word_boundary(chars, pos),
+            Self::NonWordBoundary => !is_word_boundary(chars, pos),
+        }
+    }
+}
+
+fn is_word_boundary(chars: &[char], pos: usize) -> bool {
+    let before = pos > 0 && is_word_char(chars[pos - 1]);
+    let after = pos < chars.len() && is_word_char(chars[pos]);
+    before != after
+}
+
+#[derive(Debug, Clone)]
+enum NfaState {
+    Match,
+    Split(usize, usize),
+    Char(CharMatcher, usize),
+    Assert(Assertion, usize),
+}
+
+#[derive(Debug, Clone)]
+enum RegexNode {
+    Empty,
+    Char(CharMatcher),
+    Assert(Assertion),
+    Seq(Vec<RegexNode>),
+    Alt(Vec<RegexNode>),
+    Repeat {
+        node: Box<RegexNode>,
+        min: usize,
+        max_unbounded: bool,
+    },
+}
+
+struct RegexParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    raw: &'a str,
+}
+
+impl<'a> RegexParser<'a> {
+    fn new(pattern: &'a str) -> Self {
+        Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            raw: pattern,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn err(&self, reason: &str) -> anyhow::Error {
+        anyhow::anyhow!("invalid regex `{}`: {reason}", self.raw)
+    }
+
+    fn parse(&mut self) -> Result<RegexNode> {
+        let node = self.parse_alt()?;
+        if self.peek().is_some() {
+            return Err(self.err("unmatched ')'"));
+        }
+        Ok(node)
+    }
+
+    fn parse_alt(&mut self) -> Result<RegexNode> {
+        let mut branches = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RegexNode::Alt(branches))
+        }
+    }
+
+    fn parse_seq(&mut self) -> Result<RegexNode> {
+        let mut items = Vec::new();
+        while let Some(ch) = self.peek() {
+            if ch == ')' || ch == '|' {
+                break;
+            }
+            let atom = self.parse_atom()?;
+            let node = self.parse_quantifier(atom)?;
+            items.push(node);
+        }
+        match items.len() {
+            0 => Ok(RegexNode::Empty),
+            1 => Ok(items.pop().unwrap()),
+            _ => Ok(RegexNode::Seq(items)),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<RegexNode> {
+        let ch = self
+            .next_char()
+            .ok_or_else(|| self.err("unexpected end of pattern"))?;
+        match ch {
+            '.' => Ok(RegexNode::Char(CharMatcher::Any)),
+            '^' => Ok(RegexNode::Assert(Assertion::StartOfLine)),
+            '$' => Ok(RegexNode::Assert(Assertion::EndOfLine)),
+            '*' | '+' | '?' => Err(self.err("nothing to repeat")),
+            '(' => {
+                if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
+                    self.pos += 2;
+                }
+                let inner = self.parse_alt()?;
+                if self.next_char() != Some(')') {
+                    return Err(self.err("unclosed '('"));
+                }
+                Ok(inner)
+            }
+            '[' => self.parse_char_class(),
+            '\\' => self.parse_escape(),
+            other => Ok(RegexNode::Char(CharMatcher::Atom(CharAtom::Literal(other)))),
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<RegexNode> {
+        let esc = self
+            .next_char()
+            .ok_or_else(|| self.err("trailing backslash"))?;
+        let node = match esc {
+            'd' => RegexNode::Char(CharMatcher::Atom(CharAtom::Digit)),
+            'D' => RegexNode::Char(CharMatcher::Atom(CharAtom::NotDigit)),
+            'w' => RegexNode::Char(CharMatcher::Atom(CharAtom::Word)),
+            'W' => RegexNode::Char(CharMatcher::Atom(CharAtom::NotWord)),
+            's' => RegexNode::Char(CharMatcher::Atom(CharAtom::Space)),
+            'S' => RegexNode::Char(CharMatcher::Atom(CharAtom::NotSpace)),
+            'b' => RegexNode::Assert(Assertion::WordBoundary),
+            'B' => RegexNode::Assert(Assertion::NonWordBoundary),
+            't' => RegexNode::Char(CharMatcher::Atom(CharAtom::Literal('\t'))),
+            'r' => RegexNode::Char(CharMatcher::Atom(CharAtom::Literal('\r'))),
+            'n' => RegexNode::Char(CharMatcher::Atom(CharAtom::Literal('\n'))),
+            '0' => RegexNode::Char(CharMatcher::Atom(CharAtom::Literal('\0'))),
+            other => RegexNode::Char(CharMatcher::Atom(CharAtom::Literal(other))),
+        };
+        Ok(node)
+    }
+
+    fn parse_class_escape(&mut self) -> Result<CharAtom> {
+        let esc = self
+            .next_char()
+            .ok_or_else(|| self.err("trailing backslash in character class"))?;
+        Ok(match esc {
+            'd' => CharAtom::Digit,
+            'D' => CharAtom::NotDigit,
+            'w' => CharAtom::Word,
+            'W' => CharAtom::NotWord,
+            's' => CharAtom::Space,
+            'S' => CharAtom::NotSpace,
+            't' => CharAtom::Literal('\t'),
+            'r' => CharAtom::Literal('\r'),
+            'n' => CharAtom::Literal('\n'),
+            '0' => CharAtom::Literal('\0'),
+            other => CharAtom::Literal(other),
+        })
+    }
+
+    fn parse_char_class(&mut self) -> Result<RegexNode> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut atoms = Vec::new();
+        let mut first = true;
+        loop {
+            let Some(ch) = self.next_char() else {
+                return Err(self.err("unclosed '['"));
+            };
+            if ch == ']' && !first {
+                break;
+            }
+            first = false;
+            let start_atom = if ch == '\\' {
+                self.parse_class_escape()?
+            } else {
+                CharAtom::Literal(ch)
+            };
+            if let CharAtom::Literal(start_ch) = start_atom
+                && self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']')
+            {
+                self.pos += 1; // consume '-'
+                let end_raw = self
+                    .next_char()
+                    .ok_or_else(|| self.err("unclosed '['"))?;
+                let end_atom = if end_raw == '\\' {
+                    self.parse_class_escape()?
+                } else {
+                    CharAtom::Literal(end_raw)
+                };
+                if let CharAtom::Literal(end_ch) = end_atom {
+                    if start_ch > end_ch {
+                        return Err(self.err("character range out of order"));
+                    }
+                    atoms.push(CharAtom::Range(start_ch, end_ch));
+                } else {
+                    atoms.push(CharAtom::Literal(start_ch));
+                    atoms.push(CharAtom::Literal('-'));
+                    atoms.push(end_atom);
+                }
+            } else {
+                atoms.push(start_atom);
+            }
+        }
+        Ok(RegexNode::Char(CharMatcher::Class { negated, atoms }))
+    }
+
+    fn parse_quantifier(&mut self, atom: RegexNode) -> Result<RegexNode> {
+        let Some(q) = self.peek() else {
+            return Ok(atom);
+        };
+        let (min, max_unbounded) = match q {
+            '*' => (0, true),
+            '+' => (1, true),
+            '?' => (0, false),
+            _ => return Ok(atom),
+        };
+        if matches!(atom, RegexNode::Assert(_) | RegexNode::Empty) {
+            return Err(self.err("nothing to repeat"));
+        }
+        self.pos += 1;
+        // Consume optional lazy modifier (`*?`, `+?`, `??`); NFA reachability is equivalent for boolean match.
+        if self.peek() == Some('?') {
+            self.pos += 1;
+        }
+        Ok(RegexNode::Repeat {
+            node: Box::new(atom),
+            min,
+            max_unbounded,
+        })
+    }
+}
+
+/// Zero-dependency Thompson NFA regex matcher (linear time per starting position, no backtracking).
+struct Regex {
+    states: Vec<NfaState>,
+    start: usize,
+    case_sensitive: bool,
+}
+
+impl Regex {
+    fn compile(pattern: &str, case_sensitive: bool) -> Result<Self> {
+        let ast = RegexParser::new(pattern).parse()?;
+        let mut states = Vec::new();
+        let match_state = states.len();
+        states.push(NfaState::Match);
+        let start = compile_node(&mut states, &ast, match_state);
+        Ok(Self {
+            states,
+            start,
+            case_sensitive,
+        })
+    }
+
+    fn epsilon_closure(
+        &self,
+        initial: &[usize],
+        chars: &[char],
+        pos: usize,
+        out: &mut Vec<usize>,
+        visited: &mut [u32],
+        stamp: u32,
+        stack: &mut Vec<usize>,
+    ) {
+        out.clear();
+        stack.clear();
+        for &state in initial {
+            stack.push(state);
+        }
+        while let Some(state_id) = stack.pop() {
+            if visited[state_id] == stamp {
+                continue;
+            }
+            visited[state_id] = stamp;
+            match self.states[state_id] {
+                NfaState::Split(a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                NfaState::Assert(assertion, next) => {
+                    if assertion.holds(chars, pos) {
+                        stack.push(next);
+                    }
+                }
+                NfaState::Match | NfaState::Char(_, _) => {
+                    out.push(state_id);
+                }
+            }
+        }
+    }
+
+    fn is_match(&self, line: &str, whole_word: bool) -> bool {
+        let chars: Vec<char> = line.chars().collect();
+        let mut visited = vec![0u32; self.states.len()];
+        let mut stamp = 0u32;
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+        let mut seeds = Vec::new();
+        let mut stack = Vec::new();
+
+        for start_pos in 0..=chars.len() {
+            if whole_word && start_pos > 0 && is_word_char(chars[start_pos - 1]) {
+                continue;
+            }
+            seeds.clear();
+            seeds.push(self.start);
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                visited.fill(0);
+                stamp = 1;
+            }
+            self.epsilon_closure(
+                &seeds,
+                &chars,
+                start_pos,
+                &mut current,
+                &mut visited,
+                stamp,
+                &mut stack,
+            );
+
+            for pos in start_pos..=chars.len() {
+                let end_word_ok = !whole_word || pos == chars.len() || !is_word_char(chars[pos]);
+                if end_word_ok && current.iter().any(|&s| matches!(self.states[s], NfaState::Match))
+                {
+                    return true;
+                }
+                if pos == chars.len() {
+                    break;
+                }
+                let ch = chars[pos];
+                seeds.clear();
+                for &state_id in &current {
+                    if let NfaState::Char(ref matcher, next_state) = self.states[state_id]
+                        && matcher.matches(ch, self.case_sensitive)
+                    {
+                        seeds.push(next_state);
+                    }
+                }
+                if seeds.is_empty() {
+                    break;
+                }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    visited.fill(0);
+                    stamp = 1;
+                }
+                self.epsilon_closure(
+                    &seeds,
+                    &chars,
+                    pos + 1,
+                    &mut next,
+                    &mut visited,
+                    stamp,
+                    &mut stack,
+                );
+                std::mem::swap(&mut current, &mut next);
+            }
+        }
+        false
+    }
+}
+
+fn compile_node(states: &mut Vec<NfaState>, node: &RegexNode, next: usize) -> usize {
+    match node {
+        RegexNode::Empty => next,
+        RegexNode::Char(matcher) => {
+            let id = states.len();
+            states.push(NfaState::Char(matcher.clone(), next));
+            id
+        }
+        RegexNode::Assert(assertion) => {
+            let id = states.len();
+            states.push(NfaState::Assert(*assertion, next));
+            id
+        }
+        RegexNode::Seq(items) => {
+            let mut cursor = next;
+            for item in items.iter().rev() {
+                cursor = compile_node(states, item, cursor);
+            }
+            cursor
+        }
+        RegexNode::Alt(branches) => {
+            let mut cursor = compile_node(states, &branches[branches.len() - 1], next);
+            for branch in branches[..branches.len() - 1].iter().rev() {
+                let branch_start = compile_node(states, branch, next);
+                let split_id = states.len();
+                states.push(NfaState::Split(branch_start, cursor));
+                cursor = split_id;
+            }
+            cursor
+        }
+        RegexNode::Repeat {
+            node: inner,
+            min,
+            max_unbounded,
+        } => {
+            if *max_unbounded {
+                let split_id = states.len();
+                states.push(NfaState::Split(0, next));
+                let inner_start = compile_node(states, inner, split_id);
+                states[split_id] = NfaState::Split(inner_start, next);
+                if *min == 0 {
+                    split_id
+                } else {
+                    compile_node(states, inner, split_id)
+                }
+            } else {
+                let inner_start = compile_node(states, inner, next);
+                let split_id = states.len();
+                states.push(NfaState::Split(inner_start, next));
+                split_id
+            }
+        }
+    }
+}
+
 fn walk_search(
     dir: &Path,
     rel_prefix: &mut PathBuf,
-    needle: &str,
+    matcher: &SearchMatcher,
     case_sensitive: bool,
     whole_word: bool,
     max_results: usize,
@@ -402,7 +938,7 @@ fn walk_search(
             walk_search(
                 &path,
                 rel_prefix,
-                needle,
+                matcher,
                 case_sensitive,
                 whole_word,
                 max_results,
@@ -433,7 +969,7 @@ fn walk_search(
                 break;
             }
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if line_matches(line, needle, case_sensitive, whole_word) {
+            if matcher.matches(line, case_sensitive, whole_word) {
                 let preview: String = line.trim().chars().take(MAX_SEARCH_PREVIEW_CHARS).collect();
                 matches.push(FileSearchMatch {
                     path: rel.clone(),

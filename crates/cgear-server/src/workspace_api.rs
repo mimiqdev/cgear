@@ -11,15 +11,16 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiLogsResponse,
-    CiRerunResponse, CommandId, CommandReceiptStatus, EnsureScratchProjectRequest,
-    EnsureScratchProjectResponse, FileContent, FileEntry, FileEntrySearchResult, FileSearchMatch,
-    FileWriteRequest, FileWriteResult, FsBrowseResult, GitActionErrorKind, GitBranchesSnapshot,
-    GitCommitRequest, GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult,
-    GitRefKind, GitStackedAction, GitStackedActionRequest, GitStackedActionResult,
-    GitStackedStepResult, GitStatusSnapshot, OrchestrationCommand, ProjectId,
-    ProjectScriptsSnapshot, PullRequestCreateRequest, PullRequestInfo, RunId,
-    TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot,
-    ThreadSearchResult, ThreadTurnDiff, ThreadTurnRepositoryDiff, VcsDiffSnapshot,
+    CiRerunResponse, CommandId, CommandReceiptStatus, CreateProjectFromThreadRequest,
+    CreateProjectFromThreadResponse, EnsureScratchProjectRequest, EnsureScratchProjectResponse,
+    FileContent, FileEntry, FileEntrySearchResult, FileSearchMatch, FileWriteRequest,
+    FileWriteResult, FsBrowseResult, GitActionErrorKind, GitBranchesSnapshot, GitCommitRequest,
+    GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitRefKind,
+    GitStackedAction, GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult,
+    GitStatusSnapshot, OrchestrationCommand, ProjectId, ProjectScriptsSnapshot,
+    PullRequestCreateRequest, PullRequestInfo, RunId, TerminalCreateRequest, TerminalId,
+    TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot, ThreadSearchResult, ThreadTurnDiff,
+    ThreadTurnRepositoryDiff, VcsDiffSnapshot,
 };
 use cgear_core::{CheckpointEngine, ProjectionStore};
 use cgear_workspace::{checkpoint, filesystem, forge, vcs};
@@ -140,6 +141,7 @@ fn map_workspace_err(code: &'static str, err: anyhow::Error) -> ApiError {
         || lower.contains("invalid branch")
         || lower.contains("nested .git")
         || lower.contains("refusing to discard")
+        || lower.contains("invalid regex")
     {
         StatusCode::BAD_REQUEST
     } else if lower.contains("no such file") || lower.contains("not found") {
@@ -284,6 +286,8 @@ pub struct FileSearchQuery {
     pub case_sensitive: bool,
     #[serde(default)]
     pub whole_word: bool,
+    #[serde(default)]
+    pub regex: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1029,8 +1033,9 @@ pub(crate) async fn get_file_search(
     let q = query.q;
     let case_sensitive = query.case_sensitive;
     let whole_word = query.whole_word;
+    let use_regex = query.regex;
     let matches = tokio::task::spawn_blocking(move || {
-        filesystem::search_files_with_options(root, &q, 100, case_sensitive, whole_word)
+        filesystem::search_files_advanced(root, &q, 100, case_sensitive, whole_word, use_regex)
     })
     .await
     .map_err(|err| ApiError::internal(err.to_string()))?
@@ -1150,6 +1155,84 @@ pub(crate) async fn post_scratch_project(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::internal("Created scratch project not found.".to_owned()))?;
     Ok(Json(EnsureScratchProjectResponse { project }))
+}
+
+pub(crate) async fn post_create_project_from_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<CreateProjectFromThreadResponse> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let parsed: CreateProjectFromThreadRequest = parse_optional_json(&body)?;
+    let tid = ThreadId::new(thread_id);
+    let raw_root = resolve_thread_workspace_root(&state, &tid)?;
+    let canonical_dir = std::fs::canonicalize(&raw_root).unwrap_or_else(|_| PathBuf::from(&raw_root));
+    let workspace_root = canonical_dir.to_string_lossy().into_owned();
+
+    let existing = {
+        let db = state.db();
+        ProjectionStore::list_projects(db.connection(), false)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .into_iter()
+            .find(|proj| {
+                if proj.workspace_root == workspace_root {
+                    return true;
+                }
+                std::fs::canonicalize(&proj.workspace_root)
+                    .map(|p| p == canonical_dir)
+                    .unwrap_or(false)
+            })
+    };
+    if let Some(project) = existing {
+        return Ok(Json(CreateProjectFromThreadResponse { project }));
+    }
+
+    let title = parsed
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            canonical_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Project".to_owned());
+
+    let project_id = ProjectId::generate();
+    let receipt = state
+        .orchestrator
+        .dispatch_with_ceiling(
+            OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: project_id.clone(),
+                title,
+                workspace_root,
+                default_model_selection: None,
+            },
+            session.max_runtime_mode,
+        )
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    if receipt.status != CommandReceiptStatus::Accepted {
+        return Err(ApiError::bad_request(
+            receipt
+                .error
+                .unwrap_or_else(|| "Failed to create project from thread.".to_owned()),
+        ));
+    }
+
+    let project = state
+        .orchestrator
+        .get_project_shell(&project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::internal("Created project not found.".to_owned()))?;
+    Ok(Json(CreateProjectFromThreadResponse { project }))
 }
 
 pub(crate) async fn get_thread_search(

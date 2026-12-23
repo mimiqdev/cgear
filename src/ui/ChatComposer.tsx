@@ -1,5 +1,5 @@
 import type { InputRef } from "nsh";
-import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
 import type {
@@ -455,6 +455,17 @@ export function ChatComposer(props: ChatComposerProps) {
       return;
     }
     draft.set(props.registry.getDraft(environmentId, threadId));
+  });
+
+  effect(() => {
+    props.registry.draftRevision();
+    const environmentId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    if (environmentId === null || threadId === null) return;
+    const stored = props.registry.getDraft(environmentId, threadId);
+    if (stored !== untracked(() => draft())) {
+      draft.set(stored);
+    }
   });
 
   const activeMention = computed(() => {

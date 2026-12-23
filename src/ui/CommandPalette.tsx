@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Dialog, Input } from "nsh/base";
 
-import type { EnvironmentId, ProjectId, ThreadId, ThreadSearchHit } from "../contracts";
+import type { EnvironmentId, ProjectId, ThreadId, ThreadSearchHit, TurnItemId } from "../contracts";
 import type { ClientRegistry, ThemePreference } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -23,6 +23,12 @@ export interface CommandPaletteProps {
   onOpenSettings?: () => void;
   onOpenAddProject?: () => void;
   onCreateScratchProject?: () => void;
+  onSelectSearchHit?: (
+    envId: EnvironmentId,
+    projectId: ProjectId,
+    threadId: ThreadId,
+    itemId: TurnItemId | null,
+  ) => void;
 }
 
 interface PaletteThreadItem {
@@ -44,6 +50,7 @@ interface PaletteMessageItem {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly threadId: ThreadId;
+  readonly itemId: TurnItemId | null;
   readonly threadTitle: string;
   readonly snippet: string;
   readonly environmentName: string;
@@ -159,6 +166,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       environmentId: envId,
       projectId: hit.projectId,
       threadId: hit.threadId,
+      itemId: hit.itemId ?? null,
       threadTitle: hit.threadTitle,
       snippet: hit.snippet,
       environmentName,
@@ -211,11 +219,20 @@ export function CommandPalette(props: CommandPaletteProps) {
   };
 
   const selectMessage = (item: PaletteMessageItem) => {
-    props.registry.selectEnvironmentProjectThread(
-      item.environmentId,
-      item.projectId,
-      item.threadId,
-    );
+    if (props.onSelectSearchHit !== undefined) {
+      props.onSelectSearchHit(
+        item.environmentId,
+        item.projectId,
+        item.threadId,
+        item.itemId,
+      );
+    } else {
+      props.registry.selectEnvironmentProjectThread(
+        item.environmentId,
+        item.projectId,
+        item.threadId,
+      );
+    }
     close();
   };
 

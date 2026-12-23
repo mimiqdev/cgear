@@ -32,6 +32,7 @@ import {
   checkoutVcsBranch,
   createMcpServer,
   createPairingInvite,
+  createProjectFromThread,
   createScheduledTask,
   deleteMcpServer,
   deleteScheduledTask,
@@ -2706,6 +2707,209 @@ test("A62 & A64: fetchVcsBranches refKind/cursor/refresh and fetchCheckpointTurn
     expect(requests[2]?.url).toBe(
       "http://127.0.0.1:8080/api/threads/t1/checkpoints/diff?fromTurnCount=1&toTurnCount=2",
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("A23 & A24: mergeForkThread sourcePoint, updateDelegatedTaskWakePolicy, and disposeDelegatedTaskNotification", async () => {
+  await Storage.clear();
+  const dispatched: Array<Record<string, unknown>> = [];
+  const envDescriptor: EnvironmentDescriptor = {
+    environmentId: "env-1",
+    name: "Local",
+    version: "0.1.0",
+    protocolVersion: 1,
+    listenAddr: "127.0.0.1:8080",
+    requiresPairing: true,
+    providers: [],
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body =
+      typeof init?.body === "string"
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : null;
+    if (url.endsWith("/api/pairing/exchange")) {
+      return new Response(
+        JSON.stringify({
+          sessionId: "sess-1",
+          accessToken: "tok-1",
+          environment: envDescriptor,
+          scopes: ["orchestration:read", "orchestration:operate"],
+          maxRuntimeMode: "full-access",
+          expiresAt: "2027-01-01T00:00:00Z",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/rpc/dispatch") && body !== null) {
+      dispatched.push(body);
+      return new Response(
+        JSON.stringify({
+          commandId: body.commandId ?? "cmd-1",
+          aggregateKind: "thread",
+          aggregateId: "t1",
+          commandType: body.type ?? "unknown",
+          acceptedAt: "2026-12-23T00:00:00.000Z",
+          resultSequence: dispatched.length,
+          status: "accepted",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+
+    const mergeReceipt = await registry.mergeForkThread("env-1", "fork-1", "parent-1", "summary", {
+      sourceRunId: "run-1",
+      sourceItemId: "item-1",
+    });
+    expect(mergeReceipt.status).toBe("accepted");
+    expect(dispatched[0]?.type).toBe("threadMergeFork");
+    expect(dispatched[0]?.forkThreadId).toBe("fork-1");
+    expect(dispatched[0]?.targetThreadId).toBe("parent-1");
+    expect(dispatched[0]?.summary).toBe("summary");
+    expect(dispatched[0]?.sourceRunId).toBe("run-1");
+    expect(dispatched[0]?.sourceItemId).toBe("item-1");
+
+    const wakeReceipt = await registry.updateDelegatedTaskWakePolicy(
+      "env-1",
+      "parent-1",
+      "task-1",
+      "settled_only",
+    );
+    expect(wakeReceipt.status).toBe("accepted");
+    expect(dispatched[1]?.type).toBe("delegatedTaskUpdateWakePolicy");
+    expect(dispatched[1]?.parentThreadId).toBe("parent-1");
+    expect(dispatched[1]?.taskId).toBe("task-1");
+    expect(dispatched[1]?.wakePolicy).toBe("settled_only");
+
+    const disposeReceipt = await registry.disposeDelegatedTaskNotification(
+      "env-1",
+      "parent-1",
+      "task-1",
+    );
+    expect(disposeReceipt.status).toBe("accepted");
+    expect(dispatched[2]?.type).toBe("delegatedTaskDisposeNotification");
+    expect(dispatched[2]?.parentThreadId).toBe("parent-1");
+    expect(dispatched[2]?.taskId).toBe("task-1");
+
+    await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Slice 4: createProjectFromThread, regex file search param, and draftRevision signal", async () => {
+  await Storage.clear();
+  const requests: Array<{ url: string; method: string; body: unknown }> = [];
+  const project: ProjectShell = {
+    id: "p-from-thread",
+    title: "Derived Project",
+    workspaceRoot: "/tmp/derived",
+    defaultModelSelection: null,
+    createdAt: "2026-12-23T00:00:00Z",
+    updatedAt: "2026-12-23T00:00:00Z",
+    archivedAt: null,
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body =
+      typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : null;
+    requests.push({ url, method: init?.method ?? "GET", body });
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/threads/t1/create-project")) {
+      return json({ project });
+    }
+    if (url.includes("/api/threads/t1/files/search")) {
+      return json([{ path: "src/app.ts", line: 12, preview: "fn main() {}" }]);
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const created = await createProjectFromThread(
+      "http://127.0.0.1:8080",
+      "tok",
+      "t1",
+      "Derived Project",
+    );
+    expect(created.project.id).toBe("p-from-thread");
+    expect(requests[0]?.url).toBe("http://127.0.0.1:8080/api/threads/t1/create-project");
+    expect(requests[0]?.method).toBe("POST");
+    expect((requests[0]?.body as { title?: string })?.title).toBe("Derived Project");
+
+    const regexHits = await searchRemoteFiles(
+      "http://127.0.0.1:8080",
+      "tok",
+      "t1",
+      "fn\\s+main",
+      undefined,
+      { caseSensitive: true, wholeWord: false, regex: true },
+    );
+    expect(regexHits.length).toBe(1);
+    expect(requests[1]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/files/search?q=fn%5Cs%2Bmain&caseSensitive=true&wholeWord=false&regex=true",
+    );
+
+    await saveEnvironment({
+      environmentId: "env-s4",
+      displayName: "Slice4",
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      sessionId: "sess-s4",
+      token: "tok",
+      maxRuntimeMode: "full-access",
+    });
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.init();
+
+    const regCreated = await registry.createProjectFromThread("env-s4", "t1");
+    expect(regCreated.project.id).toBe("p-from-thread");
+
+    const rev0 = registry.draftRevision();
+    await registry.setDraft("env-s4", "t1", "> quoted line\n\n");
+    const rev1 = registry.draftRevision();
+    expect(rev1).toBe(rev0 + 1);
+    expect(registry.getDraft("env-s4", "t1")).toBe("> quoted line\n\n");
+
+    await registry.clearDraft("env-s4", "t1");
+    expect(registry.draftRevision()).toBe(rev1 + 1);
+    expect(registry.getDraft("env-s4", "t1")).toBe("");
+
+    await registry.forgetEnvironment("env-s4");
   } finally {
     globalThis.fetch = originalFetch;
   }

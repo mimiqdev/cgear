@@ -271,6 +271,156 @@ async fn phase3_ergonomics_http_routes() {
     assert_eq!(status, 200, "{cs_hits}");
     assert_eq!(cs_hits.as_array().unwrap().len(), 1);
 
+    // GET /api/threads/{id}/files/search with regex=true and invalid regex
+    let (status, regex_hits) = http_request(
+        addr,
+        "GET",
+        "/api/threads/t-p3-search/files/search?q=let%20foo%5Cw*&caseSensitive=true&regex=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{regex_hits}");
+    assert_eq!(regex_hits.as_array().unwrap().len(), 1);
+
+    let (status, regex_err) = http_request(
+        addr,
+        "GET",
+        "/api/threads/t-p3-search/files/search?q=(unclosed&regex=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{regex_err}");
+    assert!(regex_err["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("invalid regex"));
+
+    // POST /api/threads/{id}/create-project reuses matching canonical project root
+    let (status, from_thread_existing) = http_request(
+        addr,
+        "POST",
+        "/api/threads/t-p3-search/create-project",
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{from_thread_existing}");
+    assert_eq!(
+        from_thread_existing["project"]["id"].as_str(),
+        Some(project_id.as_str())
+    );
+
+    // POST /api/threads/{id}/create-project creates a new project for a distinct worktree root
+    let derived_dir = temp.path().join("derived-worktree");
+    std::fs::create_dir_all(&derived_dir).unwrap();
+    let derived_canonical = std::fs::canonicalize(&derived_dir).unwrap();
+    let wt_tid = ThreadId::new("t-p3-wt");
+    let wt_receipt = orchestrator
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: wt_tid.clone(),
+            project_id: cgear_contracts::ProjectId::new(project_id.clone()),
+            title: "Worktree thread".to_owned(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "test".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            workspace_mode: None,
+            link_origin: None,
+        })
+        .await
+        .expect("create worktree thread");
+    assert_eq!(wt_receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+    {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        db.transaction::<_, anyhow::Error, _>(|tx| {
+            let mut wt_thread = cgear_core::ProjectionStore::get_thread_shell(tx, &wt_tid)?
+                .unwrap();
+            wt_thread.workspace = Some(cgear_contracts::WorkspaceBinding {
+                mode: cgear_contracts::WorkspaceMode::Worktree,
+                backend: cgear_contracts::WorkspaceBackendKind::GitWorktree,
+                root_path: derived_canonical.to_string_lossy().into_owned(),
+                branch: Some("feat/derived".to_owned()),
+                base_commit: None,
+            });
+            cgear_core::ProjectionStore::upsert_thread(tx, &wt_thread)?;
+            Ok(())
+        })
+        .expect("persist wt binding");
+    }
+    let (status, from_thread_new) = http_request(
+        addr,
+        "POST",
+        "/api/threads/t-p3-wt/create-project",
+        Some(&token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{from_thread_new}");
+    let new_project_id = from_thread_new["project"]["id"].as_str().unwrap();
+    assert_ne!(new_project_id, project_id.as_str());
+    assert_eq!(
+        from_thread_new["project"]["title"].as_str(),
+        Some("derived-worktree")
+    );
+    assert_eq!(
+        from_thread_new["project"]["workspaceRoot"].as_str(),
+        Some(derived_canonical.to_string_lossy().as_ref())
+    );
+
+    // ProjectUpdate clears default_model_selection when clear_default_model is true
+    let set_model = orchestrator
+        .dispatch(OrchestrationCommand::ProjectUpdate {
+            command_id: CommandId::generate(),
+            project_id: cgear_contracts::ProjectId::new(project_id.clone()),
+            title: None,
+            default_model_selection: Some(ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "test-model".to_owned(),
+                options: Vec::new(),
+            }),
+            clear_default_model: false,
+        })
+        .await
+        .expect("set project default model");
+    assert_eq!(set_model.status, cgear_contracts::CommandReceiptStatus::Accepted);
+    assert!(
+        orchestrator
+            .get_project_shell(&cgear_contracts::ProjectId::new(project_id.clone()))
+            .expect("get project")
+            .unwrap()
+            .default_model_selection
+            .is_some()
+    );
+
+    let clear_model = orchestrator
+        .dispatch(OrchestrationCommand::ProjectUpdate {
+            command_id: CommandId::generate(),
+            project_id: cgear_contracts::ProjectId::new(project_id.clone()),
+            title: None,
+            default_model_selection: None,
+            clear_default_model: true,
+        })
+        .await
+        .expect("clear project default model");
+    assert_eq!(clear_model.status, cgear_contracts::CommandReceiptStatus::Accepted);
+    assert!(
+        orchestrator
+            .get_project_shell(&cgear_contracts::ProjectId::new(project_id.clone()))
+            .expect("get project")
+            .unwrap()
+            .default_model_selection
+            .is_none()
+    );
+
     // GET /api/threads/{id}/scripts
     let (status, scripts) = http_request(
         addr,

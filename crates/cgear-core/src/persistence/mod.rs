@@ -64,6 +64,12 @@ impl Database {
         )?;
         Self::ensure_column(
             &conn,
+            "delegated_tasks",
+            "notification_disposed_at",
+            "TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
             "scheduled_tasks",
             "thread_strategy",
             "TEXT NOT NULL DEFAULT 'reuse'",

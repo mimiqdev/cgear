@@ -707,6 +707,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 project_id: project_id.clone(),
                 title: Some("Hijack".to_owned()),
                 default_model_selection: None,
+                clear_default_model: false,
             },
             RuntimeMode::FullAccess,
             Some(fenced_a.clone()),

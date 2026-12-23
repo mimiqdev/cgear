@@ -996,6 +996,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/fs/browse", get(workspace_api::get_fs_browse))
         .route("/api/threads/search", get(workspace_api::get_thread_search))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
+        .route(
+            "/api/threads/{thread_id}/create-project",
+            post(workspace_api::post_create_project_from_thread),
+        )
         .route("/api/threads/{thread_id}/items", get(get_thread_items))
         .route("/api/providers", get(get_providers))
         .route("/api/providers/{id}/models", get(get_provider_models))

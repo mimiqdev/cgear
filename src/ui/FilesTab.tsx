@@ -178,6 +178,7 @@ export function FilesTab(props: FilesTabProps) {
   const searchMode = signal<"files" | "content">("files");
   const searchCaseSensitive = signal(false);
   const searchWholeWord = signal(false);
+  const searchRegex = signal(false);
   const searchResults = signal<FileSearchMatch[] | null>(null);
   const entryResults = signal<FileEntryMatch[] | null>(null);
   const entryResultsTruncated = signal(false);
@@ -365,6 +366,7 @@ export function FilesTab(props: FilesTabProps) {
         const results = await props.registry.searchFiles(env, tid, query, undefined, {
           caseSensitive: searchCaseSensitive(),
           wholeWord: searchWholeWord(),
+          regex: searchRegex(),
         });
         if (mine !== searchGeneration) return;
         entryResults.set(null);
@@ -402,6 +404,13 @@ export function FilesTab(props: FilesTabProps) {
 
   const toggleWholeWord = () => {
     searchWholeWord.update((current) => !current);
+    if (searchMode() === "content" && searchQuery().trim() !== "") {
+      void runSearch();
+    }
+  };
+
+  const toggleRegex = () => {
+    searchRegex.update((current) => !current);
     if (searchMode() === "content" && searchQuery().trim() !== "") {
       void runSearch();
     }
@@ -814,6 +823,27 @@ export function FilesTab(props: FilesTabProps) {
                   }}
                 >
                   W
+                </Text>
+              </Button>
+              <Button
+                onPress={toggleRegex}
+                selected={searchRegex()}
+                accessibilityLabel="Use regular expression"
+                testID="files-search-regex"
+                class="h-5 min-w-6 rounded px-1.5 items-center justify-center border transition active:opacity-80"
+                classList={{
+                  "border-ring bg-accent": searchRegex(),
+                  "border-border/60 bg-transparent hover:bg-accent/50": !searchRegex(),
+                }}
+              >
+                <Text
+                  class="text-[11px] font-mono font-medium"
+                  classList={{
+                    "text-foreground": searchRegex(),
+                    "text-muted-foreground": !searchRegex(),
+                  }}
+                >
+                  .*
                 </Text>
               </Button>
             </View>

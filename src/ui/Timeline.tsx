@@ -10,6 +10,7 @@ import type {
   ThreadId,
   ToolCallStatus,
   TurnItem,
+  TurnItemId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
@@ -32,6 +33,8 @@ export interface TimelineProps {
   onOpenFile?: (path: string) => void;
   onOpenSubagent?: (childThreadId: ThreadId) => void;
   onQuoteText?: (quote: QuotedSnippet) => void;
+  requestedItemId?: TurnItemId | null;
+  onClearRequestedItem?: () => void;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -406,10 +409,31 @@ export function Timeline(props: TimelineProps) {
   const activeMatchIndex = signal(0);
   const selectionQuote = signal<string | null>(null);
   const expandedWorkGroups = signal<Record<string, boolean>>({});
+  const highlightedItemId = signal<TurnItemId | null>(null);
+  const itemRefs = new Map<string, ViewRef>();
   let bottomAnchor: ViewRef | undefined;
   let lastThreadId: string | null = null;
   let ignoreSubmitFromShiftEnter = false;
   let ignoreSubmitTimer: ReturnType<typeof setTimeout> | null = null;
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let requestedScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastRequestedKey: string | null = null;
+  let requestedLoadAttempts = 0;
+  const MAX_REQUESTED_ITEM_LOAD_PAGES = 5;
+
+  const clearHighlightTimer = () => {
+    if (highlightTimer !== null) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+  };
+
+  const clearRequestedScrollTimer = () => {
+    if (requestedScrollTimer !== null) {
+      clearTimeout(requestedScrollTimer);
+      requestedScrollTimer = null;
+    }
+  };
 
   const store = computed(() => props.registry.activeStore());
   const previewImage = signal<{ src: string; attachment: ChatAttachment } | null>(null);
@@ -751,6 +775,9 @@ export function Timeline(props: TimelineProps) {
       clearTimeout(ignoreSubmitTimer);
       ignoreSubmitTimer = null;
     }
+    clearHighlightTimer();
+    clearRequestedScrollTimer();
+    itemRefs.clear();
   });
 
   effect(() => {
@@ -767,12 +794,18 @@ export function Timeline(props: TimelineProps) {
       activeMatchIndex.set(0);
       selectionQuote.set(null);
       expandedWorkGroups.set({});
+      highlightedItemId.set(null);
+      clearHighlightTimer();
+      clearRequestedScrollTimer();
+      itemRefs.clear();
+      lastRequestedKey = null;
+      requestedLoadAttempts = 0;
     }
   });
 
   effect(() => {
     const list = items();
-    if (list.length > 0 && stickToBottom()) {
+    if ((props.requestedItemId ?? null) === null && list.length > 0 && stickToBottom()) {
       bottomAnchor?.reveal({ vertical: "end", animated: false });
     }
   });
@@ -809,6 +842,71 @@ export function Timeline(props: TimelineProps) {
       }
     }
   };
+
+  effect(() => {
+    const reqId = props.requestedItemId ?? null;
+    const threadId = targetThreadId();
+    const currentDetail = detail();
+    const list = items();
+    const isLoading = loadingEarlier();
+
+    if (reqId === null) {
+      lastRequestedKey = null;
+      requestedLoadAttempts = 0;
+      return;
+    }
+    if (threadId === null || currentDetail === null || currentDetail.thread.id !== threadId) {
+      return;
+    }
+
+    const requestKey = `${threadId}:${reqId}`;
+    if (requestKey !== lastRequestedKey) {
+      lastRequestedKey = requestKey;
+      requestedLoadAttempts = 0;
+    }
+
+    const matched = list.find((entry) => entry.id === reqId);
+    if (matched !== undefined) {
+      stickToBottom.set(false);
+      const owningGroup = segments().find(
+        (seg): seg is Extract<TimelineSegment, { kind: "work_group" }> =>
+          seg.kind === "work_group" && seg.items.some((it) => it.id === reqId),
+      );
+      if (owningGroup !== undefined && expandedWorkGroups()[owningGroup.key] !== true) {
+        expandedWorkGroups.update((prev) => ({ ...prev, [owningGroup.key]: true }));
+      }
+      clearHighlightTimer();
+      highlightedItemId.set(reqId);
+      highlightTimer = setTimeout(() => {
+        highlightTimer = null;
+        if (highlightedItemId() === reqId) {
+          highlightedItemId.set(null);
+        }
+      }, 2500);
+      clearRequestedScrollTimer();
+      requestedScrollTimer = setTimeout(() => {
+        requestedScrollTimer = null;
+        const targetRef =
+          itemRefs.get(reqId) ??
+          (owningGroup !== undefined ? itemRefs.get(owningGroup.key) : undefined);
+        targetRef?.reveal({ vertical: "center", animated: true });
+      }, 0);
+      props.onClearRequestedItem?.();
+      return;
+    }
+
+    if (isLoading) return;
+    if (
+      currentDetail.hasEarlierItems === true &&
+      requestedLoadAttempts < MAX_REQUESTED_ITEM_LOAD_PAGES &&
+      !(requestedLoadAttempts > 0 && loadEarlierError() !== null)
+    ) {
+      requestedLoadAttempts += 1;
+      void loadEarlier();
+      return;
+    }
+    props.onClearRequestedItem?.();
+  });
 
   const jumpToLatest = () => {
     stickToBottom.set(true);
@@ -1020,10 +1118,19 @@ export function Timeline(props: TimelineProps) {
                       delegatedTasksAfterId(group().lastId, group().runId),
                     );
                     return (
-                      <View class="gap-2">
+                      <View
+                        ref={(node) => {
+                          itemRefs.set(group().key, node);
+                        }}
+                        class="gap-2"
+                      >
                         <WorkGroupView
                           group={group}
                           expanded={computed(() => expandedWorkGroups()[group().key] === true)}
+                          highlightedItemId={highlightedItemId}
+                          onItemRef={(id, node) => {
+                            itemRefs.set(id, node);
+                          }}
                           onToggle={() => toggleWorkGroup(group().key)}
                           onOpenFile={props.onOpenFile}
                         />
@@ -1061,12 +1168,20 @@ export function Timeline(props: TimelineProps) {
                     );
                     return (
                       <View
+                        ref={(node) => {
+                          itemRefs.set(item().id, node);
+                        }}
                         class="gap-2 rounded-lg"
                         classList={{
                           "ring-1 ring-amber-500/50 bg-amber-500/5":
-                            searchMatchSet().has(item().id) && activeSearchMatchId() !== item().id,
+                            highlightedItemId() !== item().id &&
+                            searchMatchSet().has(item().id) &&
+                            activeSearchMatchId() !== item().id,
                           "ring-2 ring-primary/60 bg-amber-500/5":
+                            highlightedItemId() !== item().id &&
                             activeSearchMatchId() === item().id,
+                          "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
+                            highlightedItemId() === item().id,
                         }}
                       >
                         <NonWorkTimelineItem
@@ -1228,19 +1343,29 @@ export function Timeline(props: TimelineProps) {
 function WorkGroupView(props: {
   group: Accessor<Extract<TimelineSegment, { kind: "work_group" }>>;
   expanded: Accessor<boolean>;
+  highlightedItemId: Accessor<TurnItemId | null>;
+  onItemRef: (id: TurnItemId, node: ViewRef) => void;
   onToggle: () => void;
   onOpenFile: ((path: string) => void) | undefined;
 }) {
   const label = computed(() => (props.group().running ? props.group().liveLabel : props.group().summary));
   const icon = computed<IconName>(() => (props.group().running ? props.group().liveIcon : "wrench"));
+  const hasHighlightedItem = computed(() => {
+    const reqId = props.highlightedItemId();
+    return reqId !== null && props.group().items.some((entry) => entry.id === reqId);
+  });
 
   return (
     <View
       class="rounded-md"
       classList={{
         "ring-1 ring-amber-500/50 bg-amber-500/5":
-          props.group().hasSearchMatch && !props.group().hasActiveSearchMatch,
-        "ring-2 ring-primary/60 bg-amber-500/5": props.group().hasActiveSearchMatch,
+          !hasHighlightedItem() &&
+          props.group().hasSearchMatch &&
+          !props.group().hasActiveSearchMatch,
+        "ring-2 ring-primary/60 bg-amber-500/5":
+          !hasHighlightedItem() && props.group().hasActiveSearchMatch,
+        "ring-2 ring-primary/60 bg-primary/5 rounded-xl": hasHighlightedItem(),
       }}
     >
       <Collapsible
@@ -1250,7 +1375,15 @@ function WorkGroupView(props: {
           <View class="ml-5 mt-1 gap-0">
             <Each of={props.group().items} key={(entry) => entry.id}>
               {(entry) => (
-                <>
+                <View
+                  ref={(node) => {
+                    props.onItemRef(entry().id, node);
+                  }}
+                  classList={{
+                    "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
+                      props.highlightedItemId() === entry().id,
+                  }}
+                >
                   <If when={entry().type === "reasoning"}>
                     <ReasoningRow
                       item={entry as Accessor<ReasoningItem>}
@@ -1263,7 +1396,7 @@ function WorkGroupView(props: {
                       onOpenFile={props.onOpenFile}
                     />
                   </If>
-                </>
+                </View>
               )}
             </Each>
           </View>
