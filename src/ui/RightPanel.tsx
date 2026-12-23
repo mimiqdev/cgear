@@ -32,10 +32,12 @@ import {
   moveRightPanelSurfacesByStep,
   parseRightPanelDragPayload,
   planReopenRightPanelSurface,
+  pruneRightPanelSelection,
   reopenAllRightPanelSurfaces,
   resolveTabDragAutoScrollDirection,
   rightPanelSelectionIds,
   shiftClickSelection,
+  toggleRightPanelSelection,
   type RightPanelSelection,
 } from "./rightPanelTabs";
 import {
@@ -86,6 +88,7 @@ export interface RightPanelProps {
 const DEFAULT_SURFACE: RightPanelSurface = DEFAULT_BUILT_IN_SURFACE;
 const TAB_MENU_POPUP_CLASS =
   "w-56 rounded-lg border border-border bg-popover p-1 shadow-lg";
+const NARROW_TOUCH_SELECTION_MAX_WIDTH = 460;
 
 function threadSurface(threadId: ThreadId): Extract<RightPanelSurface, { kind: "thread" }> {
   return {
@@ -171,6 +174,9 @@ export function RightPanel(props: RightPanelProps) {
   const hoveredTabId = signal<string | null>(null);
   const focusedTabId = signal<string | null>(null);
   const selection = signal<RightPanelSelection | null>(null);
+  const touchSelection = signal<string[] | null>(null);
+  const tabMenuId = signal<string | null>(null);
+  const panelWidth = signal(0);
   const dragState = signal<{
     targetId: string;
     movingIds: string[];
@@ -215,6 +221,11 @@ export function RightPanel(props: RightPanelProps) {
     });
   };
 
+  const clearSelections = () => {
+    selection.set(null);
+    touchSelection.set(null);
+  };
+
   const changedFileCount = signal(0);
   effect(() => {
     const key = contextKey();
@@ -224,7 +235,8 @@ export function RightPanel(props: RightPanelProps) {
       changedFileCount.set(0);
       hoveredTabId.set(null);
       focusedTabId.set(null);
-      selection.set(null);
+      clearSelections();
+      tabMenuId.set(null);
       dragState.set(null);
       stopDragAutoScroll();
       surfaces.set(next.surfaces);
@@ -238,8 +250,18 @@ export function RightPanel(props: RightPanelProps) {
     });
   });
 
-  const selectedIds = computed(() =>
-    rightPanelSelectionIds(surfaces(), activeSurfaceId(), selection(), selectionScope()),
+  const selectedIds = computed(() => {
+    const touch = touchSelection();
+    if (touch !== null) {
+      return pruneRightPanelSelection(
+        touch,
+        surfaces().map((entry) => entry.id),
+      );
+    }
+    return rightPanelSelectionIds(surfaces(), activeSurfaceId(), selection(), selectionScope());
+  });
+  const narrowPanel = computed(
+    () => panelWidth() > 0 && panelWidth() <= NARROW_TOUCH_SELECTION_MAX_WIDTH,
   );
 
   effect(() => {
@@ -251,11 +273,30 @@ export function RightPanel(props: RightPanelProps) {
   });
 
   effect(() => {
-    if (selection() === null) return;
+    const current = touchSelection();
+    if (current === null) return;
+    const next = pruneRightPanelSelection(
+      current,
+      surfaces().map((entry) => entry.id),
+    );
+    if (next.length !== current.length) {
+      touchSelection.set(next.length > 0 ? next : null);
+    }
+  });
+
+  effect(() => {
+    const openId = tabMenuId();
+    if (openId !== null && !surfaces().some((entry) => entry.id === openId)) {
+      tabMenuId.set(null);
+    }
+  });
+
+  effect(() => {
+    if (selection() === null && touchSelection() === null) return;
     return keymap.bind(
       "escape",
       () => {
-        selection.set(null);
+        clearSelections();
       },
       { when: "notEditing", repeat: false },
     );
@@ -328,7 +369,8 @@ export function RightPanel(props: RightPanelProps) {
     surface: RightPanelSurface,
     options?: { focus?: boolean },
   ) => {
-    selection.set(null);
+    clearSelections();
+    tabMenuId.set(null);
     const current = surfaces();
     if (!current.some((entry) => entry.id === surface.id)) {
       surfaces.set([...current, surface]);
@@ -415,14 +457,36 @@ export function RightPanel(props: RightPanelProps) {
     closeSurfaceIds(current.map((entry) => entry.id));
   };
 
+  const clearTouchSelection = () => {
+    clearSelections();
+  };
+
+  const closeTouchSelected = () => {
+    const ids = selectedIds();
+    if (ids.length === 0) return;
+    closeSurfaceIds(ids);
+  };
+
+  const startTouchSelection = (surfaceId: string) => {
+    selection.set(null);
+    touchSelection.set([surfaceId]);
+    tabMenuId.set(null);
+  };
+
   const activateTab = (surface: RightPanelSurface, extendSelection: boolean) => {
+    if (touchSelection() !== null) {
+      const next = toggleRightPanelSelection(selectedIds(), surface.id);
+      selection.set(null);
+      touchSelection.set(next.length > 0 ? next : null);
+      return;
+    }
     if (extendSelection) {
       const activeId = activeSurfaceId();
       if (activeId === null) return;
       selection.set(shiftClickSelection(activeId, surface.id, selectionScope()));
       return;
     }
-    selection.set(null);
+    clearSelections();
     activeSurfaceId.set(surface.id);
     focusTab(surface.id);
   };
@@ -450,12 +514,13 @@ export function RightPanel(props: RightPanelProps) {
       );
       if (nextId === null) return;
       if (modifiers.shift) {
+        touchSelection.set(null);
         const activeId = activeSurfaceId() ?? surface.id;
         selection.set(shiftClickSelection(activeId, nextId, selectionScope()));
         focusTab(nextId);
         return;
       }
-      selection.set(null);
+      clearSelections();
       activeSurfaceId.set(nextId);
       focusTab(nextId);
       return;
@@ -465,18 +530,19 @@ export function RightPanel(props: RightPanelProps) {
       const next = current[key === "Home" ? 0 : current.length - 1];
       if (next === undefined) return;
       if (modifiers.shift) {
+        touchSelection.set(null);
         const activeId = activeSurfaceId() ?? surface.id;
         selection.set(shiftClickSelection(activeId, next.id, selectionScope()));
         focusTab(next.id);
         return;
       }
-      selection.set(null);
+      clearSelections();
       activeSurfaceId.set(next.id);
       focusTab(next.id);
       return;
     }
-    if (key === "Escape" && selection() !== null) {
-      selection.set(null);
+    if (key === "Escape" && (selection() !== null || touchSelection() !== null)) {
+      clearSelections();
     }
   };
 
@@ -506,6 +572,7 @@ export function RightPanel(props: RightPanelProps) {
       return;
     }
     selection.set(null);
+    touchSelection.set(null);
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
     closedSurfaces.set(result.closedSurfaces);
@@ -604,7 +671,9 @@ export function RightPanel(props: RightPanelProps) {
   ) => {
     const payload = parseRightPanelDragPayload(event.value);
     if (payload === null) return;
+    tabMenuId.set(null);
     if (!payload.wasSelected && selection() !== null) selection.set(null);
+    if (!payload.wasSelected && touchSelection() !== null) touchSelection.set(null);
     const current = dragState();
     const movingKey = payload.ids.join("\u0000");
     if (
@@ -640,8 +709,10 @@ export function RightPanel(props: RightPanelProps) {
     const payload = parseRightPanelDragPayload(event.value);
     dragState.set(null);
     ensureDragAutoScroll(0);
+    tabMenuId.set(null);
     if (payload === null) return;
     if (!payload.wasSelected && selection() !== null) selection.set(null);
+    if (!payload.wasSelected && touchSelection() !== null) touchSelection.set(null);
     const current = surfaces();
     const next = moveRightPanelSurfaces(current, payload.ids, targetId);
     if (
@@ -746,6 +817,7 @@ export function RightPanel(props: RightPanelProps) {
   return (
     <View
       class="h-full min-h-0 flex-col overflow-hidden bg-background text-foreground"
+      onLayout={(event) => panelWidth.set(event.bounds.size.width)}
       classList={{
         "border-l border-border/60": !props.maximized && props.panelMode !== "overlay",
       }}
@@ -795,6 +867,9 @@ export function RightPanel(props: RightPanelProps) {
                     const isHovered = computed(() => hoveredTabId() === surface().id);
                     const isFocused = computed(() => focusedTabId() === surface().id);
                     const isSelected = computed(() => selectedIds().includes(surface().id));
+                    const isCloseVisible = computed(
+                      () => isActive() || isHovered() || isFocused() || isSelected(),
+                    );
                     const isDragTarget = computed(() => {
                       const currentDrag = dragState();
                       return (
@@ -927,10 +1002,9 @@ export function RightPanel(props: RightPanelProps) {
                           testID={`inspector-tab-close-${surface().id}`}
                           class="mr-0.5 size-4 shrink-0 items-center justify-center rounded-sm transition hover:bg-background/80 active:opacity-70"
                           classList={{
-                            "opacity-75 hover:opacity-100":
-                              isActive() || isHovered() || isFocused() || isSelected(),
-                            "opacity-0":
-                              !isActive() && !isHovered() && !isFocused() && !isSelected(),
+                            "opacity-75 hover:opacity-100": isCloseVisible(),
+                            "opacity-0": !isCloseVisible(),
+                            "pointer-events-none": !isCloseVisible(),
                           }}
                         >
                           <UiIcon
@@ -942,6 +1016,16 @@ export function RightPanel(props: RightPanelProps) {
                     );
                     return (
                       <ContextMenu
+                        open={tabMenuId() === surface().id}
+                        onOpenChange={(event) => {
+                          if (!event.open) {
+                            if (tabMenuId() === surface().id) tabMenuId.set(null);
+                            return;
+                          }
+                          if (event.reason === "longPress" && touchSelection() !== null) return;
+                          tabMenuId.set(surface().id);
+                        }}
+                        disabled={touchSelection() !== null}
                         presentation="popover"
                         popupClass={TAB_MENU_POPUP_CLASS}
                         class="h-7 shrink-0"
@@ -958,6 +1042,7 @@ export function RightPanel(props: RightPanelProps) {
                             class={menuRow}
                             testID="right-panel-tab-menu-open-main"
                             onSelect={() => {
+                              tabMenuId.set(null);
                               const selectedSurface = surface();
                               if (selectedSurface.kind === "thread") {
                                 props.registry.selectThread(selectedSurface.threadId);
@@ -975,6 +1060,7 @@ export function RightPanel(props: RightPanelProps) {
                           class={menuRow}
                           testID="right-panel-tab-menu-close"
                           onSelect={() => {
+                            tabMenuId.set(null);
                             const selected = selectedIds();
                             const target = surface();
                             if (selected.includes(target.id)) closeSurfaceIds(selected);
@@ -991,7 +1077,10 @@ export function RightPanel(props: RightPanelProps) {
                           class={menuRow}
                           testID="right-panel-tab-menu-close-others"
                           disabled={surfaces().length <= 1}
-                          onSelect={() => closeOtherSurfaces(surface().id)}
+                          onSelect={() => {
+                            tabMenuId.set(null);
+                            closeOtherSurfaces(surface().id);
+                          }}
                         >
                           <Text class="text-sm text-foreground">Close others</Text>
                         </MenuItem>
@@ -1002,7 +1091,10 @@ export function RightPanel(props: RightPanelProps) {
                             surfaces().findIndex((entry) => entry.id === surface().id) >=
                             surfaces().length - 1
                           }
-                          onSelect={() => closeSurfacesToRight(surface().id)}
+                          onSelect={() => {
+                            tabMenuId.set(null);
+                            closeSurfacesToRight(surface().id);
+                          }}
                         >
                           <Text class="text-sm text-foreground">Close to the right</Text>
                         </MenuItem>
@@ -1010,10 +1102,23 @@ export function RightPanel(props: RightPanelProps) {
                           class={menuRow}
                           testID="right-panel-tab-menu-close-all"
                           disabled={surfaces().length === 0}
-                          onSelect={closeAllSurfaces}
+                          onSelect={() => {
+                            tabMenuId.set(null);
+                            closeAllSurfaces();
+                          }}
                         >
                           <Text class="text-sm text-foreground">Close all</Text>
                         </MenuItem>
+                        <If when={narrowPanel()}>
+                          <MenuSeparator class="my-1 h-px bg-border" />
+                          <MenuItem
+                            class={menuRow}
+                            testID="right-panel-tab-menu-select"
+                            onSelect={() => startTouchSelection(surface().id)}
+                          >
+                            <Text class="text-sm text-foreground">Select tabs</Text>
+                          </MenuItem>
+                        </If>
                       </ContextMenu>
                     );
                   }}
@@ -1132,6 +1237,39 @@ export function RightPanel(props: RightPanelProps) {
           </If>
         </View>
       </View>
+
+      <If when={touchSelection() !== null}>
+        <View
+          testID="right-panel-selection-bar"
+          class="h-9 shrink-0 border-b border-border/60 bg-muted/40 px-2 flex-row items-center justify-between gap-2"
+        >
+          <Text
+            testID="right-panel-selection-count"
+            class="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
+          >
+            {`${selectedIds().length} selected`}
+          </Text>
+          <View class="shrink-0 flex-row items-center gap-1">
+            <Button
+              testID="right-panel-selection-close"
+              accessibilityLabel="Close selected tabs"
+              disabled={selectedIds().length === 0}
+              onPress={closeTouchSelected}
+              class="h-7 items-center justify-center rounded-md border border-border bg-background px-2 hover:bg-accent active:opacity-80 disabled:opacity-40"
+            >
+              <Text class="text-xs font-medium text-foreground">Close selected</Text>
+            </Button>
+            <Button
+              testID="right-panel-selection-clear"
+              accessibilityLabel="Clear tab selection"
+              onPress={clearTouchSelection}
+              class="size-7 items-center justify-center rounded-md hover:bg-accent active:opacity-80"
+            >
+              <UiIcon name="x" class="size-3 shrink-0 tint-muted-foreground" />
+            </Button>
+          </View>
+        </View>
+      </If>
 
       <If when={ready()}>
         <View class="flex-1 min-h-0">

@@ -56,6 +56,33 @@ export function shiftClickSelection(
   };
 }
 
+/** Toggles one tab for touch selection; active tab stays where it is. */
+export function toggleRightPanelSelection(
+  selectedIds: readonly string[],
+  surfaceId: string,
+): string[] {
+  if (selectedIds.includes(surfaceId)) {
+    return selectedIds.filter((id) => id !== surfaceId);
+  }
+  return [...selectedIds, surfaceId];
+}
+
+/** Drops closed/stale ids and duplicates from a touch selection. */
+export function pruneRightPanelSelection(
+  selectedIds: readonly string[],
+  availableIds: readonly string[],
+): string[] {
+  const available = new Set(availableIds);
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const id of selectedIds) {
+    if (!available.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
 /** Same insertion rule as T3's rightPanelStore.moveSurfaces. */
 export function moveRightPanelSurfaces<T extends RightPanelTabSurfaceLike>(
   surfaces: readonly T[],
