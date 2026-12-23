@@ -1109,6 +1109,9 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         for (const [index, id] of ids.entries()) {
           // Start on the newly split pane. Only use the toolbar to transfer focus.
           await client.getByTestId(index === 0 ? "terminal-previous" : "terminal-next").click();
+          // Exceed both 256 KiB replay windows before the observer attaches.
+          // Keep the previous marker out of the tail and redraw with a split sentinel.
+          await client.keyboard.type("printf '%s%s\\n%0280000d\\n\\033[2J\\033[H' A73_ evicted 1; ");
           await client.keyboard.type("printf '%s%s\\n' A29_ pane" + index + "; exit " + (index + 3));
           await client.keyboard.press("Enter");
           await client.getByTestId("terminal-exited-" + id).getByText("Process exited (code " + (index + 3) + ").", { exact: true }).waitFor();
@@ -1137,6 +1140,17 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         const observer = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
         try {
           const frames = [];
+          const replayWindows = new Map();
+          observer.on("websocket", socket => socket.on("framereceived", ({payload}) => {
+            const frame = JSON.parse(payload.toString());
+            if (frame.type !== "terminalOutput" || !frame.replace || !ids.includes(frame.terminalId)) return;
+            const bytes = Buffer.byteLength(frame.data);
+            replayWindows.set(frame.terminalId, {
+              bytes, sequence: frame.sequence,
+              valid: bytes > 0 && bytes <= 256 * 1024 && frame.sequence > 280000 &&
+                !frame.data.includes("A73_evicted") && frame.data.includes("A29_pane" + ids.indexOf(frame.terminalId)),
+            });
+          }));
           observer.setDefaultTimeout(10000);
           await observer.route("**/*", route =>
             route.request().url().startsWith(baseUrl + "/") ? route.continue() : route.abort());
@@ -1164,6 +1178,9 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
             await observer.getByTestId("terminal-close-active").isDisabled() &&
             frames.includes("terminalObserve") && frames.every(type => ["terminalObserve", "terminalDetach"].includes(type)),
             "read-only pairing replays PTY output without attach, resize or input");
+          record("terminal-trimmed-history", replayWindows.size > 0 &&
+            [...replayWindows.values()].every(sample => sample.valid),
+            JSON.stringify([...replayWindows.values()]));
           const excerpt = await observer.getByTestId("terminal-context-preview").innerText();
           const index = excerpt.includes("A29_pane0") ? 0 : 1;
           await client.getByTestId("terminal-select-" + ids[index]).click();
