@@ -21,7 +21,7 @@
 | [A17 连接恢复](review-runtime.md#L17) | 连接 | [部分已测](a17-batch1.md) | A16、A42 | 重连补漏，离线不阻塞其他环境 |
 | [A20 机器互联](review-runtime.md#L20) | 服务 | [部分已测](a20-batch1.md) | A17、A18 | 成对机器绑定与双向撤销 |
 | [A21 远端线程](review-runtime.md#L21) | 连接 | [部分已测](a21-batch1.md) | A20 | 中继断线后按序号续订已分层验证，审批保留执行主机，物理双机待验 |
-| [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与[并发幂等重试](a22-handoff.md) |
+| [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与[并发幂等重试](a22-handoff.md)、[弹窗隔离](a22-dialog.md) |
 | [A43 线程生命周期](review-runtime.md#L28) | 运行 | [部分已测](a43-batch1.md) | A42 | 归档、恢复和并发删除一致 |
 | [A46 历史读取](review-runtime.md#L31) | 运行 | [部分已测](a46-batch1.md) | A42 | 分页保留完整轮次与定位 |
 | [A48 事件存储维护](review-runtime.md#L33) | 运行 | [部分已测](a48-batch1.md) | A46 | 裁剪后旧游标重取快照 |
@@ -110,7 +110,7 @@
 
 | 模块与细项 | 主责 | 状态 | 前置能力 | 可验收结果或排除依据 |
 |---|---|---|---|---|
-| [B36 额外服务商驱动](review-extensions.md#L19) | 适配 | [Claude CLI 回环审批与续接已测](b36-claude.md)，MCP 目录已测，账号与委派回投待补 | A50、A26、A36 | Claude 模型、会话、权限和审批，其他五家暂缓 |
+| [B36 额外服务商驱动](review-extensions.md#L19) | 适配 | [Claude CLI 回环审批与续接已测](b36-claude.md)，MCP 目录及模拟 Pi 回投已测，账号待验 | A50、A26、A36 | Claude 模型、会话、权限和审批，其他五家暂缓 |
 | [B41 外部线程导入](review-extensions.md#L24) | 适配 | [交接首轮](a22-handoff.md)与[本地项目导入、补发续跑及来源回跳](b41-import.md)已测，跨机包待补 | A43、A50 | 导入映射、重复检测与会话隔离 |
 
 ## 6 · 6 项

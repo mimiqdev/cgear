@@ -1,6 +1,6 @@
 # 把工作台的编排能力交给 Agent
 
-2026-12-24 [Claude Code](audit/b36-claude.md) 通过 stdio 控制帧提交审批与提问，运行中追加走排队。会话、轮次与宿主权限取交集。当前仅单次批准。已用真实 CLI 经内置 MCP 调用 `orchestrator_capabilities`，派发与结果回投仍待联验。
+2026-12-24 [Claude Code](audit/b36-claude.md) 通过 stdio 控制帧提交审批与提问，运行中追加走排队。会话、轮次与宿主权限取交集。当前仅单次批准。已用真实 CLI 经内置 MCP 调用 `orchestrator_capabilities`，再派发给模拟 Pi，已验证结果只回投一次且不增加用户气泡。
 
 2026-12-24 [A22 / B41 交接重试](audit/a22-handoff.md)在两个回环实例中验证并发重复导入只准备一次工作树。复用交接 ID 改投其他项目或线程返回 409。交接新增的历史条目通过 pending_import_items 关联首次投递，打开会话或开启轮次失败时保留，成功结算时清理。已用临时库重开和假适配器验证。[独立历史导入](audit/b41-import.md)支持本地项目共享检出、首次续跑和来源回跳。已验证并发补发与 Chromium 回跳，跨机工作树包待补。
 

@@ -79,7 +79,7 @@ Every run of `drive.mjs` writes persistent proof artifacts to:
 ```
 ## Claude Code browser check
 
-Run `node .agents/skills/verify/scripts/drive.mjs --claude` with the browser setup above, Python 3 and a real `claude` on PATH. The wrapper uses a temporary HOME and CLI profile, a placeholder key and a loopback SSE fixture. Inspect both approval screenshots. Each write must wait for a decision. After settlement, denial leaves the file absent and approval creates it with the expected contents. Each thread must contain one assistant reply and no pending requests. Approve the third thread’s catalog request and verify exactly one completed MCP tool result contains the Claude driver. Exercise native resume separately with `cargo test --offline -p cgear-provider-claude --test adapter -- --include-ignored --test-threads=1`.
+Run `node .agents/skills/verify/scripts/drive.mjs --claude` with the browser setup above, Python 3 and a real `claude` on PATH. The wrapper uses a temporary HOME and CLI profile, a placeholder key and a loopback SSE fixture. Inspect both approval screenshots. Each write must wait for a decision. After settlement, denial leaves the file absent and approval creates it with the expected contents. Each write thread must contain one assistant reply and no pending requests. Approve the third thread’s catalog and delegation requests. Verify one completed catalog result contains the Claude driver, one synthetic Pi task returns to the resumed parent and only the original prompt appears as a user bubble. Exercise native resume separately with `cargo test --offline -p cgear-provider-claude --test adapter -- --include-ignored --test-threads=1`.
 
 ## Handoff browser check
 

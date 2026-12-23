@@ -332,24 +332,42 @@ async function checkProviderOrHandoff(page, baseUrl, token, evidenceDir, record,
       if (!catalog) record("claude-" + action + "-pending", !fs.existsSync(file), "write held for user decision");
       await page.screenshot({ path: path.join(evidenceDir, "claude-" + action + ".png") });
       await button.click();
+      if (catalog) {
+        await page.getByText(/mcp__cgear__delegate_task/).first().waitFor({ timeout: 8000 });
+        await button.click({ timeout: 8000 });
+      }
       await page.getByText(expected, { exact: true }).first().waitFor({timeout: 8000});
       // A streamed text delta can render before the run settles.
       const deadline = Date.now() + 15000;
       let state;
       do {
         state = await request("/api/threads/" + threadId);
-        if (state.runs.length === 1 && state.runs[0].status === "completed") break;
-        if (Date.now() >= deadline) throw new Error("Claude " + action + " did not complete");
+        if (state.runs.length === (catalog ? 2 : 1) && state.runs.every(run => run.status === "completed")) break;
+        if (Date.now() >= deadline) {
+          const statuses = [state.runs.map(r => r.status), state.delegatedTasks.map(t => t.status)];
+          throw new Error("Claude " + action + " did not complete " + JSON.stringify(statuses));
+        }
         await new Promise(resolve => setTimeout(resolve, 100));
       } while (true);
       const replies = state.items.filter(item => item.type === "assistant_message");
       if (catalog) {
+        await page.getByText("Received!", { exact: true }).first().waitFor({ timeout: 8000 });
+        const [task] = state.delegatedTasks;
+        const notices = state.items.filter(item => item.notification?.kind === "delegated_task");
+        const bubbles = page.getByTestId(/^timeline-user-message-/);
+        record("claude-human-bubbles", await bubbles.count() === 1 &&
+          (await bubbles.first().innerText()).includes("mcp-probe"), "only the original prompt is a user bubble");
+        record("claude-delegation", state.delegatedTasks.length === 1 && task.status === "completed" &&
+          task.modelSelection.instanceId === "pi" && task.completionDelivery?.state === "delivered" &&
+          notices.length === 1 && notices[0].notification.taskIds.includes(task.taskId) &&
+          notices[0].senderThreadId === task.childThreadId && notices[0].runId === task.completionDelivery.runId &&
+          replies[1]?.text === "Received!", "one Pi result delivered to resumed Claude session");
         const tools = state.items.filter(item => item.type === "tool_call" &&
           item.toolName === "mcp__cgear__orchestrator_capabilities");
         record("claude-mcp-result", tools.length === 1 && tools[0].status === "completed" &&
           JSON.stringify(tools[0].output ?? "").includes("claudeAgent"), "one completed catalog tool with Claude driver");
       }
-      record("claude-" + action, replies.length === 1 && replies[0].text === expected &&
+      record("claude-" + action, replies.length === (catalog ? 2 : 1) && replies[0].text === expected &&
         !state.pendingRequests.length && (action !== "deny" ? fs.readFileSync(file, "utf8") === "fixture" : !fs.existsSync(file)),
         `real CLI, synthetic SSE, replies=${replies.length}, pending=${state.pendingRequests.length}, file=${fs.existsSync(file)}`);
     }

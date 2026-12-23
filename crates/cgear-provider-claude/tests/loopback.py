@@ -34,9 +34,20 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             block = dict(type="text", text="")
             delta = dict(type="text_delta", text="Resumed!" if seen else "Missing history")
             answered = True
+        elif "Child result evidence" in str(request["messages"][-1]):
+            previous = "Catalog!" in str(request["messages"][:-1])
+            block = dict(type="text", text="")
+            delta = dict(type="text_delta", text="Received!" if previous else "Lost parent context")
+            answered = True
         elif "mcp-probe" in str(request["messages"]):
             tool = "mcp__cgear__orchestrator_capabilities"
-            if answered:
+            if answered and "toolu_delegate" not in str(request["messages"]) and "claudeAgent" in str(request["messages"]):
+                block = dict(type="tool_use", id="toolu_delegate", name="mcp__cgear__delegate_task", input={})
+                target = dict(task="Report delegated result", title="B36 Pi child", providerInstanceId="pi",
+                              model="default", wakePolicy="on_complete", clientRequestId="claude-fixture")
+                delta = dict(type="input_json_delta", partial_json=json.dumps(target))
+                answered = False
+            elif answered:
                 seen = "claudeAgent" in str(request["messages"])
                 block = dict(type="text", text="")
                 delta = dict(type="text_delta", text="Catalog!" if seen else "Missing catalog")
