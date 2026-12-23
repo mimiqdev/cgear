@@ -28,6 +28,29 @@ function makeNetwork() {
       status: 401,
       body: { code: "unauthorized", message: "no ws in fixture", retryable: false },
     }),
+    "POST http://127.0.0.1:7432/api/pairing/exchange": () => ({
+      status: 200,
+      body: {
+        sessionId: "sess-term-b",
+        accessToken: "fixture-token",
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+        scopes: ["orchestration:read", "orchestration:operate"],
+        environment: {
+          environmentId: "env-term-b",
+          name: "Terminal Fixture Host B",
+          version: "0.1.0",
+          protocolVersion: 1,
+          listenAddr: "127.0.0.1:7432",
+          requiresPairing: true,
+          providers: [],
+        },
+      },
+    }),
+    "POST http://127.0.0.1:7432/api/ws-ticket": () => ({
+      status: 401,
+      body: { code: "unauthorized", message: "no ws in fixture", retryable: false },
+    }),
   };
 }
 
@@ -298,6 +321,233 @@ test("keeps four side-by-side panes inside a narrow panel and adds new terminals
     expect(app.shows("id:terminal-pane-term-5")).toBe(false);
     expect(app.enabled("id:terminal-split-horizontal")).toBe(false);
     expect(app.texts().some((text) => text.includes("Side by side"))).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+
+test("selects a terminal snapshot range with preview and appends only after explicit confirmation", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.waitUntil(() => app.shows("id:terminal-surface-term-1"));
+    await app.press("id:fix-context-lines-1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("secret unselected")),
+    );
+    await app.press("id:fix-seed-draft-a");
+    await app.waitUntil(() =>
+      app.texts("id:fix-draft-a").some((text) =>
+        text.includes("Existing A draft\n  keep spacing"),
+      ),
+    );
+    const originalDraft = app.texts("id:fix-draft-a")[0]!;
+    const inputsBefore = app.texts("id:fix-inputs")[0] ?? "";
+
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-panel");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-context-source").some((text) =>
+        text.includes("Terminal 1 · 4 lines"),
+      ),
+    );
+
+    // Manual range selection is keyboard editable: autoFocus starts at the
+    // selected start line, Tab moves to the selected end line.
+    expect(app.value("id:terminal-context-start")).toBe("1");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("2");
+    await app.waitUntil(() => app.value("id:terminal-context-end") === "2");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-context-preview").some(
+        (text) =>
+          text.includes("alpha one") &&
+          text.includes("bravo `tick` two") &&
+          !text.includes("gamma three") &&
+          !text.includes("secret unselected"),
+      ),
+    );
+    expect(app.texts("id:terminal-context-range-label")[0]).toBe(
+      "Terminal 1 lines 1-2",
+    );
+    expect(app.texts("id:fix-draft-a")[0]).toBe(originalDraft);
+
+    // Enter in a line input must not insert; only the explicit button confirms.
+    await app.submit("id:terminal-context-end");
+    expect(app.shows("id:terminal-context-panel")).toBe(true);
+    expect(app.texts("id:fix-draft-a")[0]).toBe(originalDraft);
+
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:terminal-context-panel", { state: "gone" });
+    await app.waitUntil(() =>
+      app.texts("id:fix-draft-a").some((text) =>
+        text.includes("> `Terminal 1 lines 1-2`"),
+      ),
+    );
+    const updatedDraft = app.texts("id:fix-draft-a")[0]!;
+    expect(updatedDraft.startsWith(originalDraft)).toBe(true);
+    expect(updatedDraft).toContain("alpha one\nbravo `tick` two");
+    expect(updatedDraft).not.toContain("gamma three");
+    expect(updatedDraft).not.toContain("secret unselected");
+    expect(updatedDraft).not.toContain("unselected");
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
+    expect(
+      Object.values(app.storage()).some((value) =>
+        value.includes("secret unselected") || value.includes("gamma three"),
+      ),
+    ).toBe(false);
+
+    // Invalid ranges stay preview-empty and cannot be inserted or cancel the panel.
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-panel");
+    await app.clear("id:terminal-context-start");
+    await app.type("id:terminal-context-start", "4");
+    await app.clear("id:terminal-context-end");
+    await app.type("id:terminal-context-end", "2");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-context-range-error").some((text) =>
+        text.includes("Start line must be at most end line."),
+      ),
+    );
+    expect(app.enabled("id:terminal-context-insert")).toBe(false);
+    await app.press("id:terminal-context-cancel");
+    await app.waitFor("id:terminal-context-panel", { state: "gone" });
+    expect(app.texts("id:fix-draft-a")[0]).toBe(updatedDraft);
+
+    // A blank-only selection is rejected as expired/empty text.
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-panel");
+    await app.clear("id:terminal-context-start");
+    await app.type("id:terminal-context-start", "99");
+    await app.clear("id:terminal-context-end");
+    await app.type("id:terminal-context-end", "99");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-context-range-error").some((text) =>
+        text.includes("Lines must be between 1 and 4."),
+      ),
+    );
+    expect(app.enabled("id:terminal-context-insert")).toBe(false);
+    await app.press("id:terminal-context-cancel");
+    await app.waitFor("id:terminal-context-panel", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keeps terminal context snapshots scoped to their pane, thread, and environment", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-context-lines-1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("alpha one")),
+    );
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:fix-context-lines-2");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("pane two line two")),
+    );
+    await app.press("id:fix-seed-draft-a");
+    await app.press("id:fix-seed-draft-b");
+    await app.press("id:fix-seed-draft-env-b");
+
+    // Captured from the active pane, then switching the active pane keeps the snapshot bound to Terminal 2.
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-panel");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-context-source").some((text) =>
+        text.includes("Terminal 2 · 2 lines"),
+      ),
+    );
+    await app.press("id:terminal-select-term-1");
+    await app.waitFor("id:terminal-pane-term-1");
+    expect(app.texts("id:terminal-context-source")[0]).toBe("Terminal 2 · 2 lines");
+    expect(app.texts("id:terminal-context-preview")[0]).toContain(
+      "pane two line one",
+    );
+    expect(app.texts("id:terminal-context-preview")[0]).not.toContain("alpha one");
+    await app.press("id:terminal-context-insert");
+    await app.waitFor("id:terminal-context-panel", { state: "gone" });
+    await app.waitUntil(() =>
+      app.texts("id:fix-draft-a").some((text) =>
+        text.includes("> `Terminal 2 lines 1-2`"),
+      ),
+    );
+    const draftAfterPane = app.texts("id:fix-draft-a")[0]!;
+    expect(draftAfterPane).toContain("pane two line one\npane two line two");
+    expect(draftAfterPane).not.toContain("alpha one");
+    expect(app.texts("id:fix-draft-b")[0]).toBe("Thread B draft untouched");
+
+    // Switching threads closes the panel without writing to either thread.
+    await app.press("id:terminal-select-term-2");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-panel");
+    await app.press("id:fix-thread-b");
+    await app.waitFor("id:terminal-context-panel", { state: "gone" });
+    expect(app.texts("id:fix-draft-a")[0]).toBe(draftAfterPane);
+    expect(app.texts("id:fix-draft-b")[0]).toBe("Thread B draft untouched");
+
+    // Environment B captures and writes only its own thread draft.
+    await app.press("id:fix-env-b");
+    await app.waitFor("id:terminal-empty");
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-context-lines-1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("secret unselected")),
+    );
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-panel");
+    await app.clear("id:terminal-context-start");
+    await app.type("id:terminal-context-start", "1");
+    await app.clear("id:terminal-context-end");
+    await app.type("id:terminal-context-end", "1");
+    await app.press("id:terminal-context-insert");
+    await app.waitFor("id:terminal-context-panel", { state: "gone" });
+    await app.waitUntil(() =>
+      app.texts("id:fix-draft-env-b").some((text) =>
+        text.includes("> `Terminal 1 line 1`"),
+      ),
+    );
+    const envBDraft = app.texts("id:fix-draft-env-b")[0]!;
+    expect(envBDraft.startsWith("Env B draft")).toBe(true);
+    expect(envBDraft).toContain("alpha one");
+    expect(envBDraft).not.toContain("secret unselected");
+    expect(app.texts("id:fix-draft-a")[0]).toBe(draftAfterPane);
+    expect(app.texts("id:fix-draft-b")[0]).toBe("Thread B draft untouched");
+
+    // Returning to environment A thread A preserves its earlier draft.
+    await app.press("id:fix-thread-a");
+    await app.waitUntil(() =>
+      app.texts("id:fix-draft-a").some((text) => text.includes("Terminal 2 lines 1-2")),
+    );
+    expect(app.texts("id:fix-draft-a")[0]).toBe(draftAfterPane);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a failed save after draft publication does not offer a duplicate insertion", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-surface-term-1");
+    await app.press("id:fix-context-lines-1");
+    await app.waitUntil(() => app.texts().some(text => text.includes("alpha one")));
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-insert");
+    await app.press("id:fix-fail-save");
+    await app.press("id:terminal-context-insert");
+    await app.waitUntil(() => app.texts().some(text => text.includes("Draft could not be saved")));
+    expect(app.shows("id:terminal-context-panel")).toBe(false);
+    expect(app.texts("id:fix-draft-a")[0]!.split("alpha one").length).toBe(2);
   } finally {
     app.dispose();
   }

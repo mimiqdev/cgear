@@ -10,7 +10,7 @@ import {
   token,
   View,
 } from "nsh";
-import { AlertDialog, Button, Terminal, type TerminalRef } from "nsh/base";
+import { AlertDialog, Button, Input, Terminal, type TerminalRef } from "nsh/base";
 
 import type {
   EnvironmentId,
@@ -48,6 +48,14 @@ import {
   type TerminalStorageLike,
 } from "./terminalPanes";
 import { terminalPaletteForScheme } from "./terminalTheme";
+import {
+  TERMINAL_CONTEXT_TEXT_MAX_CHARS,
+  appendTerminalContextToDraft,
+  formatTerminalContextLabel,
+  resolveTerminalContextSelection,
+  terminalContextSnapshotLines,
+  type TerminalContextRangeResult,
+} from "./terminalContext";
 
 export interface TerminalTabProps {
   registry: ClientRegistry;
@@ -61,6 +69,16 @@ interface AttachedTerminal {
   readonly threadId: ThreadId;
 }
 
+interface TerminalContextPanelState {
+  readonly token: number;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly epoch: number;
+  readonly terminalId: TerminalId;
+  readonly terminalLabel: string;
+  readonly lines: readonly string[];
+}
+
 function TerminalPane(props: {
   terminalId: TerminalId;
   label: string;
@@ -72,8 +90,10 @@ function TerminalPane(props: {
   onActivate: () => void;
   onData: (data: string) => void;
   onResize: (cols: number, rows: number) => void;
+  onRegisterApi: (terminalId: TerminalId, api: TerminalRef) => () => void;
 }) {
   let terminalApi: TerminalRef | null = null;
+  let unregisterApi: (() => void) | null = null;
   let cursor: TerminalOutputCursor = EMPTY_TERMINAL_OUTPUT_CURSOR;
   let lastSentCols = 0;
   let lastSentRows = 0;
@@ -113,6 +133,8 @@ function TerminalPane(props: {
   });
 
   cleanup(() => {
+    unregisterApi?.();
+    unregisterApi = null;
     terminalApi = null;
   });
 
@@ -132,11 +154,14 @@ function TerminalPane(props: {
       <View class="flex-1 min-h-0 min-w-0 p-1">
         <Terminal
           ref={(api) => {
+            unregisterApi?.();
+            unregisterApi = null;
             if (api === null || api === undefined) {
               terminalApi = null;
               return;
             }
             terminalApi = api;
+            unregisterApi = props.onRegisterApi(props.terminalId, api);
             cursor = EMPTY_TERMINAL_OUTPUT_CURSOR;
             lastSentCols = 0;
             lastSentRows = 0;
@@ -190,6 +215,13 @@ export function TerminalTab(props: TerminalTabProps) {
   const creating = signal(false);
   const closingId = signal<TerminalId | null>(null);
   const confirmingCloseId = signal<TerminalId | null>(null);
+  const contextPanel = signal<TerminalContextPanelState | null>(null);
+  const contextStartLine = signal("1");
+  const contextEndLine = signal("1");
+  const contextCapturing = signal(false);
+  const contextAppending = signal(false);
+  const contextError = signal<string | null>(null);
+  const contextStatus = signal<string | null>(null);
 
   let currentContextKey: string | null = null;
   let contextEpoch = 0;
@@ -197,6 +229,31 @@ export function TerminalTab(props: TerminalTabProps) {
   let listController: AbortController | null = null;
   let persistedLayoutForContext: TerminalLayoutState = createEmptyTerminalLayout();
   const attached = new Map<TerminalId, AttachedTerminal>();
+  const terminalApis = new Map<TerminalId, TerminalRef>();
+  let contextToken = 0;
+  let activeAppendToken: number | null = null;
+
+  const registerTerminalApi = (
+    terminalId: TerminalId,
+    api: TerminalRef,
+  ): (() => void) => {
+    terminalApis.set(terminalId, api);
+    return () => {
+      if (terminalApis.get(terminalId) === api) terminalApis.delete(terminalId);
+    };
+  };
+
+  const resetTerminalContextPanel = (clearStatus: boolean) => {
+    contextToken += 1;
+    activeAppendToken = null;
+    contextPanel.set(null);
+    contextStartLine.set("1");
+    contextEndLine.set("1");
+    contextCapturing.set(false);
+    contextAppending.set(false);
+    contextError.set(null);
+    if (clearStatus) contextStatus.set(null);
+  };
 
   const isCurrentContext = (env: EnvironmentId, tid: ThreadId, epoch: number) =>
     epoch === contextEpoch &&
@@ -321,6 +378,8 @@ export function TerminalTab(props: TerminalTabProps) {
     creating.set(false);
     closingId.set(null);
     confirmingCloseId.set(null);
+    resetTerminalContextPanel(true);
+    terminalApis.clear();
     persistedLayoutForContext =
       env !== null && tid !== null
         ? readTerminalLayout(storage, env, tid)
@@ -353,9 +412,26 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   });
 
+  effect(() => {
+    const panel = contextPanel();
+    if (panel === null) return;
+    const env = environmentId();
+    const tid = threadId();
+    const present =
+      env === panel.environmentId &&
+      tid === panel.threadId &&
+      contextEpoch === panel.epoch &&
+      layout().terminalIds.includes(panel.terminalId) &&
+      terminals().some((entry) => entry.id === panel.terminalId);
+    if (!present) resetTerminalContextPanel(false);
+  });
+
   cleanup(() => {
     listController?.abort();
     listController = null;
+    contextToken += 1;
+    activeAppendToken = null;
+    terminalApis.clear();
     detachAttached();
   });
 
@@ -398,6 +474,178 @@ export function TerminalTab(props: TerminalTabProps) {
   const labelFor = (terminalId: TerminalId): string => {
     const index = layout().terminalIds.indexOf(terminalId);
     return terminalLabel(terminalId, Math.max(0, index));
+  };
+
+  const contextPreview = computed<TerminalContextRangeResult | null>(() => {
+    const panel = contextPanel();
+    if (panel === null) return null;
+    return resolveTerminalContextSelection(
+      {
+        terminalId: panel.terminalId,
+        terminalLabel: panel.terminalLabel,
+        lines: panel.lines,
+      },
+      contextStartLine(),
+      contextEndLine(),
+    );
+  });
+  const contextSelection = computed(() => {
+    const preview = contextPreview();
+    return preview !== null && preview.ok ? preview.selection : null;
+  });
+  const contextRangeError = computed(() => {
+    const preview = contextPreview();
+    return preview !== null && !preview.ok ? preview.error : null;
+  });
+  const contextTruncated = computed(() => {
+    const preview = contextPreview();
+    return preview !== null && preview.ok && preview.truncated;
+  });
+  const contextOriginalChars = computed(() => {
+    const preview = contextPreview();
+    return preview !== null && preview.ok ? preview.originalChars : 0;
+  });
+
+  const closeTerminalContextPanel = () => {
+    if (contextAppending()) return;
+    resetTerminalContextPanel(false);
+  };
+
+  const openTerminalContextPanel = async () => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || contextCapturing()) return;
+    const terminalId = layout().activeTerminalId;
+    const info =
+      terminalId === ""
+        ? null
+        : (terminals().find((entry) => entry.id === terminalId) ?? null);
+    const api = terminalId === "" ? undefined : terminalApis.get(terminalId);
+    if (info === null || api === undefined) {
+      actionError.set("The active terminal is not ready yet.");
+      return;
+    }
+    const epoch = contextEpoch;
+    const token = ++contextToken;
+    activeAppendToken = null;
+    contextPanel.set(null);
+    contextStartLine.set("1");
+    contextEndLine.set("1");
+    contextError.set(null);
+    contextStatus.set(null);
+    contextAppending.set(false);
+    contextCapturing.set(true);
+    try {
+      const raw = await api.text();
+      if (
+        token !== contextToken ||
+        !isCurrentContext(env, tid, epoch) ||
+        !layout().terminalIds.includes(terminalId) ||
+        !terminals().some((entry) => entry.id === terminalId)
+      ) {
+        return;
+      }
+      const terminalLabelValue = labelFor(terminalId);
+      const lines = terminalContextSnapshotLines(raw);
+      if (lines.length === 0) {
+        actionError.set("The active terminal has no output to add.");
+        return;
+      }
+      contextPanel.set({
+        token,
+        environmentId: env,
+        threadId: tid,
+        epoch,
+        terminalId,
+        terminalLabel: terminalLabelValue,
+        lines,
+      });
+      contextStartLine.set(String(Math.max(1, lines.length - 9)));
+      contextEndLine.set(String(lines.length));
+      actionError.set(null);
+    } catch (snapshotError) {
+      if (token === contextToken && isCurrentContext(env, tid, epoch)) {
+        actionError.set(describeError(snapshotError));
+      }
+    } finally {
+      if (token === contextToken) contextCapturing.set(false);
+    }
+  };
+
+  const appendTerminalContext = async () => {
+    const panel = contextPanel();
+    const preview = contextPreview();
+    if (
+      panel === null ||
+      preview === null ||
+      !preview.ok ||
+      contextAppending()
+    ) {
+      return;
+    }
+    const env = environmentId();
+    const tid = threadId();
+    if (
+      env === null ||
+      tid === null ||
+      env !== panel.environmentId ||
+      tid !== panel.threadId ||
+      contextEpoch !== panel.epoch
+    ) {
+      resetTerminalContextPanel(false);
+      actionError.set("The terminal snapshot is no longer in the active thread.");
+      return;
+    }
+    if (
+      !layout().terminalIds.includes(panel.terminalId) ||
+      !terminals().some((entry) => entry.id === panel.terminalId)
+    ) {
+      resetTerminalContextPanel(false);
+      actionError.set("The terminal snapshot is no longer available.");
+      return;
+    }
+    const token = panel.token;
+    const epoch = contextEpoch;
+    activeAppendToken = token;
+    contextAppending.set(true);
+    contextError.set(null);
+    const existing = props.registry.getDraft(panel.environmentId, panel.threadId);
+    const next = appendTerminalContextToDraft(existing, preview.selection);
+    try {
+      await props.registry.setDraft(panel.environmentId, panel.threadId, next);
+      if (
+        activeAppendToken !== token ||
+        contextPanel()?.token !== token ||
+        !isCurrentContext(panel.environmentId, panel.threadId, epoch)
+      ) {
+        return;
+      }
+      contextPanel.set(null);
+      contextError.set(null);
+      contextStatus.set(
+        `Added ${formatTerminalContextLabel(preview.selection)} to the composer draft.`,
+      );
+    } catch (appendError) {
+      if (
+        activeAppendToken === token &&
+        contextPanel()?.token === token &&
+        isCurrentContext(panel.environmentId, panel.threadId, epoch)
+      ) {
+        // setDraft publishes the in-memory draft before awaiting storage. Retrying
+        // an already visible insertion would duplicate the terminal excerpt.
+        if (props.registry.getDraft(panel.environmentId, panel.threadId) !== existing) {
+          contextPanel.set(null);
+          actionError.set("Draft could not be saved on this device. Check the composer before leaving this thread.");
+        } else {
+          contextError.set(describeError(appendError));
+        }
+      }
+    } finally {
+      if (activeAppendToken === token) {
+        activeAppendToken = null;
+        contextAppending.set(false);
+      }
+    }
   };
 
   const refreshTerminals = () => {
@@ -604,6 +852,18 @@ export function TerminalTab(props: TerminalTabProps) {
           <UiButton
             size="xs"
             variant="secondary"
+            label={contextCapturing() ? "Reading…" : "Add to chat"}
+            accessibilityLabel="Add terminal snapshot to composer draft"
+            busy={contextCapturing()}
+            disabled={
+              activeTerminal() === null || contextCapturing() || contextAppending()
+            }
+            onPress={() => void openTerminalContextPanel()}
+            testID="terminal-context-open"
+          />
+          <UiButton
+            size="xs"
+            variant="secondary"
             label="Split right"
             accessibilityLabel={splitHorizontalLabel()}
             disabled={
@@ -649,6 +909,143 @@ export function TerminalTab(props: TerminalTabProps) {
             testID="terminal-close-active"
           />
         </View>
+        <If when={contextStatus()}>
+          {(status) => (
+            <Text
+              testID="terminal-context-status"
+              role="status"
+              class="text-xs text-emerald-700 dark:text-emerald-300"
+            >
+              {status()}
+            </Text>
+          )}
+        </If>
+        <If when={contextPanel()}>
+          {(panel) => (
+            <View
+              testID="terminal-context-panel"
+              class="gap-1.5 rounded-md border border-border/70 bg-muted/30 p-2"
+            >
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Text class="text-xs font-medium text-foreground">
+                  Terminal snapshot
+                </Text>
+                <Text
+                  testID="terminal-context-source"
+                  class="text-xs text-muted-foreground"
+                >
+                  {`${panel().terminalLabel} · ${panel().lines.length} lines`}
+                </Text>
+                <View class="flex-1 min-w-0" />
+              </View>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Text class="text-[11px] text-muted-foreground">Lines</Text>
+                <Input
+                  value={contextStartLine()}
+                  onChange={({ value }) => {
+                    contextStartLine.set(value);
+                    contextError.set(null);
+                  }}
+                  placeholder="Start"
+                  accessibilityLabel="Start line"
+                  autoFocus
+                  selectTextOnFocus
+                  submitBehavior="submit"
+                  testID="terminal-context-start"
+                  class="h-6 w-14 rounded border border-input bg-background px-1.5 text-xs font-mono text-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                />
+                <Text class="text-[11px] text-muted-foreground">–</Text>
+                <Input
+                  value={contextEndLine()}
+                  onChange={({ value }) => {
+                    contextEndLine.set(value);
+                    contextError.set(null);
+                  }}
+                  placeholder="End"
+                  accessibilityLabel="End line"
+                  selectTextOnFocus
+                  submitBehavior="submit"
+                  testID="terminal-context-end"
+                  class="h-6 w-14 rounded border border-input bg-background px-1.5 text-xs font-mono text-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                />
+                <Text class="text-[11px] text-muted-foreground">
+                  {`of ${panel().lines.length}`}
+                </Text>
+              </View>
+              <If when={contextError()}>
+                {(message) => (
+                  <Text
+                    testID="terminal-context-error"
+                    class="text-xs text-red-700 dark:text-red-300"
+                  >
+                    {message()}
+                  </Text>
+                )}
+              </If>
+              <If when={contextRangeError()}>
+                {(message) => (
+                  <Text
+                    testID="terminal-context-range-error"
+                    class="text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    {message()}
+                  </Text>
+                )}
+              </If>
+              <If when={contextSelection()}>
+                {(selection) => (
+                  <View class="gap-1">
+                    <Text
+                      testID="terminal-context-range-label"
+                      class="text-[11px] text-muted-foreground"
+                    >
+                      {formatTerminalContextLabel(selection())}
+                    </Text>
+                    <Scroll
+                      style={{ maxHeight: 120 }}
+                      class="rounded border border-border/60 bg-background"
+                      contentClass="p-1.5"
+                    >
+                      <Text
+                        testID="terminal-context-preview"
+                        class="text-xs font-mono select-text text-foreground"
+                      >
+                        {selection().text}
+                      </Text>
+                    </Scroll>
+                    <If when={contextTruncated()}>
+                      <Text
+                        testID="terminal-context-truncated"
+                        class="text-[11px] text-amber-700 dark:text-amber-300"
+                      >
+                        {`Selection is ${contextOriginalChars()} characters; the excerpt is truncated to ${TERMINAL_CONTEXT_TEXT_MAX_CHARS}.`}
+                      </Text>
+                    </If>
+                  </View>
+                )}
+              </If>
+              <View class="flex-row flex-wrap items-center justify-end gap-1.5">
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label="Cancel"
+                  disabled={contextAppending()}
+                  onPress={closeTerminalContextPanel}
+                  testID="terminal-context-cancel"
+                />
+                <UiButton
+                  size="xs"
+                  variant="primary"
+                  label={contextAppending() ? "Adding…" : "Add to composer"}
+                  busy={contextAppending()}
+                  disabled={contextSelection() === null || contextAppending()}
+                  onPress={() => void appendTerminalContext()}
+                  testID="terminal-context-insert"
+                />
+              </View>
+            </View>
+          )}
+        </If>
       </View>
 
       <View class="flex-1 min-h-0 gap-2 p-2">
@@ -701,6 +1098,7 @@ export function TerminalTab(props: TerminalTabProps) {
                           onActivate={() => activateTerminal(id())}
                           onData={(data) => handleInput(id(), data)}
                           onResize={(cols, rows) => handleResize(id(), cols, rows)}
+                          onRegisterApi={registerTerminalApi}
                         />
                       )}
                     </If>

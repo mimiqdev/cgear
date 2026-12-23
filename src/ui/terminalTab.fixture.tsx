@@ -1,4 +1,4 @@
-import { mount, signal, Storage, Text, View } from "nsh";
+import { computed, mount, signal, Storage, Text, View } from "nsh";
 import { Button } from "nsh/base";
 
 import type {
@@ -89,6 +89,7 @@ export function TerminalTabFixture() {
   const log = signal<string[]>([]);
   const inputLog = signal<string[]>([]);
   let environmentId: string | null = null;
+  let envBId: string | null = null;
 
   const sessionsByKey = new Map<string, TerminalSessionInfo[]>();
   const countersByKey = new Map<string, number>();
@@ -135,6 +136,39 @@ export function TerminalTabFixture() {
         detail: makeDetail(thread),
       });
     }
+    const savedB = await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 7432,
+      useTls: false,
+      code: "terminal-fixture-b",
+      deviceLabel: "Terminal Fixture B",
+    });
+    envBId = savedB.environmentId;
+    const internalConnectionsB = (
+      registry as unknown as {
+        connections?: Map<
+          string,
+          { supervisor: { stop: (opts?: { preserveStoreState?: boolean }) => Promise<void> } }
+        >;
+      }
+    ).connections;
+    await internalConnectionsB
+      ?.get(savedB.environmentId)
+      ?.supervisor.stop({ preserveStoreState: true });
+    const storeB = registry.getStore(savedB.environmentId)!;
+    storeB.connectionState.set("connected");
+    const threadB = makeThread("t-env-b", "Terminal Env B Thread");
+    storeB.applyShellMessage({
+      type: "snapshot",
+      seq: 5,
+      projects: [project],
+      threads: [threadB],
+    });
+    storeB.applyThreadMessage(threadB.id, {
+      type: "snapshot",
+      seq: 2,
+      detail: makeDetail(threadB),
+    });
     registry.selectEnvironmentProjectThread(saved.environmentId, project.id, "t-a");
     ready.set(true);
   };
@@ -226,6 +260,23 @@ export function TerminalTabFixture() {
     if (environmentId === null) return;
     registry.selectEnvironmentProjectThread(environmentId, project.id, tid);
   };
+  const selectEnvB = () => {
+    if (envBId === null) return;
+    registry.selectEnvironmentProjectThread(envBId, project.id, "t-env-b");
+  };
+
+  const draftA = computed(() => {
+    registry.draftRevision();
+    return environmentId === null ? "" : registry.getDraft(environmentId, "t-a");
+  });
+  const draftThreadB = computed(() => {
+    registry.draftRevision();
+    return environmentId === null ? "" : registry.getDraft(environmentId, "t-b");
+  });
+  const draftEnvB = computed(() => {
+    registry.draftRevision();
+    return envBId === null ? "" : registry.getDraft(envBId, "t-env-b");
+  });
 
   return (
     <View class="flex-1 bg-background p-2 gap-2" style={{ height: 720 }}>
@@ -238,6 +289,48 @@ export function TerminalTabFixture() {
         </Button>
         <Button testID="fix-thread-b" onPress={() => selectThread("t-b")}>
           <Text class="text-xs">Thread B</Text>
+        </Button>
+        <Button testID="fix-env-b" onPress={selectEnvB}>
+          <Text class="text-xs">Env B</Text>
+        </Button>
+        <Button testID="fix-fail-save" onPress={() => {
+          const original = registry.setDraft.bind(registry);
+          registry.setDraft = async (env, tid, text) => {
+            registry.setDraft = original;
+            await original(env, tid, text);
+            throw new Error("Simulated storage failure after draft publication");
+          };
+        }}>Fail next save</Button>
+        <Button testID="fix-seed-draft-a" onPress={() => {
+          if (environmentId !== null) {
+            void registry.setDraft(environmentId, "t-a", "Existing A draft\n  keep spacing");
+          }
+        }}>
+          <Text class="text-xs">Seed draft A</Text>
+        </Button>
+        <Button testID="fix-seed-draft-b" onPress={() => {
+          if (environmentId !== null) {
+            void registry.setDraft(environmentId, "t-b", "Thread B draft untouched");
+          }
+        }}>
+          <Text class="text-xs">Seed draft B</Text>
+        </Button>
+        <Button testID="fix-seed-draft-env-b" onPress={() => {
+          if (envBId !== null) {
+            void registry.setDraft(envBId, "t-env-b", "Env B draft");
+          }
+        }}>
+          <Text class="text-xs">Seed draft Env B</Text>
+        </Button>
+        <Button testID="fix-context-lines-1" onPress={() =>
+          emit("term-1", "alpha one\r\nbravo `tick` two\r\ngamma three\r\nsecret unselected\r\n")
+        }>
+          <Text class="text-xs">Context lines 1</Text>
+        </Button>
+        <Button testID="fix-context-lines-2" onPress={() =>
+          emit("term-2", "pane two line one\r\npane two line two\r\n")
+        }>
+          <Text class="text-xs">Context lines 2</Text>
         </Button>
         <Button testID="fix-remount" onPress={() => mounted.update((value) => !value)}>
           <Text class="text-xs">Remount</Text>
@@ -309,6 +402,17 @@ export function TerminalTabFixture() {
       <Text testID="fix-inputs" class="text-[10px] font-mono text-muted-foreground">
         {inputLog().join(" || ")}
       </Text>
+      <View class="flex-row flex-wrap gap-2">
+        <Text testID="fix-draft-a" class="text-[10px] font-mono text-muted-foreground">
+          {draftA()}
+        </Text>
+        <Text testID="fix-draft-b" class="text-[10px] font-mono text-muted-foreground">
+          {draftThreadB()}
+        </Text>
+        <Text testID="fix-draft-env-b" class="text-[10px] font-mono text-muted-foreground">
+          {draftEnvB()}
+        </Text>
+      </View>
 
       <View class="flex-1 min-h-0 rounded-md border border-border">
         <If when={ready() && mounted()}>

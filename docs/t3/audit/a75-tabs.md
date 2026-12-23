@@ -136,3 +136,5 @@ fixture 使用真实 `ClientRegistry`、内存存储与假网络/空文件终端
 核对 T3 Code `739704f1` 的 packages/shared/src/keybindings.ts、apps/web/src/closedViewStore.ts、reopenClosedView.ts 和 components/ReopenClosedViewShortcut.tsx。新增可配置的 view.reopenClosed。Mod+Shift+T 按最近关闭顺序回到原环境与原线程，展开收起的检查器并聚焦对应标签。批量关闭优先恢复活动项。上限 20，终端不进入全局历史。子线程与预览仅在内存记录，重开预览不恢复地址。原加号菜单仍按线程工作。
 
 无头验证跨线程恢复、空历史、加载等待、已删除目标跳过、遗忘环境、20 项上限和持久化边界。浏览器或系统可能保留默认组合，可在设置中改键。独立文件或 PR 资源恢复仍依赖对应标签模型。
+
+隔离 Chromium 的 panel-reopen 通过。中键关闭 Peers 后按 Control+Shift+T，Peers 重新出现且 Files 保留。真实浏览器保留快捷键的情况仍需按宿主验证。

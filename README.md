@@ -39,6 +39,8 @@ In Changes, use **Retry push** or **Retry PR** after a partial commit succeeds. 
 
 Terminal reconnects resume from the last received UTF-8 byte while the session is retained. If the cursor expires, a snapshot replaces prior output with up to 256 KiB of history.
 
+In **Terminal**, choose **Add to chat** to freeze the active pane’s output. Review the line range before adding it to your draft. Only the excerpt goes into the draft. This does not submit a message.
+
 Use **Ctrl+Shift+T** (Mac **Cmd+Shift+T**) to reopen a closed inspector tab in its original thread. Terminal tabs stay out of this shortcut. If your browser reserves it, change “Reopen closed tab” in Settings.
 
 Open **Files** from the inspector’s **+** menu to search file names, contents or ignored paths. Files larger than 1 MiB open as read-only previews. If a file changes again before you confirm an overwrite, review the new disk version before saving.

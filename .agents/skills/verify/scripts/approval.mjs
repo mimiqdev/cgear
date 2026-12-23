@@ -308,11 +308,22 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         const ids = await surfaces.evaluateAll(nodes => nodes.map(n => n.dataset.testid.slice("terminal-surface-".length)));
         for (const [index, id] of ids.entries()) {
           await client.getByTestId("terminal-surface-" + id).click();
-          await client.keyboard.type("exit " + (index + 3));
+          await client.keyboard.type("printf '%s%s\\n' A29_ pane" + index + "; exit " + (index + 3));
           await client.keyboard.press("Enter");
           await client.getByTestId("terminal-exited-" + id).getByText("Process exited (code " + (index + 3) + ").", { exact: true }).waitFor();
         }
         record("terminal-panes", ids.length === 2 && ids[0] !== ids[1], "two real PTYs accept keyboard input and show separate exit codes");
+        const draft = client.getByTestId("composer-input").locator("textarea");
+        await draft.fill("keep my draft");
+        await client.getByTestId("terminal-context-open").click();
+        await client.getByTestId("terminal-context-preview").filter({ hasText: "A29_pane1" }).waitFor();
+        await client.getByTestId("terminal-context-insert").click();
+        await client.getByTestId("terminal-context-status").waitFor();
+        const withContext = await draft.inputValue();
+        record("terminal-context", withContext.startsWith("keep my draft\n\n") &&
+          withContext.includes("A29_pane1") && !withContext.includes("A29_pane0"),
+          "only the active PTY excerpt is appended to the existing composer draft");
+        await draft.fill("");
         const openScripts = client.getByTestId("header-project-scripts");
         const verifyScript = client.getByTestId("project-script-cgear:verify");
         await openScripts.click();
