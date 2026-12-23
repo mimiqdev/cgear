@@ -53,6 +53,12 @@ The driver exercises the real user path on an isolated server:
 5. Sends a goal, restarts the isolated server and verifies that the goal remains active with a server-created agent run. Provider completion, thread forks, MCP configuration, scheduler changes and session management require separate checks.
 6. Tears down ONLY the PID(s) it started and removes the temp `--data-dir`.
 
+## Composer browser check
+
+Run `node .agents/skills/verify/scripts/drive.mjs --composer` separately for the packaged Web UI. It uses the same isolated launch and doctor checks, pairs through Chromium, creates a thread and checks the first Mod+S stash and single-entry restore. It then resizes in both directions and tests whether the editor and Send button can receive pointer events at their centers without sending a message. Inspect the six screenshots and `summary.json` in the printed evidence directory. Any failed check exits nonzero.
+
+This optional mode needs Node-resolvable `playwright-core` and its Chromium. Set `PLAYWRIGHT_CORE` to an absolute module directory or `CHROMIUM_PATH` to an installed Chromium executable when using standalone installations. The default API run does not load Playwright.
+
 For deeper multi-host PeerLink / Handoff / PTY / Checkpoint proofs, also run:
 ```bash
 node scripts/verify-mvp.mjs

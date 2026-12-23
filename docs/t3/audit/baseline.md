@@ -36,3 +36,7 @@
 - `node scripts/check-repo.mjs` 通过 5 项结构检查。`nsh check` 通过。`nsh test` 通过 38 项，其中 [ui.test.tsx](../../../src/ui/ui.test.tsx) 仅有一个配对交互测试。
 - `node .agents/skills/verify/scripts/drive.mjs` 隔离实例通过 12 项检查。本机证据目录为 `.agents/skills/verify/.evidence/2026-12-23T09-28-39-110Z/`。覆盖配对、线程创建与修改回执、分支、磁盘文件还原、设置读取、新邀请码和重启后活动目标的续跑记录。没有验证续跑后的模型输出、跨设备审批或线程分叉。
 - 以上未覆盖 Linux 原生窗口、真实多机、所有服务商及逐像素对照。当前页记录基线，后续修复需附独立复测证据。
+
+## 2026-12-23 双向缩放复测
+
+执行 `node .agents/skills/verify/scripts/drive.mjs --composer`，依赖见[验证说明](../../../.agents/skills/verify/SKILL.md#composer-browser-check)。全新 Chromium 会话通过真实页面配对，检查控件中心点命中与草稿保持，未点击发送。初始 1440 → 1024 时发送按钮被遮挡，768 时恢复，390 时超出视口。由 390 → 1024 放大后输入框宽 681px，发送按钮左边界 961px，命中通过。相同宽度的不同结果与检查器收起后未自动展开一致。六次缩放均保留输入文字。首次 Ctrl+S 未清空草稿，故单条恢复未执行。浏览器脚本按预期报告三项失败，独立运行默认 API 检查 12 项通过。证据分别在本机 `.agents/skills/verify/.evidence/` 下的 `2026-12-23T09-34-19-077Z` 和 `2026-12-23T09-34-11-681Z`。

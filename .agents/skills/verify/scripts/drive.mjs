@@ -160,6 +160,26 @@ try {
     { encoding: "utf8" },
   );
   const invite = JSON.parse(inviteRaw);
+  if (process.argv.includes("--composer")) {
+    const { checkComposer } = await import("./composer.mjs");
+    await checkComposer({ baseUrl, code: invite.code, evidenceDir, record });
+  } else {
+    await checkApi(invite);
+  }
+} catch (error) {
+  summary.passed = false;
+  console.error(error);
+} finally {
+  await stopChild(server);
+  logStream.end();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  fs.writeFileSync(path.join(evidenceDir, "summary.json"), JSON.stringify(summary, null, 2));
+}
+
+console.log(`\nEvidence saved to: ${evidenceDir}`);
+process.exitCode = summary.passed ? 0 : 1;
+
+async function checkApi(invite) {
   const pairRes = await fetch(`${baseUrl}/api/pairing/exchange`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -174,7 +194,7 @@ try {
     "content-type": "application/json",
   };
 
-  // 4. Projects + Thread create / rename / pin / fork
+  // 4. Projects + Thread create / rename / pin
   const projectsRes = await fetch(`${baseUrl}/api/projects`, { headers: authHeaders });
   const projects = await projectsRes.json();
   const project = projects[0];
@@ -239,7 +259,7 @@ try {
   const restoredText = fs.readFileSync(path.join(projectDir, "README.md"), "utf8");
   record("vcs-discard-file", discardRes.status === 200 && restoredText === "# Sample Verify Repo\n", "README.md restored");
 
-  // 6. Settings, MCP, Scheduled Tasks & Web Invite API
+  // 6. Settings read and Web Invite API
   const settingsRes = await fetch(`${baseUrl}/api/settings`, { headers: authHeaders });
   const settings = await settingsRes.json();
   record("settings-api", settingsRes.status === 200 && typeof settings.autoTitleEnabled === "boolean", `autoTitle=${settings.autoTitleEnabled}`);
@@ -286,12 +306,4 @@ try {
     Boolean(resumedRun) && threadAfter.thread?.goal?.status === "active",
     `runs=${threadAfter.runs?.length ?? 0} resumedRun=${resumedRun?.id ?? "none"}`,
   );
-} finally {
-  await stopChild(server);
-  logStream.end();
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
-  fs.writeFileSync(path.join(evidenceDir, "summary.json"), JSON.stringify(summary, null, 2));
 }
-
-console.log(`\nEvidence saved to: ${evidenceDir}`);
-process.exit(summary.passed ? 0 : 1);
