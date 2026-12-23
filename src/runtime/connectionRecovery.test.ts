@@ -729,7 +729,7 @@ test("dead half-open socket probe timeout reconnects immediately, restores main+
       { type: "subscribeThread", threadId: "t-main", afterSeq: 8 },
       { type: "subscribeThread", threadId: "t-side", afterSeq: 15 },
       { type: "subscribePeerThread", linkId: "link-1", remoteThreadId: "rt-1", afterSeq: 3 },
-      { type: "terminalAttach", threadId: "t-main", terminalId: "term-1" },
+      { type: "terminalAttach", threadId: "t-main", terminalId: "term-1", maxHistoryBytes: 262144 },
     ]);
 
     // Stale callbacks from socket #1 must NOT corrupt store or kill socket #2.
@@ -743,7 +743,7 @@ test("dead half-open socket probe timeout reconnects immediately, restores main+
       seq: 99,
       thread: makeThread("t-main", "p1", "GHOST"),
     });
-    handlers1.onTerminalOutput?.("term-1", "stale-output");
+    handlers1.onTerminalOutput?.({ type: "terminalOutput", terminalId: "term-1", data: "stale-output", sequence: 12, sessionGeneration: "term-1", replace: true });
     handlers1.onTerminalExit?.("term-1", 137);
     handlers1.onPeerThreadEvent?.("link-1", "rt-1", {
       type: "threadUpdated",

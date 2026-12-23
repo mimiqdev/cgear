@@ -141,6 +141,12 @@ pub enum WsClientFrame {
     TerminalAttach {
         thread_id: ThreadId,
         terminal_id: TerminalId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_generation: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_sequence: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_history_bytes: Option<u32>,
     },
     #[serde(rename_all = "camelCase")]
     TerminalInput {
@@ -214,6 +220,9 @@ pub enum WsServerFrame {
     #[serde(rename_all = "camelCase")]
     TerminalOutput {
         terminal_id: TerminalId,
+        session_generation: String,
+        sequence: u64,
+        replace: bool,
         data: String,
     },
     #[serde(rename_all = "camelCase")]

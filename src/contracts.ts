@@ -1516,6 +1516,12 @@ export interface CreateInviteResponse {
 
 export type CommandOutputKind = "replace" | "append";
 
+export interface TerminalReplayOptions {
+  sessionGeneration?: string;
+  afterSequence?: number;
+  maxHistoryBytes?: number;
+}
+
 export type WsClientFrame =
   | { type: "subscribeShell"; afterSeq?: number }
   | { type: "unsubscribeShell" }
@@ -1533,7 +1539,7 @@ export type WsClientFrame =
       itemId: TurnItemId;
     }
   | { type: "dispatchCommand"; requestId: string; command: OrchestrationCommand }
-  | { type: "terminalAttach"; threadId: ThreadId; terminalId: TerminalId }
+  | ({ type: "terminalAttach"; threadId: ThreadId; terminalId: TerminalId } & TerminalReplayOptions)
   | { type: "terminalInput"; terminalId: TerminalId; data: string }
   | { type: "terminalResize"; terminalId: TerminalId; cols: number; rows: number }
   | { type: "terminalDetach"; terminalId: TerminalId }
@@ -1565,7 +1571,7 @@ export type WsServerFrame =
     }
   | { type: "commandResult"; requestId: string; receipt: CommandReceipt }
   | { type: "error"; requestId?: string; error: RpcError }
-  | { type: "terminalOutput"; terminalId: TerminalId; data: string }
+  | { type: "terminalOutput"; terminalId: TerminalId; data: string; sequence: number; sessionGeneration: string; replace: boolean }
   | { type: "terminalExit"; terminalId: TerminalId; exitCode: number | null }
   | {
       type: "peerThreadEvent";

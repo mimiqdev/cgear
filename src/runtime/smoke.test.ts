@@ -607,9 +607,9 @@ test("peer thread messages reuse the detail reducer and stay isolated per link",
 
 test("terminal output accumulates into buffers and records exit codes", () => {
   const store = new EnvironmentStore("env-1");
-  store.applyTerminalOutput("term-1", "hel");
-  store.applyTerminalOutput("term-1", "lo");
-  store.applyTerminalOutput("term-2", "other");
+  store.applyTerminalOutput({ type: "terminalOutput", terminalId: "term-1", sessionGeneration: "term-1", data: "hel", sequence: 3, replace: true });
+  store.applyTerminalOutput({ type: "terminalOutput", terminalId: "term-1", sessionGeneration: "term-1", data: "lo", sequence: 5, replace: false });
+  store.applyTerminalOutput({ type: "terminalOutput", terminalId: "term-2", sessionGeneration: "term-2", data: "other", sequence: 5, replace: true });
 
   const buffers = store.terminalBuffers();
   expect(buffers["term-1"]?.output).toBe("hello");
@@ -2969,4 +2969,26 @@ test("Slice 4: createProjectFromThread, regex file search param, and draftRevisi
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("terminal replay replaces snapshots, ignores duplicates and rejects gaps across generations", () => {
+  const store = new EnvironmentStore("env-1");
+  const apply = (data: string, sequence: number, replace = false, sessionGeneration = "a") =>
+    store.applyTerminalOutput({ type: "terminalOutput", terminalId: "t", data, sequence, replace, sessionGeneration });
+  expect(apply("中文", 6, true)).toBe(true);
+  expect(apply("中文", 6, true)).toBe(true);
+  expect(apply("🦀", 10)).toBe(true);
+  expect(apply("🦀", 10)).toBe(true);
+  expect(apply("!", 13)).toBe(false);
+  expect(apply("!", 11, false, "b")).toBe(false);
+  expect(store.getTerminalBuffer("t")?.output).toBe("中文🦀");
+  expect(store.terminalReplayOptions("t").afterSequence).toBe(10);
+  expect(apply("", 0, true, "b")).toBe(true);
+  expect(store.getTerminalBuffer("t")?.output).toBe("");
+  const text = "x".repeat(262142);
+  expect(apply("🦀" + text, 262146, true, "b")).toBe(true);
+  expect(store.getTerminalBuffer("t")?.output === text).toBe(true);
+  expect(store.getTerminalBuffer("t")?.retainedBytes).toBe(262142);
+  store.clearTerminalBuffer("t");
+  expect(store.terminalReplayOptions("t").afterSequence).toBeUndefined();
 });

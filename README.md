@@ -27,6 +27,8 @@ In the Web composer, a failed image upload keeps the preview and blocks sending 
 
 In Changes, use **Retry push** or **Retry PR** after a partial commit succeeds. These actions check the original branch and commit before continuing. If the connection dropped without a result, check the Git log and remote before repeating the action.
 
+Terminal reconnects resume from the last received UTF-8 byte while the session is retained. If the cursor expires, a snapshot replaces prior output with up to 256 KiB of history.
+
 Open **Files** from the inspector’s **+** menu to search file names, contents or ignored paths. Files larger than 1 MiB open as read-only previews. If a file changes again before you confirm an overwrite, review the new disk version before saving.
 
 Expand a command in the work log to follow its output. The panel retains up to 64 KiB. In Plan mode, an assistant response with a proposed plan block offers Save. Existing files require confirmation. First-time saves require a filesystem that supports hard links.

@@ -527,7 +527,7 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
     expect(newFrames).toContainEqual({ type: "subscribeShell", afterSeq: 7 });
     expect(newFrames).toContainEqual({ type: "subscribeThread", threadId: "t-a" });
     expect(newFrames).toContainEqual({ type: "subscribeThread", threadId: "t-side" });
-    expect(newFrames).toContainEqual({ type: "terminalAttach", threadId: "t-a", terminalId: "term-1" });
+    expect(newFrames).toContainEqual({ type: "terminalAttach", threadId: "t-a", terminalId: "term-1", maxHistoryBytes: 262144 });
     expect(newFrames).toContainEqual({
       type: "subscribePeerThread",
       linkId: "link-1",

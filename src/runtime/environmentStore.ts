@@ -12,6 +12,8 @@ import type {
   ProjectShell,
   ShellStreamMessage,
   TerminalId,
+  TerminalReplayOptions,
+  WsServerFrame,
   ThreadDetail,
   ThreadId,
   ThreadItemsPage,
@@ -39,7 +41,13 @@ function isPeerLinkActive(link: PeerLinkRecord): boolean {
   return link.revokedAt === undefined || link.revokedAt === null;
 }
 
+const TERMINAL_HISTORY_BYTES = 256 * 1024;
+const terminalEncoder = new TextEncoder();
+
 export interface TerminalBuffer {
+  sequence: number;
+  sessionGeneration: string | null;
+  retainedBytes: number;
   terminalId: TerminalId;
   chunks: string[];
   output: string;
@@ -48,7 +56,7 @@ export interface TerminalBuffer {
 }
 
 function emptyTerminalBuffer(terminalId: TerminalId): TerminalBuffer {
-  return { terminalId, chunks: [], output: "", exitCode: null, exited: false };
+  return { terminalId, sequence: 0, sessionGeneration: null, retainedBytes: 0, chunks: [], output: "", exitCode: null, exited: false };
 }
 
 function upsertById<T>(list: readonly T[], value: T, idOf: (entry: T) => string): T[] {
@@ -772,16 +780,47 @@ export class EnvironmentStore {
 
   // --- terminal buffers ----------------------------------------------------
 
-  applyTerminalOutput(terminalId: TerminalId, data: string): void {
-    if (data === "") return;
+  terminalReplayOptions(id: TerminalId): TerminalReplayOptions {
+    const buffer = this.getTerminalBuffer(id);
+    return {
+      maxHistoryBytes: TERMINAL_HISTORY_BYTES,
+      ...(buffer?.sessionGeneration ? {
+        sessionGeneration: buffer.sessionGeneration, afterSequence: buffer.sequence,
+      } : {}),
+    };
+  }
+
+  // Return false on a gap. Reattach from the last contiguous byte.
+  applyTerminalOutput(frame: Extract<WsServerFrame, { type: "terminalOutput" }>): boolean {
+    const { terminalId, data, sequence, sessionGeneration, replace } = frame;
     const current = this.terminalBuffers();
-    const existing = current[terminalId] ?? emptyTerminalBuffer(terminalId);
+    const existing = current[terminalId];
+    const bytes = terminalEncoder.encode(data).length;
+    if (!replace) {
+      if (!existing || existing.sessionGeneration !== sessionGeneration) return false;
+      if (sequence <= existing.sequence) return true;
+      if (sequence - existing.sequence !== bytes) return false;
+    }
+    const base = replace || !existing ? emptyTerminalBuffer(terminalId) : existing;
+    let retainedBytes = base.retainedBytes + bytes;
+    let chunks = [...base.chunks];
+    if (data) chunks.push(data);
+    // Amortize many tiny PTY writes and only re-encode the prefix being evicted.
+    if (chunks.length > 512) chunks = [chunks.slice(0, 256).join(""), ...chunks.slice(256)];
+    while (retainedBytes > TERMINAL_HISTORY_BYTES && chunks.length) {
+      const first = terminalEncoder.encode(chunks[0]!);
+      let cut = Math.min(first.length, retainedBytes - TERMINAL_HISTORY_BYTES);
+      while (cut < first.length && (first[cut]! & 0xc0) === 0x80) cut++;
+      retainedBytes -= cut;
+      if (cut === first.length) chunks.shift();
+      else chunks[0] = new TextDecoder("utf-8", { ignoreBOM: true }).decode(first.subarray(cut));
+    }
     const next: TerminalBuffer = {
-      ...existing,
-      chunks: [...existing.chunks, data],
-      output: existing.output + data,
+      ...base, chunks, retainedBytes, sequence, sessionGeneration,
+      output: retainedBytes === base.retainedBytes + bytes ? base.output + data : chunks.join(""),
     };
     this.terminalBuffers.set({ ...current, [terminalId]: next });
+    return true;
   }
 
   applyTerminalExit(terminalId: TerminalId, exitCode: number | null): void {

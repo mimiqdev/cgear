@@ -719,7 +719,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
     assert_eq!(sessions[0].id, info.id);
     assert!(manager.list_sessions(&ThreadId::new("thread_other")).is_empty());
 
-    let (_initial_snapshot, mut receiver) = manager.attach(&info.id).expect("attach");
+    let (_initial_snapshot, mut receiver) = manager.attach(&info.id, None, usize::MAX).expect("attach");
     manager
         .write_input(&info.id, "printf 'PTY_RESULT:%s\\n' \"$((6*7))\"\n")
         .expect("write input");
@@ -732,7 +732,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
             panic!("timed out waiting for PTY output; got {live_output:?}");
         }
         match tokio::time::timeout(remaining, receiver.recv()).await {
-            Ok(Ok(PtyEvent::Output(text))) => live_output.push_str(&text),
+            Ok(Ok(PtyEvent::Output { data: text, .. })) => live_output.push_str(&text),
             Ok(Ok(PtyEvent::Exit(_))) => continue,
             Ok(Err(_)) => panic!("PTY broadcast closed before expected output"),
             Err(_) => panic!("timed out waiting for PTY output; got {live_output:?}"),
@@ -742,9 +742,9 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
 
     // Detach, then reattach and read buffered output without losing history.
     drop(receiver);
-    let (snapshot, receiver2) = manager.attach(&info.id).expect("reattach");
+    let (snapshot, receiver2) = manager.attach(&info.id, None, usize::MAX).expect("reattach");
     assert!(
-        snapshot.contains("PTY_RESULT:42"),
+        snapshot.data.contains("PTY_RESULT:42"),
         "reattached snapshot did not contain buffered output: {snapshot:?}"
     );
     drop(receiver2);
@@ -756,7 +756,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
 
     manager.close_session(&info.id).expect("close session");
     assert!(manager.list_sessions(&thread_id).is_empty());
-    assert!(manager.attach(&info.id).is_err());
+    assert!(manager.attach(&info.id, None, usize::MAX).is_err());
     // Closing again is idempotent.
     manager.close_session(&info.id).expect("close again");
 }

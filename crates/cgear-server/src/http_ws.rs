@@ -874,7 +874,7 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                         }
                                     }
                                 }
-                                WsClientFrame::TerminalAttach { thread_id, terminal_id } => {
+                                WsClientFrame::TerminalAttach { thread_id, terminal_id, session_generation, after_sequence, max_history_bytes } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
                                     } else {
@@ -892,57 +892,16 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                                 false,
                                             );
                                         } else {
-                                            match state.pty_manager.attach(&terminal_id) {
-                                                Ok((snapshot, mut rx)) => {
-                                                    if let Some(handle) = terminal_tasks.remove(&terminal_id) {
-                                                        handle.abort();
-                                                    }
-                                                    if !snapshot.is_empty() {
-                                                        queue_frame(
-                                                            &out_tx,
-                                                            &WsServerFrame::TerminalOutput {
-                                                                terminal_id: terminal_id.clone(),
-                                                                data: snapshot,
-                                                            },
-                                                        );
-                                                    }
-                                                    let tx = out_tx.clone();
-                                                    let tid = terminal_id.clone();
-                                                    let handle = tokio::spawn(async move {
-                                                        loop {
-                                                            match rx.recv().await {
-                                                                Ok(PtyEvent::Output(data)) => {
-                                                                    if !queue_frame(
-                                                                        &tx,
-                                                                        &WsServerFrame::TerminalOutput {
-                                                                            terminal_id: tid.clone(),
-                                                                            data,
-                                                                        },
-                                                                    ) {
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                Ok(PtyEvent::Exit(exit_code)) => {
-                                                                    let _ = queue_frame(
-                                                                        &tx,
-                                                                        &WsServerFrame::TerminalExit {
-                                                                            terminal_id: tid.clone(),
-                                                                            exit_code,
-                                                                        },
-                                                                    );
-                                                                    break;
-                                                                }
-                                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                                            }
-                                                        }
-                                                    });
-                                                    terminal_tasks.insert(terminal_id, handle);
-                                                }
-                                                Err(err) => {
-                                                    queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
-                                                }
+                                            if let Some(old) = terminal_tasks.remove(&terminal_id) {
+                                                old.abort();
+                                                let _ = old.await;
                                             }
+                                            let after = after_sequence.filter(|_| session_generation.as_deref() == Some(terminal_id.as_str()));
+                                            let handle = tokio::spawn(forward_terminal(
+                                                state.pty_manager.clone(), terminal_id.clone(), out_tx.clone(),
+                                                after, max_history_bytes.unwrap_or(u32::MAX) as usize,
+                                            ));
+                                            terminal_tasks.insert(terminal_id, handle);
                                         }
                                     }
                                 }
@@ -1417,4 +1376,52 @@ async fn serve_web_asset(
         bytes,
     )
         .into_response()
+}
+
+/// A lost broadcast is a gap, not a reason to silently advance the cursor.
+/// Reattach under the PTY lock and replace only when the gap no longer fits.
+async fn forward_terminal(
+    manager: Arc<PtyManager>,
+    terminal_id: TerminalId,
+    tx: mpsc::UnboundedSender<Message>,
+    mut after: Option<u64>,
+    limit: usize,
+) {
+    let send = |data, sequence, replace| queue_frame(&tx, &WsServerFrame::TerminalOutput {
+        terminal_id: terminal_id.clone(),
+        session_generation: terminal_id.to_string(),
+        data, sequence, replace,
+    });
+    let exit = |exit_code| queue_frame(&tx, &WsServerFrame::TerminalExit {
+        terminal_id: terminal_id.clone(), exit_code,
+    });
+    loop {
+        let (snapshot, mut rx) = match manager.attach(&terminal_id, after, limit) {
+            Ok(pair) => pair,
+            Err(err) => {
+                queue_error(&tx, None, "terminal_error", err.to_string(), false);
+                return;
+            }
+        };
+        after = Some(snapshot.sequence);
+        if (snapshot.replace || !snapshot.data.is_empty())
+            && !send(snapshot.data, snapshot.sequence, snapshot.replace) {
+            return;
+        }
+        if !snapshot.running {
+            exit(snapshot.exit_code);
+            return;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(PtyEvent::Output { data, sequence }) => {
+                    if !send(data, sequence, false) { return; }
+                    after = Some(sequence);
+                }
+                Ok(PtyEvent::Exit(code)) => { exit(code); return; }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
 }

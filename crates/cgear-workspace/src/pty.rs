@@ -24,7 +24,7 @@ const PTY_BROADCAST_CAPACITY: usize = 1024;
 /// Event streamed to attached terminal clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
-    Output(String),
+    Output { data: String, sequence: u64 },
     Exit(Option<i32>),
 }
 
@@ -34,6 +34,7 @@ struct SessionState {
     cols: u16,
     rows: u16,
     ring: VecDeque<u8>,
+    sequence: u64,
 }
 
 struct PtySession {
@@ -146,8 +147,61 @@ fn wait_until_exited(session: &PtySession, timeout: Duration) -> bool {
     }
 }
 
+/// Sequence counts the UTF-8 bytes actually delivered, not raw PTY reads.
+/// Each terminal ID names exactly one child process for its entire lifetime.
+#[derive(Debug)]
+pub struct PtySnapshot {
+    pub data: String,
+    pub sequence: u64,
+    pub replace: bool,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+}
+
+fn snapshot(state: &SessionState, after: Option<u64>, limit: usize) -> PtySnapshot {
+    let available = state.ring.len().min(limit);
+    let delta = after.and_then(|seq| state.sequence.checked_sub(seq))
+        .filter(|n| *n <= available as u64).map(|n| n as usize);
+    let valid = delta.filter(|n| *n == 0 || state.ring[state.ring.len() - n] & 0xc0 != 0x80);
+    let mut start = state.ring.len() - valid.unwrap_or(available);
+    while start < state.ring.len() && state.ring[start] & 0xc0 == 0x80 {
+        start += 1;
+    }
+    let bytes = state.ring.range(start..).copied().collect();
+    PtySnapshot {
+        data: String::from_utf8(bytes).expect("ring contains decoded UTF-8"),
+        sequence: state.sequence, replace: valid.is_none(),
+        running: state.running, exit_code: state.exit_code,
+    }
+}
+
+// Keep at most three unfinished UTF-8 bytes for the next read.
+fn decode_ready(pending: &mut Vec<u8>, eof: bool) -> String {
+    let mut end = pending.len();
+    if !eof {
+        let mut pos = 0;
+        while let Err(err) = std::str::from_utf8(&pending[pos..]) {
+            pos += err.valid_up_to();
+            if let Some(len) = err.error_len() { pos += len; }
+            else { end = pos; break; }
+        }
+    }
+    let text = String::from_utf8_lossy(&pending[..end]).into_owned();
+    pending.drain(..end);
+    text
+}
+
+fn publish(session: &PtySession, data: String) {
+    if data.is_empty() { return; }
+    let mut state = lock_state(&session.state);
+    push_ring(&mut state.ring, data.as_bytes());
+    state.sequence += data.len() as u64;
+    let _ = session.tx.send(PtyEvent::Output { data, sequence: state.sequence });
+}
+
 fn reader_loop(fd: libc::c_int, session: Arc<PtySession>) {
     let mut buffer = [0u8; 8192];
+    let mut pending = Vec::new();
     loop {
         let count = unsafe {
             libc::read(
@@ -157,11 +211,8 @@ fn reader_loop(fd: libc::c_int, session: Arc<PtySession>) {
             )
         };
         if count > 0 {
-            let bytes = &buffer[..count as usize];
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            let mut state = lock_state(&session.state);
-            push_ring(&mut state.ring, bytes);
-            let _ = session.tx.send(PtyEvent::Output(text));
+            pending.extend_from_slice(&buffer[..count as usize]);
+            publish(&session, decode_ready(&mut pending, false));
         } else if count == 0 {
             break;
         } else {
@@ -172,6 +223,7 @@ fn reader_loop(fd: libc::c_int, session: Arc<PtySession>) {
             break;
         }
     }
+    publish(&session, decode_ready(&mut pending, true));
     unsafe {
         libc::close(fd);
     }
@@ -375,6 +427,7 @@ impl PtyManager {
                 cols,
                 rows,
                 ring: VecDeque::new(),
+                sequence: 0,
             }),
             tx,
         });
@@ -406,13 +459,13 @@ impl PtyManager {
     pub fn attach(
         &self,
         terminal_id: &TerminalId,
-    ) -> Result<(String, broadcast::Receiver<PtyEvent>)> {
+        after: Option<u64>,
+        max_history_bytes: usize,
+    ) -> Result<(PtySnapshot, broadcast::Receiver<PtyEvent>)> {
         let session = self.get_session(terminal_id)?;
         let state = lock_state(&session.state);
         let receiver = session.tx.subscribe();
-        let buffered: Vec<u8> = state.ring.iter().copied().collect();
-        let snapshot = String::from_utf8_lossy(&buffered).into_owned();
-        Ok((snapshot, receiver))
+        Ok((snapshot(&state, after, max_history_bytes), receiver))
     }
 
     /// Send input bytes to the session's PTY master.
@@ -499,5 +552,44 @@ impl PtyManager {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn split_characters_and_trailing_invalid_bytes() {
+        let mut pending = Vec::new();
+        let mut output = String::new();
+        for &byte in "汉字🦀".as_bytes() {
+            pending.push(byte);
+            output.push_str(&decode_ready(&mut pending, false));
+        }
+        assert_eq!(output, "汉字🦀");
+        pending.extend([0xff, 0xe4]);
+        assert_eq!(decode_ready(&mut pending, false), "�");
+        assert_eq!(decode_ready(&mut pending, true), "�");
+    }
+
+    #[test]
+    fn history_limit_cursor_and_utf8_boundaries() {
+        let mut state = SessionState {
+            running: false, exit_code: Some(7), cols: 80, rows: 24,
+            ring: VecDeque::new(), sequence: 100,
+        };
+        push_ring(&mut state.ring, "abc🦀ok".as_bytes());
+        let snap = snapshot(&state, None, 4);
+        assert_eq!(snap.data, "ok");
+        assert!(snap.replace && !snap.running);
+        assert_eq!(snap.exit_code, Some(7));
+        assert_eq!(snapshot(&state, Some(94), 6).data, "🦀ok");
+        assert!(!snapshot(&state, Some(94), 6).replace);
+        for cursor in [1, 92, 95, 101] {
+            assert!(snapshot(&state, Some(cursor), 6).replace);
+        }
+        assert_eq!(snapshot(&state, None, 0).data, "");
+        assert!(!snapshot(&state, Some(100), 0).replace);
     }
 }

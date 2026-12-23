@@ -524,7 +524,7 @@ export class EnvironmentSupervisor {
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     try {
-      await socket.terminalAttach(threadId, terminalId);
+      await socket.terminalAttach(threadId, terminalId, this.store.terminalReplayOptions(terminalId));
     } catch (error) {
       if (!this.stopped) this.store.lastError.set(messageOf(error));
     }
@@ -894,7 +894,7 @@ export class EnvironmentSupervisor {
     await this.resubscribeStreams(socket, socketGeneration);
     for (const [terminalId, terminalThreadId] of this.activeTerminals) {
       if (!this.isSocketCurrent(socket, socketGeneration)) return;
-      await socket.terminalAttach(terminalThreadId, terminalId);
+      await socket.terminalAttach(terminalThreadId, terminalId, this.store.terminalReplayOptions(terminalId));
     }
   }
 
@@ -968,11 +968,15 @@ export class EnvironmentSupervisor {
       onError: (error, requestId) => {
         if (isCurrent()) this.handleServerError(error, requestId);
       },
-      onTerminalOutput: (terminalId, data) => {
-        if (isCurrent()) this.store.applyTerminalOutput(terminalId, data);
+      onTerminalOutput: (frame) => {
+        if (!isCurrent()) return;
+        const thread = this.activeTerminals.get(frame.terminalId);
+        if (thread && !this.store.applyTerminalOutput(frame)) {
+          void this.terminalAttach(thread, frame.terminalId);
+        }
       },
       onTerminalExit: (terminalId, exitCode) => {
-        if (isCurrent()) this.store.applyTerminalExit(terminalId, exitCode);
+        if (isCurrent() && this.activeTerminals.has(terminalId)) this.store.applyTerminalExit(terminalId, exitCode);
       },
       onPeerThreadEvent: (linkId, remoteThreadId, message) => {
         if (isCurrent() && this.peerThreadSubscriptions.has(peerThreadKey(linkId, remoteThreadId))) {

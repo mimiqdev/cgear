@@ -649,6 +649,9 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     let mut ws = connect_ws(&srv.ws_url, &srv.admin_token).await?;
     ws.send(WsMessage::Text(
         serde_json::to_string(&WsClientFrame::TerminalAttach {
+            session_generation: None,
+            after_sequence: None,
+            max_history_bytes: None,
             thread_id: tid.clone(),
             terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
         })?
@@ -667,7 +670,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     ws.send(WsMessage::Text(
         serde_json::to_string(&WsClientFrame::TerminalInput {
             terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
-            data: "echo CGEAR_PTY_MARKER_OK\n".to_owned(),
+            data: "printf 'CGEAR_PTY_MARKER_%s\\n' OK\n".to_owned(),
         })?
         .into(),
     ))
@@ -711,6 +714,51 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
             .iter()
             .any(|t| t["id"] == term_id && t["running"] == true)
     );
+
+    // Complete the shell after detaching. A new socket must receive only
+    // missing bytes, then the stored exit status, even if the process exited.
+    ws.send(WsMessage::Text(serde_json::to_string(&WsClientFrame::TerminalInput {
+        terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
+        data: "printf 'RESULT:%s\\n' 73; exit 7\n".into(),
+    })?.into())).await?;
+    let mut cursor = collected.len() as u64;
+    for fresh in [false, true] {
+        let mut reader = connect_ws(&srv.ws_url, &srv.admin_token).await?;
+        reader.send(WsMessage::Text(serde_json::to_string(&WsClientFrame::TerminalAttach {
+            thread_id: tid.clone(),
+            terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
+            session_generation: Some(if fresh { "another".into() } else { term_id.clone() }),
+            after_sequence: Some(cursor),
+            max_history_bytes: Some(if fresh { 8 } else { 4096 }),
+        })?.into())).await?;
+        let mut output = String::new();
+        let mut replaced = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Some(Ok(WsMessage::Text(raw))) = reader.next().await else { panic!("stream ended early") };
+                match serde_json::from_str::<WsServerFrame>(&raw).unwrap() {
+                    WsServerFrame::TerminalOutput { sequence, session_generation, data, replace, .. } => {
+                        assert_eq!(session_generation, term_id);
+                        if replace { replaced = true; } else { assert_eq!(cursor + data.len() as u64, sequence); }
+                        cursor = sequence;
+                        output.push_str(&data);
+                    }
+                    WsServerFrame::TerminalExit { exit_code, .. } => {
+                        assert_eq!(exit_code, Some(7));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }).await?;
+        assert_eq!(replaced, fresh);
+        if fresh {
+            assert!(output.len() <= 8);
+        } else {
+            assert!(output.contains("RESULT:73"));
+            assert!(!output.contains("CGEAR_PTY_MARKER_OK"));
+        }
+    }
 
     let del_res: Value = client
         .delete(&format!(

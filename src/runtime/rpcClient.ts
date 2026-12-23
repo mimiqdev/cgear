@@ -75,6 +75,7 @@ import type {
   ThreadStreamMessage,
   ThreadTurnDiff,
   WorkspaceMode,
+  TerminalReplayOptions,
   WsClientFrame,
   WsServerFrame,
 } from "../contracts";
@@ -1735,7 +1736,7 @@ export interface RpcWebSocketHandlers {
   onThreadMessage?: (threadId: ThreadId, message: ThreadStreamMessage) => void;
   onCommandResult?: (requestId: string, receipt: CommandReceipt) => void;
   onError?: (error: RpcError, requestId?: string) => void;
-  onTerminalOutput?: (terminalId: TerminalId, data: string) => void;
+  onTerminalOutput?: (frame: Extract<WsServerFrame, { type: "terminalOutput" }>) => void;
   onTerminalExit?: (terminalId: TerminalId, exitCode: number | null) => void;
   onPeerThreadEvent?: (
     linkId: PeerLinkId,
@@ -1855,8 +1856,8 @@ export class RpcWebSocket {
     await this.send({ type: "dispatchCommand", requestId, command });
   }
 
-  async terminalAttach(threadId: ThreadId, terminalId: TerminalId): Promise<void> {
-    await this.send({ type: "terminalAttach", threadId, terminalId });
+  async terminalAttach(threadId: ThreadId, terminalId: TerminalId, cursor: TerminalReplayOptions = {}): Promise<void> {
+    await this.send({ type: "terminalAttach", threadId, terminalId, ...cursor });
   }
 
   async terminalInput(terminalId: TerminalId, data: string): Promise<void> {
@@ -1965,7 +1966,7 @@ export class RpcWebSocket {
         this.handlers.onError?.(frame.error, frame.requestId);
         break;
       case "terminalOutput":
-        this.handlers.onTerminalOutput?.(frame.terminalId, frame.data);
+        this.handlers.onTerminalOutput?.(frame);
         break;
       case "terminalExit":
         this.handlers.onTerminalExit?.(frame.terminalId, frame.exitCode);

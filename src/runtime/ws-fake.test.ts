@@ -305,7 +305,7 @@ test("RpcWebSocket sends terminal and peer frames and dispatches their events", 
   const exits: unknown[] = [];
   const peerEvents: unknown[] = [];
   const socket = makeSocket(conn, {
-    onTerminalOutput: (terminalId, data) => outputs.push({ terminalId, data }),
+    onTerminalOutput: ({terminalId, data}) => outputs.push({ terminalId, data }),
     onTerminalExit: (terminalId, exitCode) => exits.push({ terminalId, exitCode }),
     onPeerThreadEvent: (linkId, remoteThreadId, message) =>
       peerEvents.push({ linkId, remoteThreadId, message }),
@@ -341,7 +341,7 @@ test("RpcWebSocket sends terminal and peer frames and dispatches their events", 
     remoteThreadId: "rt-1",
   });
 
-  conn.push({ type: "terminalOutput", terminalId: "term-1", data: "hello" });
+  conn.push({ type: "terminalOutput", terminalId: "term-1", sessionGeneration: "term-1", sequence: 5, replace: true, data: "hello" });
   conn.push({ type: "terminalExit", terminalId: "term-1", exitCode: null });
   conn.push({
     type: "peerThreadEvent",
@@ -454,7 +454,7 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
       archivedAt: null,
     };
 
-    conn1.push({ type: "terminalOutput", terminalId: "term-1", data: "hi" });
+    conn1.push({ type: "terminalOutput", terminalId: "term-1", sessionGeneration: "term-1", sequence: 2, replace: true, data: "hi" });
     conn1.push({
       type: "peerThreadEvent",
       linkId: "link-1",
@@ -485,6 +485,9 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
       type: "terminalAttach",
       threadId: "t1",
       terminalId: "term-1",
+      sessionGeneration: "term-1",
+      afterSequence: 2,
+      maxHistoryBytes: 262144,
     });
     expect(conn2Frames.find((frame) => frame.type === "subscribePeerThread")).toEqual({
       type: "subscribePeerThread",
@@ -493,7 +496,7 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
       afterSeq: 2,
     });
 
-    conn2.push({ type: "terminalOutput", terminalId: "term-1", data: "!" });
+    conn2.push({ type: "terminalOutput", terminalId: "term-1", sessionGeneration: "term-1", sequence: 3, replace: false, data: "!" });
     conn2.push({ type: "terminalExit", terminalId: "term-1", exitCode: 0 });
     await waitFor(() => store.getTerminalBuffer("term-1")?.output === "hi!");
     expect(store.getTerminalBuffer("term-1")?.exitCode).toBe(0);
