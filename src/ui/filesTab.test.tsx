@@ -681,3 +681,125 @@ test("invalid regex retains literal hits and clears the warning when regex is di
     app.dispose();
   }
 });
+
+test("bounds content matches to the visible window and loads more while keeping folds and counts", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "window");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-window.ts");
+    await app.waitFor("id:files-search-result-window.ts:100");
+
+    expect(app.texts().some((text) => text.includes("155 matches in 2 files"))).toBe(true);
+    expect(app.accessibility("id:files-search-group-window.ts")?.label).toContain(
+      "Collapse window.ts, 135 matches",
+    );
+    expect(app.count("label:/^Open window\\.ts, line /")).toBe(100);
+    expect(app.shows("id:files-search-result-window.ts:101")).toBe(false);
+    expect(app.shows("id:files-search-group-later.ts")).toBe(false);
+    expect(app.shows("id:files-search-load-more")).toBe(true);
+
+    // Collapsing a group survives loading the next window segment.
+    await app.press("id:files-search-group-window.ts");
+    await app.waitFor("id:files-search-result-window.ts:100", { state: "gone" });
+    await app.press("id:files-search-load-more");
+    await app.waitFor("id:files-search-group-later.ts");
+    await app.waitFor("id:files-search-result-later.ts:20");
+    expect(app.accessibility("id:files-search-group-window.ts")?.label).toContain(
+      "Expand window.ts, 135 matches",
+    );
+    expect(app.accessibility("id:files-search-group-later.ts")?.label).toContain(
+      "Collapse later.ts, 20 matches",
+    );
+    expect(app.shows("id:files-search-result-window.ts:101")).toBe(false);
+    expect(app.shows("id:files-search-load-more")).toBe(false);
+
+    await app.press("id:files-search-group-window.ts");
+    await app.waitFor("id:files-search-result-window.ts:135");
+    expect(app.count("label:/^Open window\\.ts, line /")).toBe(135);
+    expect(app.count("label:/^Open later\\.ts, line /")).toBe(20);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("loads the next content match segment when scrolling near the end", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "window");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-window.ts");
+    await app.waitFor("id:files-search-result-window.ts:100");
+    expect(app.shows("id:files-search-result-window.ts:101")).toBe(false);
+    expect(app.shows("id:files-search-load-more")).toBe(true);
+
+    await app.wheel("id:files-scroll", { y: 5000 });
+    await app.waitFor("id:files-search-group-later.ts");
+    await app.waitFor("id:files-search-result-window.ts:135");
+    expect(app.shows("id:files-search-load-more")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard navigation reaches the 100th match and extends the window across segments", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "window");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-window.ts");
+    await app.waitFor("id:files-search-result-window.ts:100");
+    expect(app.shows("id:files-search-result-window.ts:101")).toBe(false);
+
+    for (let index = 0; index < 99; index += 1) {
+      await app.keyboard.press("down");
+    }
+    expect(app.accessibility("id:files-search-result-window.ts:100")?.selected).toBe(true);
+
+    // The 101st match crosses the 100-match window boundary and opens in one step.
+    await app.keyboard.press("down");
+    await app.waitFor("id:files-search-result-window.ts:101");
+    expect(app.accessibility("id:files-search-result-window.ts:101")?.selected).toBe(true);
+    await app.waitFor("id:files-search-result-later.ts:20");
+    await app.keyboard.press("enter");
+    await app.waitUntil(
+      () => app.value("id:files-editor")?.split("\n")[100] === "line 101",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "window.ts, line 101",
+    );
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard wrap extends the visible match window across file groups", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "window");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-window.ts");
+    await app.waitFor("id:files-search-result-window.ts:100");
+    expect(app.shows("id:files-search-result-window.ts:101")).toBe(false);
+    expect(app.shows("id:files-search-group-later.ts")).toBe(false);
+
+    // ArrowUp from the first match wraps to the 155th outside the first window.
+    await app.keyboard.press("up");
+    await app.waitFor("id:files-search-result-later.ts:20");
+    expect(app.accessibility("id:files-search-result-later.ts:20")?.selected).toBe(true);
+    expect(app.shows("id:files-search-result-window.ts:101")).toBe(true);
+    await app.keyboard.press("enter");
+    await app.waitUntil(
+      () => app.value("id:files-editor")?.split("\n")[19] === "later line 20",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "later.ts, line 20",
+    );
+  } finally {
+    app.dispose();
+  }
+});

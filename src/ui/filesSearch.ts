@@ -72,6 +72,17 @@ export interface ContentSearchGroup<A> {
   }>;
 }
 
+/** Full result-set match counts by file, independent of the visible window. */
+export function contentMatchCountsByPath<A extends { readonly path: string }>(
+  matches: ReadonlyArray<A>,
+): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  for (const match of matches) {
+    counts.set(match.path, (counts.get(match.path) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /** Matches grouped under their file, files in first-match order. */
 export function groupContentMatches<A extends { readonly path: string }>(
   matches: ReadonlyArray<A>,
@@ -100,6 +111,8 @@ export interface LineSelection {
 
 export const ENTRY_SEARCH_LIMIT = 80;
 export const IGNORED_FILES_LIMIT = 200;
+export const VISIBLE_MATCH_WINDOW = 100;
+export const SEARCH_LOAD_MORE_THRESHOLD = 80;
 // Matches the preview lengths the server returns; longer lines stay unhighlighted.
 export const MAX_HIGHLIGHTED_PREVIEW_CHARS = 1_000;
 export const MAX_HIGHLIGHT_RANGES = 50;
@@ -240,6 +253,48 @@ export function resolveLineSelection(text: string, requestedLine: number): LineS
   let end = nextNewline === -1 ? text.length : nextNewline;
   if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
   return { line, start, end };
+}
+
+export function nextVisibleMatchWindow(current: number): number {
+  const base = Number.isFinite(current)
+    ? Math.max(VISIBLE_MATCH_WINDOW, Math.trunc(current))
+    : VISIBLE_MATCH_WINDOW;
+  return base + VISIBLE_MATCH_WINDOW;
+}
+
+export function visibleMatchWindowForSelection(
+  current: number,
+  selectedIndex: number,
+): number {
+  const base = Number.isFinite(current)
+    ? Math.max(VISIBLE_MATCH_WINDOW, Math.trunc(current))
+    : VISIBLE_MATCH_WINDOW;
+  const selected = Number.isFinite(selectedIndex)
+    ? Math.max(0, Math.trunc(selectedIndex))
+    : 0;
+  return selected >= base ? selected + VISIBLE_MATCH_WINDOW : base;
+}
+
+export function shouldLoadMoreContentMatches(input: {
+  readonly offsetY: number;
+  readonly viewportHeight: number;
+  readonly contentHeight: number;
+  readonly visibleCount: number;
+  readonly totalCount: number;
+  readonly threshold?: number;
+}): boolean {
+  if (input.totalCount <= input.visibleCount) return false;
+  if (
+    !Number.isFinite(input.offsetY) ||
+    !Number.isFinite(input.viewportHeight) ||
+    !Number.isFinite(input.contentHeight) ||
+    input.viewportHeight <= 0 ||
+    input.contentHeight <= 0
+  ) {
+    return false;
+  }
+  const threshold = input.threshold ?? SEARCH_LOAD_MORE_THRESHOLD;
+  return input.contentHeight - (input.offsetY + input.viewportHeight) <= threshold;
 }
 
 export function moveSearchHighlight(
