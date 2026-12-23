@@ -355,6 +355,52 @@ impl WorkspaceBackend for GitWorktreeBackend {
         WorkspaceBackendKind::GitWorktree
     }
 
+    async fn fetch_pull_request_base(
+        &self,
+        repo_root: &str,
+        selection: &cgear_contracts::WorktreePullRequest,
+    ) -> Result<String, WorkspaceBackendError> {
+        let root = PathBuf::from(repo_root);
+        let selection = selection.clone();
+        tokio::task::spawn_blocking(move || {
+            let pr = crate::forge::resolve_pull_request(&root, &selection.url)?;
+            anyhow::ensure!(
+                pr.url == selection.url && pr.head_sha.as_deref() == Some(&selection.head_sha),
+                "Pull request head changed. Refresh before creating a thread."
+            );
+            crate::pr_head::fetch_pr_head(&root, &pr)
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))
+    }
+
+    fn finish_pull_request_checkout(
+        &self,
+        binding: &WorkspaceBinding,
+        selection: &cgear_contracts::WorktreePullRequest,
+    ) -> Result<(), WorkspaceBackendError> {
+        let root = Path::new(&binding.root_path);
+        let Some(branch) = binding.branch.as_deref() else {
+            return Err(WorkspaceBackendError::CommandFailed("Missing review branch".into()));
+        };
+        // A post-checkout hook or an external checkout may have moved HEAD.
+        if !inspect_linked_worktree(root).is_some_and(|tree| {
+            tree.branch.as_deref() == Some(branch)
+                && tree.head_commit.as_deref() == Some(selection.head_sha.as_str())
+        }) {
+            return Err(WorkspaceBackendError::CommandFailed(
+                "Checkout changed while preparing the pull request. Local files were preserved.".into(),
+            ));
+        }
+        let key = crate::forge::review_branch_key(branch);
+        if let Err(err) = run_git_stdout(root, &["config", "--local", &key, &selection.url]) {
+            // The branch is usable even if Git configuration is locked.
+            tracing::warn!(%err, "could not record the PR for the review branch");
+        }
+        Ok(())
+    }
+
     async fn prepare_task_folder(
         &self,
         repo_root: &str,

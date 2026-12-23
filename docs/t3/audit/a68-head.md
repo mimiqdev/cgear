@@ -270,3 +270,25 @@ git -C "$tmp/checkout" config url."$tmp/origin.git".insteadOf https://github.exa
 对照 T3 Code `739704f1` 的 `GitManager.ts` 1422–1531、4639–4677，GitHub `shared/definition.ts` 和 Forgejo `ForgejoSourceControlProvider.ts` 671–741。工作区 `pr_head::fetch_pr_head` 先核对平台、仓库、主机、编号及完整提交 ID，再从已配置的同仓 remote 读取 PR 引用。取到的对象若与平台声明不一致则拒绝。引用不可用时，只有开放或草稿 PR 才尝试已确认来源的分支。跨仓回退要求同主机且已配置来源仓库，不自动添加 remote。目标必须是提交，临时引用按实际对象 ID 清理。
 
 `cargo test --offline -p cgear-workspace --test pr_head -- --test-threads=1` 的三项临时 Git 测试通过。假 SSH 只调用本地 git upload-pack，验证同名 fork、未知来源、关闭与合并、提交漂移、错误 URL、保留工作区和 FETCH_HEAD。此处为工作区内部能力，尚未接入创建命令。
+
+## 2026-12-24 从项目新建 PR 审阅线程
+
+对照同一上游版本 `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的
+`apps/web/src/components/PullRequestThreadDialog.tsx` 和
+`apps/server/src/git/GitManager.ts` 中的 `preparePullRequestThread`。
+本次仅覆盖新建隔离工作树。原目录检出、为已有工作树追踪 PR 和自动执行初始化脚本不在本次验证范围内。
+
+项目菜单打开新建工作树弹窗，选择 From pull request… 后输入编号或地址。
+`GET /api/projects/{project_id}/pull-request?reference=...` 读取平台快照。
+切换模式或改写输入会取消旧查询，缺少可用的完整提交 ID 时不能提交。
+`threadCreate.worktreePullRequest` 只携带预览给出的 URL 和 headSha，
+可同时指定新分支名，不与基准分支或子仓库选择混用。
+
+编排器在全局命令锁外复查平台和取回 Git 对象，再在锁内复核回执、项目根目录和提交。
+检出前使用完整的 commit 表达式，复用目录时还要求绑定提交匹配。
+按上游 `GitManager.ts` 4209、4267、4856 的分支标记机制，在实际工作树的分支和 HEAD 都通过复核后，将 PR URL 写入仓库本地 `branch.<branch>.cgear-pull-request`。配置锁定时记录警告，仍可使用该工作树。后续推送不会自动移动审阅分支。
+查询快照会重新验证标记和当前项目的主机、仓库及编号，评论与评审请求还会在读取前后校验本地分支。CI 日志和重跑默认仍按本地分支查询。
+
+- `forge_integration` 使用临时裸仓库、模拟 GitHub 和本地 SSH 替身。验证预览后平台更新、Git 取回值变动、共享模式或混合基准拒绝，以及真实检出、原检出保持、回执重放。自定义 `review/101` 分支能读取 `feat/forge-e2e` 的评论，切走后旧请求返回 409。
+- NSH 688 项通过。隔离打包 Chromium `--approval` 157 项通过，新增项验证预览来源与提交并取消，实际创建与后续分支关联由 HTTP 测试验证。未连接真实托管服务。
+`p2b_state_machines` 通过受控等待验证其他项目可继续创建，已有工作树的提交不符时拒绝绑定，重放拒绝回执无需再次取回。

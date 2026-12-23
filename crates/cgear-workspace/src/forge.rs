@@ -973,6 +973,25 @@ fn parse_forgejo_pr_with_details(
     })
 }
 
+pub(crate) fn review_branch_key(branch: &str) -> String {
+    format!("branch.{branch}.cgear-pull-request")
+}
+
+fn review_url(root: &Path, branch: &str) -> Option<String> {
+    run_git(root, &["config", "--local", "--get", &review_branch_key(branch)]).ok()
+}
+
+// A named local review branch need not share the fork's head branch name.
+// Callers also check the host response's URL, number and source branch.
+fn activity_checkout(root: &Path, head: &str, url: &str) -> Option<String> {
+    let local = current_branch(root)?;
+    let matches = match review_url(root, &local) {
+        Some(marked) => marked == url,
+        None => local == head,
+    };
+    matches.then_some(local)
+}
+
 /// Resolves the current branch's pull request snapshot for a workspace directory.
 pub fn get_branch_pull_request(
     workspace_root: impl AsRef<Path>,
@@ -1022,9 +1041,13 @@ pub fn get_branch_pull_request(
         };
     };
 
-    let result = match remote.forge {
-        ForgeKind::Github => fetch_github_pr(root, &remote, branch_name, None),
-        ForgeKind::Forgejo => fetch_forgejo_pr(&remote, branch_name),
+    let result = if let Some(url) = review_url(root, branch_name) {
+        forge_lookup::resolve_review_branch(root, &remote, &url).map(Some)
+    } else {
+        match remote.forge {
+            ForgeKind::Github => fetch_github_pr(root, &remote, branch_name, None),
+            ForgeKind::Forgejo => fetch_forgejo_pr(&remote, branch_name),
+        }
     };
 
     match result {

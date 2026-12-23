@@ -117,6 +117,7 @@ impl Orchestrator {
                 created_by: Actor::Agent, creation_source: CreationSource::Mcp,
                 initial_text: None, worktree_base_ref: None,
                 worktree_branch: None,
+                worktree_pull_request: None,
                 worktree_repositories: Vec::new(), workspace_mode: Some(WorkspaceMode::Shared), link_origin: None,
             };
             let mut commit = match build_command(tx, create, mode, None, None, &mut None, None)? {

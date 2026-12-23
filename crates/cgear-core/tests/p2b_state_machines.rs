@@ -186,6 +186,8 @@ struct MockWorkspaceState {
 
 #[derive(Clone, Default)]
 struct MockWorkspaceBackend {
+    fetching: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
     state: Arc<Mutex<MockWorkspaceState>>,
 }
 
@@ -193,6 +195,16 @@ struct MockWorkspaceBackend {
 impl WorkspaceBackend for MockWorkspaceBackend {
     fn kind(&self) -> WorkspaceBackendKind {
         WorkspaceBackendKind::GitWorktree
+    }
+
+    async fn fetch_pull_request_base(
+        &self,
+        _repo_root: &str,
+        selection: &cgear_contracts::WorktreePullRequest,
+    ) -> Result<String, WorkspaceBackendError> {
+        self.fetching.notify_one();
+        self.resume.notified().await;
+        Ok(selection.head_sha.clone())
     }
 
     async fn prepare_worktree(
@@ -370,6 +382,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             initial_text: Some("hello worktree".to_owned()),
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
@@ -478,6 +491,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         initial_text: None,
         worktree_base_ref: None,
         worktree_branch: None,
+        worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
@@ -677,6 +691,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
         initial_text: None,
         worktree_base_ref: None,
         worktree_branch: None,
+        worktree_pull_request: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
@@ -777,6 +792,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 initial_text: Some("start".to_owned()),
                 worktree_base_ref: None,
                 worktree_branch: None,
+                worktree_pull_request: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
                 // Attempt to spoof None origin; fencing must overwrite it.
@@ -896,6 +912,7 @@ async fn thread_handoff_state_machine_and_handback() {
             initial_text: None,
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
@@ -1287,6 +1304,7 @@ async fn explicit_repositories_never_fall_back_to_a_shared_or_single_checkout() 
             initial_text: None,
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: (0..count).map(|i| format!("packages/{i}")).collect(),
             workspace_mode: Some(mode),
             link_origin: None,
@@ -1297,4 +1315,49 @@ async fn explicit_repositories_never_fall_back_to_a_shared_or_single_checkout() 
         assert!(orch.get_thread_shell(&thread_id).unwrap().is_none());
     }
     assert!(backend.state.lock().unwrap().prepared.is_empty());
+}
+
+#[tokio::test]
+async fn slow_pr_lookup_does_not_block_dispatch_or_bind_an_unrelated_checkout() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch, "pr_project", "/repo/main").await;
+    let backend = Arc::new(MockWorkspaceBackend::default());
+    orch.set_workspace_backend(backend.clone());
+    let thread_id = ThreadId::generate();
+    let command = OrchestrationCommand::ThreadCreate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        project_id,
+        title: "PR".into(),
+        model_selection: model_selection("pi-mock"),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        initial_text: None,
+        worktree_base_ref: None,
+        worktree_branch: None,
+        worktree_pull_request: Some(cgear_contracts::WorktreePullRequest {
+            url: "https://github.example.invalid/org/repo/pull/2".into(),
+            head_sha: "a".repeat(40),
+        }),
+        worktree_repositories: Vec::new(),
+        workspace_mode: Some(WorkspaceMode::Worktree),
+        link_origin: None,
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(orch.dispatch(command.clone()), async {
+            backend.fetching.notified().await;
+            create_project(&orch, "other", "/repo/other").await;
+            backend.resume.notify_one();
+        })
+    }).await.expect("unrelated commands must not wait for a remote fetch");
+    let receipt = result.unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+    assert!(receipt.error.as_deref().unwrap().contains("Existing worktree"));
+    assert!(orch.get_thread_shell(&thread_id).unwrap().is_none());
+    assert_eq!(backend.state.lock().unwrap().prepared.len(), 1);
+    let replay = tokio::time::timeout(Duration::from_secs(1), orch.dispatch(command))
+        .await.expect("receipt replay must skip fetch").unwrap();
+    assert_eq!(replay.error, receipt.error);
 }

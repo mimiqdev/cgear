@@ -109,10 +109,41 @@ impl fmt::Display for WorkspaceBackendError {
 
 impl std::error::Error for WorkspaceBackendError {}
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreePullRequest {
+    pub url: String,
+    pub head_sha: String,
+}
+
 /// Abstraction over a thread's execution workspace (shared checkout, Git worktree, or LayerFS).
 #[async_trait]
 pub trait WorkspaceBackend: Send + Sync {
     fn kind(&self) -> WorkspaceBackendKind;
+
+    /// Resolve and fetch before acquiring the orchestration command lock.
+    async fn fetch_pull_request_base(
+        &self,
+        _repo_root: &str,
+        _selection: &WorktreePullRequest,
+    ) -> Result<String, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "pull request worktree".to_owned(),
+        })
+    }
+
+    /// Verify the live checkout and associate the review branch with its source PR.
+    fn finish_pull_request_checkout(
+        &self,
+        _binding: &WorkspaceBinding,
+        _selection: &WorktreePullRequest,
+    ) -> Result<(), WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "record pull request checkout".to_owned(),
+        })
+    }
 
     async fn prepare_worktree(
         &self,

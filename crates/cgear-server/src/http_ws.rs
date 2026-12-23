@@ -1249,6 +1249,10 @@ pub fn build_router(state: AppState) -> Router {
             get(workspace_api::get_project_folders),
         )
         .route(
+            "/api/projects/{project_id}/pull-request",
+            get(workspace_api::get_project_pull_request),
+        )
+        .route(
             "/api/projects/{project_id}/vcs/branches",
             get(workspace_api::get_project_branches),
         )

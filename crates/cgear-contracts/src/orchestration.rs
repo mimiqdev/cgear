@@ -632,6 +632,9 @@ pub enum OrchestrationCommand {
         /// New local branch, shared by all selected checkouts. Never adopts an existing branch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_branch: Option<String>,
+        /// Pin the reviewed URL and exact head. The server re-resolves both before checkout.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worktree_pull_request: Option<crate::workspace::WorktreePullRequest>,
         /// Explicit project-relative repository paths for an isolated task folder.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         worktree_repositories: Vec<String>,

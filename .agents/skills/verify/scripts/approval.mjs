@@ -302,6 +302,16 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       git("restore", "--staged", "--worktree", "--", "README.md");
       git("remote", "add", "origin", "https://github.example.invalid/test/sample.git");
       git("switch", "-c", "verify-pr");
+      await client.getByTestId("project-" + projectId).click({button: "right"});
+      await client.getByTestId("sidebar-menu-project-new-worktree").click();
+      await client.getByTestId("worktree-pr-toggle").click();
+      await client.getByTestId("worktree-pr-reference").locator("input, textarea").fill("#31");
+      const preview = client.getByTestId("worktree-pr-preview");
+      await preview.filter({hasText: "1234abcd"}).waitFor({timeout: 5000});
+      record("worktree-pr-preview", (await preview.innerText()).includes("reviewer/fork"),
+        "project PR lookup shows the source fork and pinned commit before creating a worktree");
+      await client.keyboard.press("Escape");
+      await client.getByTestId("worktree-base-dialog").waitFor({state: "detached"});
       const prLink = client.getByTestId("header-pr-link");
       await prLink.click({ timeout: 5000 });
       await client.getByTestId("pr-head-sha").filter({hasText: "1234abcd"}).waitFor({timeout: 5000});

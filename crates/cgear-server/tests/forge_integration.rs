@@ -287,7 +287,7 @@ exit 1
         .dispatch(OrchestrationCommand::ThreadCreate {
             command_id: CommandId::generate(),
             thread_id: thread_id.clone(),
-            project_id,
+            project_id: project_id.clone(),
             title: "Forge test thread".to_owned(),
             model_selection: ModelSelection {
                 instance_id: ProviderInstanceId::new("pi"),
@@ -301,6 +301,7 @@ exit 1
             initial_text: None,
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin: None,
@@ -580,6 +581,84 @@ exit 1
     assert!(blocked["error"].as_str().unwrap().contains("Push remote differs"));
     assert_eq!(remote_ref("main"), base);
     assert_eq!(remote_ref("feature/ship"), next["commit"].as_str().unwrap());
+
+    // Resolve the PR against a fake host, then fetch only from our local bare repository.
+    let _protocol = EnvGuard::set("GIT_ALLOW_PROTOCOL", "ssh");
+    git(&["config", "core.sshCommand", "sh .git/transport"]);
+    git(&["config", "ssh.variant", "simple"]);
+    std::fs::write(repo_dir.join(".git/transport"), "exec git upload-pack ../destination.git\n").unwrap();
+    let parent = git(&["rev-parse", "HEAD"]);
+    let before = git(&["status", "--porcelain"]);
+    let upstream = destination.to_str().unwrap();
+    snapshot["headRefName"] = json!("feat/forge-e2e");
+    git(&["--git-dir", upstream, "update-ref", "refs/pull/101/head", "refs/heads/feature/ship"]);
+    snapshot["headRefOid"] = json!(base);
+    std::fs::write(&state_file, snapshot.to_string()).unwrap();
+    let lookup = format!("/api/projects/{project_id}/pull-request?reference=%23101");
+    let (status, preview) = http_json(addr, "GET", &lookup, Some(&bearer), None).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["headSha"], base);
+    let create = |sha: &str| json!({
+        "type":"threadCreate", "commandId":CommandId::generate(), "threadId":ThreadId::generate(),
+        "projectId":project_id, "title":"Review", "workspaceMode":"worktree",
+        "worktreePullRequest":{"url":preview["url"], "headSha":sha}, "worktreeBranch":"review/101",
+        "modelSelection":{"instanceId":"pi", "model":"inherit", "options":[]},
+        "runtimeMode":"full-access", "interactionMode":"default", "createdBy":"user", "creationSource":"client"
+    });
+    let dispatch = "/api/rpc/dispatch";
+    for (field, value) in [
+        ("workspaceMode", json!("shared")),
+        ("worktreeBaseRef", json!("refs/heads/main")),
+        ("worktreeRepositories", json!(["sub"])),
+        ("worktreeBranch", json!("review/101")), // PR ref and preview disagree.
+    ] {
+        let mut command = create(&base);
+        command[field] = value;
+        let (_, receipt) = http_json(addr, "POST", dispatch, Some(&bearer), Some(&command)).await;
+        assert_eq!(receipt["status"], "rejected", "{receipt}");
+    }
+    git(&["--git-dir", upstream, "update-ref", "refs/pull/101/head", &base]);
+    snapshot["headRefOid"] = json!(parent);
+    std::fs::write(&state_file, snapshot.to_string()).unwrap();
+    let (_, stale) = http_json(addr, "POST", dispatch, Some(&bearer), Some(&create(&base))).await;
+    assert_eq!(stale["status"], "rejected", "{stale}");
+    assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+    assert!(git(&["branch", "--list", "review/101"]).is_empty());
+
+    snapshot["headRefOid"] = json!(base);
+    std::fs::write(&state_file, snapshot.to_string()).unwrap();
+    let command = create(&base);
+    let (_, receipt) = http_json(addr, "POST", dispatch, Some(&bearer), Some(&command)).await;
+    assert_eq!(receipt["status"], "accepted", "{receipt}");
+    let tid = command["threadId"].as_str().unwrap();
+    let (_, detail) = http_json(addr, "GET", &format!("/api/threads/{tid}"), Some(&bearer), None).await;
+    let root = detail["thread"]["workspace"]["rootPath"].as_str().unwrap();
+    assert_eq!(git(&["-C", root, "rev-parse", "HEAD"]), base);
+    assert_eq!(git(&["-C", root, "branch", "--show-current"]), "review/101");
+    assert_eq!(git(&["rev-parse", "HEAD"]), parent);
+    assert_eq!(git(&["status", "--porcelain"]), before);
+    let reads = state_file.with_extension("json.view-refs");
+    let prior = std::fs::read(&reads).unwrap();
+    let (_, replay) = http_json(addr, "POST", dispatch, Some(&bearer), Some(&command)).await;
+    assert_eq!(replay["status"], "accepted", "{replay}");
+    assert_eq!(std::fs::read(&reads).unwrap(), prior);
+    assert_eq!(git(&["worktree", "list"]).lines().count(), 2);
+
+    // A local review branch differs from the remote head branch. Use the pinned
+    // URL for snapshots and require both that URL and the real head for activity.
+    let (status, linked) = http_json(addr, "GET", &format!("/api/threads/{tid}/pull-request?refresh=true"),
+        Some(&bearer), None).await;
+    assert_eq!(status, 200, "{linked}");
+    assert_eq!(linked["branch"], "review/101");
+    assert_eq!(linked["pullRequest"]["headBranch"], "feat/forge-e2e", "{linked}");
+    assert_eq!(std::fs::read_to_string(&reads).unwrap().lines().last(), Some("101"));
+    let activity = path.replace(&thread_id.to_string(), tid);
+    let (status, comments) = http_json(addr, "GET", &activity, Some(&bearer), None).await;
+    assert_eq!(status, 200, "{comments}");
+    assert_eq!(comments["entries"][0]["text"], "Please check");
+    git(&["-C", root, "switch", "-c", "another-review"]);
+    let (status, _) = http_json(addr, "GET", &activity, Some(&bearer), None).await;
+    assert_eq!(status, 409);
 
     server.abort();
 }

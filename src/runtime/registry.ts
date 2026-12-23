@@ -146,6 +146,7 @@ import {
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
   fetchProjectBranches,
+  fetchProjectPullRequest,
   fetchProjectFolders,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
@@ -2030,6 +2031,15 @@ export class ClientRegistry {
       connection.saved.token,
       projectId,
       signal,
+    );
+  }
+
+  async resolveProjectPullRequest(
+    environmentId: EnvironmentId, projectId: ProjectId, reference: string, signal?: AbortSignal,
+  ): Promise<PullRequestInfo> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectPullRequest(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, projectId, reference, signal,
     );
   }
 

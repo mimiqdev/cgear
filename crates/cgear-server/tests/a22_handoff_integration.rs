@@ -203,6 +203,7 @@ async fn create_project_and_thread(
             initial_text: None,
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,

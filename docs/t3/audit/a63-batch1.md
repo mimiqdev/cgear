@@ -114,3 +114,9 @@
 隔离验收入口包括 `peer_handoff_integration` 的首线程基准选择、普通容器和 Git 根多仓创建，`task_folder` 的最后一个仓库同名冲突，以及 `drive.mjs --approval` 的 `task-folder-branch`。
 
 本次全量 Rust 测试通过 447 项，忽略 2 项。NSH 全量通过 682 项。隔离 Chromium 通过 153 项，已检查实际子仓库的 HEAD、源文件保留和刷新后回收阻塞提示。
+
+
+## 2026-12-24 PR 工作树
+
+[项目 PR 查询](a68-lookup.md) 与[按指定提交新建审阅分支](a68-head.md)已接入。
+[已有工作树快进](a63-refresh.md)仅在独立临时 Git 仓库中验证，尚未对用户开放。

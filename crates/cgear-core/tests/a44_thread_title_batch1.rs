@@ -99,6 +99,7 @@ async fn create_thread(
             initial_text: initial_text.map(ToOwned::to_owned),
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,

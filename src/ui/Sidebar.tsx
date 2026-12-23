@@ -1,4 +1,4 @@
-import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
+import { WorktreeBaseDialog, type WorktreeTarget, type WorktreePR } from "./WorktreeBaseDialog";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
@@ -796,7 +796,7 @@ export function Sidebar(props: SidebarProps) {
     environmentId: EnvironmentId,
     projectId: ProjectId,
     mode: WorkspaceMode,
-    selection?: { target: WorktreeTarget; ref?: string; branch?: string; repositories?: string[] },
+    selection?: { target: WorktreeTarget; ref?: string; branch?: string; repositories?: string[]; pr?: WorktreePR },
   ) => {
     if (mode === "worktree" && !selection) {
       worktreeTargets.set([{ environmentId, projectId, context: worktreeContext() }]);
@@ -833,6 +833,7 @@ export function Sidebar(props: SidebarProps) {
         workspaceMode: mode,
         worktreeBaseRef: selection?.ref,
         worktreeBranch: selection?.branch,
+        worktreePullRequest: selection?.pr,
         worktreeRepositories: selection?.repositories,
       });
       if (selection && (worktreeTargets()[0] !== selection.target || selection.target.context !== worktreeContext())) return;
@@ -2708,7 +2709,7 @@ export function Sidebar(props: SidebarProps) {
             registry={props.registry}
             target={target()}
             onClose={() => worktreeTargets.set([])}
-            onCreate={(ref, repositories, branch) => createThread(target().environmentId, target().projectId, "worktree", { target: target(), ref, repositories, branch })}
+            onCreate={(ref, repositories, branch, pr) => createThread(target().environmentId, target().projectId, "worktree", { target: target(), ref, repositories, branch, pr })}
           />
         )}
       </Each>

@@ -767,6 +767,30 @@ pub(crate) async fn get_project_folders(
     Ok(Json(result))
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct ProjectPullRequestQuery {
+    reference: String,
+}
+
+pub(crate) async fn get_project_pull_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<ProjectPullRequestQuery>,
+) -> ApiResult<PullRequestInfo> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let pr = tokio::task::spawn_blocking(move || {
+        forge::resolve_pull_request(std::path::Path::new(&project.workspace_root), &query.reference)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(Json(pr))
+}
+
 pub(crate) async fn get_project_branches(
     State(state): State<AppState>,
     headers: HeaderMap,

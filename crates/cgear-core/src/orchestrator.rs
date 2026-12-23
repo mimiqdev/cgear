@@ -437,8 +437,34 @@ impl Orchestrator {
             }
             _ => {}
         }
-        let _guard = self.command_lock.lock().await;
         let expected_receipt = CommandReceiptExpectation::from_command(&command);
+        // A host lookup or git fetch may stall. Only the final local checkout belongs
+        // under the global command lock. Recheck the receipt and project afterwards.
+        let pr_base = if let OrchestrationCommand::ThreadCreate {
+            command_id, project_id, thread_id, worktree_pull_request: Some(selection),
+            workspace_mode: Some(WorkspaceMode::Worktree), worktree_base_ref: None,
+            worktree_repositories, ..
+        } = &command && worktree_repositories.is_empty() {
+            {
+                let db = self.db.lock().expect("database mutex poisoned");
+                if let Some(existing) = ProjectionStore::get_command_receipt(db.connection(), command_id)? {
+                    verify_existing_command_receipt(db.connection(), &expected_receipt, &existing)?;
+                    return Ok(existing);
+                }
+            }
+            if let (Some(backend), Some(project), None) = (
+                self.workspace_backend(), self.get_project_shell(project_id)?, self.get_thread_shell(thread_id)?,
+            ) {
+                let root = project.workspace_root;
+                let result = backend.fetch_pull_request_base(&root, selection).await;
+                Some((root, result))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _guard = self.command_lock.lock().await;
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
             thread_id,
@@ -513,7 +539,7 @@ impl Orchestrator {
         let fencing_origin = caller_link_origin.as_ref().filter(|o| o.fenced);
 
         let prepared_workspace = match self
-            .prepare_workspace_if_needed(&command, fencing_origin)
+            .prepare_workspace_if_needed(&command, fencing_origin, pr_base)
             .await
         {
             Ok(ws) => ws,
@@ -619,6 +645,7 @@ impl Orchestrator {
         &self,
         command: &OrchestrationCommand,
         fencing_origin: Option<&LinkOrigin>,
+        pr_base: Option<(String, std::result::Result<String, cgear_contracts::WorkspaceBackendError>)>,
     ) -> std::result::Result<Option<WorkspaceBinding>, (String, String)> {
         let Some(backend) = self.workspace_backend() else {
             return Ok(None);
@@ -754,7 +781,26 @@ impl Orchestrator {
         };
 
         let (target_thread_id, repo_root) = target;
+        let pinned_revision;
         let base_ref = match command {
+            OrchestrationCommand::ThreadCreate {
+                worktree_pull_request: Some(selection), worktree_base_ref, worktree_repositories, ..
+            } => {
+                let reject = |message: &str| (target_thread_id.to_string(), message.to_owned());
+                if worktree_base_ref.is_some() || !worktree_repositories.is_empty() {
+                    return Err(reject("Choose either a pull request or a branch and repositories"));
+                }
+                let (_, fetched) = pr_base.filter(|(root, _)| root == &repo_root)
+                    .ok_or_else(|| reject("Project changed before pull request checkout"))?;
+                let sha = fetched.map_err(|err| reject(&err.to_string()))?;
+                if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    || sha != selection.head_sha {
+                    return Err(reject("Pull request head changed. Refresh before creating a thread."));
+                }
+                // A revision expression cannot be mistaken for a local branch named after an OID.
+                pinned_revision = format!("{sha}^{{commit}}");
+                Some(pinned_revision.as_str())
+            }
             OrchestrationCommand::ThreadCreate { worktree_base_ref: Some(name), .. } => {
                 if name.trim() != name || !(name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")) {
                     return Err((target_thread_id.to_string(), "expected a qualified local or remote branch".to_owned()));
@@ -780,7 +826,18 @@ impl Orchestrator {
             _ => backend.prepare_worktree(&repo_root, &target_thread_id, base_ref, new_branch).await,
         };
         match prepared {
-            Ok(binding) => Ok(Some(binding)),
+            Ok(binding) if matches!(command,
+                OrchestrationCommand::ThreadCreate { worktree_pull_request: Some(pr), .. }
+                    if binding.base_commit.as_deref() != Some(pr.head_sha.as_str())
+            ) => Err((target_thread_id.to_string(),
+                "Existing worktree does not match the confirmed pull request commit".to_owned())),
+            Ok(binding) => {
+                if let OrchestrationCommand::ThreadCreate { worktree_pull_request: Some(pr), .. } = command {
+                    backend.finish_pull_request_checkout(&binding, pr)
+                        .map_err(|err| (target_thread_id.to_string(), err.to_string()))?;
+                }
+                Ok(Some(binding))
+            }
             Err(err) => Err((
                 target_thread_id.to_string(),
                 format!("failed to prepare worktree: {err}"),
@@ -4992,6 +5049,7 @@ fn build_command(
             initial_text,
             worktree_base_ref,
             worktree_branch,
+            worktree_pull_request,
             worktree_repositories,
             workspace_mode,
             link_origin,
@@ -5014,12 +5072,14 @@ fn build_command(
             }
 
             let effective_mode = narrow_runtime_mode(max_mode, runtime_mode);
-            if (worktree_base_ref.is_some() || worktree_branch.is_some() || !worktree_repositories.is_empty()) && prepared_workspace.is_none() {
+            if (worktree_pull_request.is_some() || worktree_base_ref.is_some() || worktree_branch.is_some() || !worktree_repositories.is_empty()) && prepared_workspace.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
-                    error: if worktree_branch.is_some() {
+                    error: if worktree_pull_request.is_some() {
+                        "worktreePullRequest requires an isolated worktree".to_owned()
+                    } else if worktree_branch.is_some() {
                         "worktreeBranch requires an isolated worktree".to_owned()
                     } else if worktree_repositories.is_empty() {
                         "worktreeBaseRef requires an isolated worktree".to_owned()

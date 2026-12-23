@@ -1054,6 +1054,13 @@ export async function fetchProjectFolders(
   return expectRecord<WorkspaceScanFoldersResult>(payload, "Project folders");
 }
 
+export async function fetchProjectPullRequest(
+  baseUrl: string, token: string, projectId: ProjectId, reference: string, signal?: AbortSignal,
+): Promise<PullRequestInfo> {
+  const url = joinUrl(baseUrl, `/api/projects/${encodeURIComponent(projectId)}/pull-request?reference=${encodeURIComponent(reference)}`);
+  return expectRecord<PullRequestInfo>(await requestJson<unknown>(url, getInit(token, signal)), "Project pull request");
+}
+
 export async function fetchProjectBranches(
   baseUrl: string,
   token: string,

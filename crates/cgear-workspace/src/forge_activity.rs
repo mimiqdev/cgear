@@ -1,5 +1,5 @@
 use super::{
-    ForgeKind, ForgeRemote, current_branch, detect_forge_remote, forgejo_token, run_curl_json,
+    ForgeKind, ForgeRemote, activity_checkout, detect_forge_remote, forgejo_token, run_curl_json,
     run_gh,
 };
 use anyhow::{Context, Result, ensure};
@@ -93,10 +93,7 @@ pub fn fetch_pull_request_activity(
 ) -> Result<PullRequestActivityPage> {
     ensure!(number > 0 && page > 0, "Invalid PR number or page");
     let remote = detect_forge_remote(root).context("No supported forge remote")?;
-    ensure!(
-        current_branch(root).as_deref() == Some(head),
-        ActivityTargetChanged
-    );
+    let checkout = activity_checkout(root, head, expected_url).ok_or(ActivityTargetChanged)?;
     let pr = read(root, &remote, &format!("pulls/{number}"))?;
     ensure!(
         pr["number"].as_u64() == Some(number)
@@ -120,7 +117,7 @@ pub fn fetch_pull_request_activity(
         &format!("{endpoint}?page={page}&{limit}={PAGE_SIZE}"),
     )?;
     ensure!(
-        current_branch(root).as_deref() == Some(head)
+        activity_checkout(root, head, expected_url).as_ref() == Some(&checkout)
             && detect_forge_remote(root).as_ref() == Some(&remote),
         ActivityTargetChanged
     );

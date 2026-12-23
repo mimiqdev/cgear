@@ -414,6 +414,7 @@ fn resolve_forgejo(
     remote: &ForgeRemote,
     expected: &ExpectedWeb,
     number: u64,
+    with_checks: bool,
 ) -> Result<PullRequestInfo> {
     let url = format!(
         "{}/repos/{}/{}/pulls/{number}",
@@ -434,7 +435,24 @@ fn resolve_forgejo(
     validate_response_url(response_url, expected, number).map_err(|error| {
         anyhow!("Forgejo API returned an unexpected URL for pull request #{number}: {error}")
     })?;
-    parse_forgejo_pr_detail(remote, &pr)
+    if with_checks {
+        super::parse_forgejo_pr(remote, &pr, "")
+    } else {
+        parse_forgejo_pr_detail(remote, &pr)
+    }
+}
+
+pub(super) fn resolve_review_branch(
+    root: &Path,
+    remote: &ForgeRemote,
+    url: &str,
+) -> Result<PullRequestInfo> {
+    let expected = expected_web(remote)?;
+    let number = validate_web_url(&parse_web_url(url)?, &expected)?;
+    match remote.forge {
+        ForgeKind::Github => resolve_github(root, remote, &expected, number),
+        ForgeKind::Forgejo => resolve_forgejo(remote, &expected, number, true),
+    }
 }
 
 /// Resolves a pull request reference without checking out or modifying the workspace.
@@ -447,6 +465,6 @@ pub fn resolve_pull_request(root: &Path, reference: &str) -> Result<PullRequestI
     let number = parse_reference(reference, &expected)?;
     match remote.forge {
         ForgeKind::Github => resolve_github(root, &remote, &expected, number),
-        ForgeKind::Forgejo => resolve_forgejo(&remote, &expected, number),
+        ForgeKind::Forgejo => resolve_forgejo(&remote, &expected, number, false),
     }
 }

@@ -550,3 +550,52 @@ test("plain projects with nine committed repositories require an explicit choice
     app.dispose();
   }
 });
+
+test("worktree creation pins the last resolved PR and excludes branch and nested repositories", async () => {
+  const recorded: RecordedCommand[] = [];
+  const queries: string[] = [];
+  const url = "https://github.example.invalid/team/project/pull/9";
+  const sha = "abcdef12".repeat(5);
+  const app = await open("./addProjectDialog.fixture.tsx", {
+    platform: "linux", width: 1120, height: 760,
+    network: {
+      ...makeNetwork(recorded),
+      "GET http://127.0.0.1:7371/api/projects/proj-a1/pull-request*": (req: { url: string }) => {
+        queries.push(req.url);
+        return { status: 200, body: {
+          number: 9, url, title: "From fork", headBranch: "topic", state: "open",
+          headSha: queries.length === 1 ? undefined : sha,
+          headRepositoryNameWithOwner: "dev/repo", isCrossRepository: true,
+        } };
+      },
+    },
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.rightClick("id:project-proj-a1");
+    await app.press("id:sidebar-menu-project-new-worktree");
+    await app.waitFor("id:worktree-base-refs/heads/origin/topic");
+    await app.press("id:worktree-base-refs/heads/origin/topic");
+    await app.press("id:worktree-pr-toggle");
+    await app.type("id:worktree-pr-reference", "#9");
+    await app.waitFor("id:worktree-pr-error");
+    expect(recorded.length).toBe(0);
+    expect(queries[0]!.includes("reference=%239")).toBe(true);
+    await app.press("id:worktree-pr-retry");
+    await app.waitFor("id:worktree-pr-preview");
+    expect(app.texts().some(t => t.includes("dev/repo"))).toBe(true);
+    await app.press("id:worktree-pr-toggle");
+    await app.waitFor("id:worktree-repository-api");
+    await app.press("id:worktree-pr-toggle");
+    await app.waitFor("id:worktree-pr-preview");
+    await app.type("id:worktree-new-branch", "review/9");
+    await app.press("id:worktree-base-create");
+    await app.waitUntil(() => recorded.length === 1);
+    expect(recorded[0]!.command.worktreePullRequest).toEqual({ url, headSha: sha });
+    expect(recorded[0]!.command.worktreeBranch).toBe("review/9");
+    expect(recorded[0]!.command.worktreeBaseRef).toBe(undefined);
+    expect(recorded[0]!.command.worktreeRepositories).toBe(undefined);
+  } finally {
+    app.dispose();
+  }
+});

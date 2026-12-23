@@ -246,6 +246,7 @@ async fn attachments_upload_download_and_sqlite_offload() {
             initial_text: None,
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,

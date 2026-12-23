@@ -1177,6 +1177,7 @@ export type OrchestrationCommand =
       initialText?: string;
       worktreeBaseRef?: string;
       worktreeBranch?: string;
+      worktreePullRequest?: { url: string; headSha: string };
       worktreeRepositories?: string[];
       workspaceMode?: WorkspaceMode;
       linkOrigin?: LinkOrigin;

@@ -102,7 +102,7 @@ Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same brows
 
 ### Concurrent approval
 
-The `pr-source` check verifies the source fork label against the simulated GitHub response. The `pr-new-head` check changes only the simulated host’s head commit after loading a full commit page. Verify that pagination pauses, the original page remains readable and **Load new commits** replaces it.
+The `worktree-pr-preview` check opens the project context menu, looks up #31, checks the source fork and commit, and cancels before checkout. The `pr-source` check verifies the source fork label against the simulated GitHub response. The `pr-new-head` check changes only the simulated host’s head commit after loading a full commit page. Verify that pagination pauses, the original page remains readable and **Load new commits** replaces it.
 
 The `terminal-find-source` check prints a relative path from a restarted shell, follows the Find result and verifies the editor selection at line 2.
 

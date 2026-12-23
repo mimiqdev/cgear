@@ -234,6 +234,7 @@ async fn create_worktree_thread(
             initial_text: None,
             worktree_base_ref: None,
             worktree_branch: None,
+            worktree_pull_request: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,

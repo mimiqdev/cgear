@@ -1,4 +1,4 @@
-use super::{ActivityTargetChanged, ForgeKind, current_branch, detect_forge_remote, run_gh};
+use super::{ActivityTargetChanged, ForgeKind, activity_checkout, detect_forge_remote, run_gh};
 use anyhow::{Context, Result, ensure};
 use cgear_contracts::{
     PullRequestActivityEntry, PullRequestDiscussionPage as Page, PullRequestReviewThread,
@@ -140,10 +140,7 @@ pub fn fetch_pull_request_discussions(
         remote.forge == ForgeKind::Github,
         "Review threads require GitHub"
     );
-    ensure!(
-        current_branch(root).as_deref() == Some(branch),
-        ActivityTargetChanged
-    );
+    let checkout = activity_checkout(root, branch, url).ok_or(ActivityTargetChanged)?;
     let query = if thread.is_some() { REPLIES } else { THREADS };
     let mut args = vec![
         "api".into(),
@@ -167,7 +164,7 @@ pub fn fetch_pull_request_discussions(
     let (ok, stdout, _) = run_gh(root, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
     ensure!(ok, "Unable to load GitHub review threads");
     ensure!(
-        current_branch(root).as_deref() == Some(branch)
+        activity_checkout(root, branch, url).as_ref() == Some(&checkout)
             && detect_forge_remote(root).as_ref() == Some(&remote),
         ActivityTargetChanged
     );

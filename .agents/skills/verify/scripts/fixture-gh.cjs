@@ -4,7 +4,7 @@ const [cmd, verb, target, route] = process.argv.slice(2);
 const branch = "verify-pr";
 const url = "https://github.example.invalid/test/sample/pull/31";
 const reply = value => process.stdout.write(JSON.stringify(value));
-if (cmd === "pr" && verb === "view" && target === branch) {
+if (cmd === "pr" && verb === "view" && (target === branch || target === "31")) {
   reply({ number: 31, title: "Verify activity", url, state: "OPEN", isDraft: false,
     isCrossRepository: true, headRepository: {name: "fork"}, headRepositoryOwner: {login: "reviewer"},
     headRefOid: process.argv.at(-1).split(",").includes("headRefOid")
