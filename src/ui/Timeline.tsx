@@ -1,3 +1,5 @@
+import { FileReadResult } from "./FileReadResult";
+import { fileReadExcerpt } from "./fileReadExcerpt";
 import type { Accessor, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
 import { Button, Collapsible, Dialog, Input } from "nsh/base";
@@ -64,7 +66,7 @@ export interface TimelineProps {
   registry: ClientRegistry;
   threadId?: ThreadId | null;
   embedded?: boolean;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
   focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
   onQuoteCitation?: (citation: AssistantCitation) => void;
@@ -1815,6 +1817,7 @@ export function Timeline(props: TimelineProps) {
                         class="gap-2"
                       >
                         <WorkGroupView
+                          root={workspaceRoot}
                           registry={props.registry}
                           group={group}
                           expanded={computed(() => expandedWorkGroups()[group().key] === true)}
@@ -2203,13 +2206,14 @@ function DelegationNotificationRow(props: {
 }
 
 function WorkGroupView(props: {
+  root: Accessor<string | null>;
   registry: ClientRegistry;
   group: Accessor<Extract<TimelineSegment, { kind: "work_group" }>>;
   expanded: Accessor<boolean>;
   highlightedItemId: Accessor<TurnItemId | null>;
   onItemRef: (id: TurnItemId, node: ViewRef) => void;
   onToggle: () => void;
-  onOpenFile: ((path: string) => void) | undefined;
+  onOpenFile: ((path: string, line?: number) => void) | undefined;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
 }) {
   const label = computed(() => (props.group().running ? props.group().liveLabel : props.group().summary));
@@ -2257,6 +2261,7 @@ function WorkGroupView(props: {
                   </If>
                   <If when={entry().type === "tool_call"}>
                     <ToolCallRow
+                      root={props.root}
                       registry={props.registry}
                       expanded={props.expanded}
                       item={entry as Accessor<ToolCallItem>}
@@ -2839,12 +2844,14 @@ function ReasoningRow(props: {
 }
 
 function ToolCallRow(props: {
+  root: Accessor<string | null>;
   registry: ClientRegistry;
   expanded: Accessor<boolean>;
   item: Accessor<ToolCallItem>;
-  onOpenFile: ((path: string) => void) | undefined;
+  onOpenFile: ((path: string, line?: number) => void) | undefined;
 }) {
   const open = signal(false);
+  const excerpt = computed(() => open() && props.expanded() ? fileReadExcerpt(props.item()) : null);
   const inputText = computed(() => formatPayload(props.item().input));
   let outputScroll: ScrollRef | undefined;
   let followOutput = true;
@@ -2885,7 +2892,10 @@ function ToolCallRow(props: {
         reveal
         content={
           <View class="ml-5 mb-1 mt-0.5 gap-2 rounded-lg bg-muted/40 px-3 py-2">
-            <If when={detectedPaths().length > 0}>
+            <If when={excerpt() !== null}>
+              <FileReadResult excerpt={excerpt()!} root={props.root()} onOpenFile={props.onOpenFile} />
+            </If>
+            <If when={!excerpt() && detectedPaths().length > 0}>
               <View class="flex-row flex-wrap items-center gap-1.5">
                 <Each of={detectedPaths()} key={(path) => path}>
                   {(path) => (
@@ -2912,13 +2922,13 @@ function ToolCallRow(props: {
                 </Each>
               </View>
             </If>
-            <If when={inputText().trim() !== ""}>
+            <If when={!excerpt() && inputText().trim() !== ""}>
               <View class="gap-0.5" selectable>
                 <Text class="text-xs text-muted-foreground">Input</Text>
                 <Text class="text-xs font-mono leading-relaxed text-foreground">{inputText()}</Text>
               </View>
             </If>
-            <If when={outputText().trim() !== ""}>
+            <If when={!excerpt() && outputText().trim() !== ""}>
               <View class="gap-0.5" selectable>
                 <Text class="text-xs text-muted-foreground">
                   {stream()?.truncated ? "Output · earlier lines omitted" : "Output"}

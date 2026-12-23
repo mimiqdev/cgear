@@ -182,3 +182,23 @@ test("Timeline integrates Markdown extensions while preserving A37 minimap and a
     app.dispose();
   }
 });
+
+test("A40 timeline opens bounded read chunks and sends the first line to the inspector", async () => {
+  const app = await open("./markdownExtensions.fixture.tsx", {
+    platform: "linux", width: 1120, height: 900, network: makeNetwork(),
+  });
+  try {
+    await app.press("id:md-init-timeline");
+    await app.waitFor("id:work-group-wg:read-test");
+    await app.press("id:work-group-wg:read-test");
+    await app.press("id:tool-call-toggle-read-test");
+    await app.waitFor("id:file-read-region");
+    expect(app.texts()).toContain("L11-35");
+    await app.press("id:file-read-more");
+    expect(app.shows("id:file-read-more")).toBe(false);
+    await app.press("id:file-read-open");
+    expect(app.texts()).toContain("links:file:hello.ts:11");
+  } finally {
+    app.dispose();
+  }
+});

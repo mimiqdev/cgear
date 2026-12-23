@@ -364,7 +364,7 @@ export function Workspace(props: WorkspaceProps) {
   const settingsInitialSection = signal<string | undefined>(undefined);
   const settingsInitialProjectId = signal<ProjectId | null>(null);
   const openAddProjectCounter = signal(0);
-  const requestedFilePath = signal<string | null>(null);
+  const requestedFile = signal<{ path: string; line?: number } | null>(null);
   const requestedSubagent = signal<{ threadId: ThreadId | null } | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
   let citationActivationCounter = 0;
@@ -654,8 +654,8 @@ export function Workspace(props: WorkspaceProps) {
       });
   };
 
-  const openFileInInspector = (path: string) => {
-    requestedFilePath.set(path);
+  const openFileInInspector = (path: string, line?: number) => {
+    requestedFile.set({ path, line });
     openInspector();
   };
 
@@ -1210,8 +1210,9 @@ export function Workspace(props: WorkspaceProps) {
                 maximized={layout().effectiveInspectorMaximized}
                 onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
                 onResetWidth={resetRightPanelWidth}
-                requestedFilePath={requestedFilePath()}
-                onClearRequestedFile={() => requestedFilePath.set(null)}
+                requestedFilePath={requestedFile()?.path}
+                requestedFileLine={requestedFile()?.line}
+                onClearRequestedFile={() => requestedFile.set(null)}
                 requestedSubagent={requestedSubagent()}
                 onClearRequestedSubagent={() => requestedSubagent.set(null)}
                 onOpenFile={openFileInInspector}
@@ -1312,8 +1313,9 @@ export function Workspace(props: WorkspaceProps) {
               maximized={layout().effectiveInspectorMaximized}
               onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
               onResetWidth={resetRightPanelWidth}
-              requestedFilePath={requestedFilePath()}
-              onClearRequestedFile={() => requestedFilePath.set(null)}
+              requestedFilePath={requestedFile()?.path}
+              requestedFileLine={requestedFile()?.line}
+              onClearRequestedFile={() => requestedFile.set(null)}
               requestedSubagent={requestedSubagent()}
               onClearRequestedSubagent={() => requestedSubagent.set(null)}
               onOpenFile={openFileInInspector}

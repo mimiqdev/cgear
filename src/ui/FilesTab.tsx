@@ -42,6 +42,7 @@ import { UiButton, UiErrorBanner } from "./primitives";
 export interface FilesTabProps {
   registry: ClientRegistry;
   requestedFilePath?: string | null;
+  requestedFileLine?: number;
   onFileOpened?: () => void;
 }
 
@@ -1042,12 +1043,13 @@ export function FilesTab(props: FilesTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
-    if (requested === lastRequestedPath) return;
-    lastRequestedPath = requested;
+    const target = JSON.stringify([requested, props.requestedFileLine]);
+    if (target === lastRequestedPath) return;
+    lastRequestedPath = target;
     const epoch = contextEpoch;
     expandAncestors(requested);
-    void openFile(requested).finally(() => {
-      if (lastRequestedPath === requested && contextEpoch === epoch) {
+    void openFile(requested, props.requestedFileLine ?? null).finally(() => {
+      if (lastRequestedPath === target && contextEpoch === epoch) {
         props.onFileOpened?.();
       }
     });

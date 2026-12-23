@@ -108,6 +108,12 @@ export function MarkdownExtensionsFixture() {
         createdAt: "2026-12-23T00:00:00Z",
       },
       {
+        type: "tool_call", id: "read-test", threadId: "t-md", runId: "r-1",
+        toolName: "read", input: { path: "hello.ts", offset: 11 },
+        output: { content: [{ type: "text", text: "let x = 1;\n".repeat(25) }] },
+        status: "completed", startedAt: null, completedAt: null, updatedAt: "2026-12-23T00:00:00Z",
+      },
+      {
         type: "assistant_message",
         id: "a-1",
         threadId: "t-md",
@@ -248,7 +254,7 @@ export function MarkdownExtensionsFixture() {
         <View class="flex-1 min-h-0 border border-border/60 rounded-lg overflow-hidden">
           <Timeline
             registry={registry}
-            onOpenFile={(path) => openedLinks.update((list) => [...list, `file:${path}`])}
+            onOpenFile={(path, line) => openedLinks.update((list) => [...list, `file:${path}:${line}`])}
           />
         </View>
       </If>

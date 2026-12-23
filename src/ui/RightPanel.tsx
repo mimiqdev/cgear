@@ -34,6 +34,7 @@ export interface RightPanelProps {
   panelMode?: "inline" | "overlay";
   onResetWidth?: () => void;
   requestedFilePath?: string | null;
+  requestedFileLine?: number;
   onClearRequestedFile?: () => void;
   requestedSubagent?: { threadId: ThreadId | null } | null;
   onClearRequestedSubagent?: () => void;
@@ -528,6 +529,7 @@ export function RightPanel(props: RightPanelProps) {
             <FilesTab
               registry={props.registry}
               requestedFilePath={props.requestedFilePath ?? null}
+              requestedFileLine={props.requestedFileLine}
               onFileOpened={() => props.onClearRequestedFile?.()}
             />
           </If>
