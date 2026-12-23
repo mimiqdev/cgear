@@ -613,6 +613,7 @@ async fn remove_worktree_requires_owned_linked_worktree_and_preserves_other_work
         root_path: repo_canonical.to_string_lossy().into_owned(),
         branch: Some(main_branch),
         base_commit: Some(base.clone()),
+        repositories: Vec::new(),
     };
     let error = backend
         .remove_worktree(&main_binding)
@@ -634,6 +635,7 @@ async fn remove_worktree_requires_owned_linked_worktree_and_preserves_other_work
         root_path: ordinary.to_string_lossy().into_owned(),
         branch: Some("whatever".into()),
         base_commit: Some(base.clone()),
+        repositories: Vec::new(),
     };
     let error = backend
         .remove_worktree(&ordinary_binding)

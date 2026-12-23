@@ -185,6 +185,11 @@ pub fn scan_project_folders(project: &str) -> Result<WorkspaceScanFoldersResult>
             path: display.into(),
             name,
             is_git_repository: git,
+            has_commits: git
+                && crate::vcs::git_succeeds(
+                    &real,
+                    &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                ),
             source,
         });
         seen.insert(real);

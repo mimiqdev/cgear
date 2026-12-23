@@ -2444,6 +2444,7 @@ pub fn apply_handoff_bundle(
             root_path: worktree_path_string,
             branch: Some(branch),
             base_commit: Some(base_sha),
+            repositories: Vec::new(),
         })
     })();
 

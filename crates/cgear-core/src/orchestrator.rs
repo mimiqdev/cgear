@@ -737,10 +737,22 @@ impl Orchestrator {
             }
             _ => None,
         };
-        match backend
-            .prepare_worktree(&repo_root, &target_thread_id, base_ref)
-            .await
-        {
+        let prepared = match command {
+            OrchestrationCommand::ThreadCreate { worktree_repositories, .. }
+                if !worktree_repositories.is_empty() =>
+            {
+                if worktree_repositories.len() > 128 {
+                    return Err((target_thread_id.to_string(), "select at most 128 repositories".to_owned()));
+                }
+                backend.prepare_task_folder(&repo_root, &target_thread_id, base_ref, worktree_repositories)
+                    .await.map(|mut binding| {
+                        binding.repositories = worktree_repositories.clone();
+                        binding
+                    })
+            }
+            _ => backend.prepare_worktree(&repo_root, &target_thread_id, base_ref).await,
+        };
+        match prepared {
             Ok(binding) => Ok(Some(binding)),
             Err(err) => Err((
                 target_thread_id.to_string(),
@@ -976,6 +988,11 @@ impl Orchestrator {
                 anyhow::bail!("thread {thread_id} not found");
             };
             anyhow::ensure!(checkpoint_recovery(tx, thread_id)?.is_none(), "finish checkpoint recovery before handoff");
+            if mode == ThreadHandoffMode::WithWorkspace
+                && thread.workspace.as_ref().is_some_and(|ws| !ws.repositories.is_empty())
+            {
+                anyhow::bail!("workspace handoff cannot transfer multiple repositories");
+            }
             if thread.link_origin.as_ref().is_some_and(|o| o.fenced) {
                 anyhow::bail!("{HANDOFF_STILL_FENCED}");
             }
@@ -4818,6 +4835,7 @@ fn build_command(
             creation_source,
             initial_text,
             worktree_base_ref,
+            worktree_repositories,
             workspace_mode,
             link_origin,
         } => {
@@ -4839,12 +4857,16 @@ fn build_command(
             }
 
             let effective_mode = narrow_runtime_mode(max_mode, runtime_mode);
-            if worktree_base_ref.is_some() && prepared_workspace.is_none() {
+            if (worktree_base_ref.is_some() || !worktree_repositories.is_empty()) && prepared_workspace.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
-                    error: "worktreeBaseRef requires an isolated worktree".to_owned(),
+                    error: if worktree_repositories.is_empty() {
+                        "worktreeBaseRef requires an isolated worktree".to_owned()
+                    } else {
+                        "worktreeRepositories requires an isolated worktree".to_owned()
+                    },
                 });
             }
             let workspace = prepared_workspace.or_else(|| {
@@ -4854,6 +4876,7 @@ fn build_command(
                     root_path: project.workspace_root.clone(),
                     branch: None,
                     base_commit: None,
+                    repositories: Vec::new(),
                 })
             });
             let effective_link_origin = fencing_origin
@@ -5165,6 +5188,7 @@ fn build_command(
                     root_path: project.workspace_root,
                     branch: None,
                     base_commit: None,
+                    repositories: Vec::new(),
                 })
             } else {
                 None
@@ -7566,6 +7590,7 @@ fn build_command(
                         root_path: project.map(|p| p.workspace_root).unwrap_or_default(),
                         branch: None,
                         base_commit: None,
+                        repositories: Vec::new(),
                     })
                 }
                 None => parent_thread.workspace.clone(),

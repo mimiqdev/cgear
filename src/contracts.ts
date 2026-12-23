@@ -153,6 +153,7 @@ export interface WorkspaceBinding {
   rootPath: string;
   branch?: string;
   baseCommit?: string;
+  repositories?: string[];
 }
 
 export type GitChangeStatus =
@@ -203,6 +204,7 @@ export interface WorkspaceScannedFolder {
   name: string;
   isGitRepository: boolean;
   source: "child" | "code-workspace";
+  hasCommits: boolean;
 }
 
 export interface WorkspaceScanFoldersResult {
@@ -1083,6 +1085,7 @@ export type OrchestrationCommand =
       creationSource: CreationSource;
       initialText?: string;
       worktreeBaseRef?: string;
+      worktreeRepositories?: string[];
       workspaceMode?: WorkspaceMode;
       linkOrigin?: LinkOrigin;
     }

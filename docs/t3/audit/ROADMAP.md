@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-24 [B44 创建契约](b44-folders.md) 通过 threadCreate.worktreeRepositories 传入项目内相对路径，拒绝共享模式、超限和不支持的后端。多仓绑定禁止单仓打包交接。创建及清理尚待联合验收。
+
 2026-12-24 [A01/A02 侧栏菜单](a02-context-menu.md) 改用 nsh/base ContextMenu。隔离 Chromium 验证项目右键打开工作树对话框、单行和选区菜单、Escape 后保留选择。物理触屏与原生宿主待验。
 
 2026-12-24 [B44 项目目录扫描](b44-folders.md) 已通过隔离 HTTP 和 Chromium 验证。设置页按已登记项目读取内部仓库和工作区文件中的目录，不改变访问范围。多仓任务目录创建、绑定和清理待补。

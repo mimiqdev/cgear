@@ -234,6 +234,7 @@ async fn setup_project_and_thread(
             workspace_mode: None,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_repositories: Vec::new(),
             link_origin: None,
         })
         .await

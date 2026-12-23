@@ -282,6 +282,7 @@ async fn ensure_target_thread(
             creation_source: CreationSource::Server,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_repositories: Vec::new(),
             workspace_mode,
             link_origin: None,
         })

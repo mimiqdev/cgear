@@ -1,5 +1,7 @@
 # 把工作台的编排能力交给 Agent
 
+2026-12-24 [B44 创建契约](audit/b44-folders.md) 通过 threadCreate.worktreeRepositories 传入项目内相对路径，拒绝共享模式、超限和不支持的后端。多仓绑定禁止单仓打包交接。创建及清理尚待联合验收。
+
 2026-12-24 [委派恢复](audit/a24-batch1.md) 未启动的唤醒可在核实后用 Resume queue 恢复。投递中进程中断且无法确认收件时，先查看子线程结果，系统不会自动重发。
 
 2026-12-24 [A24 五态记录](audit/a24-batch1.md)区分邮箱处理、适配器接受和父线程读取。查看任务的 completionDelivery 判断是否仍等待投递。claimed 和 delivered 的 runId 标识实际承接轮次，acknowledged 的 observedByRunId 标识读取者。

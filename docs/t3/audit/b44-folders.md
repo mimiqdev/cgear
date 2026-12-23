@@ -13,3 +13,9 @@
 - `cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 147 项通过。包含未认证请求、无提交前的目录识别、JSONC、层级、排除项、去重与结果预算。
 - `nsh check`、`nsh test` 566 项通过。项目面板覆盖主动扫描、失败重试、相同项目 ID 切环境不混用。
 - 隔离 Web 打包与 Chromium `drive.mjs --approval` 116 项通过。project-scan 在空白项目完成初次扫描后创建无提交的 Git 仓库并刷新，核对名称和类型。浏览器验证后优化了服务端达到上限时的提前返回，Rust 套件覆盖最终版本。
+
+## 2026-12-24 多仓创建契约与拦截
+
+继续对照同一上游的 `TaskFolders.ts:plan`、`packages/client-runtime/src/state/threadRepositories.ts` 和 `WorktreeRepositoriesControl.tsx`。扫描增加 hasCommits。threadCreate.worktreeRepositories 保存显式选择的项目内相对路径，最多 128 项。仅隔离模式能提交非空列表，工作区后端未支持多仓时拒绝请求，不得丢掉选择继续启动。成功的绑定通过 workspace.repositories 存入已有 workspace_json。WithWorkspace 尚只能传输单仓，遇到多仓绑定直接拒绝。
+
+`cargo check --offline --workspace --tests` 和 `cargo test --offline -p cgear-core -- --test-threads=1` 通过 182 项，补充拒绝与重放用例后 p2b_state_machines 单跑 6 项通过。首次 HTTP 创建用例在 Git 具体实现接线前按预期返回不支持，不能据此认定创建已验收。

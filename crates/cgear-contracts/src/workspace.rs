@@ -78,6 +78,9 @@ pub struct WorkspaceBinding {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
+    /// Nested checkouts relative to both the registered project and the isolated root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +120,19 @@ pub trait WorkspaceBackend: Send + Sync {
         thread_id: &ThreadId,
         base_ref: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError>;
+
+    async fn prepare_task_folder(
+        &self,
+        _repo_root: &str,
+        _thread_id: &ThreadId,
+        _base_ref: Option<&str>,
+        _repositories: &[String],
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "multi-repository task folder".to_owned(),
+        })
+    }
 
     async fn remove_worktree(
         &self,
@@ -220,6 +236,7 @@ pub struct WorkspaceScannedFolder {
     pub name: String,
     pub is_git_repository: bool,
     pub source: WorkspaceFolderSource,
+    pub has_commits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

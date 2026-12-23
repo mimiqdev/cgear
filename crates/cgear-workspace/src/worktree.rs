@@ -369,6 +369,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
                     root_path: target_string,
                     branch: Some(branch),
                     base_commit: existing.head_commit,
+                    repositories: Vec::new(),
                 });
             }
             return Err(WorkspaceBackendError::CommandFailed(format!(
@@ -430,6 +431,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
             root_path: target_string,
             branch: Some(branch),
             base_commit: Some(base_commit),
+            repositories: Vec::new(),
         })
     }
 
@@ -531,6 +533,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
             root_path: toplevel.to_string_lossy().into_owned(),
             branch,
             base_commit: head_commit,
+            repositories: Vec::new(),
         })
     }
 }

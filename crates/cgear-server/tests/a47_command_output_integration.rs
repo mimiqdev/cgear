@@ -333,6 +333,7 @@ impl TestServer {
                 creation_source: CreationSource::Client,
                 initial_text: None,
                 worktree_base_ref: None,
+                worktree_repositories: Vec::new(),
                 workspace_mode: None,
                 link_origin: None,
             })

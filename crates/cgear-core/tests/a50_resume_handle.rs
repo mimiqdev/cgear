@@ -295,6 +295,7 @@ async fn create_thread(
             interaction_mode: InteractionMode::Default,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_repositories: Vec::new(),
             workspace_mode: None,
             created_by: Actor::User,
             creation_source: CreationSource::Client,

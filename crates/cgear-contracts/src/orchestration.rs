@@ -619,6 +619,9 @@ pub enum OrchestrationCommand {
         initial_text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_base_ref: Option<String>,
+        /// Explicit project-relative repository paths for an isolated task folder.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        worktree_repositories: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_mode: Option<WorkspaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

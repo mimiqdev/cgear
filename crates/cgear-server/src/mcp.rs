@@ -1202,6 +1202,7 @@ impl OrchestratorMcpService {
             creation_source: CreationSource::Mcp,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_repositories: Vec::new(),
             workspace_mode: isolation,
             link_origin: Some(link_origin),
         };

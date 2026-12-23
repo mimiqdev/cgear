@@ -206,6 +206,7 @@ async fn phase3_ergonomics_http_routes() {
             creation_source: CreationSource::Client,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
         })
@@ -379,6 +380,7 @@ async fn phase3_ergonomics_http_routes() {
             creation_source: CreationSource::Client,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
         })
@@ -396,6 +398,7 @@ async fn phase3_ergonomics_http_routes() {
                 root_path: derived_canonical.to_string_lossy().into_owned(),
                 branch: Some("feat/derived".to_owned()),
                 base_commit: None,
+                repositories: Vec::new(),
             });
             cgear_core::ProjectionStore::upsert_thread(tx, &wt_thread)?;
             Ok(())
