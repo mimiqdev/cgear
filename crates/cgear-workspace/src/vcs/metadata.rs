@@ -358,3 +358,112 @@ pub fn git_diff_group(root: &Path, request: &ReviewDiffGroupRequest) -> Result<R
         truncated,
     })
 }
+
+fn read_review_blob(root: &Path, oid: &str) -> Result<String> {
+    if oid.bytes().all(|b| b == b'0') {
+        return Ok(String::new());
+    }
+    let output = run_git_bounded(
+        root,
+        &["cat-file", "blob", oid],
+        super::MAX_FILE_PATCH_BYTES,
+    )?;
+    ensure!(!output.truncated, "Cannot expand a file larger than 1 MiB");
+    ensure!(
+        output.status.success(),
+        "Failed to read the selected Git blob"
+    );
+    ensure!(!output.stdout.contains(&0), "Cannot expand a binary file");
+    String::from_utf8(output.stdout).context("Cannot expand non-UTF-8 text")
+}
+
+/// Use the blob pair reported by Git for this exact change. Never substitute
+/// the current checkout for a missing side of a historical comparison.
+pub fn git_review_file_contents(
+    root: &Path,
+    input: &cgear_contracts::ReviewDiffFileContentsInput,
+) -> Result<cgear_contracts::ReviewDiffFileContentsResult> {
+    let pinned = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    ensure!(pinned(&input.head_ref), "Expected a pinned head commit");
+    ensure!(
+        match input.scope {
+            GitDiffScope::Commit => input.base_ref.is_none(),
+            GitDiffScope::BranchBase => input.base_ref.as_deref().is_some_and(pinned),
+            _ => false,
+        },
+        "Expected a commit or pinned branch comparison"
+    );
+    let mut paths = Vec::new();
+    for path in [&input.old_path, &input.new_path] {
+        ensure!(
+            !path.is_empty() && normalized_slash_path(path)? == *path,
+            "Invalid review path"
+        );
+        if paths.last() != Some(path) {
+            paths.push(path.clone());
+        }
+    }
+    let comparison = resolve_comparison(
+        root,
+        input.scope,
+        Some(&input.head_ref),
+        input.base_ref.as_deref(),
+    )?;
+    ensure!(
+        comparison.head_ref.as_ref() == Some(&input.head_ref)
+            && comparison.merge_base == input.base_ref,
+        "Comparison changed. Refresh the review."
+    );
+    let mut args = build_review_diff_args(
+        comparison.subcommand,
+        false,
+        &comparison.compare_args,
+        &paths,
+    );
+    let pos = args
+        .iter()
+        .position(|a| a == "--")
+        .context("Missing paths")?;
+    args.splice(
+        pos..pos,
+        ["--relative", "--raw", "--no-abbrev", "-z"].map(String::from),
+    );
+    let refs: Vec<_> = args.iter().map(String::as_str).collect();
+    let output = run_git_bounded(root, &refs, DIFF_METADATA_MAX_BYTES)?;
+    ensure!(
+        output.status.success() && !output.truncated,
+        "Could not resolve file change"
+    );
+    let mut fields = std::str::from_utf8(&output.stdout)?.split_terminator('\0');
+    let row = fields.next().context("No matching change")?;
+    let status = row
+        .split_ascii_whitespace()
+        .next_back()
+        .context("Missing change type")?;
+    let change_type = match status {
+        "A" => Change::New,
+        "D" => Change::Deleted,
+        "R100" => Change::RenamePure,
+        s if s.starts_with('R') => Change::RenameChanged,
+        "M" | "T" => Change::Change,
+        _ => anyhow::bail!("Unsupported file change"),
+    };
+    let old_path = fields.next().context("Missing old path")?;
+    let new_path = if status.starts_with('R') {
+        fields.next().context("Missing new path")?
+    } else {
+        old_path
+    };
+    ensure!(
+        fields.next().is_none()
+            && change_type == input.change_type
+            && old_path == input.old_path
+            && new_path == input.new_path,
+        "File change does not match the comparison"
+    );
+    let (old, new) = blob_ids(row).context("Cannot expand a submodule")?;
+    Ok(cgear_contracts::ReviewDiffFileContentsResult {
+        old_contents: read_review_blob(root, old)?,
+        new_contents: read_review_blob(root, new)?,
+    })
+}

@@ -330,6 +330,20 @@ export interface ReviewDiffFileInput {
   previousPath: string | null;
 }
 
+export interface ReviewDiffFileContentsInput {
+  scope: GitDiffScope;
+  headRef: string;
+  baseRef: string | null;
+  oldPath: string;
+  newPath: string;
+  changeType: ReviewDiffFileStat["changeType"];
+}
+
+export interface ReviewDiffFileContentsResult {
+  oldContents: string;
+  newContents: string;
+}
+
 export interface ReviewDiffGroupRequest {
   includeFileFingerprints?: boolean;
   scope: GitDiffScope;

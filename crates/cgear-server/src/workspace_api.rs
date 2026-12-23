@@ -509,6 +509,22 @@ pub(crate) async fn get_vcs_diff(
     Ok(Json(snapshot))
 }
 
+pub(crate) async fn post_review_file_contents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<cgear_contracts::ReviewDiffFileContentsInput>, JsonRejection>,
+) -> ApiResult<cgear_contracts::ReviewDiffFileContentsResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let result = tokio::task::spawn_blocking(move || vcs::git_review_file_contents(root.as_ref(), &request))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    Ok(Json(result))
+}
+
 pub(crate) async fn post_vcs_diff_group(
     State(state): State<AppState>,
     headers: HeaderMap,

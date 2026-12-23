@@ -330,12 +330,18 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       git("branch", "-d", "verify-pr");
       git("switch", "-c", "verify-review-groups");
       const reviewNames = Array.from({ length: 33 }, (_, i) => "review-" + String(i).padStart(2, "0") + ".txt");
-      for (const name of reviewNames) fs.writeFileSync(path.join(projectDir, name), name + " added\n");
+      const reviewEnd = path.join(projectDir, "review-32.txt");
+      const unchanged = "Pinned unchanged context\ntwo\nthree\nfour\nfive\n";
+      fs.writeFileSync(reviewEnd, unchanged + "before\n");
+      git("add", "--", "review-32.txt");
+      git("commit", "-m", "Prepare expandable review");
+      for (const name of reviewNames) fs.writeFileSync(path.join(projectDir, name),
+        (name === "review-32.txt" ? unchanged : "") + name + " added\n");
       git("add", "--", ...reviewNames);
       git("commit", "-m", "Verify paged review");
       const reviewRequests = [];
       const trackReview = req => {
-        if (req.url().includes("/threads/" + threadId + "/vcs/diff")) {
+        if (new URL(req.url()).pathname.endsWith("/threads/" + threadId + "/vcs/diff")) {
           reviewRequests.push(req.method() === "POST" ? req.postDataJSON().files.length : new URL(req.url()).searchParams.get("metadataOnly"));
         }
       };
@@ -351,6 +357,19 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
 
       record("review-file-window", reviewRequests.includes("true") && reviewRequests.includes(32) &&
         reviewRequests.at(-1) === 1 && !reviewRequests.includes(null), JSON.stringify(reviewRequests));
+      const expand = client.getByTestId("vcs-review-expand");
+      const contextLine = client.getByText(/Pinned unchanged context/).first();
+      const collapsed = await contextLine.count() === 0;
+      fs.writeFileSync(reviewEnd, "uncommitted replacement\n");
+      try {
+        await expand.click();
+        await contextLine.waitFor({ timeout: 5000 });
+        await expand.click();
+        await contextLine.waitFor({ state: "detached", timeout: 5000 });
+        record("review-contents", collapsed, "expanded pinned file context despite checkout edits, then collapsed");
+      } finally {
+        git("restore", "--", "review-32.txt");
+      }
       const beforeBack = reviewRequests.length;
       await client.getByTestId("vcs-review-prev").click();
       await client.getByText("+review-00.txt added", {exact:true}).first().waitFor({timeout:5000});

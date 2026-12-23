@@ -21,6 +21,7 @@ import type {
   VcsStatusSnapshot,
 } from "../contracts";
 import { RpcHttpError, type ClientRegistry } from "../runtime";
+import { expandReviewPatch } from "./reviewContents";
 import { readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -1004,6 +1005,47 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     return base;
   });
+  const expandedPatch = signal<string | null>(null);
+  const expanding = signal(false);
+  const expansionError = signal<string | null>(null);
+  let expansionController: AbortController | null = null;
+  const expandableFile = computed(() => {
+    const w = reviewWindow();
+    const base = displayDiff();
+    if (!w || w.key !== expectedDiffKey() || !base || base.truncated || !w.metadata.headRef ||
+        !/^@@ /m.test(base.patch.split("\ndiff --git ", 1)[0] ?? "")) return null;
+    const file = w.metadata.files?.[w.start];
+    return file && !file.binary && file.changeType !== "new" && file.changeType !== "deleted" ? file : null;
+  });
+  const toggleExpansion = async () => {
+    if (expandedPatch() !== null) {
+      expandedPatch.set(null);
+      return;
+    }
+    const env = environmentId(), tid = threadId(), w = reviewWindow();
+    const file = expandableFile(), base = displayDiff();
+    if (!env || !tid || !file || !base || !w?.metadata.headRef || expanding()) return;
+    const controller = new AbortController();
+    expansionController = controller;
+    expansionError.set(null);
+    expanding.set(true);
+    const current = () => mounted && !controller.signal.aborted && w === reviewWindow() &&
+      base === displayDiff() && env === environmentId() && tid === threadId();
+    try {
+      const contents = await props.registry.fetchReviewFileContents(env, tid, {
+        scope: w.metadata.scope, headRef: w.metadata.headRef, baseRef: w.metadata.mergeBase ?? null,
+        oldPath: file.previousPath ?? file.path, newPath: file.path, changeType: file.changeType,
+      }, controller.signal);
+      if (current()) expandedPatch.set(expandReviewPatch(base.patch, contents, w.metadata.ignoreWhitespace));
+    } catch (error) {
+      if (current()) expansionError.set(sanitizeGitMessage(describeError(error)));
+    } finally {
+      if (expansionController === controller) {
+        expansionController = null;
+        expanding.set(false);
+      }
+    }
+  };
   const reviewPatchSections = computed(() => {
     if (!diffIsCurrent()) return [];
     const base = diff();
@@ -1020,7 +1062,7 @@ export function ChangesTab(props: ChangesTabProps) {
         repositoryRelativePath: section.relativePath,
       }));
     }
-    return [{ patch: base.patch, fallbackPath: base.path ?? null }];
+    return [{ patch: expandedPatch() ?? base.patch, fallbackPath: base.path ?? null }];
   });
   const reviewDiffLines = computed(() =>
     parseReviewPatchSections(reviewPatchSections()),
@@ -1458,6 +1500,11 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const abortActiveDiffRequest = () => {
+    expansionController?.abort();
+    expansionController = null;
+    expanding.set(false);
+    expandedPatch.set(null);
+    expansionError.set(null);
     if (activeDiffController !== null) {
       activeDiffController.abort();
       activeDiffController = null;
@@ -4431,6 +4478,18 @@ export function ChangesTab(props: ChangesTabProps) {
                   disabled={diffLoading() || (visibleWindow()?.end ?? 0) >= windowItems().length}
                   onPress={() => moveWindow(visibleWindow()?.end ?? 0)} />
               </View>
+            </If>
+            <If when={expandableFile() !== null}>
+              <View class="shrink-0 flex-row items-center gap-2 px-2">
+                <UiButton size="xs" variant="ghost" testID="vcs-review-expand"
+                  label={expanding() ? "Loading…" : expandedPatch() !== null ? "Collapse context" : "Show full file"}
+                  disabled={expanding() || commentTarget() !== null}
+                  onPress={() => void toggleExpansion()} />
+                <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">{expandableFile()?.path}</Text>
+              </View>
+              <If when={expansionError() !== null}>
+                <UiErrorBanner message={expansionError()} />
+              </If>
             </If>
             <If when={diffError() !== null}>
               <View class="shrink-0 px-2 pt-1.5">

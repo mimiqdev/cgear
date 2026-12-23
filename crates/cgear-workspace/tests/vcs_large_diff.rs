@@ -759,10 +759,110 @@ fn review_fingerprints_confirm_blobs_modes_and_effective_git_attributes() {
     let changed = list(true);
     write_and_commit(&repo, &[("a", "new\n")], "move head");
     let moved = list(true);
-    let by_path = |path: &str| moved.iter().find(|f| f.path == path).unwrap().fingerprint.clone();
+    let by_path = |path: &str| {
+        moved
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap()
+            .fingerprint
+            .clone()
+    };
     assert_eq!(by_path("b"), changed[1].fingerprint);
     assert_ne!(by_path("a"), changed[0].fingerprint);
     write_file(&repo, "b", "dirty\n");
     let dirty = git_diff_metadata(&repo, GitDiffScope::Working, None, None, false, true).unwrap();
     assert!(dirty.files.unwrap().iter().all(|f| f.fingerprint.is_none()));
+}
+
+#[test]
+fn full_review_contents_pin_both_sides_and_validate_identity() {
+    use cgear_contracts::ReviewDiffFileContentsInput;
+    use cgear_workspace::vcs::git_review_file_contents;
+    let dir = TestDir::new("contents");
+    let root = &dir.path;
+    init_repo(root);
+    let first = write_and_commit(root, &[("src/a[1]", "old\n"), ("src/gone", "x")], "start");
+    let src = dir.join("src");
+    let mut request = ReviewDiffFileContentsInput {
+        scope: GitDiffScope::Commit,
+        head_ref: first.clone(),
+        base_ref: None,
+        old_path: "a[1]".into(),
+        new_path: "a[1]".into(),
+        change_type: Change::New,
+    };
+    let created = git_review_file_contents(&src, &request).unwrap();
+    assert_eq!(
+        (created.old_contents.as_str(), created.new_contents.as_str()),
+        ("", "old\n")
+    );
+    fs::remove_file(src.join("gone")).unwrap();
+    let second = write_and_commit(root, &[("src/a[1]", "new\n")], "update");
+    fs::write(src.join("a[1]"), "unsaved").unwrap();
+    request.head_ref = second;
+    request.change_type = Change::Change;
+    let changed = git_review_file_contents(&src, &request).unwrap();
+    assert_eq!(
+        (changed.old_contents.as_str(), changed.new_contents.as_str()),
+        ("old\n", "new\n")
+    );
+    request.scope = GitDiffScope::BranchBase;
+    request.base_ref = Some(first);
+    assert_eq!(git_review_file_contents(&src, &request).unwrap(), changed);
+    request.old_path = "gone".into();
+    assert!(git_review_file_contents(&src, &request).is_err());
+    request.new_path = "gone".into();
+    request.change_type = Change::Deleted;
+    let removed = git_review_file_contents(&src, &request).unwrap();
+    assert_eq!(
+        (removed.old_contents.as_str(), removed.new_contents.as_str()),
+        ("x", "")
+    );
+    request.old_path = "../outside".into();
+    assert!(git_review_file_contents(&src, &request).is_err());
+    request.head_ref = "HEAD".into();
+    assert!(git_review_file_contents(&src, &request).is_err());
+}
+
+#[test]
+fn review_contents_handle_renames_and_refuse_binary_or_oversized_blobs() {
+    use cgear_contracts::ReviewDiffFileContentsInput;
+    use cgear_workspace::vcs::git_review_file_contents;
+    let dir = TestDir::new("expand");
+    let root = &dir.path;
+    init_repo(root);
+    let content = "same\n".repeat(100);
+    write_and_commit(root, &[("old", &content)], "start");
+    fs::rename(dir.join("old"), dir.join("new")).unwrap();
+    let head = write_and_commit(
+        root,
+        &[
+            ("new", &format!("{content}last\n")),
+            ("binary", "x\0y"),
+            ("large", &"x".repeat(MAX_FILE_PATCH_BYTES + 1)),
+        ],
+        "rename",
+    );
+    let mut input = ReviewDiffFileContentsInput {
+        scope: GitDiffScope::Commit,
+        head_ref: head,
+        base_ref: None,
+        old_path: "old".into(),
+        new_path: "new".into(),
+        change_type: Change::RenameChanged,
+    };
+    let renamed = git_review_file_contents(root, &input).unwrap();
+    assert_eq!(renamed.old_contents, content);
+    assert_eq!(renamed.new_contents, format!("{content}last\n"));
+    input.change_type = Change::New;
+    for (path, reason) in [("binary", "binary"), ("large", "1 MiB")] {
+        input.old_path = path.into();
+        input.new_path = path.into();
+        assert!(
+            git_review_file_contents(root, &input)
+                .unwrap_err()
+                .to_string()
+                .contains(reason)
+        );
+    }
 }

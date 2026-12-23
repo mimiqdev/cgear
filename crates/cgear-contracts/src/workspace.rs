@@ -454,6 +454,24 @@ pub struct ReviewDiffFileInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReviewDiffFileContentsInput {
+    pub scope: GitDiffScope,
+    pub head_ref: String,
+    pub base_ref: Option<String>,
+    pub old_path: String,
+    pub new_path: String,
+    pub change_type: ReviewDiffChangeType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffFileContentsResult {
+    pub old_contents: String,
+    pub new_contents: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReviewDiffGroupRequest {
     #[serde(default)]
     pub include_file_fingerprints: bool,

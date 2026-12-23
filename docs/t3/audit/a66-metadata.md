@@ -109,3 +109,12 @@ Changes 每个实例使用最多 256 条、约 200 万 UTF-16 单元的内存缓
 Rust `vcs_large_diff` 10 项和 NSH 文件窗口及批注 16 项通过，覆盖文件属性变化、差异算法变更、仅部分文件变化、内存上限、迟到请求和环境隔离。工作区文件内容哈希及未跟踪增量仍待后续。
 
 2026-12-24 主线合验使用打包 Web 与隔离 Chromium。33 个文件的提交先请求元数据，再按 32 和 1 个文件读取。返回首组没有新增补丁请求，修改 `.git/info/attributes` 后刷新只重读 `review-00.txt`。服务端 `phase2_workspace_vcs_checkpoint_fs_and_pty` 通过。
+
+## 2026-12-24 固定版本整文件展开
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/contracts/src/review.ts`、`apps/server/src/vcs/GitVcsDriverCore.ts` 第 9556–9755 行及 `apps/web/src/lib/diffFileContents.ts`。C-Gear 的分支比较固定在合并基点与提交，而上游的分支比较读取工作区新侧。这里严格沿用本地清单中的两个版本。
+
+- `POST /api/threads/{threadId}/vcs/diff/contents` 需要 `OrchestrationRead`。输入为 scope、headRef、baseRef、oldPath、newPath、changeType，返回 oldContents、newContents。提交比较由 Git 解析第一父提交，根提交允许空旧侧。分支比较核实传入的合并基点。只读取对应变更的原始 Git 对象，不接受分支名、越界路径、任意对象配对或子模块。每侧最多 1 MiB，拒绝含 NUL 和非法 UTF-8 的数据。
+- 在文件列表中选择首个文件后可展开完整上下文。仅有文本差异块、补丁完整且存在两侧的文件提供入口。校验各块位置、内容、前后间隔和尾部，保留其余文件。读取失败时原补丁仍可用。换页、刷新、卸载或切线程会取消读取。
+- `vcs_large_diff` 12 项及服务端 `phase2_workspace_vcs_checkpoint_fs_and_pty` 通过。NSH 覆盖多块、零行插入、CRLF、无末尾换行、忽略空白与错位拒绝。打包 Web 隔离 Chromium 的 `review-contents` 验证读取补丁后改写工作区仍能展开原提交上下文，并可再次折叠。
+- 未覆盖工作区可变文件、检查点、PR 或按块逐段展开。截断补丁仍不能续读。

@@ -33,6 +33,8 @@ import type {
   GitCommitResult,
   GitCommitsSnapshot,
   VcsDiffSnapshot,
+  ReviewDiffFileContentsInput,
+  ReviewDiffFileContentsResult,
   ReviewDiffGroup,
   ReviewDiffGroupRequest,
   GitOperationResult,
@@ -145,6 +147,7 @@ import {
   fetchProjectFolders,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
+  fetchReviewFileContents as fetchReviewFileContentsHttp,
   fetchVcsDiffGroup as fetchVcsDiffGroupHttp,
   fetchVcsStatus as fetchVcsStatusHttp,
   gitInit as gitInitHttp,
@@ -1867,6 +1870,18 @@ export class ClientRegistry {
       staged,
       signal,
       options,
+    );
+  }
+
+  async fetchReviewFileContents(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ReviewDiffFileContentsInput,
+    signal?: AbortSignal,
+  ): Promise<ReviewDiffFileContentsResult> {
+    const connection = this.requireConnection(environmentId);
+    return fetchReviewFileContentsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, threadId, request, signal,
     );
   }
 

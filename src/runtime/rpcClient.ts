@@ -30,6 +30,8 @@ import type {
   GitCommitsSnapshot,
   GitDiffScope,
   VcsDiffSnapshot,
+  ReviewDiffFileContentsInput,
+  ReviewDiffFileContentsResult,
   ReviewDiffGroup,
   ReviewDiffGroupRequest,
   GitOperationResult,
@@ -889,6 +891,20 @@ export async function fetchVcsDiff(
     getInit(token, signal),
   );
   return expectRecord<VcsDiffSnapshot>(payload, "VCS diff");
+}
+
+export async function fetchReviewFileContents(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ReviewDiffFileContentsInput,
+  signal?: AbortSignal,
+): Promise<ReviewDiffFileContentsResult> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/vcs/diff/contents"),
+    { ...postJsonInit(token, request), signal },
+  );
+  return expectRecord<ReviewDiffFileContentsResult>(payload, "review file contents");
 }
 
 export async function fetchVcsDiffGroup(

@@ -1798,7 +1798,7 @@ pub fn git_diff_scoped(
 enum ReviewMode { Patch, Metadata { fingerprints: bool } }
 
 mod metadata;
-pub use metadata::git_diff_group;
+pub use metadata::{git_diff_group, git_review_file_contents};
 
 /// List tracked changes without generating a patch. Untracked paths remain in Git status.
 pub fn git_diff_metadata(
