@@ -23,6 +23,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const terminalArrows = [];
     const cursorReplies = [];
     const cursorChecks = new Set();
+    const terminalConnections = new Map();
     const terminalSizes = [];
     const creations = [];
     let primarySocket;
@@ -44,6 +45,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
             outputSubscriptions.push(frame);
           }
           if (frame.type === "terminalInput" && /^\x1b\[\d+;\d+R$/.test(frame.data)) cursorReplies.push(frame.terminalId);
+          if (frame.type === "terminalAttach") terminalConnections.set(frame.terminalId, ws);
           if (frame.type === "terminalResize") terminalSizes.push(frame);
           if (frame.type === "terminalInput" && ["\x1b[1;5D", "\x1b[D"].includes(frame.data)) {
             terminalArrows.push(frame);
@@ -921,6 +923,33 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.keyboard.press("Enter");
         for (let n = 0; n < 150 && !cursorChecks.has(activeId); n++) await client.waitForTimeout(20);
         const afterQuery = repliesForPane();
+        // A real shell blocks on the alternate screen. Split the markers so echoed
+        // commands cannot look like a successful redraw or main-screen restore.
+        const capturePane = async () => {
+          await client.getByTestId("terminal-context-open").click();
+          const preview = client.getByTestId("terminal-context-preview");
+          await preview.waitFor({timeout: 4000});
+          const text = await preview.innerText();
+          await client.getByTestId("terminal-context-cancel").click();
+          await preview.waitFor({state: "detached"});
+          return text;
+        };
+        await client.keyboard.type("printf '\\033[2J\\033[H%s%s\\033[?1049h\\033[2J\\033[2;3H%s%s\\033[2;5H%s' A73_ main AB_ alt C; read -r ignored; printf '\\033[?1049l%s%s\\n' A73_ back");
+        await client.keyboard.press("Enter");
+        const beforeDrop = await capturePane();
+        const lost = primarySocket;
+        await lost.ws.close({code: 1001, reason: "alternate screen"});
+        await lost.server.close();
+        for (let n = 0; n < 250 && terminalConnections.get(activeId) === lost.ws; n++) await client.waitForTimeout(40);
+        await surfaces.first().waitFor();
+        const afterDrop = await capturePane();
+        await surfaces.first().click();
+        await client.keyboard.press("Enter");
+        const returned = await capturePane();
+        record("terminal-alternate", primarySocket !== lost && terminalConnections.get(activeId) === primarySocket.ws &&
+          [beforeDrop, afterDrop].every(text => text.includes("ABCalt") && !text.includes("A73_main")) &&
+          returned.includes("A73_mainA73_back") && !returned.includes("ABCalt"),
+          JSON.stringify([beforeDrop, afterDrop, returned].map(text => text.slice(-100))));
         const desktop = client.viewportSize();
         await client.setViewportSize({width: 390, height: 844});
         await client.getByTestId("inspector-tab-terminal").waitFor({state: "hidden"});
