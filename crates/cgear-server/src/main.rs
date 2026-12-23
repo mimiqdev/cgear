@@ -96,7 +96,9 @@ struct ServeArgs {
 struct InviteArgs {
     #[arg(long)]
     label: Option<String>,
-    #[arg(long, default_value_t = 600)]
+    /// Invite lifetime in seconds, from 1 second through 30 days.
+    #[arg(long, default_value_t = cgear_server::auth::DEFAULT_INVITE_TTL_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=cgear_server::auth::MAX_INVITE_TTL_SECS))]
     ttl_secs: u64,
     #[arg(long = "max-permission", value_parser = parse_runtime_mode_arg, default_value = "full-access")]
     max_permission: RuntimeMode,

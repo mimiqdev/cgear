@@ -255,6 +255,8 @@ fn cli_help_and_argument_errors_exit_2() {
         &["doctor", "--fix"][..],
         &["doctor", "--bogus-flag"][..],
         &["invite", "--max-permission", "root-everything"][..],
+        &["invite", "--ttl-secs", "0"][..],
+        &["invite", "--ttl-secs", "2592001"][..],
         &["revoke"][..],
     ] {
         let out = run_cli(home.path(), bad_args, None);

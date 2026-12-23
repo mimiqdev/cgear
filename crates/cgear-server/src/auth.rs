@@ -21,8 +21,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const DEFAULT_INVITE_TTL_SECS: u64 = 600;
+pub const MAX_INVITE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const WS_TICKET_TTL: Duration = Duration::from_secs(60);
+const MAX_CHRONO_SECS: u64 = 365 * 100 * 24 * 60 * 60;
 
 #[derive(Debug)]
 pub enum AuthError {
@@ -116,8 +118,11 @@ fn generate_pairing_code() -> String {
 }
 
 fn iso_after_secs(secs: u64) -> IsoDateTime {
-    let clamped = i64::try_from(secs).unwrap_or(i64::MAX);
-    let dt = Utc::now() + chrono::Duration::seconds(clamped);
+    let clamped = i64::try_from(secs.min(MAX_CHRONO_SECS)).expect("MAX_CHRONO_SECS fits in i64");
+    let now = Utc::now();
+    let dt = chrono::Duration::try_seconds(clamped)
+        .and_then(|delta| now.checked_add_signed(delta))
+        .unwrap_or(now);
     IsoDateTime::new(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
@@ -126,10 +131,21 @@ fn parse_iso(value: &str) -> Option<DateTime<chrono::FixedOffset>> {
 }
 
 fn is_expired(expires_at: &str, now: &str) -> bool {
+    // Fail closed when either timestamp cannot be parsed as RFC 3339.
     match (parse_iso(expires_at), parse_iso(now)) {
         (Some(exp), Some(now)) => exp <= now,
-        _ => expires_at <= now,
+        _ => true,
     }
+}
+
+/// Returns the positive duration remaining until `expires_at`, or `None` if already expired or unparseable.
+pub fn remaining_until_expiry(expires_at: &str) -> Option<Duration> {
+    let exp = parse_iso(expires_at)?;
+    let diff = exp.signed_duration_since(Utc::now());
+    if diff <= chrono::Duration::zero() {
+        return None;
+    }
+    diff.to_std().ok()
 }
 
 pub fn runtime_mode_to_str(mode: RuntimeMode) -> &'static str {
@@ -251,7 +267,11 @@ pub fn exchange_invite(
     req: &PairingExchangeRequest,
     environment: EnvironmentDescriptor,
 ) -> Result<PairingExchangeResponse, AuthError> {
-    let code_hash = sha256_hex(req.code.trim());
+    let trimmed_code = req.code.trim();
+    if trimmed_code.is_empty() {
+        return Err(AuthError::InvalidInvite);
+    }
+    let code_hash = sha256_hex(trimmed_code);
     let now = IsoDateTime::now();
     let session_id = SessionId::generate();
     let access_token = random_hex(32);
@@ -385,7 +405,7 @@ pub fn authenticate_bearer(db: &Database, token: &str) -> Result<AuthenticatedSe
     })?;
 
     let _ = db.connection().execute(
-        "UPDATE auth_sessions SET last_connected_at = ?1 WHERE session_id = ?2",
+        "UPDATE auth_sessions SET last_connected_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL",
         params![now.as_str(), session_id_raw],
     );
 
@@ -474,8 +494,9 @@ pub fn list_sessions_for(
     Ok(out)
 }
 
-/// Returns whether a session exists, is not revoked, and has not expired.
-pub fn is_session_active(db: &Database, session_id: &SessionId) -> Result<bool, AuthError> {
+/// Validates that a session exists, is not revoked, and has not expired.
+/// Returns a distinct `AuthError` (`InvalidToken`, `SessionRevoked`, or `SessionExpired`).
+pub fn check_session_active(db: &Database, session_id: &SessionId) -> Result<(), AuthError> {
     let row = db
         .connection()
         .query_row(
@@ -484,12 +505,16 @@ pub fn is_session_active(db: &Database, session_id: &SessionId) -> Result<bool, 
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()?;
-    Ok(match row {
-        None => false,
-        Some((expires_at, revoked_at)) => {
-            revoked_at.is_none() && !is_expired(&expires_at, IsoDateTime::now().as_str())
-        }
-    })
+    let Some((expires_at, revoked_at)) = row else {
+        return Err(AuthError::InvalidToken);
+    };
+    if revoked_at.is_some() {
+        return Err(AuthError::SessionRevoked);
+    }
+    if is_expired(&expires_at, IsoDateTime::now().as_str()) {
+        return Err(AuthError::SessionExpired);
+    }
+    Ok(())
 }
 
 struct WsTicketRecord {
@@ -508,13 +533,25 @@ impl WsTicketStore {
         Self::default()
     }
 
-    /// Mints a single-use ticket (60s TTL) and returns `(ticket, expires_at_iso)`.
-    pub fn mint_ws_ticket(&self, session: &AuthenticatedSession) -> (String, String) {
+    /// Mints a single-use ticket capped to `min(WS_TICKET_TTL, session remaining TTL)`.
+    /// Returns `None` when the parent session is already expired or has an invalid expiry.
+    pub fn try_mint_ws_ticket(&self, session: &AuthenticatedSession) -> Option<(String, String)> {
+        let now = Instant::now();
+        let wall_now = Utc::now();
+        let remaining = parse_iso(session.expires_at.as_str())?
+            .signed_duration_since(wall_now)
+            .to_std()
+            .ok()?;
+        let ttl = WS_TICKET_TTL.min(remaining);
+        if ttl.is_zero() {
+            return None;
+        }
         let ticket = random_hex(32);
         let key = sha256_hex(&ticket);
-        let now = Instant::now();
-        let expires_at = now + WS_TICKET_TTL;
-        let expires_at_iso = iso_after_secs(WS_TICKET_TTL.as_secs()).as_str().to_owned();
+        let expires_at = now + ttl;
+        let expires_at_iso = wall_now
+            .checked_add_signed(chrono::Duration::from_std(ttl).ok()?)?
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut map = self.inner.lock().expect("ws ticket store mutex poisoned");
         map.retain(|_, rec| rec.expires_at > now);
         map.insert(
@@ -524,7 +561,14 @@ impl WsTicketStore {
                 expires_at,
             },
         );
-        (ticket, expires_at_iso)
+        Some((ticket, expires_at_iso))
+    }
+
+    /// Removes all unconsumed tickets bound to `session_id` (and prunes expired tickets).
+    pub fn revoke_session_tickets(&self, session_id: &SessionId) {
+        let mut map = self.inner.lock().expect("ws ticket store mutex poisoned");
+        let now = Instant::now();
+        map.retain(|_, rec| rec.expires_at > now && rec.session.session_id != *session_id);
     }
 
     /// Consumes a ticket exactly once if it is still within its TTL.
@@ -536,6 +580,7 @@ impl WsTicketStore {
         let key = sha256_hex(ticket);
         let mut map = self.inner.lock().expect("ws ticket store mutex poisoned");
         let now = Instant::now();
+        map.retain(|_, rec| rec.expires_at > now);
         let record = map.remove(&key)?;
         if record.expires_at > now {
             Some(record.session)

@@ -15,8 +15,8 @@ use cgear_core::{ProjectionStore, SettingsStore};
 use serde_json::{Value, json};
 
 use crate::auth::{
-    DEFAULT_INVITE_TTL_SECS, create_invite, default_scopes, require_scope, revoke_session,
-    runtime_mode_from_str,
+    DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, create_invite, default_scopes, require_scope,
+    revoke_session, runtime_mode_from_str,
 };
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
 use crate::provider_config;
@@ -733,14 +733,17 @@ pub(crate) async fn delete_session(
     Path(session_id): Path<String>,
 ) -> ApiResult<Value> {
     authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
-    let db = state.db();
     let session_id = SessionId::new(session_id);
-    let existed = revoke_session(&db, &session_id).map_err(ApiError::from_auth)?;
+    let existed = {
+        let db = state.db();
+        revoke_session(&db, &session_id).map_err(ApiError::from_auth)?
+    };
     if !existed {
         return Err(ApiError::not_found(format!(
             "Session {session_id} not found."
         )));
     }
+    state.notify_session_revoked(&session_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -750,6 +753,12 @@ pub(crate) async fn post_invite(
     body: String,
 ) -> ApiResult<CreateInviteResponse> {
     let session = authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let mode_limit = crate::handoff::parse_optional_mode_limit(&headers)?;
+    let ceiling = narrow_runtime_mode(
+        state.orchestrator.config().host_max_runtime_mode,
+        session.max_runtime_mode,
+    );
+    let caller_ceiling = mode_limit.map_or(ceiling, |limit| narrow_runtime_mode(ceiling, limit));
     let parsed = parse_json_body(body)?;
     let obj = parsed
         .as_object()
@@ -767,8 +776,13 @@ pub(crate) async fn post_invite(
             .as_u64()
             .ok_or_else(|| ApiError::bad_request("`ttlSecs` must be a non-negative integer."))?,
     };
+    if ttl_secs == 0 || ttl_secs > MAX_INVITE_TTL_SECS {
+        return Err(ApiError::bad_request(format!(
+            "`ttlSecs` must be between 1 and {MAX_INVITE_TTL_SECS} seconds."
+        )));
+    }
     let requested_mode = match obj.get("maxRuntimeMode") {
-        None | Some(Value::Null) => session.max_runtime_mode,
+        None | Some(Value::Null) => caller_ceiling,
         Some(Value::String(raw)) => runtime_mode_from_str(raw).ok_or_else(|| {
             ApiError::bad_request(format!(
                 "Invalid maxRuntimeMode `{raw}`; expected approval-required, auto-accept-edits, auto, or full-access."
@@ -780,14 +794,18 @@ pub(crate) async fn post_invite(
             ));
         }
     };
-    let max_runtime_mode: RuntimeMode =
-        narrow_runtime_mode(session.max_runtime_mode, requested_mode);
+    let max_runtime_mode: RuntimeMode = narrow_runtime_mode(caller_ceiling, requested_mode);
+    // Grant only scopes the issuing session holds to prevent privilege escalation.
+    let granted_scopes: Vec<AuthScope> = default_scopes()
+        .into_iter()
+        .filter(|scope| session.has_scope(*scope))
+        .collect();
     let invite = {
         let mut db = state.db();
         create_invite(
             &mut db,
             label,
-            default_scopes(),
+            granted_scopes,
             max_runtime_mode,
             ttl_secs,
         )

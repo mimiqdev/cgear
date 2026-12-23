@@ -14,7 +14,7 @@ pub mod workspace_api;
 
 pub use auth::{
     AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, create_invite,
-    default_scopes, exchange_invite, is_session_active, list_sessions, require_scope,
+    default_scopes, exchange_invite, check_session_active, list_sessions, require_scope,
     revoke_session,
 };
 pub use http_ws::{AppState, build_router, extract_bearer_token};

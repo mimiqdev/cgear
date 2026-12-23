@@ -29,8 +29,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::auth::{
-    AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, exchange_invite,
-    is_session_active, require_scope, runtime_mode_from_str,
+    AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, check_session_active,
+    exchange_invite, remaining_until_expiry, require_scope, runtime_mode_from_str,
 };
 use crate::handoff;
 use crate::mcp::{self, McpSessionRegistry};
@@ -48,6 +48,7 @@ pub struct AppState {
     pub registry: ProviderRegistry,
     pub mcp_registry: Arc<McpSessionRegistry>,
     pub tickets: Arc<WsTicketStore>,
+    pub(crate) session_revocations: tokio::sync::broadcast::Sender<SessionId>,
     pub pty_manager: Arc<PtyManager>,
     pub worktrees_root: PathBuf,
     pub attachment_store: Arc<AttachmentStore>,
@@ -98,11 +99,13 @@ impl AppState {
         registry.set_mcp_session_factory(mcp_registry.clone());
         orchestrator.set_mcp_sessions(mcp_registry.clone());
 
+        let (session_revocations, _) = tokio::sync::broadcast::channel(64);
         Self {
             orchestrator,
             registry,
             mcp_registry,
             tickets: Arc::new(WsTicketStore::new()),
+            session_revocations,
             pty_manager: Arc::new(PtyManager::new()),
             worktrees_root,
             attachment_store,
@@ -138,6 +141,12 @@ impl AppState {
             .db()
             .lock()
             .expect("database mutex poisoned")
+    }
+
+    /// Purges unconsumed WS tickets and notifies live WS connections to close promptly.
+    pub(crate) fn notify_session_revoked(&self, session_id: &SessionId) {
+        self.tickets.revoke_session_tickets(session_id);
+        let _ = self.session_revocations.send(session_id.clone());
     }
 }
 
@@ -490,7 +499,10 @@ async fn post_ws_ticket(
     headers: HeaderMap,
 ) -> ApiResult<serde_json::Value> {
     let session = authenticate_request(&state, &headers)?;
-    let (ticket, expires_at) = state.tickets.mint_ws_ticket(&session);
+    let (ticket, expires_at) = state
+        .tickets
+        .try_mint_ws_ticket(&session)
+        .ok_or_else(|| ApiError::from_auth(AuthError::SessionExpired))?;
     Ok(Json(json!({ "ticket": ticket, "expiresAt": expires_at })))
 }
 
@@ -504,7 +516,9 @@ fn resolve_ws_session(
     headers: &HeaderMap,
     ticket: Option<&str>,
 ) -> Result<AuthenticatedSession, ApiError> {
-    if let Some(token) = extract_bearer_token(headers) {
+    if headers.contains_key(header::AUTHORIZATION) {
+        let token = extract_bearer_token(headers)
+            .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
         let db = state.db();
         return authenticate_bearer(&db, &token).map_err(ApiError::from_auth);
     }
@@ -518,14 +532,7 @@ fn resolve_ws_session(
             )
         })?;
         let db = state.db();
-        if !is_session_active(&db, &session.session_id).map_err(ApiError::from_auth)? {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "session_revoked",
-                "Session has been revoked or expired.",
-                false,
-            ));
-        }
+        check_session_active(&db, &session.session_id).map_err(ApiError::from_auth)?;
         return Ok(session);
     }
     Err(ApiError::unauthorized(
@@ -545,9 +552,27 @@ async fn ws_upgrade(
         .into_response())
 }
 
-fn session_is_active(state: &AppState, session_id: &SessionId) -> bool {
+const MAX_EXPIRY_TIMER: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn session_status(state: &AppState, session_id: &SessionId) -> Result<(), AuthError> {
     let db = state.db();
-    is_session_active(&db, session_id).unwrap_or(false)
+    check_session_active(&db, session_id)
+}
+
+fn next_expiry_duration(expires_at: &str) -> Option<Duration> {
+    remaining_until_expiry(expires_at).map(|d| d.min(MAX_EXPIRY_TIMER))
+}
+
+fn inactive_code_and_message(err: &AuthError) -> (&'static str, String) {
+    match err {
+        AuthError::SessionRevoked | AuthError::SessionExpired | AuthError::InvalidToken => {
+            (err.code(), err.to_string())
+        }
+        _ => (
+            "session_revoked",
+            "Session has been revoked or expired.".to_owned(),
+        ),
+    }
 }
 
 fn encode_frame(frame: &WsServerFrame) -> Option<Message> {
@@ -584,33 +609,43 @@ fn queue_error(
     );
 }
 
-fn revocation_frame() -> WsServerFrame {
+fn inactive_error_frame(request_id: Option<String>, err: &AuthError) -> WsServerFrame {
+    let (code, message) = inactive_code_and_message(err);
     WsServerFrame::Error {
-        request_id: None,
+        request_id,
         error: RpcError {
-            code: "session_revoked".to_owned(),
-            message: "Session has been revoked or expired.".to_owned(),
+            code: code.to_owned(),
+            message,
             retryable: false,
             details: None,
         },
     }
 }
 
-async fn close_revoked(socket: &mut WebSocket, frame: Option<&WsServerFrame>) {
-    if let Some(frame) = frame
-        && let Some(message) = encode_frame(frame)
-    {
+async fn close_inactive(socket: &mut WebSocket, request_id: Option<String>, err: &AuthError) {
+    let (reason, _) = inactive_code_and_message(err);
+    let frame = inactive_error_frame(request_id, err);
+    if let Some(message) = encode_frame(&frame) {
         let _ = socket.send(message).await;
     }
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code: 4001,
-            reason: "session_revoked".into(),
+            reason: reason.into(),
         })))
         .await;
 }
 
 async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedSession) {
+    // Subscribe before re-checking status so a revocation between HTTP upgrade
+    // and loop entry cannot be missed.
+    let mut revoke_rx = state.session_revocations.subscribe();
+    let mut revoke_open = true;
+    if let Err(err) = session_status(&state, &session.session_id) {
+        close_inactive(&mut socket, None, &err).await;
+        return;
+    }
+
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let mut shell_task: Option<JoinHandle<()>> = None;
     let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
@@ -618,15 +653,60 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
     let mut peer_thread_tasks: HashMap<(PeerLinkId, ThreadId), JoinHandle<()>> = HashMap::new();
     let mut revoke_check = tokio::time::interval(Duration::from_millis(500));
     revoke_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let initial_expiry = next_expiry_duration(session.expires_at.as_str());
+    let mut has_expiry_timer = initial_expiry.is_some();
+    let expiry_timer = tokio::time::sleep(initial_expiry.unwrap_or(MAX_EXPIRY_TIMER));
+    tokio::pin!(expiry_timer);
 
     'connection: loop {
         tokio::select! {
+            biased;
+            res = revoke_rx.recv(), if revoke_open => {
+                match res {
+                    Ok(revoked_id) if revoked_id == session.session_id => {
+                        close_inactive(&mut socket, None, &AuthError::SessionRevoked).await;
+                        break 'connection;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Err(err) = session_status(&state, &session.session_id) {
+                            close_inactive(&mut socket, None, &err).await;
+                            break 'connection;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        revoke_open = false;
+                    }
+                    Ok(_) => {}
+                }
+            }
+            _ = &mut expiry_timer, if has_expiry_timer => {
+                match session_status(&state, &session.session_id) {
+                    Ok(()) => match next_expiry_duration(session.expires_at.as_str()) {
+                        Some(d) => expiry_timer.as_mut().reset(tokio::time::Instant::now() + d),
+                        None => has_expiry_timer = false,
+                    },
+                    Err(err) => {
+                        close_inactive(&mut socket, None, &err).await;
+                        break 'connection;
+                    }
+                }
+            }
+            _ = revoke_check.tick() => {
+                if let Err(err) = session_status(&state, &session.session_id) {
+                    close_inactive(&mut socket, None, &err).await;
+                    break 'connection;
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     None => break 'connection,
                     Some(Err(_)) => break 'connection,
                     Some(Ok(Message::Close(_))) => break 'connection,
                     Some(Ok(Message::Ping(payload))) => {
+                        if let Err(err) = session_status(&state, &session.session_id) {
+                            close_inactive(&mut socket, None, &err).await;
+                            break 'connection;
+                        }
                         let _ = out_tx.send(Message::Pong(payload));
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
@@ -635,6 +715,10 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                         let frame = match parsed {
                             Ok(frame) => Some(frame),
                             Err(err) => {
+                                if let Err(auth_err) = session_status(&state, &session.session_id) {
+                                    close_inactive(&mut socket, None, &auth_err).await;
+                                    break 'connection;
+                                }
                                 queue_error(
                                     &out_tx,
                                     None,
@@ -646,6 +730,14 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                             }
                         };
                         if let Some(frame) = frame {
+                            let req_id = match &frame {
+                                WsClientFrame::DispatchCommand { request_id, .. } => Some(request_id.clone()),
+                                _ => None,
+                            };
+                            if let Err(err) = session_status(&state, &session.session_id) {
+                                close_inactive(&mut socket, req_id, &err).await;
+                                break 'connection;
+                            }
                             match frame {
                                 WsClientFrame::Ping { ts } => {
                                     queue_frame(&out_tx, &WsServerFrame::Pong { ts });
@@ -718,18 +810,6 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                 WsClientFrame::DispatchCommand { request_id, command } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
                                         queue_error(&out_tx, Some(request_id), err.code(), err.to_string(), false);
-                                    } else if !session_is_active(&state, &session.session_id) {
-                                        let frame = WsServerFrame::Error {
-                                            request_id: Some(request_id),
-                                            error: RpcError {
-                                                code: "session_revoked".to_owned(),
-                                                message: "Session has been revoked or expired.".to_owned(),
-                                                retryable: false,
-                                                details: None,
-                                            },
-                                        };
-                                        close_revoked(&mut socket, Some(&frame)).await;
-                                        break 'connection;
                                     } else {
                                         match state
                                             .orchestrator
@@ -878,18 +958,15 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
             maybe_out = out_rx.recv() => {
                 match maybe_out {
                     Some(message) => {
+                        if let Err(err) = session_status(&state, &session.session_id) {
+                            close_inactive(&mut socket, None, &err).await;
+                            break 'connection;
+                        }
                         if socket.send(message).await.is_err() {
                             break 'connection;
                         }
                     }
                     None => break 'connection,
-                }
-            }
-            _ = revoke_check.tick() => {
-                if !session_is_active(&state, &session.session_id) {
-                    let frame = revocation_frame();
-                    close_revoked(&mut socket, Some(&frame)).await;
-                    break 'connection;
                 }
             }
         }
@@ -946,14 +1023,15 @@ async fn get_attachment(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let token = extract_bearer_token(&headers)
-        .or_else(|| {
-            query
-                .token
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty())
-        })
-        .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
+    let token = if headers.contains_key(header::AUTHORIZATION) {
+        extract_bearer_token(&headers)
+    } else {
+        query
+            .token
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    }
+    .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
     let session = {
         let db = state.db();
         authenticate_bearer(&db, &token).map_err(ApiError::from_auth)?

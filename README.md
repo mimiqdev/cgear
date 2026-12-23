@@ -66,6 +66,8 @@ Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authentica
 ./target/release/cgear peer-pair --host 192.168.1.20 --port 7319
 ```
 
+Invite lifetimes (`invite --ttl-secs` and HTTP `ttlSecs`) range from 1 second to 30 days and default to 600 seconds. HTTP invites inherit the issuer’s scope and permission limits. Revoking a device through HTTP also closes its live WebSockets. CLI revocation is detected through database checks.
+
 Headless `status` and `doctor` inspect an existing database read-only. Exit codes are 0 for success, 1 for failure (including warnings with `doctor --strict`), and 2 for invalid arguments.
 
 Provider executable paths are host-controlled by default. To let trusted full-access administrators apply saved paths, start a full-access host with `serve --allow-provider-path-refresh` and explicitly refresh the provider after reviewing its path. This permits running programs on the host. Startup flags and `CGEAR_AGY_GEMINI_DIR` take precedence. Startup alone never applies saved paths. A failed refresh keeps the previous adapter.
