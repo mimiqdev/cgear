@@ -19,6 +19,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const vcsFrames = [];
     const prFrames = [];
     const progressFrames = [];
+    const terminalArrows = [];
     const creations = [];
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -35,6 +36,9 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           if (page === pages[0] && ["subscribeVcsStatus", "unsubscribeVcsStatus"].includes(frame.type)) vcsFrames.push(frame);
           if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
             outputSubscriptions.push(frame);
+          }
+          if (frame.type === "terminalInput" && ["\x1b[1;5D", "\x1b[D"].includes(frame.data)) {
+            terminalArrows.push(frame);
           }
           if (frame.command?.type === "runInterrupt") interrupts++;
           if (frame.command?.type === "threadDelete") threadDeletes++;
@@ -518,6 +522,27 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.getByTestId("right-panel-add-terminal").click();
         await client.getByTestId("terminal-new").click();
         const surfaces = client.locator('[data-testid^="terminal-surface-"]');
+        await surfaces.first().waitFor();
+        const mobileKeys = client.getByTestId("terminal-mobile-keys");
+        const activeId = (await surfaces.first().getAttribute("data-testid")).slice("terminal-surface-".length);
+        const desktop = client.viewportSize();
+        await client.setViewportSize({width: 390, height: 844});
+        await client.getByTestId("inspector-tab-terminal").waitFor({state: "hidden"});
+        await toggle.click();
+        await mobileKeys.waitFor();
+        const armed = client.getByTestId("terminal-mobile-modifier-status");
+        await client.getByTestId("terminal-mobile-key-ctrl").click();
+        await armed.waitFor();
+        await client.getByTestId("terminal-mobile-key-left").click();
+        await armed.waitFor({state: "detached"});
+        await client.getByTestId("terminal-mobile-key-left").click();
+        for (let n = 0; n < 100 && terminalArrows.length < 2; n++) await new Promise(resolve => setTimeout(resolve, 20));
+        record("terminal-mobile", terminalArrows.length === 2 &&
+          terminalArrows.every(frame => frame.terminalId === activeId) &&
+          terminalArrows[0].data === "\x1b[1;5D" && terminalArrows[1].data === "\x1b[D",
+          "390px toolbar sends Ctrl+Left exactly once, then plain Left to the same PTY");
+        await client.setViewportSize(desktop);
+        await mobileKeys.waitFor({state: "detached"});
         await surfaces.first().waitFor();
         await client.getByTestId("terminal-split-vertical").click();
         await surfaces.nth(1).waitFor();

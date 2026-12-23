@@ -77,3 +77,7 @@
 4. **宿主平台推断限制**：当前共享 `EnvironmentDescriptor`/环境存储不含逐环境 OS 字段，`inferTerminalHostPlatform` 只能按 T3 的标签启发式从环境名称推断 mac/windows/linux，未知或自定义命名回退为非 mac（`ctrl`/`alt`）；未改共享契约/schema，因此未接入权威平台字段。若后续契约加入 host OS，应移除该启发式并补直接映射测试。
 5. **清理与重启范围**：`clear` 键复用现有 `requestHistoryAction("clear")`（确认框、代次、跨查看端清空），不提供上游移动端可能的一键无确认清屏；`restart` 仍由工具栏在已退出状态提供；未测试真实服务器清屏往返、重启或跨设备同步。未实现 T3 `terminal.*` 全局快捷键或任何新键位绑定，终端输入聚焦后的键盘焦点退出仍沿用 A74 DELAY 记录。
 6. **验证边界**：仅运行上述 NSH 类型检查、定向无头/纯逻辑测试、结构检查与空白检查；未运行完整 `nsh test`、Web 打包、Chromium 驱动、Rust `cargo test` 或真实 PTY/物理触屏/真实移动端/屏幕阅读器验收；未验证像素外观、长按振动、横向滚动/换行视觉细节或多点触控下的焦点环。未改动共享文档；需要协调者将本记录摘要合并到 `docs/t3/coverage.md`、`docs/t3/architecture.md`、`docs/t3/audit/delivery-matrix.md` 并执行集成验收。
+
+## 主线联合验证
+
+2026-12-24 隔离 NSH 0.11.0 类型检查、全量 585 项测试和 Web 打包通过。Chromium drive.mjs --approval 120 项通过。真实 PTY 会话中缩窄到 390px，在右栏点 Ctrl 和两次左方向键，核对同一终端依次收到修饰及普通方向序列。恢复桌面宽度后继续验证窗格拆分与输出。仅核对浏览器发出的输入帧，未使用物理触屏或系统软键盘。
