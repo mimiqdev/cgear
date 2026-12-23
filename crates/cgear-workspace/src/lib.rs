@@ -24,6 +24,7 @@ mod feature_branch;
 pub mod filesystem;
 pub mod folders;
 pub mod forge;
+pub mod pr_head;
 mod git_progress;
 pub mod pty;
 pub mod stacked;

@@ -264,3 +264,9 @@ git -C "$tmp/checkout" config url."$tmp/origin.git".insteadOf https://github.exa
 ## 2026-12-24 集成验证
 
 服务端与工作区 Rust 套件通过 205 项，NSH 全量通过 687 项。隔离 Chromium 通过 156 项，新增 pr-source 确认模拟 GitHub 的来源标记为 reviewer/fork。创建后按编号回读由 Rust 假 CLI 与本地 HTTP 测试验证，浏览器中的创建请求使用模拟响应。未向真实平台提交 PR。
+
+## 2026-12-24 获取 PR 提交
+
+对照 T3 Code `739704f1` 的 `GitManager.ts` 1422–1531、4639–4677，GitHub `shared/definition.ts` 和 Forgejo `ForgejoSourceControlProvider.ts` 671–741。工作区 `pr_head::fetch_pr_head` 先核对平台、仓库、主机、编号及完整提交 ID，再从已配置的同仓 remote 读取 PR 引用。取到的对象若与平台声明不一致则拒绝。引用不可用时，只有开放或草稿 PR 才尝试已确认来源的分支。跨仓回退要求同主机且已配置来源仓库，不自动添加 remote。目标必须是提交，临时引用按实际对象 ID 清理。
+
+`cargo test --offline -p cgear-workspace --test pr_head -- --test-threads=1` 的三项临时 Git 测试通过。假 SSH 只调用本地 git upload-pack，验证同名 fork、未知来源、关闭与合并、提交漂移、错误 URL、保留工作区和 FETCH_HEAD。此处为工作区内部能力，尚未接入创建命令。
