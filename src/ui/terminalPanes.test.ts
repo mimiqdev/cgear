@@ -8,7 +8,9 @@ import {
   activateTerminalInLayout,
   addTerminalAsNewGroup,
   addTerminalToActiveGroup,
+  adjacentVisibleTerminalId,
   canSplitActiveGroup,
+  cycleTerminalInLayout,
   createEmptyTerminalLayout,
   normalizeTerminalLayout,
   planTerminalOutputSync,
@@ -18,7 +20,10 @@ import {
   sanitizeTerminalLayout,
   TERMINAL_LAYOUTS_STORAGE_KEY,
   terminalGroupLabel,
+  terminalIdsInCycleOrder,
   terminalLabel,
+  terminalPaneKeyAction,
+  terminalSidebarNavigation,
   terminalThreadKey,
   visibleTerminalIds,
   writeTerminalLayout,
@@ -271,6 +276,144 @@ describe("terminal output synchronization", () => {
     expect(terminalLabel(id("term-12"), 0)).toBe("Terminal 12");
     expect(terminalLabel(id("opaque-id"), 0)).toBe("Terminal 1");
     expect(terminalLabel(id("opaque-id"), 2)).toBe("Terminal 3");
+  });
+});
+
+describe("terminal keyboard navigation helpers", () => {
+  test("cycles all groups in T3 display order and wraps in both directions", () => {
+    let state = addTerminalAsNewGroup(createEmptyTerminalLayout(), "term-1");
+    state = addTerminalToActiveGroup(state, "term-2", "horizontal");
+    state = addTerminalAsNewGroup(state, "term-3");
+    state = addTerminalToActiveGroup(state, "term-4", "vertical");
+    expect(terminalIdsInCycleOrder(state)).toEqual([
+      id("term-1"),
+      id("term-2"),
+      id("term-3"),
+      id("term-4"),
+    ]);
+
+    const expectedNext = new Map([
+      ["term-1", "term-2"],
+      ["term-2", "term-3"],
+      ["term-3", "term-4"],
+      ["term-4", "term-1"],
+    ]);
+    const expectedPrevious = new Map([
+      ["term-1", "term-4"],
+      ["term-2", "term-1"],
+      ["term-3", "term-2"],
+      ["term-4", "term-3"],
+    ]);
+    for (const terminalId of ["term-1", "term-2", "term-3", "term-4"]) {
+      expect(
+        cycleTerminalInLayout(state, id(terminalId), "next"),
+      ).toBe(id(expectedNext.get(terminalId)!));
+      expect(
+        cycleTerminalInLayout(state, id(terminalId), "previous"),
+      ).toBe(id(expectedPrevious.get(terminalId)!));
+    }
+    expect(cycleTerminalInLayout(createEmptyTerminalLayout(), id("term-1"), "next")).toBeNull();
+    expect(cycleTerminalInLayout(state, id("missing"), "next")).toBeNull();
+
+    // Group display rank follows its earliest terminal in terminalIds while members keep group order.
+    const reordered = {
+      ...state,
+      terminalIds: [id("term-4"), id("term-3"), id("term-2"), id("term-1")],
+    };
+    expect(terminalIdsInCycleOrder(reordered)).toEqual([
+      id("term-3"),
+      id("term-4"),
+      id("term-1"),
+      id("term-2"),
+    ]);
+  });
+
+  test("moves only across visible panes in the active group", () => {
+    let state = addTerminalAsNewGroup(createEmptyTerminalLayout(), "term-1");
+    state = addTerminalToActiveGroup(state, "term-2", "horizontal");
+    state = addTerminalToActiveGroup(state, "term-3", "horizontal");
+    state = addTerminalAsNewGroup(state, "term-4");
+    state = activateGroupInLayout(state, "group-term-1");
+    state = activateTerminalInLayout(state, "term-2");
+
+    expect(adjacentVisibleTerminalId(state, id("term-1"), "next")).toBe(id("term-2"));
+    expect(adjacentVisibleTerminalId(state, id("term-2"), "next")).toBe(id("term-3"));
+    expect(adjacentVisibleTerminalId(state, id("term-3"), "next")).toBe(id("term-1"));
+    expect(adjacentVisibleTerminalId(state, id("term-1"), "previous")).toBe(id("term-3"));
+    expect(adjacentVisibleTerminalId(state, id("term-4"), "next")).toBe(id("term-1"));
+    expect(adjacentVisibleTerminalId(state, id("term-4"), "previous")).toBe(id("term-3"));
+    expect(adjacentVisibleTerminalId(createEmptyTerminalLayout(), id("term-1"), "next")).toBeNull();
+  });
+
+  test("maps pane keys without consuming IME, repeats, modifiers or consumed events", () => {
+    const plain = (key: string) => ({
+      key,
+      isComposing: false,
+      repeat: false,
+      defaultPrevented: false,
+      modifiers: { control: false, alt: false, shift: false, platform: false, altGraph: false },
+    });
+    expect(terminalPaneKeyAction(plain("ArrowLeft"), "horizontal")).toEqual({
+      kind: "pane",
+      target: "previous",
+    });
+    expect(terminalPaneKeyAction(plain("ArrowRight"), "horizontal")).toEqual({
+      kind: "pane",
+      target: "next",
+    });
+    expect(terminalPaneKeyAction(plain("ArrowUp"), "vertical")).toEqual({
+      kind: "pane",
+      target: "previous",
+    });
+    expect(terminalPaneKeyAction(plain("ArrowDown"), "vertical")).toEqual({
+      kind: "pane",
+      target: "next",
+    });
+    expect(terminalPaneKeyAction(plain("ArrowUp"), "horizontal")).toBeNull();
+    expect(terminalPaneKeyAction(plain("Home"), "horizontal")).toEqual({
+      kind: "pane",
+      target: "first",
+    });
+    expect(terminalPaneKeyAction(plain("End"), "vertical")).toEqual({
+      kind: "pane",
+      target: "last",
+    });
+    expect(terminalPaneKeyAction(plain("Enter"), "horizontal")).toEqual({ kind: "enter" });
+    expect(terminalPaneKeyAction(plain(" "), "horizontal")).toEqual({ kind: "enter" });
+    expect(terminalPaneKeyAction(plain("a"), "horizontal")).toBeNull();
+    expect(terminalPaneKeyAction(plain("Escape"), "horizontal")).toBeNull();
+
+    for (const unsafe of [
+      { ...plain("ArrowLeft"), isComposing: true },
+      { ...plain("ArrowLeft"), repeat: true },
+      { ...plain("ArrowLeft"), defaultPrevented: true },
+      { ...plain("ArrowLeft"), modifiers: { control: true } },
+      { ...plain("ArrowLeft"), modifiers: { alt: true } },
+      { ...plain("ArrowLeft"), modifiers: { shift: true } },
+      { ...plain("ArrowLeft"), modifiers: { platform: true } },
+      { ...plain("ArrowLeft"), modifiers: { altGraph: true } },
+      { ...plain("Dead"), modifiers: plain("x").modifiers },
+      { ...plain("Process"), modifiers: plain("x").modifiers },
+      { ...plain("Unidentified"), modifiers: plain("x").modifiers },
+      { ...plain(""), modifiers: plain("x").modifiers },
+    ]) {
+      expect(terminalPaneKeyAction(unsafe, "horizontal")).toBeNull();
+    }
+
+    expect(terminalSidebarNavigation(plain("ArrowUp"))).toBe("previous");
+    expect(terminalSidebarNavigation(plain("ArrowDown"))).toBe("next");
+    expect(terminalSidebarNavigation(plain("Home"))).toBe("first");
+    expect(terminalSidebarNavigation(plain("End"))).toBe("last");
+    expect(terminalSidebarNavigation(plain("ArrowLeft"))).toBeNull();
+    expect(terminalSidebarNavigation({ ...plain("ArrowDown"), isComposing: true })).toBeNull();
+    expect(terminalSidebarNavigation({ ...plain("ArrowDown"), repeat: true })).toBeNull();
+    expect(terminalSidebarNavigation({ ...plain("ArrowDown"), defaultPrevented: true })).toBeNull();
+    expect(
+      terminalSidebarNavigation({ ...plain("ArrowDown"), modifiers: { control: true } }),
+    ).toBeNull();
+    expect(
+      terminalSidebarNavigation({ ...plain("ArrowDown"), modifiers: { platform: true } }),
+    ).toBeNull();
   });
 });
 

@@ -506,6 +506,142 @@ export function visibleTerminalIds(state: TerminalLayoutState): TerminalId[] {
   return activeGroup === undefined ? [] : [...activeGroup.terminalIds];
 }
 
+/** All terminals in the drawer/surface order T3 cycles: groups by display rank, then members. */
+export function terminalIdsInCycleOrder(state: TerminalLayoutState): TerminalId[] {
+  const normalized = normalizeTerminalLayout(state);
+  if (normalized.terminalIds.length === 0) return [];
+  const order = new Map(
+    normalized.terminalIds.map((terminalId, index) => [terminalId, index] as const),
+  );
+  const groupRank = (group: TerminalGroup) =>
+    Math.min(
+      ...group.terminalIds.map(
+        (terminalId) => order.get(terminalId) ?? Number.POSITIVE_INFINITY,
+      ),
+    );
+  return normalized.terminalGroups
+    .slice()
+    .sort((left, right) => groupRank(left) - groupRank(right))
+    .flatMap((group) => group.terminalIds);
+}
+
+export type TerminalCycleDirection = "previous" | "next";
+
+/** Mirrors T3 cycleThreadTerminal: wraps across every group in display order. */
+export function cycleTerminalInLayout(
+  state: TerminalLayoutState,
+  currentTerminalId: TerminalId,
+  direction: TerminalCycleDirection,
+): TerminalId | null {
+  const ids = terminalIdsInCycleOrder(state);
+  if (ids.length === 0) return null;
+  const index = ids.indexOf(currentTerminalId);
+  if (index < 0) return null;
+  const offset = direction === "next" ? 1 : -1;
+  return ids[(index + offset + ids.length) % ids.length] ?? null;
+}
+
+/** Moves across only the panes shown together in the active split group. */
+export function adjacentVisibleTerminalId(
+  state: TerminalLayoutState,
+  currentTerminalId: TerminalId,
+  direction: TerminalCycleDirection,
+): TerminalId | null {
+  const visible = visibleTerminalIds(state);
+  if (visible.length === 0) return null;
+  const index = visible.indexOf(currentTerminalId);
+  if (index < 0) {
+    return direction === "next" ? (visible[0] ?? null) : (visible[visible.length - 1] ?? null);
+  }
+  const offset = direction === "next" ? 1 : -1;
+  return visible[(index + offset + visible.length) % visible.length] ?? null;
+}
+
+export interface TerminalKeyModifiersLike {
+  readonly control?: boolean;
+  readonly alt?: boolean;
+  readonly shift?: boolean;
+  readonly platform?: boolean;
+  readonly altGraph?: boolean;
+}
+
+export interface TerminalKeyEventLike {
+  readonly key?: string;
+  readonly isComposing?: boolean;
+  readonly repeat?: boolean;
+  readonly defaultPrevented?: boolean;
+  readonly modifiers?: TerminalKeyModifiersLike;
+}
+
+export type TerminalSidebarNavigation = "previous" | "next" | "first" | "last";
+
+export type TerminalPaneKeyAction =
+  | { readonly kind: "pane"; readonly target: TerminalSidebarNavigation }
+  | { readonly kind: "enter" };
+
+function isProtectedTerminalKeyEvent(event: TerminalKeyEventLike): boolean {
+  if (event.isComposing === true || event.repeat === true || event.defaultPrevented === true) {
+    return true;
+  }
+  const modifiers = event.modifiers;
+  if (
+    modifiers?.control === true ||
+    modifiers?.alt === true ||
+    modifiers?.shift === true ||
+    modifiers?.platform === true ||
+    modifiers?.altGraph === true
+  ) {
+    return true;
+  }
+  const key = event.key ?? "";
+  return (
+    key === "" ||
+    key === "Process" ||
+    key === "Dead" ||
+    key === "Unidentified"
+  );
+}
+
+/** Sidebar list keys stay local to terminal chrome and never fire during IME/repeats/modifiers. */
+export function terminalSidebarNavigation(
+  event: TerminalKeyEventLike,
+): TerminalSidebarNavigation | null {
+  if (isProtectedTerminalKeyEvent(event)) return null;
+  switch (event.key) {
+    case "ArrowUp":
+      return "previous";
+    case "ArrowDown":
+      return "next";
+    case "Home":
+      return "first";
+    case "End":
+      return "last";
+    default:
+      return null;
+  }
+}
+
+export function terminalPaneKeyAction(
+  event: TerminalKeyEventLike,
+  splitDirection: TerminalSplitDirection,
+): TerminalPaneKeyAction | null {
+  if (isProtectedTerminalKeyEvent(event)) return null;
+  const key = event.key ?? "";
+  if (key === "Enter" || key === " " || key === "Space" || key === "Spacebar") {
+    return { kind: "enter" };
+  }
+  if (key === "Home") return { kind: "pane", target: "first" };
+  if (key === "End") return { kind: "pane", target: "last" };
+  if (splitDirection === "vertical") {
+    if (key === "ArrowUp") return { kind: "pane", target: "previous" };
+    if (key === "ArrowDown") return { kind: "pane", target: "next" };
+  } else {
+    if (key === "ArrowLeft") return { kind: "pane", target: "previous" };
+    if (key === "ArrowRight") return { kind: "pane", target: "next" };
+  }
+  return null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

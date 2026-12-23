@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 
 const BASE = "http://127.0.0.1:7431";
 
@@ -65,6 +65,21 @@ async function openTerminalFixture() {
   await app.press("id:fix-setup");
   await app.waitFor("id:terminal-empty");
   return app;
+}
+
+async function focusTerminalAnchor(app: App) {
+  if (app.shows("id:fix-focus-anchor-input")) {
+    await app.press("id:fix-focus-anchor");
+    await app.waitFor("id:fix-focus-anchor-input", { state: "gone" });
+  }
+  await app.press("id:fix-focus-anchor");
+  await app.waitFor("id:fix-focus-anchor-input");
+}
+
+async function pressTabs(app: App, count: number) {
+  for (let index = 0; index < count; index += 1) {
+    await app.keyboard.press("tab");
+  }
 }
 
 test("renders native terminal output with ANSI, alt screen, keyboard input, paste and resize", async () => {
@@ -616,6 +631,226 @@ test("reconnect reconciles missing sessions without silently starting another pr
     await app.press("id:terminal-new");
     await app.waitFor("id:terminal-surface-term-2");
     expect(app.shows("id:terminal-history-lost")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard toolbar creates, splits, and closes terminals with dialog cancel focus restore", async () => {
+  const app = await openTerminalFixture();
+  try {
+    // Empty state: Refresh -> New terminal.
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 2);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.keyboard.press("a");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-1:"a"')));
+    expect(app.accessibility("id:terminal-pane-term-1")?.selected).toBe(true);
+
+    // Split right via toolbar: Refresh, Clear, Add to chat, Split right.
+    await app.press("id:fix-output-basic");
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 4);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.keyboard.press("b");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-2:"b"')));
+    expect(app.accessibility("id:terminal-pane-term-2")?.selected).toBe(true);
+
+    // Split down via toolbar: ..., Split down (tab 5).
+    await app.press("id:fix-emit-2");
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 5);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:terminal-pane-term-3");
+    await app.keyboard.press("c");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-3:"c"')));
+    const pane1 = app.layout("id:terminal-pane-term-1")!;
+    const pane2 = app.layout("id:terminal-pane-term-2")!;
+    const pane3 = app.layout("id:terminal-pane-term-3")!;
+    expect(pane1.y).toBeLessThan(pane2.y);
+    expect(pane2.y).toBeLessThan(pane3.y);
+
+    // Close active via toolbar (tab 7): cancel restores keyboard focus to the trigger.
+    await app.press("id:fix-emit-3");
+    let dialogCount = 0;
+    let answer = "Cancel";
+    app.onDialog(() => {
+      dialogCount += 1;
+      return answer;
+    });
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 7);
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => dialogCount === 1);
+    await app.waitUntil(() => app.enabled("id:terminal-close-active"));
+    expect(app.shows("id:terminal-pane-term-3")).toBe(true);
+    answer = "Close terminal";
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => dialogCount === 2);
+    await app.waitFor("id:terminal-pane-term-3", { state: "gone" });
+    await app.keyboard.press("d");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-2:"d"')));
+    expect(app.shows("id:terminal-pane-term-1")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard cycles panes, moves pane chrome focus, and leaves shell keys to the terminal", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-emit-1");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:fix-emit-2");
+
+    // Toolbar Next (tab 9) cycles from active Terminal 2 to Terminal 1 and focuses it.
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 9);
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-1")?.selected === true);
+    await app.keyboard.press("n");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-1:"n"')));
+
+    // Pane chrome is the first stop in the grid (tab 15). Arrows move only pane focus.
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 15);
+    await app.keyboard.press("ArrowRight");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-2")?.selected === true);
+    await app.keyboard.press("ArrowLeft");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-1")?.selected === true);
+    const inputsAfterPaneKeys = app.texts("id:fix-inputs")[0] ?? "";
+    expect(inputsAfterPaneKeys).not.toContain("\\u001b[C");
+    expect(inputsAfterPaneKeys).not.toContain("\\u001b[D");
+    await app.keyboard.press("Enter");
+    await app.keyboard.press("q");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-1:"q"')));
+
+    // T3 terminal shortcuts are not registered globally here: shell chords reach the PTY.
+    const createCountBefore = app.texts("id:fix-log")[0]!.split("create|").length;
+    const deleteCountBefore = app.texts("id:fix-log")[0]!.split("delete|").length;
+    await app.keyboard.press("ctrl+d");
+    await app.keyboard.press("ctrl+n");
+    await app.keyboard.press("ctrl+w");
+    await app.keyboard.press("ArrowLeft");
+    await app.waitUntil(() => {
+      const inputs = app.texts("id:fix-inputs")[0] ?? "";
+      return (
+        inputs.includes('term-1:"\\u0004"') &&
+        inputs.includes('term-1:"\\u000e"') &&
+        inputs.includes('term-1:"\\u0017"') &&
+        inputs.includes('term-1:"\\u001b[D"')
+      );
+    });
+    expect(app.texts("id:fix-log")[0]!.split("create|").length).toBe(createCountBefore);
+    expect(app.texts("id:fix-log")[0]!.split("delete|").length).toBe(deleteCountBefore);
+    expect(app.shows("id:terminal-pane-term-1")).toBe(true);
+    expect(app.shows("id:terminal-pane-term-2")).toBe(true);
+
+    // Toolbar Prev (tab 8) cycles from Terminal 1 to Terminal 2 and focuses it.
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 8);
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-2")?.selected === true);
+    await app.keyboard.press("p");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-2:"p"')));
+  } finally {
+    app.dispose();
+  }
+});
+
+test("sidebar arrows and close buttons stay keyboard accessible and restore focus", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-emit-1");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:fix-emit-2");
+
+    // Sidebar select Terminal 1 is tab 11; ArrowDown moves to Terminal 2 and Enter focuses it.
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 11);
+    await app.keyboard.press("ArrowDown");
+    await app.keyboard.press("enter");
+    await app.keyboard.press("s");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-2:"s"')));
+    expect(app.accessibility("id:terminal-select-term-2")?.selected).toBe(true);
+
+    // Close Terminal 1 from the sidebar (tab 12): cancel restores that button, confirm focuses Terminal 2.
+    let dialogCount = 0;
+    let answer = "Cancel";
+    app.onDialog(() => {
+      dialogCount += 1;
+      return answer;
+    });
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 12);
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => dialogCount === 1);
+    await app.waitUntil(() => app.enabled("id:terminal-close-term-1"));
+    answer = "Close terminal";
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => dialogCount === 2);
+    await app.waitFor("id:terminal-pane-term-1", { state: "gone" });
+    await app.keyboard.press("t");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-2:"t"')));
+    expect(app.accessibility("id:terminal-pane-term-2")?.selected).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("closing the last terminal focuses New and observer keyboard focus never writes input", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-emit-1");
+    app.onDialog(() => "Close terminal");
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 7);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:terminal-empty");
+    await app.waitFor("id:terminal-pane-term-1", { state: "gone" });
+    // Focus returned to the New terminal button; Enter opens the next shell.
+    await app.keyboard.press("enter");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.keyboard.press("z");
+    await app.waitUntil(() => app.texts().some((text) => text.includes('term-2:"z"')));
+
+    // Observer mode: toolbar Next and pane chrome arrows move selection through pane focus only.
+    await app.press("id:fix-emit-2");
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-3");
+    await app.press("id:fix-emit-3");
+    await app.press("id:fix-observe");
+    await app.waitFor("id:terminal-access");
+    const inputsBeforeObserverKeys = app.texts("id:fix-inputs")[0] ?? "";
+
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 4);
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-2")?.selected === true);
+    await app.keyboard.press("ArrowRight");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-3")?.selected === true);
+    await app.keyboard.press("ArrowLeft");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-2")?.selected === true);
+    await app.keyboard.press("x");
+    await app.keyboard.press("Enter");
+
+    // Sidebar select Terminal 2 (tab 6) -> ArrowDown -> Enter selects Terminal 3's pane.
+    await focusTerminalAnchor(app);
+    await pressTabs(app, 6);
+    await app.keyboard.press("ArrowDown");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.accessibility("id:terminal-pane-term-3")?.selected === true);
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBeforeObserverKeys);
   } finally {
     app.dispose();
   }
