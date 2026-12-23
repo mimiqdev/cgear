@@ -254,6 +254,21 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         await filesTab.waitFor();
         await peersTab.waitFor();
         record("panel-tab-range", await changes.isVisible(), "Shift selection, context close and reopen all preserve Changes");
+        await client.getByTestId("right-panel-add-surface").click();
+        await client.getByTestId("right-panel-add-terminal").click();
+        await client.getByTestId("terminal-new").click();
+        const surfaces = client.locator('[data-testid^="terminal-surface-"]');
+        await surfaces.first().waitFor();
+        await client.getByTestId("terminal-split-vertical").click();
+        await surfaces.nth(1).waitFor();
+        const ids = await surfaces.evaluateAll(nodes => nodes.map(n => n.dataset.testid.slice("terminal-surface-".length)));
+        for (const [index, id] of ids.entries()) {
+          await client.getByTestId("terminal-surface-" + id).click();
+          await client.keyboard.type("exit " + (index + 3));
+          await client.keyboard.press("Enter");
+          await client.getByTestId("terminal-exited-" + id).getByText("Process exited (code " + (index + 3) + ").", { exact: true }).waitFor();
+        }
+        record("terminal-panes", ids.length === 2 && ids[0] !== ids[1], "two real PTYs accept keyboard input and show separate exit codes");
         await changes.click();
         await branch.waitFor();
       } finally {

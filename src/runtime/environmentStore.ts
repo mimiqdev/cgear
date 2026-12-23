@@ -47,6 +47,9 @@ const TERMINAL_HISTORY_BYTES = 256 * 1024;
 const terminalEncoder = new TextEncoder();
 
 export interface TerminalBuffer {
+  // Display cursor advances in JS string units, independent of transport bytes.
+  replay: object;
+  displayed: number;
   continuation?: TerminalContinuation;
   sequence: number;
   sessionGeneration: string | null;
@@ -59,7 +62,7 @@ export interface TerminalBuffer {
 }
 
 function emptyTerminalBuffer(terminalId: TerminalId): TerminalBuffer {
-  return { terminalId, sequence: 0, sessionGeneration: null, retainedBytes: 0, chunks: [], output: "", exitCode: null, exited: false };
+  return { terminalId, replay: {}, displayed: 0, sequence: 0, sessionGeneration: null, retainedBytes: 0, chunks: [], output: "", exitCode: null, exited: false };
 }
 
 function upsertById<T>(list: readonly T[], value: T, idOf: (entry: T) => string): T[] {
@@ -815,6 +818,8 @@ export class EnvironmentStore {
     );
     const next: TerminalBuffer = {
       ...base, chunks, retainedBytes, sequence, sessionGeneration, continuation,
+      displayed: base.displayed + (base.continuation || frame.continuation
+        ? chunks.join("").length : data.length),
       output: retainedBytes === base.retainedBytes + bytes ? base.output + data : chunks.join(""),
     };
     this.terminalBuffers.set({ ...current, [terminalId]: next });
