@@ -285,7 +285,7 @@ test("Timeline integrates ProposedPlanCard strictly for plan-mode tags, preserve
     await app.waitUntil(() => !app.shows("id:proposed-plan-a-plan-0-save-dialog"));
     await app.waitFor("id:proposed-plan-a-plan-0-saved-banner");
     expect(seenWrites.length).toBe(1);
-    expect(seenWrites[0]?.expectedSha256).toBe(
+    expect(seenWrites[0]?.ifRevisions?.[0]).toBe(
       "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
     );
 

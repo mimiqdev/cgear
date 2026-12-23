@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+2026-12-24 [A70/A71 文件保存](audit/a71-save.md) 使用 ifRevisions 指定可替换版本。同内容重试保留文件，外部删除保留草稿，明确重建时用 createOnly 保护同名文件。发布时服务端和 Web 客户端需同步更新。
+
 2026-12-24 [A72 移动终端按键栏](audit/a72-mobile.md) 在 390px Chromium 验证 Ctrl 只修饰一次方向键，恢复桌面后双 PTY 拆分和焦点通过。物理触屏、软键盘和 IME 待测。
 
 2026-12-24 [B44 多仓工作树](audit/b44-worktree.md) 已联测。新建工作树时可勾选项目内仓库，threadCreate.worktreeRepositories 传入相对路径，workspace.repositories 保存实际布局。普通容器和 Git 项目根都已验证分仓比较与回退。多仓交接仅传对话，预览 source 为 null。创建失败时按归属清理，线程结束后的目录回收仍待实现。

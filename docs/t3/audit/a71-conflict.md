@@ -100,3 +100,5 @@ git diff --check
 ### 2026-12-24 主线联验
 
 隔离 Chromium `2026-12-23T18-50-32-076Z-ceb16dc0-b033-42ed-9912-1e9b40da83f3` 的 file-compare 与 file-review-conflict 验证草稿和磁盘两侧内容、取消重新加载、连续外部编辑时再次确认与最终写入。主线 NSH 546 项通过。
+
+2026-12-24 后续[文件保存联测](a71-save.md)已将单摘要字段替换为 ifRevisions。计划新建仍使用 createOnly，确认覆盖仅提交刚刚查看的版本。以上保留原批次记录。

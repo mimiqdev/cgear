@@ -218,7 +218,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
         saveConflict.set({
           path: existing.path,
           sha256: existing.sha256,
-          diskContent: existing.content,
+          diskContent: existing.binary || existing.truncated ? null : existing.content,
           sizeBytes: existing.sizeBytes,
           binary: existing.binary,
           reason: "exists",
@@ -254,7 +254,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
   const confirmOverwrite = async () => {
     const onWriteFile = props.onWriteFile;
     const currentConflict = saveConflict();
-    if (saving() || onWriteFile === undefined || currentConflict === null || !canSaveToWorkspace()) {
+    if (saving() || onWriteFile === undefined || currentConflict?.diskContent == null || !canSaveToWorkspace()) {
       return;
     }
     const contents = exportMarkdown();
@@ -265,7 +265,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
       const result = await onWriteFile({
         path: currentConflict.path,
         content: contents,
-        expectedSha256: currentConflict.sha256,
+        ifRevisions: [currentConflict.sha256],
       });
       if (disposed) return;
       if (result.conflict) {
@@ -474,7 +474,9 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
                 <View class="flex-row items-center gap-2">
                   <UiIcon name="alertCircle" class="size-3.5 shrink-0 tint-amber-700 dark:tint-amber-300" />
                   <Text class="flex-1 text-xs font-medium text-amber-900 dark:text-amber-200">
-                    {conflict().reason === "changed"
+                    {conflict().diskContent === null
+                      ? "Cannot review the current file. Choose another path or reopen Save."
+                      : conflict().reason === "changed"
                       ? `File changed on disk: ${conflict().path}. Review before overwriting.`
                       : `File already exists: ${conflict().path}. Confirm to overwrite it.`}
                   </Text>
@@ -520,7 +522,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
                 variant="danger"
                 label={saving() ? "Overwriting…" : "Overwrite file"}
                 busy={saving()}
-                disabled={saving()}
+                disabled={saving() || saveConflict()?.diskContent == null}
                 onPress={() => void confirmOverwrite()}
                 testID={`${prefix()}-save-overwrite`}
               />

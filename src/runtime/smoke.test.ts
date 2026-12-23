@@ -683,7 +683,7 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     binary: false,
     truncated: false,
   };
-  const writeResult: FileWriteResult = { path: "a.ts", sha256: "def456", conflict: false };
+  const writeResult: FileWriteResult = { path: "a.ts", sha256: "def456", missing: false, conflict: false };
   const searchMatch: FileSearchMatch = { path: "a.ts", line: 1, preview: "hi" };
   const terminalInfo: TerminalSessionInfo = {
     id: "term-1",
@@ -866,14 +866,14 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     const written = await registry.writeFile("env-1", "t1", {
       path: "a.ts",
       content: "hi",
-      expectedSha256: "abc123",
+      ifRevisions: ["abc123", "def456"],
     });
     expect(written.sha256).toBe("def456");
     expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/files/write");
     expect(lastRequest()?.body).toEqual({
       path: "a.ts",
       content: "hi",
-      expectedSha256: "abc123",
+      ifRevisions: ["abc123", "def456"],
     });
 
     const searchResult = await registry.searchFiles("env-1", "t1", "needle &");

@@ -4,8 +4,6 @@ import type { AssistantCitationJumpRequest } from "./assistantCitations";
 /**
  * SHA-256 digest of an empty byte slice (`b""`), matching
  * `crates/cgear-workspace/src/filesystem.rs` (`sha256_hex(b"")`).
- * Passing this as `expectedSha256` lets the server create a missing file
- * while rejecting non-empty existing files with `conflict: true`.
  */
 export const EMPTY_FILE_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

@@ -441,6 +441,33 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await conflict.waitFor({ state: "detached" });
         record("file-review-conflict", preserved && fs.readFileSync(editable, "utf8") === "local draft",
           "a second external change requires another confirmation and retains the draft");
+        // Simulate another client having completed the same save, then deleting the file.
+        await editor.fill("already saved");
+        fs.writeFileSync(editable, "already saved");
+        const savedInode = fs.statSync(editable).ino;
+        const writeResponse = client.waitForResponse(res => res.url().endsWith("/files/write"));
+        await client.getByTestId("files-save").click();
+        const same = await (await writeResponse).json();
+        record("file-save-retry", same.conflict === false && fs.statSync(editable).ino === savedInode,
+          "retry accepts the disk text without replacing the file");
+        await editor.fill("keep after delete");
+        fs.unlinkSync(editable);
+        await client.getByTestId("files-save").click();
+        await conflict.filter({hasText: "File deleted on disk"}).waitFor();
+        record("file-deleted", !fs.existsSync(editable) && await editor.inputValue() === "keep after delete" &&
+          await client.getByTestId("files-conflict-overwrite").isDisabled(),
+          "external deletion leaves the draft open without recreating the file");
+        fs.writeFileSync(editable, "racing creator");
+        await client.getByTestId("files-conflict-recreate").click();
+        await conflict.getByText("racing creator", {exact: true}).waitFor();
+        record("file-recreate-race", fs.readFileSync(editable, "utf8") === "racing creator" &&
+          await editor.inputValue() === "keep after delete", "explicit recreate protects a racing file");
+        fs.unlinkSync(editable);
+        await client.getByTestId("files-save").click();
+        await client.getByTestId("files-conflict-recreate").click();
+        await conflict.waitFor({state: "detached"});
+        record("file-recreate", fs.readFileSync(editable, "utf8") === "keep after delete",
+          "explicit recreate publishes only when the path is still absent");
         const filesTab = client.getByTestId("inspector-tab-files");
         const peersTab = client.getByTestId("inspector-tab-peers");
         await client.getByTestId("right-panel-add-surface").click();

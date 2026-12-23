@@ -38,7 +38,7 @@ fn write(relative: &str, content: impl AsRef<[u8]>) -> FileWriteRequest {
     FileWriteRequest {
         path: relative.into(),
         content: String::from_utf8(content.as_ref().to_vec()).expect("test content is UTF-8"),
-        expected_sha256: None,
+        if_revisions: None,
         create_only: false,
     }
 }
@@ -136,14 +136,14 @@ fn write_file_rejects_large_existing_overwrites_but_keeps_conflicts_and_empty_di
 
     // Even a matching expected hash cannot authorize writing the truncated preview.
     let mut preview_write = write("large.txt", snapshot.content.clone());
-    preview_write.expected_sha256 = Some(snapshot.sha256.clone());
+    preview_write.if_revisions = Some(vec![snapshot.sha256.clone()]);
     let rejected = write_file(root, preview_write);
     assert!(rejected.is_err(), "truncated preview write-back must fail");
     assert_eq!(fs::read(root.join("large.txt")).unwrap(), original);
 
     // A stale expected hash is still a conflict, and the large disk body is not truncated.
     let mut stale = write("large.txt", "overwrite\n");
-    stale.expected_sha256 = Some("deadbeef".into());
+    stale.if_revisions = Some(vec!["deadbeef".into()]);
     let conflict = write_file(root, stale).expect("stale expected hash returns conflict");
     assert!(conflict.conflict);
     assert_eq!(conflict.sha256, snapshot.sha256);
@@ -162,7 +162,7 @@ fn write_file_rejects_large_existing_overwrites_but_keeps_conflicts_and_empty_di
     // Small conflicts continue returning disk text.
     fs::write(root.join("small.txt"), "disk text\n").unwrap();
     let mut small_stale = write("small.txt", "mine\n");
-    small_stale.expected_sha256 = Some("deadbeef".into());
+    small_stale.if_revisions = Some(vec!["deadbeef".into()]);
     let small_conflict = write_file(root, small_stale).expect("small conflict");
     assert!(small_conflict.conflict);
     assert_eq!(small_conflict.disk_content.as_deref(), Some("disk text\n"));
@@ -181,7 +181,7 @@ fn write_file_rejects_content_beyond_one_mib_but_allows_exact_boundary() {
     fs::write(root.join("small.txt"), "old\n").unwrap();
     let old_sha = sha256_hex(b"old\n");
     let mut oversized_overwrite = write("small.txt", &too_large);
-    oversized_overwrite.expected_sha256 = Some(old_sha);
+    oversized_overwrite.if_revisions = Some(vec![old_sha]);
     assert!(
         write_file(root, oversized_overwrite).is_err(),
         "overwriting with content over 1 MiB must fail"
@@ -199,7 +199,7 @@ fn write_file_rejects_content_beyond_one_mib_but_allows_exact_boundary() {
 
     // A file exactly at the preview limit is editable again after the write.
     let mut overwrite = write("exact.txt", "replacement\n");
-    overwrite.expected_sha256 = Some(written.sha256);
+    overwrite.if_revisions = Some(vec![written.sha256]);
     let replaced = write_file(root, overwrite).expect("overwrite exact-limit file");
     assert!(!replaced.conflict);
     assert_eq!(fs::read(root.join("exact.txt")).unwrap(), b"replacement\n");
@@ -218,7 +218,7 @@ fn read_and_write_preserve_utf8_bom_and_report_raw_bytes_hash() {
     assert_eq!(read.sha256, sha256_hex(original.as_bytes()));
 
     let mut request = write("bom.txt", "héllo 43\n");
-    request.expected_sha256 = Some(read.sha256);
+    request.if_revisions = Some(vec![read.sha256]);
     let written = write_file(root, request).expect("save BOM file");
     let expected = "\u{FEFF}héllo 43\n";
     assert_eq!(fs::read(root.join("bom.txt")).unwrap(), expected.as_bytes());
@@ -264,9 +264,63 @@ fn binary_conflict_does_not_offer_empty_text_as_reviewed_content() {
     let path = dir.path().join("changed.txt");
     fs::write(&path, b"\0binary").unwrap();
     let mut request = write("changed.txt", "edited");
-    request.expected_sha256 = Some(sha256_hex(b"original"));
+    request.if_revisions = Some(vec![sha256_hex(b"original")]);
     let result = write_file(dir.path(), request).unwrap();
     assert!(result.conflict);
     assert!(result.disk_content.is_none());
     assert_eq!(fs::read(path).unwrap(), b"\0binary");
+}
+
+#[test]
+fn revision_set_accepts_reviewed_text_and_retries_without_replacing_the_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = TestDir::new("revision-set");
+    let root = temp.path();
+    let path = root.join("edit.txt");
+    fs::write(&path, "reviewed").unwrap();
+    let mut save = write("edit.txt", "new");
+    save.if_revisions = Some(vec![sha256_hex(b"first"), sha256_hex(b"reviewed")]);
+    assert!(!write_file(root, save.clone()).unwrap().conflict);
+    let inode = fs::metadata(&path).unwrap().ino();
+    assert!(!write_file(root, save.clone()).unwrap().conflict);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    fs::write(&path, "\u{feff}new").unwrap();
+    save.if_revisions = Some(vec![]);
+    let retry = write_file(root, save.clone()).unwrap();
+    assert!(!retry.conflict);
+    assert_eq!(retry.sha256, sha256_hex("\u{feff}new".as_bytes()));
+    fs::write(&path, "unreviewed").unwrap();
+    assert!(write_file(root, save.clone()).unwrap().conflict);
+    fs::remove_file(&path).unwrap();
+    save.if_revisions = Some(vec![sha256_hex(b"")]);
+    let deleted = write_file(root, save.clone()).unwrap();
+    assert!(deleted.conflict && deleted.missing && deleted.disk_content.is_none());
+    assert!(!path.exists());
+    save.create_only = true;
+    assert!(write_file(root, save).is_err());
+}
+
+#[test]
+fn simultaneous_distinct_edits_of_one_revision_have_one_winner() {
+    let temp = TestDir::new("competing-edits");
+    let root = temp.path();
+    fs::write(root.join("edit.txt"), "original").unwrap();
+    let barrier = std::sync::Barrier::new(4);
+    let results = std::thread::scope(|scope| {
+        let writers = ["first", "second", "third", "fourth"].map(|text| {
+            let gate = &barrier;
+            scope.spawn(move || {
+                let mut save = write("edit.txt", text);
+                save.if_revisions = Some(vec![sha256_hex(b"original")]);
+                gate.wait();
+                write_file(root, save).unwrap()
+            })
+        });
+        writers.map(|writer| writer.join().unwrap())
+    });
+    assert_eq!(results.iter().filter(|r| !r.conflict).count(), 1);
+    let saved = fs::read_to_string(root.join("edit.txt")).unwrap();
+    for conflict in results.iter().filter(|r| r.conflict) {
+        assert_eq!(conflict.disk_content.as_ref(), Some(&saved));
+    }
 }

@@ -1389,7 +1389,7 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
-  const save = async (confirmConflict = false) => {
+  const save = async (intent: "save" | "overwrite" | "recreate" = "save") => {
     const env = environmentId();
     const tid = threadId();
     const file = openedFile();
@@ -1406,10 +1406,14 @@ export function FilesTab(props: FilesTabProps) {
     try {
       // Confirmation only covers the disk snapshot shown in this editor.
       const reviewed = conflict();
-      if (confirmConflict && (reviewed?.path !== file.path || reviewed.diskContent == null)) return;
-      const expectedSha256 = confirmConflict ? reviewed?.sha256 : file.sha256;
-      if (!expectedSha256) throw new Error("Reload the file before saving. Disk revision missing.");
-      const request: FileWriteRequest = { path: file.path, content, expectedSha256 };
+      if (intent !== "save" && reviewed?.path !== file.path) return;
+      if (intent === "overwrite" && (reviewed?.missing || reviewed?.diskContent == null)) return;
+      if (intent === "recreate" && !reviewed?.missing) return;
+      const revision = intent === "overwrite" ? reviewed?.sha256 : file.sha256;
+      if (!revision) throw new Error("Reload the file before saving. Disk revision missing.");
+      const request: FileWriteRequest = intent === "recreate"
+        ? { path: file.path, content, createOnly: true }
+        : { path: file.path, content, ifRevisions: [revision] };
       const result = await props.registry.writeFile(env, tid, request);
       if (
         mineSave !== saveGeneration ||
@@ -2762,7 +2766,9 @@ export function FilesTab(props: FilesTabProps) {
                     External edit conflict
                   </Text>
                   <Text class="flex-1 text-xs text-amber-800/90 dark:text-amber-200/90">
-                    This file changed on disk after it was opened. Your save was not written.
+                    {conflict()?.missing
+                      ? "File deleted on disk. Your draft is still here."
+                      : "This file changed on disk after it was opened. Your save was not written."}
                   </Text>
                 </View>
                 <View class="gap-1">
@@ -2807,6 +2813,7 @@ export function FilesTab(props: FilesTabProps) {
                       size="xs"
                       variant="secondary"
                       label="Reload disk version"
+                      disabled={conflict()?.missing === true || saving()}
                       onPress={requestConflictDiscard}
                       testID="files-conflict-reload"
                     />
@@ -2815,9 +2822,18 @@ export function FilesTab(props: FilesTabProps) {
                       variant="danger"
                       label="Overwrite disk"
                       disabled={saving() || openConflictContent() === null}
-                      onPress={() => void save(true)}
+                      onPress={() => void save("overwrite")}
                       testID="files-conflict-overwrite"
                     />
+                    <If when={conflict()?.missing === true}>
+                      <UiButton
+                        size="xs"
+                        label="Recreate file"
+                        disabled={saving() || fileLoading()}
+                        onPress={() => void save("recreate")}
+                        testID="files-conflict-recreate"
+                      />
+                    </If>
                   </View>
                 </If>
                 <If when={conflictDiscardConfirm()}>

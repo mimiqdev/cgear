@@ -296,16 +296,21 @@ export function FilesTabFixture() {
   let revision = 0;
   let forceWriteOk = false;
   let omitConflictContent = false;
+  let deleted = false;
   registry.writeFile = async (envId, threadId, req) => {
-    record(`save|${req.expectedSha256 ?? "unconditional"}`);
+    record(`save|${req.ifRevisions?.join(",") ?? (req.createOnly ? "create" : "unconditional")}`);
     revision += 1;
     const dataset = datasetFor(envId, threadId);
-    if (forceWriteOk) {
+    if (deleted && !req.createOnly) {
+      return { path: req.path, missing: true, sha256: "absent", conflict: true };
+    }
+    if (forceWriteOk || (deleted && req.createOnly)) {
+      deleted = false;
       dataset.files[req.path] = req.content;
       return {
         path: req.path,
         sha256: `saved-${revision}`,
-        conflict: false,
+        missing: false, conflict: false,
       };
     }
     if (revision < 3) {
@@ -314,7 +319,7 @@ export function FilesTabFixture() {
       return {
         path: req.path,
         sha256: `revision-${revision}`,
-        conflict: true,
+        missing: false, conflict: true,
         ...(omitConflictContent ? {} : { diskContent }),
       };
     }
@@ -322,7 +327,7 @@ export function FilesTabFixture() {
     return {
       path: req.path,
       sha256: `revision-${revision}`,
-      conflict: false,
+      missing: false, conflict: false,
     };
   };
 
@@ -511,6 +516,9 @@ export function FilesTabFixture() {
         </Button>
         <Button testID="fix-clear-request" onPress={() => requestedFile.set(null)}>
           <Text class="text-xs">Clear request</Text>
+        </Button>
+        <Button testID="fix-deleted" onPress={() => { deleted = true; }}>
+          <Text class="text-xs">Delete on disk</Text>
         </Button>
         <Button testID="fix-write-ok" onPress={() => { forceWriteOk = true; }}>
           <Text class="text-xs">Allow writes</Text>

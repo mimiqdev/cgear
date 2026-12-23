@@ -994,3 +994,25 @@ test("clears conflict diff and discard confirmation across environment switches"
     app.dispose();
   }
 });
+
+test("external deletion keeps the editor draft until explicit create-only publication", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
+    await app.type("id:files-editor", "surviving draft");
+    await app.press("id:fix-deleted");
+    await app.press("id:files-save");
+    await app.waitFor("id:files-conflict-recreate");
+    expect(app.enabled("id:files-conflict-overwrite")).toBe(false);
+    expect(app.enabled("id:files-conflict-reload")).toBe(false);
+    expect(app.value("id:files-editor")).toBe("surviving draft");
+    await app.press("id:files-conflict-recreate");
+    await app.waitFor("id:files-conflict", {state: "gone"});
+    expect(app.texts().some(text => text.includes("save|create"))).toBe(true);
+    expect(app.value("id:files-editor")).toBe("surviving draft");
+  } finally {
+    app.dispose();
+  }
+});

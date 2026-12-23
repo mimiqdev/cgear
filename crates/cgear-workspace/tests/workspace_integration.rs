@@ -181,7 +181,7 @@ fn filesystem_read_write_conflict_and_jail() {
             path: "src/nested.txt".into(),
             content: "overwritten\n".into(),
             create_only: false,
-            expected_sha256: Some("deadbeef".into()),
+            if_revisions: Some(vec!["deadbeef".into()]),
         },
     )
     .expect("conflict result");
@@ -199,7 +199,7 @@ fn filesystem_read_write_conflict_and_jail() {
             path: "src/nested.txt".into(),
             content: "updated text\n".into(),
             create_only: false,
-            expected_sha256: Some(initial.sha256.clone()),
+            if_revisions: Some(vec![initial.sha256.clone()]),
         },
     )
     .expect("write with expected sha");
@@ -215,7 +215,7 @@ fn filesystem_read_write_conflict_and_jail() {
             path: "docs/new.md".into(),
             content: "Needle in a NEW file\n".into(),
             create_only: false,
-            expected_sha256: None,
+            if_revisions: None,
         },
     )
     .expect("create nested file");
@@ -234,7 +234,7 @@ fn filesystem_read_write_conflict_and_jail() {
                 path: "escape_link".into(),
                 content: "pwned\n".into(),
                 create_only: false,
-                expected_sha256: None,
+                if_revisions: None,
             },
         )
         .is_err()
@@ -246,7 +246,7 @@ fn filesystem_read_write_conflict_and_jail() {
                 path: "escape_dir/pwned.txt".into(),
                 content: "pwned\n".into(),
                 create_only: false,
-                expected_sha256: None,
+                if_revisions: None,
             },
         )
         .is_err()
@@ -1596,7 +1596,7 @@ fn create_only_preserves_an_empty_file_and_allows_one_concurrent_writer() {
     let request = |content: &str| FileWriteRequest {
         path: "plan.md".into(),
         content: content.into(),
-        expected_sha256: None,
+        if_revisions: None,
         create_only: true,
     };
     let path = dir.path().join("plan.md");

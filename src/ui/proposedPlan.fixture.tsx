@@ -160,7 +160,7 @@ export function ProposedPlanFixture() {
       return {
         path: request.path,
         sha256: "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
-        conflict: true,
+        missing: false, conflict: true,
         diskContent: "# Created concurrently\n",
       };
     }
@@ -169,14 +169,14 @@ export function ProposedPlanFixture() {
       return {
         path: request.path,
         sha256: "9999888877776666555544443333222211110000ffffeeeeddddccccbbbbaaaa",
-        conflict: true,
+        missing: false, conflict: true,
         diskContent: "# Updated again on disk\n",
       };
     }
     return {
       path: request.path,
       sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-      conflict: false,
+      missing: false, conflict: false,
     };
   };
 

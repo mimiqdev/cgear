@@ -532,12 +532,12 @@ pub struct FileContent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileWriteRequest {
     pub path: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_sha256: Option<String>,
+    pub if_revisions: Option<Vec<String>>,
     /// Publish only if no file exists, including an empty file.
     #[serde(default)]
     pub create_only: bool,
@@ -550,6 +550,7 @@ pub struct FileWriteResult {
     pub sha256: String,
     #[serde(default)]
     pub conflict: bool,
+    pub missing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_content: Option<String>,
 }

@@ -1,5 +1,7 @@
 # T3 Code 移植设计审查
 
+2026-12-24 [A70/A71 文件保存](audit/a71-save.md) 使用 ifRevisions 指定可替换版本。同内容重试保留文件，外部删除保留草稿，明确重建时用 createOnly 保护同名文件。发布时服务端和 Web 客户端需同步更新。
+
 2026-12-24 [A72 移动终端按键栏](audit/a72-mobile.md) 在 390px Chromium 验证 Ctrl 只修饰一次方向键，恢复桌面后双 PTY 拆分和焦点通过。物理触屏、软键盘和 IME 待测。
 
 2026-12-24 [B44 多仓工作树](audit/b44-worktree.md) 已联测。新建工作树时可勾选项目内仓库，threadCreate.worktreeRepositories 传入相对路径，workspace.repositories 保存实际布局。普通容器和 Git 项目根都已验证分仓比较与回退。多仓交接仅传对话，预览 source 为 null。创建失败时按归属清理，线程结束后的目录回收仍待实现。
@@ -38,7 +40,7 @@
 
 2026-12-24 [A24](audit/a24-batch1.md) 在当前 schema.sql 增加 delegated_completion_delivery，任务删除时级联清理。启动时建表，doctor 检查表是否存在。适配器接受结果后，任务投递事件与出箱成功同事务提交。
 
-2026-12-23 [命令输出](audit/a47-batch1.md)走 subscribeCommandOutput / unsubscribeCommandOutput，按 threadId 与 itemId 隔离。commandOutput 携带 seq、kind、text、truncated、running。使用 64 KiB 尾部，截断与结束时整段替换。NSH 仅在展开时订阅。[计划保存](audit/b33-batch1.md)的首次文件写入使用 createOnly，目标已存在时返回冲突。确认覆盖使用预览版本的 expectedSha256。
+2026-12-23 [命令输出](audit/a47-batch1.md)走 subscribeCommandOutput / unsubscribeCommandOutput，按 threadId 与 itemId 隔离。commandOutput 携带 seq、kind、text、truncated、running。使用 64 KiB 尾部，截断与结束时整段替换。NSH 仅在展开时订阅。[计划保存](audit/b33-batch1.md)的首次文件写入使用 createOnly，目标已存在时返回冲突。确认覆盖改用 ifRevisions，仅传已预览版本。
 
 2026-12-23 [A54 回退](audit/a54-batch1.md)通过 provider_turn_bindings 记录派发顺序、会话和原生回合，checkpoint_recovery 记录原生调用及文件恢复之间的进度。两张表由当前 schema.sql 创建。doctor 检查两表。共享适配器接口只在 Rust 内部使用。
 

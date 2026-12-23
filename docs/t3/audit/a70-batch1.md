@@ -84,3 +84,5 @@ Rust 和 NSH 的 FileContent 均已要求 truncated。预览按流式读取的�
 4. **二进制返回形态保持现有契约**：仍通过 `binary: true` 与空正文表示，而非上游类型化 `WorkspaceBinaryFileError`；小文件冲突时 `disk_content` 仍为空字符串（超过 1MiB 才是 `None`）。二进制探测仅覆盖前 1MiB 预览及其中的 NUL/UTF-8 错误，不解析文件格式。
 5. **未对齐 `ifRevisions`/同内容幂等及并发写锁**：仍使用单 `expected_sha256` 与 `create_only` 硬链接竞态处理；未实现上游按 realTargetPath 的 KeyedLock 串行化（当前原子 rename 语义与既有测试保持）。
 6. **HTTP 状态映射依赖现有字符串分类器**：未修改 `crates/cgear-server/src/workspace_api.rs`；过大写入错误通过现有 `refusing to discard` 短语归入 400，后续若重构错误分类应改为结构化错误。
+
+2026-12-24 后续[文件保存联测](a71-save.md)已将单摘要字段替换为 ifRevisions。计划新建仍使用 createOnly，确认覆盖仅提交刚刚查看的版本。以上保留原批次记录。

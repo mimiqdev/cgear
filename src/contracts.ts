@@ -465,7 +465,7 @@ export interface FileContent {
 export interface FileWriteRequest {
   path: string;
   content: string;
-  expectedSha256?: string;
+  ifRevisions?: string[];
   createOnly?: boolean;
 }
 
@@ -473,6 +473,7 @@ export interface FileWriteResult {
   path: string;
   sha256: string;
   conflict: boolean;
+  missing: boolean;
   diskContent?: string;
 }
 

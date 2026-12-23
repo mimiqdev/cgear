@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
+use std::sync::Mutex;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -297,8 +299,8 @@ pub fn read_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<FileCont
     })
 }
 
-/// Write a file atomically, enforcing optimistic concurrency when `expected_sha256` is given.
-/// On a hash mismatch the file is left untouched and `FileWriteResult::conflict` is `true`.
+/// Write a file atomically, enforcing optimistic concurrency for the supplied raw-byte revisions.
+/// A retry with identical text succeeds without rewriting. Other unreviewed changes conflict.
 /// Writes stay within the 1 MiB editable preview range so a truncated preview can never be
 /// written back over a larger original file.
 pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<FileWriteResult> {
@@ -314,6 +316,14 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
         bail!("path is a directory, not a file: {}", req.path);
     }
 
+    // Serialize the comparison through publication for clients of this process.
+    // A fixed set of locks bounds memory even when clients open many paths.
+    static SAVES: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    let mut hash = DefaultHasher::new();
+    resolved.hash(&mut hash);
+    let _guard = SAVES[hash.finish() as usize % SAVES.len()]
+        .lock()
+        .map_err(|_| anyhow::anyhow!("file save lock poisoned"))?;
     let existing = inspect_existing_file(&resolved, &req.path)?;
     let normalized_path = path_to_slash_string(&normalized);
     let current_sha256 = existing
@@ -321,11 +331,31 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
         .map(|snapshot| snapshot.sha256.clone())
         .unwrap_or_else(|| sha256_hex(b""));
 
-    if (req.create_only && existing.is_some())
-        || req.expected_sha256.as_deref().is_some_and(|expected| {
-            expected.trim().to_ascii_lowercase() != current_sha256
-        })
+    if req.create_only && req.if_revisions.is_some() {
+        bail!("createOnly and ifRevisions are mutually exclusive");
+    }
+    if let (Some(_), Some(snapshot)) = (&req.if_revisions, &existing)
+        && !snapshot.truncated && !snapshot.binary
+        && if snapshot.has_utf8_bom {
+            req.content.strip_prefix(UTF8_BOM_CHAR).unwrap_or(&req.content) == snapshot.content
+        } else {
+            req.content == snapshot.content
+        }
     {
+        // The previous save may have succeeded even if the client lost its response.
+        return Ok(FileWriteResult {
+            missing: false,
+            path: normalized_path,
+            sha256: current_sha256,
+            conflict: false,
+            disk_content: None,
+        });
+    }
+    let changed = req.if_revisions.as_ref().is_some_and(|accepted| {
+        existing.as_ref().is_none_or(|snapshot| snapshot.binary)
+            || !accepted.iter().any(|revision| revision.eq_ignore_ascii_case(&current_sha256))
+    });
+    if (req.create_only && existing.is_some()) || changed {
         let disk_content = existing.as_ref().and_then(|snapshot| {
             if snapshot.truncated || snapshot.binary {
                 None
@@ -334,6 +364,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
             }
         });
         return Ok(FileWriteResult {
+            missing: existing.is_none(),
             path: normalized_path,
             sha256: current_sha256,
             conflict: true,
@@ -419,6 +450,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
                 Some(file.content)
             };
             return Ok(FileWriteResult {
+                missing: false,
                 path: normalized_path,
                 sha256: file.sha256,
                 conflict: true,
@@ -429,6 +461,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
     }
 
     Ok(FileWriteResult {
+        missing: false,
         path: normalized_path,
         sha256: sha256_hex(content_bytes.as_ref()),
         conflict: false,

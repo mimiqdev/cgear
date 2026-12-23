@@ -312,13 +312,13 @@ async function main() {
     const write1 = await api(urlA, authA.accessToken, "POST", `/api/threads/${threadId}/files/write`, {
       path: "README.md",
       content: "# Host A Repo\nUpdated in worktree\n",
-      expectedSha256: read1.sha256,
+      ifRevisions: [read1.sha256],
     });
     assert.equal(write1.conflict, false);
     const conflictWrite = await api(urlA, authA.accessToken, "POST", `/api/threads/${threadId}/files/write`, {
       path: "README.md",
       content: "# Stale overwrite\n",
-      expectedSha256: read1.sha256,
+      ifRevisions: [read1.sha256],
     });
     assert.equal(conflictWrite.conflict, true, "optimistic conflict detected");
 
