@@ -18,6 +18,7 @@ import type {
   FileWriteRequest,
   FileWriteResult,
 } from "../contracts";
+import { onEnvironmentForgotten } from "../runtime/storage";
 import type { ClientRegistry } from "../runtime";
 import {
   buildFilesSearchRequest,
@@ -29,12 +30,26 @@ import {
   IGNORED_FILES_LIMIT,
   moveSearchHighlight,
   normalizeSearchQuery,
-  resolveLineSelection,
   resolveSearchHighlightIndex,
   type FilesSearchMode,
   type FilesSearchOutcome,
   type FilesSearchRequest,
 } from "./filesSearch";
+import {
+  clampFileSelection,
+  emptyFilesContextState,
+  extractFileLineReferences,
+  loadFilesContextState,
+  parseFileLineReference,
+  resolveLineRangeSelection,
+  saveFilesContextState,
+  selectionLineRange,
+  upsertStoredFileView,
+  type FileLineReference,
+  type FileSelectionRange,
+  type FilesContextState,
+  type StoredFileView,
+} from "./filesSelection";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { UiButton, UiErrorBanner } from "./primitives";
@@ -44,6 +59,14 @@ export interface FilesTabProps {
   requestedFilePath?: string | null;
   requestedFileLine?: number;
   onFileOpened?: () => void;
+}
+
+interface OpenFileOptions {
+  readonly targetRange?: { readonly startLine: number; readonly endLine: number } | null;
+  readonly focusEditor?: boolean;
+  readonly fromRestore?: boolean;
+  readonly discardDraft?: boolean;
+  readonly clampSelection?: FileSelectionRange | null;
 }
 
 const CODE_FILE_EXTENSIONS = new Set([
@@ -124,9 +147,37 @@ interface FilesBrowserGlobal {
   getSelection?: () => FilesBrowserSelectionLike | string | null | undefined;
 }
 
-function readFileSelection(
+interface FileSelectionSnapshot {
+  readonly text: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly startOffset: number;
+  readonly endOffset: number;
+}
+
+function selectionSnapshotFromOffsets(
   content: string,
-): { text: string; startLine: number; endLine: number } | null {
+  startOffset: number,
+  endOffset: number,
+): FileSelectionSnapshot | null {
+  if (
+    !Number.isFinite(startOffset) ||
+    !Number.isFinite(endOffset) ||
+    endOffset <= startOffset
+  ) {
+    return null;
+  }
+  const start = Math.max(0, Math.min(content.length, Math.trunc(startOffset)));
+  const end = Math.max(start, Math.min(content.length, Math.trunc(endOffset)));
+  if (end <= start) return null;
+  const text = content.slice(start, end);
+  if (text.trim() === "") return null;
+  const lines = selectionLineRange(content, { start, end });
+  if (lines === null) return null;
+  return { text, ...lines, startOffset: start, endOffset: end };
+}
+
+function readFileSelection(content: string): FileSelectionSnapshot | null {
   try {
     const host = globalThis as unknown as FilesBrowserGlobal;
     const active = host.document?.activeElement ?? null;
@@ -139,13 +190,12 @@ function readFileSelection(
       typeof active.selectionEnd === "number" &&
       active.selectionEnd > active.selectionStart
     ) {
-      const selected = content.slice(active.selectionStart, active.selectionEnd);
-      if (selected.trim() !== "") {
-        const before = content.slice(0, active.selectionStart);
-        const startLine = before.split("\n").length;
-        const endLine = startLine + selected.split("\n").length - 1;
-        return { text: selected, startLine, endLine };
-      }
+      const snapshot = selectionSnapshotFromOffsets(
+        content,
+        active.selectionStart,
+        active.selectionEnd,
+      );
+      if (snapshot !== null) return snapshot;
     }
     if (tag === "INPUT" || tag === "TEXTAREA") return null;
     const selection = host.getSelection?.();
@@ -159,7 +209,15 @@ function readFileSelection(
     if (typeof raw !== "string" || raw.trim() === "") return null;
     const range = locateExcerptLineRange(content, raw);
     if (range === null) return null;
-    return { text: raw, startLine: range.startLine, endLine: range.endLine };
+    const startOffset = content.indexOf(raw);
+    if (startOffset === -1) return null;
+    return {
+      text: raw,
+      startLine: range.startLine,
+      endLine: range.endLine,
+      startOffset,
+      endOffset: startOffset + raw.length,
+    };
   } catch {
     return null;
   }
@@ -315,6 +373,8 @@ export function FilesTab(props: FilesTabProps) {
 
   const openedFile = signal<FileContent | null>(null);
   const editorValue = signal("");
+  const draftRestored = signal(false);
+  const draftDirty = signal(false);
   const fileLoading = signal(false);
   const fileError = signal<string | null>(null);
   const saving = signal(false);
@@ -322,11 +382,30 @@ export function FilesTab(props: FilesTabProps) {
   const saveStatus = signal<string | null>(null);
   const conflict = signal<FileWriteResult | null>(null);
   const revealLine = signal<number | null>(null);
+  const revealEndLine = signal<number | null>(null);
   const quoteOpen = signal(false);
   const quoteStartLine = signal("1");
   const quoteEndLine = signal("1");
   const quoteNote = signal("");
   const quoting = signal(false);
+  const draftReferences = computed<FileLineReference[]>(() => {
+    props.registry.draftRevision();
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return [];
+    return extractFileLineReferences(props.registry.getDraft(env, tid));
+  });
+  const editorLabel = computed(() => {
+    const file = openedFile();
+    if (file === null) return "File editor";
+    const start = revealLine();
+    const end = revealEndLine();
+    if (start === null) return `File editor: ${file.path}`;
+    if (end !== null && end !== start) {
+      return `File editor: ${file.path}, lines ${start}-${end}`;
+    }
+    return `File editor: ${file.path}, line ${start}`;
+  });
 
   let contextEpoch = 0;
   let mounted = true;
@@ -341,6 +420,15 @@ export function FilesTab(props: FilesTabProps) {
   let fileController: AbortController | null = null;
   let searchInputRef: InputRef | null = null;
   let editorInputRef: InputRef | null = null;
+  let sessionState: FilesContextState = emptyFilesContextState();
+  let sessionEnv = "";
+  let sessionTid = "";
+  let hydrationKey = "";
+  let hydrationPromise: Promise<FilesContextState> | null = null;
+  let hasExplicitFileActivity = false;
+  let currentSelection: FileSelectionRange | null = null;
+  let suppressSelectionCapture = false;
+  let editorFocused = false;
   const treeControllers = new Map<string, AbortController>();
   const resultRowRefs = new Map<string, ViewRef>();
 
@@ -359,7 +447,147 @@ export function FilesTab(props: FilesTabProps) {
     fileController = null;
   };
 
+  let hydrated = false;
+  cleanup(onEnvironmentForgotten(env => {
+    if (sessionEnv !== env) return;
+    sessionEnv = "";
+    sessionState = emptyFilesContextState();
+    contextEpoch += 1;
+    abortFileRequest();
+    resetFileState();
+  }));
+
+  const persistCurrentSession = () => {
+    if (!hydrated || sessionEnv === "" || sessionTid === "") return;
+    void saveFilesContextState(sessionEnv, sessionTid, sessionState);
+  };
+
+  const captureCurrentFileState = () => {
+    const file = openedFile();
+    if (file === null || sessionEnv === "" || sessionTid === "") return;
+    const existing = sessionState.files[file.path];
+    const editable = file.binary !== true && file.truncated !== true;
+    let draft = existing?.draft;
+    let selection = existing?.selection;
+    if (editable) {
+      const value = editorValue();
+      draft =
+        value !== file.content
+          ? { content: value, baseSha256: file.sha256 }
+          : undefined;
+      if (currentSelection !== null) {
+        selection = clampFileSelection(currentSelection, value.length) ?? undefined;
+      } else {
+        selection = undefined;
+      }
+    } else if (file.binary !== true && currentSelection !== null) {
+      selection = clampFileSelection(currentSelection, editorValue().length) ?? undefined;
+    }
+    const next: StoredFileView = {
+      path: file.path,
+      updatedAt: Date.now(),
+      ...(draft !== undefined ? { draft } : {}),
+      ...(selection !== undefined ? { selection } : {}),
+      ...(file.binary !== true
+        ? {
+            quote: {
+              open: quoteOpen(),
+              startLine: quoteStartLine(),
+              endLine: quoteEndLine(),
+              note: quoteNote(),
+            },
+          }
+        : {}),
+    };
+    sessionState = upsertStoredFileView(sessionState, next);
+  };
+
+  const recordEditorState = () => {
+    if (openedFile() === null || sessionEnv === "" || sessionTid === "") return;
+    captureCurrentFileState();
+    persistCurrentSession();
+  };
+
+  const handleEditorSelectionChange = (start: number, end: number) => {
+    if (suppressSelectionCapture) return;
+    const file = openedFile();
+    if (file === null) return;
+    const normalized =
+      start <= end ? { start, end } : { start: end, end: start };
+    const clamped = clampFileSelection(normalized, editorValue().length);
+    if (clamped === null) return;
+    currentSelection = clamped;
+    const lines = selectionLineRange(editorValue(), clamped);
+    if (lines !== null) {
+      revealLine.set(lines.startLine);
+      revealEndLine.set(
+        lines.endLine !== lines.startLine ? lines.endLine : null,
+      );
+    }
+    recordEditorState();
+  };
+
+  const recordQuoteState = () => {
+    const file = openedFile();
+    if (file === null || file.binary || sessionEnv === "" || sessionTid === "") return;
+    const existing = sessionState.files[file.path];
+    const next: StoredFileView = {
+      path: file.path,
+      updatedAt: Date.now(),
+      ...(existing?.draft !== undefined ? { draft: existing.draft } : {}),
+      ...(existing?.selection !== undefined ? { selection: existing.selection } : {}),
+      quote: {
+        open: quoteOpen(),
+        startLine: quoteStartLine(),
+        endLine: quoteEndLine(),
+        note: quoteNote(),
+      },
+    };
+    sessionState = upsertStoredFileView(sessionState, next);
+    persistCurrentSession();
+  };
+
+  const hydrateContext = (
+    env: string,
+    tid: string,
+    epoch: number,
+  ): Promise<FilesContextState> => {
+    const key = JSON.stringify([env, tid]);
+    if (hydrationKey === key) {
+      return hydrationPromise ?? Promise.resolve(sessionState);
+    }
+    hydrationKey = key;
+    const promise = loadFilesContextState(env, tid).then((loaded) => {
+      if (hydrationKey === key && isCurrentContext(env, tid, epoch)) {
+        hydrated = true;
+        sessionState = loaded;
+      }
+      return loaded;
+    });
+    hydrationPromise = promise;
+    return promise;
+  };
+
+  const restoreEditorFocusAndSelection = (): void => {
+    const file = openedFile();
+    if (file === null || file.binary) return;
+    const generation = fileGeneration;
+    const selection = currentSelection;
+    queueMicrotask(() => {
+      if (generation !== fileGeneration || openedFile()?.path !== file.path) return;
+      const input = editorInputRef;
+      if (input === null) return;
+      if (selection !== null) {
+        input.setSelection(selection.start, selection.end);
+      }
+      input.focus();
+      input.reveal({ vertical: "nearest", animated: false });
+    });
+  };
+
   cleanup(() => {
+    captureCurrentFileState();
+    persistCurrentSession();
     mounted = false;
     abortTreeRequests();
     abortSearchRequest();
@@ -376,6 +604,8 @@ export function FilesTab(props: FilesTabProps) {
     abortFileRequest();
     openedFile.set(null);
     editorValue.set("");
+    draftRestored.set(false);
+    draftDirty.set(false);
     fileLoading.set(false);
     fileError.set(null);
     saving.set(false);
@@ -383,11 +613,15 @@ export function FilesTab(props: FilesTabProps) {
     saveStatus.set(null);
     conflict.set(null);
     revealLine.set(null);
+    revealEndLine.set(null);
     quoteOpen.set(false);
     quoteStartLine.set("1");
     quoteEndLine.set("1");
     quoteNote.set("");
     quoting.set(false);
+    currentSelection = null;
+    suppressSelectionCapture = false;
+    editorFocused = false;
   };
 
   const clearDirectoryError = (key: string) => {
@@ -676,11 +910,24 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
-  const openFile = async (path: string, targetLine: number | null = null) => {
+  const openFile = async (
+    path: string,
+    targetLine: number | null = null,
+    options: OpenFileOptions = {},
+  ) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
     const epoch = contextEpoch;
+    if (options.fromRestore !== true) hasExplicitFileActivity = true;
+    const previous = openedFile();
+    if (
+      previous !== null &&
+      (previous.path !== path || options.discardDraft !== true)
+    ) {
+      captureCurrentFileState();
+      persistCurrentSession();
+    }
     const mine = ++fileGeneration;
     abortFileRequest();
     const controller = new AbortController();
@@ -693,10 +940,16 @@ export function FilesTab(props: FilesTabProps) {
     saveStatus.set(null);
     conflict.set(null);
     revealLine.set(null);
+    revealEndLine.set(null);
     quoteOpen.set(false);
     quoteNote.set("");
+    currentSelection = null;
+    suppressSelectionCapture = true;
     try {
-      const file = await props.registry.readFile(env, tid, path, controller.signal);
+      const [, file] = await Promise.all([
+        hydrateContext(env, tid, epoch),
+        props.registry.readFile(env, tid, path, controller.signal),
+      ]);
       if (
         controller.signal.aborted ||
         mine !== fileGeneration ||
@@ -704,44 +957,185 @@ export function FilesTab(props: FilesTabProps) {
       ) {
         return;
       }
-      openedFile.set(file);
-      editorValue.set(file.content);
-      const totalLines = countTextLines(file.content);
-      quoteStartLine.set("1");
-      quoteEndLine.set(String(Math.min(totalLines, 20)));
+      let stored = sessionState.files[path];
+      if (options.discardDraft === true && stored !== undefined) {
+        const { draft: _discarded, ...withoutDraft } = stored;
+        stored = { ...withoutDraft, updatedAt: Date.now() };
+        sessionState = upsertStoredFileView(sessionState, stored);
+      }
+      const editable = file.binary !== true && file.truncated !== true;
+      let value = file.content;
+      let baseSha = file.sha256;
+      let restoredDraft = false;
       if (
-        targetLine !== null &&
-        file.binary !== true &&
-        Number.isFinite(targetLine)
+        editable &&
+        options.discardDraft !== true &&
+        stored?.draft !== undefined
       ) {
-        if (file.truncated && targetLine > totalLines) {
-          fileError.set("Match is beyond the first 1 MiB of this file.");
+        if (stored.draft.content !== file.content) {
+          value = stored.draft.content;
+          baseSha = stored.draft.baseSha256 || file.sha256;
+          restoredDraft = true;
+        } else if (stored !== undefined) {
+          const { draft: _stale, ...withoutDraft } = stored;
+          stored = { ...withoutDraft, updatedAt: Date.now() };
+          sessionState = upsertStoredFileView(sessionState, stored);
+        }
+      }
+      const requestedLine =
+        targetLine !== null && Number.isFinite(targetLine)
+          ? Math.trunc(targetLine)
+          : null;
+      const effectiveRange =
+        options.targetRange !== undefined && options.targetRange !== null
+          ? options.targetRange
+          : requestedLine !== null
+            ? { startLine: requestedLine, endLine: requestedLine }
+            : null;
+      let targetLineError: string | null = null;
+      let targetSelection: FileSelectionRange | null = null;
+      let targetStartLine: number | null = null;
+      let targetEndLine: number | null = null;
+      if (effectiveRange !== null && file.binary !== true) {
+        const totalLines = countTextLines(value);
+        if (file.truncated && effectiveRange.startLine > totalLines) {
+          targetLineError = "Match is beyond the first 1 MiB of this file.";
+        } else {
+          const resolved = resolveLineRangeSelection(
+            value,
+            effectiveRange.startLine,
+            effectiveRange.endLine,
+          );
+          if (resolved !== null) {
+            targetSelection = resolved.selection;
+            targetStartLine = resolved.startLine;
+            targetEndLine = resolved.endLine;
+          }
+        }
+      }
+      let selection: FileSelectionRange | null = null;
+      if (targetLineError === null) {
+        if (targetSelection !== null) {
+          selection = targetSelection;
+        } else if (
+          options.clampSelection !== undefined &&
+          options.clampSelection !== null
+        ) {
+          selection = clampFileSelection(options.clampSelection, value.length);
+        } else if (stored?.selection !== undefined) {
+          selection = clampFileSelection(stored.selection, value.length);
+        }
+      }
+      let labelStart = targetStartLine;
+      let labelEnd = targetEndLine;
+      if (selection !== null && labelStart === null) {
+        const lines = selectionLineRange(value, selection);
+        if (lines !== null) {
+          labelStart = lines.startLine;
+          labelEnd = lines.endLine;
+        }
+      }
+      const totalLines = countTextLines(value);
+      const defaultQuote = {
+        open: false,
+        startLine: "1",
+        endLine: String(Math.min(totalLines, 20)),
+        note: "",
+      };
+      const storedQuote = file.binary !== true ? stored?.quote : undefined;
+      const quoteState = storedQuote ?? defaultQuote;
+      openedFile.set({ ...file, sha256: baseSha });
+      editorValue.set(value);
+      currentSelection = selection;
+      revealLine.set(labelStart);
+      revealEndLine.set(
+        labelStart !== null && labelEnd !== null && labelEnd !== labelStart
+          ? labelEnd
+          : null,
+      );
+      draftRestored.set(restoredDraft);
+      draftDirty.set(editable && value !== file.content);
+      quoteOpen.set(file.binary !== true && quoteState.open === true);
+      quoteStartLine.set(quoteState.startLine);
+      quoteEndLine.set(quoteState.endLine);
+      quoteNote.set(quoteState.note);
+      fileError.set(targetLineError);
+      const existingAfter = sessionState.files[path];
+      let nextDraft = existingAfter?.draft;
+      if (editable) {
+        nextDraft = restoredDraft
+          ? { content: value, baseSha256: baseSha }
+          : undefined;
+      }
+      const nextQuote =
+        file.binary === true
+          ? existingAfter?.quote
+          : {
+              open: quoteOpen(),
+              startLine: quoteStartLine(),
+              endLine: quoteEndLine(),
+              note: quoteNote(),
+            };
+      const nextView: StoredFileView = {
+        path,
+        updatedAt: Date.now(),
+        ...(nextDraft !== undefined ? { draft: nextDraft } : {}),
+        ...(selection !== null ? { selection } : {}),
+        ...(nextQuote !== undefined ? { quote: nextQuote } : {}),
+      };
+      sessionState = upsertStoredFileView(sessionState, nextView);
+      persistCurrentSession();
+      const focusRequested =
+        targetLineError === null &&
+        (options.focusEditor ?? options.fromRestore !== true);
+      const mineSelection = selection;
+      queueMicrotask(() => {
+        if (
+          controller.signal.aborted ||
+          mine !== fileGeneration ||
+          !isCurrentContext(env, tid, epoch)
+        ) {
           return;
         }
-        const selection = resolveLineSelection(file.content, targetLine);
-        revealLine.set(selection.line);
-        queueMicrotask(() => {
-          if (
-            mine !== fileGeneration ||
-            controller.signal.aborted ||
-            !isCurrentContext(env, tid, epoch)
-          ) {
-            return;
+        const current = openedFile();
+        if (current === null || current.path !== path) return;
+        const input = editorInputRef;
+        if (input !== null) {
+          if (mineSelection !== null) {
+            input.setSelection(mineSelection.start, mineSelection.end);
           }
-          const current = openedFile();
-          if (current === null || current.path !== file.path || current.binary) return;
-          const currentSelection = resolveLineSelection(editorValue(), selection.line);
-          editorInputRef?.setSelection(currentSelection.start, currentSelection.end);
-          editorInputRef?.focus();
-          editorInputRef?.reveal({ vertical: "nearest", animated: false });
+          if (focusRequested) {
+            input.focus();
+            input.reveal({ vertical: "nearest", animated: false });
+          } else if (
+            mineSelection !== null &&
+            mineSelection.end > mineSelection.start
+          ) {
+            input.reveal({ vertical: "nearest", animated: false });
+          }
+        }
+        queueMicrotask(() => {
+          if (mine === fileGeneration) suppressSelectionCapture = false;
         });
-      }
+      });
     } catch (readError) {
       if (
         controller.signal.aborted ||
         mine !== fileGeneration ||
         !isCurrentContext(env, tid, epoch)
       ) {
+        return;
+      }
+      suppressSelectionCapture = false;
+      if (options.fromRestore === true) {
+        if (sessionState.lastPath === path) {
+          sessionState = {
+            version: 1,
+            lastPath: null,
+            files: sessionState.files,
+          };
+          persistCurrentSession();
+        }
         return;
       }
       fileError.set(describeError(readError));
@@ -853,7 +1247,7 @@ export function FilesTab(props: FilesTabProps) {
     const env = environmentId();
     const tid = threadId();
     const file = openedFile();
-    if (env === null || tid === null || file === null || file.binary || file.truncated || saving()) {
+    if (env === null || tid === null || file === null || file.binary || file.truncated || saving() || fileLoading()) {
       return;
     }
     const epoch = contextEpoch;
@@ -880,11 +1274,44 @@ export function FilesTab(props: FilesTabProps) {
       }
       if (result.conflict) {
         conflict.set(result);
+        captureCurrentFileState();
+        persistCurrentSession();
         return;
       }
       conflict.set(null);
       openedFile.set({ ...file, content, sha256: result.sha256 });
-      saveStatus.set(editorValue() === content ? `Saved ${result.path}` : "Newer edits are still unsaved.");
+      const currentValue = editorValue();
+      const stillDirty = currentValue !== content;
+      draftRestored.set(false);
+      draftDirty.set(stillDirty);
+      const existing = sessionState.files[file.path];
+      const savedSelection =
+        currentSelection !== null
+          ? clampFileSelection(currentSelection, currentValue.length)
+          : existing?.selection ?? null;
+      const nextView: StoredFileView = {
+        path: file.path,
+        updatedAt: Date.now(),
+        ...(stillDirty
+          ? { draft: { content: currentValue, baseSha256: result.sha256 } }
+          : {}),
+        ...(savedSelection !== null ? { selection: savedSelection } : {}),
+        ...(existing?.quote !== undefined
+          ? { quote: existing.quote }
+          : {
+              quote: {
+                open: quoteOpen(),
+                startLine: quoteStartLine(),
+                endLine: quoteEndLine(),
+                note: quoteNote(),
+              },
+            }),
+      };
+      sessionState = upsertStoredFileView(sessionState, nextView);
+      persistCurrentSession();
+      saveStatus.set(
+        stillDirty ? "Newer edits are still unsaved." : `Saved ${result.path}`,
+      );
     } catch (writeError) {
       if (
         mineSave !== saveGeneration ||
@@ -909,7 +1336,32 @@ export function FilesTab(props: FilesTabProps) {
     const file = openedFile();
     if (file === null) return;
     conflict.set(null);
-    void openFile(file.path);
+    void openFile(file.path, null, {
+      discardDraft: true,
+      clampSelection: currentSelection,
+      focusEditor: true,
+    });
+  };
+
+  const discardDraft = () => {
+    const file = openedFile();
+    if (file === null) return;
+    void openFile(file.path, null, {
+      discardDraft: true,
+      clampSelection: currentSelection,
+      focusEditor: true,
+    });
+  };
+
+  const openFileLineReference = (reference: FileLineReference) => {
+    expandAncestors(reference.path);
+    void openFile(reference.path, null, {
+      targetRange: {
+        startLine: reference.startLine,
+        endLine: reference.endLine,
+      },
+      focusEditor: true,
+    });
   };
 
   const appendQuoteToDraft = async (
@@ -940,6 +1392,8 @@ export function FilesTab(props: FilesTabProps) {
       saveStatus.set("Quoted to composer");
       quoteOpen.set(false);
       quoteNote.set("");
+      recordQuoteState();
+      restoreEditorFocusAndSelection();
     } catch (quoteError) {
       if (mineQuote !== quoteGeneration || !isCurrentContext(env, tid, epoch)) {
         return;
@@ -956,7 +1410,7 @@ export function FilesTab(props: FilesTabProps) {
     const file = openedFile();
     if (file === null || file.binary) return;
     const content = editorValue();
-    const selected = readFileSelection(content);
+    const selected = currentSelection === null ? readFileSelection(content) : null;
     if (selected !== null) {
       void appendQuoteToDraft(
         file.path,
@@ -966,6 +1420,26 @@ export function FilesTab(props: FilesTabProps) {
         "",
       );
       return;
+    }
+    if (
+      currentSelection !== null &&
+      currentSelection.end > currentSelection.start
+    ) {
+      const tracked = selectionSnapshotFromOffsets(
+        content,
+        currentSelection.start,
+        currentSelection.end,
+      );
+      if (tracked !== null) {
+        void appendQuoteToDraft(
+          file.path,
+          tracked.startLine,
+          tracked.endLine,
+          tracked.text,
+          "",
+        );
+        return;
+      }
     }
     const nextOpen = !quoteOpen();
     if (nextOpen) {
@@ -980,6 +1454,7 @@ export function FilesTab(props: FilesTabProps) {
       }
     }
     quoteOpen.set(nextOpen);
+    recordQuoteState();
   };
 
   const insertQuoteRange = () => {
@@ -1003,8 +1478,11 @@ export function FilesTab(props: FilesTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const contextKey = `${env ?? ""}:${tid ?? ""}`;
+    const contextKey = JSON.stringify([env, tid]);
     if (contextKey === lastContext) return;
+    const focusWasEditor = editorFocused;
+    captureCurrentFileState();
+    persistCurrentSession();
     lastContext = contextKey;
     contextEpoch += 1;
     treeGeneration += 1;
@@ -1029,8 +1507,27 @@ export function FilesTab(props: FilesTabProps) {
     resultRowRefs.clear();
     lastRequestedPath = null;
     resetFileState();
+    sessionState = emptyFilesContextState();
+    sessionEnv = env ?? "";
+    sessionTid = tid ?? "";
+    hydrated = false;
+    hydrationKey = "";
+    hydrationPromise = null;
+    hasExplicitFileActivity = false;
     if (env !== null && tid !== null) {
       void loadDirectory(env, tid, null);
+      const epoch = contextEpoch;
+      const hydrate = hydrateContext(env, tid, epoch);
+      void hydrate.then((loaded) => {
+        if (!isCurrentContext(env, tid, epoch)) return;
+        if (hasExplicitFileActivity || openedFile() !== null || fileLoading()) return;
+        if ((props.requestedFilePath ?? null) !== null) return;
+        if (loaded.lastPath === null) return;
+        void openFile(loaded.lastPath, null, {
+          fromRestore: true,
+          focusEditor: focusWasEditor,
+        });
+      });
     }
   });
 
@@ -1047,8 +1544,20 @@ export function FilesTab(props: FilesTabProps) {
     if (target === lastRequestedPath) return;
     lastRequestedPath = target;
     const epoch = contextEpoch;
-    expandAncestors(requested);
-    void openFile(requested, props.requestedFileLine ?? null).finally(() => {
+    const reference = props.requestedFileLine === undefined ? parseFileLineReference(requested) : null;
+    const path = reference?.path ?? requested;
+    expandAncestors(path);
+    void openFile(path, props.requestedFileLine ?? null, {
+      ...(reference !== null
+        ? {
+            targetRange: {
+              startLine: reference.startLine,
+              endLine: reference.endLine,
+            },
+          }
+        : {}),
+      focusEditor: true,
+    }).finally(() => {
       if (lastRequestedPath === target && contextEpoch === epoch) {
         props.onFileOpened?.();
       }
@@ -1354,6 +1863,47 @@ export function FilesTab(props: FilesTabProps) {
 
       <Scroll class="flex-1 min-h-0" contentClass="gap-0.5 p-1.5">
         <UiErrorBanner message={rootError()} />
+
+        <If when={draftReferences().length > 0}>
+          <View
+            testID="files-draft-references"
+            class="mx-0.5 mb-1 gap-0.5 rounded-md border border-border/60 bg-muted/30 p-1.5"
+          >
+            <Text class="px-1 text-[11px] font-medium text-muted-foreground">
+              Draft references
+            </Text>
+            <Each
+              of={draftReferences()}
+              key={(reference) =>
+                `${reference.path}:${reference.startLine}-${reference.endLine}`
+              }
+            >
+              {(reference) => {
+                const ref = reference();
+                const range =
+                  ref.startLine === ref.endLine
+                    ? `L${ref.startLine}`
+                    : `L${ref.startLine}-L${ref.endLine}`;
+                return (
+                  <Button
+                    onPress={() => openFileLineReference(ref)}
+                    accessibilityLabel={`Open ${ref.path} ${range} from draft`}
+                    testID={`files-draft-reference-${ref.path}:${ref.startLine}-${ref.endLine}`}
+                    class="h-6 flex-row items-center gap-1.5 rounded px-1 transition hover:bg-accent/60 active:opacity-80"
+                  >
+                    <UiIcon
+                      name="quote"
+                      class="size-3 shrink-0 tint-muted-foreground"
+                    />
+                    <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                      {`${ref.path}:${range}`}
+                    </Text>
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+        </If>
 
         <If when={searchActive()}>
           <View class="gap-0.5">
@@ -1750,11 +2300,32 @@ export function FilesTab(props: FilesTabProps) {
                 variant="primary"
                 label={saving() ? "Saving…" : "Save"}
                 busy={saving()}
-                disabled={saving() || openedFile()?.binary === true || openedFile()?.truncated === true}
+                disabled={saving() || fileLoading() || openedFile()?.binary === true || openedFile()?.truncated === true}
                 onPress={() => void save()}
                 testID="files-save"
               />
             </View>
+
+            <If when={draftRestored() || draftDirty()}>
+              <View
+                testID="files-draft-status"
+                class="flex-row items-center gap-1.5 rounded-md border border-border/60 bg-muted/30 px-2 py-1"
+              >
+                <Text
+                  testID="files-draft-restored"
+                  class="flex-1 text-[11px] text-muted-foreground"
+                >
+                  {draftRestored() ? "Restored unsaved draft" : "Unsaved draft"}
+                </Text>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label="Discard draft"
+                  onPress={discardDraft}
+                  testID="files-discard-draft"
+                />
+              </View>
+            </If>
 
             <If when={quoteOpen() && openedFile()?.binary !== true}>
               <View
@@ -1765,7 +2336,10 @@ export function FilesTab(props: FilesTabProps) {
                   <Text class="text-[11px] text-muted-foreground">Lines</Text>
                   <Input
                     value={quoteStartLine()}
-                    onChange={({ value }) => quoteStartLine.set(value)}
+                    onChange={({ value }) => {
+                      quoteStartLine.set(value);
+                      recordQuoteState();
+                    }}
                     placeholder="Start"
                     accessibilityLabel="Start line"
                     testID="files-quote-start"
@@ -1774,7 +2348,10 @@ export function FilesTab(props: FilesTabProps) {
                   <Text class="text-[11px] text-muted-foreground">–</Text>
                   <Input
                     value={quoteEndLine()}
-                    onChange={({ value }) => quoteEndLine.set(value)}
+                    onChange={({ value }) => {
+                      quoteEndLine.set(value);
+                      recordQuoteState();
+                    }}
                     placeholder="End"
                     accessibilityLabel="End line"
                     testID="files-quote-end"
@@ -1785,13 +2362,20 @@ export function FilesTab(props: FilesTabProps) {
                     icon="x"
                     size="xs"
                     accessibilityLabel="Close quote strip"
-                    onPress={() => quoteOpen.set(false)}
+                    onPress={() => {
+                      quoteOpen.set(false);
+                      recordQuoteState();
+                      restoreEditorFocusAndSelection();
+                    }}
                   />
                 </View>
                 <View class="flex-row items-center gap-1.5">
                   <Input
                     value={quoteNote()}
-                    onChange={({ value }) => quoteNote.set(value)}
+                    onChange={({ value }) => {
+                      quoteNote.set(value);
+                      recordQuoteState();
+                    }}
                     onSubmit={insertQuoteRange}
                     placeholder="Optional note…"
                     accessibilityLabel="Quote note"
@@ -1881,17 +2465,31 @@ export function FilesTab(props: FilesTabProps) {
                 ref={(el) => {
                   editorInputRef = el;
                 }}
-                readonly={openedFile()?.truncated === true}
+                readonly={fileLoading() || openedFile()?.truncated === true}
                 value={editorValue()}
                 onChange={({ value }) => {
                   editorValue.set(value);
                   saveStatus.set(null);
+                  draftRestored.set(false);
+                  const file = openedFile();
+                  draftDirty.set(
+                    file !== null &&
+                      file.binary !== true &&
+                      file.truncated !== true &&
+                      value !== file.content,
+                  );
+                  recordEditorState();
                 }}
-                accessibilityLabel={
-                  revealLine() !== null
-                    ? `File editor: ${openedFile()?.path ?? ""}, line ${revealLine()}`
-                    : `File editor: ${openedFile()?.path ?? ""}`
+                onSelectionChange={({ start, end }) =>
+                  handleEditorSelectionChange(start, end)
                 }
+                onFocus={() => {
+                  editorFocused = true;
+                }}
+                onBlur={() => {
+                  editorFocused = false;
+                }}
+                accessibilityLabel={editorLabel()}
                 multiline
                 submitBehavior="newline"
                 autoCapitalize="none"

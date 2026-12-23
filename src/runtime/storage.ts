@@ -782,12 +782,21 @@ export async function saveEnvironment(environment: SavedEnvironment): Promise<vo
   await saveEnvironmentWithCredential(environment, plaintextCredentialStore);
 }
 
+export function readFileSession(key: string): Promise<string | null> {
+  return mutationChain.then(() => Storage.getItem(key));
+}
+
+export function writeFileSession(key: string, value: string | null): Promise<void> {
+  return enqueueMutation(() => value === null ? Storage.removeItem(key) : Storage.setItem(key, value));
+}
+
 async function clearDraftsForEnvironmentUnlocked(environmentId: EnvironmentId): Promise<void> {
   const drafts = await readDrafts();
   const prefix = draftPrefix(environmentId);
   const composerPrefixes = ["stash", "history", "selection", "queuedEdits"].map(
     kind => `cgear.composer.${kind}.${prefix}`,
   );
+  composerPrefixes.push(`cgear.files.session.${prefix}`);
   const keys = await Storage.keys();
   await Promise.all(keys.filter(key => composerPrefixes.some(start => key.startsWith(start)))
     .map(key => Storage.removeItem(key)));

@@ -216,6 +216,17 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         await client.getByTestId("files-search-result-" + path.relative(projectDir, editable) + ":1").click();
         await client.getByTestId("files-preview-truncated").waitFor({ state: "detached" });
         await editor.fill("local draft");
+        await editor.evaluate(el => {
+          el.setSelectionRange(6, 11);
+          el.dispatchEvent(new Event("select", { bubbles: true }));
+        });
+        await changes.click();
+        await editor.waitFor({ state: "detached" });
+        await client.getByTestId("inspector-tab-files").click();
+        await client.getByTestId("files-draft-restored").waitFor();
+        record("file-draft-restore", await editor.evaluate(el =>
+          el.value === "local draft" && el.value.slice(el.selectionStart, el.selectionEnd) === "draft"),
+          "Files restores unsaved text and selection after remount");
         fs.writeFileSync(editable, "external edit one");
         await client.getByTestId("files-save").click();
         const conflict = client.getByTestId("files-conflict");

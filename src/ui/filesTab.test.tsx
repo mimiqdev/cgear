@@ -1,10 +1,13 @@
 import { expect, open, test } from "nsh/test";
 
-async function openFilesFixture() {
+import { filesContextStorageKey } from "./filesSelection";
+
+async function openFilesFixture(storage?: Record<string, string>) {
   const app = await open("./filesTab.fixture.tsx", {
     platform: "linux",
     width: 1000,
     height: 900,
+    ...(storage !== undefined ? { storage } : {}),
   });
   await app.waitFor("id:fix-init");
   await app.press("id:fix-init");
@@ -353,6 +356,186 @@ test("each overwrite checks the last displayed disk revision", async () => {
     await app.waitUntil(() => app.texts().includes("Saved README.md"));
     expect(app.texts().includes("save|revision-2")).toBe(true);
     expect(app.shows("id:files-conflict")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("restores requested line references, selections, and focus across file switches", async () => {
+  const app = await openFilesFixture();
+  try {
+    // A requested hash line reference selects the inclusive line range and focuses the editor.
+    await app.press("id:fix-request-hash");
+    await app.waitUntil(
+      () =>
+        app.value("id:files-editor") ===
+        "const first = 1;\nneedle 😀 needle\nconst third = 3;\n",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "src/app.ts, lines 2-3",
+    );
+    expect(
+      app.texts().some((text) => text.includes("opened-request")),
+    ).toBe(true);
+    await app.keyboard.press("shift+a");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "const first = 1;\nA\n",
+    );
+
+    // A second reference restores a different file with its line selection.
+    await app.press("id:fix-request-line");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "# Readme\nneedle in docs\n",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, line 2",
+    );
+
+    // Switch away and back through the tree: both the draft and selection return,
+    // and focus moves into the editor so keyboard input edits the restored range.
+
+    await app.waitFor("id:files-entry-src/app.ts");
+    await app.press("id:files-entry-src/app.ts");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "const first = 1;\nA\n",
+    );
+    expect(app.shows("id:files-draft-status")).toBe(true);
+    await app.press("id:files-entry-README.md");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "# Readme\nneedle in docs\n",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, line 2",
+    );
+    expect(app.shows("id:files-draft-restored")).toBe(false);
+    await app.keyboard.press("shift+b");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "# Readme\nB",
+    );
+
+    // The edited app.ts draft is still intact and restores again on return.
+    await app.press("id:files-entry-src/app.ts");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "const first = 1;\nA\n",
+    );
+  } finally {
+    app.dispose();
+  }
+});
+
+test("restores selections from draft file references and returns focus after quoting", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:fix-seed-quote-draft");
+    await app.waitFor("id:files-draft-reference-README.md:2-3");
+    await app.press("id:files-draft-reference-README.md:2-3");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "# Readme\nneedle in docs\n",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, line 2",
+    );
+    await app.keyboard.press("shift+a");
+    await app.waitUntil(() => app.value("id:files-editor") === "# Readme\nA");
+
+    // Restore the line selection from the draft reference, then quote it.
+    await app.press("id:files-draft-reference-README.md:2-3");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "# Readme\nA",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, line 2",
+    );
+    await app.press("id:files-quote-to-chat");
+    await app.waitUntil(() => app.texts().includes("Quoted to composer"));
+    await app.waitFor("id:files-draft-reference-README.md:2-2");
+    // Focus returns to the editor with the selected range still active.
+    await app.keyboard.press("shift+b");
+    await app.waitUntil(() => app.value("id:files-editor") === "# Readme\nB");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keeps drafts across thread switches and reloads, then discards them deliberately", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
+    await app.type("id:files-editor", "draft\nbody\nend");
+    await app.waitUntil(() => app.value("id:files-editor") === "draft\nbody\nend");
+    await app.press("id:fix-request-line");
+    await app.waitUntil(() => app.value("id:files-editor") === "draft\nbody\nend");
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, lines 2-3",
+    );
+
+    await app.press("id:fix-select-a2");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-2")),
+    );
+    await app.waitFor("id:files-entry-thread2.ts");
+    expect(app.shows("id:files-editor")).toBe(false);
+    await app.press("id:fix-select-a1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-1")),
+    );
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "draft\nbody\nend",
+    );
+    expect(app.shows("id:files-draft-restored")).toBe(true);
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "README.md, lines 2-3",
+    );
+
+    // Force the persisted draft/selection write, then reopen a fresh app with that storage.
+    await app.waitUntil(() => {
+      const raw = app.storage()[filesContextStorageKey("env-a", "t-1")];
+      return typeof raw === "string" && raw.includes("body");
+    });
+    const saved = await app.storage();
+    app.dispose();
+
+    const reloaded = await openFilesFixture(saved);
+    try {
+
+      await reloaded.waitUntil(() =>
+        reloaded.texts().some((text) => text.includes("ready:yes:env-a:t-1")),
+      );
+      await reloaded.waitUntil(
+        () => reloaded.value("id:files-editor") === "draft\nbody\nend",
+      );
+      expect(reloaded.shows("id:files-draft-restored")).toBe(true);
+      expect(reloaded.accessibility("id:files-editor")?.label).toContain(
+        "README.md, lines 2-3",
+      );
+      // Focusing the restored file restores the persisted selection range.
+      await reloaded.press("id:files-entry-README.md");
+      await reloaded.waitUntil(
+        () => reloaded.value("id:files-editor") === "draft\nbody\nend",
+      );
+      await reloaded.keyboard.press("shift+b");
+      await reloaded.waitUntil(
+        () => reloaded.value("id:files-editor") === "draft\nB",
+      );
+      // Discard drops the stored draft and reloads the disk version.
+      await reloaded.press("id:fix-select-a1");
+      await reloaded.waitUntil(
+        () => reloaded.value("id:files-editor") === "draft\nB",
+      );
+      await reloaded.press("id:files-discard-draft");
+      await reloaded.waitUntil(
+        () => reloaded.value("id:files-editor") === "# Readme\nneedle in docs\n",
+      );
+      expect(reloaded.shows("id:files-draft-status")).toBe(false);
+      await reloaded.waitUntil(() => {
+        const raw = reloaded.storage()[filesContextStorageKey("env-a", "t-1")];
+        return typeof raw === "string" && !raw.includes("draft");
+      });
+    } finally {
+      reloaded.dispose();
+    }
   } finally {
     app.dispose();
   }

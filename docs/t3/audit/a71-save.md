@@ -9,3 +9,11 @@ Files 面板保存时使用打开文件时的 SHA-256。首次冲突后，Overwr
 - `nsh check && nsh test` 通过 436 项。
 - `cargo test --offline -p cgear-workspace --test a70_files --test workspace_integration -- --test-threads=1` 通过 26 项，覆盖二进制冲突、截断保护和小文件写入。
 - 隔离 Chromium `node .agents/skills/verify/scripts/drive.mjs --approval` 通过 75 项。file-review-conflict 在临时工作区连续写入两次外部改动，第一次确认保留第二次外部改动与编辑器草稿，再次确认才落盘。
+
+## 2026-12-24 选区、引用与草稿恢复
+
+核对 T3 Code `739704f1` 的 `apps/web/src/components/files/FilePreviewPanel.tsx` 选区、行范围与编辑器恢复行为。接续中断工作树的改动，整合 A40 的独立行号参数、带范围的路径和从聊天草稿引用返回文件。选区用 UTF-16 偏移，行范围含首尾，选择结尾恰好位于下一行开头时不把下一行算入引用。
+
+- NSH Storage 按环境和线程保存最后打开的文件、选区、引用备注和未保存正文。保留原始比较摘要，重开时不会以新磁盘版本替代旧基准。与环境清理共用串行写入，水合前卸载不覆盖历史。忘记环境时清理对应文件草稿。
+- 每个上下文最多保留 25 个文件视图，每文件草稿 1,048,576、合计 1,500,000 个 JS 字符单元。超过预算会裁剪较旧草稿，存储失败时只能依赖当前内存，不能替代保存。引用仍按文本格式发送。未验证原生窗口、跨窗口并写与超大草稿性能。
+- `nsh check && nsh test` 全量 450 项通过，包括 `filesSelection.test.ts` 6 项和 `filesTab.test.tsx` 10 项。隔离 Web 验证新增 `file-draft-restore`，切换右栏后核验真实 textarea 的内容及选区，再次运行 `file-review-conflict`，两项均通过。

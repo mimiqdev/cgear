@@ -126,6 +126,7 @@ interface HeldRequest {
 export function FilesTabFixture() {
   const registry = new ClientRegistry();
   const ready = signal(false);
+  const requestedFile = signal<string | null>(null);
   const heldCount = signal(0);
   const lastRequest = signal("none");
   const requestLog = signal<string[]>([]);
@@ -227,9 +228,17 @@ export function FilesTabFixture() {
   };
 
   let revision = 0;
+  let forceWriteOk = false;
   registry.writeFile = async (_env, _tid, req) => {
     record(`save|${req.expectedSha256 ?? "unconditional"}`);
     revision += 1;
+    if (forceWriteOk) {
+      return {
+        path: req.path,
+        sha256: `saved-${revision}`,
+        conflict: false,
+      };
+    }
     return {
       path: req.path,
       sha256: `revision-${revision}`,
@@ -396,6 +405,36 @@ export function FilesTabFixture() {
         <Button testID="fix-release-error" onPress={() => releaseHeld(false)}>
           <Text class="text-xs">Release error</Text>
         </Button>
+        <Button
+          testID="fix-request-line"
+          onPress={() => requestedFile.set("README.md:2-3")}
+        >
+          <Text class="text-xs">Request README line</Text>
+        </Button>
+        <Button
+          testID="fix-request-hash"
+          onPress={() => requestedFile.set("src/app.ts#L2-L3")}
+        >
+          <Text class="text-xs">Request app hash</Text>
+        </Button>
+        <Button testID="fix-clear-request" onPress={() => requestedFile.set(null)}>
+          <Text class="text-xs">Clear request</Text>
+        </Button>
+        <Button testID="fix-write-ok" onPress={() => { forceWriteOk = true; }}>
+          <Text class="text-xs">Allow writes</Text>
+        </Button>
+        <Button
+          testID="fix-seed-quote-draft"
+          onPress={() => {
+            void registry.setDraft(
+              "env-a",
+              "t-1",
+              "> `README.md:L2-L3`\n\nSeed\n",
+            );
+          }}
+        >
+          <Text class="text-xs">Seed quote draft</Text>
+        </Button>
       </View>
 
       <View class="flex-row flex-wrap items-center gap-3">
@@ -418,7 +457,14 @@ export function FilesTabFixture() {
 
       <If when={ready()}>
         <View class="flex-1 min-h-0 rounded-md border border-border">
-          <FilesTab registry={registry} />
+          <FilesTab
+            registry={registry}
+            requestedFilePath={requestedFile()}
+            onFileOpened={() => {
+              record("opened-request");
+              requestedFile.set(null);
+            }}
+          />
         </View>
       </If>
     </View>
