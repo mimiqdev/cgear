@@ -11,6 +11,9 @@ use cgear_contracts::{
 
 use crate::vcs::{git_succeeds, run_git_output, run_git_stdout};
 
+#[path = "task_folder.rs"]
+mod task_folder;
+
 /// Derive the short, branch-safe identifier used in `mmq/<short_thread_id>`.
 pub(crate) fn short_thread_id(thread_id: &ThreadId) -> String {
     let raw = thread_id.as_str();
