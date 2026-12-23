@@ -252,19 +252,23 @@ try {
   const webInvite = await webInviteRes.json();
   record("settings-web-invite", webInviteRes.status === 200 && Boolean(webInvite.code), `code=${webInvite.code?.slice(0, 9)}…`);
 
-  // 7. /goal cross-restart persistence check
+  // 7. /goal cross-restart continuation check (must have an active in-flight run when restarted)
   const goalRes = await fetch(`${baseUrl}/api/rpc/dispatch`, {
     method: "POST",
     headers: authHeaders,
     body: JSON.stringify({
-      type: "threadGoalUpdate",
+      type: "runSendMessage",
       commandId: crypto.randomUUID(),
       threadId,
-      action: { type: "set", objective: "Verify restart auto-resume" },
+      runId: crypto.randomUUID(),
+      text: "/goal Verify restart auto-resume",
+      createdBy: "user",
+      creationSource: "client",
+      queueIfRunning: false,
     }),
   });
   const goalReceipt = await goalRes.json();
-  record("goal-set", goalReceipt.status === "accepted", "goal set active");
+  record("goal-set", goalReceipt.status === "accepted", "active /goal run started");
 
   await stopChild(server);
   server = spawnServer();
