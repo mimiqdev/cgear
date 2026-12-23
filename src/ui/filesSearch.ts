@@ -50,6 +50,47 @@ export interface SearchPreviewSegment {
   readonly end: number;
 }
 
+/** A file path as content search groups it: the file name, then its folder. */
+export function splitSearchPath(path: string): {
+  readonly name: string;
+  readonly directory: string;
+} {
+  const separator = path.lastIndexOf("/");
+  return separator === -1
+    ? { name: path, directory: "" }
+    : { name: path.slice(separator + 1), directory: path.slice(0, separator) };
+}
+
+export interface ContentSearchGroup<A> {
+  readonly path: string;
+  readonly name: string;
+  readonly directory: string;
+  readonly matches: ReadonlyArray<{
+    readonly match: A;
+    readonly resultIndex: number;
+  }>;
+}
+
+/** Matches grouped under their file, files in first-match order. */
+export function groupContentMatches<A extends { readonly path: string }>(
+  matches: ReadonlyArray<A>,
+): ReadonlyArray<ContentSearchGroup<A>> {
+  const groups = new Map<
+    string,
+    Array<{ readonly match: A; readonly resultIndex: number }>
+  >();
+  matches.forEach((match, resultIndex) => {
+    const group = groups.get(match.path);
+    if (group !== undefined) group.push({ match, resultIndex });
+    else groups.set(match.path, [{ match, resultIndex }]);
+  });
+  return [...groups].map(([path, grouped]) => ({
+    path,
+    ...splitSearchPath(path),
+    matches: grouped,
+  }));
+}
+
 export interface LineSelection {
   readonly line: number;
   readonly start: number;
@@ -227,7 +268,9 @@ export function resolveSearchHighlightIndex(
   return Math.min(count - 1, Math.max(0, Math.trunc(current)));
 }
 
-export function contentSearchFileCount(matches: readonly FileSearchMatch[]): number {
+export function contentSearchFileCount<
+  A extends { readonly path: string },
+>(matches: ReadonlyArray<A>): number {
   const paths = new Set<string>();
   for (const match of matches) paths.add(match.path);
   return paths.size;

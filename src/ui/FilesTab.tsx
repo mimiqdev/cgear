@@ -27,6 +27,7 @@ import {
   countTextLines,
   ENTRY_SEARCH_LIMIT,
   formatByteLength,
+  groupContentMatches,
   IGNORED_FILES_LIMIT,
   moveSearchHighlight,
   normalizeSearchQuery,
@@ -275,6 +276,7 @@ export function FilesTab(props: FilesTabProps) {
   const searchRegex = signal(false);
   const searchOutcome = signal<FilesSearchOutcome | null>(null);
   const searchHighlight = signal<number | null>(null);
+  const collapsedSearchGroups = signal<Record<string, boolean>>({});
   const searching = signal(false);
   const searchError = signal<string | null>(null);
   const searchInputFocused = signal(false);
@@ -418,6 +420,7 @@ export function FilesTab(props: FilesTabProps) {
   let lastRequestedPath: string | null = null;
   let searchController: AbortController | null = null;
   let fileController: AbortController | null = null;
+  let pendingResultReveal: { readonly key: string; readonly focus: boolean } | null = null;
   let searchInputRef: InputRef | null = null;
   let editorInputRef: InputRef | null = null;
   let sessionState: FilesContextState = emptyFilesContextState();
@@ -731,8 +734,29 @@ export function FilesTab(props: FilesTabProps) {
     abortSearchRequest();
     searchOutcome.set(null);
     searchHighlight.set(null);
+    collapsedSearchGroups.set({});
+    pendingResultReveal = null;
     searchError.set(null);
     searching.set(false);
+  };
+
+  const toggleSearchGroup = (path: string) => {
+    collapsedSearchGroups.update((current) => {
+      const next = { ...current };
+      if (next[path] === true) delete next[path];
+      else next[path] = true;
+      return next;
+    });
+  };
+
+  const expandSearchGroup = (path: string) => {
+    if (collapsedSearchGroups()[path] !== true) return;
+    collapsedSearchGroups.update((current) => {
+      if (current[path] !== true) return current;
+      const next = { ...current };
+      delete next[path];
+      return next;
+    });
   };
 
   const performSearch = async (request: FilesSearchRequest) => {
@@ -748,6 +772,8 @@ export function FilesTab(props: FilesTabProps) {
     if (!sameRequest) {
       searchOutcome.set(null);
       searchHighlight.set(null);
+      collapsedSearchGroups.set({});
+      pendingResultReveal = null;
     }
     searching.set(true);
     searchError.set(null);
@@ -1171,21 +1197,63 @@ export function FilesTab(props: FilesTabProps) {
     if (file !== undefined) void openFile(file.path);
   };
 
-  const moveResultHighlight = (delta: number) => {
+  const revealResultRow = (
+    key: string,
+    focus: boolean,
+    attempts = 0,
+  ) => {
+    queueMicrotask(() => {
+      if (!hasCurrentSearchOutcome()) return;
+      const row = resultRowRefs.get(key);
+      if (row !== undefined && row !== null) {
+        if (pendingResultReveal?.key === key) pendingResultReveal = null;
+        row.reveal({ vertical: "nearest", animated: false });
+        if (focus) row.focus();
+        return;
+      }
+      if (pendingResultReveal?.key === key && attempts < 3) {
+        revealResultRow(key, focus, attempts + 1);
+      }
+    });
+  };
+
+  const moveResultHighlight = (delta: number, focusRow = false) => {
     if (searchImeComposing()) return;
     if (!hasCurrentSearchOutcome()) return;
     const count = searchResultCount();
     if (count <= 0) return;
     const next = moveSearchHighlight(resolvedSearchHighlight(), delta, count);
     if (next === null) return;
-    searchHighlight.set(next);
     const outcome = searchOutcome();
     const key = outcome === null ? null : searchOutcomeRowKey(outcome, next);
+    if (outcome?.kind === "content") {
+      const target = outcome.matches[next];
+      if (target !== undefined) expandSearchGroup(target.path);
+    }
+    searchHighlight.set(next);
     if (key === null) return;
-    queueMicrotask(() => {
-      if (!hasCurrentSearchOutcome()) return;
-      resultRowRefs.get(key)?.reveal({ vertical: "nearest", animated: false });
-    });
+    pendingResultReveal = { key, focus: focusRow };
+    revealResultRow(key, focusRow);
+  };
+
+  const handleSearchResultKeyDown = (event: {
+    readonly key?: string;
+    readonly isComposing?: boolean;
+    readonly keyCode?: number;
+    readonly preventDefault?: () => void;
+  }) => {
+    if (event.isComposing === true || event.keyCode === 229) return;
+    if (searchImeComposing()) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault?.();
+      moveResultHighlight(1, true);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault?.();
+      moveResultHighlight(-1, true);
+    } else if (event.key === "Escape") {
+      event.preventDefault?.();
+      handleSearchEscape();
+    }
   };
 
   const handleSearchSubmit = () => {
@@ -1501,6 +1569,8 @@ export function FilesTab(props: FilesTabProps) {
     searchRegex.set(false);
     searchOutcome.set(null);
     searchHighlight.set(null);
+    collapsedSearchGroups.set({});
+    pendingResultReveal = null;
     searching.set(false);
     searchError.set(null);
     searchImeComposing.set(false);
@@ -1577,6 +1647,27 @@ export function FilesTab(props: FilesTabProps) {
       }),
       keymap.bind("escape", handleSearchEscape, {
         when: "always",
+        overFocused: true,
+      }),
+    ];
+    cleanup(() => {
+      for (const unbind of unbinders) unbind();
+    });
+  });
+
+  effect(() => {
+    if (!searchActive() || searchInputFocused()) return;
+    const unbinders = [
+      keymap.bind("down", () => moveResultHighlight(1, true), {
+        when: "notEditing",
+        overFocused: true,
+      }),
+      keymap.bind("up", () => moveResultHighlight(-1, true), {
+        when: "notEditing",
+        overFocused: true,
+      }),
+      keymap.bind("escape", handleSearchEscape, {
+        when: "notEditing",
         overFocused: true,
       }),
     ];
@@ -2025,86 +2116,182 @@ export function FilesTab(props: FilesTabProps) {
             </If>
 
             <If when={contentOutcome()}>
-              {(outcome) => (
-                <Each
-                  of={outcome().matches}
-                  key={(match, index) => `${match.path}:${match.line}:${index}`}
-                >
-                  {(match, index) => {
-                    const rowKey = () =>
-                      `content:${match().path}:${match().line}:${index()}`;
-                    const highlighted = () =>
-                      hasCurrentSearchOutcome() &&
-                      resolvedSearchHighlight() === index();
-                    const segments = computed(() =>
-                      buildSearchPreviewSegments(match().preview, match().matchRanges),
-                    );
-                    return (
-                      <Button
-                        ref={(el) => {
-                          if (el === null || el === undefined) {
-                            resultRowRefs.delete(rowKey());
-                          } else {
-                            resultRowRefs.set(rowKey(), el);
-                          }
-                        }}
-                        selected={highlighted()}
-                        onPress={() => void openFile(match().path, match().line)}
-                        onMouseEnter={() => {
-                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
-                        }}
-                        onFocusIn={() => {
-                          if (hasCurrentSearchOutcome()) searchHighlight.set(index());
-                        }}
-                        accessibilityLabel={`Open ${match().path}, line ${match().line}`}
-                        testID={`files-search-result-${match().path}:${match().line}`}
-                        class="gap-0.5 rounded-md px-2 py-1 transition active:opacity-80"
-                        classList={{
-                          "bg-accent/80 ring-1 ring-inset ring-ring": highlighted(),
-                          "hover:bg-accent/60": !highlighted(),
-                        }}
-                      >
-                        <View class="flex-row items-center gap-2">
-                          <UiIcon
-                            name={fileIconName(match().path)}
-                            class="size-3.5 shrink-0 tint-muted-foreground"
-                          />
-                          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                            {match().path}
-                          </Text>
-                          <Text class="shrink-0 text-xs font-mono text-muted-foreground/60">
-                            {`L${match().line}`}
-                          </Text>
-                        </View>
-                        <Text
-                          testID={`files-search-preview-${index()}`}
-                          class="pl-5 text-xs text-muted-foreground truncate"
-                        >
-                          <Each
-                            of={segments()}
-                            key={(segment, partIndex) =>
-                              `${segment.start}:${segment.end}:${partIndex}`
-                            }
-                          >
-                            {(segment, partIndex) =>
-                              segment().highlighted ? (
-                                <Text
-                                  testID={`files-search-highlight-${index()}-${partIndex()}`}
-                                  class="rounded-xs bg-primary/20 text-foreground"
-                                >
-                                  {segment().text}
+              {(outcome) => {
+                const groups = computed(() =>
+                  groupContentMatches(outcome().matches),
+                );
+                return (
+                  <View
+                    class="gap-0.5"
+                    onKeyDown={(event) => handleSearchResultKeyDown(event)}
+                  >
+                    <Each
+                      of={groups()}
+                      key={(group) => `content-group:${group.path}`}
+                    >
+                      {(group) => {
+                        const collapsed = () =>
+                          collapsedSearchGroups()[group().path] === true;
+                        const matchCount = () => group().matches.length;
+                        return (
+                          <View class="gap-0.5">
+                            <Button
+                              accessibilityLabel={`${
+                                collapsed() ? "Expand" : "Collapse"
+                              } ${group().path}, ${matchCount()} ${
+                                matchCount() === 1 ? "match" : "matches"
+                              }`}
+                              accessibilityState={{ expanded: !collapsed() }}
+                              onPress={() => toggleSearchGroup(group().path)}
+                              testID={`files-search-group-${group().path}`}
+                              class="h-7 min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 transition active:opacity-80"
+                              classList={{
+                                "bg-muted/40 hover:bg-accent/60": !collapsed(),
+                                "hover:bg-accent/50": collapsed(),
+                              }}
+                            >
+                              <UiIcon
+                                name={collapsed() ? "chevronRight" : "chevronDown"}
+                                class="size-3 shrink-0 tint-muted-foreground/70"
+                              />
+                              <UiIcon
+                                name={fileIconName(group().name)}
+                                class="size-3.5 shrink-0 tint-muted-foreground"
+                              />
+                              <Text
+                                class="shrink-0 truncate text-xs font-medium text-foreground"
+                                style={{ maxWidth: 160 }}
+                              >
+                                {group().name}
+                              </Text>
+                              <If when={group().directory !== ""}>
+                                <Text class="flex-1 min-w-0 truncate text-[11px] font-mono text-muted-foreground/70">
+                                  {group().directory}
                                 </Text>
-                              ) : (
-                                <Text>{segment().text}</Text>
-                              )
-                            }
-                          </Each>
-                        </Text>
-                      </Button>
-                    );
-                  }}
-                </Each>
-              )}
+                              </If>
+                              <If when={group().directory === ""}>
+                                <View class="flex-1" />
+                              </If>
+                              <Text
+                                testID={`files-search-group-count-${group().path}`}
+                                class="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-mono text-muted-foreground"
+                              >
+                                {`${matchCount()}`}
+                              </Text>
+                            </Button>
+                            <If when={!collapsed()}>
+                              <Each
+                                of={group().matches}
+                                key={(entry) =>
+                                  `${entry.match.path}:${entry.match.line}:${entry.resultIndex}`
+                                }
+                              >
+                                {(entry) => {
+                                  const match = () => entry().match;
+                                  const resultIndex = () => entry().resultIndex;
+                                  const rowKey = () =>
+                                    `content:${match().path}:${match().line}:${resultIndex()}`;
+                                  const highlighted = () =>
+                                    hasCurrentSearchOutcome() &&
+                                    resolvedSearchHighlight() === resultIndex();
+                                  const segments = computed(() =>
+                                    buildSearchPreviewSegments(
+                                      match().preview,
+                                      match().matchRanges,
+                                    ),
+                                  );
+                                  return (
+                                    <Button
+                                      ref={(el) => {
+                                        if (el === null || el === undefined) {
+                                          resultRowRefs.delete(rowKey());
+                                        } else {
+                                          resultRowRefs.set(rowKey(), el);
+                                          if (pendingResultReveal?.key === rowKey()) {
+                                            const focus =
+                                              pendingResultReveal.focus;
+                                            pendingResultReveal = null;
+                                            queueMicrotask(() => {
+                                              if (!hasCurrentSearchOutcome()) return;
+                                              const row = resultRowRefs.get(rowKey());
+                                              row?.reveal({
+                                                vertical: "nearest",
+                                                animated: false,
+                                              });
+                                              if (focus) row?.focus();
+                                            });
+                                          }
+                                        }
+                                      }}
+                                      selected={highlighted()}
+                                      onPress={() =>
+                                        void openFile(match().path, match().line)
+                                      }
+                                      onMouseEnter={() => {
+                                        if (hasCurrentSearchOutcome())
+                                          searchHighlight.set(resultIndex());
+                                      }}
+                                      onFocusIn={() => {
+                                        if (hasCurrentSearchOutcome())
+                                          searchHighlight.set(resultIndex());
+                                      }}
+                                      accessibilityLabel={`Open ${match().path}, line ${match().line}`}
+                                      testID={`files-search-result-${match().path}:${match().line}`}
+                                      class="gap-0.5 rounded-md px-2 py-1 transition active:opacity-80"
+                                      classList={{
+                                        "bg-accent/80 ring-1 ring-inset ring-ring":
+                                          highlighted(),
+                                        "hover:bg-accent/60": !highlighted(),
+                                      }}
+                                    >
+                                      <View class="flex-row items-center gap-2">
+                                        <UiIcon
+                                          name={fileIconName(match().path)}
+                                          class="size-3.5 shrink-0 tint-muted-foreground"
+                                        />
+                                        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                                          {match().path}
+                                        </Text>
+                                        <Text class="shrink-0 text-xs font-mono text-muted-foreground/60">
+                                          {`L${match().line}`}
+                                        </Text>
+                                      </View>
+                                      <Text
+                                        testID={`files-search-preview-${resultIndex()}`}
+                                        class="pl-5 text-xs text-muted-foreground truncate"
+                                      >
+                                        <Each
+                                          of={segments()}
+                                          key={(segment, partIndex) =>
+                                            `${segment.start}:${segment.end}:${partIndex}`
+                                          }
+                                        >
+                                          {(segment, partIndex) =>
+                                            segment().highlighted ? (
+                                              <Text
+                                                testID={`files-search-highlight-${resultIndex()}-${partIndex()}`}
+                                                class="rounded-xs bg-primary/20 text-foreground"
+                                              >
+                                                {segment().text}
+                                              </Text>
+                                            ) : (
+                                              <Text>{segment().text}</Text>
+                                            )
+                                          }
+                                        </Each>
+                                      </Text>
+                                    </Button>
+                                  );
+                                }}
+                              </Each>
+                            </If>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                );
+              }}
             </If>
 
             <If when={ignoredOutcome()}>
