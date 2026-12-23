@@ -7,6 +7,7 @@ import {
   resolveReviewAnnotations,
   reviewAnnotationKey,
   reviewLocationLabel,
+  selectReviewLineRange,
   unquoteGitPath,
   type ReviewAnnotationContext,
   type ReviewDiffLine,
@@ -463,5 +464,293 @@ describe("reviewDiff annotations", () => {
     expect(message).toContain("Old note");
     expect(message).toContain("src/a.ts:9");
     expect(formatReviewMessage([])).toBe("## Review annotations");
+  });
+});
+
+describe("reviewDiff range annotations and quotes", () => {
+  const rangePatch = `diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,7 +1,7 @@
+ keep one
+-old one
+-old two
++new one
++new two
+ keep two
+-old three
+-old four
++new three
++new four
+ keep three
+`;
+
+  test("selects contiguous same-file same-side ranges and includes shared context on the old side", () => {
+    const lines = parseReviewPatchSections([{ patch: rangePatch }]);
+    const find = (text: string, kind: "add" | "del" | "context") =>
+      lines.find((line) => line.kind === kind && line.lineText === text)!;
+
+    const newRange = selectReviewLineRange(
+      lines,
+      find("new one", "add"),
+      find("new two", "add"),
+    )!;
+    expect(newRange.map((line) => [line.kind, line.lineNumber, line.lineText])).toEqual([
+      ["add", 2, "new one"],
+      ["add", 3, "new two"],
+    ]);
+    const annotation = createReviewAnnotation({
+      id: "range-new",
+      context: context(),
+      line: newRange[newRange.length - 1]!,
+      selection: newRange,
+      comment: "  Check both lines.  ",
+    })!;
+    expect(annotation).toMatchObject({
+      filePath: "src/a.ts",
+      side: "new",
+      startLineNumber: 2,
+      lineNumber: 3,
+      lineKind: "add",
+      lineText: "new two",
+      rangeLabel: "+2 to +3",
+      comment: "Check both lines.",
+    });
+    expect(annotation.lines.map((line) => [line.kind, line.lineNumber, line.lineText])).toEqual([
+      ["add", 2, "new one"],
+      ["add", 3, "new two"],
+    ]);
+
+    const oldRange = selectReviewLineRange(
+      lines,
+      find("old one", "del"),
+      find("old four", "del"),
+    )!;
+    expect(oldRange.map((line) => [line.kind, line.lineNumber, line.lineText])).toEqual([
+      ["del", 2, "old one"],
+      ["del", 3, "old two"],
+      ["context", 4, "keep two"],
+      ["del", 5, "old three"],
+      ["del", 6, "old four"],
+    ]);
+    const oldAnnotation = createReviewAnnotation({
+      id: "range-old",
+      context: context(),
+      line: oldRange[oldRange.length - 1]!,
+      selection: oldRange,
+      comment: "Old side block",
+    })!;
+    expect(oldAnnotation).toMatchObject({
+      side: "old",
+      startLineNumber: 2,
+      lineNumber: 6,
+      rangeLabel: "2 to 6",
+    });
+    expect(oldAnnotation.lines[2]).toMatchObject({
+      kind: "context",
+      lineNumber: 4,
+      oldLineNumber: 4,
+      newLineNumber: 4,
+    });
+    const oldResolved = resolveReviewAnnotations([oldAnnotation], lines)[0]!;
+    expect(oldResolved).toMatchObject({
+      status: "exact",
+      startLineNumber: 2,
+      lineNumber: 6,
+      rangeLabel: "2 to 6",
+      statusLabel: null,
+    });
+    expect(oldResolved.anchorKeys).toHaveLength(5);
+
+    expect(
+      selectReviewLineRange(lines, find("new one", "add"), find("old one", "del")),
+    ).toBeNull();
+
+    const secondFile = parseReviewPatchSections([
+      {
+        patch: `${rangePatch}diff --git a/src/b.ts b/src/b.ts
+--- a/src/b.ts
++++ b/src/b.ts
+@@ -0,0 +1,2 @@
++b one
++b two
+`,
+      },
+    ]);
+    const bOne = secondFile.find((line) => line.lineText === "b one")!;
+    expect(
+      selectReviewLineRange(
+        secondFile,
+        secondFile.find((line) => line.lineText === "new one")!,
+        bOne,
+      ),
+    ).toBeNull();
+  });
+
+  test("creates quote annotations only when explicitly allowed and keeps line ranges attached to their comments", () => {
+    const lines = parseReviewPatchSections([{ patch: rangePatch }]);
+    const newOne = lines.find((line) => line.kind === "add" && line.lineText === "new one")!;
+    const newTwo = lines.find((line) => line.kind === "add" && line.lineText === "new two")!;
+    const selection = selectReviewLineRange(lines, newOne, newTwo)!;
+    expect(
+      createReviewAnnotation({
+        id: "blank",
+        context: context(),
+        line: newTwo,
+        selection,
+        comment: "   ",
+      }),
+    ).toBeNull();
+    const quote = createReviewAnnotation({
+      id: "quote",
+      context: context(),
+      line: newTwo,
+      selection,
+      comment: "   ",
+      allowEmptyComment: true,
+    })!;
+    expect(quote.comment).toBe("");
+    expect(quote.rangeLabel).toBe("+2 to +3");
+    expect(formatReviewMessage(resolveReviewAnnotations([quote], lines))).toContain(
+      "### `src/a.ts:2-3` · +2 to +3 · new side",
+    );
+  });
+
+  test("relocates a same-side range on refresh, updating labels and highlighting all resolved lines", () => {
+    const before = `diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,3 +1,4 @@
+ const a = 1;
+-old value
++first added
++second added
+ const tail = 3;
+`;
+    const originalLines = parseReviewPatchSections([{ patch: before }]);
+    const first = originalLines.find((line) => line.lineText === "first added")!;
+    const second = originalLines.find((line) => line.lineText === "second added")!;
+    const annotation = createReviewAnnotation({
+      id: "range-move",
+      context: context(),
+      line: second,
+      selection: selectReviewLineRange(originalLines, first, second)!,
+      comment: "Keep these together.",
+    })!;
+    expect(resolveReviewAnnotations([annotation], originalLines)[0]).toMatchObject({
+      status: "exact",
+      startLineNumber: 2,
+      lineNumber: 3,
+      rangeLabel: "+2 to +3",
+      statusLabel: null,
+    });
+
+    const moved = `diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,3 +1,5 @@
+ const a = 1;
++inserted above
++first added
++second added
+ const tail = 3;
+`;
+    const movedLines = parseReviewPatchSections([{ patch: moved }]);
+    const resolved = resolveReviewAnnotations([annotation], movedLines)[0]!;
+    expect(resolved).toMatchObject({
+      status: "moved",
+      startLineNumber: 3,
+      lineNumber: 4,
+      rangeLabel: "+3 to +4",
+      statusLabel: "Moved to L3-L4",
+    });
+    expect(resolved.anchorKeys).toHaveLength(2);
+    expect(resolved.lines.map((line) => line.lineNumber)).toEqual([3, 4]);
+    expect(reviewLocationLabel({
+      filePath: "src/a.ts",
+      lineNumber: resolved.startLineNumber,
+      endLineNumber: resolved.lineNumber,
+    })).toBe("src/a.ts:3-4");
+    const message = formatReviewMessage([resolved]);
+    expect(message).toContain("### `src/a.ts:3-4` · +3 to +4 · new side");
+    expect(message).toContain("```diff\n+first added\n+second added\n```");
+    expect(message).toContain("Keep these together.");
+    expect(message).not.toContain("Lines not found");
+
+    const duplicate = `diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,3 +1,8 @@
+ const a = 1;
++inserted top
++first added
++second added
+ sep
++first added
++second added
+ const tail = 3;
+`;
+    const ambiguous = resolveReviewAnnotations(
+      [annotation],
+      parseReviewPatchSections([{ patch: duplicate }]),
+    )[0]!;
+    expect(ambiguous).toMatchObject({
+      status: "unresolved",
+      startLineNumber: 2,
+      lineNumber: 3,
+      statusLabel: "Lines not found in current diff",
+    });
+    expect(ambiguous.anchorKeys).toEqual([]);
+    expect(ambiguous.line).toBeNull();
+
+    const missing = resolveReviewAnnotations(
+      [annotation],
+      parseReviewPatchSections([{ patch: rangePatch }]),
+    )[0]!;
+    expect(missing.status).toBe("unresolved");
+    expect(missing.statusLabel).toBe("Lines not found in current diff");
+    expect(formatReviewMessage([missing])).toContain("Lines not found in current diff");
+  });
+
+  test("keeps same-path range relocation isolated by repository", () => {
+    const patch = (label: string) => `diff --git a/src/shared.ts b/src/shared.ts
+--- a/src/shared.ts
++++ b/src/shared.ts
+@@ -0,0 +1,2 @@
++${label} one
++${label} two
+`;
+    const lines = parseReviewPatchSections([
+      {
+        patch: patch("root"),
+        repositoryKey: "/work/root",
+        repositoryName: "root",
+      },
+      {
+        patch: patch("web"),
+        repositoryKey: "/work/web",
+        repositoryName: "web",
+        repositoryRelativePath: "packages/web",
+      },
+    ]);
+    const rootLines = lines.filter((line) => line.repositoryKey === "/work/root");
+    const anchor = rootLines[rootLines.length - 1]!;
+    const annotation = createReviewAnnotation({
+      id: "root-range",
+      context: context({
+        scope: "checkpoint",
+        repositoryKey: "/work/root",
+        repositoryName: "root",
+      }),
+      line: anchor,
+      selection: selectReviewLineRange(rootLines, rootLines[0]!, anchor)!,
+      comment: "Root range",
+    })!;
+    expect(resolveReviewAnnotations([annotation], lines)[0]!.status).toBe("exact");
+    const webOnly = resolveReviewAnnotations(
+      [annotation],
+      lines.filter((line) => line.repositoryKey === "/work/web"),
+    )[0]!;
+    expect(webOnly.status).toBe("unresolved");
   });
 });
