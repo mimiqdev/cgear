@@ -130,3 +130,9 @@ fixture 使用真实 `ClientRegistry`、内存存储与假网络/空文件终端
 ## 2026-12-24 主线集成
 
 合入独立提交 `2658af6` 后保留 A40 的文件行号参数。主线 `nsh check && nsh test` 462 项通过。隔离 Chromium 驱动 `drive.mjs --approval` 的 `panel-tab-range` 用 Shift 点击选中 Files 和 Peers，右键关闭选中标签，再经加号菜单全部重开，验证 Changes 保留。文件草稿与选区恢复、冲突确认同场通过。拖动与溢出仍需真实指针单独复核。
+
+## 2026-12-24 全局重开
+
+核对 T3 Code `739704f1` 的 packages/shared/src/keybindings.ts、apps/web/src/closedViewStore.ts、reopenClosedView.ts 和 components/ReopenClosedViewShortcut.tsx。新增可配置的 view.reopenClosed。Mod+Shift+T 按最近关闭顺序回到原环境与原线程，展开收起的检查器并聚焦对应标签。批量关闭优先恢复活动项。上限 20，终端不进入全局历史。子线程与预览仅在内存记录，重开预览不恢复地址。原加号菜单仍按线程工作。
+
+无头验证跨线程恢复、空历史、加载等待、已删除目标跳过、遗忘环境、20 项上限和持久化边界。浏览器或系统可能保留默认组合，可在设置中改键。独立文件或 PR 资源恢复仍依赖对应标签模型。

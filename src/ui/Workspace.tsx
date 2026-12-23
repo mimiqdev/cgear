@@ -1,3 +1,5 @@
+import { createClosedPanelViews, type ClosedPanelView } from "./closedPanelViews";
+import { onEnvironmentForgotten } from "../runtime/storage";
 import { createNotificationSettings } from "./threadNotifications";
 import type { SettingsTargetId } from "./settingsSearch";
 import { type Accessor, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
@@ -59,6 +61,7 @@ import {
   clearSidebarWidth,
   computeWorkspaceLayout,
   createRightPanelSessionCache,
+  rightPanelContextKey,
   isElementFocusableOutside,
   observePrefersReducedMotion,
   queryDomTestIdElement,
@@ -102,6 +105,9 @@ export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
   const storage = props.storage;
   const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
+  const closedViews = createClosedPanelViews(storage);
+  const requestedView = signal<ClosedPanelView | null>(null);
+  effect(() => onEnvironmentForgotten(id => closedViews.forgetEnvironment(id)));
   const panelSessionCache = createRightPanelSessionCache(storage);
 
   const sidebarWidth = signal(readInitialSidebarWidth(storage));
@@ -775,6 +781,31 @@ export function Workspace(props: WorkspaceProps) {
         setSidebarOpen(!sidebarOpen());
         handled = true;
         break;
+      case "view.reopenClosed": {
+        if (isAnyDialogOpen() || citationEditorOpen() || requestedView()) return false;
+        const view = closedViews.take(({ environmentId, threadId, surface }) => {
+          const store = registry.getStore(environmentId);
+          if (!store) return registry.initialized() ? "skip" : "pending";
+          const threads = store.threads();
+          if (!threads.some(thread => thread.id === threadId) ||
+            (surface.kind === "thread" && !threads.some(thread =>
+              thread.id === surface.threadId && thread.lineage.parentThreadId === threadId))) {
+            return store.connectionState() === "connected" && store.shellSeq() > 0 ? "skip" : "pending";
+          }
+          const panel = panelSessionCache.load(rightPanelContextKey(environmentId, threadId));
+          if (inspectorOpen() && registry.activeEnvironmentId() === environmentId &&
+            registry.activeThreadId() === threadId && panel.surfaces.some(tab => tab.id === surface.id)) return "skip";
+          return "restore";
+        });
+        if (!view) return false;
+        const owner = registry.getStore(view.environmentId)?.threads().find(thread => thread.id === view.threadId);
+        if (!owner) return false;
+        registry.selectEnvironmentProjectThread(view.environmentId, owner.projectId, owner.id);
+        requestedView.set(view);
+        openInspector();
+        handled = true;
+        break;
+      }
       case "navigation.back":
       case "navigation.forward":
         if (
@@ -806,6 +837,7 @@ export function Workspace(props: WorkspaceProps) {
     const ordered = orderedRulesForKeymap(activeKeybindings.rules());
     const unbinders: Array<() => void> = [];
     for (const rule of ordered) {
+      if (rule.command === "view.reopenClosed" && !closedViews.available()) continue;
       const conflictKey = shortcutConflictKey(rule.key);
       if (conflictKey === null) continue;
       try {
@@ -1221,6 +1253,9 @@ export function Workspace(props: WorkspaceProps) {
                 onClearRequestedSubagent={() => requestedSubagent.set(null)}
                 onOpenFile={openFileInInspector}
                 storage={storage}
+                closedViews={closedViews}
+                requestedView={requestedView()}
+                onViewRestored={() => requestedView.set(null)}
                 sessionCache={panelSessionCache}
               />
             </If>
@@ -1326,6 +1361,9 @@ export function Workspace(props: WorkspaceProps) {
               onClearRequestedSubagent={() => requestedSubagent.set(null)}
               onOpenFile={openFileInInspector}
               storage={storage}
+              closedViews={closedViews}
+              requestedView={requestedView()}
+              onViewRestored={() => requestedView.set(null)}
               sessionCache={panelSessionCache}
             />
           </View>

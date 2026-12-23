@@ -39,6 +39,8 @@ In Changes, use **Retry push** or **Retry PR** after a partial commit succeeds. 
 
 Terminal reconnects resume from the last received UTF-8 byte while the session is retained. If the cursor expires, a snapshot replaces prior output with up to 256 KiB of history.
 
+Use **Ctrl+Shift+T** (Mac **Cmd+Shift+T**) to reopen a closed inspector tab in its original thread. Terminal tabs stay out of this shortcut. If your browser reserves it, change “Reopen closed tab” in Settings.
+
 Open **Files** from the inspector’s **+** menu to search file names, contents or ignored paths. Files larger than 1 MiB open as read-only previews. If a file changes again before you confirm an overwrite, review the new disk version before saving.
 
 Expand a command in the work log to follow its output. The panel retains up to 64 KiB. In Plan mode, an assistant response with a proposed plan block offers Save. Existing files require confirmation. First-time saves require a filesystem that supports hard links.

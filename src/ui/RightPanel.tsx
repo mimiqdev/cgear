@@ -1,3 +1,4 @@
+import type { ClosedPanelView, createClosedPanelViews } from "./closedPanelViews";
 import {
   cleanup,
   computed,
@@ -63,6 +64,9 @@ export interface RightPanelProps {
   onToggleMaximize?: () => void;
   panelMode?: "inline" | "overlay";
   onResetWidth?: () => void;
+  closedViews?: ReturnType<typeof createClosedPanelViews>;
+  requestedView?: ClosedPanelView | null;
+  onViewRestored?: () => void;
   requestedTerminalId?: string | null;
   onTerminalOpened?: () => void;
   requestedFilePath?: string | null;
@@ -325,6 +329,9 @@ export function RightPanel(props: RightPanelProps) {
     if (!current.some((entry) => entry.id === surface.id)) {
       surfaces.set([...current, surface]);
     }
+    const env = environmentId();
+    const owner = threadId();
+    if (env && owner) props.closedViews?.forget({ environmentId: env, threadId: owner, surface });
     closedSurfaces.update((stack) => stack.filter((entry) => entry.id !== surface.id));
     activeSurfaceId.set(surface.id);
     if (options?.focus) focusTab(surface.id);
@@ -351,6 +358,14 @@ export function RightPanel(props: RightPanelProps) {
       forcedActiveId: options?.forcedActiveId ?? null,
       fallbackActiveId: options?.fallbackActiveId ?? null,
     });
+    const env = environmentId();
+    const owner = threadId();
+    if (env && owner) {
+      const removed = current.filter(surface => existing.includes(surface.id)).reverse();
+      const active = activeSurfaceId();
+      removed.sort((a, b) => Number(b.id === active) - Number(a.id === active));
+      props.closedViews?.remember(removed.map(surface => ({ environmentId: env, threadId: owner, surface })));
+    }
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
     closedSurfaces.set(result.closedSurfaces);
@@ -484,6 +499,11 @@ export function RightPanel(props: RightPanelProps) {
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
     closedSurfaces.set(result.closedSurfaces);
+    const env = environmentId();
+    const owner = threadId();
+    if (env && owner) {
+      for (const surface of result.surfaces) props.closedViews?.forget({ environmentId: env, threadId: owner, surface });
+    }
     focusTab(result.activeSurfaceId);
   };
 
@@ -646,6 +666,15 @@ export function RightPanel(props: RightPanelProps) {
       }
     });
   }
+
+  effect(() => {
+    const view = props.requestedView;
+    if (!view || view.environmentId !== environmentId() || view.threadId !== threadId()) return;
+    untracked(() => {
+      if (canReopenSurface(view.surface)) openOrActivateSurface(view.surface, { focus: true });
+      props.onViewRestored?.();
+    });
+  });
 
   effect(() => {
     if (props.requestedTerminalId) openOrActivateSurface({ id: "terminal", kind: "terminal" });

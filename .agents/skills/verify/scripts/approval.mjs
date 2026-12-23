@@ -270,6 +270,11 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         await filesTab.waitFor();
         await peersTab.waitFor();
         record("panel-tab-range", await changes.isVisible(), "Shift selection, context close and reopen all preserve Changes");
+        await peersTab.click({ button: "middle" });
+        await peersTab.waitFor({ state: "detached" });
+        await client.keyboard.press("ControlOrMeta+Shift+t");
+        await peersTab.waitFor();
+        record("panel-reopen", await filesTab.isVisible(), "reopen the last closed inspector tab via the workspace shortcut");
         const previewOrigin = new URL(baseUrl).port === "43111" ? "http://127.0.0.1:43112" : "http://127.0.0.1:43111";
         const previewRequests = [];
         await client.route(previewOrigin + "/**", route => {

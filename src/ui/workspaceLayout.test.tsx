@@ -234,3 +234,27 @@ test("overlay inspector promotes cleanly when widening and mobile sidebar closes
     app.dispose();
   }
 });
+
+test("reopen closed tab returns to its owner thread and opens a collapsed inspector", async () => {
+  const app = await open("./workspaceLayout.fixture.tsx", {
+    platform: "linux", width: 1440, height: 900, network: makeNetwork(),
+  });
+  try {
+    await app.press("id:a09-init-1440");
+    await app.waitFor("id:inspector-tab-changes");
+    await app.press("id:right-panel-add-surface");
+    await app.press("id:right-panel-add-peers");
+    await app.press("id:inspector-tab-close-peers");
+    await app.waitFor("id:inspector-tab-peers", { state: "gone" });
+    await app.press("id:a09-switch-b");
+    await app.press("id:inspector-close");
+    await app.waitFor("id:inspector-tab-changes", { state: "gone" });
+    await app.keyboard.press("mod+shift+t");
+    await app.waitFor("id:inspector-tab-peers");
+    await app.waitFor("id:approval-card-req-a09-1");
+    await app.press("id:a09-switch-b");
+    await app.waitFor("id:inspector-tab-peers", { state: "gone" });
+    await app.keyboard.press("mod+shift+t");
+    expect(app.shows("id:inspector-tab-peers")).toBe(false);
+  } finally { app.dispose(); }
+});

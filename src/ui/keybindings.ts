@@ -13,6 +13,7 @@ export type KeybindingCommandId =
   | "settings.toggle"
   | "sidebar.toggle"
   | "navigation.back"
+  | "view.reopenClosed"
   | "navigation.forward";
 
 export type KeybindingWhen = "always" | "notEditing";
@@ -84,6 +85,15 @@ export const KEYBINDING_DEFINITIONS: readonly KeybindingDefinition[] = [
     detail: "Show or collapse the workspace navigation sidebar",
     group: "Navigation",
     defaultKey: "mod+b",
+    defaultWhen: "always",
+  },
+  {
+    id: "view.reopenClosed",
+    command: "view.reopenClosed",
+    label: "Reopen closed tab",
+    detail: "Return to the original thread and reopen its last closed inspector tab",
+    group: "History",
+    defaultKey: "mod+shift+t",
     defaultWhen: "always",
   },
   {

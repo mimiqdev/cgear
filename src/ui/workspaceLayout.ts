@@ -35,7 +35,7 @@ export const MIN_PANEL_ANIMATION_DURATION_MS = 0;
 export const MAX_PANEL_ANIMATION_DURATION_MS = 400;
 export const DEFAULT_PANEL_ANIMATION_DURATION_MS = 0;
 
-export const MAX_CLOSED_SURFACES = 10;
+export const MAX_CLOSED_SURFACES = 20;
 export const MAX_PERSISTED_RIGHT_PANEL_CONTEXTS = 64;
 
 export interface WebStorageLike {
