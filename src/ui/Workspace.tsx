@@ -1,3 +1,5 @@
+import { createNotificationSettings } from "./threadNotifications";
+import type { SettingsTargetId } from "./settingsSearch";
 import { type Accessor, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
@@ -356,6 +358,8 @@ export function Workspace(props: WorkspaceProps) {
   const pairingOpen = signal(false);
   const handoffOpen = signal(false);
   const commandPaletteOpen = signal(false);
+  const notifications = createNotificationSettings();
+  const settingsInitialTarget = signal<SettingsTargetId | undefined>(undefined);
   const settingsOpen = signal(false);
   const settingsInitialSection = signal<string | undefined>(undefined);
   const settingsInitialProjectId = signal<ProjectId | null>(null);
@@ -620,6 +624,7 @@ export function Workspace(props: WorkspaceProps) {
 
   const openProjectSettings = (projectId: ProjectId) => {
     closeOverlaysForDialog();
+    settingsInitialTarget.set(undefined);
     settingsInitialSection.set("projects");
     settingsInitialProjectId.set(projectId);
     settingsOpen.set(true);
@@ -627,6 +632,7 @@ export function Workspace(props: WorkspaceProps) {
 
   const openGeneralSettings = () => {
     closeOverlaysForDialog();
+    settingsInitialTarget.set(undefined);
     settingsInitialSection.set(undefined);
     settingsInitialProjectId.set(null);
     settingsOpen.set(true);
@@ -758,8 +764,8 @@ export function Workspace(props: WorkspaceProps) {
         handled = true;
         break;
       case "settings.toggle":
-        if (!settingsOpen()) closeOverlaysForDialog();
-        settingsOpen.update((open) => !open);
+        if (settingsOpen()) settingsOpen.set(false);
+        else openGeneralSettings();
         handled = true;
         break;
       case "sidebar.toggle":
@@ -1023,6 +1029,7 @@ export function Workspace(props: WorkspaceProps) {
           >
             <If when={!compact()}>
               <Sidebar
+                notifications={notifications}
                 registry={registry}
                 onOpenPairing={openPairingDialog}
                 onOpenCommandPalette={openCommandPaletteDialog}
@@ -1242,6 +1249,7 @@ export function Workspace(props: WorkspaceProps) {
             testID="mobile-sidebar-drawer"
           >
             <Sidebar
+              notifications={notifications}
               registry={registry}
               onOpenPairing={openPairingDialog}
               onOpenCommandPalette={openCommandPaletteDialog}
@@ -1326,6 +1334,15 @@ export function Workspace(props: WorkspaceProps) {
         onOpenChange={(open) => handoffOpen.set(open)}
       />
       <CommandPalette
+        keybindings={activeKeybindings}
+        onOpenSettingsTarget={(target) => {
+          if (target.environmentId !== registry.activeEnvironmentId()) return;
+          closeOverlaysForDialog();
+          settingsInitialSection.set(target.section);
+          settingsInitialProjectId.set(target.projectId ?? null);
+          settingsInitialTarget.set(target.targetId);
+          settingsOpen.set(true);
+        }}
         registry={registry}
         open={commandPaletteOpen()}
         onOpenChange={(open) => commandPaletteOpen.set(open)}
@@ -1340,6 +1357,8 @@ export function Workspace(props: WorkspaceProps) {
         }}
       />
       <SettingsDialog
+        notifications={notifications}
+        initialTarget={settingsInitialTarget()}
         keybindings={activeKeybindings}
         registry={registry}
         open={settingsOpen()}
@@ -1349,6 +1368,7 @@ export function Workspace(props: WorkspaceProps) {
         onOpenChange={(open) => {
           settingsOpen.set(open);
           if (!open) {
+            settingsInitialTarget.set(undefined);
             settingsInitialSection.set(undefined);
             settingsInitialProjectId.set(null);
           }

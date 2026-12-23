@@ -12,6 +12,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     let attempts = 0;
     let cancellations = 0;
     let threadDeletes = 0;
+    let interrupts = 0;
     const outputSubscriptions = [];
     const creations = [];
     for (const code of codes) {
@@ -29,6 +30,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
           if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
             outputSubscriptions.push(frame);
           }
+          if (frame.command?.type === "runInterrupt") interrupts++;
           if (frame.command?.type === "threadDelete") threadDeletes++;
           if (frame.command?.type === "threadCreate") creations.push(frame.command);
           if (frame.command?.type === "delegatedTaskCancel") cancellations++;
@@ -581,6 +583,85 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     await page.getByTestId("command-palette").waitFor();
     record("shortcut-reload", await page.getByTestId("command-palette-input").isVisible(),
       "custom shortcut opens the palette after reload");
+
+    const paletteInput = page.getByTestId("command-palette-input").locator("input, textarea");
+    await page.getByTestId("command-palette-action-change-theme").click();
+    await page.getByTestId("command-palette-back").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("command-palette-back").waitFor({ state: "detached" });
+    record("palette-back", await paletteInput.isVisible(), "Escape returns from theme choices to the palette");
+    await paletteInput.fill("custom instructions");
+    await page.getByTestId("command-palette-setting-custom-instructions").click();
+    await page.waitForFunction(() => document.activeElement?.closest('[data-testid="settings-custom-instructions"]'));
+    record("palette-settings-focus", await page.getByTestId("settings-custom-instructions").isVisible(),
+      "palette focuses the requested settings editor");
+    await settingsSearch.fill("notifications");
+    await page.getByTestId("settings-search-result-notifications").click();
+    const alerts = page.getByTestId("notification-in-app-toggle");
+    const waitForAlerts = enabled => page.waitForFunction(expected => {
+      const key = Object.keys(localStorage).find(k => k.endsWith("cgear.ui.threadNotifications"));
+      if (!key) return false;
+      const prefs = JSON.parse(localStorage.getItem(key));
+      return prefs.inAppEnabled === expected && prefs.mode === "off";
+    }, enabled);
+    await alerts.click();
+    await waitForAlerts(true);
+    await page.getByTestId("settings-close").click();
+    await page.getByTestId("settings-dialog").waitFor({ state: "detached" });
+    await page.bringToFront();
+    const alertThreadId = "thr_" + crypto.randomUUID();
+    await request("rpc/dispatch", {
+      ...command, type: "threadCreate", commandId: crypto.randomUUID(), projectId, threadId: alertThreadId,
+      title: "Background approval", modelSelection: { instanceId: "pi", model: "default", options: [] },
+      runtimeMode: "approval-required", interactionMode: "default",
+    });
+    await page.getByTestId("thread-" + alertThreadId).waitFor();
+    await request("rpc/dispatch", {
+      ...command, type: "runSendMessage", commandId: crypto.randomUUID(), runId: crypto.randomUUID(),
+      threadId: alertThreadId, text: "verify shared approval", queueIfRunning: false,
+    });
+    const toast = page.getByTestId("notification-toast-" + alertThreadId);
+    await page.getByTestId("notification-toast-open-" + alertThreadId).click();
+    await toast.waitFor({ state: "detached" });
+    await page.getByTestId(/^approve-/).waitFor();
+    record("notification-open", (await request("threads/" + alertThreadId)).thread.status === "waiting_approval",
+      "opening a background banner reveals the request without approving it");
+    await page.getByTestId("sidebar-toggle-notifications").click();
+    await alerts.click();
+    await waitForAlerts(false);
+    record("notification-preferences", await alerts.isVisible(),
+      "settings and sidebar share in-app alerts with desktop notifications and sound off");
+
+    const priorInterrupts = interrupts;
+    await page.keyboard.press("Escape");
+    await page.getByTestId("notification-settings-popover").waitFor({state: "detached"});
+    record("notification-escape", interrupts === priorInterrupts &&
+      (await request("threads/" + alertThreadId)).thread.status === "waiting_approval",
+      "Escape dismisses the bell menu without interrupting the active run");
+    await page.getByTestId("open-settings").click();
+    await settingsSearch.fill("add mcp server");
+    await page.getByTestId("settings-search-result-mcp-add").click();
+    const addMcp = page.getByTestId("settings-mcp-add");
+    await addMcp.click();
+    await page.getByTestId("settings-mcp-new-name-error").waitFor();
+    await page.waitForFunction(() => document.activeElement?.closest('[data-testid="settings-mcp-new-name"]'));
+    const nameField = page.getByTestId("settings-mcp-new-name").locator("input, textarea");
+    await nameField.fill("Isolated form check");
+    await page.getByTestId("settings-mcp-new-command").locator("input, textarea").fill("synthetic-mcp-no-executable");
+    const saved = page.waitForResponse(r => r.url().endsWith("/api/mcp-servers") && r.request().method() === "POST");
+    await addMcp.click();
+    const config = await (await saved).json();
+    const removeConfig = page.getByTestId("settings-mcp-delete-" + config.id);
+    await removeConfig.waitFor();
+    record("mcp-add", (await request("mcp-servers")).some(row => row.id === config.id && row.name === "Isolated form check"),
+      "validation focuses the empty name and the isolated server retains the synthetic configuration");
+    await removeConfig.click();
+    await page.getByTestId("mcp-delete-cancel-" + config.id).click();
+    await removeConfig.click();
+    await page.getByTestId("mcp-delete-confirm-" + config.id).click();
+    await removeConfig.waitFor({state: "detached"});
+    record("mcp-confirm", !(await request("mcp-servers")).some(row => row.id === config.id),
+      "cancel keeps the entry until explicit deletion");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

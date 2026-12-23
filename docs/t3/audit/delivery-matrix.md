@@ -75,9 +75,9 @@
 | [A10 分层设置](review-ui.md#L29) | 工作台 | [Web 部分已测](a10-batch1.md) | A04 | 环境与项目设置继承 |
 | [A11 外观](review-ui.md#L30) | 工作台 | [Web 部分已测](a11-batch1.md) | A10 | 主题预览与撤销 |
 | [A12 快捷键](review-ui.md#L31) | 工作台 | [Web 部分已测](a12-batch1.md) | A10 | 快捷键冲突和输入区优先级 |
-| [A07 命令面板](review-ui.md#L26) | 工作台 | 有基础 | B01、A06、A12 | 分层命令、设置直达、焦点恢复 |
-| [A08 通知](review-ui.md#L27) | 工作台 | 有基础 | A17、A35、A36 | 多端通知去重和跳转 |
-| [A13 MCP 配置](review-ui.md#L32) | 工作台 | 有基础 | A25、A10 | MCP 配置、状态与作用域 |
+| [A07 命令面板](review-ui.md#L26) | 工作台 | [Web 部分已测](a07-batch1.md) | B01、A06、A12 | 分层命令、设置直达、焦点恢复 |
+| [A08 通知](review-ui.md#L27) | 工作台 | [Web 部分已测](a08-batch1.md) | A17、A35、A36 | 多端通知去重和跳转 |
+| [A13 MCP 配置](review-ui.md#L32) | 工作台 | [Web 部分已测](a13-batch1.md) | A25、A10 | MCP 配置、状态与作用域 |
 | [A14 诊断](review-ui.md#L33) | 工作台 | [Web 部分已测](a14-batch1.md) | A17、A52 | 诊断展示与故障恢复提示 |
 
 ## 4 · 21 项

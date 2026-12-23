@@ -1,3 +1,5 @@
+import { NotificationOptions } from "./ThreadNotificationsControl";
+import { createNotificationSettings, type NotificationSettings } from "./threadNotifications";
 import type { InputRef, JSX, ViewRef } from "nsh";
 import { cleanup, colorScheme, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
@@ -7,7 +9,6 @@ import type {
   CreateInviteResponse,
   EnvironmentId,
   McpServerConfig,
-  McpTransport,
   ProjectId,
   ProjectShell,
   ProviderInstanceDescriptor,
@@ -51,6 +52,7 @@ import {
 import { KeybindingsSettings } from "./KeybindingsSettings";
 import type { KeybindingsStore } from "./keybindings";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
+import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { UiIcon, UiIconButton } from "./icons";
 import type { IconName } from "./icons";
@@ -61,6 +63,7 @@ import {
   UiErrorBanner,
 } from "./primitives";
 import {
+  SETTINGS_SEARCH_ITEMS,
   SETTINGS_SECTION_LABELS,
   computeProjectModelInheritance,
   nextSearchResultIndex,
@@ -82,6 +85,8 @@ export interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenPairing?: () => void;
+  notifications?: NotificationSettings;
+  initialTarget?: SettingsTargetId;
   initialSection?: string;
   initialProjectId?: ProjectId | null;
   onOpenAddProject?: () => void;
@@ -104,7 +109,6 @@ function resolveInitialSection(value: string | undefined): SettingsSection | nul
     : null;
 }
 
-type McpTransportKind = "stdio" | "http";
 type ScheduleKind = "cron" | "one-shot";
 
 interface SectionNavItem {
@@ -222,11 +226,6 @@ const WORKSPACE_MODES: readonly WorkspaceMode[] = ["shared", "worktree"];
 const WORKSPACE_MODE_ITEMS = [
   { value: "shared", title: "Shared workspace" },
   { value: "worktree", title: "Isolated git worktree" },
-];
-
-const MCP_TRANSPORT_ITEMS = [
-  { value: "stdio", title: "stdio" },
-  { value: "http", title: "http" },
 ];
 
 const SCHEDULE_KIND_ITEMS = [
@@ -353,63 +352,6 @@ function formatTimestamp(iso: string | null | undefined): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   return date.toLocaleString();
-}
-
-function parseDelimitedLines(
-  raw: string,
-  separator: string,
-  label: string,
-  example: string,
-): { ok: true; value: Record<string, string> } | { ok: false; error: string } {
-  const result: Record<string, string> = {};
-  const lines = raw.split(/\r?\n/);
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = (lines[index] ?? "").trim();
-    if (line === "") continue;
-    const sepIndex = line.indexOf(separator);
-    if (sepIndex <= 0) {
-      return {
-        ok: false,
-        error: `Invalid ${label} on line ${index + 1}. Expected format: ${example}.`,
-      };
-    }
-    const key = line.slice(0, sepIndex).trim();
-    const val = line.slice(sepIndex + separator.length).trim();
-    if (key === "") {
-      return {
-        ok: false,
-        error: `Missing ${label} name on line ${index + 1}. Expected format: ${example}.`,
-      };
-    }
-    result[key] = val;
-  }
-  return { ok: true, value: result };
-}
-
-function formatKeyValueLines(
-  record: Record<string, string>,
-  separator: string,
-): string {
-  return Object.entries(record)
-    .map(([key, value]) => `${key}${separator}${value}`)
-    .join("\n");
-}
-
-function formatMcpTransportSummary(transport: McpTransport): string {
-  if (transport.type === "stdio") {
-    const args = transport.args.length > 0 ? ` ${transport.args.join(" ")}` : "";
-    return `${transport.command}${args}`;
-  }
-  return transport.url;
-}
-
-function formatMcpTransportMeta(transport: McpTransport): string | null {
-  if (transport.type === "stdio") {
-    const count = Object.keys(transport.env).length;
-    return count > 0 ? `${count} env ${count === 1 ? "var" : "vars"}` : null;
-  }
-  const count = Object.keys(transport.headers).length;
-  return count > 0 ? `${count} ${count === 1 ? "header" : "headers"}` : null;
 }
 
 interface SettingsFieldProps {
@@ -835,8 +777,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const scopedProjectId = signal<ProjectId | null>(null);
   const dialogOpenGeneration = signal(0);
   let cancelKeyRecording: (() => boolean) | null = null;
+  const notifications = props.notifications ?? createNotificationSettings();
   const projectEscapeGuard = signal(false);
   let projectEscapeRevert: (() => boolean) | null = null;
+  const mcpEscapeGuard = signal(false);
+  let mcpEscapeCancel: (() => boolean) | null = null;
 
   // Project default model inheritance & reset state (General section).
   const inheritanceExpanded = signal(false);
@@ -857,30 +802,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const providersError = signal<string | null>(null);
   const providersSuccess = signal<string | null>(null);
 
-  // MCP servers state.
+  // MCP servers state (list preloaded for nav count; editing/forms live in McpSettingsPanel).
   const mcpServers = signal<McpServerConfig[]>([]);
   const mcpLoading = signal(false);
   const mcpError = signal<string | null>(null);
-  const mcpSuccess = signal<string | null>(null);
-  const mcpBusyId = signal<string | null>(null);
-  const mcpCreating = signal(false);
-  const mcpNewKind = signal<McpTransportKind>("stdio");
-  const mcpNewName = signal("");
-  const mcpNewCommand = signal("");
-  const mcpNewArgs = signal("");
-  const mcpNewEnv = signal("");
-  const mcpNewUrl = signal("");
-  const mcpNewHeaders = signal("");
-
-  const editingMcpId = signal<string | null>(null);
-  const editMcpName = signal("");
-  const editMcpKind = signal<McpTransportKind>("stdio");
-  const editMcpCommand = signal("");
-  const editMcpArgs = signal("");
-  const editMcpEnv = signal("");
-  const editMcpUrl = signal("");
-  const editMcpHeaders = signal("");
-  const editMcpSaving = signal(false);
 
   // Environments & Sessions state.
   const sessions = signal<AuthorizedSessionInfo[]>([]);
@@ -953,7 +878,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
     providersError.set(null);
     providersSuccess.set(null);
     mcpError.set(null);
-    mcpSuccess.set(null);
     sessionsError.set(null);
     sessionsSuccess.set(null);
     inviteError.set(null);
@@ -1024,6 +948,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const loadAll = (envId: EnvironmentId) => {
     const gen = ++loadGeneration;
     resetFeedback();
+    mcpServers.set([]);
     void loadSettings(envId, gen);
     void loadMcpServers(envId, gen);
     void loadSessions(envId, gen);
@@ -1052,7 +977,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
       modelInheritanceError.set(null);
       modelInheritanceSuccess.set(null);
       pendingModelReset.set(null);
-      editingMcpId.set(null);
       editingTaskId.set(null);
       savedPill.set(false);
       if (savedPillTimer !== null) {
@@ -1075,7 +999,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
     const isInitialOpenLoad = lastLoadKey === "";
     lastLoadKey = key;
     generatedInvite.set(null);
-    editingMcpId.set(null);
     editingTaskId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
@@ -1526,187 +1449,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
     });
   };
 
-  // --- Handlers: MCP Servers -----------------------------------------------
-
-  const toggleMcpServer = async (server: McpServerConfig, enabled: boolean) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || mcpBusyId() !== null) return;
-    mcpBusyId.set(server.id);
-    mcpError.set(null);
-    mcpSuccess.set(null);
-    try {
-      const updated = await props.registry.updateMcpServer(envId, server.id, { enabled });
-      mcpServers.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
-      mcpSuccess.set(`${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`);
-    } catch (error) {
-      mcpError.set(describeError(error));
-    } finally {
-      mcpBusyId.set(null);
-    }
-  };
-
-  const toggleEditMcp = (server: McpServerConfig) => {
-    mcpError.set(null);
-    mcpSuccess.set(null);
-    if (editingMcpId() === server.id) {
-      editingMcpId.set(null);
-      return;
-    }
-    editMcpName.set(server.name);
-    if (server.transport.type === "stdio") {
-      editMcpKind.set("stdio");
-      editMcpCommand.set(server.transport.command);
-      editMcpArgs.set(server.transport.args.join(" "));
-      editMcpEnv.set(formatKeyValueLines(server.transport.env, "="));
-      editMcpUrl.set("");
-      editMcpHeaders.set("");
-    } else {
-      editMcpKind.set("http");
-      editMcpUrl.set(server.transport.url);
-      editMcpHeaders.set(formatKeyValueLines(server.transport.headers, ": "));
-      editMcpCommand.set("");
-      editMcpArgs.set("");
-      editMcpEnv.set("");
-    }
-    editingMcpId.set(server.id);
-  };
-
-  const saveEditMcp = async (server: McpServerConfig) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || editMcpSaving()) return;
-    const name = editMcpName().trim();
-    if (name === "") {
-      mcpError.set("Server name is required.");
-      return;
-    }
-
-    let transport: McpTransport;
-    if (editMcpKind() === "stdio") {
-      const command = editMcpCommand().trim();
-      if (command === "") {
-        mcpError.set("Command is required for stdio MCP servers.");
-        return;
-      }
-      const parsedEnv = parseDelimitedLines(editMcpEnv(), "=", "environment variable", "KEY=VAL");
-      if (!parsedEnv.ok) {
-        mcpError.set(parsedEnv.error);
-        return;
-      }
-      const argsRaw = editMcpArgs().trim();
-      const args = argsRaw === "" ? [] : argsRaw.split(/\s+/);
-      transport = { type: "stdio", command, args, env: parsedEnv.value };
-    } else {
-      const url = editMcpUrl().trim();
-      if (url === "") {
-        mcpError.set("URL is required for HTTP MCP servers.");
-        return;
-      }
-      const parsedHeaders = parseDelimitedLines(editMcpHeaders(), ":", "header", "Header: Value");
-      if (!parsedHeaders.ok) {
-        mcpError.set(parsedHeaders.error);
-        return;
-      }
-      transport = { type: "http", url, headers: parsedHeaders.value };
-    }
-
-    editMcpSaving.set(true);
-    mcpError.set(null);
-    mcpSuccess.set(null);
-    try {
-      const updated = await props.registry.updateMcpServer(envId, server.id, {
-        name,
-        transport,
-      });
-      mcpServers.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
-      editingMcpId.set(null);
-      mcpSuccess.set(`Updated ${updated.name}.`);
-    } catch (error) {
-      mcpError.set(describeError(error));
-    } finally {
-      editMcpSaving.set(false);
-    }
-  };
-
-  const removeMcpServer = async (server: McpServerConfig) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || mcpBusyId() !== null) return;
-    mcpBusyId.set(server.id);
-    mcpError.set(null);
-    mcpSuccess.set(null);
-    try {
-      await props.registry.deleteMcpServer(envId, server.id);
-      mcpServers.update((list) => list.filter((item) => item.id !== server.id));
-      if (editingMcpId() === server.id) editingMcpId.set(null);
-      mcpSuccess.set(`Deleted ${server.name}.`);
-    } catch (error) {
-      mcpError.set(describeError(error));
-    } finally {
-      mcpBusyId.set(null);
-    }
-  };
-
-  const addMcpServer = async () => {
-    const envId = activeEnvironmentId();
-    if (envId === null || mcpCreating()) return;
-    const name = mcpNewName().trim();
-    if (name === "") {
-      mcpError.set("Server name is required.");
-      return;
-    }
-
-    let transport: McpTransport;
-    if (mcpNewKind() === "stdio") {
-      const command = mcpNewCommand().trim();
-      if (command === "") {
-        mcpError.set("Command is required for stdio MCP servers.");
-        return;
-      }
-      const parsedEnv = parseDelimitedLines(mcpNewEnv(), "=", "environment variable", "KEY=VAL");
-      if (!parsedEnv.ok) {
-        mcpError.set(parsedEnv.error);
-        return;
-      }
-      const argsRaw = mcpNewArgs().trim();
-      const args = argsRaw === "" ? [] : argsRaw.split(/\s+/);
-      transport = { type: "stdio", command, args, env: parsedEnv.value };
-    } else {
-      const url = mcpNewUrl().trim();
-      if (url === "") {
-        mcpError.set("URL is required for HTTP MCP servers.");
-        return;
-      }
-      const parsedHeaders = parseDelimitedLines(mcpNewHeaders(), ":", "header", "Header: Value");
-      if (!parsedHeaders.ok) {
-        mcpError.set(parsedHeaders.error);
-        return;
-      }
-      transport = { type: "http", url, headers: parsedHeaders.value };
-    }
-
-    mcpCreating.set(true);
-    mcpError.set(null);
-    mcpSuccess.set(null);
-    try {
-      const created = await props.registry.createMcpServer(envId, {
-        name,
-        transport,
-        enabled: true,
-      });
-      mcpServers.update((list) => [...list, created]);
-      mcpNewName.set("");
-      mcpNewCommand.set("");
-      mcpNewArgs.set("");
-      mcpNewEnv.set("");
-      mcpNewUrl.set("");
-      mcpNewHeaders.set("");
-      mcpSuccess.set(`Added ${created.name}.`);
-    } catch (error) {
-      mcpError.set(describeError(error));
-    } finally {
-      mcpCreating.set(false);
-    }
-  };
-
   // --- Handlers: Environments & Sessions -----------------------------------
 
   const generateInvite = async () => {
@@ -1937,13 +1679,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
       role="dialog"
       accessibilityLabel="Settings"
       testID="settings-dialog"
+      onOpen={() => {
+        const item = SETTINGS_SEARCH_ITEMS.find(entry => entry.targetId === props.initialTarget);
+        if (item && section() === item.section) jumpToSearchResult(item);
+      }}
       closeOnEscape={false}
       onCancel={() => {
         if (cancelKeyRecording?.()) return;
         if (section() === "projects" && projectEscapeGuard() && projectEscapeRevert?.()) {
           return;
         }
-        if (shouldClearSearchOnEscape(searchQuery(), section(), projectEscapeGuard())) {
+        if (section() === "mcp" && mcpEscapeGuard() && mcpEscapeCancel?.()) {
+          return;
+        }
+        const activeSectionGuard =
+          projectEscapeGuard() || (section() === "mcp" && mcpEscapeGuard());
+        if (shouldClearSearchOnEscape(searchQuery(), section(), activeSectionGuard)) {
           clearSearch(true);
           return;
         }
@@ -1952,7 +1703,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
             appearanceState(),
             searchQuery(),
             section(),
-            projectEscapeGuard(),
+            activeSectionGuard,
           )
         ) {
           revertPreviewTheme();
@@ -2401,6 +2152,23 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     />
                   </SettingsRow>
                 </SettingsGroup>
+
+                <TargetAnchor
+                  id="notifications"
+                  highlighted={highlightedTargetId() === "notifications"}
+                  onTargetRef={registerTargetRef}
+                >
+                  <View class="rounded-xl border border-border p-3">
+                    <NotificationOptions
+                      preferences={notifications.preferences()}
+                      permissionState={notifications.permission()}
+                      permissionMessage={notifications.message()}
+                      onSelectMode={notifications.selectMode}
+                      onToggleInApp={(inAppEnabled) => void notifications.update({ inAppEnabled })}
+                      onToggleOnlyWhenNeeded={(onlyWhenNeeded) => void notifications.update({ onlyWhenNeeded })}
+                    />
+                  </View>
+                </TargetAnchor>
 
                 <If
                   when={activeEnvironmentId() !== null}
@@ -3105,332 +2873,35 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
             {/* 3. MCP Servers */}
             <If when={section() === "mcp"}>
-              <View class="gap-5">
-                <SettingsSectionHeading
-                  title="MCP Servers"
-                  description="Manage Model Context Protocol tool servers exposed to agent sessions."
-                  actionLabel={mcpLoading() ? "Loading…" : "Refresh"}
-                  actionBusy={mcpLoading()}
-                  actionDisabled={mcpLoading() || activeEnvironmentId() === null}
-                  onAction={() => {
-                    const envId = activeEnvironmentId();
-                    if (envId !== null) void loadMcpServers(envId, loadGeneration);
-                  }}
-                  actionTestID="settings-mcp-refresh"
-                />
-
-                <If
-                  when={activeEnvironmentId() !== null}
-                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
-                >
-                  <View class="gap-5">
-                    <UiErrorBanner message={mcpError()} />
-                    <UiErrorBanner message={mcpSuccess()} tone="success" />
-
-                    <TargetAnchor
-                      id="mcp-configured"
-                      highlighted={highlightedTargetId() === "mcp-configured"}
-                      onTargetRef={registerTargetRef}
-                    >
-                      <SettingsGroup
-                        label={`Configured Servers (${mcpServers().length})`}
-                        description="Toggle servers on or off without removing their configuration."
-                      >
-                      <If
-                        when={mcpServers().length > 0}
-                        else={
-                          <View class="px-3.5 py-3">
-                            <Text class="text-xs text-muted-foreground">
-                              {mcpLoading()
-                                ? "Loading MCP servers…"
-                                : "No MCP servers configured yet. Add a stdio or HTTP server below."}
-                            </Text>
-                          </View>
-                        }
-                      >
-                        <Each of={mcpServers()} key={(server) => server.id}>
-                          {(server) => (
-                            <View class="gap-2 border-b border-border/50 px-3.5 py-3 last:border-b-0">
-                              <View class="flex-row items-center justify-between gap-3">
-                                <View class="flex-1 min-w-0 gap-1">
-                                  <View class="flex-row flex-wrap items-center gap-1.5">
-                                    <Text class="text-sm font-medium text-foreground truncate">
-                                      {server().name}
-                                    </Text>
-                                    <UiBadge
-                                      label={server().transport.type}
-                                      tone={server().transport.type === "http" ? "info" : "neutral"}
-                                      mono
-                                    />
-                                    <If when={formatMcpTransportMeta(server().transport)}>
-                                      {(meta) => (
-                                        <Text class="text-xs text-muted-foreground">{meta()}</Text>
-                                      )}
-                                    </If>
-                                  </View>
-                                  <Text class="text-xs font-mono text-muted-foreground truncate select-text">
-                                    {formatMcpTransportSummary(server().transport)}
-                                  </Text>
-                                </View>
-                                <View class="flex-row items-center gap-2 shrink-0">
-                                  <UiIconButton
-                                    icon="pencil"
-                                    size="xs"
-                                    active={editingMcpId() === server().id}
-                                    accessibilityLabel={`Edit ${server().name}`}
-                                    disabled={mcpBusyId() !== null || editMcpSaving()}
-                                    onPress={() => toggleEditMcp(server())}
-                                    testID={`mcp-edit-${server().id}`}
-                                  />
-                                  <SettingsSwitch
-                                    checked={server().enabled}
-                                    onChange={(checked) => void toggleMcpServer(server(), checked)}
-                                    accessibilityLabel={`Toggle ${server().name}`}
-                                    testID={`settings-mcp-toggle-${server().id}`}
-                                  />
-                                  <UiButton
-                                    size="xs"
-                                    variant="danger"
-                                    label={mcpBusyId() === server().id ? "Deleting…" : "Delete"}
-                                    busy={mcpBusyId() === server().id}
-                                    disabled={mcpBusyId() !== null}
-                                    onPress={() => void removeMcpServer(server())}
-                                    testID={`settings-mcp-delete-${server().id}`}
-                                  />
-                                </View>
-                              </View>
-
-                              <If when={editingMcpId() === server().id}>
-                                <View class="mt-1 gap-2.5 rounded-lg border border-border/70 bg-muted/25 p-3">
-                                  <View class="flex-row items-end gap-2.5">
-                                    <View class="flex-1 min-w-0">
-                                      <SettingsField
-                                        label="Server name"
-                                        value={editMcpName()}
-                                        onChange={editMcpName.set}
-                                        placeholder="e.g. filesystem"
-                                        testID={`mcp-edit-name-${server().id}`}
-                                      />
-                                    </View>
-                                    <View class="pb-1.5">
-                                      <UiBadge
-                                        label={editMcpKind()}
-                                        tone={editMcpKind() === "http" ? "info" : "neutral"}
-                                        mono
-                                      />
-                                    </View>
-                                  </View>
-
-                                  <If when={editMcpKind() === "stdio"}>
-                                    <View class="gap-2.5">
-                                      <View class="flex-row flex-wrap items-start gap-2.5">
-                                        <View class="flex-1 min-w-0">
-                                          <SettingsField
-                                            label="Command"
-                                            value={editMcpCommand()}
-                                            onChange={editMcpCommand.set}
-                                            placeholder="npx"
-                                            mono
-                                            testID={`mcp-edit-command-${server().id}`}
-                                          />
-                                        </View>
-                                        <View class="flex-1 min-w-0">
-                                          <SettingsField
-                                            label="Arguments (space-separated)"
-                                            value={editMcpArgs()}
-                                            onChange={editMcpArgs.set}
-                                            placeholder="-y @modelcontextprotocol/server-filesystem ."
-                                            mono
-                                            testID={`mcp-edit-args-${server().id}`}
-                                          />
-                                        </View>
-                                      </View>
-                                      <SettingsField
-                                        label="Environment variables (optional, KEY=VAL per line)"
-                                        value={editMcpEnv()}
-                                        onChange={editMcpEnv.set}
-                                        placeholder={"API_KEY=...\nLOG_LEVEL=info"}
-                                        multiline
-                                        minHeight={64}
-                                        mono
-                                        testID={`mcp-edit-env-${server().id}`}
-                                      />
-                                    </View>
-                                  </If>
-
-                                  <If when={editMcpKind() === "http"}>
-                                    <View class="gap-2.5">
-                                      <SettingsField
-                                        label="Server URL"
-                                        value={editMcpUrl()}
-                                        onChange={editMcpUrl.set}
-                                        placeholder="http://127.0.0.1:8080/mcp"
-                                        mono
-                                        testID={`mcp-edit-url-${server().id}`}
-                                      />
-                                      <SettingsField
-                                        label="Headers (optional, Header: Value per line)"
-                                        value={editMcpHeaders()}
-                                        onChange={editMcpHeaders.set}
-                                        placeholder="Authorization: Bearer ..."
-                                        multiline
-                                        minHeight={64}
-                                        mono
-                                        testID={`mcp-edit-headers-${server().id}`}
-                                      />
-                                    </View>
-                                  </If>
-
-                                  <View class="flex-row items-center justify-end gap-2 pt-0.5">
-                                    <UiButton
-                                      size="xs"
-                                      variant="ghost"
-                                      label="Cancel"
-                                      disabled={editMcpSaving()}
-                                      onPress={() => editingMcpId.set(null)}
-                                    />
-                                    <UiButton
-                                      size="xs"
-                                      variant="primary"
-                                      label={editMcpSaving() ? "Saving…" : "Save changes"}
-                                      busy={editMcpSaving()}
-                                      disabled={editMcpSaving()}
-                                      onPress={() => void saveEditMcp(server())}
-                                      testID={`mcp-edit-save-${server().id}`}
-                                    />
-                                  </View>
-                                </View>
-                              </If>
-                            </View>
-                          )}
-                        </Each>
-                      </If>
-                    </SettingsGroup>
-                    </TargetAnchor>
-
-                    <TargetAnchor
-                      id="mcp-add"
-                      highlighted={highlightedTargetId() === "mcp-add"}
-                      onTargetRef={registerTargetRef}
-                    >
-                      <SettingsGroup
-                        label="Add MCP Server"
-                        description="Configure a local stdio process or a remote HTTP endpoint."
-                      >
-                      <View class="gap-3 p-3.5">
-                        <View class="flex-row flex-wrap items-end gap-3">
-                          <View class="flex-1 min-w-0">
-                            <SettingsField
-                              label="Server name"
-                              value={mcpNewName()}
-                              onChange={mcpNewName.set}
-                              placeholder="e.g. filesystem"
-                              testID="settings-mcp-new-name"
-                            />
-                          </View>
-                          <View class="gap-1">
-                            <Text class="text-xs font-medium text-muted-foreground">Transport</Text>
-                            <Select
-                              items={MCP_TRANSPORT_ITEMS}
-                              value={mcpNewKind()}
-                              onChange={({ value }) => {
-                                if (value === "stdio" || value === "http") {
-                                  mcpNewKind.set(value);
-                                }
-                              }}
-                              accessibilityLabel="MCP server transport"
-                              testID="settings-mcp-new-transport"
-                              trigger={
-                                <SelectTrigger
-                                  label={mcpNewKind()}
-                                  minWidth={104}
-                                  maxWidth={140}
-                                  mono
-                                />
-                              }
-                              popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                              itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                            />
-                          </View>
-                        </View>
-
-                        <If when={mcpNewKind() === "stdio"}>
-                          <View class="gap-2.5">
-                            <View class="flex-row flex-wrap items-start gap-3">
-                              <View class="flex-1 min-w-0">
-                                <SettingsField
-                                  label="Command"
-                                  value={mcpNewCommand()}
-                                  onChange={mcpNewCommand.set}
-                                  placeholder="npx"
-                                  mono
-                                  testID="settings-mcp-new-command"
-                                />
-                              </View>
-                              <View class="flex-1 min-w-0">
-                                <SettingsField
-                                  label="Arguments (space-separated)"
-                                  value={mcpNewArgs()}
-                                  onChange={mcpNewArgs.set}
-                                  placeholder="-y @modelcontextprotocol/server-filesystem ."
-                                  mono
-                                  testID="settings-mcp-new-args"
-                                />
-                              </View>
-                            </View>
-                            <SettingsField
-                              label="Environment variables (optional, KEY=VAL per line)"
-                              value={mcpNewEnv()}
-                              onChange={mcpNewEnv.set}
-                              placeholder={"API_KEY=...\nLOG_LEVEL=info"}
-                              multiline
-                              minHeight={64}
-                              mono
-                              testID="settings-mcp-new-env"
-                            />
-                          </View>
-                        </If>
-
-                        <If when={mcpNewKind() === "http"}>
-                          <View class="gap-2.5">
-                            <SettingsField
-                              label="Server URL"
-                              value={mcpNewUrl()}
-                              onChange={mcpNewUrl.set}
-                              placeholder="http://127.0.0.1:8080/mcp"
-                              mono
-                              testID="settings-mcp-new-url"
-                            />
-                            <SettingsField
-                              label="Headers (optional, Header: Value per line)"
-                              value={mcpNewHeaders()}
-                              onChange={mcpNewHeaders.set}
-                              placeholder="Authorization: Bearer ..."
-                              multiline
-                              minHeight={64}
-                              mono
-                              testID="settings-mcp-new-headers"
-                            />
-                          </View>
-                        </If>
-
-                        <View class="flex-row items-center justify-end gap-2 pt-1">
-                          <UiButton
-                            variant="primary"
-                            size="xs"
-                            label={mcpCreating() ? "Adding…" : "Add MCP server"}
-                            busy={mcpCreating()}
-                            disabled={mcpCreating()}
-                            onPress={() => void addMcpServer()}
-                            testID="settings-mcp-add"
-                          />
-                        </View>
-                      </View>
-                    </SettingsGroup>
-                    </TargetAnchor>
-                  </View>
-                </If>
-              </View>
+              <McpSettingsPanel
+                registry={props.registry}
+                environmentId={activeEnvironmentId()}
+                open={props.open}
+                servers={mcpServers()}
+                loading={mcpLoading()}
+                loadError={mcpError()}
+                onServersChange={(envId, items) => {
+                  if (activeEnvironmentId() === envId) mcpServers.set(items);
+                }}
+                onRefresh={() => {
+                  const envId = activeEnvironmentId();
+                  if (envId !== null) void loadMcpServers(envId, loadGeneration);
+                }}
+                onGuardChange={(active) => mcpEscapeGuard.set(active)}
+                registerEscapeCancel={(fn) => {
+                  mcpEscapeCancel = fn;
+                }}
+                onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+                wrapSection={(id, child) => (
+                  <TargetAnchor
+                    id={id}
+                    highlighted={highlightedTargetId() === id}
+                    onTargetRef={registerTargetRef}
+                  >
+                    {child}
+                  </TargetAnchor>
+                )}
+              />
             </If>
 
             {/* 4. Environments & Sessions */}

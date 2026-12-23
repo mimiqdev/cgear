@@ -132,7 +132,7 @@ function makeNetwork(
       status: 200,
       body: makeEnvironment("env-alpha", "Alpha", 7481),
     }),
-    "GET http://127.0.0.1:*/api/mcp/servers": () => ({ status: 200, body: [] }),
+    "GET http://127.0.0.1:*/api/mcp-servers": () => ({ status: 200, body: [] }),
     "GET http://127.0.0.1:*/api/sessions": () => ({ status: 200, body: [] }),
     "GET http://127.0.0.1:*/api/tasks": () => ({ status: 200, body: [] }),
     "POST http://127.0.0.1:7481/api/rpc/dispatch": (req: { body?: string }) =>

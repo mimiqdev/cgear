@@ -24,6 +24,7 @@ export type SettingsFieldScope =
   | "reference";
 
 export type SettingsTargetId =
+  | "notifications"
   | "theme"
   | "default-runtime-mode"
   | "default-workspace-mode"
@@ -78,6 +79,15 @@ export interface SettingsSearchItem {
 
 export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
   // General & Appearance
+  {
+    id: "notifications",
+    title: "Notifications",
+    description: "Desktop notifications, sound and in-app alerts on this device",
+    section: "general",
+    targetId: "notifications",
+    scope: "device",
+    terms: ["sound", "alerts", "notification mode", "only when needed"],
+  },
   {
     id: "theme",
     title: "Theme",

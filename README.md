@@ -32,9 +32,15 @@ Ctrl-click a thread (Cmd-click on macOS) to select it together with the open thr
 
 Use the clock on a thread row or Snooze in the selection toolbar to hide threads until a preset or custom time. Open Snoozed to restore them early. These reminders stay on this device. A pending approval or new failure brings a thread back when the sidebar observes it. Forgetting a server clears its reminders.
 
+Open the command palette with Ctrl+K (Cmd+K on macOS by default). Type `>` to filter actions or search for a setting to jump to its editor. Escape returns to the parent menu. Message results retain the identity of the connected server that returned them.
+
+Notifications start off. Use Settings → General → Notifications or the sidebar bell to configure this device. In-app alerts work independently of desktop notifications and sound. Only when needed silences desktop and audio alerts for completed runs. Browser permissions and audio support vary by host.
+
 In Settings, search for “theme”. Select an Auto, Light or Dark tile to preview it. Apply saves the choice on this device. Revert discards the preview, and Undo restores the previous saved choice. The Theme dropdown saves immediately.
 
 Search Settings for “keyboard shortcuts” to record shortcuts for the palette, settings, sidebar and history navigation. Escape cancels recording. Use Outside inputs to protect editing, and reset either conflicting shortcut to restore its default.
+
+Search Settings for “Add MCP server” to edit stdio commands or HTTP endpoints on the selected server. Verify the target server before saving. Some sensitive fields are masked in the editor. The current API can return environment variables and headers in plain text.
 
 Search Settings for “inherit model” and open Sources to inspect or reset a project override. New threads use the project override first, then the last model used for that project on this device, then the provider default. Resetting the override leaves existing threads unchanged.
 

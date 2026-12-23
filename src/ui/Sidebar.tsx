@@ -1,6 +1,6 @@
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, ContextMenuEvent, PressEvent } from "nsh";
-import { computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
 import { Button, Dialog, Input, Popover } from "nsh/base";
 
@@ -15,9 +15,7 @@ import type {
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
 import {
   loadCollapsedProjects,
-  loadNotificationsEnabled,
   saveCollapsedProjects,
-  saveNotificationsEnabled,
 } from "../runtime";
 import {
   AddProjectDialog,
@@ -25,6 +23,17 @@ import {
   type AddProjectEntryMode,
 } from "./AddProjectDialog";
 import { CustomSnoozeDialog, type SnoozeDialogInitialView } from "./CustomSnoozeDialog";
+import {
+  createNotificationSettings,
+  createThreadNotificationCoordinator,
+  hasNotificationSound,
+  type NotificationSettings,
+  type NotificationCapabilities,
+} from "./threadNotifications";
+import {
+  ThreadNotificationsControl,
+  ThreadNotificationToasts,
+} from "./ThreadNotificationsControl";
 import { CGearMark, UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
@@ -113,6 +122,9 @@ export interface SidebarProps {
   onResetSidebarWidth?: () => void;
   organizationStorage?: WebStorageLike;
   snoozeStorage?: AsyncStorageLike;
+  notifications?: NotificationSettings;
+  notificationStorage?: AsyncStorageLike;
+  notificationCapabilities?: NotificationCapabilities;
   nowProvider?: () => number;
 }
 
@@ -230,23 +242,6 @@ interface BrowserNavigatorLike {
   clipboard?: BrowserClipboardLike;
 }
 
-interface BrowserNotificationLike {
-  onclick: (() => void) | null;
-  close?: () => void;
-}
-
-interface BrowserNotificationConstructor {
-  new (title: string, options?: { body?: string }): BrowserNotificationLike;
-  readonly permission?: string;
-  requestPermission?: () => Promise<unknown> | unknown;
-}
-
-function browserNotificationConstructor(): BrowserNotificationConstructor | null {
-  const candidate = (globalThis as { Notification?: unknown }).Notification;
-  if (typeof candidate !== "function") return null;
-  return candidate as BrowserNotificationConstructor;
-}
-
 function copyTextToClipboard(text: string): Promise<unknown> | null {
   const nav = (globalThis as { navigator?: BrowserNavigatorLike }).navigator;
   const clipboard = nav?.clipboard;
@@ -256,47 +251,6 @@ function copyTextToClipboard(text: string): Promise<unknown> | null {
     return Promise.resolve(writeText.call(clipboard, text));
   } catch {
     return null;
-  }
-}
-
-function focusBrowserWindow(): void {
-  const host = globalThis as {
-    focus?: () => void;
-    window?: { focus?: () => void };
-  };
-  try {
-    if (typeof host.window?.focus === "function") {
-      host.window.focus();
-    } else {
-      host.focus?.();
-    }
-  } catch {
-    // Non-DOM hosts may not implement window focus.
-  }
-}
-
-function notifyBackgroundThread(
-  thread: ThreadShell,
-  outcome: "Completed" | "Failed",
-  onClick: () => void,
-): void {
-  const NotificationCtor = browserNotificationConstructor();
-  if (NotificationCtor === null || NotificationCtor.permission !== "granted") return;
-  try {
-    const notification = new NotificationCtor(thread.title, { body: outcome });
-    notification.onclick = () => {
-      try {
-        onClick();
-      } finally {
-        try {
-          notification.close?.();
-        } catch {
-          // Closing is best effort.
-        }
-      }
-    };
-  } catch {
-    // Notifications are unavailable outside browser hosts.
   }
 }
 
@@ -351,8 +305,18 @@ export function Sidebar(props: SidebarProps) {
   const rowMoveGuard = createRowMoveGuard();
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
-  const notificationsEnabled = signal(false);
-  const previousThreadStatuses = new Map<string, ThreadStatus>();
+  const notifications = props.notifications ?? createNotificationSettings(
+    props.notificationCapabilities, props.notificationStorage,
+  );
+  const { capabilities: notificationCapabilities, preferences: notificationPrefs,
+    permission: notificationPermission } = notifications;
+  const notificationCoordinator = createThreadNotificationCoordinator({
+    capabilities: notificationCapabilities,
+    onOpenThread: (environmentId, projectId, threadId) => {
+      props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
+    },
+  });
+  cleanup(() => notificationCoordinator.dispose());
 
   const updateOrgPrefs = (
     updater: (current: SidebarOrganizationPreferences) => SidebarOrganizationPreferences,
@@ -559,18 +523,6 @@ export function Sidebar(props: SidebarProps) {
 
   effect(() => {
     let active = true;
-    void loadNotificationsEnabled()
-      .then((enabled) => {
-        if (active) notificationsEnabled.set(enabled);
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  });
-
-  effect(() => {
-    let active = true;
     const nowMs = currentNowMs();
     snoozeNowMs.set(nowMs);
     void loadSnoozeState(snoozeStorageAdapter(), nowMs)
@@ -592,6 +544,7 @@ export function Sidebar(props: SidebarProps) {
   });
 
   effect(() => onEnvironmentForgotten((environmentId) => {
+    notificationCoordinator.handleEnvironmentForgotten(environmentId);
     const current = snoozeState();
     const keys = Object.keys(current.entries).filter(key => current.entries[key]?.environmentId === environmentId);
     if (keys.length) snoozeState.set({ ...current, entries: removeSnoozeKeys(current.entries, keys).entries });
@@ -637,40 +590,67 @@ export function Sidebar(props: SidebarProps) {
   });
 
   effect(() => {
+    const host = globalThis as {
+      window?: {
+        addEventListener?: (type: string, listener: () => void) => void;
+        removeEventListener?: (type: string, listener: () => void) => void;
+      };
+    };
+    const win = host.window;
+    if (!win?.addEventListener || !win.removeEventListener) return;
+    const onFocus = () => {
+      notificationPermission.set(notificationCapabilities.getPermission());
+      notificationCoordinator.handleWindowFocus();
+    };
+    win.addEventListener("focus", onFocus);
+    return () => win.removeEventListener?.("focus", onFocus);
+  });
+
+  effect(() => {
+    if (!hasNotificationSound(notificationPrefs().mode)) return;
+    const host = globalThis as {
+      document?: {
+        addEventListener?: (type: string, listener: () => void) => void;
+        removeEventListener?: (type: string, listener: () => void) => void;
+      };
+    };
+    const doc = host.document;
+    if (!doc?.addEventListener || !doc.removeEventListener) return;
+    const onGesture = () => notificationCapabilities.unlockAudio();
+    doc.addEventListener("pointerdown", onGesture);
+    doc.addEventListener("keydown", onGesture);
+    return () => {
+      doc.removeEventListener?.("pointerdown", onGesture);
+      doc.removeEventListener?.("keydown", onGesture);
+    };
+  });
+
+  effect(() => {
     const currentEntries = entries();
-    const enabled = notificationsEnabled();
+    const prefs = notificationPrefs();
     const activeEnvironmentId = props.registry.activeEnvironmentId();
     const activeThreadId = props.registry.activeThreadId();
-    const nextStatuses = new Map<string, ThreadStatus>();
-    for (const entry of currentEntries) {
-      for (const thread of entry.store.threads()) {
-        const key = threadIdentityKey(entry.environmentId, thread.id);
-        nextStatuses.set(key, thread.status);
-        const previous = previousThreadStatuses.get(key);
-        const isBackground =
-          entry.environmentId !== activeEnvironmentId || thread.id !== activeThreadId;
-        if (
-          enabled &&
-          isBackground &&
-          previous === "running" &&
-          (thread.status === "idle" || thread.status === "error")
-        ) {
-          const outcome = thread.status === "idle" ? "Completed" : "Failed";
-          notifyBackgroundThread(thread, outcome, () => {
-            focusBrowserWindow();
-            props.registry.selectEnvironmentProjectThread(
-              entry.environmentId,
-              thread.projectId,
-              thread.id,
-            );
-          });
-        }
-      }
-    }
-    previousThreadStatuses.clear();
-    for (const [key, status] of nextStatuses) {
-      previousThreadStatuses.set(key, status);
-    }
+    const scoped = effectiveScopedProject();
+    const currentSnoozeEntries = snoozeState().entries;
+    const nowMs = currentNowMs();
+    notificationCoordinator.observe({
+      environments: currentEntries.map((entry) => ({
+        environmentId: entry.environmentId,
+        connectionState: entry.store.connectionState(),
+        threads: entry.store.threads(),
+        getThreadDetail: (threadId) => entry.store.getThreadDetail(threadId),
+        isThreadUnread: (threadId) => entry.store.isThreadUnread(threadId),
+      })),
+      activeEnvironmentId,
+      activeThreadId,
+      scopedProject:
+        scoped === null
+          ? null
+          : { environmentId: scoped.environmentId, projectId: scoped.project.id },
+      snoozeEntries: currentSnoozeEntries,
+      nowMs,
+      preferences: prefs,
+    });
   });
 
   const toggleProjectCollapsed = (environmentId: EnvironmentId, projectId: ProjectId) => {
@@ -776,31 +756,6 @@ export function Sidebar(props: SidebarProps) {
         projectSortOrder: "manual",
         manualProjectOrder: moved,
       };
-    });
-  };
-
-  const toggleNotifications = () => {
-    const next = !notificationsEnabled();
-    notificationsEnabled.set(next);
-    if (next) {
-      const NotificationCtor = browserNotificationConstructor();
-      const requestPermission = NotificationCtor?.requestPermission;
-      if (NotificationCtor !== null && typeof requestPermission === "function") {
-        try {
-          const pending = requestPermission.call(NotificationCtor);
-          if (
-            pending !== undefined &&
-            typeof (pending as Promise<unknown>).catch === "function"
-          ) {
-            (pending as Promise<unknown>).catch(() => undefined);
-          }
-        } catch {
-          // Permission requests may be unavailable outside browser hosts.
-        }
-      }
-    }
-    void saveNotificationsEnabled(next).catch((error) => {
-      sidebarError.set(describeError(error));
     });
   };
 
@@ -2716,6 +2671,20 @@ export function Sidebar(props: SidebarProps) {
         </If>
       </Scroll>
 
+      <ThreadNotificationToasts
+        items={notificationCoordinator.toasts()}
+        onOpen={(item) => {
+          notificationCoordinator.dismissToast(item.id);
+          notificationCapabilities.focusWindow();
+          props.registry.selectEnvironmentProjectThread(
+            item.environmentId,
+            item.projectId,
+            item.threadId,
+          );
+        }}
+        onDismiss={(toastId) => notificationCoordinator.dismissToast(toastId)}
+      />
+
       <View
         testID="sidebar-footer"
         class="h-10 shrink-0 border-t border-sidebar-border px-2 flex-row items-center gap-1"
@@ -2736,17 +2705,16 @@ export function Sidebar(props: SidebarProps) {
             onPress={props.onOpenPairing}
             testID="open-pairing"
           />
-          <UiIconButton
-            icon="bell"
-            size="sm"
-            active={notificationsEnabled()}
-            accessibilityLabel={
-              notificationsEnabled()
-                ? "Disable desktop notifications"
-                : "Enable desktop notifications"
-            }
-            onPress={toggleNotifications}
-            testID="sidebar-toggle-notifications"
+          <ThreadNotificationsControl
+            preferences={notificationPrefs()}
+            permissionState={notificationPermission()}
+            permissionMessage={notifications.message()}
+            pendingCount={notificationCoordinator.pendingCount()}
+            toastCount={notificationCoordinator.toasts().length}
+            onSelectMode={notifications.selectMode}
+            onToggleInApp={(inAppEnabled) => void notifications.update({ inAppEnabled })}
+            onToggleOnlyWhenNeeded={(onlyWhenNeeded) => void notifications.update({ onlyWhenNeeded })}
+            onClearAll={() => notificationCoordinator.clearAll()}
           />
           <UiIconButton
             icon={themeIcon()}

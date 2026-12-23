@@ -105,7 +105,6 @@ const LAST_SELECTION_KEY = "cgear.lastSelection";
 const DRAFTS_KEY = "cgear.drafts";
 const THEME_KEY = "cgear.theme";
 const COLLAPSED_PROJECTS_KEY = "cgear.collapsedProjects";
-const NOTIFICATIONS_ENABLED_KEY = "cgear.notificationsEnabled";
 const RECENT_MODELS_KEY_PREFIX = "cgear.recentModels.";
 const PROJECT_MODELS_KEY_PREFIX = "cgear.projectModels.";
 const RUNTIME_MODE_KEY_PREFIX = "cgear.runtimeMode.";
@@ -408,10 +407,6 @@ function parseCollapsedProjects(value: unknown): Record<string, boolean> {
     }
   }
   return collapsed;
-}
-
-function parseNotificationsEnabled(value: unknown): boolean {
-  return value === true;
 }
 
 function parseOptionSelection(value: unknown): ProviderOptionSelection | null {
@@ -884,16 +879,6 @@ export async function saveCollapsedProjects(map: Record<string, boolean>): Promi
   });
 }
 
-export async function loadNotificationsEnabled(): Promise<boolean> {
-  return parseNotificationsEnabled(await readStorageJson(NOTIFICATIONS_ENABLED_KEY));
-}
-
-export async function saveNotificationsEnabled(enabled: boolean): Promise<void> {
-  return enqueueMutation(async () => {
-    await Storage.setItem(NOTIFICATIONS_ENABLED_KEY, JSON.stringify(enabled));
-  });
-}
-
 /** Prepends a model usage record to an MRU list, deduping and capping at 8 entries. */
 export function mergeRecentModelEntry(
   entries: readonly RecentModelEntry[],
@@ -999,5 +984,4 @@ export const STORAGE_KEYS = {
   drafts: DRAFTS_KEY,
   theme: THEME_KEY,
   collapsedProjects: COLLAPSED_PROJECTS_KEY,
-  notificationsEnabled: NOTIFICATIONS_ENABLED_KEY,
 } as const;
