@@ -26,8 +26,9 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::debug;
 
 use crate::mcp_extension::{
-    MMQ_EXTRA_MCP_SERVERS_ENV, PI_FILE_CHANGE_TOOLS, PiMcpConfig, build_pi_rpc_launch,
-    default_extension_cache_dir, extra_http_mcp_servers_json, materialize_mcp_extension,
+    MMQ_DEVELOPER_INSTRUCTIONS_ENV, MMQ_EXTRA_MCP_SERVERS_ENV, PI_FILE_CHANGE_TOOLS, PiMcpConfig,
+    build_pi_rpc_launch, default_extension_cache_dir, extra_http_mcp_servers_json,
+    materialize_mcp_extension,
 };
 use crate::models::{
     PI_INHERIT_MODEL_SLUG, PiReportedModel, build_catalog, find_reported_pi_model,
@@ -603,8 +604,15 @@ impl ProviderAdapter for PiProviderAdapter {
             .or_else(|| PiMcpConfig::from_env_map(&input.runtime_policy.env));
 
         let extra_mcp_env = extra_http_mcp_servers_json(&input.extra_mcp_servers);
+        let developer_instructions_env = input
+            .developer_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let extension_path = if mcp.is_some()
             || extra_mcp_env.is_some()
+            || developer_instructions_env.is_some()
             || input.runtime_policy.runtime_mode != mmq_contracts::permissions::RuntimeMode::FullAccess
         {
             let path = materialize_mcp_extension(&self.config.extension_cache_dir)
@@ -631,6 +639,11 @@ impl ProviderAdapter for PiProviderAdapter {
             launch
                 .env
                 .insert(MMQ_EXTRA_MCP_SERVERS_ENV.to_owned(), extra_mcp);
+        }
+        if let Some(instructions) = developer_instructions_env {
+            launch
+                .env
+                .insert(MMQ_DEVELOPER_INSTRUCTIONS_ENV.to_owned(), instructions);
         }
 
         let mut opts = PiRpcSpawnOptions::new(&self.config.binary_path, launch.args);

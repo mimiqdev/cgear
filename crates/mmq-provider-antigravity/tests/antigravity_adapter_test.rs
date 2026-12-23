@@ -546,6 +546,7 @@ async fn open_session_injects_mcp_falls_back_from_load_and_streams_turn() {
                 runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
                 native_thread_id: Some("missing-session".to_owned()),
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -700,6 +701,7 @@ async fn permission_request_approval_decline_and_user_input_round_trip() {
                 runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -877,6 +879,7 @@ async fn interrupt_turn_sends_session_cancel_and_cancels_open_tools() {
                 runtime_policy: test_policy(RuntimeMode::ApprovalRequired, env.clone()),
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -973,6 +976,7 @@ async fn session_prompt_includes_attachment_blocks() {
                 runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -1106,6 +1110,7 @@ async fn open_session_wires_extra_mcp_servers_and_emits_token_usage() {
                 runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
                 native_thread_id: None,
                 extra_mcp_servers,
+                developer_instructions: None,
             },
             tx,
         )
@@ -1211,6 +1216,109 @@ async fn open_session_wires_extra_mcp_servers_and_emits_token_usage() {
     );
 
     adapter.close_session(&session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_session_prepends_developer_instructions_once() {
+    let dir = std::env::temp_dir().join(format!("mmq-agy-dev-inst-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prompt_log = dir.join("prompts.jsonl");
+    let fake_agy = dir.join("fake-agy-dev-inst.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": 1}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": "acp-dev-inst"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        with open({log:?}, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg["params"]["prompt"]) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"stopReason": "end_turn"}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+        log = prompt_log.to_string_lossy()
+    );
+    std::fs::write(&fake_agy, script).unwrap();
+    let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_agy, perms).unwrap();
+
+    let instance_id = ProviderInstanceId::new("agy-test");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(fake_agy.to_str().unwrap()),
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::new("sess-agy-dev");
+    let thread_id = ThreadId::new("thread-agy-dev");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::FullAccess, BTreeMap::new()),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: Some("Follow orchestration rules.".to_owned()),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    for text in ["first prompt", "second prompt"] {
+        adapter
+            .start_turn(ProviderStartTurnInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                run_id: RunId::generate(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::FullAccess, BTreeMap::new()),
+                message: test_message(text),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        loop {
+            match recv_event(&mut rx).await {
+                ProviderEvent::TurnSettled { .. } => break,
+                ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    let prompts: Vec<serde_json::Value> = std::fs::read_to_string(&prompt_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    let first_text = prompts[0][0]["text"].as_str().unwrap();
+    assert_eq!(
+        first_text,
+        "<mmq_instructions>\nFollow orchestration rules.\n</mmq_instructions>\n\nfirst prompt"
+    );
+    let second_text = prompts[1][0]["text"].as_str().unwrap();
+    assert_eq!(second_text, "second prompt");
+
+    adapter.close_session(&session_id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

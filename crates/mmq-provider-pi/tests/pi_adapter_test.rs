@@ -456,6 +456,7 @@ async fn adapter_streams_text_tools_and_settles() {
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -578,6 +579,7 @@ async fn adapter_passes_attachments_to_prompt_payload() {
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -742,6 +744,7 @@ async fn adapter_injects_extra_mcp_env_and_emits_token_usage() {
                 },
                 native_thread_id: None,
                 extra_mcp_servers,
+                developer_instructions: None,
             },
             tx,
         )
@@ -852,6 +855,7 @@ async fn adapter_forwards_extension_ui_request_and_response() {
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -962,6 +966,7 @@ async fn adapter_stop_turn_aborts_and_settles_open_tools() {
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -1031,6 +1036,110 @@ async fn adapter_stop_turn_aborts_and_settles_open_tools() {
             _ => {}
         }
     }
+
+    adapter.close_session(&session_id).await.expect("close session");
+}
+
+#[tokio::test]
+async fn open_session_injects_developer_instructions_env_and_extension_hook() {
+    let dir = TempDir::new("pi-dev-inst");
+    let env_log = dir.path().join("env.json");
+    let fake_pi = dir.path().join("fake-pi-dev-inst");
+    let script = format!(
+        r#"#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+fs.writeFileSync({log:?}, JSON.stringify({{
+  argv: process.argv.slice(2),
+  devInst: process.env.MMQ_DEVELOPER_INSTRUCTIONS ?? null,
+}}));
+const rl = readline.createInterface({{ input: process.stdin }});
+rl.on('line', (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.type === 'get_state') {{
+    process.stdout.write(JSON.stringify({{
+      type: 'response',
+      id: msg.id,
+      command: 'get_state',
+      success: true,
+      data: {{ sessionId: 'pi-dev-inst' }},
+    }}) + '\n');
+  }}
+}});
+"#,
+        log = env_log.to_string_lossy()
+    );
+    fs::write(&fake_pi, script).expect("write fake pi");
+    let mut perms = fs::metadata(&fake_pi).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_pi, perms).expect("chmod");
+
+    let ext_dir = dir.path().join("ext");
+    let adapter = PiProviderAdapter::new(
+        PiAdapterConfig::new(ProviderInstanceId::new("pi-test"))
+            .with_binary_path(fake_pi.to_str().unwrap())
+            .with_extension_cache_dir(&ext_dir),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::new("sess-dev-inst");
+    let instructions = "<mmq_instructions>\npi developer rule\n</mmq_instructions>";
+    adapter
+        .open_or_resume_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: ThreadId::new("thread-dev-inst"),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-test"),
+                    model: "default".to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: Some(dir.path().to_string_lossy().into_owned()),
+                    max_runtime_mode: None,
+                    env: BTreeMap::new(),
+                },
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: Some(instructions.to_owned()),
+            },
+            tx,
+        )
+        .await
+        .expect("open session");
+
+    let logged: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&env_log).expect("read env log"))
+            .expect("parse env log");
+    assert_eq!(logged["devInst"], instructions);
+    let argv: Vec<String> = serde_json::from_value(logged["argv"].clone()).expect("argv");
+    assert!(
+        argv.windows(2).any(|w| w[0] == "--extension"),
+        "expected --extension to be forced when developer_instructions is set, got {argv:?}"
+    );
+    let ext_src = fs::read_to_string(ext_dir.join(PI_MMQ_MCP_EXTENSION_FILENAME))
+        .expect("read materialized extension");
+    assert!(ext_src.contains("MMQ_DEVELOPER_INSTRUCTIONS"));
+    assert!(ext_src.contains("before_agent_start"));
+    assert!(ext_src.contains("systemPrompt"));
+
+    // Confirm launch builder clears leaked MMQ_DEVELOPER_INSTRUCTIONS when not passed.
+    let mut base = BTreeMap::new();
+    base.insert(
+        mmq_provider_pi::MMQ_DEVELOPER_INSTRUCTIONS_ENV.to_owned(),
+        "stale".to_owned(),
+    );
+    let cleaned = mmq_provider_pi::build_pi_rpc_launch(
+        &[],
+        &base,
+        None,
+        None,
+        None,
+        RuntimeMode::FullAccess,
+    );
+    assert!(!cleaned.env.contains_key(mmq_provider_pi::MMQ_DEVELOPER_INSTRUCTIONS_ENV));
 
     adapter.close_session(&session_id).await.expect("close session");
 }

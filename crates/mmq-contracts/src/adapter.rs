@@ -53,6 +53,8 @@ pub struct ProviderOpenSessionInput {
     pub native_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_mcp_servers: Vec<McpServerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1192,6 +1192,23 @@ impl ProjectionStore {
         .context("failed to query active provider session")
     }
 
+    pub fn get_latest_provider_session(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<Option<ProviderSessionRecord>> {
+        conn.query_row(
+            "SELECT session_id, thread_id, provider_instance_id, driver, native_thread_id,
+                    status, runtime_mode, interaction_mode, created_at, updated_at, closed_at
+             FROM provider_sessions
+             WHERE thread_id = ?1
+             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            [thread_id.as_str()],
+            map_provider_session_row,
+        )
+        .optional()
+        .context("failed to query latest provider session")
+    }
+
     pub fn get_command_receipt(
         conn: &Connection,
         command_id: &CommandId,

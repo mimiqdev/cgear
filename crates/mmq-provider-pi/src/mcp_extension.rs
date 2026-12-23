@@ -9,6 +9,7 @@ pub const PI_MMQ_MCP_EXTENSION_FILENAME: &str = "pi-mmq-mcp-extension.mjs";
 pub const MMQ_MCP_URL_ENV: &str = "MMQ_MCP_URL";
 pub const MMQ_MCP_BEARER_TOKEN_ENV: &str = "MMQ_MCP_BEARER_TOKEN";
 pub const MMQ_EXTRA_MCP_SERVERS_ENV: &str = "MMQ_EXTRA_MCP_SERVERS";
+pub const MMQ_DEVELOPER_INSTRUCTIONS_ENV: &str = "MMQ_DEVELOPER_INSTRUCTIONS";
 pub const MMQ_RUNTIME_MODE_ENV: &str = "MMQ_RUNTIME_MODE";
 pub const MMQ_PI_EXTENSION_PATH_ENV: &str = "MMQ_PI_EXTENSION_PATH";
 pub const PI_FILE_CHANGE_TOOLS: &[&str] = &["edit", "write"];
@@ -166,6 +167,7 @@ pub fn build_pi_rpc_launch(
     env.remove(MMQ_MCP_URL_ENV);
     env.remove(MMQ_MCP_BEARER_TOKEN_ENV);
     env.remove(MMQ_EXTRA_MCP_SERVERS_ENV);
+    env.remove(MMQ_DEVELOPER_INSTRUCTIONS_ENV);
     env.remove(MMQ_PI_EXTENSION_PATH_ENV);
 
     if let Some(ext) = ext_str {
@@ -202,6 +204,7 @@ const TOKEN_ENV = "MMQ_MCP_BEARER_TOKEN";
 const RUNTIME_MODE_ENV = "MMQ_RUNTIME_MODE";
 const EXTENSION_PATH_ENV = "MMQ_PI_EXTENSION_PATH";
 const EXTRA_SERVERS_ENV = "MMQ_EXTRA_MCP_SERVERS";
+const DEVELOPER_INSTRUCTIONS_ENV = "MMQ_DEVELOPER_INSTRUCTIONS";
 const PROTOCOL = "2025-06-18";
 
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "tool_search"]);
@@ -544,6 +547,17 @@ export default async function mmqMcpExtension(pi) {
       });
     }
   };
+
+  const developerInstructions = env(DEVELOPER_INSTRUCTIONS_ENV);
+  if (developerInstructions) {
+    pi.on("before_agent_start", async (event) => {
+      const base = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
+      const systemPrompt = base.length > 0
+        ? `${base}\n\n${developerInstructions}`
+        : developerInstructions;
+      return { systemPrompt };
+    });
+  }
 
   const sources = [];
   const endpoint = env(URL_ENV);

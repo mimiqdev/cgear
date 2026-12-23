@@ -216,6 +216,7 @@ struct SessionState {
     config_options: Vec<Value>,
     applied_model: Option<String>,
     applied_thought_level: Option<String>,
+    pending_developer_instructions: Option<String>,
     active_turn: Option<ActiveTurnState>,
     pending_requests: HashMap<RequestId, PendingPermissionRequest>,
     closed_emitted: bool,
@@ -776,7 +777,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
 
         let mcp_servers = build_mcp_servers(&merged_env, &input.extra_mcp_servers);
 
-        let (native_session_id, session_response) = if let Some(requested_id) =
+        let (native_session_id, session_response, is_fresh_session) = if let Some(requested_id) =
             input.native_thread_id.as_deref().filter(|s| !s.trim().is_empty())
         {
             match conn
@@ -795,7 +796,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                     let sid = json_str(&resp, "sessionId")
                         .unwrap_or(requested_id)
                         .to_owned();
-                    (sid, resp)
+                    (sid, resp, false)
                 }
                 Err(err) => {
                     debug!(
@@ -823,7 +824,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                                 },
                             );
                             match sid {
-                                Ok(sid) => (sid, resp),
+                                Ok(sid) => (sid, resp, true),
                                 Err(e) => {
                                     conn.terminate().await;
                                     return Err(e);
@@ -860,7 +861,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                             )
                         });
                     match sid {
-                        Ok(sid) => (sid, resp),
+                        Ok(sid) => (sid, resp, true),
                         Err(e) => {
                             conn.terminate().await;
                             return Err(e);
@@ -887,6 +888,17 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             .cloned()
             .unwrap_or_default();
 
+        let pending_developer_instructions = if is_fresh_session {
+            input
+                .developer_instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+
         let (flush_tx, flush_rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(SessionState {
             session_id: input.session_id.clone(),
@@ -898,6 +910,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             config_options,
             applied_model: None,
             applied_thought_level: None,
+            pending_developer_instructions,
             active_turn: None,
             pending_requests: HashMap::new(),
             closed_emitted: false,
@@ -954,7 +967,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
         self.apply_model_selection(&handle, &input.model_selection)
             .await?;
 
-        let native_session_id = {
+        let (native_session_id, pending_instructions) = {
             let mut st = handle.state.lock().await;
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(
@@ -965,7 +978,10 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                 input.thread_id.clone(),
                 input.run_id.clone(),
             ));
-            st.native_session_id.clone()
+            (
+                st.native_session_id.clone(),
+                st.pending_developer_instructions.take(),
+            )
         };
 
         let _ = handle.events.send(ProviderEvent::TurnStarted {
@@ -975,8 +991,17 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             started_at: IsoDateTime::now(),
         });
 
+        let effective_text = match pending_instructions {
+            Some(instructions) if instructions.starts_with("<mmq_instructions>") => {
+                format!("{instructions}\n\n{}", input.message.text)
+            }
+            Some(instructions) => {
+                format!("<mmq_instructions>\n{instructions}\n</mmq_instructions>\n\n{}", input.message.text)
+            }
+            None => input.message.text.clone(),
+        };
         let prompt_blocks =
-            build_antigravity_prompt_blocks(&input.message.text, &input.attachments);
+            build_antigravity_prompt_blocks(&effective_text, &input.attachments);
         let prompt_params = json!({
             "sessionId": native_session_id,
             "prompt": prompt_blocks,

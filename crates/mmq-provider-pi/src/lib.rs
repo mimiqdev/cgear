@@ -8,8 +8,8 @@ pub mod status;
 
 pub use adapter::{PiAdapterConfig, PiProviderAdapter};
 pub use mcp_extension::{
-    MMQ_EXTRA_MCP_SERVERS_ENV, MMQ_MCP_BEARER_TOKEN_ENV, MMQ_MCP_URL_ENV,
-    MMQ_PI_EXTENSION_PATH_ENV, MMQ_RUNTIME_MODE_ENV, PI_FILE_CHANGE_TOOLS,
+    MMQ_DEVELOPER_INSTRUCTIONS_ENV, MMQ_EXTRA_MCP_SERVERS_ENV, MMQ_MCP_BEARER_TOKEN_ENV,
+    MMQ_MCP_URL_ENV, MMQ_PI_EXTENSION_PATH_ENV, MMQ_RUNTIME_MODE_ENV, PI_FILE_CHANGE_TOOLS,
     PI_MMQ_MCP_EXTENSION_FILENAME, PI_MMQ_MCP_EXTENSION_SOURCE, PiLaunchSpec, PiMcpConfig,
     build_pi_rpc_launch, default_extension_cache_dir, extra_http_mcp_servers_json,
     materialize_mcp_extension, runtime_mode_env_value,

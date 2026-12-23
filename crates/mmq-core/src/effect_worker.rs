@@ -11,8 +11,9 @@ use mmq_contracts::{
     ProviderInstanceDescriptor, ProviderInstanceId, ProviderInterruptTurnInput,
     ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
     ProviderStartTurnInput, ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage,
-    RequestStatus, RunId, RunStatus, RuntimeRequest, SessionId, ThreadGoalStatus,
-    ThreadHandoffStatus, ThreadId, ThreadStatus, WorkspaceBackend,
+    RequestStatus, RunId, RunStatus, RuntimeMode, RuntimeRequest, SessionId, SystemNoteLevel,
+    ThreadGoalStatus, ThreadHandoffStatus, ThreadId, ThreadRelationship, ThreadStatus, TurnItem,
+    TurnItemId, WorkspaceBackend,
 };
 use rusqlite::params;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -29,6 +30,150 @@ use crate::settings_store::SettingsStore;
 use crate::workspace_hooks::CheckpointEngine;
 
 const WORKER_IDLE_FALLBACK_POLL: Duration = Duration::from_millis(250);
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+const PORTABLE_HANDOFF_MAX_BYTES: usize = 16_000;
+pub const MAX_USAGE_LIMIT_RETRIES: u32 = 2;
+pub const USAGE_LIMIT_RETRY_NOTE_PREFIX: &str = "Rate limit hit; automatically retrying in ";
+
+/// Builds the concise `<mmq_instructions>` developer-instruction block injected into
+/// provider sessions for top-level vs. delegated child threads.
+pub fn build_orchestration_instructions(
+    is_child_thread: bool,
+    custom_instructions: Option<&str>,
+) -> String {
+    let mut body = if is_child_thread {
+        String::from(
+            "You are a delegated child agent. Do the work yourself; do not start subagents unless your task explicitly asks to.",
+        )
+    } else {
+        String::from(
+            "## MMQ orchestration\n\
+             - Call `orchestrator_capabilities` once before the first `delegate_task` (pass `search` to find models in large catalogs).\n\
+             - Omit `runtimeMode` in `delegate_task` unless the user asks for a supervised child (narrow modes pause for approval).\n\
+             - Follow a running delegate's `next`. Do NOT poll `task_status`, `sleep`, or `schedule` while waiting for delegated children — end your turn when no other work remains; completion, failure, or questions automatically wake this thread.\n\
+             - Use `tool_search` and `tool_call` for deferred tools (`task_cancel`, `mmq_thread_*`, `mmq_pending_request_*`, `schedule_task`, PR tools).",
+        )
+    };
+    if let Some(extra) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        body.push_str("\n\n");
+        body.push_str(extra);
+    }
+    format!("<mmq_instructions>\n{body}\n</mmq_instructions>")
+}
+
+/// Classifies whether a `TurnFailed` error represents a transient usage/rate limit and
+/// returns the suggested retry delay in seconds (clamped to `5..=600`, defaulting to `30`).
+pub fn classify_usage_limit_retry_secs(message: &str, code: Option<&str>) -> Option<u64> {
+    let combined = match code {
+        Some(c) if !c.trim().is_empty() => format!("{c} {message}"),
+        _ => message.to_owned(),
+    };
+    let lower = combined.to_ascii_lowercase();
+    let is_rate_limit = contains_standalone_code(&lower, "429")
+        || lower.contains("resource_exhausted")
+        || lower.contains("quota_exhausted")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("usage_limit")
+        || lower.contains("usage limit")
+        || lower.contains("too many requests");
+    if !is_rate_limit {
+        return None;
+    }
+    let parsed = extract_retry_delay_secs(&lower).unwrap_or(30);
+    Some(parsed.clamp(5, 600))
+}
+
+fn contains_standalone_code(lower: &str, needle: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0;
+    while let Some(pos) = lower[search_from..].find(needle) {
+        let abs = search_from + pos;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_digit();
+        let after = abs + needle.len();
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = abs + 1;
+    }
+    false
+}
+
+fn extract_retry_delay_secs(lower: &str) -> Option<u64> {
+    for marker in [
+        "retrydelay",
+        "retry_delay",
+        "retry delay",
+        "retry-after",
+        "retry_after",
+        "retry after",
+        "try again in",
+        "retry in",
+    ] {
+        let mut search_from = 0;
+        while let Some(pos) = lower[search_from..].find(marker) {
+            let after_marker = &lower[search_from + pos + marker.len()..];
+            let trimmed = after_marker.trim_start_matches([':', '=', ' ', '\t', '"', '\'']);
+            let num_end = trimmed
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(trimmed.len());
+            let num_str = &trimmed[..num_end];
+            if !num_str.is_empty()
+                && let Ok(val) = num_str.parse::<f64>()
+                && val.is_finite()
+                && val >= 0.0
+            {
+                let unit_part = trimmed[num_end..].trim_start();
+                let secs = if unit_part.starts_with("ms") {
+                    (val / 1000.0).ceil()
+                } else if unit_part.starts_with("min") || unit_part.starts_with('m') && !unit_part.starts_with("ms") {
+                    (val * 60.0).ceil()
+                } else {
+                    val.ceil()
+                };
+                return Some(secs as u64);
+            }
+            search_from = search_from + pos + marker.len();
+        }
+    }
+    None
+}
+
+fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
+    match item {
+        TurnItem::UserMessage { run_id, .. }
+        | TurnItem::AssistantMessage { run_id, .. }
+        | TurnItem::Reasoning { run_id, .. }
+        | TurnItem::ToolCall { run_id, .. }
+        | TurnItem::RuntimeRequest { run_id, .. }
+        | TurnItem::Error { run_id, .. }
+        | TurnItem::SystemNote { run_id, .. } => run_id.as_ref(),
+    }
+}
+
+fn find_pending_compaction_note(items: &[TurnItem], current_run_id: &RunId) -> Option<String> {
+    let (idx, message) = items.iter().enumerate().rev().find_map(|(i, item)| match item {
+        TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted") => {
+            Some((i, message))
+        }
+        _ => None,
+    })?;
+    let consumed = items[idx + 1..].iter().any(|item| {
+        if turn_item_run_id(item) == Some(current_run_id) {
+            return false;
+        }
+        matches!(
+            item,
+            TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. }
+        )
+    });
+    if consumed {
+        None
+    } else {
+        Some(message.clone())
+    }
+}
 
 /// Environment variables injected into a provider session/turn for MCP access
 /// (e.g., per-run loopback URL + bearer token provided by M3).
@@ -189,6 +334,8 @@ async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanc
 struct ActiveSession {
     session_id: SessionId,
     provider_instance_id: ProviderInstanceId,
+    runtime_mode: RuntimeMode,
+    cwd: Option<String>,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
 }
@@ -227,8 +374,12 @@ impl ProviderSessionManager {
         input: ProviderOpenSessionInput,
     ) -> Result<(SessionId, Arc<dyn ProviderAdapter>)> {
         let mut map = self.sessions.lock().await;
+        let requested_runtime_mode = input.runtime_policy.runtime_mode;
+        let requested_cwd = input.runtime_policy.cwd.clone();
         if let Some(existing) = map.get(thread_id)
             && &existing.provider_instance_id == provider_instance_id
+            && existing.runtime_mode == requested_runtime_mode
+            && existing.cwd == requested_cwd
         {
             return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
         }
@@ -296,6 +447,8 @@ impl ProviderSessionManager {
             ActiveSession {
                 session_id: session_id.clone(),
                 provider_instance_id: provider_instance_id.clone(),
+                runtime_mode,
+                cwd: requested_cwd,
                 adapter: Arc::clone(&adapter),
                 ingestor,
             },
@@ -362,6 +515,21 @@ impl ProviderEventIngestor {
                     | ProviderEvent::TurnFailed { run_id, .. } => Some(run_id.clone()),
                     _ => None,
                 };
+                let failed_retry_candidate = match &event {
+                    ProviderEvent::TurnFailed {
+                        thread_id,
+                        run_id,
+                        message,
+                        code,
+                        ..
+                    } => Some((
+                        thread_id.clone(),
+                        run_id.clone(),
+                        message.clone(),
+                        code.clone(),
+                    )),
+                    _ => None,
+                };
                 let is_closed = matches!(&event, ProviderEvent::SessionClosed { .. });
 
                 if let Err(err) = orchestrator.ingest_provider_event(event).await {
@@ -370,6 +538,18 @@ impl ProviderEventIngestor {
                         session_id = %session_id,
                         error = %err,
                         "failed to ingest provider event"
+                    );
+                }
+
+                if let Some((failed_thread_id, failed_run_id, message, code)) =
+                    failed_retry_candidate
+                {
+                    maybe_schedule_usage_limit_retry(
+                        orchestrator.clone(),
+                        failed_thread_id,
+                        failed_run_id,
+                        message,
+                        code,
                     );
                 }
 
@@ -895,7 +1075,7 @@ async fn execute_effect(
             run_id,
             prompt,
         } => {
-            let (thread, run, project) = {
+            let (thread, run, project, latest_session, prior_runs, turn_items, custom_instructions, extra_mcp_servers) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
@@ -905,7 +1085,30 @@ async fn execute_effect(
                     return Ok(());
                 };
                 let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
-                (thread, run, project)
+                let latest_session = ProjectionStore::get_latest_provider_session(conn, thread_id)?;
+                let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
+                let turn_items = ProjectionStore::list_turn_items(conn, thread_id)?;
+                let custom_instructions = SettingsStore::get_server_settings(conn)
+                    .ok()
+                    .and_then(|s| s.custom_instructions);
+                let extra_mcp_servers = SettingsStore::list_mcp_servers(conn)
+                    .map(|servers| {
+                        servers
+                            .into_iter()
+                            .filter(|server| server.enabled)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                (
+                    thread,
+                    run,
+                    project,
+                    latest_session,
+                    prior_runs,
+                    turn_items,
+                    custom_instructions,
+                    extra_mcp_servers,
+                )
             };
 
             if run.status.is_terminal() {
@@ -939,25 +1142,77 @@ async fn execute_effect(
                 env,
             };
 
-            let extra_mcp_servers = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                SettingsStore::list_mcp_servers(db.connection())
-                    .map(|servers| {
-                        servers
-                            .into_iter()
-                            .filter(|server| server.enabled)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
+            let is_provider_switch = latest_session
+                .as_ref()
+                .is_some_and(|session| session.provider_instance_id != run.provider_instance_id);
+            let same_provider_as_last_session = match latest_session.as_ref() {
+                Some(session) => session.provider_instance_id == run.provider_instance_id,
+                None => thread.provider_instance_id == run.provider_instance_id,
             };
+            let resume_native_thread_id = if same_provider_as_last_session {
+                thread.active_provider_thread_id.clone()
+            } else {
+                None
+            };
+
+            let is_fork_first_turn = thread.lineage.relationship_to_parent
+                == Some(ThreadRelationship::Fork)
+                && resume_native_thread_id.is_none()
+                && !prior_runs
+                    .iter()
+                    .any(|r| r.id != *run_id && r.status == RunStatus::Completed);
+
+            let prior_items: Vec<TurnItem> = turn_items
+                .iter()
+                .filter(|item| turn_item_run_id(item) != Some(run_id))
+                .cloned()
+                .collect();
+
+            let effective_prompt = if is_provider_switch {
+                match Orchestrator::format_portable_context_digest(
+                    &prior_items,
+                    PORTABLE_HANDOFF_MAX_BYTES,
+                ) {
+                    Some(digest) => format!(
+                        "[Context handoff from previous provider session]\n{digest}\n\n[Current request]\n{prompt}"
+                    ),
+                    None => prompt.clone(),
+                }
+            } else if is_fork_first_turn {
+                match Orchestrator::format_portable_context_digest(
+                    &prior_items,
+                    PORTABLE_HANDOFF_MAX_BYTES,
+                ) {
+                    Some(digest) => format!(
+                        "[Forked conversation history]\n{digest}\n\n[New request]\n{prompt}"
+                    ),
+                    None => prompt.clone(),
+                }
+            } else if resume_native_thread_id.is_none()
+                && let Some(compaction_note) = find_pending_compaction_note(&turn_items, run_id)
+            {
+                format!(
+                    "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
+                )
+            } else {
+                prompt.clone()
+            };
+
+            let is_child_thread = thread.lineage.parent_thread_id.is_some()
+                && thread.lineage.relationship_to_parent != Some(ThreadRelationship::Fork);
+            let developer_instructions = Some(build_orchestration_instructions(
+                is_child_thread,
+                custom_instructions.as_deref(),
+            ));
 
             let open_input = ProviderOpenSessionInput {
                 session_id: SessionId::generate(),
                 thread_id: thread_id.clone(),
                 model_selection: run.model_selection.clone(),
                 runtime_policy: policy.clone(),
-                native_thread_id: thread.active_provider_thread_id.clone(),
+                native_thread_id: resume_native_thread_id,
                 extra_mcp_servers,
+                developer_instructions,
             };
 
             let start_result = async {
@@ -987,7 +1242,7 @@ async fn execute_effect(
                     model_selection: run.model_selection.clone(),
                     runtime_policy: policy,
                     message: ProviderTurnMessage {
-                        text: prompt.clone(),
+                        text: effective_prompt,
                         sender_thread_id: thread.lineage.parent_thread_id.clone(),
                         created_by: run.created_by,
                         creation_source: run.creation_source,
@@ -1083,13 +1338,38 @@ async fn execute_effect(
                 // Session already closed; treat as interrupted.
                 return Ok(());
             };
-            let _ = adapter
-                .interrupt_turn(ProviderInterruptTurnInput {
-                    session_id,
+            let interrupt_res = tokio::time::timeout(
+                INTERRUPT_TIMEOUT,
+                adapter.interrupt_turn(ProviderInterruptTurnInput {
+                    session_id: session_id.clone(),
                     thread_id: thread_id.clone(),
                     run_id: run_id.clone(),
-                })
-                .await;
+                }),
+            )
+            .await;
+            match interrupt_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(
+                        thread_id = %thread_id,
+                        run_id = %run_id,
+                        session_id = %session_id,
+                        error = %err,
+                        "interrupt_turn failed; force-closing provider session"
+                    );
+                    let _ = session_manager.close_session(thread_id, &session_id).await;
+                }
+                Err(_elapsed) => {
+                    warn!(
+                        thread_id = %thread_id,
+                        run_id = %run_id,
+                        session_id = %session_id,
+                        timeout_secs = INTERRUPT_TIMEOUT.as_secs(),
+                        "interrupt_turn timed out; force-closing provider session"
+                    );
+                    let _ = session_manager.close_session(thread_id, &session_id).await;
+                }
+            }
             Ok(())
         }
         OutboxEffect::RespondRuntimeRequest {
@@ -1434,4 +1714,130 @@ fn format_delegated_question_wake(
         "{header}{body}\nInspect with mmq_pending_request_list {{\"threadId\":\"{child_thread_id}\"}} and answer with mmq_pending_request_respond {{\"threadId\":\"{child_thread_id}\",\"requestId\":\"{}\",\"decision\":\"accept\"}} (or provide `answers` / `feedback`). If it is no longer pending, it was already answered or cancelled.",
         req.id
     )
+}
+
+fn is_handoff_locked(thread: &mmq_contracts::ThreadShell) -> bool {
+    thread.handoff.as_ref().is_some_and(|handoff| {
+        matches!(
+            handoff.status,
+            ThreadHandoffStatus::Offered
+                | ThreadHandoffStatus::Transferring
+                | ThreadHandoffStatus::Released
+        )
+    })
+}
+
+fn maybe_schedule_usage_limit_retry(
+    orchestrator: Orchestrator,
+    thread_id: ThreadId,
+    failed_run_id: RunId,
+    message: String,
+    code: Option<String>,
+) {
+    let Some(retry_secs) = classify_usage_limit_retry_secs(&message, code.as_deref()) else {
+        return;
+    };
+
+    let recorded = orchestrator.event_sink().write_internal_with(|tx| {
+        let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+            return Ok(InternalWrite::default());
+        };
+        if thread.archived_at.is_some()
+            || is_handoff_locked(&thread)
+            || thread.active_run_id.is_some()
+            || thread.status != ThreadStatus::Error
+            || thread.latest_run_id.as_ref() != Some(&failed_run_id)
+        {
+            return Ok(InternalWrite::default());
+        }
+        let items = ProjectionStore::list_turn_items(tx, &thread_id)?;
+        let retry_count = items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    TurnItem::SystemNote { message, .. }
+                        if message.starts_with(USAGE_LIMIT_RETRY_NOTE_PREFIX)
+                )
+            })
+            .count() as u32;
+        if retry_count >= MAX_USAGE_LIMIT_RETRIES {
+            return Ok(InternalWrite::default());
+        }
+        let now = IsoDateTime::now();
+        let note = TurnItem::SystemNote {
+            id: TurnItemId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: Some(failed_run_id.clone()),
+            message: format!("{USAGE_LIMIT_RETRY_NOTE_PREFIX}{retry_secs}s…"),
+            level: SystemNoteLevel::Warning,
+            created_at: now.clone(),
+        };
+        ProjectionStore::upsert_turn_item(tx, &note)?;
+        thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+        thread.updated_at = now;
+        Ok(InternalWrite {
+            events: vec![
+                PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: thread_id.to_string(),
+                    event: OrchestrationEvent::TurnItemUpserted { item: note },
+                },
+                PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: thread_id.to_string(),
+                    event: OrchestrationEvent::ThreadUpdated { thread },
+                },
+            ],
+            ..Default::default()
+        })
+    });
+
+    match recorded {
+        Ok(events) if !events.is_empty() => {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(retry_secs)).await;
+                let still_eligible = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    let conn = db.connection();
+                    match ProjectionStore::get_thread_shell(conn, &thread_id) {
+                        Ok(Some(thread)) => {
+                            thread.archived_at.is_none()
+                                && !is_handoff_locked(&thread)
+                                && thread.active_run_id.is_none()
+                                && thread.status == ThreadStatus::Error
+                                && thread.latest_run_id.as_ref() == Some(&failed_run_id)
+                        }
+                        _ => false,
+                    }
+                };
+                if !still_eligible {
+                    return;
+                }
+                let _ = orchestrator
+                    .dispatch(OrchestrationCommand::RunSendMessage {
+                        command_id: mmq_contracts::CommandId::generate(),
+                        thread_id,
+                        run_id: RunId::generate(),
+                        text: "Continue where you left off.".to_owned(),
+                        created_by: Actor::Agent,
+                        creation_source: CreationSource::Server,
+                        sender_thread_id: None,
+                        model_selection: None,
+                        queue_if_running: false,
+                        attachments: Vec::new(),
+                    })
+                    .await;
+            });
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(
+                thread_id = %thread_id,
+                run_id = %failed_run_id,
+                error = %err,
+                "failed to record usage-limit retry note"
+            );
+        }
+    }
 }

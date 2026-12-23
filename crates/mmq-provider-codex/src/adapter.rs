@@ -531,6 +531,14 @@ impl ProviderAdapter for CodexProviderAdapter {
         {
             thread_params.insert("model".to_owned(), json!(input.model_selection.model));
         }
+        if let Some(instructions) = input
+            .developer_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            thread_params.insert("developerInstructions".to_owned(), json!(instructions));
+        }
 
         let thread_result = if let Some(existing_id) = input.native_thread_id.as_deref() {
             thread_params.insert("threadId".to_owned(), json!(existing_id));

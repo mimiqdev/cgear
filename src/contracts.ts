@@ -1260,6 +1260,7 @@ export interface ProviderOpenSessionInput {
   runtimePolicy: ProviderRuntimePolicy;
   nativeThreadId?: string;
   extraMcpServers?: McpServerConfig[];
+  developerInstructions?: string;
 }
 
 // --- adapter.rs ---

@@ -558,6 +558,7 @@ async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
                 runtime_policy: policy.clone(),
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -792,6 +793,7 @@ async fn open_session_wires_custom_mcp_servers_and_emits_token_usage() {
                 runtime_policy: base_policy(RuntimeMode::Auto),
                 native_thread_id: None,
                 extra_mcp_servers,
+                developer_instructions: None,
             },
             tx,
         )
@@ -922,6 +924,7 @@ async fn turn_start_passes_attachments_in_input() {
                 runtime_policy: base_policy(RuntimeMode::Auto),
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -1020,6 +1023,7 @@ async fn approval_question_steer_and_interrupt_round_trips() {
                 runtime_policy: base_policy(RuntimeMode::ApprovalRequired),
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
             },
             tx,
         )
@@ -1218,6 +1222,97 @@ async fn approval_question_steer_and_interrupt_round_trips() {
     }
 
     adapter.close_session(&session_id).await.expect("close");
+}
+
+#[tokio::test]
+async fn open_session_sends_developer_instructions_on_start_and_resume() {
+    let dir = TempDir::new("codex-dev-inst");
+    let params_log = dir.path().join("thread_params.jsonl");
+    let fake_codex = dir.path().join("fake-codex-dev-inst");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"userAgent": "fake"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m in ("thread/start", "thread/resume"):
+        with open({log:?}, "a", encoding="utf-8") as f:
+            f.write(json.dumps({{"method": m, "params": msg.get("params")}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"thread": {{"id": "codex-thread-dev-inst"}}}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+        log = params_log.to_string_lossy()
+    );
+    fs::write(&fake_codex, script).expect("write fake codex");
+    let mut perms = fs::metadata(&fake_codex).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_codex, perms).expect("chmod");
+
+    let adapter = CodexProviderAdapter::new(
+        CodexAdapterConfig::new(ProviderInstanceId::new("codex-test"))
+            .with_binary_path(fake_codex.to_str().unwrap()),
+    );
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let s1 = SessionId::new("sess-dev-1");
+    let t1 = ThreadId::new("thread-dev-1");
+    let instructions = "<mmq_instructions>\nbe concise\n</mmq_instructions>";
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: s1.clone(),
+                thread_id: t1.clone(),
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: base_policy(RuntimeMode::FullAccess),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: Some(instructions.to_owned()),
+            },
+            tx1,
+        )
+        .await
+        .expect("open thread/start");
+    adapter.close_session(&s1).await.expect("close s1");
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let s2 = SessionId::new("sess-dev-2");
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: s2.clone(),
+                thread_id: t1,
+                model_selection: ModelSelection {
+                    instance_id: adapter.instance_id().clone(),
+                    model: CODEX_DEFAULT_MODEL.to_owned(),
+                    options: vec![],
+                },
+                runtime_policy: base_policy(RuntimeMode::FullAccess),
+                native_thread_id: Some("codex-thread-dev-inst".to_owned()),
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: Some(instructions.to_owned()),
+            },
+            tx2,
+        )
+        .await
+        .expect("open thread/resume");
+    adapter.close_session(&s2).await.expect("close s2");
+
+    let lines: Vec<Value> = fs::read_to_string(&params_log)
+        .expect("read log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["method"], "thread/start");
+    assert_eq!(lines[0]["params"]["developerInstructions"], instructions);
+    assert_eq!(lines[1]["method"], "thread/resume");
+    assert_eq!(lines[1]["params"]["developerInstructions"], instructions);
 }
 
 #[tokio::test]

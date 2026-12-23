@@ -884,7 +884,7 @@ impl Orchestrator {
 
             let local_env =
                 ProjectionStore::get_or_init_environment_meta(tx, &display_name)?.environment_id;
-            let portable_items = bound_portable_items(&payload.transcript_items);
+            let portable_items = bound_portable_items(&payload.transcript_items, MAX_PORTABLE_BYTES);
             let mode = payload
                 .thread
                 .handoff
@@ -1060,9 +1060,19 @@ impl Orchestrator {
             ProjectionStore::list_turn_items(conn, thread_id)?
         };
 
-        let bounded = bound_portable_items(&items);
-        let summary = format_portable_context(&bounded);
+        let bounded = bound_portable_items(&items, MAX_PORTABLE_BYTES);
+        let summary = format_portable_context(&bounded, MAX_PORTABLE_BYTES);
         Ok((bounded, summary))
+    }
+
+    /// Formats a bounded portable digest of `items` (excluding any caller-filtered items
+    /// such as the currently starting run's user message) capped at `max_bytes`.
+    pub fn format_portable_context_digest(items: &[TurnItem], max_bytes: usize) -> Option<String> {
+        let bounded = bound_portable_items(items, max_bytes);
+        if bounded.is_empty() {
+            return None;
+        }
+        Some(format_portable_context_body(&bounded, max_bytes))
     }
 
     /// Enqueues an automatic restart continuation run while preserving any delegated task
@@ -4639,7 +4649,7 @@ fn check_handoff_mutation_lock(thread: &ThreadShell) -> Option<String> {
     }
 }
 
-fn bound_portable_items(items: &[TurnItem]) -> Vec<TurnItem> {
+fn bound_portable_items(items: &[TurnItem], max_bytes: usize) -> Vec<TurnItem> {
     let mut selected = Vec::new();
     let mut used_bytes = 0usize;
 
@@ -4688,14 +4698,18 @@ fn bound_portable_items(items: &[TurnItem]) -> Vec<TurnItem> {
         };
 
         let text_len = match &portable {
-            TurnItem::UserMessage { text, .. } | TurnItem::AssistantMessage { text, .. } => {
-                text.len()
-            }
+            TurnItem::UserMessage { text, .. } => text.len() + "\n\nUser:\n".len(),
+            TurnItem::AssistantMessage { text, .. } => text.len() + "\n\nAssistant:\n".len(),
             _ => 0,
         };
-        if used_bytes + text_len > MAX_PORTABLE_BYTES {
+        if used_bytes + text_len > max_bytes {
             if selected.is_empty() {
-                let budget = MAX_PORTABLE_BYTES;
+                let overhead = match &portable {
+                    TurnItem::UserMessage { .. } => "User:\n".len(),
+                    TurnItem::AssistantMessage { .. } => "Assistant:\n".len(),
+                    _ => 0,
+                };
+                let budget = max_bytes.saturating_sub(overhead);
                 let truncated = truncate_utf8_suffix(
                     match &portable {
                         TurnItem::UserMessage { text, .. }
@@ -4735,18 +4749,28 @@ fn truncate_utf8_suffix(text: &str, max_bytes: usize) -> String {
     text[start..].to_owned()
 }
 
-fn format_portable_context(items: &[TurnItem]) -> String {
-    let mut out = String::from(
-        "Imported conversation context from a previous environment. Use it as context; do not repeat it unless asked.",
-    );
+fn format_portable_context(items: &[TurnItem], max_bytes: usize) -> String {
+    let header =
+        "Imported conversation context from a previous environment. Use it as context; do not repeat it unless asked.";
+    let body = format_portable_context_body(items, max_bytes.saturating_sub(header.len() + 2));
+    if body.is_empty() {
+        header.to_owned()
+    } else {
+        format!("{header}\n\n{body}")
+    }
+}
+
+fn format_portable_context_body(items: &[TurnItem], max_bytes: usize) -> String {
+    let mut out = String::new();
     for item in items {
         let (label, text) = match item {
             TurnItem::UserMessage { text, .. } => ("User", text.as_str()),
             TurnItem::AssistantMessage { text, .. } => ("Assistant", text.as_str()),
             _ => continue,
         };
-        let chunk = format!("\n\n{label}:\n{text}");
-        if out.len() + chunk.len() > MAX_PORTABLE_BYTES {
+        let sep = if out.is_empty() { "" } else { "\n\n" };
+        let chunk = format!("{sep}{label}:\n{text}");
+        if out.len() + chunk.len() > max_bytes {
             break;
         }
         out.push_str(&chunk);
