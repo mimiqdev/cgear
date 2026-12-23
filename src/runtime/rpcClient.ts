@@ -1,5 +1,6 @@
 import { connect, type WebSocketConnection } from "websocket";
 
+import { PROTOCOL_VERSION } from "../contracts";
 import type {
   AuthorizedSessionInfo,
   ChatAttachment,
@@ -167,6 +168,71 @@ export class EnvironmentIdentityMismatchError extends Error {
     this.expectedEnvironmentId = expectedEnvironmentId;
     this.actualEnvironmentId = actualEnvironmentId;
   }
+}
+
+export type ProtocolVersionMismatchReason = "missing" | "invalid" | "older" | "newer";
+
+/** Raised when a server's `protocolVersion` does not strictly match `PROTOCOL_VERSION`. */
+export class ProtocolVersionMismatchError extends Error {
+  readonly expectedProtocolVersion: number;
+  readonly actualProtocolVersion: number | null;
+  readonly reason: ProtocolVersionMismatchReason;
+
+  constructor(
+    expectedProtocolVersion: number,
+    actualProtocolVersion: number | null,
+    reason: ProtocolVersionMismatchReason,
+    environmentName?: string,
+  ) {
+    const target =
+      environmentName !== undefined && environmentName.trim() !== ""
+        ? ` on "${environmentName}"`
+        : "";
+    let detail: string;
+    switch (reason) {
+      case "missing":
+        detail = `Server${target} did not report protocolVersion (expected ${expectedProtocolVersion}). Update the server to connect.`;
+        break;
+      case "invalid":
+        detail = `Server${target} reported an invalid protocolVersion (expected ${expectedProtocolVersion}).`;
+        break;
+      case "older":
+        detail = `Server${target} uses older protocolVersion ${actualProtocolVersion} (expected ${expectedProtocolVersion}). Update the server to connect.`;
+        break;
+      case "newer":
+        detail = `Server${target} uses newer protocolVersion ${actualProtocolVersion} (expected ${expectedProtocolVersion}). Update this client to connect.`;
+        break;
+    }
+    super(detail);
+    this.name = "ProtocolVersionMismatchError";
+    this.expectedProtocolVersion = expectedProtocolVersion;
+    this.actualProtocolVersion = actualProtocolVersion;
+    this.reason = reason;
+  }
+}
+
+/**
+ * Strictly requires `descriptor.protocolVersion === expectedVersion`.
+ * Does not default missing versions or negotiate legacy wire protocols.
+ */
+export function checkProtocolVersion(
+  descriptor: EnvironmentDescriptor,
+  expectedVersion: number = PROTOCOL_VERSION,
+): ProtocolVersionMismatchError | null {
+  const actual = (descriptor as { protocolVersion?: unknown }).protocolVersion;
+  if (actual === undefined || actual === null) {
+    return new ProtocolVersionMismatchError(expectedVersion, null, "missing", descriptor.name);
+  }
+  if (typeof actual !== "number" || !Number.isInteger(actual) || actual < 0) {
+    return new ProtocolVersionMismatchError(expectedVersion, null, "invalid", descriptor.name);
+  }
+  if (actual === expectedVersion) return null;
+  return new ProtocolVersionMismatchError(
+    expectedVersion,
+    actual,
+    actual > expectedVersion ? "newer" : "older",
+    descriptor.name,
+  );
 }
 
 function isAuthCode(code: string | null | undefined): boolean {
@@ -475,11 +541,13 @@ export async function fetchModels(
 export async function mintWsTicket(
   baseUrl: string,
   token: string,
+  signal?: AbortSignal,
 ): Promise<WsTicketResponse> {
   const payload = await requestJson<unknown>(joinUrl(baseUrl, "/api/ws-ticket"), {
     method: "POST",
     headers: authJsonHeaders(token),
     body: JSON.stringify({}),
+    ...(signal !== undefined ? { signal } : {}),
   });
   if (typeof payload === "string" && payload !== "") {
     return { ticket: payload };

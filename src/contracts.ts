@@ -1351,6 +1351,8 @@ export type ThreadStreamMessage =
 
 // --- rpc.rs ---
 
+export const PROTOCOL_VERSION = 1;
+
 export type AuthScope =
   | "orchestration:read"
   | "orchestration:operate"

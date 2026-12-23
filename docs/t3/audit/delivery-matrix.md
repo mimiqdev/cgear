@@ -16,7 +16,7 @@
 | [A18 配对授权](review-runtime.md#L18) | 服务 | 有基础 | A16 | 邀请过期、撤销和逐操作授权 |
 | [A19 凭据存储](review-runtime.md#L19) | 连接 | 有基础 | A18 | 分离凭据，退出清理与密钥环降级 |
 | [A42 线程状态同步](review-runtime.md#L27) | 运行 | [部分已测](a42-batch1.md) | - | 快照与增量序号去重 |
-| [A17 连接恢复](review-runtime.md#L17) | 连接 | 有基础 | A16、A42 | 重连补漏，离线不阻塞其他环境 |
+| [A17 连接恢复](review-runtime.md#L17) | 连接 | [部分已测](a17-batch1.md) | A16、A42 | 重连补漏，离线不阻塞其他环境 |
 | [A20 机器互联](review-runtime.md#L20) | 服务 | 有基础 | A17、A18 | 成对机器绑定与双向撤销 |
 | [A21 远端线程](review-runtime.md#L21) | 连接 | 有基础 | A20 | 远端订阅和审批保留执行主机 |
 | [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与幂等重试 |

@@ -282,7 +282,7 @@ async fn environment_descriptor(state: &AppState) -> Result<EnvironmentDescripto
         environment_id: meta.environment_id,
         name: meta.display_name,
         version: state.version.clone(),
-        protocol_version: 1,
+        protocol_version: cgear_contracts::PROTOCOL_VERSION,
         listen_addr: state.listen_addr.clone(),
         requires_pairing: true,
         providers,

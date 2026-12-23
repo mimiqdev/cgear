@@ -1,9 +1,12 @@
 import { mount } from "nsh";
 import { Window } from "nsh/desktop";
 
+import { clientRegistry } from "./runtime/registry";
+import { bindHostWakeups } from "./runtime/hostWakeups";
 import { Workspace } from "./ui/Workspace";
 
 function App() {
+  bindHostWakeups(reason => clientRegistry.notifyWakeup(reason));
   return (
     <Window
       id="main"

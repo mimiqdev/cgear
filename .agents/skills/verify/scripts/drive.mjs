@@ -78,7 +78,7 @@ function stopChild(child) {
   });
 }
 
-const runId = new Date().toISOString().replace(/[:.]/g, "-");
+const runId = new Date().toISOString().replace(/[:.]/g, "-") + "-" + crypto.randomUUID();
 const evidenceDir = path.join(repoRoot, ".agents/skills/verify/.evidence", runId);
 fs.mkdirSync(evidenceDir, { recursive: true });
 

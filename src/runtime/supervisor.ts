@@ -14,9 +14,11 @@ import { peerThreadKey, type ConnectionState, type EnvironmentStore } from "./en
 import {
   CommandRejectedError,
   EnvironmentIdentityMismatchError,
+  ProtocolVersionMismatchError,
   RpcWebSocket,
   buildHttpBaseUrl,
   buildWsUrl,
+  checkProtocolVersion,
   dispatchCommand as dispatchCommandHttp,
   fetchEnvironmentDescriptor,
   fetchPeerLinks,
@@ -27,6 +29,7 @@ import {
   isEndpointUnavailableError,
   mintWsTicket,
   type DirectTarget,
+  type RpcWebSocketError,
   type RpcWebSocketHandlers,
 } from "./rpcClient";
 
@@ -34,6 +37,31 @@ export const RETRY_BASE_DELAY_MS = 500;
 export const RETRY_MAX_DELAY_MS = 15_000;
 export const BACKOFF_RESET_AFTER_MS = 30_000;
 export const COMMAND_TIMEOUT_MS = 30_000;
+export const WAKEUP_PROBE_TIMEOUT_MS = 3_000;
+
+export type ConnectionWakeupReason =
+  | "network-online"
+  | "network-changed"
+  | "application-active"
+  | "application-active-long"
+  | "application-focused";
+
+export function resetsRetryBackoff(reason: ConnectionWakeupReason): boolean {
+  return reason !== "application-focused";
+}
+
+export function shouldResubscribeAfterWakeup(reason: ConnectionWakeupReason): boolean {
+  return (
+    reason === "network-online" ||
+    reason === "network-changed" ||
+    reason === "application-active" ||
+    reason === "application-active-long"
+  );
+}
+
+export function reachesConnectionSupervisor(reason: ConnectionWakeupReason): boolean {
+  return reason !== "application-focused";
+}
 
 /** Ported retry ladder: jittered, capped, 500ms floor up to 15s ceiling. */
 export function retryDelayMs(failureCount: number, random: number): number {
@@ -80,12 +108,24 @@ export interface EnvironmentSupervisorOptions {
   store: EnvironmentStore;
   wsPath?: string;
   initialSubscriptions?: SupervisorSubscriptionSnapshot;
+  /** Override for the wakeup liveness ping timeout (defaults to `WAKEUP_PROBE_TIMEOUT_MS`). */
+  wakeupProbeTimeoutMs?: number;
 }
+
+interface SocketScope {
+  active: boolean;
+}
+
+type SocketEndEvent =
+  | { kind: "closed"; error: RpcWebSocketError | null }
+  | { kind: "probe_timeout"; message: string }
+  | { kind: "superseded"; message: string };
 
 type AttemptOutcome =
   | { kind: "auth_error"; message: string }
+  | { kind: "protocol_error"; error: ProtocolVersionMismatchError }
   | { kind: "stopped" }
-  | { kind: "failure"; message: string; stable: boolean };
+  | { kind: "failure"; message: string; stable: boolean; immediateRetry?: boolean };
 
 /**
  * Single transport retry owner for one environment.
@@ -101,13 +141,25 @@ export class EnvironmentSupervisor {
   private readonly wsUrl: string;
   private readonly token: string;
   private readonly store: EnvironmentStore;
+  private readonly wakeupProbeTimeoutMs: number;
 
   private stopped = false;
   private running = false;
   private authFailed = false;
+  private protocolBlockedError: ProtocolVersionMismatchError | null = null;
   private hasConnected = false;
   private failureCount = 0;
+  private wokeDuringSetup = false;
   private socket: RpcWebSocket | null = null;
+  private socketScope: SocketScope | null = null;
+  private resolveActiveSocketEnd: ((event: SocketEndEvent) => void) | null = null;
+  private attemptAbort: AbortController | null = null;
+  private attemptGeneration = 0;
+  private loopGeneration = 0;
+  private wakeupProbeTimer: number | undefined;
+  private activeProbeTs: number | null = null;
+  private lastProbeTs = 0;
+  private pendingWakeupResubscribe = false;
   private subscribedThreadId: ThreadId | null = null;
   private readonly sideThreadSubscriptions = new Map<ThreadId, number>();
   private readonly peerThreadSubscriptions = new Map<string, PeerThreadSubscription>();
@@ -128,6 +180,10 @@ export class EnvironmentSupervisor {
     this.wsUrl = buildWsUrl(target, options.wsPath);
     this.token = options.token;
     this.store = options.store;
+    this.wakeupProbeTimeoutMs = Math.max(
+      1,
+      options.wakeupProbeTimeoutMs ?? WAKEUP_PROBE_TIMEOUT_MS,
+    );
     if (options.initialSubscriptions !== undefined) {
       this.subscribedThreadId = options.initialSubscriptions.subscribedThreadId;
       for (const [threadId, count] of options.initialSubscriptions.sideThreadSubscriptions) {
@@ -171,15 +227,28 @@ export class EnvironmentSupervisor {
     return this.stopped;
   }
 
+  get protocolError(): ProtocolVersionMismatchError | null {
+    return this.protocolBlockedError;
+  }
+
+  get isProtocolBlocked(): boolean {
+    return this.protocolBlockedError !== null;
+  }
+
   start(): void {
-    if (this.stopped || this.running || this.authFailed) return;
+    if (this.stopped || this.running || this.authFailed || this.protocolBlockedError !== null) {
+      return;
+    }
     this.running = true;
+    const loopGen = ++this.loopGeneration;
     if (!this.hasConnected && this.failureCount === 0) {
       this.setConnectionState("connecting");
     }
-    void this.runLoop().catch((error) => {
-      this.running = false;
-      if (!this.stopped) {
+    void this.runLoop(loopGen).catch((error) => {
+      if (this.loopGeneration === loopGen) {
+        this.running = false;
+      }
+      if (!this.stopped && this.loopGeneration === loopGen) {
         console.error("Environment supervisor loop failed:", error);
         this.setConnectionState("reconnecting", messageOf(error));
       }
@@ -190,10 +259,16 @@ export class EnvironmentSupervisor {
     if (this.stopped) return;
     this.stopped = true;
     this.running = false;
+    this.loopGeneration += 1;
+    this.attemptGeneration += 1;
     this.connectGeneration += 1;
+    this.abortAttempt();
+    this.cancelWakeupProbe();
     this.cancelSleep("stopped");
-    const socket = this.socket;
-    this.socket = null;
+    const socket = this.detachActiveSocket({
+      kind: "superseded",
+      message: "Environment connection stopped.",
+    });
     if (socket !== null) {
       await socket.close().catch(() => undefined);
     }
@@ -203,9 +278,20 @@ export class EnvironmentSupervisor {
     }
   }
 
-  /** Skips the current backoff wait (ignored in auth_error / stopped). */
+  /**
+   * Skips the current backoff wait (ignored in `auth_error` / `stopped`).
+   * Clears a protocol-version block so an explicit user retry can re-probe
+   * `/api/environment` without leaking credentials.
+   */
   retryNow(): void {
     if (this.stopped || this.authFailed) return;
+    if (this.protocolBlockedError !== null) {
+      this.protocolBlockedError = null;
+      this.failureCount = 0;
+      this.start();
+      return;
+    }
+    this.failureCount = 0;
     if (this.retryTimer !== undefined || this.sleepResolve !== null) {
       this.cancelSleep("retry");
       return;
@@ -216,14 +302,60 @@ export class EnvironmentSupervisor {
   }
 
   /**
+   * Handles network recovery or application wakeups: resets retry backoff,
+   * probes an apparently-open socket (resubscribing with committed cursors on
+   * pong, replacing immediately on timeout), and interrupts hung setup attempts
+   * after long suspensions.
+   */
+  notifyWakeup(reason: ConnectionWakeupReason): void {
+    if (
+      this.stopped ||
+      this.authFailed ||
+      this.protocolBlockedError !== null ||
+      !reachesConnectionSupervisor(reason)
+    ) {
+      return;
+    }
+    if (resetsRetryBackoff(reason)) {
+      this.failureCount = 0;
+    }
+    if (this.retryTimer !== undefined || this.sleepResolve !== null) {
+      this.cancelSleep("retry");
+      return;
+    }
+    const socket = this.socket;
+    if (socket !== null && socket.isOpen) {
+      if (shouldResubscribeAfterWakeup(reason)) {
+        this.pendingWakeupResubscribe = true;
+      }
+      this.startWakeupProbe(socket, this.connectGeneration);
+      return;
+    }
+    if (this.running) {
+      if (resetsRetryBackoff(reason)) {
+        this.wokeDuringSetup = true;
+      }
+      if (reason === "application-active-long") {
+        this.attemptGeneration += 1;
+        this.abortAttempt();
+      }
+      return;
+    }
+    this.start();
+  }
+
+  /**
    * Dispatches an orchestration command over the live socket when connected,
    * falling back to the direct HTTP endpoint otherwise (or if the socket drops
    * before a result arrives). The command's `commandId` makes the fallback
    * idempotent on the server.
    */
   async dispatchCommand(command: OrchestrationCommand): Promise<CommandReceipt> {
+    if (this.protocolBlockedError !== null) {
+      throw this.protocolBlockedError;
+    }
     const socket = this.socket;
-    if (socket !== null && socket.isOpen && !this.stopped) {
+    if (socket !== null && socket.isOpen && !this.stopped && !this.authFailed) {
       const requestId = crypto.randomUUID();
       try {
         return await this.dispatchOverSocket(socket, requestId, command);
@@ -238,9 +370,15 @@ export class EnvironmentSupervisor {
           this.enterAuthError(messageOf(error));
           throw error;
         }
+        if (this.protocolBlockedError !== null || this.authFailed || this.stopped) {
+          throw error;
+        }
         // Transport failed before a receipt: fall through to the HTTP endpoint
         // with the same commandId, which the server deduplicates.
       }
+    }
+    if (this.protocolBlockedError !== null) {
+      throw this.protocolBlockedError;
     }
     try {
       return await dispatchCommandHttp(this.baseUrl, this.token, command);
@@ -369,21 +507,44 @@ export class EnvironmentSupervisor {
     }
   }
 
-  private async runLoop(): Promise<void> {
+  private async runLoop(loopGen: number): Promise<void> {
     try {
-      while (!this.stopped && !this.authFailed) {
+      while (
+        !this.stopped &&
+        !this.authFailed &&
+        this.protocolBlockedError === null &&
+        this.loopGeneration === loopGen
+      ) {
+        this.wokeDuringSetup = false;
         const nextState: ConnectionState =
           this.hasConnected || this.failureCount > 0 ? "reconnecting" : "connecting";
         this.setConnectionState(nextState);
 
         const outcome = await this.runAttempt();
-        if (this.stopped) break;
+        if (
+          this.stopped ||
+          this.authFailed ||
+          this.protocolBlockedError !== null ||
+          this.loopGeneration !== loopGen
+        ) {
+          break;
+        }
         if (outcome.kind === "auth_error") {
           this.enterAuthError(outcome.message);
           break;
         }
-        if (this.authFailed) break;
+        if (outcome.kind === "protocol_error") {
+          this.enterProtocolError(outcome.error);
+          break;
+        }
         if (outcome.kind === "stopped") break;
+
+        if (outcome.immediateRetry === true || this.wokeDuringSetup) {
+          this.wokeDuringSetup = false;
+          this.failureCount = 0;
+          this.setConnectionState("reconnecting", outcome.message);
+          continue;
+        }
 
         if (outcome.stable) {
           this.failureCount = 0;
@@ -393,176 +554,455 @@ export class EnvironmentSupervisor {
         this.setConnectionState("reconnecting", outcome.message);
 
         const reason = await this.sleep(delayMs);
-        if (reason === "stopped" || this.stopped || this.authFailed) break;
+        if (
+          reason === "stopped" ||
+          this.stopped ||
+          this.authFailed ||
+          this.protocolBlockedError !== null ||
+          this.loopGeneration !== loopGen
+        ) {
+          break;
+        }
       }
     } finally {
-      this.running = false;
+      if (this.loopGeneration === loopGen) {
+        this.running = false;
+      }
     }
   }
 
   private async runAttempt(): Promise<AttemptOutcome> {
-    let descriptor: EnvironmentDescriptor;
-    try {
-      descriptor = await fetchEnvironmentDescriptor(this.baseUrl);
-    } catch (error) {
-      if (this.stopped || this.authFailed) return { kind: "stopped" };
-      if (isAuthHttpError(error)) {
-        return { kind: "auth_error", message: messageOf(error) };
-      }
-      return { kind: "failure", message: messageOf(error), stable: false };
-    }
-
-    if (this.stopped || this.authFailed) return { kind: "stopped" };
-    if (descriptor.environmentId !== this.environmentId) {
-      const mismatch = new EnvironmentIdentityMismatchError(
-        this.environmentId,
-        descriptor.environmentId,
-      );
-      return { kind: "failure", message: mismatch.message, stable: false };
-    }
-
-    let ticket: string | undefined;
+    const attemptGen = ++this.attemptGeneration;
+    const attemptAbort = new AbortController();
+    this.attemptAbort = attemptAbort;
+    // Supplying a cancellation signal bypasses the HTTP client's default timeout.
+    const setupTimer = setTimeout(() => attemptAbort.abort(), 15_000);
 
     try {
-      const ticketResponse = await mintWsTicket(this.baseUrl, this.token);
-      ticket = ticketResponse.ticket;
-    } catch (error) {
-      if (this.stopped || this.authFailed) return { kind: "stopped" };
-      if (isAuthHttpError(error)) {
-        return { kind: "auth_error", message: messageOf(error) };
-      }
-      if (!isEndpointUnavailableError(error)) {
+      let descriptor: EnvironmentDescriptor;
+      try {
+        descriptor = await fetchEnvironmentDescriptor(this.baseUrl, attemptAbort.signal);
+      } catch (error) {
+        if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
+          return { kind: "stopped" };
+        }
+        if (attemptGen !== this.attemptGeneration) {
+          return {
+            kind: "failure",
+            message: "Connection attempt superseded.",
+            stable: false,
+            immediateRetry: true,
+          };
+        }
+        if (isAuthHttpError(error)) {
+          return { kind: "auth_error", message: messageOf(error) };
+        }
         return { kind: "failure", message: messageOf(error), stable: false };
       }
-    }
 
-    if (this.stopped || this.authFailed) return { kind: "stopped" };
+      if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
+        return { kind: "stopped" };
+      }
+      if (attemptGen !== this.attemptGeneration) {
+        return {
+          kind: "failure",
+          message: "Connection attempt superseded.",
+          stable: false,
+          immediateRetry: true,
+        };
+      }
+      if (descriptor.environmentId !== this.environmentId) {
+        const mismatch = new EnvironmentIdentityMismatchError(
+          this.environmentId,
+          descriptor.environmentId,
+        );
+        return { kind: "failure", message: mismatch.message, stable: false };
+      }
+      const protocolError = checkProtocolVersion(descriptor);
+      if (protocolError !== null) {
+        return { kind: "protocol_error", error: protocolError };
+      }
 
-    let socket: RpcWebSocket | null = null;
-    let connectError: unknown = null;
-    const attempts: Array<string | undefined> =
-      ticket !== undefined ? [ticket, undefined] : [undefined];
-    for (const attemptTicket of attempts) {
+      let ticket: string | undefined;
+
       try {
-        socket = await RpcWebSocket.connect({
-          wsUrl: this.wsUrl,
-          token: this.token,
-          ...(attemptTicket !== undefined ? { ticket: attemptTicket } : {}),
-          handlers: this.createSocketHandlers(),
-        });
-        break;
+        const ticketResponse = await mintWsTicket(
+          this.baseUrl,
+          this.token,
+          attemptAbort.signal,
+        );
+        ticket = ticketResponse.ticket;
       } catch (error) {
-        connectError = error;
-        // A ticket failure falls through to the Authorization-header attempt.
-        if (attemptTicket === undefined) break;
+        if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
+          return { kind: "stopped" };
+        }
+        if (attemptGen !== this.attemptGeneration) {
+          return {
+            kind: "failure",
+            message: "Connection attempt superseded.",
+            stable: false,
+            immediateRetry: true,
+          };
+        }
+        if (isAuthHttpError(error)) {
+          return { kind: "auth_error", message: messageOf(error) };
+        }
+        if (!isEndpointUnavailableError(error)) {
+          return { kind: "failure", message: messageOf(error), stable: false };
+        }
       }
-    }
-    if (socket === null) {
-      if (this.stopped || this.authFailed) return { kind: "stopped" };
-      if (isAuthTransportError(connectError)) {
-        return { kind: "auth_error", message: messageOf(connectError) };
-      }
-      const probe = await this.probeAuth();
-      if (this.stopped || this.authFailed) return { kind: "stopped" };
-      if (probe === "auth_error") {
-        return { kind: "auth_error", message: messageOf(connectError) };
-      }
-      return { kind: "failure", message: messageOf(connectError), stable: false };
-    }
 
-    if (this.stopped || this.authFailed) {
+      if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
+        return { kind: "stopped" };
+      }
+      if (attemptGen !== this.attemptGeneration) {
+        return {
+          kind: "failure",
+          message: "Connection attempt superseded.",
+          stable: false,
+          immediateRetry: true,
+        };
+      }
+
+      let socket: RpcWebSocket | null = null;
+      let socketGeneration = this.connectGeneration;
+      let socketScope: SocketScope | null = null;
+      let connectError: unknown = null;
+      const attempts: Array<string | undefined> =
+        ticket !== undefined ? [ticket, undefined] : [undefined];
+      for (const attemptTicket of attempts) {
+        if (
+          this.stopped ||
+          this.authFailed ||
+          this.protocolBlockedError !== null ||
+          attemptGen !== this.attemptGeneration
+        ) {
+          break;
+        }
+        const candidateGeneration = ++this.connectGeneration;
+        const candidateScope: SocketScope = { active: true };
+        const isCurrent = (): boolean =>
+          candidateScope.active &&
+          !this.stopped &&
+          !this.authFailed &&
+          this.protocolBlockedError === null &&
+          this.connectGeneration === candidateGeneration;
+        try {
+          socket = await RpcWebSocket.connect({
+            wsUrl: this.wsUrl,
+            token: this.token,
+            ...(attemptTicket !== undefined ? { ticket: attemptTicket } : {}),
+            handlers: this.createSocketHandlers(isCurrent, candidateGeneration),
+          });
+          socketGeneration = candidateGeneration;
+          socketScope = candidateScope;
+          break;
+        } catch (error) {
+          candidateScope.active = false;
+          connectError = error;
+          // A ticket failure falls through to the Authorization-header attempt.
+          if (attemptTicket === undefined) break;
+        }
+      }
+      if (
+        this.stopped ||
+        this.authFailed ||
+        this.protocolBlockedError !== null
+      ) {
+        if (socketScope !== null) socketScope.active = false;
+        if (socket !== null) await socket.close().catch(() => undefined);
+        return { kind: "stopped" };
+      }
+      if (attemptGen !== this.attemptGeneration) {
+        if (socketScope !== null) socketScope.active = false;
+        if (socket !== null) await socket.close().catch(() => undefined);
+        return {
+          kind: "failure",
+          message: "Connection attempt superseded.",
+          stable: false,
+          immediateRetry: true,
+        };
+      }
+      if (socket === null || socketScope === null) {
+        if (isAuthTransportError(connectError)) {
+          return { kind: "auth_error", message: messageOf(connectError) };
+        }
+        const probe = await this.probeAuth(attemptAbort.signal);
+        if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
+          return { kind: "stopped" };
+        }
+        if (attemptGen !== this.attemptGeneration) {
+          return {
+            kind: "failure",
+            message: "Connection attempt superseded.",
+            stable: false,
+            immediateRetry: true,
+          };
+        }
+        if (probe === "auth_error") {
+          return { kind: "auth_error", message: messageOf(connectError) };
+        }
+        return { kind: "failure", message: messageOf(connectError), stable: false };
+      }
+
+      clearTimeout(setupTimer);
+      this.socket = socket;
+      this.socketScope = socketScope;
+      this.hasConnected = true;
+      const connectedAt = performance.now();
+      let resolveEnded!: (event: SocketEndEvent) => void;
+      const socketEnded = new Promise<SocketEndEvent>((resolve) => {
+        resolveEnded = resolve;
+      });
+      this.resolveActiveSocketEnd = resolveEnded;
+
+      batch(() => {
+        this.store.connectionState.set("connected");
+        this.store.lastError.set(null);
+      });
+
+      try {
+        await this.subscribeInitial(socket, socketGeneration);
+      } catch {
+        // A failed write means the socket is going away; socket.closed reports it.
+      }
+      if (this.isSocketCurrent(socket, socketGeneration)) {
+        void this.refreshMetadata(socketGeneration, descriptor);
+      }
+
+      const endEvent = await Promise.race<SocketEndEvent>([
+        socket.closed.then((error) => ({ kind: "closed", error })),
+        socketEnded,
+      ]);
+      if (this.resolveActiveSocketEnd === resolveEnded) {
+        this.resolveActiveSocketEnd = null;
+      }
+      this.cancelWakeupProbe();
+      socketScope.active = false;
+      if (this.socket === socket) {
+        this.socket = null;
+        this.socketScope = null;
+      }
+
+      if (endEvent.kind === "probe_timeout" || endEvent.kind === "superseded") {
+        this.rejectPendingCommands(new Error(endEvent.message));
+        void socket.close().catch(() => undefined);
+        if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
+          return { kind: "stopped" };
+        }
+        return {
+          kind: "failure",
+          message: endEvent.message,
+          stable: true,
+          immediateRetry: true,
+        };
+      }
+
+      const closeError = endEvent.error;
+      this.rejectPendingCommands(new Error(closeError?.message ?? "Connection closed."));
       await socket.close().catch(() => undefined);
-      return { kind: "stopped" };
+      const stable = performance.now() - connectedAt >= BACKOFF_RESET_AFTER_MS;
+
+      if (this.stopped || this.authFailed || this.protocolBlockedError !== null) {
+        return { kind: "stopped" };
+      }
+      if (closeError?.authFailure === true) {
+        return { kind: "auth_error", message: closeError.message };
+      }
+      return {
+        kind: "failure",
+        message: closeError?.message ?? "Connection closed.",
+        stable,
+      };
+    } finally {
+      clearTimeout(setupTimer);
+      if (this.attemptAbort === attemptAbort) {
+        this.attemptAbort = null;
+      }
     }
-
-    this.socket = socket;
-    this.hasConnected = true;
-    const generation = ++this.connectGeneration;
-    const connectedAt = performance.now();
-    batch(() => {
-      this.store.connectionState.set("connected");
-      this.store.lastError.set(null);
-    });
-
-    try {
-      await this.subscribeInitial(socket);
-    } catch {
-      // A failed write means the socket is going away; socket.closed reports it.
-    }
-    void this.refreshMetadata(generation, descriptor);
-
-    const closeError = await socket.closed;
-    if (this.socket === socket) this.socket = null;
-    this.rejectPendingCommands(new Error(closeError?.message ?? "Connection closed."));
-    await socket.close().catch(() => undefined);
-    const stable = performance.now() - connectedAt >= BACKOFF_RESET_AFTER_MS;
-
-    if (this.stopped) return { kind: "stopped" };
-    if (closeError?.authFailure === true) {
-      return { kind: "auth_error", message: closeError.message };
-    }
-    return {
-      kind: "failure",
-      message: closeError?.message ?? "Connection closed.",
-      stable,
-    };
   }
 
-  private async subscribeInitial(socket: RpcWebSocket): Promise<void> {
-    const shellSeq = this.store.shellSeq();
-    await socket.subscribeShell(shellSeq > 0 ? shellSeq : undefined);
+  private isSocketCurrent(socket: RpcWebSocket, socketGeneration: number): boolean {
+    return (
+      !this.stopped &&
+      !this.authFailed &&
+      this.protocolBlockedError === null &&
+      this.socket === socket &&
+      this.connectGeneration === socketGeneration
+    );
+  }
 
-    const threadId = this.store.activeThreadId() ?? this.subscribedThreadId;
-    if (threadId !== null) {
-      this.subscribedThreadId = threadId;
-      const threadSeq = this.store.getThreadSeq(threadId);
-      await socket.subscribeThread(threadId, threadSeq > 0 ? threadSeq : undefined);
-    }
-
-    for (const sideThreadId of this.sideThreadSubscriptions.keys()) {
-      if (sideThreadId === threadId) continue;
-      const sideSeq = this.store.getThreadSeq(sideThreadId);
-      await socket.subscribeThread(sideThreadId, sideSeq > 0 ? sideSeq : undefined);
-    }
-
-    for (const subscription of this.peerThreadSubscriptions.values()) {
-      const seq = this.store.getPeerThreadSeq(subscription.linkId, subscription.remoteThreadId);
-      await socket.subscribePeerThread(
-        subscription.linkId,
-        subscription.remoteThreadId,
-        seq > 0 ? seq : undefined,
-      );
-    }
-
+  private async subscribeInitial(
+    socket: RpcWebSocket,
+    socketGeneration: number,
+  ): Promise<void> {
+    await this.resubscribeStreams(socket, socketGeneration);
     for (const [terminalId, terminalThreadId] of this.activeTerminals) {
+      if (!this.isSocketCurrent(socket, socketGeneration)) return;
       await socket.terminalAttach(terminalThreadId, terminalId);
     }
   }
 
-  private createSocketHandlers(): RpcWebSocketHandlers {
+  /**
+   * Re-subscribes the shell, main thread, side threads, and peer threads using
+   * each stream's last committed sequence without re-attaching live terminals.
+   */
+  private async resubscribeStreams(
+    socket: RpcWebSocket,
+    socketGeneration: number,
+  ): Promise<void> {
+    try {
+      if (!this.isSocketCurrent(socket, socketGeneration)) return;
+      const shellSeq = this.store.shellSeq();
+      await socket.subscribeShell(shellSeq > 0 ? shellSeq : undefined);
+
+      const threadId = this.store.activeThreadId() ?? this.subscribedThreadId;
+      if (threadId !== null) {
+        if (!this.isSocketCurrent(socket, socketGeneration)) return;
+        this.subscribedThreadId = threadId;
+        const threadSeq = this.store.getThreadSeq(threadId);
+        await socket.subscribeThread(threadId, threadSeq > 0 ? threadSeq : undefined);
+      }
+
+      for (const sideThreadId of this.sideThreadSubscriptions.keys()) {
+        if (sideThreadId === threadId) continue;
+        if (!this.isSocketCurrent(socket, socketGeneration)) return;
+        const sideSeq = this.store.getThreadSeq(sideThreadId);
+        await socket.subscribeThread(sideThreadId, sideSeq > 0 ? sideSeq : undefined);
+      }
+
+      for (const subscription of this.peerThreadSubscriptions.values()) {
+        if (!this.isSocketCurrent(socket, socketGeneration)) return;
+        const seq = this.store.getPeerThreadSeq(
+          subscription.linkId,
+          subscription.remoteThreadId,
+        );
+        await socket.subscribePeerThread(
+          subscription.linkId,
+          subscription.remoteThreadId,
+          seq > 0 ? seq : undefined,
+        );
+      }
+    } catch {
+      // A failed write means the socket is going away; socket.closed reports it.
+    }
+  }
+
+  private createSocketHandlers(
+    isCurrent: () => boolean,
+    socketGeneration: number,
+  ): RpcWebSocketHandlers {
     return {
       onShellMessage: (message) => {
-        if (!this.stopped) this.store.applyShellMessage(message);
+        if (isCurrent()) this.store.applyShellMessage(message);
       },
       onThreadMessage: (threadId, message) => {
-        if (!this.stopped) this.store.applyThreadMessage(threadId, message);
+        if (isCurrent()) this.store.applyThreadMessage(threadId, message);
       },
       onCommandResult: (requestId, receipt) => {
-        this.settleCommand(requestId, receipt);
+        if (isCurrent()) this.settleCommand(requestId, receipt);
       },
       onError: (error, requestId) => {
-        this.handleServerError(error, requestId);
+        if (isCurrent()) this.handleServerError(error, requestId);
       },
       onTerminalOutput: (terminalId, data) => {
-        if (!this.stopped) this.store.applyTerminalOutput(terminalId, data);
+        if (isCurrent()) this.store.applyTerminalOutput(terminalId, data);
       },
       onTerminalExit: (terminalId, exitCode) => {
-        if (!this.stopped) this.store.applyTerminalExit(terminalId, exitCode);
+        if (isCurrent()) this.store.applyTerminalExit(terminalId, exitCode);
       },
       onPeerThreadEvent: (linkId, remoteThreadId, message) => {
-        if (!this.stopped) this.store.applyPeerThreadMessage(linkId, remoteThreadId, message);
+        if (isCurrent()) this.store.applyPeerThreadMessage(linkId, remoteThreadId, message);
+      },
+      onPong: (ts) => {
+        if (isCurrent()) this.handlePong(socketGeneration, ts);
       },
     };
+  }
+
+  private startWakeupProbe(socket: RpcWebSocket, socketGeneration: number): void {
+    if (this.wakeupProbeTimer !== undefined) return;
+    if (!this.isSocketCurrent(socket, socketGeneration)) return;
+    const now = Date.now();
+    const probeTs = now > this.lastProbeTs ? now : this.lastProbeTs + 1;
+    this.lastProbeTs = probeTs;
+    this.activeProbeTs = probeTs;
+    this.wakeupProbeTimer = setTimeout(() => {
+      this.failActiveProbe(
+        socket,
+        socketGeneration,
+        "Connection probe timed out after wakeup.",
+      );
+    }, this.wakeupProbeTimeoutMs);
+    void socket.ping(probeTs).catch(() => {
+      this.failActiveProbe(
+        socket,
+        socketGeneration,
+        "Connection probe failed after wakeup.",
+      );
+    });
+  }
+
+  private handlePong(socketGeneration: number, ts: number): void {
+    if (
+      this.stopped ||
+      this.authFailed ||
+      this.protocolBlockedError !== null ||
+      this.connectGeneration !== socketGeneration
+    ) {
+      return;
+    }
+    if (this.activeProbeTs === null || ts !== this.activeProbeTs) return;
+    const shouldResubscribe = this.pendingWakeupResubscribe;
+    this.cancelWakeupProbe();
+    this.failureCount = 0;
+    const socket = this.socket;
+    if (shouldResubscribe && socket !== null && socket.isOpen) {
+      void this.resubscribeStreams(socket, socketGeneration);
+      void this.refreshMetadata(socketGeneration);
+    }
+  }
+
+  private failActiveProbe(
+    socket: RpcWebSocket,
+    socketGeneration: number,
+    message: string,
+  ): void {
+    if (!this.isSocketCurrent(socket, socketGeneration)) return;
+    this.cancelWakeupProbe();
+    this.failureCount = 0;
+    this.connectGeneration += 1;
+    this.detachActiveSocket({ kind: "probe_timeout", message });
+    this.rejectPendingCommands(new Error(message));
+    this.setConnectionState("reconnecting", message);
+    void socket.close().catch(() => undefined);
+  }
+
+  private cancelWakeupProbe(): void {
+    if (this.wakeupProbeTimer !== undefined) {
+      clearTimeout(this.wakeupProbeTimer);
+      this.wakeupProbeTimer = undefined;
+    }
+    this.activeProbeTs = null;
+    this.pendingWakeupResubscribe = false;
+  }
+
+  private abortAttempt(): void {
+    const controller = this.attemptAbort;
+    this.attemptAbort = null;
+    controller?.abort();
+  }
+
+  private detachActiveSocket(event: SocketEndEvent): RpcWebSocket | null {
+    const scope = this.socketScope;
+    this.socketScope = null;
+    if (scope !== null) scope.active = false;
+    const socket = this.socket;
+    this.socket = null;
+    const resolveEnded = this.resolveActiveSocketEnd;
+    this.resolveActiveSocketEnd = null;
+    resolveEnded?.(event);
+    return socket;
   }
 
   private dispatchOverSocket(
@@ -622,9 +1062,9 @@ export class EnvironmentSupervisor {
     this.pendingCommands.clear();
   }
 
-  private async probeAuth(): Promise<"ok" | "auth_error" | "unknown"> {
+  private async probeAuth(signal?: AbortSignal): Promise<"ok" | "auth_error" | "unknown"> {
     try {
-      await fetchProviders(this.baseUrl, this.token);
+      await fetchProviders(this.baseUrl, this.token, signal);
       return "ok";
     } catch (error) {
       return isAuthHttpError(error) ? "auth_error" : "unknown";
@@ -637,12 +1077,23 @@ export class EnvironmentSupervisor {
   ): Promise<void> {
     try {
       const descriptor = initialDescriptor ?? (await fetchEnvironmentDescriptor(this.baseUrl));
-      if (this.stopped || generation !== this.connectGeneration) return;
+      if (
+        this.stopped ||
+        this.authFailed ||
+        this.protocolBlockedError !== null ||
+        generation !== this.connectGeneration
+      ) {
+        return;
+      }
       if (descriptor.environmentId !== this.environmentId) {
         throw new EnvironmentIdentityMismatchError(
           this.environmentId,
           descriptor.environmentId,
         );
+      }
+      const protocolError = checkProtocolVersion(descriptor);
+      if (protocolError !== null) {
+        throw protocolError;
       }
       this.store.setDescriptor(descriptor);
       const descriptorProviders = descriptor.providers ?? [];
@@ -650,13 +1101,38 @@ export class EnvironmentSupervisor {
         this.store.setProviders(descriptorProviders);
       }
       const providers = await fetchProviders(this.baseUrl, this.token);
-      if (this.stopped || generation !== this.connectGeneration) return;
+      if (
+        this.stopped ||
+        this.authFailed ||
+        this.protocolBlockedError !== null ||
+        generation !== this.connectGeneration
+      ) {
+        return;
+      }
       this.store.setProviders(providers);
       const peerLinks = await fetchPeerLinks(this.baseUrl, this.token);
-      if (this.stopped || generation !== this.connectGeneration) return;
+      if (
+        this.stopped ||
+        this.authFailed ||
+        this.protocolBlockedError !== null ||
+        generation !== this.connectGeneration
+      ) {
+        return;
+      }
       this.store.setPeerLinks(peerLinks);
     } catch (error) {
-      if (this.stopped || generation !== this.connectGeneration) return;
+      if (
+        this.stopped ||
+        this.authFailed ||
+        this.protocolBlockedError !== null ||
+        generation !== this.connectGeneration
+      ) {
+        return;
+      }
+      if (error instanceof ProtocolVersionMismatchError) {
+        this.enterProtocolError(error);
+        return;
+      }
       if (error instanceof EnvironmentIdentityMismatchError) {
         this.store.lastError.set(error.message);
         const socket = this.socket;
@@ -665,20 +1141,42 @@ export class EnvironmentSupervisor {
       }
       if (isAuthHttpError(error)) {
         this.enterAuthError(messageOf(error));
-        const socket = this.socket;
-        if (socket !== null) await socket.close().catch(() => undefined);
+        return;
       }
       // Metadata refresh is best-effort; the live stream stays open.
     }
   }
 
+  private enterProtocolError(error: ProtocolVersionMismatchError): void {
+    if (this.stopped || this.authFailed || this.protocolBlockedError !== null) return;
+    this.protocolBlockedError = error;
+    this.running = false;
+    this.loopGeneration += 1;
+    this.attemptGeneration += 1;
+    this.connectGeneration += 1;
+    this.abortAttempt();
+    this.cancelWakeupProbe();
+    this.cancelSleep("stopped");
+    this.setConnectionState("disconnected", error.message);
+    const socket = this.detachActiveSocket({ kind: "superseded", message: error.message });
+    if (socket !== null) {
+      void socket.close().catch(() => undefined);
+    }
+    this.rejectPendingCommands(error);
+  }
+
   private enterAuthError(message: string): void {
     if (this.stopped || this.authFailed) return;
     this.authFailed = true;
+    this.running = false;
+    this.loopGeneration += 1;
+    this.attemptGeneration += 1;
+    this.connectGeneration += 1;
+    this.abortAttempt();
+    this.cancelWakeupProbe();
     this.cancelSleep("stopped");
     this.setConnectionState("auth_error", message);
-    const socket = this.socket;
-    this.socket = null;
+    const socket = this.detachActiveSocket({ kind: "superseded", message });
     if (socket !== null) {
       void socket.close().catch(() => undefined);
     }

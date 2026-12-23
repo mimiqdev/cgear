@@ -10,6 +10,8 @@ use crate::permissions::RuntimeMode;
 use crate::provider::ProviderInstanceDescriptor;
 use crate::workspace::TerminalId;
 
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// Direct-IP authorization scopes (no T3 Connect / relay / guest-share scopes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AuthScope {

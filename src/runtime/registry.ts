@@ -73,6 +73,7 @@ import {
   buildAttachmentUrl,
   buildHttpBaseUrl,
   cancelThreadHandoff as cancelThreadHandoffHttp,
+  checkProtocolVersion,
   checkoutVcsBranch as checkoutVcsBranchHttp,
   commitVcsChanges as commitVcsChangesHttp,
   createMcpServer as createMcpServerHttp,
@@ -180,6 +181,7 @@ import {
 } from "./storage";
 import {
   EnvironmentSupervisor,
+  type ConnectionWakeupReason,
   type SupervisorSubscriptionSnapshot,
 } from "./supervisor";
 
@@ -507,6 +509,10 @@ export class ClientRegistry {
         expectedEnvironmentId,
         response.environment.environmentId,
       );
+    }
+    const protocolError = checkProtocolVersion(response.environment);
+    if (protocolError !== null) {
+      throw protocolError;
     }
 
     const saved: SavedEnvironment = {
@@ -906,6 +912,24 @@ export class ClientRegistry {
 
   retryEnvironment(environmentId: EnvironmentId): void {
     this.connections.get(environmentId)?.supervisor.retryNow();
+  }
+
+  /**
+   * Broadcasts a network or application wakeup event to every registered
+   * environment supervisor independently so an offline or blocked host never
+   * delays recovery of other environments.
+   */
+  notifyWakeup(reason: ConnectionWakeupReason): void {
+    for (const connection of this.connections.values()) {
+      try {
+        connection.supervisor.notifyWakeup(reason);
+      } catch (error) {
+        console.error(
+          `Failed to notify wakeup for environment ${connection.environmentId}:`,
+          error,
+        );
+      }
+    }
   }
 
   // --- preferences ---------------------------------------------------------

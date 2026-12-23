@@ -77,6 +77,7 @@ export async function checkRePair({ baseUrl, code, mintCode, record }) {
     record("re-pair-session", first.environment.environmentId === second.environment.environmentId
       && first.sessionId !== second.sessionId, "same environment, new session");
     record("re-pair-draft", await draft.inputValue() === "keep through re-pair", "draft preserved");
+    const reopened = page.waitForEvent("websocket");
     const connected = page.waitForResponse(res => res.url() === next + "/api/providers" && res.ok());
     await page.reload();
     await connected;
@@ -85,6 +86,27 @@ export async function checkRePair({ baseUrl, code, mintCode, record }) {
     await saved.waitFor();
     await page.getByText(next, { exact: true }).first().waitFor();
     record("re-pair-reload", true, "one saved environment with new port");
+
+    const socket = await reopened;
+    const events = [];
+    for (const event of ["framesent", "framereceived"]) {
+      socket.on(event, ({ payload }) => {
+        const frame = JSON.parse(String(payload));
+        if (["ping", "pong", "subscribeShell"].includes(frame.type)) events.push(frame);
+      });
+    }
+    await page.context().setOffline(true);
+    await page.waitForFunction(() => !navigator.onLine);
+    await page.context().setOffline(false);
+    const deadline = Date.now() + 6000;
+    while (!events.some(frame => frame.type === "subscribeShell") && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const ping = events.find(frame => frame.type === "ping");
+    const pong = events.find(frame => frame.type === "pong");
+    const subscription = events.find(frame => frame.type === "subscribeShell");
+    record("network-recovery", ping && pong && pong.ts === ping.ts && subscription?.afterSeq > 0,
+      events.map(frame => frame.type).join(", "));
   } finally {
     await browser.close();
     proxy.close();

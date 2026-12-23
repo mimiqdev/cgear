@@ -45,7 +45,7 @@ Run the end-to-end isolated verification driver:
 ```bash
 node .agents/skills/verify/scripts/drive.mjs
 ```
-With Chromium configured, run `node .agents/skills/verify/scripts/drive.mjs --re-pair` to check a second loopback port through an isolated proxy, including rejected pairing, session replacement, draft retention and reload.
+With Chromium configured, run `node .agents/skills/verify/scripts/drive.mjs --re-pair` to check a second loopback port through an isolated proxy, including rejected pairing, session replacement, draft retention, reload and an offline/online transition with WebSocket ping, pong and cursor resubscription.
 
 The driver exercises the real user path on an isolated server:
 1. Launches a fresh isolated `cgear-server` on an ephemeral port with a fresh `--data-dir` and temp git repo project.
@@ -70,7 +70,7 @@ node scripts/verify-p2-p3.mjs
 ## Evidence
 Every run of `drive.mjs` writes persistent proof artifacts to:
 ```
-.agents/skills/verify/.evidence/<timestamp>/
+.agents/skills/verify/.evidence/<timestamp>-<uuid>/
   ├── summary.json        # pass/fail table, latency, provider counts, feature checks
   ├── doctor.json         # read-only doctor output
   └── server.log          # captured stdout/stderr of the isolated cgear-server
