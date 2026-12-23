@@ -541,8 +541,29 @@ test("refresh failure preserves cached models and retry recovers; recordModelUsa
     expect(registry.getPreferredModelForProject("env-a", "proj-1")?.model).toBe("m-newest");
     expect(registry.getRecentModels("env-a")[0]?.model).toBe("m-newest");
 
+    const original: ModelSelection = {
+      instanceId: "pi:a", model: "b",
+      options: [{ id: "fastMode", value: false }, { id: "thinking", value: "high" }],
+    };
+    await registry.recordModelUsage("env-a", "proj-1", original);
+    original.options![0]!.value = true;
+    await registry.recordModelUsage("env-a", "proj-1", { instanceId: "pi", model: "a:b" });
+    for (let i = 0; i < 9; i++) {
+      await registry.recordModelUsage("env-a", "proj-1", { instanceId: "pi", model: "other" + i });
+    }
+    expect(registry.getRecentModels("env-a").some(entry => entry.model === "b")).toBe(false);
+    const reopened = new ClientRegistry();
+    await reopened.init();
+    await reopened.getConnection("env-a")?.supervisor.stop();
+    expect(reopened.getModelPreference("env-a", "pi:a", "b")?.options).toEqual([
+      { id: "fastMode", value: false }, { id: "thinking", value: "high" },
+    ]);
+    expect(reopened.getModelPreference("env-a", "pi", "a:b")?.options).toBe(undefined);
+    expect(reopened.getModelPreference("env-b", "pi:a", "b")).toBe(null);
     // forgetEnvironment clears catalog statuses so a re-paired env starts clean.
     await registry.forgetEnvironment("env-a");
+    expect(registry.getModelPreference("env-a", "pi:a", "b")).toBe(null);
+    expect(await Storage.getItem("cgear.modelPreferences.env-a")).toBe(null);
     expect(registry.getModelCatalogStatus("env-a").phase).toBe("idle");
     expect(registry.getProviderModels("env-a", "pi")).toEqual([]);
   } finally {

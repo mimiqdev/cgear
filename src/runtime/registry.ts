@@ -171,6 +171,8 @@ import {
   loadLastRuntimeMode,
   loadLastSelection,
   loadProjectModels,
+  loadModelPreferences,
+  saveModelPreference,
   loadRecentModels,
   loadTheme,
   mergeRecentModelEntry,
@@ -444,6 +446,7 @@ export class ClientRegistry {
   private readonly latestProvidersAppliedSeq = new Map<EnvironmentId, number>();
   private readonly latestInstanceRequestSeq = new Map<string, number>();
   private readonly latestInstanceAppliedSeq = new Map<string, number>();
+  private readonly modelPreferences = new Map<EnvironmentId, ModelSelection[]>();
   private readonly recentModelsWriteSeq = new Map<EnvironmentId, number>();
   private readonly projectModelWriteSeq = new Map<string, number>();
   private readonly navHistory = signal<NavigationEntry[]>([]);
@@ -505,7 +508,9 @@ export class ClientRegistry {
       if (text !== "") this.drafts.set(key, text);
     }
 
-    const [recentEntries, projectModels, runtimeModes] = await Promise.all([
+    const [preferences, recentEntries, projectModels, runtimeModes] = await Promise.all([
+      Promise.all(savedEnvironments.map(async ({ environmentId }) =>
+        [environmentId, await loadModelPreferences(environmentId)] as const)),
       Promise.all(
         savedEnvironments.map(
           async (saved) =>
@@ -526,6 +531,8 @@ export class ClientRegistry {
       ),
     ]);
 
+    this.modelPreferences.clear();
+    for (const [id, selections] of preferences) this.modelPreferences.set(id, selections);
     const recentByEnv: Record<string, RecentModelEntry[]> = {};
     for (const [environmentId, entries] of recentEntries) {
       recentByEnv[environmentId] = entries;
@@ -710,18 +717,20 @@ export class ClientRegistry {
       const existing = this.connections.get(saved.environmentId);
       let loadedPreferences:
         | {
+            preferences: ModelSelection[];
             recentModels: RecentModelEntry[];
             projectModels: Record<ProjectId, ModelSelection>;
             runtimeMode: RuntimeMode | null;
           }
         | undefined;
       if (existing === undefined) {
-        const [recentModels, projectModels, runtimeMode] = await Promise.all([
+        const [preferences, recentModels, projectModels, runtimeMode] = await Promise.all([
+          loadModelPreferences(saved.environmentId),
           loadRecentModels(saved.environmentId),
           loadProjectModels(saved.environmentId),
           loadLastRuntimeMode(saved.environmentId),
         ]);
-        loadedPreferences = { recentModels, projectModels, runtimeMode };
+        loadedPreferences = { preferences, recentModels, projectModels, runtimeMode };
       }
 
       await saveEnvironmentWithCredential(saved, this.credentialStore);
@@ -748,6 +757,7 @@ export class ClientRegistry {
       store.setProviders(environmentProviders);
 
       if (loadedPreferences !== undefined) {
+        this.modelPreferences.set(saved.environmentId, loadedPreferences.preferences);
         this.recentModelsByEnv.update((current) => ({
           ...current,
           [saved.environmentId]: loadedPreferences.recentModels,
@@ -814,6 +824,7 @@ export class ClientRegistry {
       }
 
       await removeEnvironmentWithCredential(environmentId, this.credentialStore);
+      this.modelPreferences.delete(environmentId);
       this.resetEnvironmentCatalogState(environmentId, true);
       this.missingCredentialEnvironmentIds.update((ids) =>
         ids.includes(environmentId) ? ids.filter((id) => id !== environmentId) : ids,
@@ -1460,6 +1471,12 @@ export class ClientRegistry {
     return this.projectModelsByEnv()[environmentId]?.[projectId] ?? null;
   }
 
+  getModelPreference(environmentId: EnvironmentId, instanceId: ProviderInstanceId, model: string): ModelSelection | null {
+    const saved = this.modelPreferences.get(environmentId)?.find(item =>
+      item.instanceId === instanceId && item.model === model);
+    return saved ? cloneModelSelection(saved) : null;
+  }
+
   async recordModelUsage(
     environmentId: EnvironmentId,
     projectId: ProjectId,
@@ -1494,11 +1511,15 @@ export class ClientRegistry {
       },
     }));
 
-    const persistedRecent = await recordRecentModel(
-      environmentId,
-      selection.instanceId,
-      selection.model,
-    );
+    const previous = this.modelPreferences.get(environmentId) ?? [];
+    this.modelPreferences.set(environmentId, [
+      ...previous.filter(item => item.instanceId !== snapshot.instanceId || item.model !== snapshot.model),
+      cloneModelSelection(snapshot),
+    ]);
+    const [persistedRecent] = await Promise.all([
+      recordRecentModel(environmentId, snapshot.instanceId, snapshot.model),
+      saveModelPreference(environmentId, snapshot),
+    ]);
     if ((this.environmentStateEpoch.get(environmentId) ?? 0) !== epoch) {
       return;
     }

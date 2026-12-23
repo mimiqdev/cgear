@@ -12,6 +12,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { BranchToolbar } from "./BranchToolbar";
+import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -24,7 +25,6 @@ import {
   findModelInfo,
   findModelInfoForSelection,
   formatBytes,
-  primaryEffortOption,
   runtimeModeAllowed,
   withModelOption,
 } from "./logic";
@@ -1714,6 +1714,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    const connection = props.registry.getConnection(environmentId);
     error.set(null);
     try {
       await dispatchChecked(props.registry, environmentId, {
@@ -1721,33 +1722,25 @@ export function ChatComposer(props: ChatComposerProps) {
         threadId: thread.id,
         ...patch,
       });
+      if (patch.modelSelection && connection === props.registry.getConnection(environmentId)) {
+        void props.registry.recordModelUsage(environmentId, thread.projectId, patch.modelSelection)
+          .catch(() => undefined);
+      }
     } catch (updateError) {
-      error.set(describeError(updateError));
+      if (environmentId === props.registry.activeEnvironmentId() && activeThread()?.id === thread.id) {
+        error.set(describeError(updateError));
+      }
     }
   };
 
   const changeModel = (instanceId: ProviderInstanceId, modelId: string) => {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
-    if (thread === null) return;
-    const info = findModelInfo(store(), instanceId, modelId);
-    const nextOption = primaryEffortOption(info, instanceId);
-    const previousValue = effortState()?.value ?? null;
-    let selection: ModelSelection = { instanceId, model: modelId };
-    if (nextOption !== null) {
-      const nextLevel =
-        previousValue !== null && nextOption.values.includes(previousValue)
-          ? previousValue
-          : nextOption.defaultValue;
-      if (nextLevel !== null) {
-        selection = withModelOption(selection, nextOption.id, nextLevel);
-      }
-    }
-    if (environmentId !== null) {
-      void props.registry
-        .recordModelUsage(environmentId, thread.projectId, selection)
-        .catch(() => undefined);
-    }
+    if (thread === null || environmentId === null) return;
+    const selection = selectionForModelSwitch(
+      instanceId, modelId, findModelInfo(store(), instanceId, modelId), thread.modelSelection,
+      props.registry.getModelPreference(environmentId, instanceId, modelId),
+    );
     void updateThread({ modelSelection: selection });
   };
 
@@ -1763,7 +1756,6 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const changeModelOption = (optionId: string, value: unknown) => {
     if (typeof value !== "string" && typeof value !== "boolean") return;
-    const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (thread === null) return;
     const nextOptions = (thread.modelSelection.options ?? []).filter(
@@ -1774,11 +1766,6 @@ export function ChatComposer(props: ChatComposerProps) {
       ...thread.modelSelection,
       options: nextOptions,
     };
-    if (environmentId !== null) {
-      void props.registry
-        .recordModelUsage(environmentId, thread.projectId, nextSelection)
-        .catch(() => undefined);
-    }
     void updateThread({ modelSelection: nextSelection });
   };
 

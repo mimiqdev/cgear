@@ -744,6 +744,7 @@ export function runtimeModeStorageKey(environmentId: EnvironmentId): string {
 async function clearEnvironmentStorageUnlocked(environmentId: EnvironmentId): Promise<void> {
   await Promise.all([
     Storage.removeItem(recentModelsStorageKey(environmentId)),
+    Storage.removeItem(modelPreferencesKey(environmentId)),
     Storage.removeItem(projectModelsStorageKey(environmentId)),
     Storage.removeItem(runtimeModeStorageKey(environmentId)),
   ]);
@@ -877,6 +878,26 @@ export function mergeRecentModelEntry(
     (existing) => !(existing.instanceId === entry.instanceId && existing.model === entry.model),
   );
   return normalizeRecentModels([entry, ...filtered]);
+}
+
+function modelPreferencesKey(environmentId: EnvironmentId): string {
+  return `cgear.modelPreferences.${environmentId}`;
+}
+
+export async function loadModelPreferences(environmentId: EnvironmentId): Promise<ModelSelection[]> {
+  const items = await readStorageJson(modelPreferencesKey(environmentId));
+  if (!Array.isArray(items)) return [];
+  return items.map(parseModelSelection).filter((item): item is ModelSelection => item !== null);
+}
+
+export function saveModelPreference(environmentId: EnvironmentId, selection: ModelSelection): Promise<void> {
+  const snapshot = cloneModelSelection(selection);
+  return enqueueMutation(async () => {
+    const existing = await loadModelPreferences(environmentId);
+    const other = existing.filter(item =>
+      item.instanceId !== snapshot.instanceId || item.model !== snapshot.model);
+    await Storage.setItem(modelPreferencesKey(environmentId), JSON.stringify([...other, snapshot]));
+  });
 }
 
 export async function loadRecentModels(

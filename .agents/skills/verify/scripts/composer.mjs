@@ -67,6 +67,32 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     await page.screenshot({ path: path.join(evidenceDir, "model-picker-recovered.png") });
     await page.getByTestId("model-picker-close").click();
     record("model-picker-retry", await input.inputValue() === draft, "503, retry and draft preservation");
+    const picker = page.getByTestId("model-picker-trigger");
+    const closed = () => page.getByTestId("model-picker-close").waitFor({ state: "detached" });
+    await closed();
+    async function chooseModel(name) {
+      await picker.click();
+      await page.getByTestId("model-picker-dialog").getByText(name, { exact: true }).first().click();
+      await picker.filter({ hasText: name }).waitFor();
+      await closed();
+    }
+    async function chooseThinking(level) {
+      await picker.click();
+      await page.getByTestId("model-picker-option-thinking-" + level).click();
+      await page.getByTestId("model-picker-close").click();
+      await picker.filter({ hasText: new RegExp(level, "i") }).waitFor();
+      await closed();
+    }
+    await chooseModel("Verify Alpha");
+    await chooseThinking("high");
+    await chooseModel("Verify Beta");
+    await chooseThinking("low");
+    await page.reload();
+    await picker.filter({ hasText: /Verify Beta.*low/i }).waitFor();
+    await chooseModel("Verify Alpha");
+    await picker.filter({ hasText: /high/i }).waitFor();
+    record("model-options-reload", await input.inputValue() === draft && sentMessages === 0,
+      "Alpha high and Beta low survive model switching and reload without sending");
     async function shortcutChangesDraftTo(expected) {
       await input.press("ControlOrMeta+s");
       try {

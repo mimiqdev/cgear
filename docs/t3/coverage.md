@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+2026-12-23 阶段 2 [A34 模型选项](audit/a34-batch1.md)已按环境、实例和模型保存。NSH 136 项、隔离 API 18 步与 Chromium 41 步通过，含两模型切换及重载。真实服务商、多设备同步与 ultrathink 提示词仍未验收。
+
 2026-12-23 阶段 2 第三批集成。[A28 补全](audit/a28-batch1.md)、[A35 多题问答](audit/a35-batch1.md)、[A54 原生回退](audit/a54-batch1.md)及[确认界面](audit/a54-confirm-batch1.md)部分已测。Rust 工作区通过 262 项，按配置跳过 1 项真实 Codex 探测。NSH 通过 125 项。隔离 API 18 步、Chromium 输入框 21 步、审批 6 步、交接 6 步、重新配对 7 步通过。回退使用模拟适配器和模拟 CLI 分层验证，真实 Codex 和会话丢失后的恢复仍待验收。
 
 2026-12-23 阶段 2 第二批集成。[A27 输入与草稿](audit/a27-batch1.md)、[A53 Pi 原生会话](audit/a53-batch1.md)、[A55 Codex MCP 表单](audit/a55-batch1.md)局部实测通过。Rust 工作区 253 项通过，真实 Codex 探测 1 项按配置跳过。NSH 108 项通过。隔离 API 18 步、Chromium 输入框 18 步、交接 6 步、并发审批 6 步、重配 7 步均通过。重配首次因关闭动画残留输入框导致定位不唯一，驱动改为等待输入框从 DOM 移除，复测 3 次通过。旧格式草稿和暂存不迁移。

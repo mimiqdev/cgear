@@ -20,7 +20,11 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
   }
   let data = {};
   if (type === "get_state") data = { model, sessionId: "verify-" + process.pid, sessionFile };
-  if (type === "get_available_models") data = { models: [model] };
+  if (type === "get_available_models") data = { models: [
+    model,
+    { ...model, id: "alpha", name: "Verify Alpha", reasoning: true },
+    { ...model, id: "beta", name: "Verify Beta", reasoning: true },
+  ] };
   if (type === "clear_queue") data = { steering: [], followUp: [] };
   console.log(JSON.stringify({ id, type: "response", command: type, success: true, data }));
   if (type === "prompt") {
