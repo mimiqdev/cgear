@@ -1393,6 +1393,142 @@ test("clears terminal find on pane, thread, environment, generation, access and 
   }
 });
 
+test("exposes explicit safe links in find context without PTY input, draft writes or auto-open", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-seed-draft-a");
+    await app.waitUntil(() => app.texts("id:fix-draft-a")[0]?.includes("Existing A draft") === true);
+    const draftBefore = app.texts("id:fix-draft-a")[0] ?? "";
+    await app.press("id:fix-find-links");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("context needle line with")),
+    );
+    const inputsBefore = app.texts("id:fix-inputs")[0] ?? "";
+    expect(app.texts("id:fix-opened-links")[0] ?? "").toBe("");
+    expect(app.texts("id:fix-opened-files")[0] ?? "").toBe("");
+
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 3 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1/1");
+    await app.waitFor("id:terminal-find-links-1");
+    await app.waitFor("id:terminal-find-link-1-0");
+    await app.waitFor("id:terminal-find-link-1-1");
+    await app.waitFor("id:terminal-find-link-2-0");
+    expect(app.shows("id:terminal-find-links-3")).toBe(false);
+    expect(app.shows("id:terminal-find-link-3-0")).toBe(false);
+    expect(app.texts("id:terminal-find-link-1-0").join("")).toContain(
+      "https://example.com/docs?q=1",
+    );
+    expect(app.texts("id:terminal-find-link-1-1").join("")).toContain("src/app.ts:42");
+    expect(app.texts("id:terminal-find-link-2-0").join("")).toContain(
+      "src/ui/TerminalTab.tsx:120:8",
+    );
+    expect(app.accessibility("id:terminal-find-link-1-0")?.label).toContain(
+      "Open link https://example.com/docs?q=1",
+    );
+    expect(app.texts("id:fix-opened-links")[0] ?? "").toBe("");
+    expect(app.texts("id:fix-opened-files")[0] ?? "").toBe("");
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
+    expect(app.texts("id:fix-draft-a")[0] ?? "").toBe(draftBefore);
+
+    await app.press("id:terminal-find-link-1-0");
+    await app.waitUntil(() =>
+      app.texts("id:fix-opened-links")[0] === "https://example.com/docs?q=1",
+    );
+    expect(app.texts("id:fix-opened-files")[0] ?? "").toBe("");
+    expect(app.texts("id:terminal-find-count")[0]).toBe("1/1");
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
+    expect(app.texts("id:fix-draft-a")[0] ?? "").toBe(draftBefore);
+
+    await app.press("id:terminal-find-link-1-1");
+    await app.waitUntil(() => app.texts("id:fix-opened-files")[0] === "src/app.ts:42");
+    await app.press("id:terminal-find-link-2-0");
+    await app.waitUntil(() =>
+      app.texts("id:fix-opened-files")[0] === "src/app.ts:42 || src/ui/TerminalTab.tsx:120",
+    );
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
+    expect(app.texts("id:fix-draft-a")[0] ?? "").toBe(draftBefore);
+
+    // New output stays outside the frozen snapshot until an explicit refresh.
+    await app.press("id:fix-find-links-more");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("later https://example.com/later")),
+    );
+    expect(
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 3 lines"),
+      ),
+    ).toBe(true);
+    expect(app.shows("id:terminal-find-links-4")).toBe(false);
+    await app.press("id:terminal-find-refresh");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 4 lines"),
+      ),
+    );
+    await app.waitFor("id:terminal-find-links-4");
+    await app.press("id:terminal-find-link-4-0");
+    await app.waitUntil(() =>
+      app.texts("id:fix-opened-links")[0] ===
+        "https://example.com/docs?q=1 || https://example.com/later?x=1",
+    );
+    await app.press("id:terminal-find-link-4-1");
+    await app.waitUntil(() =>
+      app.texts("id:fix-opened-files")[0] ===
+        "src/app.ts:42 || src/ui/TerminalTab.tsx:120 || src/next.ts:9",
+    );
+
+    // Link presses keep the frozen Find context open; Escape from the Find input still closes and restores terminal focus.
+    await app.clear("id:terminal-find-input");
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1/1");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+    await app.keyboard.press("q");
+    await app.waitUntil(() =>
+      app.texts("id:fix-inputs").some((text) => text.includes('term-1:"q"')),
+    );
+    expect(app.texts("id:fix-draft-a")[0] ?? "").toBe(draftBefore);
+
+    // Read-only observers can open http(s) links, but not workspace file links.
+    await app.press("id:fix-observe");
+    await app.waitFor("id:terminal-access");
+    const inputsObserve = app.texts("id:fix-inputs")[0] ?? "";
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 4 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1/1");
+    await app.waitFor("id:terminal-find-link-1-0");
+    expect(app.shows("id:terminal-find-link-1-1")).toBe(false);
+    expect(app.shows("id:terminal-find-link-2-0")).toBe(false);
+    await app.press("id:terminal-find-link-1-0");
+    await app.waitUntil(() =>
+      app.texts("id:fix-opened-links")[0] ===
+        "https://example.com/docs?q=1 || https://example.com/later?x=1 || https://example.com/docs?q=1",
+    );
+    expect(app.texts("id:fix-opened-files")[0]).toBe(
+      "src/app.ts:42 || src/ui/TerminalTab.tsx:120 || src/next.ts:9",
+    );
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsObserve);
+    expect(app.texts("id:fix-draft-a")[0] ?? "").toBe(draftBefore);
+  } finally {
+    app.dispose();
+  }
+});
+
 test("replaying a cursor query stays silent while a live query receives one reply", async () => {
   const app = await openTerminalFixture();
   try {

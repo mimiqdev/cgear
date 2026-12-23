@@ -90,6 +90,13 @@ import {
   type TerminalFindResult,
 } from "./terminalFind";
 import {
+  extractTerminalLinks,
+  formatTerminalLinkLabel,
+  isSafeTerminalHttpUrl,
+  normalizeWorkspaceRelativePath,
+  type TerminalLinkMatch,
+} from "./terminalLinks";
+import {
   encodeTerminalPaste,
   inferTerminalHostPlatform,
   isTerminalDeviceReply,
@@ -125,6 +132,26 @@ export interface TerminalTabProps {
   storage?: TerminalStorageLike;
   requestedTerminalId?: TerminalId | null;
   onTerminalOpened?: () => void;
+  onOpenFile?: (path: string, line?: number) => void;
+}
+
+function openExternalTerminalLink(url: string): boolean {
+  const scope = globalThis as {
+    open?: (url: string, target?: string, features?: string) => unknown;
+  };
+  if (typeof scope.open !== "function") return false;
+  try {
+    scope.open(url, "_blank", "noopener,noreferrer");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function terminalLinkAccessibilityLabel(link: TerminalLinkMatch): string {
+  return link.kind === "url"
+    ? `Open link ${link.url}`
+    : `Open file ${formatTerminalLinkLabel(link)}`;
 }
 
 interface AttachedTerminal {
@@ -1186,6 +1213,37 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   };
 
+  const openFindContextLink = (
+    target: TerminalFindTarget,
+    link: TerminalLinkMatch,
+  ) => {
+    if (
+      findTarget() !== target ||
+      findSnapshot() === null ||
+      !isFindTargetCurrent(target)
+    ) {
+      return;
+    }
+    if (link.kind === "url") {
+      if (!isSafeTerminalHttpUrl(link.url)) return;
+      actionError.set(null);
+      if (!openExternalTerminalLink(link.url)) {
+        actionError.set("Opening links is unavailable in this environment.");
+      }
+      return;
+    }
+    if (!canOperate() || props.onOpenFile === undefined) return;
+    const path = normalizeWorkspaceRelativePath(link.path);
+    if (path === null || path !== link.path) return;
+    if (
+      link.line !== undefined &&
+      (!Number.isSafeInteger(link.line) || link.line < 1)
+    ) {
+      return;
+    }
+    props.onOpenFile(path, link.line);
+  };
+
   const findSnapshotLabel = computed(() => {
     if (findCapturing()) return "Capturing snapshot…";
     const snapshot = findSnapshot();
@@ -1212,7 +1270,14 @@ export function TerminalTab(props: TerminalTabProps) {
     ) {
       return [];
     }
-    return buildTerminalFindContext(snapshot.lines, result.matches[result.active] ?? null);
+    const fileLinksAvailable = canOperate() && props.onOpenFile !== undefined;
+    return buildTerminalFindContext(snapshot.lines, result.matches[result.active] ?? null)
+      .map((line) => ({
+        ...line,
+        links: extractTerminalLinks(snapshot.lines[line.lineIndex] ?? "").filter(
+          (link) => link.kind === "url" || fileLinksAvailable,
+        ),
+      }));
   });
 
   effect(() => {
@@ -2229,32 +2294,62 @@ export function TerminalTab(props: TerminalTabProps) {
                     key={(line) => `${line.lineIndex}`}
                   >
                     {(line) => (
-                      <View
-                        testID={`terminal-find-context-line-${line().lineNumber}`}
-                        class="flex-row items-start gap-1.5 rounded px-1"
-                        classList={{ "bg-amber-500/15": line().active }}
-                      >
-                        <Text
-                          class="w-7 shrink-0 text-right font-mono text-[10px] leading-4 text-muted-foreground/70"
+                      <View class="gap-0.5">
+                        <View
+                          testID={`terminal-find-context-line-${line().lineNumber}`}
+                          class="flex-row items-start gap-1.5 rounded px-1"
+                          classList={{ "bg-amber-500/15": line().active }}
                         >
-                          {String(line().lineNumber)}
-                        </Text>
-                        <Text
-                          class="flex-1 min-w-0 font-mono text-[11px] leading-4 select-text"
-                          classList={{
-                            "text-foreground": line().active,
-                            "text-muted-foreground": !line().active,
-                          }}
-                        >
-                          {line().before}
                           <Text
-                            class="rounded-sm"
-                            classList={{ "bg-amber-500/30 text-foreground": line().matched !== "" }}
+                            class="w-7 shrink-0 text-right font-mono text-[10px] leading-4 text-muted-foreground/70"
                           >
-                            {line().matched}
+                            {String(line().lineNumber)}
                           </Text>
-                          {line().after}
-                        </Text>
+                          <Text
+                            class="flex-1 min-w-0 font-mono text-[11px] leading-4 select-text"
+                            classList={{
+                              "text-foreground": line().active,
+                              "text-muted-foreground": !line().active,
+                            }}
+                          >
+                            {line().before}
+                            <Text
+                              class="rounded-sm"
+                              classList={{ "bg-amber-500/30 text-foreground": line().matched !== "" }}
+                            >
+                              {line().matched}
+                            </Text>
+                            {line().after}
+                          </Text>
+                        </View>
+                        <If when={line().links.length > 0}>
+                          <View
+                            testID={`terminal-find-links-${line().lineNumber}`}
+                            class="flex-row flex-wrap items-center gap-1 pl-8"
+                          >
+                            <Each
+                              of={line().links}
+                              key={(link) => `${link.kind}:${link.start}:${link.end}`}
+                            >
+                              {(link, index) => (
+                                <Button
+                                  testID={`terminal-find-link-${line().lineNumber}-${index()}`}
+                                  accessibilityLabel={terminalLinkAccessibilityLabel(link())}
+                                  onPress={() => openFindContextLink(target(), link())}
+                                  class="h-6 max-w-full flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 text-[10px] font-medium text-primary transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                                >
+                                  <UiIcon
+                                    name={link().kind === "url" ? "externalLink" : "fileCode"}
+                                    class="size-3 shrink-0 tint-muted-foreground"
+                                  />
+                                  <Text class="truncate font-mono text-[10px] text-primary">
+                                    {formatTerminalLinkLabel(link())}
+                                  </Text>
+                                </Button>
+                              )}
+                            </Each>
+                          </View>
+                        </If>
                       </View>
                     )}
                   </Each>
