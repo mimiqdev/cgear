@@ -310,6 +310,15 @@ describe("reviewDiff annotations", () => {
       movedLines.find((line) => line.annotatable && line.lineText === "new line")!
         .annotationKey,
     );
+    expect(moved.resolvedLines.map((line) => line.annotationKey)).toEqual([
+      moved.anchorKey,
+    ]);
+    expect(moved.resolvedLines[0]).toMatchObject({
+      filePath: "src/a.ts",
+      side: "new",
+      lineNumber: 3,
+      lineText: "new line",
+    });
 
     const ambiguousPatch = `diff --git a/src/a.ts b/src/a.ts
 --- a/src/a.ts
@@ -330,6 +339,7 @@ describe("reviewDiff annotations", () => {
     expect(ambiguous.anchorKey).toBeNull();
     expect(ambiguous.statusLabel).toBe("Line not found in current diff");
     expect(ambiguous.lineNumber).toBe(2);
+    expect(ambiguous.resolvedLines).toEqual([]);
 
     const changedPatch = `diff --git a/src/a.ts b/src/a.ts
 --- a/src/a.ts

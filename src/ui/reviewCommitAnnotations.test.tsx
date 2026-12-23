@@ -8,6 +8,7 @@ import type {
 } from "../contracts";
 
 const BASE = "http://127.0.0.1:7621";
+const BASE_B = "http://127.0.0.1:7622";
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
 const SHA_C = "c".repeat(40);
@@ -254,6 +255,10 @@ function makeNetwork() {
     status: 200,
     body: { branch: "feature", baseRef: "main", commits: net.commits },
   });
+  routes[`GET ${BASE}/api/threads/t-other/vcs/commits?limit=101`] = () => ({
+    status: 200,
+    body: { branch: "other", baseRef: null, commits: net.commits },
+  });
   routes[
     `GET ${BASE}/api/threads/t-review/vcs/diff?scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`
   ] = () => ({
@@ -290,6 +295,37 @@ function makeNetwork() {
     status: 200,
     body: diffBody("branch_base", net.branchReleasePatch, { baseRef: "release" }),
   });
+  // A second isolated environment with the same thread/path shape for isolation checks.
+  routes[`POST ${BASE_B}/api/pairing/exchange`] = () => ({
+    status: 201,
+    body: {
+      sessionId: "sess-review-b",
+      accessToken: "{{SECRET_b6d5d4a3}}",
+      maxRuntimeMode: "full-access",
+      expiresAt: "2027-01-01T00:00:00Z",
+      scopes: ["orchestration:read", "orchestration:operate"],
+      environment: {
+        ...descriptor,
+        environmentId: "env-review-b",
+        name: "Review Host B",
+        listenAddr: "127.0.0.1:7622",
+      },
+    },
+  });
+  routes[`POST ${BASE_B}/api/ws-ticket`] = () => ({
+    status: 401,
+    body: { code: "unauthorized", message: "no ws in fixture", retryable: false },
+  });
+  for (const [key, handler] of Object.entries(routes)) {
+    if (
+      key === `POST ${BASE}/api/pairing/exchange` ||
+      key === `POST ${BASE}/api/ws-ticket`
+    ) {
+      continue;
+    }
+    const secondKey = key.replace(BASE, BASE_B);
+    if (secondKey !== key) routes[secondKey] = handler;
+  }
   return { routes, sent, net };
 }
 
@@ -353,6 +389,34 @@ async function addComment(
   await app.press("id:vcs-review-comment-submit");
   await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
   await app.waitFor("id:vcs-review-annotations");
+}
+
+async function openDraft(
+  app: Awaited<ReturnType<typeof open>>,
+  label: string,
+  text: string,
+): Promise<void> {
+  await app.press(`label:${label}`);
+  await app.waitFor("id:vcs-review-comment-input");
+  if (text !== "") await app.type("id:vcs-review-comment-input", text);
+}
+
+async function refreshDiff(
+  app: Awaited<ReturnType<typeof open>>,
+): Promise<void> {
+  const before = activeText(app);
+  await app.press("id:vcs-refresh");
+  await app.waitUntil(() => activeText(app) !== before);
+}
+
+async function selectEnvironment(
+  app: Awaited<ReturnType<typeof open>>,
+  env: "env-review" | "env-review-b",
+): Promise<void> {
+  await app.press(env === "env-review" ? "id:fix-env-a" : "id:fix-env-b");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes(`:env=${env}`)),
+  );
 }
 
 function activeText(app: Awaited<ReturnType<typeof open>>): string {
@@ -589,8 +653,14 @@ test("late commit diffs and thread switches cannot leak annotations or overwrite
   try {
     await selectScope(app, "Commit");
     await app.waitFor("text:+const addedA = 2;");
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Thread A annotation",
+    );
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
 
-    // Hold commit B's diff, move to commit A, then resolve B late: A must stay visible.
+    // Hold commit B's diff, move to commit A, then resolve B late: A and its annotation stay.
     await app.press("id:fix-hold-diff");
     await selectCommit(app, "bbbbbbb — Second commit");
     await app.waitUntil(() => activeText(app).includes("hold=1"));
@@ -600,13 +670,9 @@ test("late commit diffs and thread switches cannot leak annotations or overwrite
     await app.waitUntil(() => activeText(app).includes("hold=0"));
     await app.waitFor("text:+const addedA = 2;");
     expect(app.texts().some((text) => text.includes("const beta = true;"))).toBe(false);
-
-    await addComment(
-      app,
-      "Add review comment on added line 2 in src/alpha.ts:2",
-      "Thread A annotation",
-    );
-    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Thread A annotation"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Line not found in current diff"))).toBe(false);
 
     // Switching threads clears annotations and never attributes them to thread B.
     await app.press("id:fix-thread-b");
@@ -620,7 +686,15 @@ test("late commit diffs and thread switches cannot leak annotations or overwrite
     expect(app.texts().some((text) => text.includes("Thread A annotation"))).toBe(false);
     await selectScope(app, "Commit");
     await app.waitFor("text:+const addedA = 2;");
-    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+    // Returning to thread A restores its own in-session annotation without thread B leakage.
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Thread A annotation"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Review annotations (1)"))).toBe(true);
+    await app.press("id:vcs-send-review");
+    await app.waitUntil(() => net.sent.length === 1);
+    expect(net.sent[0]!.text).toContain("Context: Commit aaaaaaa — First commit");
+    expect(net.sent[0]!.text).toContain("Thread A annotation");
+    expect(net.sent[0]!.text).not.toContain("src/beta.ts");
   } finally {
     app.dispose();
   }
@@ -679,6 +753,232 @@ test("same-side range comments and quotes re-anchor when the diff refreshes", as
     expect(sent.text).toContain("Range comment");
     expect(sent.text).not.toContain("Lines not found");
     expect(sent.text).not.toContain("src/feature.ts:2-3");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("diff refresh relocates an open draft, and unresolved drafts stay detached and unsent", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Branch vs Base");
+    await app.waitFor("id:vcs-base-ref-select");
+    await app.press("id:vcs-base-ref-select");
+    await app.waitFor("text:release");
+    await app.press("text:release");
+    await app.waitFor("text:+const newFeature = 2;");
+
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/feature.ts:2",
+      "Confirmed feature note",
+    );
+    await openDraft(
+      app,
+      "Add review comment on added line 3 in src/feature.ts:3",
+      "Draft should follow",
+    );
+    expect(app.texts()).toContain("src/feature.ts:3");
+
+    // A refresh inserts a line above both: the confirmed note and the open draft move together.
+    net.net.branchReleasePatch = BRANCH_RELEASE_MOVED_PATCH;
+    await refreshDiff(app);
+    await app.waitFor("text:+const extraFeature = 3;");
+    await app.waitFor("text:Moved to L3");
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Draft should follow");
+    expect(app.texts()).toContain("src/feature.ts:4");
+    expect(app.texts()).toContain("src/feature.ts:3");
+
+    await app.press("id:vcs-review-comment-submit");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    expect(app.texts().some((text) => text.includes("Review annotations (2)"))).toBe(true);
+    expect(app.texts()).toContain("src/feature.ts:4");
+
+    // A new draft on line 4 cannot resolve after the quoted lines disappear; it must not
+    // attach to another line or get included in the review message.
+    await openDraft(
+      app,
+      "Add review comment on added line 4 in src/feature.ts:4",
+      "Keep my unresolved draft",
+    );
+    net.net.branchReleasePatch = BRANCH_RELEASE_MISSING_PATCH;
+    await refreshDiff(app);
+    await app.waitFor("id:vcs-review-draft-kept");
+    expect(app.shows("id:vcs-review-comment-input")).toBe(false);
+    expect(app.texts()).toContain(
+      "Draft kept — src/feature.ts:4 is not in the current diff.",
+    );
+    expect(app.texts()).toContain("Keep my unresolved draft");
+
+    await app.press("id:vcs-send-review");
+    await app.waitUntil(() => net.sent.length === 1);
+    const sent = net.sent[0]!;
+    expect(sent.text).toContain("Confirmed feature note");
+    expect(sent.text).toContain("Draft should follow");
+    expect(sent.text).not.toContain("Keep my unresolved draft");
+
+    // Restoring the lines brings the saved draft back with its original text and target.
+    net.net.branchReleasePatch = BRANCH_RELEASE_MOVED_PATCH;
+    await refreshDiff(app);
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Keep my unresolved draft");
+    expect(app.texts()).toContain("src/feature.ts:4");
+    await app.press("id:vcs-review-comment-cancel");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("tab, thread, and environment switches restore their own annotations and drafts", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Env A thread A note",
+    );
+    await openDraft(
+      app,
+      "Add review comment on added line 2 in packages/web/app.ts:2",
+      "Env A thread A draft",
+    );
+
+    // Unmount/remount simulates switching right-panel tabs; both annotations and draft restore.
+    await app.press("id:fix-toggle-panel");
+    await app.waitFor("id:fix-panel-hidden");
+    await app.press("id:fix-toggle-panel");
+    await app.waitFor("id:vcs-scope-select");
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Env A thread A note"))).toBe(true);
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Env A thread A draft");
+    expect(app.texts()).toContain("packages/web/app.ts:2");
+
+    // Thread B starts empty, owns its own note/draft, and never sees thread A state.
+    await app.press("id:fix-thread-b");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:t-other")),
+    );
+    await app.waitFor("id:vcs-scope-select");
+    expect(app.shows("id:vcs-review-comment-input")).toBe(false);
+    expect(app.texts().some((text) => text.includes("Env A thread A note"))).toBe(false);
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Env A thread B note",
+    );
+    await openDraft(
+      app,
+      "Add review comment on added line 2 in packages/web/app.ts:2",
+      "Env A thread B draft",
+    );
+
+    await app.press("id:fix-thread-a");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:t-review")),
+    );
+    await app.waitFor("id:vcs-scope-select");
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Env A thread A note"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Env A thread B note"))).toBe(false);
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Env A thread A draft");
+
+    // Environment B repeats the same thread/path shape but is isolated from environment A.
+    await selectEnvironment(app, "env-review-b");
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    expect(app.texts().some((text) => text.includes("Env A thread A note"))).toBe(false);
+    expect(app.shows("id:vcs-review-comment-input")).toBe(false);
+    expect(app.texts().some((text) => text.includes("Review annotations (0)"))).toBe(true);
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Env B note",
+    );
+    await openDraft(
+      app,
+      "Add review comment on added line 2 in packages/web/app.ts:2",
+      "Env B draft",
+    );
+
+    await selectEnvironment(app, "env-review");
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts().some((text) => text.includes("Env A thread A note"))).toBe(true);
+    expect(app.texts().some((text) => text.includes("Env B note"))).toBe(false);
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Env A thread A draft");
+
+    // Sending uses only the active environment/thread/context and never the open draft.
+    await app.press("id:vcs-send-review");
+    await app.waitUntil(() => net.sent.length === 1);
+    expect(net.sent[0]!.threadId).toBe("t-review");
+    expect(net.sent[0]!.text).toContain("Env A thread A note");
+    expect(net.sent[0]!.text).not.toContain("Env A thread B note");
+    expect(net.sent[0]!.text).not.toContain("Env B note");
+    expect(net.sent[0]!.text).not.toContain("Env A thread A draft");
+    await app.waitFor("id:vcs-review-annotations", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("checkpoint repository filters keep drafts isolated while confirmed notes still send by repository", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Checkpoint");
+    await app.waitFor("text:+root shared line");
+    await app.waitFor("text:+web shared line");
+    await app.waitFor("id:vcs-checkpoint-repository-select");
+
+    await openDraft(
+      app,
+      "Add review comment on added line 1 in api · src/shared.ts:1",
+      "Root draft",
+    );
+    await app.press("id:vcs-checkpoint-repository-select");
+    await app.waitFor("text:web (packages/web)");
+    await app.press("text:web (packages/web)");
+    await app.waitUntil(() => !app.texts().includes("+root shared line"));
+    expect(app.shows("id:vcs-review-comment-input")).toBe(false);
+    expect(app.texts().some((text) => text.includes("Root draft"))).toBe(false);
+
+    await openDraft(
+      app,
+      "Add review comment on added line 1 in web (packages/web) · src/shared.ts:1",
+      "Web draft",
+    );
+    await app.press("id:vcs-checkpoint-repository-select");
+    await app.waitFor("text:All repositories");
+    await app.press("text:All repositories");
+    await app.waitUntil(() => app.texts().includes("+root shared line"));
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Root draft");
+    expect(app.texts()).toContain("api · src/shared.ts:1");
+
+    await app.press("id:vcs-checkpoint-repository-select");
+    await app.waitFor("text:web (packages/web)");
+    await app.press("text:web (packages/web)");
+    await app.waitUntil(() => !app.texts().includes("+root shared line"));
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Web draft");
+    expect(app.texts()).toContain("web (packages/web) · src/shared.ts:1");
   } finally {
     app.dispose();
   }

@@ -62,6 +62,16 @@ import {
   type ReviewAnnotationContext,
   type ReviewDiffLine,
 } from "./reviewDiff";
+import {
+  listReviewSessionAnnotations,
+  loadReviewSessionDraft,
+  removeReviewSessionAnnotations,
+  removeReviewSessionDraft,
+  reviewDiffSourceKey,
+  saveReviewSessionAnnotation,
+  saveReviewSessionDraft,
+  type ReviewSessionDraft,
+} from "./reviewSession";
 import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChangesTabProps {
@@ -686,12 +696,15 @@ export function ChangesTab(props: ChangesTabProps) {
 
   const selectedKey = signal<string | null>(null);
   const diff = signal<GitFilePatch | VcsDiffSnapshot | null>(null);
+  const diffLoadedKey = signal<string | null>(null);
   const diffLoading = signal(false);
   const diffError = signal<string | null>(null);
+  const detectedBaseRef = signal<string | null>(null);
 
   const annotations = signal<ReviewAnnotation[]>([]);
   const commentTarget = signal<ReviewCommentTarget | null>(null);
   const commentDraft = signal("");
+  const detachedDraft = signal<ReviewSessionDraft | null>(null);
   const reviewBusy = signal(false);
 
   const stagingKey = signal<string | null>(null);
@@ -716,6 +729,16 @@ export function ChangesTab(props: ChangesTabProps) {
   let rangeAnchorContextKey: string | null = null;
   let reviewContextInitialized = false;
   let lastReviewContextKey: string | null = null;
+  let activeDraftAnchor: ReviewAnnotation | null = null;
+  let lastDraftRestoreState: {
+    readonly scopeKey: string;
+    readonly diff: GitFilePatch | VcsDiffSnapshot | null;
+    readonly loadedKey: string | null;
+    readonly loading: boolean;
+    readonly error: string | null;
+    readonly current: boolean;
+    readonly hasSelection: boolean;
+  } | null = null;
   const lineRefs = new Map<string, ViewRef>();
 
   let mounted = true;
@@ -744,6 +767,19 @@ export function ChangesTab(props: ChangesTabProps) {
         : rows(),
   );
   const showingFileList = computed(() => isFileListScope(diffScope()));
+  const workspaceRoot = computed(() => {
+    const fromThread = activeThread()?.workspace?.rootPath;
+    if (typeof fromThread === "string" && fromThread !== "") return fromThread;
+    return status()?.rootPath ?? "";
+  });
+  const currentBranchName = (): string | null => {
+    const fromStatus = status()?.branch;
+    if (fromStatus !== undefined && fromStatus !== "") return fromStatus;
+    const fromBranches = branches()?.current;
+    if (fromBranches !== undefined && fromBranches !== "") return fromBranches;
+    return null;
+  };
+  const currentBranch = computed(currentBranchName);
   const checkpointRepositoryView = computed(() =>
     checkpointRepositoryDiffView(
       checkpointTurnDiff(),
@@ -757,7 +793,96 @@ export function ChangesTab(props: ChangesTabProps) {
   const checkpointRepositoryLabel = computed(() =>
     checkpointRepositoryTriggerLabel(checkpointRepositoryView()),
   );
+  const buildDiffRequestKey = (
+    scope: GitDiffScope,
+    options: {
+      readonly path?: string;
+      readonly staged?: boolean;
+      readonly targetRef?: string;
+      readonly baseRef?: string;
+      readonly checkpointSegment?: "full_thread" | "turn_range" | "refs";
+      readonly fromTurnCount?: number;
+      readonly toTurnCount?: number;
+    } = {},
+  ): string | null => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return null;
+    const turnRange = options.checkpointSegment === "turn_range";
+    return reviewDiffSourceKey({
+      environmentId: env,
+      threadId: tid,
+      scope,
+      path: options.path ?? null,
+      staged: options.staged === true,
+      targetRef: options.targetRef ?? null,
+      baseRef: options.baseRef ?? null,
+      checkpointMode:
+        scope === "checkpoint" ? (options.checkpointSegment ?? null) : null,
+      branch:
+        scope === "branch_base" || isFileListScope(scope)
+          ? currentBranchName()
+          : null,
+      fromTurnCount: turnRange ? (options.fromTurnCount ?? null) : null,
+      toTurnCount: turnRange ? (options.toTurnCount ?? null) : null,
+      ignoreWhitespace: ignoreWhitespace(),
+    });
+  };
+  const expectedDiffKey = computed(() => {
+    const scope = diffScope();
+    if (environmentId() === null || threadId() === null) return null;
+    if (isFileListScope(scope)) {
+      const key = selectedKey();
+      if (key === null) return null;
+      const separator = key.indexOf(":");
+      const path = separator === -1 ? key : key.slice(separator + 1);
+      return buildDiffRequestKey(scope, {
+        path,
+        staged: key.startsWith("staged:"),
+      });
+    }
+    if (scope === "branch_base") {
+      const base = branchBaseRef();
+      return buildDiffRequestKey(scope, base !== null ? { baseRef: base } : {});
+    }
+    if (scope === "commit") {
+      const sha = selectedCommitSha();
+      if (sha === null) return null;
+      return buildDiffRequestKey(scope, { targetRef: sha });
+    }
+    const mode = checkpointMode();
+    if (mode === "full_thread") {
+      return buildDiffRequestKey("checkpoint", { checkpointSegment: "full_thread" });
+    }
+    if (mode === "turn_range") {
+      return buildDiffRequestKey("checkpoint", {
+        checkpointSegment: "turn_range",
+        fromTurnCount: checkpointFromTurn(),
+        toTurnCount: checkpointToTurn(),
+      });
+    }
+    const target = selectedCheckpointRef();
+    if (target === null) return null;
+    const compare = checkpointCompareRef();
+    return buildDiffRequestKey("checkpoint", {
+      checkpointSegment: "refs",
+      targetRef: target,
+      ...(compare !== WORKING_TREE_COMPARE_VALUE && compare !== target
+        ? { baseRef: compare }
+        : {}),
+    });
+  });
+  const diffIsCurrent = computed(() => {
+    const current = diff();
+    const loadedKey = diffLoadedKey();
+    return (
+      current !== null &&
+      loadedKey !== null &&
+      loadedKey === expectedDiffKey()
+    );
+  });
   const displayDiff = computed<GitFilePatch | VcsDiffSnapshot | null>(() => {
+    if (!diffIsCurrent()) return null;
     const base = diff();
     if (base === null) return null;
     if (diffScope() === "checkpoint" && checkpointMode() !== "refs") {
@@ -776,6 +901,7 @@ export function ChangesTab(props: ChangesTabProps) {
     return base;
   });
   const reviewPatchSections = computed(() => {
+    if (!diffIsCurrent()) return [];
     const base = diff();
     if (base === null) return [];
     if (diffScope() === "checkpoint" && checkpointMode() !== "refs") {
@@ -834,13 +960,6 @@ export function ChangesTab(props: ChangesTabProps) {
       : null;
   });
   const splitRows = computed(() => buildSplitDiffRows(reviewDiffLines()));
-  const currentBranch = computed(() => {
-    const fromStatus = status()?.branch;
-    if (fromStatus !== undefined && fromStatus !== "") return fromStatus;
-    const fromBranches = branches()?.current;
-    if (fromBranches !== undefined && fromBranches !== "") return fromBranches;
-    return null;
-  });
   const branchItems = computed(() => {
     const snapshot = branches();
     const items = (snapshot?.branches ?? []).map((branch) => ({
@@ -939,7 +1058,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const scope = diffScope();
     if (isFileListScope(scope)) return selectedPath() ?? "";
     if (scope === "branch_base") {
-      const base = diffBaseRef();
+      const base = branchBaseRef() ?? detectedBaseRef() ?? diffBaseRef();
       return base !== null ? `HEAD vs ${base}` : "Branch vs Base";
     }
     if (scope === "commit") {
@@ -986,6 +1105,9 @@ export function ChangesTab(props: ChangesTabProps) {
     const repositoryKey = selectedSection?.key ?? null;
     const repositoryName = selectedSection?.name ?? null;
     const repositoryRelativePath = selectedSection?.relativePath ?? null;
+    const root = workspaceRoot();
+    const whitespace = ignoreWhitespace();
+    const branch = currentBranch() ?? "";
     const baseContext = {
       environmentId: env,
       threadId: tid,
@@ -997,19 +1119,28 @@ export function ChangesTab(props: ChangesTabProps) {
     if (scope === "working" || scope === "staged" || scope === "unstaged") {
       return {
         ...baseContext,
-        key: JSON.stringify(["review-v1", env, tid, scope]),
+        key: JSON.stringify(["review-v1", env, tid, root, scope, branch, whitespace]),
         label: diffScopeLabel(scope),
         targetRef: null,
         baseRef: null,
       };
     }
     if (scope === "branch_base") {
-      const branch = currentBranch() ?? "";
       const chosenBase = branchBaseRef() ?? "";
-      const base = branchBaseRef() ?? diffBaseRef() ?? "";
+      const base = branchBaseRef() ?? detectedBaseRef() ?? "";
       return {
         ...baseContext,
-        key: JSON.stringify(["review-v1", env, tid, scope, branch, chosenBase]),
+        key: JSON.stringify([
+          "review-v1",
+          env,
+          tid,
+          root,
+          scope,
+          branch,
+          chosenBase,
+          base,
+          whitespace,
+        ]),
         label: base === "" ? "Branch vs Base" : `Branch vs Base · ${base}`,
         targetRef: branch === "" ? null : branch,
         baseRef: base === "" ? null : base,
@@ -1026,7 +1157,7 @@ export function ChangesTab(props: ChangesTabProps) {
             : "Commit";
       return {
         ...baseContext,
-        key: JSON.stringify(["review-v1", env, tid, scope, sha ?? ""]),
+        key: JSON.stringify(["review-v1", env, tid, root, scope, sha ?? "", whitespace]),
         label,
         targetRef: sha,
         baseRef: null,
@@ -1040,7 +1171,17 @@ export function ChangesTab(props: ChangesTabProps) {
         compare === WORKING_TREE_COMPARE_VALUE ? "Working Tree" : compare;
       return {
         ...baseContext,
-        key: JSON.stringify(["review-v1", env, tid, "checkpoint", "refs", target, compare]),
+        key: JSON.stringify([
+          "review-v1",
+          env,
+          tid,
+          root,
+          "checkpoint",
+          "refs",
+          target,
+          compare,
+          whitespace,
+        ]),
         label: `Checkpoint · ${target === "" ? "None" : target} vs ${compareLabel}`,
         targetRef: target === "" ? null : target,
         baseRef: compare === WORKING_TREE_COMPARE_VALUE ? null : compare,
@@ -1051,7 +1192,17 @@ export function ChangesTab(props: ChangesTabProps) {
       const to = checkpointToTurn();
       return {
         ...baseContext,
-        key: JSON.stringify(["review-v1", env, tid, "checkpoint", "turn_range", from, to]),
+        key: JSON.stringify([
+          "review-v1",
+          env,
+          tid,
+          root,
+          "checkpoint",
+          "turn_range",
+          from,
+          to,
+          whitespace,
+        ]),
         label: `Checkpoint · Turns ${from} → ${to}`,
         targetRef: `${from}..${to}`,
         baseRef: null,
@@ -1060,7 +1211,16 @@ export function ChangesTab(props: ChangesTabProps) {
     const to = checkpointTurnDiff()?.toTurnCount ?? lastCheckpointTurn();
     return {
       ...baseContext,
-      key: JSON.stringify(["review-v1", env, tid, "checkpoint", "full_thread", to]),
+      key: JSON.stringify([
+        "review-v1",
+        env,
+        tid,
+        root,
+        "checkpoint",
+        "full_thread",
+        to,
+        whitespace,
+      ]),
       label: `Checkpoint · Full thread (turns 0 → ${to})`,
       targetRef: null,
       baseRef: null,
@@ -1102,8 +1262,23 @@ export function ChangesTab(props: ChangesTabProps) {
       activeReviewAnnotations().length > 0 &&
       environmentId() !== null &&
       threadId() !== null &&
+      diffIsCurrent() &&
+      !diffLoading() &&
+      diffError() === null &&
       !reviewBusy(),
   );
+  const detachedDraftLocation = computed(() => {
+    const draft = detachedDraft();
+    if (draft === null) return "";
+    const anchor = draft.anchor;
+    return reviewLocationLabel({
+      filePath: anchor.filePath,
+      lineNumber: anchor.lines[0]?.lineNumber ?? anchor.lineNumber,
+      endLineNumber: anchor.lineNumber,
+      repositoryName: anchor.repositoryName,
+      repositoryRelativePath: anchor.repositoryRelativePath,
+    });
+  });
   const reviewListKey = computed(
     () =>
       `${activeReviewContext()?.key ?? ""}\u0000${checkpointRepositoryKey() ?? ""}\u0000${selectedKey() ?? ""}`,
@@ -1122,12 +1297,73 @@ export function ChangesTab(props: ChangesTabProps) {
     commentOriginKey = null;
     rangeAnchorLine = null;
     rangeAnchorContextKey = null;
+    activeDraftAnchor = null;
+  };
+
+  const draftScopeKeyFor = (context: ReviewAnnotationContext) => ({
+    environmentId: context.environmentId,
+    threadId: context.threadId,
+    contextKey: context.key,
+    repositoryScopeKey: context.repositoryKey,
+  });
+
+  const createDraftAnchor = (
+    context: ReviewAnnotationContext,
+    target: ReviewCommentTarget,
+  ): ReviewAnnotation | null =>
+    createReviewAnnotation({
+      id: "review-draft",
+      context,
+      line: target.line,
+      selection: target.lines,
+      comment: "",
+      allowEmptyComment: true,
+    });
+
+  const persistOpenDraft = (
+    context: ReviewAnnotationContext,
+    target: ReviewCommentTarget,
+    text: string,
+  ) => {
+    if (activeDraftAnchor === null) {
+      activeDraftAnchor = createDraftAnchor(context, target);
+    }
+    if (activeDraftAnchor === null) return;
+    saveReviewSessionDraft({
+      ...draftScopeKeyFor(context),
+      anchor: activeDraftAnchor,
+      text,
+    });
+  };
+
+  const persistCurrentDraftText = (text: string) => {
+    const context = activeReviewContext();
+    const target = commentTarget();
+    if (context === null || target === null || target.contextKey !== context.key) {
+      return;
+    }
+    persistOpenDraft(context, target, text);
+  };
+
+  const changeCommentDraft = (value: string) => {
+    commentDraft.set(value);
+    persistCurrentDraftText(value);
+  };
+
+  const discardCommentDraft = () => {
+    const context = activeReviewContext();
+    if (context !== null) {
+      removeReviewSessionDraft(draftScopeKeyFor(context));
+    }
+    resetCommentTarget();
+    detachedDraft.set(null);
   };
 
   const clearSelectedDiff = () => {
     abortActiveDiffRequest();
     selectedKey.set(null);
     diff.set(null);
+    diffLoadedKey.set(null);
     checkpointTurnDiff.set(null);
     checkpointRepositoryKey.set(null);
     diffError.set(null);
@@ -1188,11 +1424,19 @@ export function ChangesTab(props: ChangesTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
+    const requestKey = buildDiffRequestKey(scope, {
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.staged !== undefined ? { staged: options.staged } : {}),
+      ...(options?.targetRef !== undefined ? { targetRef: options.targetRef } : {}),
+      ...(options?.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
+      ...(scope === "checkpoint" ? { checkpointSegment: "refs" as const } : {}),
+    });
     abortActiveDiffRequest();
     const mine = ++diffGeneration;
     const controller = new AbortController();
     activeDiffController = controller;
     diff.set(null);
+    diffLoadedKey.set(null);
     diffError.set(null);
     lineRefs.clear();
     resetCommentTarget();
@@ -1216,11 +1460,22 @@ export function ChangesTab(props: ChangesTabProps) {
         controller.signal.aborted ||
         !mounted ||
         environmentId() !== env ||
-        threadId() !== tid
+        threadId() !== tid ||
+        requestKey === null ||
+        expectedDiffKey() !== requestKey
       ) {
         return;
       }
+      if (scope === "branch_base") {
+        const snapshot = patch as Partial<VcsDiffSnapshot>;
+        detectedBaseRef.set(
+          typeof snapshot.baseRef === "string" && snapshot.baseRef !== ""
+            ? snapshot.baseRef
+            : null,
+        );
+      }
       diff.set(patch);
+      diffLoadedKey.set(requestKey);
     } catch (fetchError) {
       if (
         mine !== diffGeneration ||
@@ -1245,11 +1500,25 @@ export function ChangesTab(props: ChangesTabProps) {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
+    const fromTurnCount =
+      mode === "turn_range" ? (range?.fromTurnCount ?? checkpointFromTurn()) : null;
+    const toTurnCount =
+      mode === "turn_range" ? (range?.toTurnCount ?? checkpointToTurn()) : null;
+    const requestKey = buildDiffRequestKey("checkpoint", {
+      checkpointSegment: mode,
+      ...(mode === "turn_range"
+        ? {
+            fromTurnCount: fromTurnCount ?? 0,
+            toTurnCount: toTurnCount ?? 0,
+          }
+        : {}),
+    });
     abortActiveDiffRequest();
     const mine = ++diffGeneration;
     const controller = new AbortController();
     activeDiffController = controller;
     diff.set(null);
+    diffLoadedKey.set(null);
     diffError.set(null);
     lineRefs.clear();
     resetCommentTarget();
@@ -1261,8 +1530,8 @@ export function ChangesTab(props: ChangesTabProps) {
         mode === "full_thread"
           ? { fullThread: true, ignoreWhitespace: ignoreWhitespace() }
           : {
-              fromTurnCount: range?.fromTurnCount ?? checkpointFromTurn(),
-              toTurnCount: range?.toTurnCount ?? checkpointToTurn(),
+              fromTurnCount: fromTurnCount ?? 0,
+              toTurnCount: toTurnCount ?? 0,
               ignoreWhitespace: ignoreWhitespace(),
             },
         controller.signal,
@@ -1272,7 +1541,9 @@ export function ChangesTab(props: ChangesTabProps) {
         controller.signal.aborted ||
         !mounted ||
         environmentId() !== env ||
-        threadId() !== tid
+        threadId() !== tid ||
+        requestKey === null ||
+        expectedDiffKey() !== requestKey
       ) {
         return;
       }
@@ -1292,6 +1563,7 @@ export function ChangesTab(props: ChangesTabProps) {
         truncated: turnDiff.truncated,
         binary: false,
       });
+      diffLoadedKey.set(requestKey);
     } catch (fetchError) {
       if (
         mine !== diffGeneration ||
@@ -1411,6 +1683,7 @@ export function ChangesTab(props: ChangesTabProps) {
         } else if (nextSha === null) {
           abortActiveDiffRequest();
           diff.set(null);
+          diffLoadedKey.set(null);
           diffError.set(null);
           diffGeneration += 1;
           diffLoading.set(false);
@@ -1443,6 +1716,7 @@ export function ChangesTab(props: ChangesTabProps) {
       const key = selectedKey();
       if (key === null) {
         diff.set(null);
+        diffLoadedKey.set(null);
         return;
       }
       const staged = key.startsWith("staged:");
@@ -1494,6 +1768,7 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     if (available.length === 0) {
       diff.set(null);
+      diffLoadedKey.set(null);
       checkpointTurnDiff.set(null);
       checkpointRepositoryKey.set(null);
       return;
@@ -1516,6 +1791,7 @@ export function ChangesTab(props: ChangesTabProps) {
       });
     } else {
       diff.set(null);
+      diffLoadedKey.set(null);
     }
   };
 
@@ -1527,6 +1803,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const available = capturedCheckpoints();
     if (available.length === 0) {
       diff.set(null);
+      diffLoadedKey.set(null);
       checkpointTurnDiff.set(null);
       checkpointRepositoryKey.set(null);
       return;
@@ -1655,6 +1932,7 @@ export function ChangesTab(props: ChangesTabProps) {
     checkpointRepositoryKey.set(next);
     lineRefs.clear();
     resetCommentTarget();
+    detachedDraft.set(null);
     diffError.set(null);
   };
 
@@ -1934,11 +2212,20 @@ export function ChangesTab(props: ChangesTabProps) {
     filesOpen.set(true);
     selectedKey.set(null);
     diff.set(null);
+    diffLoadedKey.set(null);
+    detectedBaseRef.set(null);
     diffError.set(null);
     diffLoading.set(false);
-    annotations.set([]);
+    annotations.set(
+      env !== null && tid !== null
+        ? listReviewSessionAnnotations(env, tid)
+        : [],
+    );
     commentTarget.set(null);
     commentDraft.set("");
+    detachedDraft.set(null);
+    activeDraftAnchor = null;
+    lastDraftRestoreState = null;
     reviewBusy.set(false);
     stagingKey.set(null);
     discardingKey.set(null);
@@ -1985,6 +2272,97 @@ export function ChangesTab(props: ChangesTabProps) {
     untracked(() => {
       lineRefs.clear();
       resetCommentTarget();
+      detachedDraft.set(null);
+    });
+  });
+
+  effect(() => {
+    const context = activeReviewContext();
+    const currentDiff = diff();
+    const loadedKey = diffLoadedKey();
+    const loading = diffLoading();
+    const error = diffError();
+    const current = diffIsCurrent();
+    const selection = hasDiffSelection();
+    const lines = reviewDiffLines();
+    const env = environmentId();
+    const tid = threadId();
+    if (context === null || env === null || tid === null) return;
+    const scopeKey = JSON.stringify([
+      env,
+      tid,
+      context.key,
+      context.repositoryKey,
+    ]);
+    const previous = lastDraftRestoreState;
+    if (
+      previous !== null &&
+      previous.scopeKey === scopeKey &&
+      previous.diff === currentDiff &&
+      previous.loadedKey === loadedKey &&
+      previous.loading === loading &&
+      previous.error === error &&
+      previous.current === current &&
+      previous.hasSelection === selection
+    ) {
+      return;
+    }
+    lastDraftRestoreState = {
+      scopeKey,
+      diff: currentDiff,
+      loadedKey,
+      loading,
+      error,
+      current,
+      hasSelection: selection,
+    };
+    const draftScope = {
+      environmentId: context.environmentId,
+      threadId: context.threadId,
+      contextKey: context.key,
+      repositoryScopeKey: context.repositoryKey,
+    };
+    untracked(() => {
+      const stored = loadReviewSessionDraft(draftScope);
+      if (stored === null) {
+        detachedDraft.set(null);
+        return;
+      }
+      if (loading || !selection) {
+        detachedDraft.set(null);
+        return;
+      }
+      if (!current || lines.length === 0) {
+        detachedDraft.set(stored);
+        if (commentTarget() !== null) resetCommentTarget();
+        return;
+      }
+      const resolved = resolveReviewAnnotations([stored.anchor], lines)[0];
+      if (
+        resolved !== undefined &&
+        resolved.status !== "unresolved" &&
+        resolved.line !== null &&
+        resolved.resolvedLines.length > 0
+      ) {
+        const targetLine =
+          resolved.resolvedLines[resolved.resolvedLines.length - 1]!;
+        const copyLine = (line: ReviewDiffLine): ReviewDiffLine => ({
+          ...line,
+          contextBefore: [...line.contextBefore],
+          contextAfter: [...line.contextAfter],
+        });
+        activeDraftAnchor = stored.anchor;
+        commentTarget.set({
+          contextKey: context.key,
+          line: copyLine(targetLine),
+          lines: resolved.resolvedLines.map(copyLine),
+        });
+        commentDraft.set(stored.text);
+        detachedDraft.set(null);
+      } else {
+        detachedDraft.set(stored);
+        if (commentTarget() !== null) resetCommentTarget();
+      }
     });
   });
 
@@ -2471,12 +2849,17 @@ export function ChangesTab(props: ChangesTabProps) {
         const targetLine = selection[selection.length - 1]!;
         const hadOpenTarget = current !== null && current.contextKey === context.key;
         commentOriginKey = line.annotationKey;
-        commentTarget.set({
+        const nextTarget: ReviewCommentTarget = {
           contextKey: context.key,
           line: copyReviewLine(targetLine),
           lines: selection.map(copyReviewLine),
-        });
+        };
+        commentTarget.set(nextTarget);
+        const text = hadOpenTarget ? commentDraft() : "";
         if (!hadOpenTarget) commentDraft.set("");
+        activeDraftAnchor = createDraftAnchor(context, nextTarget);
+        persistOpenDraft(context, nextTarget, text);
+        detachedDraft.set(null);
         return;
       }
     }
@@ -2491,18 +2874,31 @@ export function ChangesTab(props: ChangesTabProps) {
       return;
     }
     commentOriginKey = line.annotationKey;
-    commentTarget.set({
+    const nextTarget: ReviewCommentTarget = {
       contextKey: context.key,
       line: copyReviewLine(line),
       lines: [copyReviewLine(line)],
-    });
+    };
+    commentTarget.set(nextTarget);
     commentDraft.set("");
+    activeDraftAnchor = createDraftAnchor(context, nextTarget);
+    persistOpenDraft(context, nextTarget, "");
+    detachedDraft.set(null);
   };
 
   const cancelComment = () => {
     const origin = commentOriginKey;
-    resetCommentTarget();
+    discardCommentDraft();
     focusLineKey(origin);
+  };
+
+  const discardDetachedDraft = () => {
+    const context = activeReviewContext();
+    if (context !== null) {
+      removeReviewSessionDraft(draftScopeKeyFor(context));
+    }
+    resetCommentTarget();
+    detachedDraft.set(null);
   };
 
   const addAnnotation = (allowEmpty: boolean) => {
@@ -2528,23 +2924,37 @@ export function ChangesTab(props: ChangesTabProps) {
     if (annotation === null) return;
     const origin = commentOriginKey;
     annotations.update((list) => [...list, annotation]);
+    saveReviewSessionAnnotation(annotation);
+    removeReviewSessionDraft(draftScopeKeyFor(context));
     resetCommentTarget();
+    detachedDraft.set(null);
     focusLineKey(origin);
   };
 
   const removeAnnotation = (id: string) => {
     annotations.update((list) => list.filter((annotation) => annotation.id !== id));
+    const env = environmentId();
+    const tid = threadId();
+    if (env !== null && tid !== null) {
+      removeReviewSessionAnnotations(env, tid, [id]);
+    }
   };
 
   const clearAnnotations = () => {
-    if (activeReviewContext() === null) return;
+    const context = activeReviewContext();
+    if (context === null) return;
     const activeIds = new Set(
       activeReviewAnnotations().map((annotation) => annotation.id),
     );
     annotations.update((list) =>
       list.filter((annotation) => !activeIds.has(annotation.id)),
     );
-    resetCommentTarget();
+    removeReviewSessionAnnotations(
+      context.environmentId,
+      context.threadId,
+      activeIds,
+    );
+    discardCommentDraft();
   };
 
   const sendReview = async () => {
@@ -2557,7 +2967,10 @@ export function ChangesTab(props: ChangesTabProps) {
       tid === null ||
       context === null ||
       pending.length === 0 ||
-      reviewBusy()
+      reviewBusy() ||
+      !diffIsCurrent() ||
+      diffLoading() ||
+      diffError() !== null
     ) {
       return;
     }
@@ -2590,9 +3003,7 @@ export function ChangesTab(props: ChangesTabProps) {
             !(annotation.contextKey === contextKey && pendingIds.has(annotation.id)),
         ),
       );
-      if (activeReviewContext()?.key === contextKey) {
-        resetCommentTarget();
-      }
+      removeReviewSessionAnnotations(env, tid, pendingIds);
     } catch (sendError) {
       if (
         mine === reviewGeneration &&
@@ -3478,7 +3889,7 @@ export function ChangesTab(props: ChangesTabProps) {
                                   <ReviewComposer
                                     target={commentTarget}
                                     draft={commentDraft}
-                                    onDraftChange={(value) => commentDraft.set(value)}
+                                    onDraftChange={changeCommentDraft}
                                     onCancel={cancelComment}
                                     onSubmit={() => addAnnotation(false)}
                                     onQuote={() => addAnnotation(true)}
@@ -3578,7 +3989,7 @@ export function ChangesTab(props: ChangesTabProps) {
                                   <ReviewComposer
                                     target={commentTarget}
                                     draft={commentDraft}
-                                    onDraftChange={(value) => commentDraft.set(value)}
+                                    onDraftChange={changeCommentDraft}
                                     onCancel={cancelComment}
                                     onSubmit={() => addAnnotation(false)}
                                     onQuote={() => addAnnotation(true)}
@@ -3636,6 +4047,34 @@ export function ChangesTab(props: ChangesTabProps) {
             >
               {`Context: ${activeReviewContext()?.label ?? "No diff selected"}`}
             </Text>
+            <If when={detachedDraft() !== null}>
+              <View
+                class="gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5"
+                testID="vcs-review-draft-kept"
+              >
+                <Text
+                  class="text-xs text-amber-700 dark:text-amber-300"
+                  testID="vcs-review-draft-kept-location"
+                >
+                  {`Draft kept — ${detachedDraftLocation()} is not in the current diff.`}
+                </Text>
+                <If when={(detachedDraft()?.text ?? "") !== ""}>
+                  <Text
+                    class="text-xs font-mono text-foreground select-text"
+                    testID="vcs-review-draft-text"
+                  >
+                    {detachedDraft()?.text ?? ""}
+                  </Text>
+                </If>
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label="Discard draft"
+                  onPress={discardDetachedDraft}
+                  testID="vcs-review-draft-discard"
+                />
+              </View>
+            </If>
             <If when={activeReviewAnnotations().length === 0}>
               <Text class="px-0.5 text-xs text-muted-foreground/70">
                 Click a line (Shift-click to extend within the same file and side) in a working tree, branch, commit, or checkpoint diff to add a review comment or quote.

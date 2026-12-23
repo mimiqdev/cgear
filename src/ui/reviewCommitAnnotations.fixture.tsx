@@ -111,13 +111,16 @@ function ReviewCommitAnnotationsFixture() {
   const diffCalls = signal(0);
   const heldCount = signal(0);
   const lastDiffRequest = signal("none");
+  const savedEnvA = signal<string | null>(null);
+  const savedEnvB = signal<string | null>(null);
+  const panelOpen = signal(true);
 
   let holdNextDiff = false;
   const held: Array<() => Promise<void>> = [];
 
   const activeInfo = computed(() => {
     revision();
-    return `${ready() ? "ready" : "idle"}:${registry.activeThreadId() ?? "none"}:diffCalls=${diffCalls()}:hold=${heldCount()}:last=${lastDiffRequest()}`;
+    return `${ready() ? "ready" : "idle"}:${registry.activeThreadId() ?? "none"}:diffCalls=${diffCalls()}:hold=${heldCount()}:last=${lastDiffRequest()}:env=${registry.activeEnvironmentId() ?? "none"}`;
   });
 
   const setup = async () => {
@@ -128,6 +131,13 @@ function ReviewCommitAnnotationsFixture() {
       useTls: false,
       code: "pair-review",
       deviceLabel: "Review Fixture",
+    });
+    const savedSecond = await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 7622,
+      useTls: false,
+      code: "pair-review-b",
+      deviceLabel: "Review Fixture B",
     });
     const internalConnections = (
       registry as unknown as {
@@ -140,8 +150,9 @@ function ReviewCommitAnnotationsFixture() {
     await internalConnections
       ?.get(saved.environmentId)
       ?.supervisor.stop({ preserveStoreState: true });
-    const store = registry.getStore(saved.environmentId)!;
-    store.connectionState.set("connected");
+    await internalConnections
+      ?.get(savedSecond.environmentId)
+      ?.supervisor.stop({ preserveStoreState: true });
     const project: ProjectShell = {
       id: "proj-review",
       title: "Review Project",
@@ -152,19 +163,25 @@ function ReviewCommitAnnotationsFixture() {
       archivedAt: null,
     };
     const threads = THREAD_IDS.map((threadId) => makeThread(threadId));
-    store.applyShellMessage({
-      type: "snapshot",
-      seq: 10,
-      projects: [project],
-      threads,
-    });
-    for (const thread of threads) {
-      store.applyThreadMessage(thread.id, {
+    for (const environmentId of [saved.environmentId, savedSecond.environmentId]) {
+      const store = registry.getStore(environmentId)!;
+      store.connectionState.set("connected");
+      store.applyShellMessage({
         type: "snapshot",
-        seq: 2,
-        detail: makeDetail(thread),
+        seq: 10,
+        projects: [project],
+        threads,
       });
+      for (const thread of threads) {
+        store.applyThreadMessage(thread.id, {
+          type: "snapshot",
+          seq: 2,
+          detail: makeDetail(thread),
+        });
+      }
     }
+    savedEnvA.set(saved.environmentId);
+    savedEnvB.set(savedSecond.environmentId);
     registry.selectEnvironmentProjectThread(saved.environmentId, "proj-review", "t-review");
     ready.set(true);
     revision.update((value) => value + 1);
@@ -235,17 +252,36 @@ function ReviewCommitAnnotationsFixture() {
     revision.update((value) => value + 1);
   };
 
+  const selectEnvironment = (environmentId: string | null) => {
+    if (environmentId === null) return;
+    revision();
+    registry.selectEnvironmentProjectThread(environmentId, "proj-review", "t-review");
+    revision.update((value) => value + 1);
+  };
+
   return (
     <View class="flex-1 bg-background p-2 gap-2" style={{ height: 780 }}>
       <View class="flex-row flex-wrap items-center gap-1">
         <Button testID="fix-setup" onPress={() => void setup()}>
           <Text class="text-xs">Setup</Text>
         </Button>
+        <Button testID="fix-env-a" onPress={() => selectEnvironment(savedEnvA())}>
+          <Text class="text-xs">Env A</Text>
+        </Button>
+        <Button testID="fix-env-b" onPress={() => selectEnvironment(savedEnvB())}>
+          <Text class="text-xs">Env B</Text>
+        </Button>
         <Button testID="fix-thread-a" onPress={() => selectThread("t-review")}>
           <Text class="text-xs">Thread A</Text>
         </Button>
         <Button testID="fix-thread-b" onPress={() => selectThread("t-other")}>
           <Text class="text-xs">Thread B</Text>
+        </Button>
+        <Button
+          testID="fix-toggle-panel"
+          onPress={() => panelOpen.update((open) => !open)}
+        >
+          <Text class="text-xs">Toggle Panel</Text>
         </Button>
         <Button
           testID="fix-hold-diff"
@@ -274,7 +310,16 @@ function ReviewCommitAnnotationsFixture() {
       </Text>
 
       <View class="flex-1 min-h-0 border border-border rounded-md">
-        <ChangesTab registry={registry} />
+        <If when={panelOpen()}>
+          <ChangesTab registry={registry} />
+        </If>
+        <If when={!panelOpen()}>
+          <View class="flex-1 items-center justify-center">
+            <Text testID="fix-panel-hidden" class="text-xs text-muted-foreground">
+              Panel hidden
+            </Text>
+          </View>
+        </If>
       </View>
     </View>
   );
