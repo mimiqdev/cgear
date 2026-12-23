@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { cleanup, computed, effect, lifecycle, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button, Dialog, Input, Select, Switch } from "nsh/base";
 
 import type {
@@ -3017,192 +3017,203 @@ export function ChangesTab(props: ChangesTabProps) {
                     </Text>
                   </View>
                 </If>
-                <If when={reviewDiffLines().length > 0 && !splitView()}>
-                  <Scroll class="flex-1 min-h-0" contentClass="py-1">
-                    <View class="min-w-full">
-                      <Each of={reviewDiffLines()} key="index">
-                        {(line) => {
-                          const clickable = computed(
-                            () =>
-                              line().annotationKey !== null &&
-                              line().side !== null &&
-                              line().lineNumber !== null,
-                          );
-                          const annotated = computed(() => {
-                            const key = line().annotationKey;
-                            return key !== null && annotationKeys().has(key);
-                          });
-                          const commenting = computed(() => {
-                            const target = commentTarget();
-                            return (
-                              target !== null &&
-                              line().annotationKey !== null &&
-                              target.annotationKey === line().annotationKey
+                {/* Each repository has its own row identities and scroll position. */}
+                <Each of={reviewDiffLines().length ? [checkpointRepositoryKey() ?? ALL_REPOSITORIES_KEY] : []} key={(key) => key}>
+                  {() => (
+                    <View class="flex-1 min-h-0">
+                      <If when={!splitView()}>
+                        <List
+                          class="flex-1 min-h-0"
+                          contentClass="py-1"
+                          testID="vcs-diff-unified-rows"
+                          each={reviewDiffLines()}
+                          estimatedItemSize={20}
+                        >
+                          {(line) => {
+                            const clickable = computed(
+                              () =>
+                                line().annotationKey !== null &&
+                                line().side !== null &&
+                                line().lineNumber !== null,
                             );
-                          });
-                          const highlighted = () => annotated() || commenting();
-                          const rowClassList = () => ({
-                            ...diffLineClassList(line().kind, highlighted()),
-                            ...reviewLineHighlightClassList(annotated(), commenting()),
-                          });
-                          return (
-                            <View class="flex-col">
-                              <If when={clickable()}>
-                                <Button
-                                  onPress={() => openCommentComposer(line())}
-                                  accessibilityLabel={
-                                    line().lineNumber === null
-                                      ? "Add review comment"
-                                      : `Add review comment on line ${line().lineNumber}`
-                                  }
-                                  testID={
-                                    line().lineNumber === null
-                                      ? `vcs-diff-line-${line().kind}`
-                                      : `vcs-diff-line-${line().kind}-${line().lineNumber}`
-                                  }
-                                  class="w-full min-h-5 flex-row items-start gap-1.5 px-2 active:opacity-80"
-                                  classList={rowClassList()}
-                                >
-                                  <Text class="w-8 shrink-0 text-right text-xs font-mono text-muted-foreground/60 select-text">
-                                    {line().lineNumber === null
-                                      ? ""
-                                      : String(line().lineNumber)}
-                                  </Text>
-                                  <Text
-                                    class="flex-1 min-w-0 text-xs font-mono select-text"
-                                    classList={{
-                                      ...diffLineClassList(line().kind, highlighted()),
-                                      "whitespace-nowrap": !wrapText(),
-                                    }}
-                                  >
-                                    {line().text === "" ? " " : line().text}
-                                  </Text>
-                                </Button>
-                              </If>
-                              <If when={!clickable()}>
-                                <View class="px-2" classList={diffLineClassList(line().kind)}>
-                                  <Text
-                                    class="text-xs font-mono select-text"
-                                    classList={{
-                                      ...diffLineClassList(line().kind),
-                                      "whitespace-nowrap": !wrapText(),
-                                    }}
-                                  >
-                                    {line().text === "" ? " " : line().text}
-                                  </Text>
-                                </View>
-                              </If>
-                              <If when={commenting()}>
-                                <ReviewComposer
-                                  target={commentTarget}
-                                  draft={commentDraft}
-                                  onDraftChange={(value) => commentDraft.set(value)}
-                                  onCancel={cancelComment}
-                                  onSubmit={addAnnotation}
-                                />
-                              </If>
-                            </View>
-                          );
-                        }}
-                      </Each>
-                    </View>
-                  </Scroll>
-                </If>
-                <If when={reviewDiffLines().length > 0 && splitView()}>
-                  <Scroll class="flex-1 min-h-0" contentClass="py-1">
-                    <View class="min-w-full" testID="vcs-diff-split-rows">
-                      <Each of={splitRows()} key="index">
-                        {(row) => {
-                          const rowCommenting = computed(() => {
-                            const target = commentTarget();
-                            if (target === null) return false;
-                            const current = row();
-                            if (current.kind !== "pair") return false;
+                            const annotated = computed(() => {
+                              const key = line().annotationKey;
+                              return key !== null && annotationKeys().has(key);
+                            });
+                            const commenting = computed(() => {
+                              const target = commentTarget();
+                              return (
+                                target !== null &&
+                                line().annotationKey !== null &&
+                                target.annotationKey === line().annotationKey
+                              );
+                            });
+                            const highlighted = () => annotated() || commenting();
+                            const rowClassList = () => ({
+                              ...diffLineClassList(line().kind, highlighted()),
+                              ...reviewLineHighlightClassList(annotated(), commenting()),
+                            });
                             return (
-                              (current.left !== null &&
-                                current.left.annotationKey === target.annotationKey) ||
-                              (current.right !== null &&
-                                current.right.annotationKey === target.annotationKey)
-                            );
-                          });
-                          return (
-                            <View class="flex-col">
-                              <If when={row().kind === "full"}>
-                                <View
-                                  class="px-2 py-0.5"
-                                  classList={diffLineClassList(
-                                    row().kind === "full"
-                                      ? (row() as { kind: "full"; line: ReviewDiffLine }).line.kind
-                                      : "meta",
-                                  )}
-                                >
-                                  <Text
-                                    class="text-xs font-mono select-text"
-                                    classList={{
-                                      ...diffLineClassList(
-                                        row().kind === "full"
-                                          ? (row() as { kind: "full"; line: ReviewDiffLine }).line
-                                              .kind
-                                          : "meta",
-                                      ),
-                                      "whitespace-nowrap": !wrapText(),
-                                    }}
+                              <View class="flex-col">
+                                <If when={clickable()}>
+                                  <Button
+                                    onPress={() => openCommentComposer(line())}
+                                    accessibilityLabel={
+                                      line().lineNumber === null
+                                        ? "Add review comment"
+                                        : `Add review comment on line ${line().lineNumber}`
+                                    }
+                                    testID={
+                                      line().lineNumber === null
+                                        ? `vcs-diff-line-${line().kind}`
+                                        : `vcs-diff-line-${line().kind}-${line().lineNumber}`
+                                    }
+                                    class="w-full min-h-5 flex-row items-start gap-1.5 px-2 active:opacity-80"
+                                    classList={rowClassList()}
                                   >
-                                    {row().kind === "full"
-                                      ? (row() as { kind: "full"; line: ReviewDiffLine }).line
-                                          .text || " "
-                                      : " "}
-                                  </Text>
-                                </View>
-                              </If>
-                              <If when={row().kind === "pair"}>
-                                <View class="w-full flex-row items-stretch">
-                                  <View class="flex-1 min-w-0 border-r border-border/60">
-                                    {renderSplitSide(
-                                      row().kind === "pair"
-                                        ? (
-                                            row() as {
-                                              kind: "pair";
-                                              left: ReviewDiffLine | null;
-                                              right: ReviewDiffLine | null;
-                                            }
-                                          ).left
-                                        : null,
-                                      "old",
-                                    )}
+                                    <Text class="w-8 shrink-0 text-right text-xs font-mono text-muted-foreground/60 select-text">
+                                      {line().lineNumber === null
+                                        ? ""
+                                        : String(line().lineNumber)}
+                                    </Text>
+                                    <Text
+                                      class="flex-1 min-w-0 text-xs font-mono select-text"
+                                      classList={{
+                                        ...diffLineClassList(line().kind, highlighted()),
+                                        "whitespace-nowrap": !wrapText(),
+                                      }}
+                                    >
+                                      {line().text === "" ? " " : line().text}
+                                    </Text>
+                                  </Button>
+                                </If>
+                                <If when={!clickable()}>
+                                  <View class="px-2" classList={diffLineClassList(line().kind)}>
+                                    <Text
+                                      class="text-xs font-mono select-text"
+                                      classList={{
+                                        ...diffLineClassList(line().kind),
+                                        "whitespace-nowrap": !wrapText(),
+                                      }}
+                                    >
+                                      {line().text === "" ? " " : line().text}
+                                    </Text>
                                   </View>
-                                  <View class="flex-1 min-w-0">
-                                    {renderSplitSide(
-                                      row().kind === "pair"
-                                        ? (
-                                            row() as {
-                                              kind: "pair";
-                                              left: ReviewDiffLine | null;
-                                              right: ReviewDiffLine | null;
-                                            }
-                                          ).right
-                                        : null,
-                                      "new",
+                                </If>
+                                <If when={commenting()}>
+                                  <ReviewComposer
+                                    target={commentTarget}
+                                    draft={commentDraft}
+                                    onDraftChange={(value) => commentDraft.set(value)}
+                                    onCancel={cancelComment}
+                                    onSubmit={addAnnotation}
+                                  />
+                                </If>
+                              </View>
+                            );
+                          }}
+                        </List>
+                      </If>
+                      <If when={splitView()}>
+                        <List
+                          class="flex-1 min-h-0"
+                          contentClass="py-1"
+                          testID="vcs-diff-split-rows"
+                          each={splitRows()}
+                          estimatedItemSize={20}
+                        >
+                          {(row) => {
+                            const rowCommenting = computed(() => {
+                              const target = commentTarget();
+                              if (target === null) return false;
+                              const current = row();
+                              if (current.kind !== "pair") return false;
+                              return (
+                                (current.left !== null &&
+                                  current.left.annotationKey === target.annotationKey) ||
+                                (current.right !== null &&
+                                  current.right.annotationKey === target.annotationKey)
+                              );
+                            });
+                            return (
+                              <View class="flex-col">
+                                <If when={row().kind === "full"}>
+                                  <View
+                                    class="px-2 py-0.5"
+                                    classList={diffLineClassList(
+                                      row().kind === "full"
+                                        ? (row() as { kind: "full"; line: ReviewDiffLine }).line.kind
+                                        : "meta",
                                     )}
+                                  >
+                                    <Text
+                                      class="text-xs font-mono select-text"
+                                      classList={{
+                                        ...diffLineClassList(
+                                          row().kind === "full"
+                                            ? (row() as { kind: "full"; line: ReviewDiffLine }).line
+                                                .kind
+                                            : "meta",
+                                        ),
+                                        "whitespace-nowrap": !wrapText(),
+                                      }}
+                                    >
+                                      {row().kind === "full"
+                                        ? (row() as { kind: "full"; line: ReviewDiffLine }).line
+                                            .text || " "
+                                        : " "}
+                                    </Text>
                                   </View>
-                                </View>
-                              </If>
-                              <If when={rowCommenting()}>
-                                <ReviewComposer
-                                  target={commentTarget}
-                                  draft={commentDraft}
-                                  onDraftChange={(value) => commentDraft.set(value)}
-                                  onCancel={cancelComment}
-                                  onSubmit={addAnnotation}
-                                />
-                              </If>
-                            </View>
-                          );
-                        }}
-                      </Each>
+                                </If>
+                                <If when={row().kind === "pair"}>
+                                  <View class="w-full flex-row items-stretch">
+                                    <View class="flex-1 min-w-0 border-r border-border/60">
+                                      {renderSplitSide(
+                                        row().kind === "pair"
+                                          ? (
+                                              row() as {
+                                                kind: "pair";
+                                                left: ReviewDiffLine | null;
+                                                right: ReviewDiffLine | null;
+                                              }
+                                            ).left
+                                          : null,
+                                        "old",
+                                      )}
+                                    </View>
+                                    <View class="flex-1 min-w-0">
+                                      {renderSplitSide(
+                                        row().kind === "pair"
+                                          ? (
+                                              row() as {
+                                                kind: "pair";
+                                                left: ReviewDiffLine | null;
+                                                right: ReviewDiffLine | null;
+                                              }
+                                            ).right
+                                          : null,
+                                        "new",
+                                      )}
+                                    </View>
+                                  </View>
+                                </If>
+                                <If when={rowCommenting()}>
+                                  <ReviewComposer
+                                    target={commentTarget}
+                                    draft={commentDraft}
+                                    onDraftChange={(value) => commentDraft.set(value)}
+                                    onCancel={cancelComment}
+                                    onSubmit={addAnnotation}
+                                  />
+                                </If>
+                              </View>
+                            );
+                          }}
+                        </List>
+                      </If>
                     </View>
-                  </Scroll>
-                </If>
+                  )}
+                </Each>
               </If>
             </If>
           </If>

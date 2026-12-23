@@ -111,6 +111,25 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       const commitMs = Date.now() - commitAt;
       record("changes-auto", editMs <= 2000 && commitMs <= 2000 && polls >= 2,
         "external edit " + editMs + "ms, branch and commit " + commitMs + "ms");
+      const readme = path.join(projectDir, "README.md");
+      const original = fs.readFileSync(readme);
+      fs.appendFileSync(readme, Array.from({ length: 6000 }, (_, i) => "Review sample " + (i + 1) + "\n").join(""));
+      await client.getByTestId("vcs-refresh").click();
+      await row.click();
+      const splitToggle = client.getByTestId("diff-split-toggle");
+      for (const mode of ["unified", "split"]) {
+        if (mode === "split") await splitToggle.click();
+        const list = client.getByTestId("vcs-diff-" + mode + "-rows");
+        await list.getByText(/Review sample 1$/).first().waitFor();
+        const mounted = await list.getByText(/Review sample /).count();
+        await list.hover();
+        await client.mouse.wheel(0, 500000);
+        await list.getByText(/Review sample 6000$/).first().waitFor();
+        record("diff-" + mode, mounted < 200 && await list.getByText(/Review sample /).count() < 200,
+          "reached last of 6000 changes, initially mounted " + mounted + " lines");
+      }
+      await splitToggle.click();
+      fs.writeFileSync(readme, original);
       await client.getByTestId("inspector-close").click();
       await changes.waitFor({ state: "detached" });
       const before = polls;

@@ -406,3 +406,44 @@ test("checkpoint rollback confirmation survives polling, pauses background work,
     app.dispose();
   }
 });
+
+test("large file diff recycles unified and split rows without another patch request", async () => {
+  const net = makeNetwork();
+  const rows = Array.from({ length: 6000 }, (_, i) => "+changed line " + (i + 1));
+  net.routes[diffAKey] = () => {
+    net.calls.push(diffAKey);
+    return { status: 200, body: {
+      path: "src/a.ts", staged: false, truncated: false, binary: false,
+      patch: "@@ -0,0 +1,6000 @@\n" + rows.join("\n"),
+    }};
+  };
+  const app = await open("./changesAutoRefresh.fixture.tsx", {
+    platform: "linux", width: 900, height: 820, clock: {}, network: net.routes,
+  });
+  try {
+    await app.press("id:fix-setup");
+    await app.waitFor("id:vcs-file-unstaged-src/a.ts");
+    await app.press("id:vcs-file-unstaged-src/a.ts");
+    for (const mode of ["unified", "split"]) {
+      if (mode === "split") await app.press("id:diff-split-toggle");
+      const list = "id:vcs-diff-" + mode + "-rows";
+      await app.waitFor(list);
+      const inView = () => app.texts().filter(text => text.includes("changed line "));
+      await app.waitUntil(() => inView().some(text => text.endsWith("line 1")));
+      expect(inView().length < 200).toBe(true);
+      await app.scroll(list, 3000);
+      await app.waitUntil(() => inView().some(text => Number(text.split(" ").pop()) > 100));
+      expect(inView().length < 200).toBe(true);
+      if (mode === "unified") {
+        const visibleLine = Number(inView()[Math.floor(inView().length / 2)]!.split(" ").pop());
+        await app.press("id:vcs-diff-line-add-" + visibleLine);
+        await app.waitFor("id:vcs-review-comment-input");
+        expect(app.texts().includes("src/a.ts:" + visibleLine)).toBe(true);
+        await app.press("id:vcs-review-comment-cancel");
+      }
+    }
+    expect(count(net.calls, diffAKey)).toBe(1);
+  } finally {
+    app.dispose();
+  }
+});
