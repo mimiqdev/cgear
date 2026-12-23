@@ -121,6 +121,11 @@ export class EnvironmentStore {
   readonly peerThreadSeqMap = new Map<string, number>();
 
   private readonly detailsRevision = signal<number>(0);
+  private hasShellSnapshot = false;
+  private readonly threadSnapshotIds = new Set<ThreadId>();
+  private readonly peerThreadSnapshotKeys = new Set<string>();
+  private readonly removedThreadShellSeq = new Map<ThreadId, number>();
+  private readonly reconciledThreadShells = new Map<ThreadId, ThreadShell>();
 
   constructor(environmentId: EnvironmentId) {
     this.environmentId = environmentId;
@@ -183,18 +188,42 @@ export class EnvironmentStore {
 
     if (msg.type === "snapshot") {
       if (msg.seq < currentSeq) return;
-      const present = new Set<ThreadId>(msg.threads.map((thread) => thread.id));
+      if (this.hasShellSnapshot && msg.seq === currentSeq) return;
+      const nextThreads: ThreadShell[] = [];
+      for (const incoming of msg.threads) {
+        const removedSeq = this.removedThreadShellSeq.get(incoming.id);
+        if (removedSeq !== undefined) {
+          if (msg.seq <= removedSeq) continue;
+          this.removedThreadShellSeq.delete(incoming.id);
+        }
+        const reconciled = this.reconciledThreadShells.get(incoming.id);
+        if (reconciled !== undefined && !shouldApplyReconciledThread(reconciled, incoming)) {
+          nextThreads.push(reconciled);
+        } else {
+          if (reconciled !== undefined) this.reconciledThreadShells.delete(incoming.id);
+          nextThreads.push(incoming);
+        }
+      }
+      const present = new Set<ThreadId>(nextThreads.map((thread) => thread.id));
+      for (const oldThread of this.threads()) {
+        if (!present.has(oldThread.id)) {
+          this.recordRemovedThread(oldThread.id, msg.seq);
+        }
+      }
+      this.hasShellSnapshot = true;
       batch(() => {
         this.projects.set([...msg.projects]);
-        this.threads.set([...msg.threads]);
+        this.threads.set(nextThreads);
         this.shellSeq.set(msg.seq);
         this.pruneUnreadThreads(present);
       });
       let pruned = false;
       for (const threadId of [...this.threadDetails.keys()]) {
         if (!present.has(threadId)) {
+          this.recordRemovedThread(threadId, msg.seq);
           this.threadDetails.delete(threadId);
           this.threadSeqMap.delete(threadId);
+          this.threadSnapshotIds.delete(threadId);
           pruned = true;
         }
       }
@@ -205,7 +234,7 @@ export class EnvironmentStore {
       } else if (pruned) {
         this.detailsRevision.update((revision) => revision + 1);
       }
-      for (const thread of msg.threads) {
+      for (const thread of nextThreads) {
         this.updateCachedThreadShell(thread);
       }
       return;
@@ -239,6 +268,7 @@ export class EnvironmentStore {
           this.shellSeq.set(msg.seq);
         });
         for (const threadId of removedThreadIds) {
+          this.recordRemovedThread(threadId, msg.seq);
           this.removeThreadFromCache(threadId);
           this.markThreadRead(threadId);
         }
@@ -246,6 +276,22 @@ export class EnvironmentStore {
       }
 
       case "threadUpserted": {
+        const removedSeq = this.removedThreadShellSeq.get(msg.thread.id);
+        if (removedSeq !== undefined) {
+          if (msg.seq <= removedSeq) {
+            this.shellSeq.set(msg.seq);
+            return;
+          }
+          this.removedThreadShellSeq.delete(msg.thread.id);
+        }
+        const reconciled = this.reconciledThreadShells.get(msg.thread.id);
+        if (reconciled !== undefined && !shouldApplyReconciledThread(reconciled, msg.thread)) {
+          this.shellSeq.set(msg.seq);
+          return;
+        }
+        if (reconciled !== undefined) {
+          this.reconciledThreadShells.delete(msg.thread.id);
+        }
         const previous = this.threads().find((thread) => thread.id === msg.thread.id);
         batch(() => {
           this.threads.update((threads) =>
@@ -263,6 +309,7 @@ export class EnvironmentStore {
           this.threads.update((threads) => threads.filter((thread) => thread.id !== msg.threadId));
           this.shellSeq.set(msg.seq);
         });
+        this.recordRemovedThread(msg.threadId, msg.seq);
         this.removeThreadFromCache(msg.threadId);
         this.markThreadRead(msg.threadId);
         return;
@@ -273,9 +320,18 @@ export class EnvironmentStore {
     }
   }
 
+  private recordRemovedThread(threadId: ThreadId, shellSeq: number): void {
+    const previous = this.removedThreadShellSeq.get(threadId);
+    if (previous === undefined || shellSeq > previous) {
+      this.removedThreadShellSeq.set(threadId, shellSeq);
+    }
+    this.reconciledThreadShells.delete(threadId);
+  }
+
   private removeThreadFromCache(threadId: ThreadId): void {
     const hadDetail = this.threadDetails.delete(threadId);
     this.threadSeqMap.delete(threadId);
+    this.threadSnapshotIds.delete(threadId);
     if (this.activeThreadId() === threadId) {
       this.activeThreadId.set(null);
       this.detailsRevision.update((revision) => revision + 1);
@@ -286,6 +342,7 @@ export class EnvironmentStore {
 
   /** Apply an HTTP response without advancing either WebSocket sequence. */
   reconcileThreadShell(updated: ThreadShell): void {
+    if (this.removedThreadShellSeq.has(updated.id)) return;
     const existingListThread = this.threads().find((entry) => entry.id === updated.id);
     const prevDetail = this.threadDetails.get(updated.id);
     const applyToList = shouldApplyReconciledThread(existingListThread, updated);
@@ -293,6 +350,9 @@ export class EnvironmentStore {
       prevDetail !== undefined && shouldApplyReconciledThread(prevDetail.thread, updated);
     if (!applyToList && !applyToDetail) return;
 
+    if (applyToList) {
+      this.reconciledThreadShells.set(updated.id, updated);
+    }
     batch(() => {
       if (applyToList) {
         this.threads.update((threads) => {
@@ -312,6 +372,7 @@ export class EnvironmentStore {
   private updateCachedThreadShell(thread: ThreadShell): void {
     const detail = this.threadDetails.get(thread.id);
     if (detail === undefined || detail.thread === thread) return;
+    if (!shouldApplyReconciledThread(detail.thread, thread)) return;
     this.threadDetails.set(thread.id, { ...detail, thread });
     this.detailsRevision.update((revision) => revision + 1);
   }
@@ -382,16 +443,24 @@ export class EnvironmentStore {
   }
 
   private applyThreadMessageTo(threadId: ThreadId, msg: ThreadStreamMessage): void {
+    if (this.removedThreadShellSeq.has(threadId)) return;
+    const inferred = inferThreadId(msg);
+    if (inferred !== null && inferred !== threadId) return;
     const currentSeq = this.threadSeqMap.get(threadId) ?? 0;
+    const hasSnapshot = this.threadSnapshotIds.has(threadId);
     const result = this.applyStreamMessage(
       this.threadDetails.get(threadId),
       currentSeq,
+      hasSnapshot,
       msg,
       () => this.threads().find((thread) => thread.id === threadId),
     );
     if (result === null) return;
     this.threadDetails.set(threadId, result.detail);
     this.threadSeqMap.set(threadId, result.seq);
+    if (msg.type === "snapshot") {
+      this.threadSnapshotIds.add(threadId);
+    }
     this.detailsRevision.update((revision) => revision + 1);
   }
 
@@ -401,25 +470,38 @@ export class EnvironmentStore {
     remoteThreadId: ThreadId,
     msg: ThreadStreamMessage,
   ): void {
+    const inferred = inferThreadId(msg);
+    if (inferred !== null && inferred !== remoteThreadId) return;
     const key = peerThreadKey(linkId, remoteThreadId);
     const currentSeq = this.peerThreadSeqMap.get(key) ?? 0;
+    const hasSnapshot = this.peerThreadSnapshotKeys.has(key);
     const current = this.peerThreadDetails();
-    const result = this.applyStreamMessage(current[key], currentSeq, msg, () => undefined);
+    const result = this.applyStreamMessage(current[key], currentSeq, hasSnapshot, msg, () => undefined);
     if (result === null) return;
     this.peerThreadSeqMap.set(key, result.seq);
+    if (msg.type === "snapshot") {
+      this.peerThreadSnapshotKeys.add(key);
+    }
     this.peerThreadDetails.set({ ...current, [key]: result.detail });
   }
 
   private applyStreamMessage(
     detail: ThreadDetail | undefined,
     currentSeq: number,
+    hasSnapshot: boolean,
     msg: ThreadStreamMessage,
     shellForHydration: () => ThreadShell | undefined,
   ): { detail: ThreadDetail; seq: number } | null {
     if (msg.type === "snapshot") {
-      // A stale snapshot must not overwrite a newer state for this thread.
+      // A stale or same-seq duplicate snapshot must not overwrite newer state or paginated history.
       if (msg.seq < currentSeq) return null;
-      return { detail: { ...msg.detail, seq: msg.seq }, seq: msg.seq };
+      if (hasSnapshot && msg.seq === currentSeq) return null;
+      const existingShell = detail?.thread ?? shellForHydration();
+      const thread =
+        existingShell !== undefined && !shouldApplyReconciledThread(existingShell, msg.detail.thread)
+          ? existingShell
+          : msg.detail.thread;
+      return { detail: { ...msg.detail, thread, seq: msg.seq }, seq: msg.seq };
     }
 
     // Ephemeral text/reasoning deltas share the latest persisted sequence and must flow when seq >= currentSeq.
@@ -431,13 +513,20 @@ export class EnvironmentStore {
 
     let base = detail;
     if (base === undefined) {
-      const shell = msg.type === "threadUpdated" ? msg.thread : shellForHydration();
-      if (shell === undefined) {
+      if (msg.type === "synchronized") return null;
+      const shell = shellForHydration();
+      const initialThread =
+        msg.type === "threadUpdated"
+          ? shell !== undefined && !shouldApplyReconciledThread(shell, msg.thread)
+            ? shell
+            : msg.thread
+          : shell;
+      if (initialThread === undefined) {
         // Wait for the snapshot instead of advancing the sequence without state.
         return null;
       }
       base = {
-        thread: shell,
+        thread: initialThread,
         runs: [],
         items: [],
         pendingRequests: [],
@@ -460,7 +549,13 @@ export class EnvironmentStore {
         return { ...msg.detail, seq: msg.seq };
 
       case "threadUpdated":
-        return { ...detail, thread: msg.thread, seq: msg.seq };
+        return {
+          ...detail,
+          thread: shouldApplyReconciledThread(detail.thread, msg.thread)
+            ? msg.thread
+            : detail.thread,
+          seq: msg.seq,
+        };
 
       case "runUpdated":
         return {
@@ -528,6 +623,7 @@ export class EnvironmentStore {
     } else {
       const current = items[index];
       if (current !== undefined && (current.type === "assistant_message" || current.type === "reasoning")) {
+        if (!current.streaming) return detail;
         items[index] = {
           ...current,
           text: current.text + msg.delta,
@@ -572,6 +668,7 @@ export class EnvironmentStore {
     if (linkId !== undefined && remoteThreadId !== undefined) {
       const key = peerThreadKey(linkId, remoteThreadId);
       this.peerThreadSeqMap.delete(key);
+      this.peerThreadSnapshotKeys.delete(key);
       const current = this.peerThreadDetails();
       if (key in current) {
         const next = { ...current };
@@ -584,6 +681,9 @@ export class EnvironmentStore {
       const prefix = `${linkId}:`;
       for (const key of [...this.peerThreadSeqMap.keys()]) {
         if (key.startsWith(prefix)) this.peerThreadSeqMap.delete(key);
+      }
+      for (const key of [...this.peerThreadSnapshotKeys]) {
+        if (key.startsWith(prefix)) this.peerThreadSnapshotKeys.delete(key);
       }
       const current = this.peerThreadDetails();
       const next: Record<string, ThreadDetail> = {};
@@ -599,6 +699,7 @@ export class EnvironmentStore {
       return;
     }
     this.peerThreadSeqMap.clear();
+    this.peerThreadSnapshotKeys.clear();
     if (Object.keys(this.peerThreadDetails()).length > 0) {
       this.peerThreadDetails.set({});
     }
@@ -684,9 +785,11 @@ export class EnvironmentStore {
     if (threadId === undefined) {
       this.threadDetails.clear();
       this.threadSeqMap.clear();
+      this.threadSnapshotIds.clear();
     } else {
       this.threadDetails.delete(threadId);
       this.threadSeqMap.delete(threadId);
+      this.threadSnapshotIds.delete(threadId);
     }
     this.detailsRevision.update((revision) => revision + 1);
   }
@@ -709,9 +812,14 @@ export class EnvironmentStore {
       this.terminalBuffers.set({});
       this.detailsRevision.update((revision) => revision + 1);
     });
+    this.hasShellSnapshot = false;
     this.threadDetails.clear();
     this.threadSeqMap.clear();
+    this.threadSnapshotIds.clear();
     this.peerThreadSeqMap.clear();
+    this.peerThreadSnapshotKeys.clear();
+    this.removedThreadShellSeq.clear();
+    this.reconciledThreadShells.clear();
   }
 }
 
