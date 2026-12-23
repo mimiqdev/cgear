@@ -1,14 +1,11 @@
 import type { Accessor } from "nsh";
-import { computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Dialog, Input } from "nsh/base";
 
 import type { ModelSelection, ProviderInstanceId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { UiIcon, UiIconButton } from "./icons";
 import { modelLabelForSelection, modelsForInstance } from "./logic";
-import { UiBadge, UiButton } from "./primitives";
-
-const CHEVRON_DOWN_ICON =
-  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E";
 
 export interface ModelPickerProps {
   registry: ClientRegistry;
@@ -224,6 +221,10 @@ export function ModelPicker(props: ModelPickerProps) {
     closePicker();
   };
 
+  const providerOnlyFilters = computed(() =>
+    providerFilters().filter((tab) => tab.id !== "all"),
+  );
+
   const submitSearch = () => {
     const first = filteredEntries()[0];
     if (first !== undefined) {
@@ -238,24 +239,24 @@ export function ModelPicker(props: ModelPickerProps) {
         accessibilityLabel="Model"
         onPress={() => open.set(true)}
         testID={props.testID ?? "model-picker-trigger"}
-        class="h-7 flex-row items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 text-xs text-foreground shadow-sm transition hover:border-border hover:bg-accent active:opacity-80 disabled:opacity-40"
-        style={{ maxWidth: 260 }}
+        class="h-7 flex-row items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent/80 hover:text-foreground active:opacity-80 disabled:opacity-40"
+        style={{ maxWidth: 240 }}
       >
-        <View class="flex-row items-center gap-1.5 min-w-0">
+        <View class="flex-row items-center gap-1 min-w-0">
           <If when={activeProviderLabel()}>
             {(providerName) => (
-              <Text class="shrink-0 text-xs font-medium text-muted-foreground">
+              <Text class="shrink-0 text-xs text-muted-foreground/80">
                 {providerName()}
               </Text>
             )}
           </If>
           <If when={activeProviderLabel() !== null}>
-            <Text class="shrink-0 text-xs text-muted-foreground/60">/</Text>
+            <Text class="shrink-0 text-xs text-muted-foreground/45">/</Text>
           </If>
           <Text class="min-w-0 truncate text-xs font-medium text-foreground">
             {triggerLabel()}
           </Text>
-          <Image src={CHEVRON_DOWN_ICON} class="size-3.5 shrink-0 tint-muted-foreground" />
+          <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
         </View>
       </Button>
 
@@ -270,119 +271,142 @@ export function ModelPicker(props: ModelPickerProps) {
         }}
         backdropClass="bg-black/40"
         testID="model-picker-dialog"
-        class="m-auto w-full max-w-2xl rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+        class="m-auto w-full max-w-2xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
       >
-        <View class="gap-3 p-4" style={{ height: 540 }}>
-          <View class="flex-row items-center gap-2">
-            <Text class="text-sm font-semibold text-foreground">Select model</Text>
-            <UiBadge label={`${filteredEntries().length} of ${catalog().length}`} tone="neutral" mono />
-            <View class="flex-1" />
-            <UiButton
-              size="xs"
-              variant="ghost"
-              label="Close"
-              accessibilityLabel="Close model picker"
-              onPress={closePicker}
-              testID="model-picker-close"
-            />
+        <View style={{ height: 480 }} class="flex-row">
+          <View
+            style={{ width: 164 }}
+            class="shrink-0 border-r border-border/60 bg-muted/30 p-2 gap-1"
+          >
+            <Scroll class="flex-1 min-h-0" contentClass="gap-1">
+              <ProviderSidebarRow
+                label="All"
+                count={catalog().length}
+                selected={providerFilter() === "all"}
+                onPress={() => providerFilter.set("all")}
+                testID="model-picker-filter-all"
+              />
+              <If when={providerOnlyFilters().length > 0}>
+                <View class="my-1 border-b border-border/60" />
+              </If>
+              <Each of={providerOnlyFilters()} key={(tab) => tab.id}>
+                {(tab) => (
+                  <ProviderSidebarRow
+                    label={tab().label}
+                    count={tab().count}
+                    selected={providerFilter() === tab().id}
+                    onPress={() => providerFilter.set(tab().id)}
+                    testID={`model-picker-filter-${tab().id}`}
+                  />
+                )}
+              </Each>
+            </Scroll>
           </View>
 
-          <Input
-            value={query()}
-            onChange={({ value }) => query.set(value)}
-            onSubmit={submitSearch}
-            placeholder="Search by label, model ID, description, or provider…"
-            autoFocus
-            autoCapitalize="none"
-            autoCorrect={false}
-            submitBehavior="submit"
-            testID="model-picker-search"
-            class="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-          />
+          <View class="flex-1 min-w-0 min-h-0">
+            <View class="shrink-0 flex-row items-center gap-2 border-b border-border/60 px-3 py-2">
+              <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Input
+                value={query()}
+                onChange={({ value }) => query.set(value)}
+                onSubmit={submitSearch}
+                placeholder="Search models…"
+                autoFocus
+                autoCapitalize="none"
+                autoCorrect={false}
+                submitBehavior="submit"
+                testID="model-picker-search"
+                class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+              />
+              <UiIconButton
+                icon="x"
+                size="xs"
+                accessibilityLabel="Close model picker"
+                onPress={closePicker}
+                testID="model-picker-close"
+              />
+            </View>
 
-          <View class="flex-row flex-wrap items-center gap-1.5">
-            <Each of={providerFilters()} key={(tab) => tab.id}>
-              {(tab) => (
-                <Button
-                  selected={providerFilter() === tab().id}
-                  onPress={() => providerFilter.set(tab().id)}
-                  testID={`model-picker-filter-${tab().id}`}
-                  class="flex-row items-center gap-1 rounded-full border px-2.5 py-1 transition active:opacity-80"
-                  classList={{
-                    "border-primary/40 bg-primary text-primary-foreground":
-                      providerFilter() === tab().id,
-                    "border-border/80 bg-muted/40 text-foreground hover:bg-accent":
-                      providerFilter() !== tab().id,
-                  }}
-                >
-                  <Text class="text-xs font-medium">{tab().label}</Text>
-                  <Text
-                    class="text-xs font-mono"
-                    classList={{
-                      "text-primary-foreground/80": providerFilter() === tab().id,
-                      "text-muted-foreground": providerFilter() !== tab().id,
-                    }}
-                  >
-                    {String(tab().count)}
-                  </Text>
-                </Button>
-              )}
-            </Each>
-          </View>
-
-          <Scroll class="flex-1 min-h-0" contentClass="gap-3 pr-1">
-            <If when={recentEntries().length > 0}>
-              <View class="gap-1">
-                <Text class="px-1 text-xs font-medium text-muted-foreground">Recent</Text>
-                <View class="gap-1">
-                  <Each of={recentEntries()} key={(entry) => `recent:${entry.key}`}>
-                    {(entry) => (
-                      <ModelPickerRow
-                        entry={entry}
-                        active={isSelected(entry())}
-                        onSelect={() => selectEntry(entry())}
-                        testID={`model-picker-recent-${entry().instanceId}-${entry().modelId}`}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </View>
-            </If>
-
-            <View class="gap-1">
+            <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-0.5">
               <If when={recentEntries().length > 0}>
-                <Text class="px-1 text-xs font-medium text-muted-foreground">All models</Text>
-              </If>
-              <If when={filteredEntries().length === 0}>
-                <View class="items-center gap-1 rounded-lg border border-dashed border-border px-4 py-8">
-                  <Text class="text-sm font-medium text-foreground">No matching models</Text>
-                  <Text class="text-xs text-muted-foreground">
-                    Try clearing the search query or switching the provider filter.
-                  </Text>
-                </View>
-              </If>
-              <View class="gap-1">
-                <Each of={filteredEntries()} key={(entry) => entry.key}>
+                <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+                  Recent
+                </Text>
+                <Each of={recentEntries()} key={(entry) => `recent:${entry.key}`}>
                   {(entry) => (
-                    <ModelPickerRow
+                    <ModelListRow
                       entry={entry}
                       active={isSelected(entry())}
+                      showProvider={providerFilter() === "all"}
                       onSelect={() => selectEntry(entry())}
+                      testID={`model-picker-recent-${entry().instanceId}-${entry().modelId}`}
                     />
                   )}
                 </Each>
-              </View>
-            </View>
-          </Scroll>
+                <Text class="px-2.5 pb-0.5 pt-2 text-xs font-medium text-muted-foreground">
+                  Models
+                </Text>
+              </If>
+
+              <If when={filteredEntries().length === 0}>
+                <View class="items-center gap-1 px-4 py-12">
+                  <Text class="text-sm font-medium text-foreground">No matching models</Text>
+                  <Text class="text-xs text-muted-foreground">
+                    Try another search term or switch providers.
+                  </Text>
+                </View>
+              </If>
+
+              <Each of={filteredEntries()} key={(entry) => entry.key}>
+                {(entry) => (
+                  <ModelListRow
+                    entry={entry}
+                    active={isSelected(entry())}
+                    showProvider={providerFilter() === "all"}
+                    onSelect={() => selectEntry(entry())}
+                  />
+                )}
+              </Each>
+            </Scroll>
+          </View>
         </View>
       </Dialog>
     </>
   );
 }
 
-function ModelPickerRow(props: {
+function ProviderSidebarRow(props: {
+  label: string;
+  count: number;
+  selected: boolean;
+  onPress: () => void;
+  testID?: string;
+}) {
+  return (
+    <Button
+      selected={props.selected}
+      onPress={props.onPress}
+      testID={props.testID}
+      class="h-8 w-full flex-row items-center rounded-md px-2 text-xs transition active:opacity-80"
+      classList={{
+        "bg-background text-foreground shadow-sm": props.selected,
+        "text-muted-foreground hover:bg-accent/60 hover:text-foreground": !props.selected,
+      }}
+    >
+      <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
+        <Text class="min-w-0 flex-1 truncate text-xs font-medium">{props.label}</Text>
+        <Text class="shrink-0 text-xs font-mono text-muted-foreground">
+          {String(props.count)}
+        </Text>
+      </View>
+    </Button>
+  );
+}
+
+function ModelListRow(props: {
   entry: Accessor<ModelCatalogEntry>;
   active: boolean;
+  showProvider?: boolean;
   onSelect: () => void;
   testID?: string;
 }) {
@@ -391,29 +415,35 @@ function ModelPickerRow(props: {
       role="button"
       onPress={props.onSelect}
       testID={props.testID}
-      class="gap-0.5 rounded-lg border px-2.5 py-2 transition active:opacity-80"
+      class="h-9 flex-row items-center gap-2 rounded-lg px-2.5 transition active:opacity-80"
       classList={{
-        "border-primary/40 bg-primary/10": props.active,
-        "border-border/60 bg-background/60 hover:border-border hover:bg-accent/60": !props.active,
+        "bg-accent/70": props.active,
+        "hover:bg-accent/70": !props.active,
       }}
     >
-      <View class="flex-row items-center gap-2">
-        <Text class="flex-1 min-w-0 truncate text-xs font-semibold text-foreground">
-          {props.entry().label}
+      <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">
+        {props.entry().label}
+      </Text>
+      <If when={props.entry().modelId !== props.entry().label}>
+        <Text class="min-w-0 shrink truncate text-xs font-mono text-muted-foreground/75">
+          {props.entry().modelId}
         </Text>
-        <If when={props.active}>
-          <UiBadge label="Active" tone="accent" />
-        </If>
-        <If when={props.entry().contextLabel}>
-          {(ctx) => <UiBadge label={`${ctx()} ctx`} tone="neutral" mono />}
-        </If>
-        <UiBadge label={props.entry().providerName} tone="neutral" />
-      </View>
-      <Text class="truncate text-xs font-mono text-muted-foreground">{props.entry().modelId}</Text>
-      <If when={props.entry().description}>
-        {(desc) => (
-          <Text class="truncate text-xs text-muted-foreground">{desc()}</Text>
+      </If>
+      <View class="flex-1" />
+      <If when={props.showProvider === true}>
+        <Text class="shrink-0 text-xs text-muted-foreground/70">
+          {props.entry().providerName}
+        </Text>
+      </If>
+      <If when={props.entry().contextLabel}>
+        {(ctx) => (
+          <Text class="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 text-xs font-mono text-muted-foreground">
+            {ctx()}
+          </Text>
         )}
+      </If>
+      <If when={props.active}>
+        <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
       </If>
     </View>
   );

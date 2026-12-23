@@ -10,6 +10,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { ModelPicker } from "./ModelPicker";
+import { UiIcon, UiIconButton } from "./icons";
 import {
   RUNTIME_MODES,
   currentEffortValue,
@@ -26,7 +27,7 @@ import {
   thinkingLabel,
   withModelOption,
 } from "./logic";
-import { SelectTrigger, UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
   registry: ClientRegistry;
@@ -595,22 +596,22 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   return (
-    <View class="shrink-0 border-t border-border/80 bg-background px-4 pb-3 pt-2">
-      <View class="w-full max-w-3xl self-center gap-1.5">
+    <View class="shrink-0 bg-background px-4 pb-3 pt-1">
+      <View class="w-full self-center gap-1.5" style={{ maxWidth: 780 }}>
         <If when={activeMention() !== null && (mentionSuggestions().length > 0 || mentionLoading())}>
           <View
             testID="composer-mention-list"
-            class="gap-1 rounded-lg border border-border bg-popover p-1.5 shadow-md"
+            class="gap-0.5 rounded-xl border border-border/80 bg-popover p-1 shadow-md"
           >
-            <View class="flex-row items-center gap-2 px-1.5 py-0.5">
+            <View class="flex-row items-center gap-2 px-2 py-1">
               <Text class="text-xs font-medium text-muted-foreground">
-                {mentionLoading() ? "Searching workspace files…" : "Mention a file"}
+                {mentionLoading() ? "Searching files…" : "Mention file"}
               </Text>
               <View class="flex-1" />
-              <UiButton
+              <UiIconButton
+                icon="x"
                 size="xs"
-                variant="ghost"
-                label="Dismiss"
+                accessibilityLabel="Dismiss mention suggestions"
                 onPress={() => dismissedMentionDraft.set(draft())}
               />
             </View>
@@ -620,12 +621,11 @@ export function ChatComposer(props: ChatComposerProps) {
                   <View
                     role="button"
                     onPress={() => applyMention(item())}
-                    class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent active:opacity-80"
+                    class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-accent/70 active:opacity-80"
                   >
-                    <UiBadge
-                      label={item().source === "dir" ? "DIR" : item().source === "match" ? "HIT" : "FILE"}
-                      tone={item().source === "dir" ? "info" : "neutral"}
-                      mono
+                    <UiIcon
+                      name={item().source === "dir" ? "folder" : "fileCode"}
+                      class="size-3.5 shrink-0 tint-muted-foreground"
                     />
                     <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
                       {item().path}
@@ -637,31 +637,177 @@ export function ChatComposer(props: ChatComposerProps) {
           </View>
         </If>
 
-        <View class="gap-2 rounded-xl border border-border bg-card p-3 shadow-sm">
-          <If when={props.pendingQuote ?? null}>
-            {(quote) => (
-              <View
-                testID="composer-quote-preview"
-                class="flex-row items-center gap-2 rounded-lg border border-border/80 bg-muted/50 px-2.5 py-1.5"
+        <If when={attachPanelOpen()}>
+          <View
+            testID="composer-attach-panel"
+            class="gap-2 rounded-xl border border-border/80 bg-popover p-2.5 shadow-sm"
+          >
+            <View class="flex-row items-center gap-1">
+              <Button
+                selected={attachTab() === "file"}
+                onPress={() => {
+                  attachTab.set("file");
+                  attachError.set(null);
+                }}
+                class="h-6 rounded-md px-2 text-xs font-medium transition"
+                classList={{
+                  "bg-accent text-foreground": attachTab() === "file",
+                  "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                    attachTab() !== "file",
+                }}
               >
-                <View class="flex-1 min-w-0 gap-0.5">
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    {`Quoting ${quote().author}`}
-                  </Text>
-                  <Text class="truncate text-xs text-foreground">
-                    {quote().text.replace(/\s+/g, " ").trim()}
+                <Text class="text-xs font-medium">Workspace file</Text>
+              </Button>
+              <Button
+                selected={attachTab() === "image"}
+                onPress={() => {
+                  attachTab.set("image");
+                  attachError.set(null);
+                }}
+                class="h-6 rounded-md px-2 text-xs font-medium transition"
+                classList={{
+                  "bg-accent text-foreground": attachTab() === "image",
+                  "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                    attachTab() !== "image",
+                }}
+              >
+                <Text class="text-xs font-medium">Image data URL / base64</Text>
+              </Button>
+              <View class="flex-1" />
+              <UiIconButton
+                icon="x"
+                size="xs"
+                accessibilityLabel="Close attach panel"
+                onPress={() => attachPanelOpen.set(false)}
+              />
+            </View>
+
+            <If when={attachTab() === "file"}>
+              <View class="flex-row items-center gap-2">
+                <Input
+                  value={attachFilePath()}
+                  onChange={({ value }) => attachFilePath.set(value)}
+                  onSubmit={addFileAttachment}
+                  placeholder="src/ui/Timeline.tsx"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  submitBehavior="submit"
+                  testID="composer-attach-file-input"
+                  class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
+                />
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label="Add file"
+                  onPress={addFileAttachment}
+                  testID="composer-attach-file-add"
+                />
+              </View>
+            </If>
+
+            <If when={attachTab() === "image"}>
+              <View class="gap-1.5">
+                <View class="flex-row items-center gap-2">
+                  <Input
+                    value={attachImageName()}
+                    onChange={({ value }) => attachImageName.set(value)}
+                    placeholder="screenshot.png (optional)"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    testID="composer-attach-image-name"
+                    class="w-48 rounded-md border border-input bg-background px-2.5 py-1 text-xs text-foreground placeholder:text-muted-foreground"
+                  />
+                  <Text class="flex-1 text-xs text-muted-foreground">
+                    Paste a data:image/...;base64,... URL or raw base64 string
                   </Text>
                 </View>
-                <Button
-                  accessibilityLabel="Clear quoted text"
-                  onPress={() => props.onClearQuote?.()}
-                  testID="composer-quote-dismiss"
-                  class="rounded-full px-1.5 py-0.5 hover:bg-accent"
-                >
-                  <Text class="text-xs text-muted-foreground">×</Text>
-                </Button>
+                <View class="flex-row items-center gap-2">
+                  <Input
+                    value={attachImageData()}
+                    onChange={({ value }) => attachImageData.set(value)}
+                    onSubmit={addImageAttachment}
+                    placeholder="data:image/png;base64,iVBORw0KGgo…"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    submitBehavior="submit"
+                    testID="composer-attach-image-input"
+                    class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
+                  />
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    label="Add image"
+                    onPress={addImageAttachment}
+                    testID="composer-attach-image-add"
+                  />
+                </View>
               </View>
-            )}
+            </If>
+
+            <UiErrorBanner message={attachError()} />
+          </View>
+        </If>
+
+        <UiErrorBanner message={error()} />
+
+        <View class="rounded-2xl border border-border/80 bg-card px-3.5 pb-2.5 pt-3 shadow-sm">
+          <If when={(props.pendingQuote ?? null) !== null || attachments().length > 0}>
+            <View class="mb-2 gap-1.5">
+              <If when={props.pendingQuote ?? null}>
+                {(quote) => (
+                  <View
+                    testID="composer-quote-preview"
+                    class="flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1.5"
+                  >
+                    <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
+                    <View class="flex-1 min-w-0 gap-0.5">
+                      <Text class="text-xs font-medium text-muted-foreground">
+                        {`Quoting ${quote().author}`}
+                      </Text>
+                      <Text class="truncate text-xs text-foreground">
+                        {quote().text.replace(/\s+/g, " ").trim()}
+                      </Text>
+                    </View>
+                    <UiIconButton
+                      icon="x"
+                      size="xs"
+                      accessibilityLabel="Clear quoted text"
+                      onPress={() => props.onClearQuote?.()}
+                      testID="composer-quote-dismiss"
+                    />
+                  </View>
+                )}
+              </If>
+
+              <If when={attachments().length > 0}>
+                <View class="flex-row flex-wrap items-center gap-1.5" testID="composer-attachments">
+                  <Each of={attachments()} key={(item) => item.id}>
+                    {(item) => (
+                      <View class="h-6 flex-row items-center gap-1.5 rounded-full border border-border/70 bg-muted/50 pl-2 pr-0.5">
+                        <UiIcon
+                          name={item().filePath !== undefined ? "fileCode" : "paperclip"}
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                        <Text class="max-w-44 truncate text-xs font-mono text-foreground">
+                          {item().name}
+                        </Text>
+                        <If when={item().sizeBytes !== undefined}>
+                          <Text class="text-xs font-mono text-muted-foreground">
+                            {formatBytes(item().sizeBytes ?? 0)}
+                          </Text>
+                        </If>
+                        <UiIconButton
+                          icon="x"
+                          size="xs"
+                          accessibilityLabel={`Remove ${item().name}`}
+                          onPress={() => removeAttachment(item().id)}
+                        />
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+            </View>
           </If>
 
           <Input
@@ -671,169 +817,36 @@ export function ChatComposer(props: ChatComposerProps) {
             onSubmit={() => submitFromKeyboard()}
             placeholder={
               running()
-                ? "Queue a follow-up… (type @ to mention a file)"
-                : "Send a message… (type @ to mention a file)"
+                ? "Queue a follow-up, @ to mention files…"
+                : "Ask anything, @ to mention files, /goal or /compact…"
             }
             multiline
             submitBehavior="submit"
             autoCapitalize="sentences"
             autoCorrect={false}
             testID="composer-input"
-            class="w-full text-sm leading-relaxed text-foreground placeholder:text-muted-foreground"
-            style={{ minHeight: 48, maxHeight: 148 }}
+            class="w-full bg-transparent text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
+            style={{ minHeight: 40, maxHeight: 160 }}
           />
 
-          <If when={attachPanelOpen()}>
-            <View
-              testID="composer-attach-panel"
-              class="gap-2 rounded-lg border border-border/80 bg-muted/40 p-2.5"
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Button
-                  selected={attachTab() === "file"}
-                  onPress={() => {
-                    attachTab.set("file");
-                    attachError.set(null);
-                  }}
-                  class="rounded-md border px-2 py-0.5 text-xs font-medium"
-                  classList={{
-                    "border-primary/40 bg-primary/10 text-foreground": attachTab() === "file",
-                    "border-transparent text-muted-foreground hover:bg-accent":
-                      attachTab() !== "file",
-                  }}
-                >
-                  <Text class="text-xs font-medium">Workspace file</Text>
-                </Button>
-                <Button
-                  selected={attachTab() === "image"}
-                  onPress={() => {
-                    attachTab.set("image");
-                    attachError.set(null);
-                  }}
-                  class="rounded-md border px-2 py-0.5 text-xs font-medium"
-                  classList={{
-                    "border-primary/40 bg-primary/10 text-foreground": attachTab() === "image",
-                    "border-transparent text-muted-foreground hover:bg-accent":
-                      attachTab() !== "image",
-                  }}
-                >
-                  <Text class="text-xs font-medium">Image data URL / base64</Text>
-                </Button>
-                <View class="flex-1" />
-                <UiButton
-                  size="xs"
-                  variant="ghost"
-                  label="Done"
-                  onPress={() => attachPanelOpen.set(false)}
-                />
-              </View>
-
-              <If when={attachTab() === "file"}>
-                <View class="flex-row items-center gap-2">
-                  <Input
-                    value={attachFilePath()}
-                    onChange={({ value }) => attachFilePath.set(value)}
-                    onSubmit={addFileAttachment}
-                    placeholder="src/ui/Timeline.tsx"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    submitBehavior="submit"
-                    testID="composer-attach-file-input"
-                    class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label="Add file"
-                    onPress={addFileAttachment}
-                    testID="composer-attach-file-add"
-                  />
-                </View>
-              </If>
-
-              <If when={attachTab() === "image"}>
-                <View class="gap-1.5">
-                  <View class="flex-row items-center gap-2">
-                    <Input
-                      value={attachImageName()}
-                      onChange={({ value }) => attachImageName.set(value)}
-                      placeholder="screenshot.png (optional)"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      testID="composer-attach-image-name"
-                      class="w-48 rounded-md border border-input bg-background px-2.5 py-1 text-xs text-foreground placeholder:text-muted-foreground"
-                    />
-                    <Text class="flex-1 text-xs text-muted-foreground">
-                      Paste a data:image/...;base64,... URL or raw base64 string
-                    </Text>
-                  </View>
-                  <View class="flex-row items-center gap-2">
-                    <Input
-                      value={attachImageData()}
-                      onChange={({ value }) => attachImageData.set(value)}
-                      onSubmit={addImageAttachment}
-                      placeholder="data:image/png;base64,iVBORw0KGgo…"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      submitBehavior="submit"
-                      testID="composer-attach-image-input"
-                      class="flex-1 min-w-0 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-mono text-foreground placeholder:text-muted-foreground"
-                    />
-                    <UiButton
-                      size="xs"
-                      variant="secondary"
-                      label="Add image"
-                      onPress={addImageAttachment}
-                      testID="composer-attach-image-add"
-                    />
-                  </View>
-                </View>
-              </If>
-
-              <UiErrorBanner message={attachError()} />
-            </View>
-          </If>
-
-          <If when={attachments().length > 0}>
-            <View class="flex-row flex-wrap items-center gap-1.5" testID="composer-attachments">
-              <Each of={attachments()} key={(item) => item.id}>
-                {(item) => (
-                  <View class="flex-row items-center gap-1.5 rounded-full border border-border bg-muted/60 pl-2 pr-1 py-0.5">
-                    <UiBadge
-                      label={item().filePath !== undefined ? "FILE" : "IMG"}
-                      tone={item().filePath !== undefined ? "neutral" : "info"}
-                      mono
-                    />
-                    <Text class="max-w-44 truncate text-xs font-mono text-foreground">
-                      {item().name}
-                    </Text>
-                    <If when={item().sizeBytes !== undefined}>
-                      <Text class="text-xs font-mono text-muted-foreground">
-                        {formatBytes(item().sizeBytes ?? 0)}
-                      </Text>
-                    </If>
-                    <Button
-                      accessibilityLabel={`Remove ${item().name}`}
-                      onPress={() => removeAttachment(item().id)}
-                      class="rounded-full px-1.5 py-0.5 hover:bg-accent"
-                    >
-                      <Text class="text-xs text-muted-foreground">×</Text>
-                    </Button>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </If>
-
-          <UiErrorBanner message={error()} />
-
-          <View class="flex-row flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+          <View class="mt-2 flex-row items-center gap-1">
+            <UiIconButton
+              icon="paperclip"
+              size="sm"
+              active={attachPanelOpen()}
+              accessibilityLabel={
+                attachments().length > 0
+                  ? `Attach files (${attachments().length} attached)`
+                  : "Attach files"
+              }
+              onPress={() => attachPanelOpen.update((open) => !open)}
+              testID="composer-attach"
+            />
             <ModelPicker
               registry={props.registry}
               selection={modelSelection()}
               onSelect={changeModel}
               disabled={activeThread() === null}
-              testID="composer-model-picker"
             />
             <If when={thinkingItems().length > 0}>
               <Select
@@ -843,12 +856,12 @@ export function ChatComposer(props: ChatComposerProps) {
                 accessibilityLabel={thinkingLabelPrefix()}
                 trigger={
                   <SelectTrigger
-                    label={`${thinkingLabelPrefix()}: ${thinkingLabel(thinkingValue())}`}
-                    minWidth={112}
-                    maxWidth={170}
+                    label={thinkingLabel(thinkingValue())}
+                    minWidth={56}
+                    maxWidth={110}
                   />
                 }
-                popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
                 itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
               />
             </If>
@@ -858,39 +871,51 @@ export function ChatComposer(props: ChatComposerProps) {
               onChange={({ value }) => changeRuntimeMode(value)}
               accessibilityLabel="Thread permission"
               trigger={
-                <SelectTrigger
-                  label={runtimeModeLabel(runtimeValue())}
-                  minWidth={128}
-                  maxWidth={190}
-                />
+                <View
+                  class="h-7 flex-row items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent/80 hover:text-foreground"
+                  style={{ maxWidth: 168 }}
+                >
+                  <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
+                  <Text class="min-w-0 truncate text-xs font-medium">
+                    {runtimeModeLabel(runtimeValue())}
+                  </Text>
+                  <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
+                </View>
               }
-              popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+              popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
               itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
             />
-            <UiButton
-              size="sm"
-              variant={attachPanelOpen() ? "primary" : "ghost"}
-              selected={attachPanelOpen()}
-              label={attachments().length > 0 ? `Attach (${attachments().length})` : "Attach"}
-              onPress={() => attachPanelOpen.update((open) => !open)}
-              testID="composer-attach"
-            />
+            <If when={!running()}>
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="/goal"
+                mono
+                accessibilityLabel="Prefill goal command"
+                disabled={activeThread() === null}
+                onPress={prefillGoal}
+                testID="composer-goal"
+              />
+              <UiButton
+                size="xs"
+                variant="ghost"
+                label="/compact"
+                mono
+                accessibilityLabel="Compact thread context"
+                disabled={activeThread() === null || busyAction() !== null}
+                busy={busyAction() === "compact"}
+                onPress={() => void compactCurrentThread()}
+                testID="composer-compact"
+              />
+            </If>
 
             <View class="flex-1" />
 
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              <If when={running()}>
+            <If when={running()}>
+              <View class="flex-row items-center gap-1">
                 <UiButton
-                  size="sm"
-                  variant="secondary"
-                  label="Stop"
-                  disabled={busyAction() !== null}
-                  onPress={() => void stopRun()}
-                  testID="composer-stop"
-                />
-                <UiButton
-                  size="sm"
-                  variant="secondary"
+                  size="xs"
+                  variant="ghost"
                   label="Steer"
                   disabled={busyAction() !== null || draft().trim() === ""}
                   busy={busyAction() === "steer"}
@@ -898,63 +923,42 @@ export function ChatComposer(props: ChatComposerProps) {
                   testID="composer-steer"
                 />
                 <UiButton
-                  size="sm"
-                  variant="primary"
+                  size="xs"
+                  variant="secondary"
                   label="Queue"
                   disabled={!canSend()}
                   busy={busyAction() === "queue"}
                   onPress={() => void runAction("queue")}
                   testID="composer-queue"
                 />
-              </If>
-              <If when={!running()}>
-                <UiButton
-                  size="sm"
-                  variant="primary"
-                  label="Send"
-                  disabled={!canSend()}
-                  busy={busyAction() === "send"}
-                  onPress={() => void runAction("send")}
-                  testID="composer-send"
-                />
-              </If>
-            </View>
+                <Button
+                  disabled={busyAction() !== null}
+                  accessibilityLabel="Stop generation"
+                  onPress={() => void stopRun()}
+                  testID="composer-stop"
+                  class="size-7 shrink-0 items-center justify-center rounded-full bg-red-600 shadow-sm transition hover:bg-red-700 active:opacity-80 disabled:opacity-40 dark:bg-red-500 dark:hover:bg-red-400"
+                >
+                  <View class="items-center justify-center">
+                    <UiIcon name="square" class="size-3 shrink-0 tint-white" />
+                  </View>
+                </Button>
+              </View>
+            </If>
+            <If when={!running()}>
+              <Button
+                disabled={!canSend()}
+                busy={busyAction() === "send"}
+                accessibilityLabel="Send message"
+                onPress={() => void runAction("send")}
+                testID="composer-send"
+                class="size-7 shrink-0 items-center justify-center rounded-full bg-primary shadow-sm transition hover:bg-primary/90 active:opacity-80 disabled:opacity-35"
+              >
+                <View class="items-center justify-center">
+                  <UiIcon name="arrowUp" class="size-3.5 shrink-0 tint-primary-foreground" />
+                </View>
+              </Button>
+            </If>
           </View>
-        </View>
-
-        <View class="flex-row flex-wrap items-center gap-2 px-1">
-          <Text class="text-xs text-muted-foreground">
-            {running()
-              ? "Enter queues · Shift+Enter new line · @ mention file"
-              : "Enter sends · Shift+Enter new line · @ mention file"}
-          </Text>
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label="/compact"
-            mono
-            accessibilityLabel="Compact thread context"
-            disabled={activeThread() === null || running() || busyAction() !== null}
-            busy={busyAction() === "compact"}
-            onPress={() => void compactCurrentThread()}
-            testID="composer-compact"
-          />
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label="/goal"
-            mono
-            accessibilityLabel="Prefill goal command"
-            disabled={activeThread() === null}
-            onPress={prefillGoal}
-            testID="composer-goal"
-          />
-          <View class="flex-1" />
-          <If when={runtimeCeiling() !== "full-access"}>
-            <Text class="text-xs text-muted-foreground">
-              {`Session limit: ${runtimeModeLabel(runtimeCeiling())}`}
-            </Text>
-          </If>
         </View>
       </View>
     </View>
