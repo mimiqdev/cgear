@@ -1,6 +1,6 @@
 # 2026-12-23 全面复核基线
 
-对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6`、C-Gear `6282427d1795a29375db0b50b8fec3a6155a39ad` 和 NSH 0.10.1（b799cb0）。旧版 [existing.md](existing.md) 计入 76 项差距，另列已核销 A65。[unstarted.md](unstarted.md) 列 50 项，包含排除项 B32。合计复核 A01–A75 和 B01–B52 共 127 个编号。暂缓项仍保留记录。各模块实现和验收需另行核定。
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6`、C-Gear 代码审计基线 `6282427d1795a29375db0b50b8fec3a6155a39ad`（文档引用校正 `e1b1e5666048c35410a59babd4559fc9dfab9041`；A24 后续代码修订 `7925b640b37ac5b8d1fdfeeb0777e3a967bb4dff`）和 NSH 0.10.1（b799cb0）。旧版 [existing.md](existing.md) 计入 76 项差距，另列已核销 A65。[unstarted.md](unstarted.md) 列 50 项，包含排除项 B05、B07、B32。合计复核 A01–A75 和 B01–B52 共 127 个编号。暂缓项仍保留记录。各模块实现和验收需另行核定。
 
 ## RPC 入口复查
 
@@ -11,7 +11,7 @@
 | 入口 | 38 | 发现对应的操作入口，待核对参数、返回、权限、错误及 NSH 调用 |
 | 相邻 | 41 | 存在关联操作，末列说明范围或交互差异 |
 | 未定位 | 202 | 本轮在 Rust 路由、客户端 WS 帧、编排命令及 MCP 工具目录中未定位对应入口，仍需检查客户端独立实现和其他调用路径 |
-| 排除 | 2 | B32 官方中继客户端 |
+| 排除 | 2 | 初筛排除的 2 条 RPC 属 B32 官方中继客户端；模块级排除另见 B05、B07 |
 
 本地定位从 [HTTP 和 WS 路由](../../../crates/cgear-server/src/http_ws.rs)、[命令分派](../../../crates/cgear-core/src/orchestrator.rs) 和 [MCP](../../../crates/cgear-server/src/mcp.rs) 搜索符号。一个入口可以服务多个方法。一个上游方法也可能包含许多业务命令。上述数量不能推算产品完成率。
 
@@ -22,12 +22,21 @@
 在相同固定基线上完成静态分区复核，未运行测试、构建检查或服务：
 
 - [UI 轴复审](review-ui.md)：A01–A14、A27–A41、B01，按键盘焦点、视觉与交互列出差距和优先级；校正旧结论中 A04、A10、A32、B01 已过时的部分。A07 命令面板、A28 补全列为高优先级交互缺口。
-- [后端语义与恢复复核](review-runtime.md)：A15–A26、A42–A59；列出已修、部分已修与仍缺项，P1 集中在 A18 配对授权、A19 凭据存储、A22 交接链接围栏、A45 队列命令语义。
+- [后端语义与恢复复核](review-runtime.md)：A15–A26、A42–A59；列出已修、部分已修与仍缺项，P1 集中在 A18 配对授权、A19 凭据存储、A22 交接链接围栏、A45 队列命令语义；合并工作区第二份 runtime 对 A24/A50/A56 的新增结论（均 P1，两版证据保留，其余行以 `e1b1e56` 已核验引用为准）。A24 对照 T3 `739704f1` `Orchestrator.ts:17566` 仅原始派发轮仍活跃时抑制 `settled_only`，原轮结束后不自动延迟补发；`7925b64` 已将 C 的抑制范围改为原始 `parent_run_id`，后续父轮收到迟到结果时经邮箱投递。
 - [工作区端到端复核](review-workspace.md)：A60–A75 与 B03；复核已交付的检查点/检索/文件编辑，并列出 Git 订阅、工作树选项、大差异、PR 活动、终端渲染与重连仍有缺口。
-- [未开始模块复核（B02、B04–B23）](review-services.md)：逐项判定范围、现状与验收路径。B05、B07 排除；B11 属 P3 验收但路线图标为暂不计划，需按范围修正；其余多列为暂缓或 Backlog。
-- [未开始模块复核（B24–B52）](review-extensions.md)：B32 排除；B36 的 Claude 驱动、B50 的内嵌浏览器与预览与范围目标冲突，路线图暂不计划表述需修正；B33 计划卡片、B40 用量、B41 导入、B43 工作流、B44 多仓任务目录属范围内待实现。
+- [未开始模块复核（B02、B04–B23）](review-services.md)：逐项判定范围、现状与验收路径。B05、B07 排除；B11 属 P3 验收（路线图已从“暂不计划”改为 P3 保留）；其余多列为暂缓或 Backlog。
+- [未开始模块复核（B24–B52）](review-extensions.md)：B32 排除；B36 的 Claude 驱动属 P1（其余 Cursor/Fx/OpenCode/Kiro/Muse 五家暂缓）；B50 内嵌浏览器与预览属 P2；B33 计划卡片、B40 用量、B41 导入、B43 工作流、B44 多仓任务目录属范围内待实现。路线图已按此校正。
 
 以上复核仅确认源码位置的差距和范围判定，不改变模块完成状态；验收仍需实际运行与证据。
+
+## 2026-12-23 合并第二份 runtime 复核与 SHA 更正
+
+- 引用基线以 `e1b1e56` 已核验引用为准；合并工作区第二份 runtime 对 A24、A50、A56 的新增结论，两版引用与证据均保留在 [review-runtime.md](review-runtime.md)，其余 27 项不采用第二版的全表替换。
+- SHA 记录：上游 `T` 固定 `739704f19f2800bba80974f4b0fb28f8ecee43d6`；代码审计基线 `C` 固定 `6282427d1795a29375db0b50b8fec3a6155a39ad`；文档引用校正 `e1b1e5666048c35410a59babd4559fc9dfab9041`；A24 代码修订 `7925b640b37ac5b8d1fdfeeb0777e3a967bb4dff`。历史阶段勾选的原 SHA 保留在 [ROADMAP.md](ROADMAP.md)，并补注后续修订 SHA。
+- A24 语义校正：对照 T3 `739704f1` `apps/server/src/orchestration-v2/Orchestrator.ts:17566`，`settled_only` 仅在原始派发轮仍活跃时抑制唤醒；此时可查询结果，原轮结束后不自动延迟补发；若结果到达时父线程已进入后续轮次，仍经邮箱投递。C-Gear 在 `7925b64` 前按父线程是否有任一活动运行抑制并在投递竞态中丢弃，现改为仅按原始 `parent_run_id` 状态判断；仍缺上游持久化 `completionDelivery`/cohort/确认与处置状态机，故维持 P1。
+- A50（P1）：续接身份仅用 driver + provider_instance_id，未采用驱动派生 continuationKey 与适配器 `planSelectionTransition` 分类；`RestartAndResume` 会关闭并重开会话，恢复值却可能取到轮次 ID。详见 [A45/A50 设计复核](../architecture.md)（`ec4cf59`）。
+- A56（P1）在审计基线中，服务端无文档正文提取；上传附件 `file_path` 为 `None`，`hydrate_attachments` 仅回填 `data_base64`，三个 adapter 因而静默忽略非图片文档附件。[后续提交 cf6dc47](a56-delivery.md) 增加交付前检查与文档路径传递。Office 正文提取与真实 CLI 验收仍待完成。
+- 范围与优先级校正：B11 为 P3；B36 的 Claude 驱动为 P1（其余五家暂缓）；B50 为 P2；B05、B07、B32 明确排除。[ROADMAP.md](ROADMAP.md) 的阶段与验收按核心可靠性优先重排，历史记录保留。
 
 ## 浏览器复现
 
