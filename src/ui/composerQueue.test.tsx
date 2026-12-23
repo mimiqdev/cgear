@@ -597,3 +597,25 @@ test("persisted edit drafts for automatic runs are discarded without history or 
     reloaded.dispose();
   }
 });
+
+test("only dispatched and steered messages leave the queue for the timeline", async () => {
+  const app = await open("./composerQueue.fixture.tsx", {
+    platform: "linux", width: 1120, height: 960, network: makeNetwork({}),
+  });
+  try {
+    await app.press("id:a32-init");
+    await app.waitFor("id:queued-edit-q-1");
+    expect(app.shows("id:timeline-user-message-msg-q-1")).toBe(false);
+    expect(app.shows("id:timeline-user-message-msg-q-2")).toBe(false);
+    expect(app.shows("id:timeline-minimap")).toBe(false);
+    await app.press("id:a32-settle");
+    await app.waitFor("id:timeline-user-message-msg-q-1");
+    await app.waitFor("id:timeline-user-message-steer");
+    expect(app.shows("id:queued-edit-q-1")).toBe(false);
+    expect(app.shows("id:timeline-user-message-msg-q-2")).toBe(false);
+    expect(app.shows("id:timeline-user-message-msg-q-3")).toBe(false);
+    expect(app.shows("id:timeline-minimap")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

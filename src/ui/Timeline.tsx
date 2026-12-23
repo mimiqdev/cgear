@@ -643,12 +643,12 @@ export function Timeline(props: TimelineProps) {
     }
     return props.registry.writeFile(envId, tid, request);
   };
-  const items = computed(() => detail()?.items ?? []);
+  const loadedItems = computed(() => detail()?.items ?? []);
   const hasEarlierItems = computed(() => detail()?.hasEarlierItems === true);
   const remainingEarlierCount = computed<number | null>(() => {
     const total = detail()?.totalItemCount;
     if (typeof total !== "number" || !Number.isFinite(total)) return null;
-    const remaining = total - items().length;
+    const remaining = total - loadedItems().length;
     return remaining > 0 ? remaining : null;
   });
   const loadEarlierLabel = computed(() => {
@@ -664,6 +664,18 @@ export function Timeline(props: TimelineProps) {
       map.set(run.id, run);
     }
     return map;
+  });
+
+  // The queue owns unsent inputs. Promotion creates a separate steer item on
+  // the running turn. Keep delivered history and A24 notifications visible.
+  const items = computed(() => {
+    const runs = runsById();
+    return loadedItems().filter(item => {
+      if (item.type !== "user_message" || item.runId === null) return true;
+      const run = runs.get(item.runId);
+      const unsent = run?.status === "queued" || (run?.status === "cancelled" && run.startedAt === null);
+      return !unsent || isSubagentReturnMessage(item);
+    });
   });
 
   const lastAssistantIdByRun = computed(() => {
@@ -1347,7 +1359,7 @@ export function Timeline(props: TimelineProps) {
     if (environmentId === null || threadId === null) return;
     const currentList = items();
     if (untilItemId === undefined && currentList.length > 0) {
-      const anchorId = detail()?.earliestLoadedItemId ?? currentList[0]!.id;
+      const anchorId = currentList[0]!.id;
       pendingPaginationAnchor = {
         threadId,
         itemId: anchorId,
@@ -1444,6 +1456,10 @@ export function Timeline(props: TimelineProps) {
       return;
     }
 
+    if (currentDetail.items.some(item => item.id === reqId)) {
+      props.onClearRequestedItem?.();
+      return;
+    }
     if (isLoading) return;
     const currentCursor = currentDetail.earliestLoadedItemId ?? list[0]?.id ?? "";
     if (

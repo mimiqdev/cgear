@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-24 [A32](a32-batch1.md) 排队输入仅在 Composer 显示，取消后隐藏，转引导只保留运行轮次中的消息。
+
 2026-12-24 [B03](b03-scripts.md) 脚本变更拦截与新终端手动运行通过隔离 Chromium 验证。生命周期自动执行与预览待补。
 
 2026-12-24 [A72/A74](a72-panes.md) 真实双 PTY 键盘与退出状态通过 Web 验证。NSH 已测四窗格与布局恢复，物理 IME 待验。

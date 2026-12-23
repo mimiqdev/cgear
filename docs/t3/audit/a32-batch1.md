@@ -89,3 +89,12 @@
 4. **队列编辑中 `saved-while-typing` 实机覆盖**：UI 中保存期间 `<Input>` 为禁用态以防止误改；`saved-while-typing` 分支主要保护程序化更新/IME 提交竞态，尚无真实宿主并发事件回归用例。
 5. **浏览器与原生宿主实测**：`ImagePreviewDialog` 队列入口在 Chromium 中的点击/滚轮/焦点环、真实 `role="alert"` / `role="status"` 读屏播报、以及 `mod+shift+enter` 在各平台按键行为待隔离 Chromium / 原生宿主验收。
 6. **共享文档同步**：`docs/t3/audit/delivery-matrix.md`、`docs/t3/audit/review-ui.md`、`docs/t3/coverage.md` 与路线图由协调者统一更新。
+
+## 2026-12-24 排队消息与时间线去重
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/web/src/session-logic.ts` 603–608 和 817 行。上游按 queued_turn 和 pending 排除尚未投递的消息，也跳过乐观排队行。C-Gear 的消息没有 inputIntent，按关联 run 判断。
+
+- 等待运行的人工输入只在编辑队列显示。取消且从未启动的输入隐藏。转引导后，原排队轮次取消，运行中轮次的 steer 消息保留。已启动后取消的历史、无 run 的分叉历史和独立 A24 返回通知保留。
+- 时间线渲染、查找、缩略导航与折叠使用同一份过滤结果。剩余条数按已加载原始数据计算，翻页锚点使用首条可见消息。已加载的隐藏项不会触发反复翻页。
+- 同屏挂载 Timeline 和 ChatComposer，修复前复现四条排队输入均出现在时间线，修复后验证出队、取消、转引导及同轮缩略导航。nsh check 和 nsh test 通过 473 项。全局 B01 服务端检索索引与历史落库保持原样。
+- 隔离 Chromium 的 queue-only、queue-undo 和 delegation-cohort 均通过，验证排队时没有同 ID 的主时间线气泡，人工编辑与 A24 通知仍可用。

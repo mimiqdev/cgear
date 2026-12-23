@@ -592,6 +592,10 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
     record("thread-title", auto === "Keep running" && (await queueDetail()).thread.title === "Untitled",
       "derived initial title and retained explicit rename");
     const edit = page.getByTestId("queued-edit-" + queuedId);
+    await edit.waitFor();
+    const queueItem = (await queueDetail()).items.find(item => item.runId === queuedId);
+    record("queue-only", !!queueItem && !await page.getByTestId("timeline-user-message-" + queueItem.id).count(),
+      "pending message appears only in the composer queue");
     await edit.click();
     const field = page.getByTestId("queued-edit-input-" + queuedId).locator("textarea, input");
     await field.fill("Edited draft");

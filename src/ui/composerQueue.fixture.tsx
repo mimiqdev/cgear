@@ -11,6 +11,7 @@ import type {
   TurnItem,
 } from "../contracts";
 import { ClientRegistry } from "../runtime";
+import { Timeline } from "./Timeline";
 import { ChatComposer } from "./ChatComposer";
 
 const ONE_PIXEL_PNG =
@@ -354,6 +355,22 @@ function ComposerQueueFixture() {
     active.set(threadId);
   };
 
+  const settleQueue = () => {
+    const tid = "t-q-1";
+    const running = makeActiveRun(tid, "q-1");
+    const cancelled = (id: string): RunRecord => ({
+      ...makeQueuedRun(tid, id, 2), status: "cancelled", queueOrder: undefined,
+    });
+    pushDetail(makeThread(tid, "Queue One", "running", running.id),
+      [running, cancelled("q-2"), cancelled("q-3")],
+      [
+        makeUserItem(tid, "q-1", "Original queued message"),
+        makeUserItem(tid, "q-2", "Second queued message"),
+        makeUserItem(tid, "q-3", "Third queued message"),
+        { ...makeUserItem(tid, "q-1", "Third queued message"), id: "steer" },
+      ]);
+  };
+
   const simulateExternalRemoval = () => {
     const t1 = makeThread("t-q-1", "Queue One", "idle", null);
     pushDetail(t1, [], []);
@@ -373,6 +390,7 @@ function ComposerQueueFixture() {
   return (
     <View class="flex-1 bg-background">
       <View class="flex-row flex-wrap gap-1 p-2">
+        <Button testID="a32-settle" onPress={settleQueue}><Text>Settle queue</Text></Button>
         <Button testID="a32-init" onPress={() => void setup({ many: true })}>
           <Text>Init</Text>
         </Button>
@@ -461,7 +479,7 @@ function ComposerQueueFixture() {
         <Text testID="a32-state">{`ctx|${active()}`}</Text>
       </View>
 
-      <View class="flex-1" />
+      <View class="flex-1"><Timeline registry={registry} /></View>
 
       <ChatComposer registry={registry} />
       <Text testID="a32-png-marker">{ONE_PIXEL_PNG.slice(0, 10)}</Text>
