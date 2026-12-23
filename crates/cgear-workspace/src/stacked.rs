@@ -63,6 +63,8 @@ pub fn run_with_progress(
             req.feature_branch || req.action == GitStackedAction::Commit || branch.is_some(),
             "Cannot push from detached HEAD."
         );
+        ensure!(req.file_paths.is_none() || (!req.stage_all && req.resume.is_none()),
+            "File selection cannot be used with stage all or retry.");
         if let Some(resume) = &req.resume {
             ensure!(
                 !req.feature_branch && !req.stage_all && req.expected_branch.is_some(),
@@ -79,11 +81,14 @@ pub fn run_with_progress(
             result.commit = Some(resume.commit.clone());
         } else {
             ensure!(!req.message.trim().is_empty(), "Enter a commit message.");
+            let selection = req.file_paths.as_deref().map(|paths| {
+                crate::commit_selection::Selection::read(root, paths)
+            }).transpose()?;
             if req.feature_branch {
                 ensure!(req.expected_branch.as_deref() == branch.as_deref(), "Review the starting branch before continuing.");
                 phase = "branch";
                 report(phase, None);
-                created = match crate::feature_branch::checkout(root, expected, req.message.trim(), req.stage_all) {
+                created = match crate::feature_branch::checkout(root, expected, req.message.trim(), req.stage_all || selection.is_some()) {
                     Ok(name) => name,
                     Err(error) => {
                         result.branch = vcs::current_branch(root);
@@ -102,12 +107,20 @@ pub fn run_with_progress(
             }
             phase = "commit";
             report(phase, None);
+            let index = req.file_paths.as_deref().zip(selection.as_ref())
+                .map(|(paths, plan)| crate::commit_selection::Index::prepare(root, paths, plan))
+                .transpose()?;
             guard(root, expected, None)?;
-            let committed = if req.action_id.is_some() {
-                vcs::git_commit_observed(root, &req.message, |event| report("commit", Some(event)))?
-            } else {
-                vcs::git_commit(root, &req.message)?
-            };
+            let committed = vcs::commit_with(root, &req.message, index.as_ref().zip(selection.as_ref()), |command| {
+                if req.action_id.is_some() {
+                    crate::git_progress::run(command, |event| report("commit", Some(event)))
+                } else {
+                    Ok(command.output()?)
+                }
+            })?;
+            if let Some(index) = index {
+                index.publish()?;
+            }
             success(
                 &mut result,
                 phase,

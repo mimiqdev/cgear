@@ -343,6 +343,36 @@ async fn phase3_ergonomics_http_routes() {
     assert_eq!(status, 400, "{stale}");
     assert!(stale.to_string().contains("Branch changed before push"));
 
+    // Exercise the wire field with an unrelated staged file so silently dropping
+    // filePaths would commit the wrong content and fail this assertion.
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&ws_root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.hooksPath", ".git/empty-hooks"]);
+    git(&["add", "src/hello.rs"]);
+    std::fs::write(ws_root.join("chosen*.txt"), "literal").unwrap();
+    std::fs::write(ws_root.join("chosen2.txt"), "neighbor").unwrap();
+    let (status, selected) = http_request(
+        addr,
+        "POST",
+        "/api/threads/t-p3-search/vcs/stacked-action",
+        Some(&token),
+        Some(&json!({"action":"commit","message":"selected","stageAll":false,
+            "filePaths":["chosen*.txt"], "actionId":"selected-commit"})),
+    ).await;
+    assert_eq!(status, 200, "{selected}");
+    assert_eq!(selected["ok"], true, "{selected}");
+    assert_eq!(git(&["ls-tree", "-r", "--name-only", "HEAD"]), "chosen*.txt\n");
+    assert_eq!(git(&["diff", "--cached", "--name-only"]), "src/hello.rs\n");
+
     // POST /api/threads/{id}/create-project reuses matching canonical project root
     let (status, from_thread_existing) = http_request(
         addr,

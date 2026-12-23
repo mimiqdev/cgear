@@ -266,3 +266,145 @@ fn unborn_and_detached_feature_branches_and_retry_guard() {
     assert_eq!(r.git(&["branch","--show-current"]), "feature/second");
     assert_eq!(r.git(&["rev-parse","HEAD^"]), sha);
 }
+
+#[test]
+fn exact_selection_keeps_other_partial_staging_and_includes_new_files() {
+    let r = Repo::new();
+    fs::write(r.0.join("a*.txt"), "before").unwrap();
+    r.initial();
+    fs::write(r.0.join("a"), "staged").unwrap();
+    r.git(&["add", "a"]);
+    fs::write(r.0.join("a"), "working").unwrap();
+    fs::write(r.0.join("a*.txt"), "intermediate").unwrap();
+    r.git(&["--literal-pathspecs", "add", "a*.txt"]);
+    fs::write(r.0.join("a*.txt"), "after").unwrap();
+    fs::write(r.0.join("another.txt"), "unrelated").unwrap();
+    fs::write(r.0.join(":(glob)*"), "literal").unwrap();
+    let res = r.run(
+        json!({"action":"commit","actionId":"test-selection","expectedBranch":"main",
+        "filePaths":["a*.txt",":(glob)*"],"message":"Pick"}),
+    );
+    assert!(res.ok, "{res:?}");
+    assert_eq!(r.git(&["show", "HEAD:a*.txt"]), "after");
+    assert_eq!(r.git(&["show", "HEAD::(glob)*"]), "literal");
+    assert_eq!(r.git(&["show", "HEAD:a"]), "first");
+    assert_eq!(r.git(&["show", ":a"]), "staged");
+    assert_eq!(fs::read_to_string(r.0.join("a")).unwrap(), "working");
+    assert_eq!(r.git(&["status", "--short"]), "MM a\n?? another.txt");
+}
+
+#[test]
+fn selection_handles_staged_deletion_and_rename_on_feature_branch() {
+    let r = Repo::new();
+    fs::write(r.0.join("remove"), "deleted").unwrap();
+    r.initial();
+    r.git(&["mv", "a", "b"]);
+    r.git(&["rm", "remove"]);
+    let res = r.run(
+        json!({"action":"commit","featureBranch":true,"expectedBranch":"main",
+        "filePaths":["b","remove"],"message":"Rename"}),
+    );
+    assert!(res.ok, "{res:?}");
+    assert_eq!(r.git(&["ls-tree", "--name-only", "HEAD"]), "b");
+    assert_eq!(r.git(&["status", "--short"]), "");
+    assert_eq!(r.git(&["ls-tree", "--name-only", "main"]), "a\nremove");
+}
+
+#[test]
+fn selection_rejects_stale_ambiguous_or_mixed_inputs_before_checkout() {
+    let r = Repo::new();
+    r.initial();
+    fs::write(r.0.join("a"), "changed").unwrap();
+    fs::create_dir(r.0.join("dir")).unwrap();
+    fs::write(r.0.join("dir/child"), "unreviewed").unwrap();
+    for paths in [
+        json!([]),
+        json!(["a", "a"]),
+        json!(["a", "missing"]),
+        json!(["dir/"]),
+        json!(["../a"]),
+        json!(["*"]),
+    ] {
+        let res = r.run(
+            json!({"action":"commit","featureBranch":true,"expectedBranch":"main",
+            "message":"Do not switch","filePaths":paths}),
+        );
+        assert!(!res.ok && res.steps[0].step == "prepare", "{res:?}");
+    }
+    let res = r.run(json!({"action":"commit","stageAll":true,"filePaths":["a"],"message":"mixed"}));
+    assert!(!res.ok);
+    let res = r.run(
+        json!({"action":"commit_push","filePaths":["a"],"expectedBranch":"main",
+        "resume":{"step":"push","commit":r.git(&["rev-parse","HEAD"])}}),
+    );
+    assert_eq!(res.steps[0].step, "prepare");
+    assert_eq!(r.git(&["branch", "--show-current"]), "main");
+    assert_eq!(r.git(&["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn selection_on_unborn_branch_and_failing_hook_preserve_index() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    let res = r.run(json!({"action":"commit","filePaths":["a"],"message":"initial"}));
+    assert!(res.ok, "{res:?}");
+    fs::write(r.0.join("a"), "staged").unwrap();
+    r.git(&["add", "a"]);
+    fs::write(r.0.join("new"), "untracked").unwrap();
+    let hook = r.0.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\necho rejected >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = fs::read(r.0.join(".git/index")).unwrap();
+    let res = r.run(json!({"action":"commit","filePaths":["new"],"message":"blocked"}));
+    assert!(!res.ok && res.error.unwrap().contains("rejected"));
+    assert_eq!(fs::read(r.0.join(".git/index")).unwrap(), before);
+    assert_eq!(r.git(&["status", "--short"]), "M  a\n?? new");
+    assert!(!r.0.join(".git/index.lock").exists());
+    fs::write(r.0.join(".git/index.lock"), "busy").unwrap();
+    assert!(
+        !r.run(json!({"action":"commit","filePaths":["new"],"message":"busy"}))
+            .ok
+    );
+    assert_eq!(
+        fs::read_to_string(r.0.join(".git/index.lock")).unwrap(),
+        "busy"
+    );
+}
+
+#[test]
+fn selection_never_includes_recreated_rename_source() {
+    let r = Repo::new();
+    r.initial();
+    r.git(&["mv", "a", "b"]);
+    fs::write(r.0.join("a"), "separate work").unwrap();
+    let res = r.run(json!({"action":"commit","filePaths":["b"],"message":"rename"}));
+    assert!(!res.ok, "{res:?}");
+    assert_eq!(r.git(&["show", "HEAD:a"]), "first");
+    assert_eq!(r.git(&["show", ":b"]), "first");
+    assert_eq!(fs::read_to_string(r.0.join("a")).unwrap(), "separate work");
+}
+
+#[test]
+fn selection_from_subdirectory_uses_repo_relative_names_and_rejects_siblings() {
+    let r = Repo::new();
+    let sub = r.0.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a"), "inside").unwrap();
+    r.initial();
+    fs::write(sub.join("a"), "changed").unwrap();
+    fs::write(r.0.join("a"), "outside").unwrap();
+    let run = |name| {
+        stacked::run(
+            &sub,
+            serde_json::from_value(
+                json!({"action":"commit","filePaths":[name],"message":"nested"}),
+            )
+            .unwrap(),
+        )
+    };
+    assert!(!run("a").ok);
+    let result = run("sub/a");
+    assert!(result.ok, "{result:?}");
+    assert_eq!(r.git(&["show", "HEAD:a"]), "first");
+    assert_eq!(r.git(&["show", "HEAD:sub/a"]), "changed");
+}

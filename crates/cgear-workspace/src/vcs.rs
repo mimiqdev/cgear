@@ -1939,20 +1939,13 @@ pub fn git_checkout_branch(
 
 /// Commit currently staged changes and return the new commit SHA and subject summary.
 pub fn git_commit(root_path: impl AsRef<Path>, message: &str) -> Result<GitCommitResult> {
-    commit_with(root_path.as_ref(), message, |command| Ok(command.output()?))
+    commit_with(root_path.as_ref(), message, None, |command| Ok(command.output()?))
 }
 
-pub(crate) fn git_commit_observed(
+pub(crate) fn commit_with(
     root: &Path,
     message: &str,
-    report: impl FnMut(cgear_contracts::GitHookProgress),
-) -> Result<GitCommitResult> {
-    commit_with(root, message, |command| crate::git_progress::run(command, report))
-}
-
-fn commit_with(
-    root: &Path,
-    message: &str,
+    selected: Option<(&crate::commit_selection::Index, &crate::commit_selection::Selection)>,
     execute: impl FnOnce(&mut Command) -> Result<Output>,
 ) -> Result<GitCommitResult> {
     let message = message.trim();
@@ -1961,7 +1954,7 @@ fn commit_with(
     }
 
     let has_head = git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-    if has_head {
+    if selected.is_none() && has_head {
         let diff = run_git_output(root, &["diff", "--cached", "--quiet"])?;
         if diff.status.success() {
             bail!("nothing staged to commit");
@@ -1969,7 +1962,7 @@ fn commit_with(
         if diff.status.code() != Some(1) {
             return Err(command_failure(&["diff", "--cached", "--quiet"], &diff));
         }
-    } else {
+    } else if selected.is_none() {
         let staged = run_git_stdout(root, &["ls-files", "--cached"])?;
         if staged.is_empty() {
             bail!("nothing staged to commit");
@@ -1988,6 +1981,9 @@ fn commit_with(
         .unwrap_or_else(|_| "HEAD".to_owned());
     let mut command = git_base_command(root);
     command.args(["commit", "-m", message]);
+    if let Some((index, selection)) = selected {
+        index.configure(&mut command, selection);
+    }
     if !has_name {
         command
             .env("GIT_AUTHOR_NAME", "c-gear")

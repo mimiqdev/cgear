@@ -92,7 +92,7 @@
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | 大差异分组按需读取 |
 | [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，跨重载持久化待补 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
-| [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 默认分支推送确认、分支校验、分步恢复和实时阶段及提交钩子输出已测，特性分支可从默认分支确认框创建 |
+| [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 默认分支推送确认、分支校验、分步恢复和实时阶段及提交钩子输出已测，特性分支可从默认分支确认框创建，[逐文件提交](a61-files.md)通过 HTTP 测试 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离与活动分页 Web 已测](a68-branch.md) | A61 | PR 活动、GitHub 讨论串与回复读取已测，CI 状态推送与独立创建前确认已测，产物待补 |
 | [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端](a69-batch1.md)与 [Web 部分已测](a69-ui-batch1.md)，[文件分组与键盘](a69-groups.md) 无头已测，[增量窗口](a69-window.md) Web 已测 | A04 | 忽略规则、正则失败时的字面量搜索及匹配区间 |
 | [A70 文件读取](review-workspace.md#L24) | 工作区 | [Web 部分已测](a70-batch1.md) | A69 | 可选读取、空文件区分、大文件与二进制读取边界、[多版本保存](a71-save.md)与同内容重试 |
