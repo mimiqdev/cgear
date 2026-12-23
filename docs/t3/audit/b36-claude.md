@@ -1,5 +1,13 @@
 # B36 Claude 驱动与原生 CLI stream-json 边界 · 2026-12-23
 
+## 2026-12-24 A56 混合附件
+
+对照 T3 `739704f1` 的 `ClaudeAdapter.ts` 中 estimateClaudePdfPages 与 makeClaudeUserMessageWithAttachments。修复核心将已上传文档解析为路径、驱动只接收内联字节导致发送失败的问题。驱动检查核心交付的绝对路径是否仍对应普通文件。路径和名称按 JSON 字符串转义。图片按文件签名确认 MIME，先为图片留出预算，最后按原顺序排列媒体块。单轮按 28 MiB 估算正文和媒体，单 PDF 最大 20 MiB，合计最多 100 页。页数不确定、超限及其他类型文档只传已验证路径。没有可用数据或路径时报错。
+
+- 驱动 12 项测试通过，覆盖 PDF 注释、字符串与流、间接页数、页数合计超限、误标图片、文件消失及真实 CLI 续接。严格 Clippy 通过。
+- 隔离 Web `drive.mjs --claude` 12 项通过，证据目录 `2026-12-23T20-49-36-492Z-278cbaa7-f299-4a9c-a541-a71b52ff93e1`。真实 HTTP 上传、派发，经 CLI 转发到回环模型。检查请求含 PDF 和 PNG 数据块及可读文本路径，浏览器显示预期回复。初测仅检查最后一条消息漏掉附件，已改查完整请求。
+- 该测试使用合成 PDF 结构，未验证云端 PDF 解析。未实现跨续接轮次的累计预算、通用文档正文提取或版本化缓存。路径交付后仍须宿主允许读取。
+
 ## 2026-12-24 动态模型目录与状态
 
 对照上游 `739704f1` 的 `apps/server/src/provider/ClaudeProvider.ts`（claudeAuthStatus、checkClaudeProviderStatus）与 `Drivers/ClaudeDriver.ts`。本批取代下文首批的固定四个别名。探测以独立 CLI 进程发送 initialize，限时 25 秒，禁用会话持久化，不发送用户提示词。模型按 CLI 返回顺序去重，effort 取声明与启动参数支持值的交集。空目录和协议失败返回错误。第一方明确无登录信息时提示主机登录。API key、订阅信息和其他云后端不会仅因 tokenSource 为 none 被误判。本地只从服务进程环境识别 ANTHROPIC_BASE_URL 覆盖，未解析用户设置中的自定义地址。

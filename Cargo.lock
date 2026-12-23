@@ -242,6 +242,7 @@ name = "cgear-provider-claude"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "cgear-contracts",
  "libc",
  "serde_json",

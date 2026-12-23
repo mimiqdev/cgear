@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real Claude CLI against a local SSE fixture in the test's fresh directory."""
+import base64
 import http.server
 import json
 import os
@@ -31,7 +32,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             id="msg_second" if answered else "msg_first", type="message",
             role="assistant", model="claude-sonnet-4-6", content=[],
             usage=dict(input_tokens=3, output_tokens=0)))
-        if "resume-probe" in str(request["messages"][-1]):
+        if "document-probe" in str(request["messages"]):
+            content = [b for m in request["messages"] for b in m["content"] if isinstance(b, dict)]
+            sources = {b["type"]: b["source"] for b in content if "source" in b}
+            ok = (base64.b64decode(sources.get("document", {}).get("data", "")).startswith(b"%PDF-")
+                  and base64.b64decode(sources.get("image", {}).get("data", "")).startswith(b"\x89PNG")
+                  and any(p.endswith(".txt") and os.path.join(root, p) in str(content)
+                          and open(os.path.join(root, p), "rb").read(64) == b"C-Gear document evidence"
+                          for root, _, files in os.walk(os.path.join(home, "data", "attachments"))
+                          for p in files))
+            block = dict(type="text", text="")
+            delta = dict(type="text_delta", text="Documents!" if ok else "Missing documents")
+            answered = True
+        elif "resume-probe" in str(request["messages"][-1]):
             seen = answered and "Echo!" in str(request["messages"][:-1])
             block = dict(type="text", text="")
             delta = dict(type="text_delta", text="Resumed!" if seen else "Missing history")

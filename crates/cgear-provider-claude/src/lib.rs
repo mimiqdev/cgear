@@ -12,6 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod attachments;
 mod catalog;
 mod mcp;
 mod stream;
@@ -49,33 +50,6 @@ fn permission(policy: &ProviderRuntimePolicy) -> &'static str {
         RuntimeMode::Auto => "auto",
         RuntimeMode::FullAccess => "bypassPermissions",
     }
-}
-
-fn prompt(input: &ProviderStartTurnInput) -> Result<Value, Error> {
-    let mut blocks = Vec::new();
-    for a in &input.attachments {
-        let kind = match a.mime_type.as_str() {
-            "image/jpeg" | "image/png" | "image/webp" | "image/gif" => "image",
-            "application/pdf" => "document",
-            _ => {
-                return Err(Error::TurnStartFailed(
-                    "Claude supports inline images and PDF attachments".into(),
-                ));
-            }
-        };
-        let data = a
-            .data_base64
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::TurnStartFailed("Missing Claude attachment bytes".into()))?;
-        blocks.push(
-            json!({"type":kind,"source":{"type":"base64","media_type":a.mime_type,"data":data}}),
-        );
-    }
-    if !input.message.text.is_empty() {
-        blocks.push(json!({"type":"text","text":input.message.text}));
-    }
-    Ok(json!({"type":"user","message":{"role":"user","content":blocks}}))
 }
 
 async fn terminate(child: &mut Child) {
@@ -243,7 +217,17 @@ impl ProviderAdapter for ClaudeAdapter {
         Ok(native)
     }
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), Error> {
-        let body = prompt(&input)?;
+        let (input, body) = if input.attachments.is_empty() {
+            let body = attachments::prompt(&input)?;
+            (input, body)
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let body = attachments::prompt(&input)?;
+                Ok::<_, Error>((input, body))
+            })
+            .await
+            .map_err(|_| Error::TurnStartFailed("Claude attachment processing failed".into()))??
+        };
         let mut sessions = self.sessions.lock().await;
         let s = sessions
             .get_mut(&input.session_id)

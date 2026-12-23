@@ -321,6 +321,27 @@ async function checkProviderOrHandoff(page, baseUrl, token, evidenceDir, record,
       sonnet?.label && sonnet.description && effort?.values.includes("high") &&
       !/"(email|account|tokenSource|apiKeySource|subscriptionType)":/.test(JSON.stringify(provider)),
       `CLI catalog with ${provider?.models.length} models, Sonnet effort: ${effort?.values.join(", ")}`);
+    const docsId = "thr_" + crypto.randomUUID();
+    await request("/api/rpc/dispatch", {
+      type: "threadCreate", threadId: docsId, projectId, commandId: crypto.randomUUID(),
+      title: "Claude attachments", modelSelection: { instanceId: "claude", model: "sonnet" },
+      runtimeMode: "approval-required", interactionMode: "default", createdBy: "user", creationSource: "client",
+    });
+    const attachments = await Promise.all([
+      ["sample.pdf", "application/pdf", Buffer.from("%PDF-1.4\n<</Type/Catalog>><</Type/Pages/Count 1/Kids [2 0 R]>><</Type/Page>>\n%%EOF")],
+      ["pixel.png", "image/png", Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64")],
+      ["note.txt", "text/plain", Buffer.from("C-Gear document evidence")],
+    ].map(([name, mimeType, bytes]) => request("/api/attachments", {
+      name, mimeType, dataBase64: bytes.toString("base64"),
+    })));
+    await page.getByTestId("thread-" + docsId).click();
+    const sent = await request("/api/rpc/dispatch", {
+      type: "runSendMessage", threadId: docsId, commandId: crypto.randomUUID(), runId: crypto.randomUUID(),
+      createdBy: "user", creationSource: "client", text: "document-probe", queueIfRunning: false, attachments,
+    });
+    await page.getByText("Documents!", { exact: true }).first().waitFor({ timeout: 8000 });
+    record("claude-attachments", sent.status === "accepted" && attachments.every(a => !a.dataBase64),
+      "uploaded PDF and PNG reached model alongside a readable stored text reference");
     for (const action of ["deny", "approve", "catalog"]) {
       const threadId = "thr_" + crypto.randomUUID();
       const catalog = action === "catalog";

@@ -388,3 +388,65 @@ print(json.dumps({"type":"result","subtype":"success","result":"ok"}),flush=True
         }
     }
 }
+
+#[tokio::test]
+async fn stored_media_respects_total_page_limit_and_preserves_paths() {
+    let fake = r#"#!/usr/bin/env python3
+import json
+blocks=json.loads(input())["message"]["content"]
+assert [b["type"] for b in blocks]==["document","image","text"]
+assert blocks[1]["source"]["media_type"]=="image/png"
+for name in ("hundred.pdf","one.pdf","invalid.pdf","pixel.jpeg","report.docx"):
+    assert name in blocks[2]["text"]
+assert "report\\nnext" in blocks[2]["text"]
+print(json.dumps({"type":"result","subtype":"success"}),flush=True)
+"#;
+    let mut lab = Lab::new(fake).await;
+    let mut turn = lab.turn("with files");
+    let pdf = |n| {
+        format!(
+            "%PDF-1.4\n<</Type/Catalog>><</Type/Pages/Count {n}/Kids []>>{}\n%%EOF",
+            "<</Type/Page>>".repeat(n)
+        )
+        .into_bytes()
+    };
+    for (name, mime, content) in [
+        ("hundred.pdf", "application/pdf", pdf(100)),
+        ("one.pdf", "application/pdf", pdf(1)),
+        ("invalid.pdf", "application/pdf", b"unknown".to_vec()),
+        (
+            "pixel.jpeg",
+            "IMAGE/JPEG; q=1",
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+        ),
+        ("report.docx", "application/octet-stream", b"doc".to_vec()),
+    ] {
+        let path = lab.dir.join(name);
+        fs::write(&path, &content).unwrap();
+        turn.attachments.push(ChatAttachment {
+            id: name.into(),
+            name: if name == "report.docx" {
+                "report\nnext"
+            } else {
+                name
+            }
+            .into(),
+            file_path: Some(path.canonicalize().unwrap().to_str().unwrap().into()),
+            mime_type: mime.into(),
+            data_base64: None,
+            size_bytes: Some(content.len() as u64),
+        });
+    }
+    lab.adapter.start_turn(turn.clone()).await.unwrap();
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnSettled { .. }
+    ));
+    fs::remove_file(lab.dir.join("one.pdf")).unwrap();
+    turn.run_id = RunId::generate();
+    assert!(lab.adapter.start_turn(turn).await.is_err());
+}
