@@ -50,6 +50,8 @@ import type {
   PeerLinkRemoveResult,
   ProjectId,
   ProjectScriptsSnapshot,
+  ProjectScriptSettings,
+  SaveProjectScriptsRequest,
   ProjectShell,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
@@ -1342,6 +1344,19 @@ export async function fetchProjectScripts(
     getInit(token, signal),
   );
   return expectRecord<ProjectScriptsSnapshot>(payload, "project scripts");
+}
+
+export async function saveProjectScripts(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: SaveProjectScriptsRequest,
+): Promise<ProjectScriptSettings> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/scripts"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<ProjectScriptSettings>(payload, "project script settings");
 }
 
 export async function createTerminal(

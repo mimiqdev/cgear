@@ -542,12 +542,21 @@ export interface ProjectScript {
   id: string;
   name: string;
   command: string;
-  source: "cgear" | "t3" | "package.json";
+  source: "cgear" | "t3" | "package.json" | "settings";
 }
 
-export interface ProjectScriptsSnapshot {
-  warnings: string[];
+export interface ProjectScriptSettings {
+  revision: string;
   scripts: ProjectScript[];
+}
+
+export interface SaveProjectScriptsRequest {
+  expectedRevision: string;
+  scripts: ProjectScript[];
+}
+
+export interface ProjectScriptsSnapshot extends ProjectScriptSettings {
+  warnings: string[];
 }
 
 export interface TerminalSessionInfo {

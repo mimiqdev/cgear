@@ -674,7 +674,22 @@ pub struct ProjectScript {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectScriptSettings {
+    pub revision: String,
+    pub scripts: Vec<ProjectScript>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveProjectScriptsRequest {
+    pub expected_revision: String,
+    pub scripts: Vec<ProjectScript>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectScriptsSnapshot {
+    pub revision: String,
     pub warnings: Vec<String>,
     pub scripts: Vec<ProjectScript>,
 }

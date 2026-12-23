@@ -9,3 +9,7 @@
 已读取生命周期、图标与预览元数据。配置编辑、自动运行、按脚本停止和 B50 预览尚未接入。
 
 补测清单在菜单打开后变成无效 JSON，旧命令不执行。修复清单后在原菜单选择 Reload project scripts，再选择新命令，Chromium 验证退出码为 8。全工作区 Rust 测试 358 项通过，跳过 1 项真实 Codex CLI 探针。
+
+### 2026-12-24 项目设置契约
+
+对照 T3 Code 739704f1 的 apps/web/src/components/chat/useProjectScriptEditing.ts 和 packages/shared/src/projectScripts.ts，脚本编辑归属项目，运行目录跟随当前线程。GET scripts 的 revision 只跟踪项目设置，空字符串表示尚未设置。客户端 saveProjectScripts 向同一路径 POST expectedRevision 和完整 settings 脚本列表。成功返回新的 revision 与已保存列表，客户端重新读取合并后的清单。此步只定义契约与客户端，服务端和编辑器另验。

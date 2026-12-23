@@ -47,6 +47,8 @@ import type {
   PeerLinkRemoveResult,
   ProjectId,
   ProjectScriptsSnapshot,
+  ProjectScriptSettings,
+  SaveProjectScriptsRequest,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
@@ -126,6 +128,7 @@ import {
   fetchModels,
   fetchPeerLinks as fetchPeerLinksHttp,
   fetchProjectScripts as fetchProjectScriptsHttp,
+  saveProjectScripts as saveProjectScriptsHttp,
   fetchProviders,
   fetchPullRequestActivity as fetchPullRequestActivityHttp,
   fetchPullRequestDiscussions as fetchPullRequestDiscussionsHttp,
@@ -2279,6 +2282,20 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       signal,
+    );
+  }
+
+  async saveProjectScripts(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: SaveProjectScriptsRequest,
+  ): Promise<ProjectScriptSettings> {
+    const connection = this.requireConnection(environmentId);
+    return saveProjectScriptsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
     );
   }
 
