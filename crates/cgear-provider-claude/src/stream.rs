@@ -18,7 +18,7 @@ pub(super) struct Stream {
     text: bool,
     result: Option<Value>,
 }
-async fn write(stdin: &mut ChildStdin, value: Value) -> Result<(), String> {
+pub(super) async fn write(stdin: &mut ChildStdin, value: Value) -> Result<(), String> {
     let mut buf = value.to_string().into_bytes();
     buf.push(b'\n');
     timeout(Duration::from_secs(10), stdin.write_all(&buf))
@@ -55,8 +55,18 @@ impl Stream {
         mut actions: mpsc::UnboundedReceiver<Action>,
         body: Value,
         native: &str,
+        servers: serde_json::Map<String, Value>,
     ) -> Outcome {
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::select! {
+            result = timeout(Duration::from_secs(30), mcp::configure(stdin, &mut lines, servers)) =>
+                result.map_err(|_| "Claude MCP setup timed out")??,
+            action = actions.recv() => return match action {
+                Some(Action::Stop(reply)) => Ok(Some(reply)),
+                _ => Err("Claude session closed during MCP setup".into()),
+            },
+            _ = self.events.closed() => return Err("Claude event receiver closed".into()),
+        }
         write(stdin, body).await?;
         let (thread_id, run_id) = self.ids();
         self.emit(ProviderEvent::TurnStarted {
@@ -88,8 +98,7 @@ impl Stream {
         if line.trim().is_empty() {
             return Ok(false);
         }
-        let frame: Value =
-            serde_json::from_str(line).map_err(|_| "Invalid Claude stream frame")?;
+        let frame: Value = serde_json::from_str(line).map_err(|_| "Invalid Claude stream frame")?;
         if let Some(id) = frame["session_id"].as_str()
             && id != native
         {

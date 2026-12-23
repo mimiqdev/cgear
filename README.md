@@ -116,7 +116,7 @@ nsh package . --target web -o .nsh/out/web
   --max-permission full-access
 ```
 
-To enable [Claude Code](docs/t3/audit/b36-claude.md), add `--claude-bin "$(command -v claude)"` to `cgear serve` on a host with a configured Claude CLI. The version probe checks the executable only. The picker lists CLI aliases (`default`, `sonnet`, `opus`, `haiku`). Use approval-required mode for interactive writes. This driver queues follow-ups and resumes the native session. It currently runs without C-Gear MCP tools.
+To enable [Claude Code](docs/t3/audit/b36-claude.md), add `--claude-bin "$(command -v claude)"` to `cgear serve` on a host with a configured Claude CLI. The version probe checks the executable only. The picker lists CLI aliases (`default`, `sonnet`, `opus`, `haiku`). Use approval-required mode for interactive writes. This driver queues follow-ups and resumes the native session. It loads the built-in C-Gear MCP endpoint and enabled custom HTTP or stdio servers over the CLI control channel. If setup fails, the prompt is withheld. Check server names and connectivity before retrying.
 
 Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authenticated Antigravity profile.
 

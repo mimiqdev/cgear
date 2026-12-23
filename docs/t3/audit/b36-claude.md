@@ -1,5 +1,14 @@
 # B36 Claude 驱动与原生 CLI stream-json 边界 · 2026-12-23
 
+## 2026-12-24 MCP 控制通道
+
+对照同一上游基线的 `ClaudeAdapter.test.ts` 第 1436 行及 `ClaudeAdapter.ts` 第 2079 行。每轮使用当前运行的内置 HTTP 配置及打开会话时的启用清单。CLI 先接收 `initialize`，再通过 `mcp_set_servers` 统一注册服务。与上游分别处理后台服务的做法存在差异。未把配置放入命令参数、临时文件或子进程环境变量。保留内置名，拒绝规范化后的名称冲突。
+
+实测 CLI 2.1.353 对不可达服务会返回外层 success 和内层 errors。配置阶段限时 30 秒，核对响应 ID、added 集合和 errors，失败时不投递用户正文，不回显含敏感值的错误原文。自定义服务故障也会阻断本轮，可禁用故障配置后重新打开会话。
+
+- Claude crate 含真实探针共 6 项通过，服务端 MCP 单测 3 项通过，驱动 Clippy 严格检查通过。自定义 stdio 与 HTTP 只验证配置构造、禁用与冲突处理。
+- Chromium `drive.mjs --claude` 共 8 项通过。使用本地 SSE 生成工具请求，真实 Claude CLI 在浏览器批准后调用临时服务，时间线仅一个已完成的 `mcp__cgear__orchestrator_capabilities` 且输出包含 `claudeAgent`。证据目录 `2026-12-23T20-40-40-696Z-60392000-511b-4f82-9b38-22f0ba6f7573`。尚未验证真实账号或跨服务商派发。
+
 ## 2026-12-24 首批实现与隔离验收
 
 沿用下文 T3 基线。通过 `serve --claude-bin /absolute/path/to/claude` 注册可选实例。版本探测后列出四个 CLI 别名。原生会话使用首轮 `--session-id` 和后续 `--resume`。每轮独立进程组，支持中断。按内容块合并流式与完整消息。审批使用 stdio，计划模式优先，运行时按权限上限收窄。附件支持内联 PNG、JPEG、WebP、GIF 和 PDF，其他格式拒绝。

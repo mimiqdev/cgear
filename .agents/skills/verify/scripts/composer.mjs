@@ -314,24 +314,25 @@ async function checkProviderOrHandoff(page, baseUrl, token, evidenceDir, record,
   const [{ id: projectId }] = await request("/api/projects");
   const { environmentId } = await request("/api/environment");
   if (claudeProject) {
-    for (const allow of [false, true]) {
+    for (const action of ["deny", "approve", "catalog"]) {
       const threadId = "thr_" + crypto.randomUUID();
-      const action = allow ? "approve" : "deny";
+      const catalog = action === "catalog";
+      const expected = catalog ? "Catalog!" : "Echo!";
       await request("/api/rpc/dispatch", {
         type: "threadCreate", threadId, projectId, commandId: crypto.randomUUID(),
         title: "Claude " + action, modelSelection: { instanceId: "claude", model: "sonnet" },
         runtimeMode: "approval-required", interactionMode: "default", createdBy: "user", creationSource: "client",
       });
       await page.getByTestId("thread-" + threadId).click();
-      await page.getByPlaceholder(/^Ask anything/).fill("Write fixture");
+      await page.getByPlaceholder(/^Ask anything/).fill(catalog ? "mcp-probe" : "Write fixture");
       await page.getByLabel("Send message (Enter)", { exact: true }).click();
-      const button = page.getByTestId(new RegExp("^" + action + "-"));
+      const button = page.getByTestId(new RegExp("^" + (catalog ? "approve" : action) + "-"));
       await button.waitFor();
       const file = path.join(claudeProject, "fixture.txt");
-      record("claude-" + action + "-pending", !fs.existsSync(file), "write held for user decision");
+      if (!catalog) record("claude-" + action + "-pending", !fs.existsSync(file), "write held for user decision");
       await page.screenshot({ path: path.join(evidenceDir, "claude-" + action + ".png") });
       await button.click();
-      await page.getByText("Echo!", { exact: true }).first().waitFor();
+      await page.getByText(expected, { exact: true }).first().waitFor({timeout: 8000});
       // A streamed text delta can render before the run settles.
       const deadline = Date.now() + 15000;
       let state;
@@ -342,8 +343,14 @@ async function checkProviderOrHandoff(page, baseUrl, token, evidenceDir, record,
         await new Promise(resolve => setTimeout(resolve, 100));
       } while (true);
       const replies = state.items.filter(item => item.type === "assistant_message");
-      record("claude-" + action, replies.length === 1 && replies[0].text === "Echo!" &&
-        !state.pendingRequests.length && (allow ? fs.readFileSync(file, "utf8") === "fixture" : !fs.existsSync(file)),
+      if (catalog) {
+        const tools = state.items.filter(item => item.type === "tool_call" &&
+          item.toolName === "mcp__cgear__orchestrator_capabilities");
+        record("claude-mcp-result", tools.length === 1 && tools[0].status === "completed" &&
+          JSON.stringify(tools[0].output ?? "").includes("claudeAgent"), "one completed catalog tool with Claude driver");
+      }
+      record("claude-" + action, replies.length === 1 && replies[0].text === expected &&
+        !state.pendingRequests.length && (action !== "deny" ? fs.readFileSync(file, "utf8") === "fixture" : !fs.existsSync(file)),
         `real CLI, synthetic SSE, replies=${replies.length}, pending=${state.pendingRequests.length}, file=${fs.existsSync(file)}`);
     }
     return;

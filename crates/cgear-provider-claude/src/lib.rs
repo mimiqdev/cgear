@@ -12,6 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod mcp;
 mod stream;
 type Events = mpsc::UnboundedSender<ProviderEvent>;
 type Reply = oneshot::Sender<Result<(), Error>>;
@@ -187,7 +188,7 @@ impl ProviderAdapter for ClaudeAdapter {
             tools: ProviderToolCapabilities {
                 emits_tool_started: true,
                 emits_tool_completed: true,
-                supports_mcp_tools: false,
+                supports_mcp_tools: true,
             },
             approvals: ProviderApprovalCapabilities {
                 supports_command_approval: true,
@@ -280,6 +281,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 "Busy or mismatched Claude session".into(),
             ));
         }
+        let servers = mcp::servers(&input.runtime_policy, &s.open.extra_mcp_servers)?;
         let mut child = self.launch(s, &input)?;
         let mut stdin = child.stdin.take().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -289,7 +291,9 @@ impl ProviderAdapter for ClaudeAdapter {
         s.active = Some((input.run_id.clone(), tx));
         tokio::spawn(async move {
             let mut stream = stream::Stream::new(input, events);
-            let result = stream.run(&mut child, &mut stdin, rx, body, &native).await;
+            let result = stream
+                .run(&mut child, &mut stdin, rx, body, &native, servers)
+                .await;
             drop(stdin);
             if !matches!(result, Ok(None))
                 || timeout(Duration::from_secs(2), child.wait()).await.is_err()

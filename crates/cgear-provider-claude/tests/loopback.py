@@ -34,6 +34,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             block = dict(type="text", text="")
             delta = dict(type="text_delta", text="Resumed!" if seen else "Missing history")
             answered = True
+        elif "mcp-probe" in str(request["messages"]):
+            tool = "mcp__cgear__orchestrator_capabilities"
+            if answered:
+                seen = "claudeAgent" in str(request["messages"])
+                block = dict(type="text", text="")
+                delta = dict(type="text_delta", text="Catalog!" if seen else "Missing catalog")
+            else:
+                block = dict(type="tool_use", id="toolu_catalog", name=tool, input={})
+                delta = dict(type="input_json_delta", partial_json="{}")
         elif answered:
             block = dict(type="text", text="")
             delta = dict(type="text_delta", text="Echo!")

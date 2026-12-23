@@ -110,7 +110,7 @@
 
 | 模块与细项 | 主责 | 状态 | 前置能力 | 可验收结果或排除依据 |
 |---|---|---|---|---|
-| [B36 额外服务商驱动](review-extensions.md#L19) | 适配 | [Claude CLI 回环审批与续接已测](b36-claude.md)，账号与 MCP 待补 | A50、A26、A36 | Claude 模型、会话、权限和审批，其他五家暂缓 |
+| [B36 额外服务商驱动](review-extensions.md#L19) | 适配 | [Claude CLI 回环审批与续接已测](b36-claude.md)，MCP 目录已测，账号与委派回投待补 | A50、A26、A36 | Claude 模型、会话、权限和审批，其他五家暂缓 |
 | [B41 外部线程导入](review-extensions.md#L24) | 适配 | [交接首轮](a22-handoff.md)与[本地项目导入、补发续跑及来源回跳](b41-import.md)已测，跨机包待补 | A43、A50 | 导入映射、重复检测与会话隔离 |
 
 ## 6 · 6 项

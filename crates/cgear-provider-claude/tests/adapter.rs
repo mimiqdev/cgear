@@ -302,3 +302,60 @@ async fn real_cli_loopback_permissions() {
         assert_eq!(text, "Resumed!");
     }
 }
+
+#[tokio::test]
+async fn mcp_control_checks_inner_errors_and_keeps_credentials_out_of_argv() {
+    let fake = r#"#!/usr/bin/env python3
+import sys,json,os
+assert "fixture-key" not in str(sys.argv)
+assert "CGEAR_MCP_BEARER_TOKEN" not in os.environ
+for kind in ("initialize","mcp_set_servers"):
+    frame=json.loads(input())
+    req=frame["request"]
+    assert req["subtype"]==kind
+    data={}
+    if kind=="mcp_set_servers":
+        server=req["servers"]["cgear"]
+        assert server["headers"]["Authorization"]=="Bearer fixture-key"
+        data={"added":["cgear"],"errors":{"cgear":"fixture-key"} if server["url"].endswith("fail") else {}}
+    print(json.dumps({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"success","response":data}}),flush=True)
+assert json.loads(input())["type"]=="user"
+print(json.dumps({"type":"result","subtype":"success","result":"ok"}),flush=True)
+"#;
+    for fail in [true, false] {
+        let mut lab = Lab::new(fake).await;
+        let mut turn = lab.turn("private prompt");
+        turn.runtime_policy.env.insert(
+            "CGEAR_MCP_URL".into(),
+            if fail {
+                "http://localhost/fail"
+            } else {
+                "http://localhost/mcp"
+            }
+            .into(),
+        );
+        turn.runtime_policy
+            .env
+            .insert("CGEAR_MCP_BEARER_TOKEN".into(), "fixture-key".into());
+        lab.adapter.start_turn(turn).await.unwrap();
+        if fail {
+            let ProviderEvent::TurnFailed { message, .. } = lab.next().await else {
+                panic!("must fail before TurnStarted")
+            };
+            assert_eq!(
+                message,
+                "Claude could not connect to configured MCP servers"
+            );
+        } else {
+            assert!(matches!(
+                lab.next().await,
+                ProviderEvent::TurnStarted { .. }
+            ));
+            assert!(matches!(lab.next().await, ProviderEvent::TextDelta { .. }));
+            assert!(matches!(
+                lab.next().await,
+                ProviderEvent::TurnSettled { .. }
+            ));
+        }
+    }
+}
