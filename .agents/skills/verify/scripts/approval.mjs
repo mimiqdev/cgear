@@ -711,6 +711,58 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.keyboard.press("ControlOrMeta+Shift+t");
         await peersTab.waitFor();
         record("panel-reopen", await filesTab.isVisible(), "reopen the last closed inspector tab via the workspace shortcut");
+        // Exercise browser touch events separately from the desktop mouse checks.
+        const mobile = await browser.newContext({
+          viewport: {width:390, height:844}, hasTouch:true,
+          storageState: await client.context().storageState({indexedDB:true}),
+        });
+        const phone = await mobile.newPage();
+        phone.setDefaultTimeout(6000);
+        const cdp = await mobile.newCDPSession(phone);
+        const touchTab = async (element, hold = 0) => {
+          if (!hold) return element.tap({timeout:5000});
+          await element.waitFor({timeout:5000});
+          const box = await element.boundingBox();
+          const point = {x: box.x + box.width / 2, y: box.y + box.height / 2};
+          await cdp.send("Input.dispatchTouchEvent", {type:"touchStart", touchPoints:[point]});
+          if (hold) await new Promise(resolve => setTimeout(resolve, hold));
+          await cdp.send("Input.dispatchTouchEvent", {type:"touchEnd", touchPoints:[]});
+        };
+        try {
+          await phone.route("**/*", route =>
+            route.request().url().startsWith(baseUrl + "/") ? route.continue() : route.abort());
+          await phone.goto(baseUrl);
+          await phone.getByTestId("workspace-show-sidebar").click();
+          await phone.getByTestId("thread-" + threadId).click();
+          if (await phone.getByTestId("mobile-sidebar-overlay").isVisible()) await phone.keyboard.press("Escape");
+          await phone.getByTestId("toggle-inspector").click();
+          const changes = phone.getByTestId("inspector-tab-changes");
+          const filesTab = phone.getByTestId("inspector-tab-files");
+          const peersTab = phone.getByTestId("inspector-tab-peers");
+          await changes.click();
+          const refresh = phone.getByTestId("vcs-refresh");
+          await refresh.waitFor();
+          await touchTab(filesTab, 700);
+          await touchTab(phone.getByTestId("right-panel-tab-menu-select"));
+          const count = phone.getByTestId("right-panel-selection-count");
+          await count.filter({hasText:"1 selected"}).waitFor({timeout:4000});
+          await touchTab(peersTab);
+          await count.filter({hasText:"2 selected"}).waitFor({timeout:4000});
+          const stayed = await refresh.isVisible();
+          await touchTab(phone.getByTestId("right-panel-selection-close"));
+          await filesTab.waitFor({state:"detached", timeout:4000});
+          await peersTab.waitFor({state:"detached", timeout:4000});
+          await touchTab(phone.getByTestId("right-panel-add-surface"));
+          await touchTab(phone.getByTestId("right-panel-reopen-all"));
+          await filesTab.waitFor({timeout:4000});
+          await peersTab.waitFor({timeout:4000});
+          record("panel-touch-selection", stayed && !await count.isVisible() && await changes.isVisible(),
+            "390px long press selects inactive tabs, closes and reopens the pair");
+        } finally {
+          await phone.screenshot({path:path.join(evidenceDir, "panel-touch.png")}).catch(() => {});
+          await mobile.close();
+          await client.bringToFront();
+        }
         await client.getByTestId("right-panel-add-surface").click();
         await client.getByTestId("right-panel-add-subagents").click();
         const previewOrigin = new URL(baseUrl).port === "43111" ? "http://127.0.0.1:43112" : "http://127.0.0.1:43111";

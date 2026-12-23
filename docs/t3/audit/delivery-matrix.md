@@ -98,7 +98,7 @@
 | [A70 文件读取](review-workspace.md#L24) | 工作区 | [Web 部分已测](a70-batch1.md) | A69 | 可选读取、空文件区分、大文件与二进制读取边界、[多版本保存](a71-save.md)与同内容重试 |
 | [A71 文件编辑与引用](review-workspace.md#L25) | 工作台 | [选区与冲突已测](a71-save.md) | A70、A27 | [冲突比较与放弃确认](a71-conflict.md)、草稿、选区恢复与删除后重建已测，结构化消息引用待补 |
 | [A40 文件读取结果](review-ui.md#L52) | 对话 | [摘录部分已测](a40-read.md) | A70、A38 | 文件工具结果定位到行 |
-| [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [多选部分已测](a75-tabs.md) | A09 | 多选、指针成组拖动、快捷键重开与边缘滚动已测，触屏待验 |
+| [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [多选部分已测](a75-tabs.md) | A09 | 多选、指针成组拖动、快捷键重开与边缘滚动已测，[窄屏长按与批量重开](a75-touch.md)已模拟，物理触屏待验 |
 | [A72 终端交互](review-workspace.md#L26) | 工作区 | [双 PTY](a72-panes.md)、[查找](a72-find.md)、[窄屏按键](a72-mobile.md)与[字号已测](a72-font.md) | A75 | 真实终端控制序列、输入与尺寸 |
 | [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出、控制序列截断与只读观察、跨客户端清屏和按需重启已测，跨服务重启历史待补 |
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [多窗格与焦点部分已测](a74-keyboard.md) | A73 | [分隔条拖动与重置](a74-resize.md)、拆分窗格与焦点恢复已测，终端聚焦后键盘退出待补 |
