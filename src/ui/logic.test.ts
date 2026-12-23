@@ -224,6 +224,7 @@ test("Phase 2/3 helpers format VCS, diff, checkpoints, bundles, and handoffs", (
     rootPath: "/tmp/p",
     branch: "main",
     headCommit: "abcdef",
+    hasPrimaryRemote: true, isDefaultRef: true, hasUpstream: true, upstreamRef: "origin/main", aheadOfDefaultCount: 0,
     ahead: 1,
     behind: 2,
     entries: [

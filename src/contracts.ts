@@ -175,6 +175,11 @@ export interface GitStatusSnapshot {
   rootPath: string;
   branch?: string;
   headCommit?: string;
+  hasPrimaryRemote: boolean;
+  isDefaultRef: boolean;
+  hasUpstream: boolean;
+  upstreamRef?: string;
+  aheadOfDefaultCount: number;
   ahead: number;
   behind: number;
   entries: GitChangeEntry[];

@@ -14,7 +14,7 @@ function frame(subscriptionId: string, threadId = "t") {
   return {
     type: "vcsStatus" as const, threadId, subscriptionId,
     snapshot: {
-      status: { rootPath: "/repo", branch: "main", ahead: 0, behind: 0, entries: [] },
+      status: { rootPath: "/repo", branch: "main", hasPrimaryRemote: false, isDefaultRef: true, hasUpstream: false, aheadOfDefaultCount: 0, ahead: 0, behind: 0, entries: [] },
       branches: { current: "main", isRepo: true, hasPrimaryRemote: false, branches: [] },
       checkpoints: [],
     },

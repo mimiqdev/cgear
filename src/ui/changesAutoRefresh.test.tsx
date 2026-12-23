@@ -35,6 +35,7 @@ function makeNetwork() {
       rootPath: "/tmp/changes-project",
       branch: "main",
       headCommit: "aaa1111",
+      hasPrimaryRemote: true, isDefaultRef: true, hasUpstream: false, aheadOfDefaultCount: 0,
       ahead: 0,
       behind: 0,
       entries: [
@@ -45,6 +46,7 @@ function makeNetwork() {
       rootPath: "/tmp/changes-project",
       branch: "other",
       headCommit: "bbb2222",
+      hasPrimaryRemote: true, isDefaultRef: false, hasUpstream: false, aheadOfDefaultCount: 0,
       ahead: 0,
       behind: 0,
       entries: [],
@@ -156,10 +158,11 @@ test("background polling refreshes status and branches, pauses while hidden, and
     expect(count(net.calls, checkpointsKey("t-a"))).toBe(1);
     expect(count(net.calls, diffAKey)).toBe(0);
 
+    expect(app.texts().includes("No upstream")).toBe(true);
     // External edits and checkout become visible without clicking refresh.
     net.statuses["t-a"] = {
       ...net.statuses["t-a"]!,
-      branch: "feature",
+      branch: "feature", isDefaultRef: false, aheadOfDefaultCount: 2, ahead: 2,
       entries: [
         ...net.statuses["t-a"]!.entries,
         { path: "src/b.ts", staged: false, unstaged: true, status: "added" },
@@ -179,6 +182,13 @@ test("background polling refreshes status and branches, pauses while hidden, and
     expect(count(net.calls, statusKey("t-a"))).toBe(2);
     expect(count(net.calls, branchesKey("t-a"))).toBe(2);
     expect(count(net.calls, diffAKey)).toBe(0);
+
+    expect(app.texts().includes("+2 vs base")).toBe(true);
+    net.statuses["t-a"] = {
+      ...net.statuses["t-a"]!, hasUpstream: true, upstreamRef: "origin/feature",
+    };
+    await app.clock!.runFor(CHANGES_AUTO_REFRESH_INTERVAL_MS);
+    await app.waitUntil(() => app.texts().includes("↑2 ↓0"));
 
     // Hidden app pauses polling entirely.
     await app.setLifecycle("background");

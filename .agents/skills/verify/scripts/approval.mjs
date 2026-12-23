@@ -122,6 +122,9 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       record("changes-auto", editMs <= 2000 && commitMs <= 2000 && polls === readsAtStart &&
         vcsFrames.some(f => f.threadId === threadId && f.snapshot?.status.branch === "external-change"),
         "external edit " + editMs + "ms, branch and commit " + commitMs + "ms");
+      const tracking = client.getByTestId("vcs-tracking");
+      record("changes-local-base", (await tracking.textContent()).includes("+1 vs base"),
+        "unpublished branch compares against main without suggesting upstream sync");
       const readme = path.join(projectDir, "README.md");
       // No remote exists until after the first push fails. The retry must
       // use the resulting commit even when new work has since been staged.
@@ -152,6 +155,9 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         retryBody.resume?.step === "push" && retryBody.resume?.commit === committed &&
         gitRead("rev-parse", "origin/external-change") === committed && gitRead("rev-parse", "HEAD") === committed &&
         gitRead("diff", "--cached", "--name-only") === "README.md", "retry pushed only the original commit, later staging preserved");
+      await tracking.filter({ hasText: "↑0 ↓0" }).waitFor();
+      record("changes-upstream", (await tracking.textContent()).includes("↑0 ↓0"),
+        "tracked branch reports divergence from its actual upstream after push");
       git("remote", "remove", "origin");
       git("restore", "--staged", "--worktree", "--", "README.md");
       const original = fs.readFileSync(readme);

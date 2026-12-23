@@ -784,3 +784,54 @@ fn detached_linked_checkout_reserves_only_the_operation_branch() {
     let detached = git_list_branches_paged(&other, GitRefKind::Local, Some("side"), 0, 1, false, false).unwrap();
     assert!(detached.current.is_none() && detached.branches[0].worktree_path.is_none());
 }
+
+#[test]
+fn status_distinguishes_upstream_divergence_from_default_branch_commits() {
+    use cgear_workspace::git_status;
+    let dir = TestDir::new("upstream");
+    let root = dir.path();
+    init_repo(root);
+    let unborn = git_status(root).unwrap();
+    assert!(unborn.is_default_ref);
+    assert!(!unborn.has_primary_remote && !unborn.has_upstream);
+
+    git(root, &["commit", "--allow-empty", "-qm", "base"]);
+    git(root, &["switch", "-qc", "feature"]);
+    git(root, &["commit", "--allow-empty", "-qm", "local"]);
+    git(root, &["tag", "main"]);
+    let local = git_status(root).unwrap();
+    assert_eq!(
+        (local.ahead, local.behind, local.ahead_of_default_count),
+        (1, 0, 1)
+    );
+    assert!(!local.is_default_ref && !local.has_upstream);
+
+    git(root, &["remote", "add", "backup", "../not-contacted"]);
+    git(root, &["update-ref", "refs/remotes/backup/trunk", "HEAD~1"]);
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/backup/HEAD",
+            "refs/remotes/backup/trunk",
+        ],
+    );
+    git(root, &["update-ref", "refs/remotes/backup/feature", "HEAD"]);
+    git(root, &["branch", "--set-upstream-to=backup/feature"]);
+    let tracked = git_status(root).unwrap();
+    assert!(tracked.has_primary_remote && tracked.has_upstream);
+    assert_eq!(tracked.upstream_ref.as_deref(), Some("backup/feature"));
+    assert_eq!(
+        (
+            tracked.ahead,
+            tracked.behind,
+            tracked.ahead_of_default_count
+        ),
+        (0, 0, 1)
+    );
+
+    git(root, &["switch", "--detach", "-q"]);
+    let detached = git_status(root).unwrap();
+    assert!(!detached.has_upstream && !detached.is_default_ref);
+    assert_eq!(detached.ahead_of_default_count, 0);
+}

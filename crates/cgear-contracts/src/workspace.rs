@@ -163,6 +163,12 @@ pub struct GitStatusSnapshot {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_commit: Option<String>,
+    pub has_primary_remote: bool,
+    pub is_default_ref: bool,
+    pub has_upstream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_ref: Option<String>,
+    pub ahead_of_default_count: u32,
     #[serde(default)]
     pub ahead: u32,
     #[serde(default)]

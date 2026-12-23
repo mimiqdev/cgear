@@ -91,6 +91,7 @@ function makeNetwork() {
       rootPath: "/tmp/checkpoint-project",
       branch: "main",
       headCommit: "abc1234",
+      hasPrimaryRemote: true, isDefaultRef: true, hasUpstream: false, aheadOfDefaultCount: 0,
       ahead: 0,
       behind: 0,
       entries: [],

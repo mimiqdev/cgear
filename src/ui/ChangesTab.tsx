@@ -3220,8 +3220,18 @@ export function ChangesTab(props: ChangesTabProps) {
               itemClass={SELECT_ITEM_CLASS}
             />
           </View>
-          <Text class="shrink-0 text-xs font-mono text-muted-foreground/70">
-            {`↑${status()?.ahead ?? 0} ↓${status()?.behind ?? 0}`}
+          <Text
+            testID="vcs-tracking"
+            class="min-w-0 truncate text-xs font-mono text-muted-foreground/70"
+            accessibilityLabel={status()?.hasUpstream
+              ? `${status()?.upstreamRef}: ${status()?.ahead} ahead, ${status()?.behind} behind`
+              : undefined}
+          >
+            {!status()?.branch ? "" : status()?.hasUpstream
+              ? `↑${status()?.ahead} ↓${status()?.behind}`
+              : (status()?.aheadOfDefaultCount ?? 0) > 0
+                ? `+${status()?.aheadOfDefaultCount} vs base`
+                : status()?.hasPrimaryRemote ? "No upstream" : "Local"}
           </Text>
           <View class="flex-1" />
           <UiButton

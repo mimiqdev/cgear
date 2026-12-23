@@ -121,6 +121,40 @@ pub(crate) fn current_head(root: &Path) -> Option<String> {
     if sha.is_empty() { None } else { Some(sha) }
 }
 
+fn count_ahead_of_default(root: &Path, default_branch: Option<String>, remote: &str) -> u32 {
+    let base = if let Some(name) = default_branch {
+        Some(format!("refs/remotes/{remote}/{name}"))
+    } else {
+        let candidates = [
+            format!("refs/remotes/{remote}/main"),
+            format!("refs/remotes/{remote}/master"),
+            "refs/heads/main".into(),
+            "refs/heads/master".into(),
+        ];
+        let mut args = vec!["for-each-ref", "--format=%(refname)"];
+        args.extend(candidates.iter().map(String::as_str));
+        run_git_stdout(root, &args).ok().and_then(|names| {
+            candidates
+                .into_iter()
+                .find(|name| names.lines().any(|line| line == name))
+        })
+    };
+    base.and_then(|name| {
+        run_git_stdout(
+            root,
+            &[
+                "rev-list",
+                "--count",
+                "--end-of-options",
+                &format!("{name}..HEAD"),
+            ],
+        )
+        .ok()
+    })
+    .and_then(|count| count.parse().ok())
+    .unwrap_or(0)
+}
+
 /// Inspect Git status for `root_path`: branch, HEAD, upstream divergence, and change entries.
 pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
     let root = root_path.as_ref();
@@ -128,16 +162,42 @@ pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
     let branch = current_branch(root);
     let head_commit = current_head(root);
 
-    let mut ahead = 0u32;
+    let remotes = list_remote_names(root);
+    let has_primary_remote = !remotes.is_empty();
+    let (default_branch, remote) = if has_primary_remote {
+        resolve_default_branch(root, &remotes)
+    } else {
+        (None, "origin".to_owned())
+    };
+    let is_default_ref = branch.as_deref().is_some_and(|name| {
+        default_branch
+            .as_deref()
+            .map_or(matches!(name, "main" | "master"), |base| base == name)
+    });
+    let upstream_ref = upstream_ref(root).map(|name| {
+        name.strip_prefix("refs/remotes/")
+            .or_else(|| name.strip_prefix("refs/heads/"))
+            .unwrap_or(&name)
+            .to_owned()
+    });
+    // Keep upstream divergence distinct from commits unique to this branch.
+    // Use fully qualified refs so a same-named tag cannot become the base.
+    let ahead_of_default_count = if !is_default_ref && branch.is_some() && head_commit.is_some() {
+        count_ahead_of_default(root, default_branch, &remote)
+    } else {
+        0
+    };
+    let mut ahead = ahead_of_default_count;
     let mut behind = 0u32;
-    if git_succeeds(
-        root,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-    ) {
+    if upstream_ref.is_some() {
+        ahead = 0;
         let mut command = git_base_command(root);
-        command
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]);
+        command.env("GIT_OPTIONAL_LOCKS", "0").args([
+            "rev-list",
+            "--left-right",
+            "--count",
+            "HEAD...@{upstream}",
+        ]);
         if let Ok(output) = command.output()
             && output.status.success()
         {
@@ -152,9 +212,14 @@ pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
     status_command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["status", "--porcelain=v1", "-z"]);
-    let status_output = status_command.output().context("failed to run git status")?;
+    let status_output = status_command
+        .output()
+        .context("failed to run git status")?;
     if !status_output.status.success() {
-        return Err(command_failure(&["status", "--porcelain=v1", "-z"], &status_output));
+        return Err(command_failure(
+            &["status", "--porcelain=v1", "-z"],
+            &status_output,
+        ));
     }
     let entries = parse_porcelain_v1_z(&status_output.stdout);
 
@@ -162,6 +227,11 @@ pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
         root_path: canonical.to_string_lossy().into_owned(),
         branch,
         head_commit,
+        has_primary_remote,
+        is_default_ref,
+        has_upstream: upstream_ref.is_some(),
+        upstream_ref,
+        ahead_of_default_count,
         ahead,
         behind,
         entries,

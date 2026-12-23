@@ -16,6 +16,11 @@ export function gitStatusFingerprint(snapshot: GitStatusSnapshot | null): string
     snapshot.rootPath,
     snapshot.branch ?? null,
     snapshot.headCommit ?? null,
+    snapshot.hasPrimaryRemote,
+    snapshot.isDefaultRef,
+    snapshot.hasUpstream,
+    snapshot.upstreamRef ?? null,
+    snapshot.aheadOfDefaultCount,
     snapshot.ahead,
     snapshot.behind,
     snapshot.entries.map((entry) => [

@@ -110,3 +110,12 @@ nsh test src/ui/checkpointRollback.test.tsx
 - 未执行 fetch。未实现原生 HEAD 监视、后台远端轮询、独立分支订阅、按需省略文件列表或 refsRevision。变更时发送完整快照，不自动重读大 diff。
 - `nsh check`、`nsh test` 全部 522 项通过。隔离 Web 打包与 `drive.mjs --approval` 首轮通过 96 项，外部编辑 1281 ms，切分支并提交 779 ms，期间无新增状态 HTTP 读取，关闭确认退订。单机测量不代表远程延迟。
 - 修正共享订阅重连可能重放上次采样的问题后，`cargo test --offline --workspace -- --test-threads=1` 365 通过、1 忽略、0 警告，含另一客户端在线时的重连测试。重建 release 后 Chromium 再测 96 项通过，编辑 1280 ms，切分支并提交 780 ms。证据目录 `2026-12-23T18-28-26-921Z-d8684d4e-ce1a-490e-9f26-4e727035789c`。
+
+## 2026-12-24 跟踪分支与默认基准
+
+对照 T3 Code `739704f1` 的 `apps/server/src/vcs/GitVcsDriverCore.ts:readStatusDetailsRemote`、`computeAheadCountAgainstBase`、`apps/web/src/components/GitActionsControl.logic.ts` 与 `packages/contracts/src/git.ts`。
+
+- HTTP 和 WebSocket 共用 `GitStatusSnapshot`。新增 `hasPrimaryRemote`、`isDefaultRef`、`hasUpstream`、可选 `upstreamRef` 和 `aheadOfDefaultCount`。无上游时，非默认分支以相对默认基准的提交数填充 ahead。已跟踪时，ahead、behind 只反映与上游的分歧。
+- 本地解析主远端的 HEAD，缺失时尝试远端和本地 main、master，使用完整引用名以避开同名标签。不抓取远端，不推断无基准时的提交数。未实现上游所有基准优先级、缓存或托管平台默认分支发现。
+- Changes 已跟踪时显示双向计数，未跟踪时按情况提示本地、无上游或相对基准的新增提交。分支未附着时隐藏计数。仅跟踪关系变化也能触发更新。
+- `cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 135 项通过，含未出生分支、同名标签、非 origin 远端、分离 HEAD 与上游和默认基准不同的场景。NSH 类型检查与 529 项测试通过。隔离 Chromium 99 项通过，验证本地新增 1 个提交与推送后上游同步两种展示。证据目录 `2026-12-23T18-33-49-190Z-40e02a42-ab24-4ecb-adaa-37a9f13555ad`。

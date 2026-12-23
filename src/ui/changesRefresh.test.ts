@@ -24,6 +24,7 @@ function makeStatus(overrides: Partial<GitStatusSnapshot> = {}): GitStatusSnapsh
     rootPath: "/tmp/project",
     branch: "main",
     headCommit: "abc1234",
+    hasPrimaryRemote: true, isDefaultRef: true, hasUpstream: false, aheadOfDefaultCount: 0,
     ahead: 0,
     behind: 0,
     entries: [{ path: "src/a.ts", staged: false, unstaged: true, status: "modified" }],

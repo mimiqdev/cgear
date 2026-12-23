@@ -253,6 +253,7 @@ export function RightPanelTabsFixture() {
     registry.fetchVcsStatus = async () => ({
       rootPath: "/tmp/a75-lab",
       branch: undefined,
+      hasPrimaryRemote: true, isDefaultRef: false, hasUpstream: false, aheadOfDefaultCount: 0,
       ahead: 0,
       behind: 0,
       entries: [],

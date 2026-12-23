@@ -106,6 +106,7 @@ function emptyStatus(branch?: string): GitStatusSnapshot {
   return {
     rootPath: "/tmp/repo-a",
     ...(branch !== undefined ? { branch } : {}),
+    hasPrimaryRemote: true, isDefaultRef: false, hasUpstream: false, aheadOfDefaultCount: 0,
     ahead: 0,
     behind: 0,
     entries: [],
