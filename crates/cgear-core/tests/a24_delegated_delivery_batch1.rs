@@ -1278,6 +1278,13 @@ async fn issued_start_is_never_rewritten_while_waiting_for_turn_started() {
     let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
     assert_eq!(detail.runs.len(), 3);
     assert_eq!(detail.thread.active_run_id.as_ref(), Some(&detail.runs[1].id));
+    let active = &detail.runs[1].id;
+    orch.mark_delegated_task_delivered_by(&first.task_id, Some(active)).await.unwrap();
+    orch.mark_delegated_task_delivered_by(&second.task_id, Some(active)).await.unwrap();
+    let after = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(after.thread.active_run_id.as_ref(), Some(active));
+    assert_eq!(after.runs[1], detail.runs[1]);
+    assert_eq!(after.runs[2].status, RunStatus::Cancelled);
     for (index, task) in [first, second].iter().enumerate() {
         assert!(detail.items.iter().any(|item| matches!(item,
             TurnItem::UserMessage { run_id: Some(id), sender_thread_id: Some(sender), .. }
@@ -1338,4 +1345,77 @@ async fn queue_interleaves_lane_heads_after_manual_reordering() {
         assert_eq!(detail.thread.active_run_id.as_ref(), Some(&ids[index]));
         current = &ids[index];
     }
+}
+
+#[tokio::test]
+async fn reading_failed_sibling_rebuilds_queued_prompt_and_disposal_cancels_last_wake() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let run = RunId::generate();
+    send_user_message(&orch, &parent, run.clone(), "Audit", false).await;
+    let first = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    let second = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &first.child_thread_id, first.child_run_id.as_ref().unwrap(), "Remaining report").await;
+    orch.ingest_provider_event(ProviderEvent::TurnFailed {
+        thread_id: second.child_thread_id.clone(),
+        run_id: second.child_run_id.clone().unwrap(),
+        native_turn_id: None,
+        message: "Already read".to_owned(),
+        code: None,
+        retryable: false,
+        failed_at: IsoDateTime::now(),
+    }).await.unwrap();
+    for task in [&first, &second] {
+        orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap();
+    }
+    assert!(orch.mark_delegated_task_delivered_by(&second.task_id, first.child_run_id.as_ref()).await.is_err());
+    let read = orch.mark_delegated_task_delivered_by(&second.task_id, Some(&run)).await.unwrap().unwrap();
+    assert_eq!(read.work_state, DelegatedTaskWorkState::Failed);
+    assert_eq!(read.observed_by_parent_run_id.as_ref(), Some(&run));
+    assert_eq!(orch.mark_delegated_task_delivered_by(&second.task_id, Some(&run)).await.unwrap().unwrap(), read);
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    let wake = &detail.runs[1];
+    assert_eq!(wake.status, RunStatus::Queued);
+    assert!(detail.items.iter().any(|item| matches!(item, TurnItem::UserMessage {
+        run_id: Some(id), text, sender_thread_id: Some(sender),
+        notification: Some(cgear_contracts::DelegatedNotification::DelegatedTask {
+            task_ids, status: RunStatus::Completed, ..
+        }), ..
+    } if id == &wake.id && sender == &first.child_thread_id && task_ids == std::slice::from_ref(&first.task_id)
+         && text.contains("Remaining report") && !text.contains("Already read"))));
+    orch.dispose_delegated_task_notification(parent.clone(), first.task_id.clone()).await.unwrap();
+    settle_run(&orch, &parent, &run, "Parent done").await;
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(detail.runs[1].status, RunStatus::Cancelled);
+    assert!(detail.thread.active_run_id.is_none());
+    assert!(orch.get_delegated_task(&first.task_id).unwrap().unwrap().observed_by_parent_run_id.is_none());
+}
+
+#[tokio::test]
+async fn failed_result_read_before_delivery_dismisses_mailbox_and_prevents_replan() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let run = RunId::generate();
+    send_user_message(&orch, &parent, run.clone(), "Audit", false).await;
+    let task = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+    let progress = orch.mark_delegated_task_delivered_by(&task.task_id, Some(&run)).await.unwrap().unwrap();
+    assert!(progress.observed_by_parent_run_id.is_none());
+    orch.ingest_provider_event(ProviderEvent::TurnFailed {
+        thread_id: task.child_thread_id.clone(),
+        run_id: task.child_run_id.clone().unwrap(),
+        native_turn_id: None,
+        message: "Observed failure".to_owned(),
+        code: None,
+        retryable: false,
+        failed_at: IsoDateTime::now(),
+    }).await.unwrap();
+    orch.mark_delegated_task_delivered_by(&task.task_id, Some(&run)).await.unwrap();
+    for policy in [DelegatedWakePolicy::Silent, DelegatedWakePolicy::OnComplete] {
+        orch.update_delegated_task_wake_policy(parent.clone(), task.task_id.clone(), policy).await.unwrap();
+    }
+    assert_eq!(notification_statuses(&orch, &parent, &task.task_id), vec!["dismissed"]);
+    assert_eq!(orch.deliver_delegated_result(&parent, &task.task_id, None).await.unwrap(),
+        DelegatedResultDeliveryOutcome::Skipped);
 }

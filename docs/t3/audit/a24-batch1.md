@@ -1,5 +1,14 @@
 # A24 委派回执第 1 批：原子结果投递、重启恢复、去重与队列保护（`cgear-core`）
 
+## 2026-12-24 · A24.3 本地结果确认与排队唤醒撤回
+
+核对 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 下 `apps/server/src/orchestration-v2/Orchestrator.ts` 4470–4640 和 `apps/server/src/mcp/OrchestratorMcpService.ts` 830–860、4208–4240。
+
+- `task_status` 处理已入队的终态任务及失败结果。进度查询、已处置任务和非所属线程不产生新的确认。失败仍保留 Failed，切换唤醒策略不会再次安排已确认的失败结果。
+- `cgear_thread_read` 对本地直属子线程检查返回页、任务轮次和终态。成功要求非空、已结束的助手正文，失败要求非空错误正文。空页不确认。未覆盖远端共享结果、仅工具结果和单独的停止原因。
+- 同一事务处理确认或处置、邮箱和待启动唤醒。按任务 ID 重建剩余提示及状态，单项恢复发送者，最后一项移除时取消排队运行并保留消息历史。已经生成 StartTurn 的提示保持不变。
+- 离线串行 Rust 回归通过。cgear-core 的 a24_delegated_delivery_batch1、a45_queue_batch1、orchestration_integration、phase1_restart_receipts、phase2_resilience 共 47 项，cgear-server 的 server_integration、a25_tool_catalog_integration 共 6 项。隔离 MCP 测试使用模拟 Pi。未改 schema，完整五态持久化及撤回过程崩溃恢复待验。
+
 ## 2026-12-24 · A24.4 排队回执合并与调度
 
 对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/orchestration-v2/Orchestrator.ts`、`QueuedRunOrder.ts` 和 `apps/web/src/components/chat/MessagesTimeline.tsx`。

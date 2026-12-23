@@ -697,7 +697,7 @@ impl OrchestratorMcpService {
                 "Cannot invoke `tool_call` via tool_call.",
             )),
             "cgear_thread_list" => self.thread_list(args),
-            "cgear_thread_read" => self.thread_read(args),
+            "cgear_thread_read" => self.thread_read(args).await,
             "cgear_thread_send" => self.thread_send(args).await,
             "cgear_thread_interrupt" => self.thread_interrupt(args).await,
             "cgear_pending_request_list" => self.pending_request_list(args),
@@ -1291,9 +1291,7 @@ impl OrchestratorMcpService {
                     "Delegated task belongs to a different parent thread.",
                 ));
             }
-            if task.status.is_terminal()
-                && task.work_state == DelegatedTaskWorkState::ResultAvailable
-            {
+            if task.status.is_terminal() && task.notification_disposed_at.is_none() {
                 if let Some(updated) = self
                     .orchestrator
                     .mark_delegated_task_delivered_by(&task_id, Some(&self.scope.parent_run_id))
@@ -1669,7 +1667,7 @@ impl OrchestratorMcpService {
         }))
     }
 
-    fn thread_read(&self, args: &Value) -> Result<Value, McpToolError> {
+    async fn thread_read(&self, args: &Value) -> Result<Value, McpToolError> {
         let thread_id = ThreadId::new(required_str(args, &["threadId", "thread_id"])?);
         let limit = optional_u64(args, &["limit"])?;
         let parent = self.parent_thread()?;
@@ -1687,6 +1685,37 @@ impl OrchestratorMcpService {
             let n = n as usize;
             if detail.items.len() > n {
                 detail.items = detail.items.split_off(detail.items.len() - n);
+            }
+        }
+        // Only the returned suffix counts. Reading the shell, a live stream,
+        // or a follow-up on the same child thread cannot acknowledge a result.
+        if !detail.items.is_empty() && thread_id != self.scope.parent_thread_id {
+            let task = {
+                let db = self.orchestrator.db().lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::find_delegated_task_by_child_thread(db.connection(), &thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+            };
+            if let Some(task) = task
+                && task.parent_thread_id == self.scope.parent_thread_id
+                && task.status.is_terminal()
+                && task.notification_disposed_at.is_none()
+                && let Some(run_id) = &task.child_run_id
+                && detail.runs.iter().any(|r| r.id == *run_id && r.status == task.status)
+                && detail.items.iter().any(|item| match item {
+                    TurnItem::AssistantMessage { run_id: Some(id), text, streaming: false, .. }
+                        if task.status == cgear_contracts::RunStatus::Completed =>
+                            id == run_id && !text.trim().is_empty(),
+                    TurnItem::Error { run_id: Some(id), message, .. }
+                        if task.status == cgear_contracts::RunStatus::Failed =>
+                            id == run_id && !message.trim().is_empty(),
+                    _ => false,
+                })
+            {
+                self.orchestrator
+                    .mark_delegated_task_delivered_by(&task.task_id, Some(&self.scope.parent_run_id))
+                    .await
+                    .map_err(|e| McpToolError::internal(e.to_string()))?;
             }
         }
         serde_json::to_value(&detail).map_err(|e| McpToolError::internal(e.to_string()))

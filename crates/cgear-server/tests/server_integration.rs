@@ -1117,6 +1117,35 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     .await;
     assert_eq!(bad_arguments["isError"], true, "{bad_arguments}");
 
+    // A silent task gives us a terminal result with no automatic observer.
+    let probe = mcp_call_tool(addr, &mcp_token, 71, "delegate_task",
+        json!({"task":"Read receipt probe", "wakePolicy":"silent"})).await;
+    let child = probe["structuredContent"]["childThreadId"].as_str().unwrap();
+    let probe_id = &probe["structuredContent"]["taskId"];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for limit in [0, 5] {
+        loop {
+            let parent = mcp_call_tool(addr, &mcp_token, 72, "cgear_thread_read",
+                json!({"threadId": mcp_thread_id, "limit":0})).await;
+            let task = parent["structuredContent"]["delegatedTasks"].as_array().unwrap()
+                .iter().find(|t| t["taskId"] == *probe_id).unwrap();
+            if task["status"] == "completed" {
+                assert!(task["observedByParentRunId"].is_null(), "{task}");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{task}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let result = mcp_call_tool(addr, &mcp_token, 73, "cgear_thread_read",
+            json!({"threadId":child, "limit":limit})).await;
+        assert_eq!(result["isError"], false, "{result}");
+    }
+    let parent = mcp_call_tool(addr, &mcp_token, 74, "cgear_thread_read",
+        json!({"threadId":mcp_thread_id, "limit":0})).await;
+    let task = parent["structuredContent"]["delegatedTasks"].as_array().unwrap()
+        .iter().find(|t| t["taskId"] == *probe_id).unwrap();
+    assert!(task["observedByParentRunId"].is_string(), "{task}");
+
     // task_cancel stops a queued/running delegated task.
     let cancel_delegate = mcp_call_tool(
         addr,
