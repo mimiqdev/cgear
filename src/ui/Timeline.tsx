@@ -2,8 +2,9 @@ import type { Accessor, ScrollEvent, ViewRef } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Collapsible, TextView } from "nsh/base";
 
-import type { DelegatedTaskRecord, RunId, RunRecord, TurnItem } from "../contracts";
+import type { DelegatedTaskRecord, RunId, RunRecord, ToolCallStatus, TurnItem } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
   describeError,
   formatBytes,
@@ -11,8 +12,6 @@ import {
   formatPayload,
   requestKindLabel,
   requestStatusMeta,
-  toolStatusMeta,
-  type Tone,
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
@@ -115,21 +114,29 @@ function firstLinePreview(text: string, maxLen = 96): string {
   return line.length > maxLen ? `${line.slice(0, maxLen)}…` : line;
 }
 
-function delegatedStateMeta(task: DelegatedTaskRecord): { label: string; tone: Tone } {
-  switch (task.workState) {
-    case "working":
-      return { label: "Working", tone: "info" };
-    case "waiting_for_children":
-      return { label: "Waiting", tone: "info" };
-    case "result_available":
-      return { label: "Result ready", tone: "success" };
-    case "completed":
-      return { label: "Completed", tone: "success" };
-    case "failed":
-      return { label: "Failed", tone: "danger" };
-    case "cancelled":
-      return { label: "Cancelled", tone: "neutral" };
-  }
+function toolStatusDotClass(status: ToolCallStatus): Record<string, boolean> {
+  return {
+    "bg-emerald-500": status === "completed",
+    "bg-sky-500": status === "inProgress",
+    "bg-red-500": status === "failed",
+    "bg-amber-500": status === "declined",
+    "bg-muted-foreground/50": status === "pending" || status === "cancelled",
+  };
+}
+
+function delegatedStatusDotClass(workState: DelegatedTaskRecord["workState"]): Record<string, boolean> {
+  return {
+    "bg-sky-500": workState === "working" || workState === "waiting_for_children",
+    "bg-emerald-500": workState === "result_available" || workState === "completed",
+    "bg-red-500": workState === "failed",
+    "bg-muted-foreground/50": workState === "cancelled",
+  };
+}
+
+function toolIconName(command: string | null, paths: string[]): IconName {
+  if (command !== null) return "terminal";
+  if (paths.length > 0) return "fileCode";
+  return "wrench";
 }
 
 export function Timeline(props: TimelineProps) {
@@ -255,27 +262,29 @@ export function Timeline(props: TimelineProps) {
   };
 
   return (
-    <View class="flex-1 min-h-0 relative">
+    <View class="flex-1 min-h-0 relative bg-background">
       <Scroll
         class="flex-1 min-h-0"
-        contentClass="grow px-5 py-4"
+        contentClass="grow"
         onScroll={handleScroll}
         scrollEventThrottle={60}
         testID="timeline-scroll"
       >
-        <View class="w-full max-w-3xl self-center gap-3.5">
+        <View
+          class="w-full self-center gap-5 px-6 py-6"
+          style={{ maxWidth: 780 }}
+        >
           <UiErrorBanner message={forkError()} />
 
           <If when={thread()?.status === "interrupted"}>
-            <View class="flex-row items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2">
-              <UiBadge label="Interrupted" tone="warning" />
+            <View class="flex-row items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
+              <View class="mt-1.5 size-1.5 shrink-0 rounded-full bg-amber-500" />
               <View class="flex-1 gap-0.5">
-                <Text class="text-xs font-semibold text-foreground">
-                  This run was interrupted
+                <Text class="text-xs font-medium text-foreground">
+                  Run interrupted
                 </Text>
                 <Text class="text-xs text-muted-foreground">
-                  The previous response stopped before completion. Send a new message below to
-                  continue this thread.
+                  The previous response stopped before completion. Send a message below to continue.
                 </Text>
               </View>
             </View>
@@ -288,8 +297,8 @@ export function Timeline(props: TimelineProps) {
               (thread()?.lastError ?? "") !== ""
             }
           >
-            <View class="flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2">
-              <UiBadge label="Error" tone="danger" />
+            <View class="flex-row items-start gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2">
+              <View class="mt-1.5 size-1.5 shrink-0 rounded-full bg-red-500" />
               <Text class="flex-1 text-xs text-red-800 dark:text-red-200 select-text">
                 {thread()?.lastError}
               </Text>
@@ -297,10 +306,11 @@ export function Timeline(props: TimelineProps) {
           </If>
 
           <If when={items().length === 0 && orphanDelegatedTasks().length === 0}>
-            <View class="items-center gap-1 rounded-xl border border-dashed border-border bg-card/40 px-4 py-10">
+            <View class="items-center gap-1.5 px-4 py-16">
+              <UiIcon name="sparkles" class="size-5 shrink-0 tint-muted-foreground opacity-60" />
               <Text class="text-sm font-medium text-foreground">No messages yet</Text>
               <Text class="text-xs text-muted-foreground">
-                Send a message below to start the conversation. Use @ to reference workspace files.
+                Send a message below to begin. Use @ to reference workspace files.
               </Text>
             </View>
           </If>
@@ -321,10 +331,10 @@ export function Timeline(props: TimelineProps) {
                   }}
                 />
                 <If when={delegatedTasksAfterItem(item()).length > 0}>
-                  <View class="gap-1.5 pl-3">
+                  <View class="gap-1.5">
                     <Each of={delegatedTasksAfterItem(item())} key={(task) => task.taskId}>
                       {(task) => (
-                        <DelegatedTaskCard
+                        <DelegatedTaskRow
                           task={task}
                           onOpenChild={() => props.registry.selectThread(task().childThreadId)}
                         />
@@ -338,10 +348,10 @@ export function Timeline(props: TimelineProps) {
 
           <If when={orphanDelegatedTasks().length > 0}>
             <View class="gap-1.5">
-              <Text class="px-1 text-xs font-medium text-muted-foreground">Delegated tasks</Text>
+              <Text class="text-xs font-medium text-muted-foreground">Delegated tasks</Text>
               <Each of={orphanDelegatedTasks()} key={(task) => task.taskId}>
                 {(task) => (
-                  <DelegatedTaskCard
+                  <DelegatedTaskRow
                     task={task}
                     onOpenChild={() => props.registry.selectThread(task().childThreadId)}
                   />
@@ -355,14 +365,15 @@ export function Timeline(props: TimelineProps) {
       </Scroll>
 
       <If when={!stickToBottom() && items().length > 0}>
-        <View class="absolute bottom-3 right-4">
-          <UiButton
-            size="xs"
-            variant="secondary"
-            label="Jump to latest"
+        <View class="absolute bottom-3 self-center">
+          <Button
             onPress={jumpToLatest}
+            accessibilityLabel="Jump to latest message"
             testID="timeline-jump-latest"
-          />
+            class="flex-row items-center gap-1.5 rounded-full border border-border/80 bg-background/95 px-3 py-1 shadow-sm hover:bg-accent active:opacity-80"
+          >
+            <Text class="text-xs font-medium text-foreground">Jump to latest</Text>
+          </Button>
         </View>
       </If>
     </View>
@@ -426,30 +437,18 @@ function UserMessageRow(props: {
 }) {
   const attachments = computed(() => props.item().attachments ?? []);
   const author = computed(() => userMessageAuthor(props.item()));
+  const isExternalAuthor = computed(() => props.item().createdBy !== "user");
+
   return (
     <View class="gap-1">
-      <View class="flex-row items-center gap-2 px-1">
-        <Text class="text-xs font-semibold text-foreground/80">{author()}</Text>
-        <Text class="text-xs font-mono text-muted-foreground">
-          {formatClock(props.item().createdAt)}
-        </Text>
-        <View class="flex-1" />
-        <If when={props.onQuoteText !== undefined}>
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label="Quote"
-            onPress={() =>
-              props.onQuoteText?.({
-                text: props.item().text.slice(0, 400),
-                author: author(),
-              })
-            }
-            testID={`quote-user-${props.item().id}`}
-          />
-        </If>
-      </View>
-      <View class="gap-2 rounded-xl border border-border/80 bg-muted/65 px-3.5 py-2.5" selectable>
+      <If when={isExternalAuthor()}>
+        <Text class="self-end pr-1 text-xs text-muted-foreground">{author()}</Text>
+      </If>
+      <View
+        class="self-end gap-2 rounded-2xl bg-muted/70 px-3.5 py-2.5"
+        style={{ maxWidth: "85%" }}
+        selectable
+      >
         <If when={props.item().text !== ""}>
           <Text class="text-sm leading-relaxed text-foreground">{props.item().text}</Text>
         </If>
@@ -463,9 +462,9 @@ function UserMessageRow(props: {
                       const path = att().filePath;
                       if (path !== undefined) props.onOpenFile?.(path);
                     }}
-                    class="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-2 py-0.5 hover:bg-accent"
+                    class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1 hover:bg-background"
                   >
-                    <UiBadge label="FILE" tone="neutral" mono />
+                    <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
                     <Text class="max-w-48 truncate text-xs font-mono text-foreground">
                       {att().name}
                     </Text>
@@ -476,11 +475,10 @@ function UserMessageRow(props: {
             <Each of={attachments()} key={(att) => `static:${att.id}`}>
               {(att) => (
                 <If when={att().filePath === undefined || props.onOpenFile === undefined}>
-                  <View class="flex-row items-center gap-1.5 rounded-full border border-border bg-card px-2 py-0.5">
-                    <UiBadge
-                      label={att().filePath !== undefined ? "FILE" : "IMG"}
-                      tone={att().filePath !== undefined ? "neutral" : "info"}
-                      mono
+                  <View class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1">
+                    <UiIcon
+                      name={att().filePath !== undefined ? "fileCode" : "paperclip"}
+                      class="size-3 shrink-0 tint-muted-foreground"
                     />
                     <Text class="max-w-48 truncate text-xs font-mono text-foreground">
                       {att().name}
@@ -497,6 +495,22 @@ function UserMessageRow(props: {
           </View>
         </If>
       </View>
+      <If when={props.onQuoteText !== undefined}>
+        <View class="self-end flex-row items-center gap-1 pr-1 opacity-60">
+          <UiIconButton
+            icon="quote"
+            size="xs"
+            accessibilityLabel="Quote message"
+            onPress={() =>
+              props.onQuoteText?.({
+                text: props.item().text.slice(0, 400),
+                author: author(),
+              })
+            }
+            testID={`quote-user-${props.item().id}`}
+          />
+        </View>
+      </If>
     </View>
   );
 }
@@ -510,7 +524,7 @@ function AssistantMessageRow(props: {
   onFork: () => void;
 }) {
   const streaming = computed(() => props.item().streaming);
-  const usageBadge = computed(() => {
+  const usageText = computed(() => {
     if (props.item().streaming) return null;
     const runId = props.item().runId;
     if (runId === null) return null;
@@ -520,76 +534,66 @@ function AssistantMessageRow(props: {
     }
     return `in ${formatTokenCount(run.usage.inputTokens)} · out ${formatTokenCount(run.usage.outputTokens)}`;
   });
+
   return (
-    <View class="gap-1">
-      <View class="flex-row items-center gap-2 px-1">
-        <Text class="text-xs font-semibold text-foreground/80">Assistant</Text>
-        <If when={streaming()}>
-          <UiBadge label="Streaming…" tone="info" />
-        </If>
-        <If when={!streaming()}>
-          <Text class="text-xs font-mono text-muted-foreground">
-            {formatClock(props.item().updatedAt)}
-          </Text>
-        </If>
-        <If when={usageBadge()}>
-          {(badge) => (
-            <UiBadge
-              label={badge()}
-              tone="neutral"
-              mono
-              testID={`assistant-usage-${props.item().runId ?? ""}`}
+    <View class="min-w-0 gap-1">
+      <TextView
+        markdown={props.item().text}
+        options={{ streaming: streaming(), preserveLineBreaks: true }}
+        codeBlockActions={[{ id: "copy" }]}
+        streamingCaret={
+          streaming() ? <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" /> : undefined
+        }
+        selectable
+        onLinkPress={() => undefined}
+        class="text-sm text-foreground"
+        classes={{
+          paragraph: "text-sm leading-relaxed",
+          codeBlock: "rounded-lg border border-border/60 bg-muted/45 font-mono text-xs",
+          code: "rounded bg-muted/60 px-1 py-0.5 font-mono text-xs",
+          heading1: "text-lg font-semibold",
+          heading2: "text-base font-semibold",
+          heading3: "text-sm font-semibold",
+        }}
+      />
+      <If when={!streaming()}>
+        <View class="flex-row items-center gap-1 pt-0.5 opacity-70">
+          <If when={props.onQuoteText !== undefined}>
+            <UiIconButton
+              icon="quote"
+              size="xs"
+              accessibilityLabel="Quote response"
+              onPress={() =>
+                props.onQuoteText?.({
+                  text: props.item().text.slice(0, 400),
+                  author: "Assistant",
+                })
+              }
+              testID={`quote-assistant-${props.item().id}`}
             />
-          )}
-        </If>
-        <View class="flex-1" />
-        <If when={props.onQuoteText !== undefined}>
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label="Quote"
-            onPress={() =>
-              props.onQuoteText?.({
-                text: props.item().text.slice(0, 400),
-                author: "Assistant",
-              })
-            }
-            testID={`quote-assistant-${props.item().id}`}
-          />
-        </If>
-        <If when={props.showFork}>
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label={props.forking ? "Forking…" : "Fork from here"}
-            disabled={props.forking}
-            busy={props.forking}
-            onPress={props.onFork}
-            testID={`fork-from-run-${props.item().runId ?? ""}`}
-          />
-        </If>
-      </View>
-      <View class="rounded-xl border border-border/80 bg-card px-4 py-3 shadow-sm">
-        <TextView
-          markdown={props.item().text}
-          options={{ streaming: streaming(), preserveLineBreaks: true }}
-          codeBlockActions={[{ id: "copy" }]}
-          streamingCaret={
-            streaming() ? <View class="ml-0.5 h-4 w-2 rounded-sm bg-primary" /> : undefined
-          }
-          selectable
-          onLinkPress={() => undefined}
-          class="text-sm text-foreground"
-          classes={{
-            paragraph: "text-sm leading-relaxed",
-            codeBlock: "rounded-lg border border-border/80 bg-muted/60 font-mono text-xs",
-            code: "rounded border border-border/60 bg-muted/70 px-1 py-0.5 font-mono text-xs",
-            heading1: "text-lg font-semibold",
-            heading2: "text-base font-semibold",
-            heading3: "text-sm font-semibold",
-          }}
-        />
-      </View>
+          </If>
+          <If when={props.showFork}>
+            <UiIconButton
+              icon="gitFork"
+              size="xs"
+              accessibilityLabel="Fork from here"
+              disabled={props.forking}
+              onPress={props.onFork}
+              testID={`fork-from-run-${props.item().runId ?? ""}`}
+            />
+          </If>
+          <If when={usageText()}>
+            {(usage) => (
+              <Text
+                testID={`assistant-usage-${props.item().runId ?? ""}`}
+                class="pl-1 text-xs font-mono text-muted-foreground"
+              >
+                {usage()}
+              </Text>
+            )}
+          </If>
+        </View>
+      </If>
     </View>
   );
 }
@@ -597,15 +601,15 @@ function AssistantMessageRow(props: {
 function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
   const open = signal(props.item().streaming);
   const streaming = computed(() => props.item().streaming);
-  const preview = computed(() => firstLinePreview(props.item().text, 88));
+  const preview = computed(() => firstLinePreview(props.item().text, 92));
 
   return (
-    <View class="rounded-lg border border-border/70 bg-muted/25">
+    <View class="py-1">
       <Collapsible
         open={open()}
         reveal
         content={
-          <View class="border-t border-border/60 px-3 py-2">
+          <View class="ml-5 mt-1 rounded-lg bg-muted/40 px-3 py-2">
             <TextView
               markdown={props.item().text}
               options={{ streaming: streaming(), preserveLineBreaks: true }}
@@ -615,8 +619,8 @@ function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
               class="text-xs text-muted-foreground"
               classes={{
                 paragraph: "text-xs leading-relaxed",
-                codeBlock: "rounded-md border border-border/70 bg-muted font-mono text-xs",
-                code: "rounded bg-muted px-1 py-0.5 font-mono text-xs",
+                codeBlock: "rounded-md bg-muted/60 font-mono text-xs",
+                code: "rounded bg-muted/60 px-1 py-0.5 font-mono text-xs",
               }}
             />
           </View>
@@ -626,15 +630,23 @@ function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
           role="button"
           accessibilityState={{ expanded: open() }}
           onPress={() => open.update((value) => !value)}
-          class="flex-row items-center gap-2 px-3 py-1.5 active:opacity-70"
+          class="flex-row items-center gap-2 py-0.5 active:opacity-70"
         >
+          <UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />
           <Text class="shrink-0 text-xs font-medium text-muted-foreground">
             {streaming() ? "Thinking…" : "Thought"}
           </Text>
-          <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground/80">
+          <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground opacity-80">
             {preview() !== "" ? preview() : "Reasoning"}
           </Text>
-          <Text class="shrink-0 text-xs text-muted-foreground">{open() ? "Hide" : "Show"}</Text>
+          <View
+            class="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
+            classList={{ "bg-sky-500": streaming() }}
+          />
+          <UiIcon
+            name={open() ? "chevronDown" : "chevronRight"}
+            class="size-3 shrink-0 tint-muted-foreground"
+          />
         </View>
       </Collapsible>
     </View>
@@ -646,11 +658,11 @@ function ToolCallRow(props: {
   onOpenFile: ((path: string) => void) | undefined;
 }) {
   const open = signal(false);
-  const status = computed(() => toolStatusMeta(props.item().status));
   const inputText = computed(() => formatPayload(props.item().input));
   const outputText = computed(() => formatPayload(props.item().output));
   const detectedPaths = computed(() => extractToolPaths(props.item().input));
   const commandSummary = computed(() => extractToolCommand(props.item().input));
+  const icon = computed(() => toolIconName(commandSummary(), detectedPaths()));
   const hasDetails = computed(
     () =>
       inputText().trim() !== "" ||
@@ -659,7 +671,7 @@ function ToolCallRow(props: {
   );
   const inlineSummary = computed(() => {
     const cmd = commandSummary();
-    if (cmd !== null) return `$ ${cmd}`;
+    if (cmd !== null) return cmd;
     const firstPath = detectedPaths()[0];
     if (firstPath !== undefined) return firstPath;
     if (props.item().status === "inProgress") return "Running…";
@@ -668,22 +680,22 @@ function ToolCallRow(props: {
   });
 
   return (
-    <View class="rounded-lg border border-border/80 bg-card/80">
+    <View class="py-1">
       <Collapsible
         open={open()}
         reveal
         content={
-          <View class="gap-2 border-t border-border/60 px-3 py-2">
+          <View class="ml-5 mt-1 gap-2 rounded-lg bg-muted/40 px-3 py-2">
             <If when={detectedPaths().length > 0}>
               <View class="flex-row flex-wrap items-center gap-1.5">
-                <Text class="text-xs text-muted-foreground">Files:</Text>
                 <Each of={detectedPaths()} key={(path) => path}>
                   {(path) => (
                     <If when={props.onOpenFile !== undefined}>
                       <Button
                         onPress={() => props.onOpenFile?.(path())}
-                        class="rounded-md border border-border bg-muted/60 px-2 py-0.5 hover:bg-accent"
+                        class="flex-row items-center gap-1 rounded-md bg-background/70 px-2 py-0.5 hover:bg-accent"
                       >
+                        <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
                         <Text class="text-xs font-mono text-foreground">{path()}</Text>
                       </Button>
                     </If>
@@ -692,7 +704,8 @@ function ToolCallRow(props: {
                 <Each of={detectedPaths()} key={(path) => `plain:${path}`}>
                   {(path) => (
                     <If when={props.onOpenFile === undefined}>
-                      <View class="rounded-md border border-border bg-muted/60 px-2 py-0.5">
+                      <View class="flex-row items-center gap-1 rounded-md bg-background/70 px-2 py-0.5">
+                        <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
                         <Text class="text-xs font-mono text-foreground">{path()}</Text>
                       </View>
                     </If>
@@ -701,24 +714,20 @@ function ToolCallRow(props: {
               </View>
             </If>
             <If when={inputText().trim() !== ""}>
-              <View class="gap-1">
-                <Text class="text-xs font-medium text-muted-foreground">Arguments</Text>
-                <View class="rounded-md border border-border/70 bg-muted/45 p-2" selectable>
-                  <Text class="text-xs font-mono text-foreground">{inputText()}</Text>
-                </View>
+              <View class="gap-0.5" selectable>
+                <Text class="text-xs text-muted-foreground">Input</Text>
+                <Text class="text-xs font-mono leading-relaxed text-foreground">{inputText()}</Text>
               </View>
             </If>
             <If when={outputText().trim() !== ""}>
-              <View class="gap-1">
-                <Text class="text-xs font-medium text-muted-foreground">Output</Text>
-                <View class="rounded-md border border-border/70 bg-muted/45 p-2" selectable>
-                  <Text class="text-xs font-mono text-foreground">{outputText()}</Text>
-                </View>
+              <View class="gap-0.5" selectable>
+                <Text class="text-xs text-muted-foreground">Output</Text>
+                <Text class="text-xs font-mono leading-relaxed text-foreground">{outputText()}</Text>
               </View>
             </If>
             <If when={!hasDetails()}>
               <Text class="text-xs text-muted-foreground">
-                No arguments or output recorded for this tool call.
+                No arguments or output recorded.
               </Text>
             </If>
           </View>
@@ -728,84 +737,68 @@ function ToolCallRow(props: {
           role="button"
           accessibilityState={{ expanded: open() }}
           onPress={() => open.update((value) => !value)}
-          class="flex-row items-center gap-2 px-3 py-1.5 active:opacity-70"
+          class="flex-row items-center gap-2 py-0.5 active:opacity-70"
         >
-          <Text class="shrink-0 text-xs font-mono font-semibold text-foreground">
+          <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Text class="shrink-0 text-xs font-medium text-muted-foreground">
             {props.item().toolName}
           </Text>
-          <UiBadge label={status().label} tone={status().tone} />
-          <If when={props.item().exitCode !== undefined}>
-            <UiBadge
-              label={`exit ${props.item().exitCode}`}
-              tone={props.item().exitCode === 0 ? "neutral" : "danger"}
-              mono
-            />
-          </If>
-          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground">
+          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground opacity-80">
             {inlineSummary()}
           </Text>
-          <Text class="shrink-0 text-xs text-muted-foreground">{open() ? "Hide" : "Details"}</Text>
+          <If when={props.item().exitCode !== undefined && props.item().exitCode !== 0}>
+            <Text class="shrink-0 text-xs font-mono text-red-600 dark:text-red-400">
+              {`exit ${props.item().exitCode}`}
+            </Text>
+          </If>
+          <View
+            class="size-1.5 shrink-0 rounded-full"
+            classList={toolStatusDotClass(props.item().status)}
+          />
+          <UiIcon
+            name={open() ? "chevronDown" : "chevronRight"}
+            class="size-3 shrink-0 tint-muted-foreground"
+          />
         </View>
       </Collapsible>
-      <If when={!open() && detectedPaths().length > 0 && props.onOpenFile !== undefined}>
-        <View class="flex-row flex-wrap items-center gap-1.5 border-t border-border/40 px-3 py-1">
-          <Each of={detectedPaths()} key={(path) => `chip:${path}`}>
-            {(path) => (
-              <Button
-                onPress={() => props.onOpenFile?.(path())}
-                class="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 hover:bg-accent"
-              >
-                <Text class="text-xs font-mono text-muted-foreground hover:text-foreground">
-                  {path()}
-                </Text>
-              </Button>
-            )}
-          </Each>
-        </View>
-      </If>
     </View>
   );
 }
 
-function DelegatedTaskCard(props: {
+function DelegatedTaskRow(props: {
   task: Accessor<DelegatedTaskRecord>;
   onOpenChild: () => void;
 }) {
-  const meta = computed(() => delegatedStateMeta(props.task()));
   return (
-    <View class="gap-1.5 rounded-lg border border-sky-500/25 bg-sky-500/5 px-3 py-2">
-      <View class="flex-row flex-wrap items-center gap-2">
-        <UiBadge label={props.task().role ?? "Subagent"} tone="accent" />
-        <Text class="flex-1 min-w-0 truncate text-xs font-semibold text-foreground">
-          {props.task().title}
+    <View class="flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-3 py-2">
+      <UiIcon name="gitFork" class="size-3.5 shrink-0 tint-muted-foreground" />
+      <Text class="shrink-0 text-xs font-medium text-foreground">
+        {props.task().title}
+      </Text>
+      <View
+        class="size-1.5 shrink-0 rounded-full"
+        classList={delegatedStatusDotClass(props.task().workState)}
+      />
+      <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
+        {props.task().summary ?? props.task().role ?? props.task().modelSelection.model}
+      </Text>
+      <If when={props.task().hasPendingApproval}>
+        <Text class="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-300">
+          Approval
         </Text>
-        <UiBadge label={meta().label} tone={meta().tone} />
-        <If when={props.task().hasPendingApproval}>
-          <UiBadge label="Approval needed" tone="warning" />
-        </If>
-        <If when={props.task().hasPendingQuestion}>
-          <UiBadge label="Question" tone="warning" />
-        </If>
-        <UiButton
-          size="xs"
-          variant="secondary"
-          label="Open child"
-          onPress={props.onOpenChild}
-          testID={`open-child-${props.task().taskId}`}
-        />
-      </View>
-      <View class="flex-row items-center gap-2">
-        <Text class="text-xs font-mono text-muted-foreground truncate">
-          {props.task().modelSelection.model}
+      </If>
+      <If when={!props.task().hasPendingApproval && props.task().hasPendingQuestion}>
+        <Text class="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-300">
+          Question
         </Text>
-        <If when={props.task().summary}>
-          {(summary) => (
-            <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
-              {`· ${summary()}`}
-            </Text>
-          )}
-        </If>
-      </View>
+      </If>
+      <UiButton
+        size="xs"
+        variant="ghost"
+        label="Open"
+        onPress={props.onOpenChild}
+        testID={`open-child-${props.task().taskId}`}
+      />
     </View>
   );
 }
@@ -818,15 +811,15 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
     <View
       class="gap-2 rounded-lg border px-3 py-2.5"
       classList={{
-        "border-amber-500/40 bg-amber-500/10": props.item().status === "pending",
-        "border-emerald-500/30 bg-emerald-500/10":
+        "border-amber-500/35 bg-amber-500/10": props.item().status === "pending",
+        "border-emerald-500/25 bg-emerald-500/10":
           props.item().status === "approved" || props.item().status === "answered",
-        "border-red-500/30 bg-red-500/10": props.item().status === "denied",
-        "border-border bg-muted/40": props.item().status === "cancelled",
+        "border-red-500/25 bg-red-500/10": props.item().status === "denied",
+        "border-border/60 bg-muted/30": props.item().status === "cancelled",
       }}
     >
       <View class="flex-row items-center gap-2">
-        <Text class="text-xs font-semibold text-foreground">
+        <Text class="text-xs font-medium text-foreground">
           {requestKindLabel(props.item().kind)}
         </Text>
         <UiBadge label={status().label} tone={status().tone} />
@@ -842,7 +835,7 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
       </If>
       <Each of={questions()} key={(question) => question.id}>
         {(question) => (
-          <View class="gap-1 rounded-md border border-border bg-background/70 px-2.5 py-2">
+          <View class="gap-1 rounded-md border border-border/60 bg-background/70 px-2.5 py-2">
             <Text class="text-xs font-medium text-muted-foreground">
               {question().header}
             </Text>
@@ -883,11 +876,12 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
 function ErrorRow(props: { item: Accessor<ErrorItem> }) {
   return (
     <View
-      class="gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2.5"
+      class="gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5"
       role="alert"
     >
       <View class="flex-row items-center gap-2">
-        <UiBadge label="Error" tone="danger" />
+        <View class="size-1.5 shrink-0 rounded-full bg-red-500" />
+        <Text class="text-xs font-medium text-red-700 dark:text-red-300">Error</Text>
         <If when={props.item().code}>
           {(code) => <Text class="text-xs font-mono text-muted-foreground">{code()}</Text>}
         </If>
@@ -908,11 +902,11 @@ function ErrorRow(props: { item: Accessor<ErrorItem> }) {
 function SystemNoteRow(props: { item: Accessor<SystemNoteItem> }) {
   return (
     <View
-      class="rounded-md border px-3 py-1.5"
+      class="rounded-lg border px-3 py-1.5"
       classList={{
-        "border-border/70 bg-muted/35": props.item().level === "info",
-        "border-amber-500/30 bg-amber-500/10": props.item().level === "warning",
-        "border-red-500/30 bg-red-500/10": props.item().level === "error",
+        "border-border/60 bg-muted/25": props.item().level === "info",
+        "border-amber-500/25 bg-amber-500/10": props.item().level === "warning",
+        "border-red-500/25 bg-red-500/10": props.item().level === "error",
       }}
     >
       <Text class="text-xs font-medium text-muted-foreground">
