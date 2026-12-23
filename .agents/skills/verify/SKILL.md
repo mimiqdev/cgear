@@ -77,6 +77,10 @@ Every run of `drive.mjs` writes persistent proof artifacts to:
   ├── doctor.json         # read-only doctor output
   └── server.log          # captured stdout/stderr of the isolated cgear-server
 ```
+## Claude Code browser check
+
+Run `node .agents/skills/verify/scripts/drive.mjs --claude` with the browser setup above, Python 3 and a real `claude` on PATH. The wrapper uses a temporary HOME and CLI profile, a placeholder key and a loopback SSE fixture. Inspect both approval screenshots. Each write must wait for a decision. After settlement, denial leaves the file absent and approval creates it with the expected contents. Each thread must contain one assistant reply and no pending requests. Exercise native resume separately with `cargo test --offline -p cgear-provider-claude --test adapter -- --include-ignored --test-threads=1`.
+
 ## Handoff browser check
 
 Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same browser setup. The synthetic Pi first imports a transcript through MCP and checks that its continuation receives both entries exactly once. Inspect `import-divider.png` and the jump to the source thread. The driver then seeds an incoming restricted thread through the isolated HTTP API, cancels takeover in the header, verifies the handoff form is blocked, then confirms takeover in the dialog. Inspect `handoff-limited.png`, `handoff-end.png` and the recorded server-side origin and runtime mode checks. The fixture uses a single isolated server.

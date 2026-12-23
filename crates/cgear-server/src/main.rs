@@ -84,6 +84,9 @@ struct ServeArgs {
     /// Path to the `agy` (Antigravity) executable.
     #[arg(long)]
     agy_bin: Option<String>,
+    /// Register the optional Claude Code driver with this executable.
+    #[arg(long)]
+    claude_bin: Option<String>,
     /// Optional Antigravity `--gemini-dir` profile directory (also read from `CGEAR_AGY_GEMINI_DIR`).
     #[arg(long)]
     agy_gemini_dir: Option<PathBuf>,
@@ -272,6 +275,10 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     registry.register(pi_adapter, "Pi", true);
     registry.register(codex_adapter, "Codex", true);
     registry.register(agy_adapter, "Antigravity", true);
+    if let Some(binary) = args.claude_bin {
+        let adapter = cgear_provider_claude::ClaudeAdapter::new(ProviderInstanceId::new("claude"), binary);
+        registry.register(Arc::new(adapter), "Claude", true);
+    }
 
     // Never execute a previously stored path just because the host restarted.
     if args.allow_provider_path_refresh && args.max_permission == RuntimeMode::FullAccess {

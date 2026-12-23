@@ -19,7 +19,7 @@ Direct-IP Rust + NSH 0.11.0 port of T3 Code (`/tmp/t3code`).
 - `crates/cgear-contracts`: Shared wire types & traits (`src/contracts.ts` mirrors these verbatim).
 - `crates/cgear-core`: SQLite persistence (`src/persistence/schema.sql`), `EventSink`, `Orchestrator`, `EffectWorker`, `SettingsStore`.
 - `crates/cgear-workspace`: Git worktrees, VCS/Diff/Branches, hidden-ref checkpoints, jailed FS, Unix PTY.
-- `crates/cgear-provider-{pi,codex,antigravity}`: Provider adapters (`pi --mode rpc`, `codex app-server`, `agy acp`).
+- `crates/cgear-provider-{pi,codex,antigravity,claude}`: Provider adapters (`pi --mode rpc`, `codex app-server`, `agy acp`, optional Claude Code stream-json via `serve --claude-bin`).
 - `crates/cgear-server`: Axum HTTP/WS server, direct-IP pairing auth, `/mcp` orchestrator, scheduler, `--web-dir` static hosting.
 - `src/runtime/`: NSH client runtime (`rpcClient`, `environmentStore`, `supervisor`, `registry`, `storage`).
 - `src/ui/`: T3-style NSH UI (`icons.tsx`, `primitives.tsx`, `Workspace.tsx`, `Sidebar.tsx`, `ChatHeader.tsx`, `Timeline.tsx`, `ChatComposer.tsx`, `ModelPicker.tsx`, `SettingsDialog.tsx`).

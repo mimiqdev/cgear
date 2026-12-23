@@ -238,6 +238,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cgear-provider-claude"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cgear-contracts",
+ "libc",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cgear-provider-codex"
 version = "0.1.0"
 dependencies = [
@@ -274,6 +286,7 @@ dependencies = [
  "cgear-contracts",
  "cgear-core",
  "cgear-provider-antigravity",
+ "cgear-provider-claude",
  "cgear-provider-codex",
  "cgear-provider-pi",
  "cgear-workspace",

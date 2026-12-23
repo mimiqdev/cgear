@@ -4,6 +4,7 @@ members = [
     "crates/cgear-contracts",
     "crates/cgear-core",
     "crates/cgear-provider-antigravity",
+    "crates/cgear-provider-claude",
     "crates/cgear-provider-codex",
     "crates/cgear-provider-pi",
     "crates/cgear-server",
@@ -35,6 +36,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 cgear-contracts = { path = "crates/cgear-contracts" }
 cgear-core = { path = "crates/cgear-core" }
 cgear-provider-antigravity = { path = "crates/cgear-provider-antigravity" }
+cgear-provider-claude = { path = "crates/cgear-provider-claude" }
 cgear-provider-codex = { path = "crates/cgear-provider-codex" }
 cgear-provider-pi = { path = "crates/cgear-provider-pi" }
 cgear-workspace = { path = "crates/cgear-workspace" }

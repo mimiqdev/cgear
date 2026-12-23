@@ -1,5 +1,15 @@
 # B36 Claude 驱动与原生 CLI stream-json 边界 · 2026-12-23
 
+## 2026-12-24 首批实现与隔离验收
+
+沿用下文 T3 基线。通过 `serve --claude-bin /absolute/path/to/claude` 注册可选实例。版本探测后列出四个 CLI 别名。原生会话使用首轮 `--session-id` 和后续 `--resume`。每轮独立进程组，支持中断。按内容块合并流式与完整消息。审批使用 stdio，计划模式优先，运行时按权限上限收窄。附件支持内联 PNG、JPEG、WebP、GIF 和 PDF，其他格式拒绝。
+
+- Rust 工作区隔离测试 414 通过，2 个 CLI 探针默认跳过。单独执行 `cargo test --offline -p cgear-provider-claude --test adapter -- --include-ignored --test-threads=1`，覆盖模拟协议与真实 CLI 原生续接。
+- Chromium 使用 `drive.mjs --claude`。首次复跑曾在流式输出出现后立即检查最终状态时失败。改为等待唯一运行完成后核对，连续三轮各 6 项通过。批准前文件不存在，拒绝后仍不存在，批准后内容符合预期。每线程只有一条助手回复，待答请求归零。末轮证据目录 `2026-12-23T20-38-06-627Z-efc91180-cc0e-45a2-90b0-c18966d8d6c3`。
+- 真实 CLI 2.1.353 只连接本地合成 SSE。未验证真实账号、模型额度或 Windows。当前批准只对单次请求生效，运行中追加走排队，MCP 工具注入未开放。
+
+## 2026-12-23 初始对照
+
 对照上游 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6`（`T/`，`/tmp/t3code`）与当前 C-Gear `6de5287`（`C/`）。范围按 [ROADMAP](ROADMAP.md) 的 B36 Claude P1：接入 Claude 模型、会话、审批、状态与验收；Cursor、Fx、OpenCode、Kiro、Muse 继续暂缓。保留 Direct-IP 配对及现有 Pi、Codex、Antigravity 行为。
 
 本批只读源码。另在隔离临时 `HOME`/`CLAUDE_CONFIG_DIR` 下只执行 `claude --version` 与 `claude --help`，观测版本为 `2.1.353 (Claude Code)`。未发送 prompt、未运行真实模型、未联网、未读取真实配置或凭证、未接触线上服务与数据库。下文是后续实现的边界和待执行验收用例，不是已通过结论；本批除本文档外不改共享契约、schema、运行时、共享文档、依赖或测试。

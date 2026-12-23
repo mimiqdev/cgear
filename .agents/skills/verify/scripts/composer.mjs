@@ -1,5 +1,6 @@
 // Optional Chromium checks on the isolated server supplied by drive.mjs.
 import { createRequire } from "node:module";
+import fs from "node:fs";
 import path from "node:path";
 
 async function inspectControl(locator) {
@@ -15,7 +16,7 @@ async function inspectControl(locator) {
   });
 }
 
-export async function checkComposer({ baseUrl, code, evidenceDir, record, handoff }) {
+export async function checkComposer({ baseUrl, code, evidenceDir, record, handoff, claudeProject }) {
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || "playwright-core");
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
@@ -33,15 +34,15 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     await page.getByPlaceholder("127.0.0.1").fill("127.0.0.1");
     await page.getByPlaceholder("7319").fill(new URL(baseUrl).port);
     await page.locator("input[type=password]").fill(code);
-    const exchange = handoff ? page.waitForResponse("**/api/pairing/exchange") : null;
+    const exchange = handoff || claudeProject ? page.waitForResponse("**/api/pairing/exchange") : null;
     await page.getByText("Pair and connect", { exact: true }).click();
     await page.getByText("Paired environments", { exact: true }).waitFor({ state: "hidden" });
     if (exchange) {
       const { accessToken } = await (await exchange).json();
       try {
-        await checkHandoff(page, baseUrl, accessToken, evidenceDir, record);
+        await checkProviderOrHandoff(page, baseUrl, accessToken, evidenceDir, record, claudeProject);
       } finally {
-        await page.screenshot({ path: path.join(evidenceDir, "handoff-end.png") });
+        await page.screenshot({ path: path.join(evidenceDir, claudeProject ? "claude-end.png" : "handoff-end.png") });
       }
       return;
     }
@@ -299,9 +300,8 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
   }
 }
 
-// Seed a limited incoming conversation through the public API. Browser clicks
-// must lift the origin restriction without changing the thread's runtime mode.
-async function checkHandoff(page, baseUrl, token, evidenceDir, record) {
+// Seed isolated threads through the API and exercise decisions in Chromium.
+async function checkProviderOrHandoff(page, baseUrl, token, evidenceDir, record, claudeProject) {
   async function request(endpoint, payload, extraHeaders = {}) {
     const response = await fetch(baseUrl + endpoint, {
       method: payload ? "POST" : "GET",
@@ -313,6 +313,41 @@ async function checkHandoff(page, baseUrl, token, evidenceDir, record) {
   }
   const [{ id: projectId }] = await request("/api/projects");
   const { environmentId } = await request("/api/environment");
+  if (claudeProject) {
+    for (const allow of [false, true]) {
+      const threadId = "thr_" + crypto.randomUUID();
+      const action = allow ? "approve" : "deny";
+      await request("/api/rpc/dispatch", {
+        type: "threadCreate", threadId, projectId, commandId: crypto.randomUUID(),
+        title: "Claude " + action, modelSelection: { instanceId: "claude", model: "sonnet" },
+        runtimeMode: "approval-required", interactionMode: "default", createdBy: "user", creationSource: "client",
+      });
+      await page.getByTestId("thread-" + threadId).click();
+      await page.getByPlaceholder(/^Ask anything/).fill("Write fixture");
+      await page.getByLabel("Send message (Enter)", { exact: true }).click();
+      const button = page.getByTestId(new RegExp("^" + action + "-"));
+      await button.waitFor();
+      const file = path.join(claudeProject, "fixture.txt");
+      record("claude-" + action + "-pending", !fs.existsSync(file), "write held for user decision");
+      await page.screenshot({ path: path.join(evidenceDir, "claude-" + action + ".png") });
+      await button.click();
+      await page.getByText("Echo!", { exact: true }).first().waitFor();
+      // A streamed text delta can render before the run settles.
+      const deadline = Date.now() + 15000;
+      let state;
+      do {
+        state = await request("/api/threads/" + threadId);
+        if (state.runs.length === 1 && state.runs[0].status === "completed") break;
+        if (Date.now() >= deadline) throw new Error("Claude " + action + " did not complete");
+        await new Promise(resolve => setTimeout(resolve, 100));
+      } while (true);
+      const replies = state.items.filter(item => item.type === "assistant_message");
+      record("claude-" + action, replies.length === 1 && replies[0].text === "Echo!" &&
+        !state.pendingRequests.length && (allow ? fs.readFileSync(file, "utf8") === "fixture" : !fs.existsSync(file)),
+        `real CLI, synthetic SSE, replies=${replies.length}, pending=${state.pendingRequests.length}, file=${fs.existsSync(file)}`);
+    }
+    return;
+  }
   const templateId = "thr_" + crypto.randomUUID();
   await request("/api/rpc/dispatch", {
     type: "threadCreate", threadId: templateId, projectId, commandId: crypto.randomUUID(),

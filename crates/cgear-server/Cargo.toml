@@ -18,6 +18,7 @@ hex.workspace = true
 cgear-contracts.workspace = true
 cgear-core.workspace = true
 cgear-provider-antigravity.workspace = true
+cgear-provider-claude.workspace = true
 cgear-provider-codex.workspace = true
 cgear-provider-pi.workspace = true
 cgear-workspace.workspace = true

@@ -45,7 +45,7 @@ export type InteractionMode = "default" | "plan";
 
 // --- provider.rs ---
 
-export type ProviderDriverKind = "pi" | "codex" | "antigravity";
+export type ProviderDriverKind = "pi" | "codex" | "antigravity" | "claudeAgent";
 
 export type RuntimePolicyEnforcement = "native" | "client-boundary";
 

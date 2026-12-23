@@ -113,6 +113,13 @@ fs.copyFileSync(path.join(repoRoot, ".agents/skills/verify/scripts/holding-pi.cj
 fs.chmodSync(fakePi, 0o700);
 fs.writeFileSync(promptLog, "");
 
+const verifyClaude = process.argv.includes("--claude");
+const claude = path.join(tmpRoot, "loopback.py");
+if (verifyClaude) {
+  fs.copyFileSync(path.join(repoRoot, "crates/cgear-provider-claude/tests/loopback.py"), claude);
+  fs.chmodSync(claude, 0o700);
+}
+
 function spawnServer() {
   const child = spawn(
     serverBin,
@@ -121,6 +128,7 @@ function spawnServer() {
       dataDir,
       "serve",
       "--pi-bin", fakePi,
+      ...(verifyClaude ? ["--claude-bin", claude] : []),
       "--agy-bin", "/bin/false",
       "--codex-bin", "/bin/false",
       "--host",
@@ -175,7 +183,10 @@ try {
     { encoding: "utf8" },
   ));
   const invite = mintInvite();
-  if (process.argv.includes("--approval")) {
+  if (verifyClaude) {
+    const { checkComposer } = await import("./composer.mjs");
+    await checkComposer({ baseUrl, code: invite.code, evidenceDir, record, claudeProject: projectDir });
+  } else if (process.argv.includes("--approval")) {
     const { checkApproval } = await import("./approval.mjs");
     const observer = JSON.parse(execFileSync(serverBin,
       ["--data-dir", dataDir, "invite", "--read-only-with-terminals", "--json"], { encoding: "utf8" }));

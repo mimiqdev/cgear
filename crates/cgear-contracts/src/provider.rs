@@ -9,6 +9,7 @@ pub enum ProviderDriverKind {
     Pi,
     Codex,
     Antigravity,
+    ClaudeAgent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

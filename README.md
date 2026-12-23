@@ -90,7 +90,7 @@ When unlinking a peer, check the remote sign-out result. If the peer did not con
 - `crates/cgear-contracts` — Shared domain IDs, `RuntimeMode` permissions, orchestration commands/events/projections, `ProviderAdapter` trait, and wire types (`src/contracts.ts` mirrors these verbatim).
 - `crates/cgear-core` — SQLite persistence (`schema.sql`), `EventSink`, `Orchestrator`, `EffectWorker`, `SettingsStore`, `ShellStream`/`ThreadStream`, and startup recovery.
 - `crates/cgear-workspace` — Git worktrees, VCS/Diff/Branches, hidden-ref checkpoints (`refs/cgear/checkpoints/*`), [Forgejo/GitHub PR checks, comments, reviews and commits](docs/t3/audit/a68-branch.md), jailed FS, and Unix PTY.
-- `crates/cgear-provider-{pi,codex,antigravity}` — Provider adapters for Pi, Codex, and Antigravity.
+- `crates/cgear-provider-{pi,codex,antigravity,claude}` — Provider adapters for Pi, Codex, Antigravity and optional Claude Code.
 - `crates/cgear-server` — Axum HTTP/WS server (`cgear` binary), direct-IP pairing auth, `/mcp` JSON-RPC 2.0 orchestrator (`orchestrator_capabilities`, `delegate_task`, `task_status`, `tool_search`, `tool_call`, deferred `cgear_thread_*` & forge tools), cron scheduler, and `--web-dir` static hosting.
 - `src/runtime/` — NSH client runtime (`rpcClient`, `environmentStore`, `supervisor`, `registry`, `storage`).
 - `src/ui/` — NSH workspace UI (`Workspace`, `Sidebar`, `ChatHeader`, `Timeline`, `ChatComposer`, `ModelPicker`, `BranchToolbar`, `ApprovalBar`, `RightPanel`, `SubagentsTab`, `ChangesTab`, `FilesTab`, `TerminalTab`, `CommandPalette`, `SettingsDialog`).
@@ -115,6 +115,8 @@ nsh package . --target web -o .nsh/out/web
   --project /abs/path/to/repo \
   --max-permission full-access
 ```
+
+To enable [Claude Code](docs/t3/audit/b36-claude.md), add `--claude-bin "$(command -v claude)"` to `cgear serve` on a host with a configured Claude CLI. The version probe checks the executable only. The picker lists CLI aliases (`default`, `sonnet`, `opus`, `haiku`). Use approval-required mode for interactive writes. This driver queues follow-ups and resumes the native session. It currently runs without C-Gear MCP tools.
 
 Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authenticated Antigravity profile.
 

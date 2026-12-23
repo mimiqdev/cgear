@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Real Claude CLI against a local SSE fixture in the test's fresh directory."""
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+
+home = os.path.dirname(os.path.realpath(__file__))
+if not os.path.basename(home).startswith("cgear-") or (
+    "--version" not in sys.argv and os.path.commonpath([home, os.getcwd()]) != home
+):
+    sys.exit("Run through the isolated C-Gear test harness")
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def event(kind, **fields):
+            data = json.dumps(dict(type=kind, **fields))
+            self.wfile.write(f"event: {kind}\ndata: {data}\n\n".encode())
+
+        answered = any("tool_result" in str(m) for m in request["messages"])
+        event("message_start", message=dict(
+            id="msg_second" if answered else "msg_first", type="message",
+            role="assistant", model="claude-sonnet-4-6", content=[],
+            usage=dict(input_tokens=3, output_tokens=0)))
+        if "resume-probe" in str(request["messages"][-1]):
+            seen = answered and "Echo!" in str(request["messages"][:-1])
+            block = dict(type="text", text="")
+            delta = dict(type="text_delta", text="Resumed!" if seen else "Missing history")
+            answered = True
+        elif answered:
+            block = dict(type="text", text="")
+            delta = dict(type="text_delta", text="Echo!")
+        else:
+            block = dict(type="tool_use", id="toolu_test", name="Write", input={})
+            target = dict(file_path=os.path.abspath("fixture.txt"), content="fixture")
+            delta = dict(type="input_json_delta", partial_json=json.dumps(target))
+        event("content_block_start", index=0, content_block=block)
+        event("content_block_delta", index=0, delta=delta)
+        event("content_block_stop", index=0)
+        event("message_delta", delta=dict(stop_reason="end_turn" if answered else "tool_use"),
+              usage=dict(output_tokens=5))
+        event("message_stop")
+
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = dict(HOME=home, PATH=os.environ["PATH"],
+               CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"),
+               ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}",
+               ANTHROPIC_API_KEY="fixture", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+               NO_PROXY="127.0.0.1", HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
+    sys.exit(subprocess.call(["claude", *sys.argv[1:]], env=env))

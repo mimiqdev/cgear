@@ -1,0 +1,304 @@
+#![cfg(unix)]
+use cgear_contracts::*;
+use cgear_provider_claude::ClaudeAdapter;
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use tokio::{sync::mpsc, time::timeout};
+use uuid::Uuid;
+
+struct Lab {
+    dir: PathBuf,
+    adapter: ClaudeAdapter,
+    open: ProviderOpenSessionInput,
+    events: mpsc::UnboundedReceiver<ProviderEvent>,
+    native: String,
+}
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+impl Lab {
+    async fn new(binary: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("cgear-claude-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("claude");
+        fs::write(&path, binary).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = ClaudeAdapter::new(
+            ProviderInstanceId::new("claude"),
+            path.display().to_string(),
+        );
+        let open = ProviderOpenSessionInput {
+            session_id: SessionId::generate(),
+            thread_id: ThreadId::generate(),
+            model_selection: ModelSelection {
+                instance_id: adapter.instance_id().clone(),
+                model: "sonnet".into(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::FullAccess,
+                max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                interaction_mode: InteractionMode::Default,
+                cwd: Some(dir.display().to_string()),
+                env: Default::default(),
+            },
+            native_thread_id: None,
+            extra_mcp_servers: vec![],
+            developer_instructions: None,
+        };
+        let (tx, events) = mpsc::unbounded_channel();
+        let native = adapter.open_session(open.clone(), tx).await.unwrap();
+        Self {
+            dir,
+            adapter,
+            open,
+            events,
+            native,
+        }
+    }
+    fn turn(&self, text: &str) -> ProviderStartTurnInput {
+        ProviderStartTurnInput {
+            thread_id: self.open.thread_id.clone(),
+            session_id: self.open.session_id.clone(),
+            run_id: RunId::generate(),
+            model_selection: self.open.model_selection.clone(),
+            runtime_policy: self.open.runtime_policy.clone(),
+            message: ProviderTurnMessage {
+                text: text.into(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: vec![],
+        }
+    }
+    async fn next(&mut self) -> ProviderEvent {
+        timeout(Duration::from_secs(12), self.events.recv())
+            .await
+            .expect("event timeout")
+            .unwrap()
+    }
+    async fn respond(
+        &self,
+        request_id: RequestId,
+        native: String,
+        decision: Option<ApprovalDecision>,
+        answers: Option<serde_json::Value>,
+    ) -> Result<(), ProviderAdapterError> {
+        self.adapter
+            .respond_to_request(ProviderRespondRequestInput {
+                session_id: self.open.session_id.clone(),
+                request_id,
+                native_request_id: Some(native),
+                decision,
+                feedback: None,
+                answers,
+            })
+            .await
+    }
+    async fn verify_write(&mut self, approve: bool) {
+        self.adapter
+            .start_turn(self.turn("Write fixture"))
+            .await
+            .unwrap();
+        let mut answered = false;
+        let mut tool_done = false;
+        let mut text = String::new();
+        loop {
+            match self.next().await {
+                ProviderEvent::RuntimeRequestOpened {
+                    kind,
+                    request_id,
+                    native_request_id: Some(native),
+                    ..
+                } => {
+                    assert!(!answered);
+                    assert_eq!(kind, RuntimeRequestKind::FileChange);
+                    let choice = Some(if approve {
+                        ApprovalDecision::Accept
+                    } else {
+                        ApprovalDecision::Decline
+                    });
+                    assert!(
+                        self.respond(request_id.clone(), "wrong".into(), choice, None)
+                            .await
+                            .is_err()
+                    );
+                    self.respond(request_id.clone(), native.clone(), choice, None)
+                        .await
+                        .unwrap();
+                    assert!(
+                        self.respond(request_id, native, choice, None)
+                            .await
+                            .is_err()
+                    );
+                    answered = true;
+                }
+                ProviderEvent::ToolCallCompleted { status, .. } => {
+                    assert_eq!(status == ToolCallStatus::Completed, approve);
+                    tool_done = true;
+                }
+                ProviderEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                ProviderEvent::TurnSettled { usage, .. } => {
+                    assert!(usage.unwrap().total_tokens > 0);
+                    break;
+                }
+                ProviderEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert!(answered && tool_done);
+        assert_eq!(text, "Echo!");
+        assert_eq!(self.dir.join("fixture.txt").exists(), approve);
+    }
+}
+const FAKE: &str = r#"#!/usr/bin/env python3
+import json,sys,os
+if '--version' in sys.argv: sys.exit(0)
+def emit(**v): print(json.dumps(v),flush=True)
+def arg(k): return sys.argv[sys.argv.index(k)+1]
+sid=arg('--resume' if '--resume' in sys.argv else '--session-id')
+prompt=json.loads(input())['message']['content'][-1]['text']
+assert arg('--permission-mode')==('plan' if prompt=='plan' else 'manual')
+emit(type='system',subtype='init',session_id=sid)
+if prompt=='hold': input()
+if prompt=='eof': sys.exit(0)
+if prompt=='bad': emit(type='system',session_id='other')
+if prompt=='Write fixture':
+ data={'file_path':'fixture.txt','content':'proof'}
+ emit(type='assistant',message={'content':[{'type':'tool_use','name':'Write','id':'t','input':data}]})
+ emit(type='control_request',request_id='a',request={'subtype':'can_use_tool','tool_name':'Write','input':data})
+ res=json.loads(input())['response']
+ assert res['request_id']=='a'
+ ok=res['response']['behavior']=='allow'
+ if ok:
+  assert res['response']['updatedInput']==data
+  open('fixture.txt','w').write('proof')
+ emit(type='user',message={'content':[{'type':'tool_result','tool_use_id':'t','is_error':not ok,'content':'result'}]})
+if prompt=='plan':
+ emit(type='control_request',request_id='q',request={'subtype':'can_use_tool','tool_name':'AskUserQuestion','input':{'questions':[{'header':'Choice','question':'Pick one','options':[{'label':'A','description':'One'}]}]}})
+ assert json.loads(input())['response']['response']['updatedInput']['answers']=={'Pick one':'A'}
+if prompt=='resume': assert arg('--resume')==open('native').read()
+open('native','w').write(sid)
+emit(type='stream_event',event={'type':'content_block_start','index':0})
+emit(type='stream_event',event={'type':'content_block_delta','index':0,'delta':{'text':'Echo!'}})
+emit(type='assistant',message={'content':[{'type':'text','text':'Echo!'}]})
+emit(type='result',subtype='success',usage={'input_tokens':4,'output_tokens':7},result='Echo!')
+"#;
+
+#[tokio::test]
+async fn write_approval_is_scoped_and_stream_deduplicates() {
+    for allow in [false, true] {
+        Lab::new(FAKE).await.verify_write(allow).await
+    }
+}
+#[tokio::test]
+async fn plan_question_resume_after_reopen() {
+    let mut lab = Lab::new(FAKE).await;
+    assert_eq!(lab.adapter.list_models().await.unwrap().len(), 4);
+    let mut turn = lab.turn("plan");
+    turn.runtime_policy.interaction_mode = InteractionMode::Plan;
+    lab.adapter.start_turn(turn).await.unwrap();
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnStarted { .. }
+    ));
+    let ProviderEvent::RuntimeRequestOpened {
+        request_id,
+        questions,
+        ..
+    } = lab.next().await
+    else {
+        panic!()
+    };
+    assert_eq!(questions[0].question, "Pick one");
+    lab.respond(
+        request_id,
+        "q".into(),
+        None,
+        Some(serde_json::json!({"0":"A"})),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(lab.next().await, ProviderEvent::TextDelta { .. }));
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnSettled { .. }
+    ));
+    lab.adapter
+        .close_session(&lab.open.session_id)
+        .await
+        .unwrap();
+    lab.open.session_id = SessionId::generate();
+    lab.open.native_thread_id = Some(lab.native.clone());
+    let (tx, rx) = mpsc::unbounded_channel();
+    lab.events = rx;
+    assert_eq!(
+        lab.adapter
+            .open_session(lab.open.clone(), tx)
+            .await
+            .unwrap(),
+        lab.native
+    );
+    lab.adapter.start_turn(lab.turn("resume")).await.unwrap();
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnStarted { .. }
+    ));
+    assert!(matches!(lab.next().await, ProviderEvent::TextDelta { .. }));
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnSettled { .. }
+    ));
+}
+#[tokio::test]
+async fn interrupt_reaps_child_without_settling_next_run() {
+    let mut lab = Lab::new(FAKE).await;
+    let held = lab.turn("hold");
+    lab.adapter.start_turn(held.clone()).await.unwrap();
+    assert!(matches!(
+        lab.next().await,
+        ProviderEvent::TurnStarted { .. }
+    ));
+    assert!(lab.adapter.start_turn(lab.turn("busy")).await.is_err());
+    let mut stop = ProviderInterruptTurnInput {
+        session_id: held.session_id,
+        thread_id: held.thread_id,
+        run_id: RunId::generate(),
+    };
+    assert!(lab.adapter.interrupt_turn(stop.clone()).await.is_err());
+    stop.run_id = held.run_id;
+    lab.adapter.interrupt_turn(stop).await.unwrap();
+    for message in ["eof", "bad"] {
+        lab.adapter.start_turn(lab.turn(message)).await.unwrap();
+        assert!(matches!(
+            lab.next().await,
+            ProviderEvent::TurnStarted { .. }
+        ));
+        assert!(matches!(lab.next().await, ProviderEvent::TurnFailed { .. }));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the Claude Code CLI and Python, uses only a synthetic loopback model"]
+async fn real_cli_loopback_permissions() {
+    for allow in [false, true] {
+        let mut lab = Lab::new(include_str!("loopback.py")).await;
+        lab.verify_write(allow).await;
+        lab.adapter
+            .start_turn(lab.turn("resume-probe"))
+            .await
+            .unwrap();
+        let mut text = String::new();
+        loop {
+            match lab.next().await {
+                ProviderEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                ProviderEvent::TurnSettled { .. } => break,
+                ProviderEvent::TurnFailed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(text, "Resumed!");
+    }
+}
