@@ -12,6 +12,7 @@ const BASE_B = "http://127.0.0.1:7622";
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
 const SHA_C = "c".repeat(40);
+const SHA_K = "d".repeat(40);
 
 function commit(sha: string, shortSha: string, subject: string): GitCommitSummary {
   return {
@@ -92,10 +93,52 @@ const BRANCH_RELEASE_MISSING_PATCH = `diff --git a/src/feature.ts b/src/feature.
  const f3 = 4;
 `;
 
+const KEYBOARD_REVIEW_PATCH = `diff --git a/src/keyboard.ts b/src/keyboard.ts
+--- a/src/keyboard.ts
++++ b/src/keyboard.ts
+@@ -1,6 +1,5 @@
+ context one
+-old alpha
+-old beta
++new alpha
+ context two
+-old gamma
++new beta
+ context three
+diff --git a/src/other.ts b/src/other.ts
+--- a/src/other.ts
++++ b/src/other.ts
+@@ -1,1 +1,2 @@
+ base
++other added
+`;
+
+const KEYBOARD_REVIEW_MOVED_PATCH = `diff --git a/src/keyboard.ts b/src/keyboard.ts
+--- a/src/keyboard.ts
++++ b/src/keyboard.ts
+@@ -1,6 +1,6 @@
++leading add
+ context one
+-old alpha
+-old beta
++new alpha
+ context two
+-old gamma
++new beta
+ context three
+diff --git a/src/other.ts b/src/other.ts
+--- a/src/other.ts
++++ b/src/other.ts
+@@ -1,1 +1,2 @@
+ base
++other added
+`;
+
 interface NetState {
   commits: GitCommitSummary[];
   branchAutoPatch: string;
   branchReleasePatch: string;
+  keyboardPatch: string;
 }
 
 function makeNetwork() {
@@ -104,9 +147,11 @@ function makeNetwork() {
       commit(SHA_A, "aaaaaaa", "First commit"),
       commit(SHA_B, "bbbbbbb", "Second commit"),
       commit(SHA_C, "ccccccc", "Third commit"),
+      commit(SHA_K, "ddddddd", "Keyboard review"),
     ],
     branchAutoPatch: BRANCH_AUTO_PATCH,
     branchReleasePatch: BRANCH_RELEASE_PATCH,
+    keyboardPatch: KEYBOARD_REVIEW_PATCH,
   };
   const sent: Array<{ type?: string; threadId?: string; text?: string }> = [];
   const descriptor = {
@@ -275,6 +320,12 @@ function makeNetwork() {
   ] = () => ({
     status: 200,
     body: diffBody("commit", COMMIT_B_PATCH, { targetRef: SHA_B }),
+  });
+  routes[
+    `GET ${BASE}/api/threads/t-review/vcs/diff?scope=commit&targetRef=${SHA_K}&ignoreWhitespace=false`
+  ] = () => ({
+    status: 200,
+    body: diffBody("commit", net.keyboardPatch, { targetRef: SHA_K }),
   });
   routes[
     `GET ${BASE}/api/threads/t-other/vcs/diff?scope=commit&targetRef=${SHA_A}&ignoreWhitespace=false`
@@ -984,6 +1035,195 @@ test("checkpoint repository filters keep drafts isolated while confirmed notes s
     await app.waitFor("id:vcs-review-comment-input");
     expect(app.value("id:vcs-review-comment-input")).toBe("Web draft");
     expect(app.texts()).toContain("web (packages/web) · src/shared.ts:1");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard range selection extends, contracts, restores focus, and keeps its draft through refresh", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await selectCommit(app, "ddddddd — Keyboard review");
+    await app.waitFor("text:+new alpha");
+
+    // Focus the first new-side row through the same keyboard entry point as the composer.
+    await app.press("label:Add review comment on added line 2 in src/keyboard.ts:2");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.waitFor("text:src/keyboard.ts:2-3");
+    expect(app.texts().filter((text) => text.includes("src/keyboard.ts:2-3")).length).toBeGreaterThan(0);
+
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-4");
+
+    await app.keyboard.press("shift+ArrowUp");
+    await app.waitUntil(() => app.texts().includes("src/keyboard.ts:2-3"));
+
+    await app.keyboard.press("shift+ArrowUp");
+    await app.waitUntil(
+      () =>
+        app.texts().includes("src/keyboard.ts:2") &&
+        !app.texts().includes("src/keyboard.ts:2-3"),
+    );
+
+    // Extending again keeps the composer attached and Enter moves focus into its input.
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-3");
+    await app.keyboard.press("Enter");
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.texts()).toContain("src/keyboard.ts:2-3");
+    await app.keyboard.press("x");
+    await app.waitUntil(
+      () => app.value("id:vcs-review-comment-input") === "x",
+    );
+
+    // A refresh that inserts a line above relocates the selection and keeps the draft text.
+    net.net.keyboardPatch = KEYBOARD_REVIEW_MOVED_PATCH;
+    await refreshDiff(app);
+    await app.waitFor("text:+leading add");
+    await app.waitFor("text:src/keyboard.ts:3-4");
+    await app.waitFor("id:vcs-review-comment-input");
+    expect(app.value("id:vcs-review-comment-input")).toBe("x");
+
+    // Cancel restores focus to the relocated endpoint (new line 4), so Enter reopens there.
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.keyboard.press("Enter");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.waitFor("text:src/keyboard.ts:4");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+
+    // At the end of the file's new side, Shift+ArrowDown does not cross into another file.
+    await app.press("label:Add review comment on added line 5 in src/keyboard.ts:5");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:5-6");
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitUntil(() => app.texts().includes("src/keyboard.ts:5-6"));
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard ranges stay on one file, side, and repository and work in split view", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await selectCommit(app, "ddddddd — Keyboard review");
+    await app.waitFor("text:+new alpha");
+
+    // Old-side keyboard ranges skip new-side additions and shared context rows as endpoints.
+    await app.press("label:Add review comment on deleted line 2 in src/keyboard.ts:2");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-3");
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-5");
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitUntil(() => app.texts().includes("src/keyboard.ts:2-5"));
+    await app.keyboard.press("shift+ArrowUp");
+    await app.waitUntil(() => app.texts().includes("src/keyboard.ts:2-3"));
+    await app.keyboard.press("shift+ArrowUp");
+    await app.waitUntil(
+      () =>
+        app.texts().includes("src/keyboard.ts:2") &&
+        !app.texts().includes("src/keyboard.ts:2-3"),
+    );
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-3");
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-5");
+    await app.press("id:vcs-review-comment-quote");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts()).toContain("old · 2 to 5");
+    expect(app.texts()).toContain("src/keyboard.ts:2-5");
+    // Quote returns focus to the active endpoint (old line 5), not the range top.
+    await app.keyboard.press("Enter");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.waitFor("text:src/keyboard.ts:5");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+
+    // New-side ranges skip old-side deletions and contract without leaving the file.
+    await app.press("label:Add review comment on added line 2 in src/keyboard.ts:2");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-3");
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-4");
+    await app.keyboard.press("shift+ArrowUp");
+    await app.waitUntil(() => app.texts().includes("src/keyboard.ts:2-3"));
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-4");
+    await app.press("id:vcs-review-comment-quote");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts()).toContain("new · 2 to 4");
+    await app.keyboard.press("Enter");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.waitFor("text:src/keyboard.ts:4");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+
+    // The same keyboard selection works in split view.
+    await app.press("id:diff-split-toggle");
+    await app.waitFor("id:vcs-diff-split-rows");
+    await app.waitFor("text:+new alpha");
+    await app.press("label:Add review comment on added line 2 in src/keyboard.ts:2");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.waitFor("text:src/keyboard.ts:2-3");
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("text:src/keyboard.ts:2-4");
+    await app.press("id:vcs-review-comment-quote");
+    await app.waitFor("id:vcs-review-annotations");
+    expect(app.texts()).toContain("new · 2 to 4");
+    await app.keyboard.press("Enter");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.waitFor("text:src/keyboard.ts:4");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+
+    // Checkpoint rows with the same path in separate repositories cannot form a keyboard range.
+    await selectScope(app, "Checkpoint");
+    await app.waitFor("text:+root shared line");
+    await app.waitFor("text:+web shared line");
+    await app.waitFor("id:vcs-checkpoint-repository-select");
+    await app.press("label:Add review comment on added line 1 in api · src/shared.ts:1");
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.keyboard.press("shift+ArrowDown");
+    await app.waitFor("id:vcs-review-context");
+    expect(app.shows("id:vcs-review-comment-input")).toBe(false);
+
+    await app.press(
+      "label:Add review comment on added line 1 in web (packages/web) · src/shared.ts:1",
+    );
+    await app.waitFor("id:vcs-review-comment-input");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await app.keyboard.press("shift+ArrowUp");
+    await app.waitFor("id:vcs-review-context");
+    expect(app.shows("id:vcs-review-comment-input")).toBe(false);
   } finally {
     app.dispose();
   }
