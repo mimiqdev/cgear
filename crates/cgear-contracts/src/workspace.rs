@@ -836,3 +836,37 @@ pub struct PullRequestActivityPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_page: Option<u32>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub side: ReviewSide,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<PullRequestActivityEntry>,
+    pub next_comments_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", rename_all_fields = "camelCase")]
+pub enum PullRequestDiscussionPage {
+    Threads {
+        threads: Vec<PullRequestReviewThread>,
+        next_cursor: Option<String>,
+    },
+    Replies {
+        review_thread_id: String,
+        comments: Vec<PullRequestActivityEntry>,
+        next_cursor: Option<String>,
+    },
+}

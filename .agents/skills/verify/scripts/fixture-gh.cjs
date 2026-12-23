@@ -9,6 +9,26 @@ if (cmd === "pr" && verb === "view" && target === branch) {
     headRefName: branch, baseRefName: "main", statusCheckRollup: [] });
 } else if (cmd === "api" && verb === "--hostname" && target === "github.example.invalid") {
   switch (route) {
+    case "graphql": {
+      const pr = { id: "PR31", url, headRefName: branch };
+      const data = { repository: { pullRequest: pr } };
+      const comment = (id, body) => ({ id, body, isMinimized: false, author: { login: "dev" } });
+      const last = { hasNextPage: false };
+      if (process.argv.includes("thread=t1") && process.argv.includes("after=reply+/=")) {
+        data.node = { id: "t1", pullRequest: { id: pr.id }, comments: {
+          nodes: [comment("c1", "Repeated"), comment("c2", "Follow up")], pageInfo: last,
+        } };
+      } else {
+        const more = process.argv.includes("after=threads+/=");
+        pr.reviewThreads = { pageInfo: more ? last : { hasNextPage: true, endCursor: "threads+/=" },
+          nodes: [{ id: more ? "t2" : "t1", path: "src/file.rs", line: 14,
+            diffSide: more ? "LEFT" : "RIGHT", isResolved: more, isOutdated: more,
+            comments: { nodes: [comment(more ? "c3" : "c1", "Review comment")],
+              pageInfo: more ? last : { hasNextPage: true, endCursor: "reply+/=" } } }] };
+      }
+      reply({ data });
+      break;
+    }
     case "repos/test/sample/pulls/31":
       reply({ number: 31, head: { ref: branch }, html_url: url });
       break;

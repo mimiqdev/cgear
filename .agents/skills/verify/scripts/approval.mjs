@@ -172,6 +172,17 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.getByTestId("pr-activity-more").count() === 0, "two pages retain the first comment exactly once");
       await client.getByTestId("pr-tab-reviews").click();
       await client.getByTestId("pr-activity-32").waitFor();
+      await client.getByTestId("pr-tab-threads").click();
+      await client.getByTestId("pr-replies-more-t1").click({ timeout: 5000 });
+      await client.getByTestId("pr-reply-c2").waitFor({ timeout: 5000 });
+      await client.getByTestId("pr-threads-more").click();
+      await client.getByTestId("pr-thread-t2").waitFor({ timeout: 5000 });
+      const outdated = await client.getByTestId("pr-thread-t2").textContent();
+      record("pr-discussions", await client.getByTestId("pr-reply-c1").count() === 1 &&
+        await client.getByTestId("pr-reply-c2").count() === 1 &&
+        (await client.getByTestId("pr-thread-t1").textContent()).includes("src/file.rs:14") &&
+        outdated.includes("Outdated") && !outdated.includes(":14"),
+        "independent review and reply cursors, overlap deduplication and outdated line suppression");
       await client.getByTestId("pr-tab-commits").click();
       await client.getByTestId("pr-activity-abc1234").waitFor();
       git("switch", "external-change");

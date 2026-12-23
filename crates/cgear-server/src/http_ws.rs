@@ -1235,6 +1235,10 @@ pub fn build_router(state: AppState) -> Router {
                 .post(workspace_api::post_thread_pull_request),
         )
         .route(
+            "/api/threads/{thread_id}/pull-request/discussions",
+            get(workspace_api::get_thread_pr_discussions),
+        )
+        .route(
             "/api/threads/{thread_id}/pull-request/activity",
             get(workspace_api::get_thread_pr_activity),
         )

@@ -1477,3 +1477,50 @@ pub(crate) async fn get_thread_pr_activity(
     })?;
     Ok(Json(result))
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiscussionQuery {
+    number: u64,
+    url: String,
+    head_branch: String,
+    review_thread_id: Option<String>,
+    after: Option<String>,
+}
+
+pub(crate) async fn get_thread_pr_discussions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<DiscussionQuery>,
+) -> ApiResult<cgear_contracts::PullRequestDiscussionPage> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    if !(1..=i32::MAX as u64).contains(&query.number)
+        || [query.review_thread_id.as_ref(), query.after.as_ref()]
+            .into_iter().flatten()
+            .any(|v| v.trim().is_empty() || v.len() > 2048 || v.chars().any(char::is_control))
+    {
+        return Err(ApiError::bad_request("Invalid PR number, thread or cursor".to_owned()));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        forge::fetch_pull_request_discussions(
+            std::path::Path::new(&root),
+            query.number,
+            &query.url,
+            &query.head_branch,
+            query.review_thread_id.as_deref(),
+            query.after.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| {
+        if err.is::<forge::ActivityTargetChanged>() {
+            ApiError::new(StatusCode::CONFLICT, "pr_changed", err.to_string(), false)
+        } else {
+            map_workspace_err("forge_error", err)
+        }
+    })?;
+    Ok(Json(result))
+}

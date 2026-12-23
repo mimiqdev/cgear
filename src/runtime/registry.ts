@@ -54,6 +54,7 @@ import type {
   PullRequestInfo,
   PullRequestActivityKind,
   PullRequestActivityPage,
+  PullRequestDiscussionPage,
   RequestId,
   RunId,
   RuntimeMode,
@@ -126,6 +127,7 @@ import {
   fetchProjectScripts as fetchProjectScriptsHttp,
   fetchProviders,
   fetchPullRequestActivity as fetchPullRequestActivityHttp,
+  fetchPullRequestDiscussions as fetchPullRequestDiscussionsHttp,
   fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
@@ -1728,6 +1730,17 @@ export class ClientRegistry {
     request: PullRequestCreateRequest,
   ): Promise<PullRequestInfo> {
     return this.createThreadPullRequest(environmentId, threadId, request);
+  }
+
+  async fetchPullRequestDiscussions(
+    environmentId: EnvironmentId, threadId: ThreadId, pr: PullRequestInfo,
+    signal: AbortSignal, after?: string, reviewThreadId?: string,
+  ): Promise<PullRequestDiscussionPage> {
+    const connection = this.requireConnection(environmentId);
+    return fetchPullRequestDiscussionsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      threadId, pr, signal, after, reviewThreadId,
+    );
   }
 
   async fetchPullRequestActivity(

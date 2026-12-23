@@ -300,6 +300,7 @@ test("ChatHeader adopt flow handles limited session hint, cancel, failure, and b
 });
 
 test("PR activity loads on demand, retries the same page and clears rows when tabs change", async () => {
+  const discussions: string[] = [];
   const requests: string[] = [];
   let fails = true;
   const app = await open("./handoffAdopt.fixture.tsx", {
@@ -320,6 +321,23 @@ test("PR activity loads on demand, retries the same page and clears rows when ta
           },
         },
       }),
+      "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request/discussions*": (req: { url: string }) => {
+        discussions.push(req.url);
+        if (discussions.length === 1) return { status: 200, body: {
+          kind: "threads", nextCursor: null, threads: [{
+            id: "t1", path: "lib.rs", line: 2, side: "right", isResolved: false, isOutdated: false,
+            comments: [{ id: "c1", author: "dev", text: "Note", truncated: false }],
+            nextCommentsCursor: "a+/=",
+          }],
+        } };
+        if (discussions.length === 2) return { status: 503, body: {
+          code: "unavailable", message: "offline", retryable: true,
+        } };
+        return { status: 200, body: {
+          kind: "replies", reviewThreadId: "t1", nextCursor: null,
+          comments: [{ id: "c2", author: "dev", text: "Follow up", truncated: false }],
+        } };
+      },
       "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request/activity*": (req: { url: string }) => {
         requests.push(req.url);
         const more = req.url.includes("page=2");
@@ -356,6 +374,17 @@ test("PR activity loads on demand, retries the same page and clears rows when ta
     await app.press("id:pr-tab-reviews");
     await app.waitUntil(() => app.texts().includes("No reviews yet."));
     expect(app.shows("id:pr-activity-1")).toBe(false);
+    expect(discussions.length).toBe(0);
+    await app.press("id:pr-tab-threads");
+    await app.waitFor("id:pr-replies-more-t1");
+    await app.press("id:pr-replies-more-t1");
+    await app.waitUntil(() => app.texts().includes("Retry"));
+    expect(app.shows("id:pr-reply-c1")).toBe(true);
+    await app.press("id:pr-threads-more");
+    await app.waitFor("id:pr-reply-c2");
+    expect(discussions[1]!.includes("after=a%2B%2F%3D")).toBe(true);
+    expect(discussions[1]).toBe(discussions[2]);
+    expect(app.shows("id:pr-replies-more-t1")).toBe(false);
     await app.press("id:pr-tab-checks");
     await app.waitUntil(() => app.texts().includes("No checks reported."));
   } finally {

@@ -1754,3 +1754,18 @@ export interface PullRequestActivityPage {
   entries: PullRequestActivityEntry[];
   nextPage?: number;
 }
+
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  side: "left" | "right";
+  isResolved: boolean;
+  isOutdated: boolean;
+  comments: PullRequestActivityEntry[];
+  nextCommentsCursor: string | null;
+}
+
+export type PullRequestDiscussionPage =
+  | { kind: "threads"; threads: PullRequestReviewThread[]; nextCursor: string | null }
+  | { kind: "replies"; reviewThreadId: string; comments: PullRequestActivityEntry[]; nextCursor: string | null };

@@ -1,3 +1,4 @@
+import { PullRequestDiscussions } from "./PullRequestDiscussions";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import type { PressEvent } from "nsh";
 import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
@@ -194,7 +195,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const adoptError = signal<string | null>(null);
 
   const prDialogOpen = signal(false);
-  const activityKind = signal<PullRequestActivityKind | null>(null);
+  const activityKind = signal<PullRequestActivityKind | "threads" | null>(null);
   const activityRevision = signal(0);
   const activityTabs = ["comments", "reviews", "commits"] as const;
   effect(() => {
@@ -1444,6 +1445,11 @@ export function ChatHeader(props: ChatHeaderProps) {
                       <UiButton size="xs" label="Checks" testID="pr-tab-checks"
                         variant={activityKind() === null ? "secondary" : "ghost"}
                         onPress={() => activityKind.set(null)} />
+                      <If when={pr().forge === "github"}>
+                        <UiButton size="xs" label="Threads" testID="pr-tab-threads"
+                          variant={activityKind() === "threads" ? "secondary" : "ghost"}
+                          onPress={() => activityKind.set("threads")} />
+                      </If>
                       <Each of={activityTabs} key={(kind) => kind}>
                         {(kind) => (
                           <UiButton size="xs" label={kind()[0]!.toUpperCase() + kind().slice(1)}
@@ -1452,9 +1458,12 @@ export function ChatHeader(props: ChatHeaderProps) {
                         )}
                       </Each>
                     </View>
-                    <If when={prDialogOpen() && activityKind() !== null}>
+                    <If when={prDialogOpen() && activityKind() === "threads" && pr().forge === "github"}>
+                      <PullRequestDiscussions registry={props.registry} pr={pr()} revision={activityRevision()} />
+                    </If>
+                    <If when={prDialogOpen() && activityKind() !== null && activityKind() !== "threads"}>
                       <PullRequestActivityList registry={props.registry} pr={pr()}
-                        kind={activityKind()!} revision={activityRevision()} />
+                        kind={activityKind() as PullRequestActivityKind} revision={activityRevision()} />
                     </If>
                   </If>
                   <If when={!ciLogsOpen() && activityKind() === null}>

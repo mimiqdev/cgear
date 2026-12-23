@@ -1452,3 +1452,7 @@ exit 1
 #[path = "forge_activity.rs"]
 mod activity;
 pub use activity::{ActivityTargetChanged, fetch_pull_request_activity};
+
+#[path = "forge_discussions.rs"]
+mod discussions;
+pub use discussions::fetch_pull_request_discussions;

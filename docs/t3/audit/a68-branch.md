@@ -20,3 +20,13 @@
 ## 2026-12-24 隔离浏览器验证
 
 `drive.mjs --approval` 使用打包 Web、临时服务和本地 Git，令 `CGEAR_GH_BIN` 指向临时目录中的 `fixture-gh.cjs`。仿真地址为 `github.example.invalid`。页面从 Changes 的本地分支订阅进入 PR #31，打开评论并加载第 31 条，确认首条只出现一次、末页无下一页。随后读取评审和提交。在弹窗仍打开时由 Git 切回无 PR 的分支，确认标题入口、活动标签和旧提交都消失。未访问真实托管平台，未验证真实账号权限或远端主动推送。
+
+## 2026-12-24 GitHub 行内评审讨论串
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/source-control-github/src/server/pullRequestReviews.graphql`、`gitHubPullRequestJson.ts`、`packages/contracts/src/pullRequest.ts`、`apps/server/src/pullRequest/PullRequestService.ts` 和 `apps/web/src/components/pullRequest/PullRequestDetailPanel.tsx`。
+
+- 标题栏 PR 弹窗在 GitHub 仓库显示 Threads。只在打开后读取，通过 `GET /api/threads/{thread_id}/pull-request/discussions` 传入 number、url、headBranch、可选 after 和 reviewThreadId。需要 orchestration:read。工作区和目标仓库通过当前线程解析，URL 仅用于比对。查询前后核对分支，返回前复核远端、PR URL、来源分支和串所属 PR 的 GraphQL ID。目标变化返回 409。
+- 每次读取最多 100 个讨论串，每串首批 10 条评论，更多回复按独立游标读取，每次最多 100 条。过滤平台折叠评论，保留原始路径、左右侧、解决状态和过期状态，过期不显示行号。每条正文最多显示 8192 字节。失败保留已经读取的内容，Retry 重试原游标。关闭、切页和刷新取消原请求。
+- 隔离验证覆盖不同 PR 或讨论串 ID、部分 GraphQL 错误、游标缺失、UTF-8 裁剪、失败重试、跨页重复评论和失效行号。使用模拟 gh 和真实 Git 的隔离 Chromium 104 项通过，证据目录 `2026-12-23T18-42-25-125Z-aadc8ac5-3a54-4747-89b5-e60ced502188`。
+- 当前是只读讨论列表。未验证真实 GitHub 或企业版 GraphQL。Forgejo 讨论串、写回复、解决与反应、差异行内嵌讨论仍有缺口。
+- 本批 `nsh check` 与 NSH 全量 530 项通过，`cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 137 项通过。

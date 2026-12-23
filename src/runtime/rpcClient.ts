@@ -57,6 +57,7 @@ import type {
   PullRequestInfo,
   PullRequestActivityKind,
   PullRequestActivityPage,
+  PullRequestDiscussionPage,
   RpcError,
   RunId,
   RuntimeMode,
@@ -723,6 +724,20 @@ export async function fetchVcsStatus(
     getInit(token, signal),
   );
   return expectRecord<GitStatusSnapshot>(payload, "VCS status");
+}
+
+export async function fetchPullRequestDiscussions(
+  baseUrl: string, token: string, threadId: ThreadId, pr: PullRequestInfo,
+  signal: AbortSignal, after?: string, reviewThreadId?: string,
+): Promise<PullRequestDiscussionPage> {
+  const query = encodeQuery([
+    ["number", String(pr.number)], ["url", pr.url], ["headBranch", pr.headBranch],
+    ["after", after], ["reviewThreadId", reviewThreadId],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/discussions" + query), getInit(token, signal),
+  );
+  return expectRecord<PullRequestDiscussionPage>(payload, "pull request discussions");
 }
 
 export async function fetchPullRequestActivity(
