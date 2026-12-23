@@ -2,8 +2,7 @@ import { PullRequestDiscussions } from "./PullRequestDiscussions";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import type { PressEvent } from "nsh";
 import { cleanup, computed, effect, lifecycle, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Button, Dialog, Input, Select, Menu as ScriptMenu, MenuItem as ScriptItem } from "nsh/base";
-import { Menu, type MenuItem } from "nsh/desktop";
+import { Button, Dialog, Input, Select, Menu, MenuItem } from "nsh/base";
 
 import type {
   CiCheckStatus,
@@ -21,8 +20,10 @@ import type {
   TokenUsage,
 } from "../contracts";
 import { isAuthHttpError, type ClientRegistry } from "../runtime";
+import { keybindingsStore } from "./keybindings";
+import { resolveCommandShortcutLabel } from "./commandPalette";
 import { ThreadRelationshipsControl } from "./ThreadRelationshipsControl";
-import { ICONS, UiIcon, UiIconButton } from "./icons";
+import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked, type Tone } from "./logic";
 import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
 
@@ -212,6 +213,8 @@ export function ChatHeader(props: ChatHeaderProps) {
   const ciRerunFeedback = signal<{ ok: boolean; message: string } | null>(null);
 
   const createPrDialogOpen = signal(false);
+  const createPrHead = signal<string | null>(null);
+  const confirmPrHead = signal<string | null>(null);
   const createPrTitle = signal("");
   const createPrBody = signal("");
   const createPrBase = signal("");
@@ -471,6 +474,8 @@ export function ChatHeader(props: ChatHeaderProps) {
   const openCreatePrDialog = () => {
     prDialogOpen.set(false);
     createPrError.set(null);
+    createPrHead.set(prSnapshot()?.branch ?? null);
+    confirmPrHead.set(null);
     createPrTitle.set(activeThread()?.title ?? "");
     createPrBody.set("");
     createPrBase.set("");
@@ -552,15 +557,38 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
     const body = createPrBody().trim();
     const base = createPrBase().trim();
+    const draft = createPrDraft();
     const generation = prGeneration;
     createPrBusy.set(true);
     createPrError.set(null);
     try {
+      const status = await props.registry.fetchVcsStatus(envId, threadId);
+      if (generation !== prGeneration || !createPrDialogOpen() ||
+          props.registry.activeEnvironmentId() !== envId || props.registry.activeThreadId() !== threadId) return;
+      const head = status.branch;
+      if (!head || (createPrHead() && createPrHead() !== head)) {
+        createPrError.set("Check out the intended branch and reopen this form.");
+        return;
+      }
+      if (title !== createPrTitle().trim() || body !== createPrBody().trim() ||
+          base !== createPrBase().trim() || draft !== createPrDraft()) {
+        createPrError.set("Details changed. Review your edits and submit again.");
+        return;
+      }
+      if (base === head) {
+        createPrError.set("Choose a different base branch.");
+        return;
+      }
+      createPrHead.set(head);
+      if (status.isDefaultRef && confirmPrHead() !== head) {
+        confirmPrHead.set(head);
+        return;
+      }
+      confirmPrHead.set(null);
       await props.registry.createPullRequest(envId, threadId, {
-        title,
+        title, head, draft,
         ...(body !== "" ? { body } : {}),
         ...(base !== "" ? { base } : {}),
-        draft: createPrDraft(),
       });
       if (generation !== prGeneration) return;
       createPrDialogOpen.set(false);
@@ -582,6 +610,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const scope = JSON.stringify([envId, threadId]);
     if (scope !== lastThreadScope) {
       lastThreadScope = scope;
+      menuOpen.set(false);
       clearTitleClickTimer();
       clearScriptNoticeTimer();
       scriptNotice.set(null);
@@ -821,94 +850,86 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   };
 
-  const openThreadMenu = (at?: { x: number; y: number }) => {
-    const thread = activeThread();
-    if (thread === null) return;
-    menuOpen.set(true);
-    const items: MenuItem[] = [
-      {
-        label: "Rename",
-        icon: ICONS.pencil,
-        disabled: actionBusy() !== null,
-        onSelect: beginRename,
-      },
-      {
-        label: isPinned() ? "Unpin" : "Pin",
-        icon: ICONS.pin,
-        disabled: actionBusy() !== null,
-        onSelect: () => void togglePin(),
-      },
-      {
-        label: "Fork thread",
-        icon: ICONS.gitFork,
-        disabled: actionBusy() !== null,
-        onSelect: () => void forkCurrentThread(),
-      },
-      ...(isForkThread()
-        ? [
-            {
-              label: "Merge fork back to parent…",
-              icon: ICONS.cornerUpRight,
-              disabled: actionBusy() !== null || mergeForkBusy(),
-              onSelect: openMergeForkDialog,
-            },
-          ]
-        : []),
-      {
-        label: "Handoff to peer",
-        icon: ICONS.arrowRightLeft,
-        onSelect: () => props.onOpenHandoff?.(),
-      },
-      {
-        label: "Create pull request…",
-        icon: ICONS.gitPullRequest,
-        disabled: actionBusy() !== null,
-        onSelect: () => openCreatePrDialog(),
-      },
-      {
-        label: "Create project from thread",
-        icon: ICONS.folderOpen,
-        disabled: actionBusy() !== null,
-        onSelect: () => void createProjectFromCurrentThread(),
-      },
-      {
-        label: isArchived() ? "Restore" : "Archive",
-        icon: ICONS.archive,
-        disabled: actionBusy() !== null,
-        onSelect: () => void toggleArchive(),
-      },
-      { type: "separator" },
-      {
-        label: "Command Palette",
-        shortcut: "mod+k",
-        icon: ICONS.command,
-        onSelect: () => props.onOpenCommandPalette?.(),
-      },
-    ];
-    try {
-      const pending = Menu.popup(items, at);
-      void pending.finally(() => menuOpen.set(false));
-    } catch {
-      menuOpen.set(false);
-    }
-  };
+  type ThreadAction = { label: string; icon: IconName; disabled?: boolean; onSelect: () => void };
+  const threadActions = computed<ThreadAction[]>(() => [
+    {
+      label: "Rename",
+      icon: "pencil",
+      disabled: actionBusy() !== null,
+      onSelect: beginRename,
+    },
+    {
+      label: isPinned() ? "Unpin" : "Pin",
+      icon: "pin",
+      disabled: actionBusy() !== null,
+      onSelect: () => void togglePin(),
+    },
+    {
+      label: "Fork thread",
+      icon: "gitFork",
+      disabled: actionBusy() !== null,
+      onSelect: () => void forkCurrentThread(),
+    },
+    ...(isForkThread()
+      ? [
+          {
+            label: "Merge fork back to parent…",
+            icon: "cornerUpRight" as const,
+            disabled: actionBusy() !== null || mergeForkBusy(),
+            onSelect: openMergeForkDialog,
+          },
+        ]
+      : []),
+    {
+      label: "Handoff to peer",
+      icon: "arrowRightLeft",
+      onSelect: () => props.onOpenHandoff?.(),
+    },
+    {
+      label: "Create pull request…",
+      icon: "gitPullRequest",
+      disabled: actionBusy() !== null,
+      onSelect: () => openCreatePrDialog(),
+    },
+    {
+      label: "Create project from thread",
+      icon: "folderOpen",
+      disabled: actionBusy() !== null,
+      onSelect: () => void createProjectFromCurrentThread(),
+    },
+    {
+      label: isArchived() ? "Restore" : "Archive",
+      icon: "archive",
+      disabled: actionBusy() !== null,
+      onSelect: () => void toggleArchive(),
+    },
+    {
+      label: "Command Palette",
+      icon: "command",
+      onSelect: () => props.onOpenCommandPalette?.(),
+    },
+  ]);
 
-  const handleTitlePress = (event: PressEvent) => {
-    if (event.clickCount >= 2) {
-      clearTitleClickTimer();
-      beginRename();
-      return;
-    }
-    const at = { x: event.pagePosition.x, y: event.pagePosition.y + 6 };
-    if (event.clickCount === 0) {
-      openThreadMenu(at);
-      return;
-    }
+  const scheduleTitleMenu = () => {
     clearTitleClickTimer();
     titleClickTimer = setTimeout(() => {
       titleClickTimer = null;
-      openThreadMenu(at);
+      if (!editingTitle()) menuOpen.set(true);
     }, 200);
+  };
+
+  const handleTitlePress = (event: PressEvent) => {
+    if (event.clickCount === 2) {
+      clearTitleClickTimer();
+      menuOpen.set(false);
+      beginRename();
+      return;
+    }
+    if (event.clickCount === 0) {
+      menuOpen.set(true);
+      return;
+    }
+    scheduleTitleMenu();
   };
 
   const confirmAdoptOrigin = async () => {
@@ -1013,29 +1034,59 @@ export function ChatHeader(props: ChatHeaderProps) {
           <If when={!editingTitle()}>
             <If when={activeThread()}>
               {(thread) => (
-                <View
-                  role="button"
-                  accessibilityState={{ expanded: menuOpen() }}
-                  accessibilityLabel={`Thread actions for ${thread().title}`}
-                  testID="header-title-button"
-                  onPress={handleTitlePress}
-                  onContextMenu={(event) => openThreadMenu(event.pagePosition)}
-                  onMouseEnter={() => titleHovered.set(true)}
-                  onMouseLeave={() => titleHovered.set(false)}
-                  class="min-w-0 shrink flex-row items-center gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                <Menu
+                  open={menuOpen()}
+                  onOpenChange={({ open }) => {
+                    clearTitleClickTimer();
+                    if (open) scheduleTitleMenu();
+                    else menuOpen.set(false);
+                  }}
+                  popupClass="w-64 rounded-lg border border-border bg-popover p-1 shadow-lg"
+                  trigger={
+                    <View
+                      role="button"
+                      accessibilityState={{ expanded: menuOpen() }}
+                      accessibilityLabel={`Thread actions for ${thread().title}`}
+                      testID="header-title-button"
+                      onPress={handleTitlePress}
+                      focusable
+                      onContextMenu={() => menuOpen.set(true)}
+                      onMouseEnter={() => titleHovered.set(true)}
+                      onMouseLeave={() => titleHovered.set(false)}
+                      class="min-w-0 shrink flex-row items-center gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    >
+                      <Text class="truncate text-sm font-medium text-foreground">
+                        {thread().title}
+                      </Text>
+                      <UiIcon
+                        name="chevronDown"
+                        class={
+                          titleHovered() || menuOpen()
+                            ? "size-3.5 shrink-0 tint-muted-foreground opacity-100 transition-opacity"
+                            : "size-3.5 shrink-0 tint-muted-foreground opacity-45 transition-opacity"
+                        }
+                      />
+                    </View>
+                  }
                 >
-                  <Text class="truncate text-sm font-medium text-foreground">
-                    {thread().title}
-                  </Text>
-                  <UiIcon
-                    name="chevronDown"
-                    class={
-                      titleHovered() || menuOpen()
-                        ? "size-3.5 shrink-0 tint-muted-foreground opacity-100 transition-opacity"
-                        : "size-3.5 shrink-0 tint-muted-foreground opacity-45 transition-opacity"
-                    }
-                  />
-                </View>
+                  <Each of={threadActions()} key={(item) => item.icon}>
+                    {(item) => (
+                      <MenuItem
+                        testID={`thread-action-${item().icon}`}
+                        accessibilityLabel={item().label}
+                        disabled={item().disabled}
+                        onSelect={() => item().onSelect()}
+                        class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent disabled:opacity-50"
+                      >
+                        <UiIcon name={item().icon} class="size-4 tint-muted-foreground" />
+                        <Text class="flex-1 text-sm text-foreground">{item().label}</Text>
+                        <If when={item().icon === "command"}>
+                          <Text class="text-xs text-muted-foreground">{resolveCommandShortcutLabel(keybindingsStore.rules(), "commandPalette.toggle") ?? ""}</Text>
+                        </If>
+                      </MenuItem>
+                    )}
+                  </Each>
+                </Menu>
               )}
             </If>
             <If when={activeThread() === null}>
@@ -1096,7 +1147,7 @@ export function ChatHeader(props: ChatHeaderProps) {
           </If>
 
           <If when={projectScripts().length > 0 || scriptWarnings().length > 0}>
-            <ScriptMenu align="end" popupClass="w-72 rounded-lg border border-border bg-popover p-1 shadow-lg"
+            <Menu align="end" popupClass="w-72 rounded-lg border border-border bg-popover p-1 shadow-lg"
               trigger={
                 <Button class="size-7 items-center justify-center rounded-md hover:bg-accent"
                   disabled={scriptsBusy()} accessibilityLabel="Run project script" testID="header-project-scripts">
@@ -1105,7 +1156,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               }>
               <Each of={projectScripts()} key={script => script.id}>
                 {script => (
-                  <ScriptItem testID={`project-script-${script().id}`} onSelect={() => void runProjectScript(script())}
+                  <MenuItem testID={`project-script-${script().id}`} onSelect={() => void runProjectScript(script())}
                     class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent">
                     <UiIcon name={script().icon === "configure" ? "settings" : script().icon === "build" ? "wrench" :
                       script().icon === "debug" ? "terminal" : script().icon === "play" ? "play" : "check"}
@@ -1115,19 +1166,19 @@ export function ChatHeader(props: ChatHeaderProps) {
                       <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
                     </View>
                     <Text class="text-xs text-muted-foreground">{script().source}</Text>
-                  </ScriptItem>
+                  </MenuItem>
                 )}
               </Each>
               <If when={scriptWarnings().length > 0}>
                 <View>
                   <Text role="alert" class="p-2 text-xs text-destructive">{scriptWarnings().join("\n")}</Text>
-                  <ScriptItem testID="project-script-retry" onSelect={() => scriptsRefresh.update(n => n + 1)}
+                  <MenuItem testID="project-script-retry" onSelect={() => scriptsRefresh.update(n => n + 1)}
                     class="px-2 py-1.5 rounded-md hover:bg-accent">
                     <Text class="text-sm text-foreground">Reload project scripts</Text>
-                  </ScriptItem>
+                  </MenuItem>
                 </View>
               </If>
-            </ScriptMenu>
+            </Menu>
           </If>
           <If when={activeThread() !== null && props.onOpenHandoff !== undefined}>
             <UiIconButton
@@ -1568,7 +1619,8 @@ export function ChatHeader(props: ChatHeaderProps) {
         role="dialog"
         testID="create-pr-dialog"
         accessibilityLabel="Create pull request"
-        onOpenChange={({ open }) => createPrDialogOpen.set(open)}
+        closeOnEscape={!createPrBusy()}
+        onOpenChange={({ open }) => { if (!createPrBusy()) createPrDialogOpen.set(open); }}
         backdropClass="bg-black/40"
         class="m-auto w-full max-w-lg rounded-xl border border-border bg-card text-card-foreground shadow-xl"
       >
@@ -1579,6 +1631,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               icon="x"
               size="sm"
               accessibilityLabel="Close create pull request dialog"
+              disabled={createPrBusy()}
               onPress={() => createPrDialogOpen.set(false)}
             />
           </View>
@@ -1591,6 +1644,9 @@ export function ChatHeader(props: ChatHeaderProps) {
             testID="create-pr-title"
           />
 
+          <If when={createPrHead()}>
+            <Text testID="create-pr-head" class="text-xs font-mono text-muted-foreground">{`From ${createPrHead()}`}</Text>
+          </If>
           <UiField
             label="Base branch (optional)"
             value={createPrBase()}
@@ -1627,7 +1683,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               <UiButton
                 size="sm"
                 variant="primary"
-                label={createPrBusy() ? "Creating…" : "Create PR"}
+                label={createPrBusy() ? "Working…" : confirmPrHead() ? "Confirm create PR" : "Create PR"}
                 busy={createPrBusy()}
                 onPress={() => void submitCreatePr()}
                 testID="create-pr-submit"
@@ -1635,6 +1691,11 @@ export function ChatHeader(props: ChatHeaderProps) {
             </View>
           </View>
 
+          <If when={confirmPrHead()}>
+            <Text role="alert" testID="create-pr-default-warning" class="text-sm text-amber-600 dark:text-amber-400">
+              {`${confirmPrHead()} is the default branch. Confirm to use it as the source of this pull request.`}
+            </Text>
+          </If>
           <UiErrorBanner message={createPrError()} />
         </View>
       </Dialog>

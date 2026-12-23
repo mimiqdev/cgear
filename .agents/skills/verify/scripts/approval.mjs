@@ -121,6 +121,40 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await client.getByTestId("vcs-default-dialog").waitFor({state: "detached"});
       record("default-branch", writes === 0 && await message.inputValue() === "Keep this draft",
         "cancel push and escape stacked action without posting or losing the draft");
+      const creates = [];
+      const createRoute = route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        creates.push(route.request().postDataJSON());
+        return route.fulfill({status: 409, json: { code: "conflict", message: "Review the head", retryable: false }});
+      };
+      const createUrl = "**/threads/" + threadId + "/pull-request";
+      await client.route(createUrl, createRoute);
+      const threadTitle = client.getByTestId("header-title-button");
+      await threadTitle.dblclick();
+      await client.getByTestId("header-rename-input").waitFor({timeout: 2500});
+      await client.keyboard.press("Escape");
+      await threadTitle.waitFor();
+      await threadTitle.focus();
+      await client.keyboard.press("ArrowDown");
+      await client.getByTestId("thread-action-pencil").waitFor({timeout: 2500});
+      await client.keyboard.press("Escape");
+      await client.getByTestId("thread-action-pencil").waitFor({state: "detached"});
+      record("header-actions", await threadTitle.isVisible(), "double click edits title, keyboard opens and dismisses thread menu");
+      await threadTitle.click();
+      await client.getByText("Create pull request…", {exact: true}).click({timeout: 3000});
+      const create = client.getByTestId("create-pr-submit");
+      await client.getByTestId("create-pr-base").locator("input,textarea").fill("release");
+      await create.click();
+      await client.getByTestId("create-pr-default-warning").filter({hasText: "main"}).waitFor();
+      const requiredConfirm = creates.length === 0;
+      await create.click();
+      await client.getByText(/Review the head/).waitFor();
+      record("create-pr-default", requiredConfirm && creates.length === 1 &&
+        creates[0].head === "main" && creates[0].base === "release",
+        "explicit confirmation pins source and base in a simulated PR submission");
+      await client.keyboard.press("Escape");
+      await client.getByTestId("create-pr-dialog").waitFor({state: "detached"});
+      await client.unroute(createUrl, createRoute);
       let polls = 0;
       const countStatus = req => {
         if (req.url().endsWith("/threads/" + threadId + "/vcs/status")) polls++;

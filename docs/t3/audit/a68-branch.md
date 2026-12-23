@@ -42,3 +42,9 @@
 客户端按服务端 fetchedAt 拒绝旧结果。同分支查询报错时保留已有 PR。PR URL 或分支变化关闭旧弹窗，单纯 CI 变化不清空评论页。服务端依靠轮询，未使用托管平台 webhook。评论内容和产物不在本次订阅内。
 
 隔离验证通过 `nsh check`、全量 NSH 546 项、服务端 lib 与 forge_integration、a47_command_output_integration 共 14 项，以及 Web 打包与 Chromium 107 项。浏览器证据 `2026-12-23T18-50-32-076Z-ceb16dc0-b033-42ed-9912-1e9b40da83f3` 中 pr-live-ci 核对实际 WS 帧、页头检查数和第二页评论。平台使用模拟 gh，未连接真实账号。
+
+## 2026-12-24 标题菜单和独立创建 PR
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/web/src/components/chat/ChatHeader.tsx`、`apps/web/src/hooks/useThreadActionMenu.ts` 和 `apps/web/src/components/GitActionsControl.tsx`。Chromium 中原桌面 Menu.popup 未显示线程动作，现用 nsh/base Menu。保留双击重命名，按 NSH 0.11.0 Web clickCount 的 1、2、3 循环只对第二击重命名。验证了双击、Escape、方向键、再次单击打开菜单。
+
+独立创建 PR 在提交时重读 Git 状态，明确提交 head，默认分支要求再次确认，拒绝来源与基点相同。验证时拦截 POST 模拟冲突，断言确认前零请求、确认后仅一次并包含 main 与 release。未向真实平台提交。NSH 552 项和隔离 Chromium 113 项通过，证据 `2026-12-23T19-02-33-170Z-0f08ff9c-2e9d-44da-a3df-4f4dc098dfcd`。
