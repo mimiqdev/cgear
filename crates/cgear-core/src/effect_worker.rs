@@ -15,6 +15,55 @@ use cgear_contracts::{
     ThreadGoalStatus, ThreadHandoffStatus, ThreadId, ThreadRelationship, ThreadStatus, TurnItem,
     TurnItemId, WorkspaceBackend,
 };
+
+/// Explicit transition policy for deciding how a provider session should be updated
+/// before executing a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSessionTransition {
+    ReuseInPlace,
+    RestartAndResume,
+    HandoffFreshSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSessionTransitionInput<'a> {
+    pub active_provider_instance_id: Option<&'a ProviderInstanceId>,
+    pub active_model: Option<&'a str>,
+    pub active_runtime_mode: Option<RuntimeMode>,
+    pub active_cwd: Option<&'a str>,
+    pub last_session_provider_instance_id: Option<&'a ProviderInstanceId>,
+    pub target_provider_instance_id: &'a ProviderInstanceId,
+    pub target_model: &'a str,
+    pub target_runtime_mode: RuntimeMode,
+    pub target_cwd: Option<&'a str>,
+    pub supports_model_switch_in_session: bool,
+}
+
+pub fn decide_session_transition(
+    input: &ProviderSessionTransitionInput<'_>,
+) -> ProviderSessionTransition {
+    if let Some(last_prov) = input.last_session_provider_instance_id
+        && last_prov != input.target_provider_instance_id
+    {
+        return ProviderSessionTransition::HandoffFreshSession;
+    }
+    let Some(active_prov) = input.active_provider_instance_id else {
+        return ProviderSessionTransition::RestartAndResume;
+    };
+    if active_prov != input.target_provider_instance_id {
+        return ProviderSessionTransition::HandoffFreshSession;
+    }
+    let runtime_changed = input.active_runtime_mode != Some(input.target_runtime_mode);
+    let cwd_changed = input.active_cwd != input.target_cwd;
+    if runtime_changed || cwd_changed {
+        return ProviderSessionTransition::RestartAndResume;
+    }
+    let model_changed = input.active_model.is_some_and(|m| m != input.target_model);
+    if model_changed && !input.supports_model_switch_in_session {
+        return ProviderSessionTransition::RestartAndResume;
+    }
+    ProviderSessionTransition::ReuseInPlace
+}
 use rusqlite::params;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
@@ -334,6 +383,7 @@ async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanc
 struct ActiveSession {
     session_id: SessionId,
     provider_instance_id: ProviderInstanceId,
+    model: String,
     runtime_mode: RuntimeMode,
     cwd: Option<String>,
     adapter: Arc<dyn ProviderAdapter>,
@@ -371,17 +421,40 @@ impl ProviderSessionManager {
         &self,
         thread_id: &ThreadId,
         provider_instance_id: &ProviderInstanceId,
-        input: ProviderOpenSessionInput,
+        mut input: ProviderOpenSessionInput,
     ) -> Result<(SessionId, Arc<dyn ProviderAdapter>)> {
         let mut map = self.sessions.lock().await;
         let requested_runtime_mode = input.runtime_policy.runtime_mode;
         let requested_cwd = input.runtime_policy.cwd.clone();
-        if let Some(existing) = map.get(thread_id)
-            && &existing.provider_instance_id == provider_instance_id
-            && existing.runtime_mode == requested_runtime_mode
-            && existing.cwd == requested_cwd
-        {
-            return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
+        let requested_model = input.model_selection.model.clone();
+        if let Some(existing) = map.get(thread_id) {
+            let transition = decide_session_transition(&ProviderSessionTransitionInput {
+                active_provider_instance_id: Some(&existing.provider_instance_id),
+                active_model: Some(&existing.model),
+                active_runtime_mode: Some(existing.runtime_mode),
+                active_cwd: existing.cwd.as_deref(),
+                last_session_provider_instance_id: Some(&existing.provider_instance_id),
+                target_provider_instance_id: provider_instance_id,
+                target_model: &requested_model,
+                target_runtime_mode: requested_runtime_mode,
+                target_cwd: requested_cwd.as_deref(),
+                supports_model_switch_in_session: existing
+                    .adapter
+                    .capabilities()
+                    .sessions
+                    .supports_model_switch_in_session,
+            });
+            match transition {
+                ProviderSessionTransition::ReuseInPlace => {
+                    return Ok((existing.session_id.clone(), Arc::clone(&existing.adapter)));
+                }
+                ProviderSessionTransition::RestartAndResume => {
+                    // Close live process and resume native_thread_id.
+                }
+                ProviderSessionTransition::HandoffFreshSession => {
+                    input.native_thread_id = None;
+                }
+            }
         }
 
         if let Some(stale) = map.remove(thread_id) {
@@ -447,6 +520,7 @@ impl ProviderSessionManager {
             ActiveSession {
                 session_id: session_id.clone(),
                 provider_instance_id: provider_instance_id.clone(),
+                model: requested_model,
                 runtime_mode,
                 cwd: requested_cwd,
                 adapter: Arc::clone(&adapter),
@@ -1142,17 +1216,37 @@ async fn execute_effect(
                 env,
             };
 
-            let is_provider_switch = latest_session
-                .as_ref()
-                .is_some_and(|session| session.provider_instance_id != run.provider_instance_id);
-            let same_provider_as_last_session = match latest_session.as_ref() {
-                Some(session) => session.provider_instance_id == run.provider_instance_id,
-                None => thread.provider_instance_id == run.provider_instance_id,
-            };
-            let resume_native_thread_id = if same_provider_as_last_session {
-                thread.active_provider_thread_id.clone()
-            } else {
-                None
+            let supports_model_switch = registry
+                .get(&run.provider_instance_id)
+                .is_some_and(|reg| reg.adapter.capabilities().sessions.supports_model_switch_in_session);
+            let transition = decide_session_transition(&ProviderSessionTransitionInput {
+                active_provider_instance_id: None,
+                active_model: None,
+                active_runtime_mode: None,
+                active_cwd: None,
+                last_session_provider_instance_id: latest_session
+                    .as_ref()
+                    .map(|session| &session.provider_instance_id),
+                target_provider_instance_id: &run.provider_instance_id,
+                target_model: &run.model_selection.model,
+                target_runtime_mode: run.runtime_mode,
+                target_cwd: policy.cwd.as_deref(),
+                supports_model_switch_in_session: supports_model_switch,
+            });
+            let is_provider_switch =
+                transition == ProviderSessionTransition::HandoffFreshSession;
+            let resume_native_thread_id = match transition {
+                ProviderSessionTransition::HandoffFreshSession => None,
+                ProviderSessionTransition::ReuseInPlace
+                | ProviderSessionTransition::RestartAndResume => {
+                    if latest_session.is_none()
+                        && thread.provider_instance_id != run.provider_instance_id
+                    {
+                        None
+                    } else {
+                        thread.active_provider_thread_id.clone()
+                    }
+                }
             };
 
             let is_fork_first_turn = thread.lineage.relationship_to_parent
@@ -1461,6 +1555,8 @@ async fn execute_effect(
                 .unwrap_or_else(|| delegated_completion_text(task_id));
             let mut steered = false;
 
+            let mut observer_run_id: Option<RunId> = None;
+
             if let Some(parent) = parent_thread
                 && let Some(active_run_id) = parent.active_run_id
                 && parent.status == ThreadStatus::Running
@@ -1471,7 +1567,7 @@ async fn execute_effect(
                     .dispatch(OrchestrationCommand::RunSteer {
                         command_id: cgear_contracts::CommandId::generate(),
                         thread_id: parent_thread_id.clone(),
-                        target_run_id: active_run_id,
+                        target_run_id: active_run_id.clone(),
                         text: text.clone(),
                         created_by: Actor::Agent,
                         creation_source: CreationSource::Server,
@@ -1479,15 +1575,17 @@ async fn execute_effect(
                     .await?;
                 if receipt.status == cgear_contracts::CommandReceiptStatus::Accepted {
                     steered = true;
+                    observer_run_id = Some(active_run_id);
                 }
             }
 
             if !steered {
+                let wake_run_id = RunId::generate();
                 orchestrator
                     .dispatch(OrchestrationCommand::RunSendMessage {
                         command_id: cgear_contracts::CommandId::generate(),
                         thread_id: parent_thread_id.clone(),
-                        run_id: RunId::generate(),
+                        run_id: wake_run_id.clone(),
                         text,
                         created_by: Actor::Agent,
                         creation_source: CreationSource::Server,
@@ -1497,6 +1595,7 @@ async fn execute_effect(
                         attachments: Vec::new(),
                     })
                     .await?;
+                observer_run_id = Some(wake_run_id);
             }
 
             let now = IsoDateTime::now();
@@ -1508,7 +1607,13 @@ async fn execute_effect(
             }
 
             if is_result_available {
-                orchestrator.mark_delegated_task_delivered(task_id).await?;
+                orchestrator
+                    .mark_delegated_task_delivered_by(task_id, observer_run_id.as_ref())
+                    .await?;
+            } else if let Some(ref obs_run) = observer_run_id {
+                orchestrator
+                    .mark_delegated_task_observed(task_id, obs_run)
+                    .await?;
             }
             Ok(())
         }

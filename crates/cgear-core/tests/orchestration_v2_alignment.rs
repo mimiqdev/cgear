@@ -339,6 +339,7 @@ async fn item2_parent_run_interrupt_keeps_delegated_children_alive() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();
@@ -498,6 +499,8 @@ async fn item5_inline_delegated_completion_and_failure_summary_with_truncation()
         has_pending_question: false,
         has_pending_approval: false,
         client_request_id: None,
+        wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+        observed_by_parent_run_id: None,
         created_at: IsoDateTime::now(),
         updated_at: IsoDateTime::now(),
         completed_at: Some(IsoDateTime::now()),
@@ -556,6 +559,7 @@ async fn item5_inline_delegated_completion_and_failure_summary_with_truncation()
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();
@@ -616,6 +620,7 @@ async fn item5_inline_delegated_completion_and_failure_summary_with_truncation()
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();
@@ -681,6 +686,7 @@ async fn item6_notify_delegated_question_wakes_parent_with_request_details() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();

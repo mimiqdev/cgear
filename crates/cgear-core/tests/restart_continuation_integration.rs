@@ -441,6 +441,7 @@ async fn delegated_child_restart_continuation_restores_task_and_wakes_parent() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();

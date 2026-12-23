@@ -380,6 +380,7 @@ async fn item1_developer_instructions_parent_child_and_custom_settings() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .expect("create delegated task");

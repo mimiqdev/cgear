@@ -12,6 +12,7 @@ import type {
   ProviderStatus,
   RuntimeMode,
   ScheduledTaskRecord,
+  ScheduledThreadStrategy,
   ServerSettings,
   WorkspaceMode,
 } from "../contracts";
@@ -149,6 +150,59 @@ const SCHEDULE_KIND_ITEMS = [
   { value: "one-shot", title: "One-shot ISO" },
 ];
 
+const AUTO_COMPACT_ITEMS = [
+  { value: "off", title: "Off" },
+  { value: "60000", title: "60k tokens" },
+  { value: "100000", title: "100k tokens" },
+  { value: "150000", title: "150k tokens" },
+  { value: "200000", title: "200k tokens" },
+];
+
+function autoCompactValue(tokens: number | null): string {
+  if (tokens === null || tokens <= 0) return "off";
+  return String(tokens);
+}
+
+function autoCompactLabel(tokens: number | null): string {
+  if (tokens === null || tokens <= 0) return "Off";
+  const match = AUTO_COMPACT_ITEMS.find((item) => item.value === String(tokens));
+  if (match !== undefined) return match.title;
+  return `${Math.round(tokens / 1000)}k tokens`;
+}
+
+const SCHEDULED_THREAD_STRATEGY_ITEMS = [
+  { value: "reuse", title: "Reuse thread" },
+  { value: "new_thread", title: "New thread per run" },
+];
+
+function threadStrategyLabel(strategy: ScheduledThreadStrategy): string {
+  return strategy === "new_thread" ? "New thread per run" : "Reuse thread";
+}
+
+function threadStrategyBadgeLabel(strategy: ScheduledThreadStrategy | undefined): string {
+  return strategy === "new_thread" ? "New thread" : "Reuse thread";
+}
+
+const DEFAULT_OVERRIDE_VALUE = "__default__";
+
+const OPTIONAL_RUNTIME_MODE_ITEMS = [
+  { value: DEFAULT_OVERRIDE_VALUE, title: "Server default" },
+  ...RUNTIME_MODE_ITEMS,
+];
+
+const OPTIONAL_WORKSPACE_MODE_ITEMS = [
+  { value: DEFAULT_OVERRIDE_VALUE, title: "Server default" },
+  ...WORKSPACE_MODE_ITEMS,
+];
+
+function optionalRuntimeModeLabel(mode: RuntimeMode | null): string {
+  return mode === null ? "Server default" : runtimeModeLabel(mode);
+}
+
+function optionalWorkspaceModeLabel(mode: WorkspaceMode | null): string {
+  return mode === null ? "Server default" : workspaceModeLabel(mode);
+}
+
 interface KeybindingEntry {
   readonly keys: string;
   readonly action: string;
@@ -192,6 +246,7 @@ const DEFAULT_SETTINGS: ServerSettings = {
   agyBin: null,
   agyGeminiDir: null,
   customInstructions: null,
+  autoCompactThresholdTokens: null,
 };
 
 function workspaceModeLabel(mode: WorkspaceMode): string {
@@ -549,6 +604,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const defaultRuntimeMode = signal<RuntimeMode>(DEFAULT_SETTINGS.defaultRuntimeMode);
   const defaultWorkspaceMode = signal<WorkspaceMode>(DEFAULT_SETTINGS.defaultWorkspaceMode);
   const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
+  const autoCompactThresholdTokens = signal<number | null>(
+    DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
+  );
   const customInstructions = signal("");
   const generalError = signal<string | null>(null);
   const generalSuccess = signal<string | null>(null);
@@ -610,6 +668,19 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const taskNewScheduleKind = signal<ScheduleKind>("cron");
   const taskNewScheduleValue = signal("");
   const taskNewPrompt = signal("");
+  const taskNewThreadStrategy = signal<ScheduledThreadStrategy>("reuse");
+  const taskNewRuntimeMode = signal<RuntimeMode | null>(null);
+  const taskNewWorkspaceMode = signal<WorkspaceMode | null>(null);
+
+  const editingTaskId = signal<string | null>(null);
+  const editTaskName = signal("");
+  const editTaskScheduleKind = signal<ScheduleKind>("cron");
+  const editTaskScheduleValue = signal("");
+  const editTaskPrompt = signal("");
+  const editTaskThreadStrategy = signal<ScheduledThreadStrategy>("reuse");
+  const editTaskRuntimeMode = signal<RuntimeMode | null>(null);
+  const editTaskWorkspaceMode = signal<WorkspaceMode | null>(null);
+  const editTaskSaving = signal(false);
 
   let loadGeneration = 0;
   let lastLoadKey = "";
@@ -624,6 +695,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     defaultRuntimeMode.set(loaded.defaultRuntimeMode);
     defaultWorkspaceMode.set(loaded.defaultWorkspaceMode);
     autoTitleEnabled.set(loaded.autoTitleEnabled);
+    autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
     customInstructions.set(loaded.customInstructions ?? "");
     piBin.set(loaded.piBin ?? "");
     codexBin.set(loaded.codexBin ?? "");
@@ -722,6 +794,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (!open) {
       lastLoadKey = "";
       searchQuery.set("");
+      editingTaskId.set(null);
       savedPill.set(false);
       if (savedPillTimer !== null) {
         clearTimeout(savedPillTimer);
@@ -733,6 +806,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (key === lastLoadKey) return;
     lastLoadKey = key;
     generatedInvite.set(null);
+    editingTaskId.set(null);
     if (envId === null) {
       loadGeneration += 1;
       resetFeedback();
@@ -849,6 +923,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
           defaultRuntimeMode: defaultRuntimeMode(),
           defaultWorkspaceMode: defaultWorkspaceMode(),
           autoTitleEnabled: autoTitleEnabled(),
+          autoCompactThresholdTokens: autoCompactThresholdTokens(),
         };
         const saved = await props.registry.saveServerSettings(envId, payload);
         settingsBase.set(saved);
@@ -1159,11 +1234,76 @@ export function SettingsDialog(props: SettingsDialogProps) {
     try {
       await props.registry.deleteScheduledTask(envId, task.id);
       scheduledTasks.update((list) => list.filter((item) => item.id !== task.id));
+      if (editingTaskId() === task.id) editingTaskId.set(null);
       tasksSuccess.set(`Deleted "${task.name}".`);
     } catch (error) {
       tasksError.set(describeError(error));
     } finally {
       taskBusyId.set(null);
+    }
+  };
+
+  const toggleEditTask = (task: ScheduledTaskRecord) => {
+    tasksError.set(null);
+    tasksSuccess.set(null);
+    if (editingTaskId() === task.id) {
+      editingTaskId.set(null);
+      return;
+    }
+    const isOneShot =
+      (task.cronExpression === null || task.cronExpression.trim() === "") &&
+      task.runAt !== null &&
+      task.runAt.trim() !== "";
+    editTaskName.set(task.name);
+    editTaskPrompt.set(task.prompt);
+    editTaskScheduleKind.set(isOneShot ? "one-shot" : "cron");
+    editTaskScheduleValue.set(isOneShot ? (task.runAt ?? "") : (task.cronExpression ?? ""));
+    editTaskThreadStrategy.set(task.threadStrategy ?? "reuse");
+    editTaskRuntimeMode.set(task.runtimeMode ?? null);
+    editTaskWorkspaceMode.set(task.workspaceMode ?? null);
+    editingTaskId.set(task.id);
+  };
+
+  const saveEditTask = async (task: ScheduledTaskRecord) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || editTaskSaving()) return;
+    const prompt = editTaskPrompt().trim();
+    if (prompt === "") {
+      tasksError.set("Prompt is required for a scheduled task.");
+      return;
+    }
+    const scheduleValue = editTaskScheduleValue().trim();
+    if (scheduleValue === "") {
+      tasksError.set(
+        editTaskScheduleKind() === "cron"
+          ? "Cron expression is required (e.g. 0 9 * * *)."
+          : "One-shot ISO timestamp is required (e.g. 2026-12-24T09:00:00Z).",
+      );
+      return;
+    }
+    const name = editTaskName().trim();
+    editTaskSaving.set(true);
+    tasksError.set(null);
+    tasksSuccess.set(null);
+    try {
+      const updated = await props.registry.updateScheduledTask(envId, task.id, {
+        ...(name !== "" ? { name } : {}),
+        prompt,
+        cronExpression: editTaskScheduleKind() === "cron" ? scheduleValue : null,
+        runAt: editTaskScheduleKind() === "one-shot" ? scheduleValue : null,
+        threadStrategy: editTaskThreadStrategy(),
+        runtimeMode: editTaskRuntimeMode(),
+        workspaceMode: editTaskWorkspaceMode(),
+      });
+      scheduledTasks.update((list) =>
+        list.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      editingTaskId.set(null);
+      tasksSuccess.set(`Updated "${updated.name}".`);
+    } catch (error) {
+      tasksError.set(describeError(error));
+    } finally {
+      editTaskSaving.set(false);
     }
   };
 
@@ -1197,11 +1337,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
         cronExpression: taskNewScheduleKind() === "cron" ? scheduleValue : null,
         runAt: taskNewScheduleKind() === "one-shot" ? scheduleValue : null,
         enabled: true,
+        threadStrategy: taskNewThreadStrategy(),
+        ...(taskNewRuntimeMode() !== null ? { runtimeMode: taskNewRuntimeMode() } : {}),
+        ...(taskNewWorkspaceMode() !== null ? { workspaceMode: taskNewWorkspaceMode() } : {}),
       });
       scheduledTasks.update((list) => [...list, created]);
       taskNewName.set("");
       taskNewScheduleValue.set("");
       taskNewPrompt.set("");
+      taskNewThreadStrategy.set("reuse");
+      taskNewRuntimeMode.set(null);
+      taskNewWorkspaceMode.set(null);
       tasksSuccess.set(`Created "${created.name}".`);
     } catch (error) {
       tasksError.set(describeError(error));
@@ -1487,6 +1633,40 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             }}
                             accessibilityLabel="Auto title enabled"
                             testID="settings-auto-title"
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        title="Auto-compact threshold"
+                        description="Automatically compact idle threads once cumulative token usage crosses this threshold."
+                        control={
+                          <Select
+                            items={AUTO_COMPACT_ITEMS}
+                            value={autoCompactValue(autoCompactThresholdTokens())}
+                            onChange={({ value }) => {
+                              if (value === null) return;
+                              if (value === "off") {
+                                autoCompactThresholdTokens.set(null);
+                                saveGeneralDefaults();
+                                return;
+                              }
+                              const parsed = Number(value);
+                              if (Number.isFinite(parsed) && parsed > 0) {
+                                autoCompactThresholdTokens.set(parsed);
+                                saveGeneralDefaults();
+                              }
+                            }}
+                            accessibilityLabel="Auto-compact threshold"
+                            testID="settings-auto-compact-threshold"
+                            trigger={
+                              <SelectTrigger
+                                label={autoCompactLabel(autoCompactThresholdTokens())}
+                                minWidth={140}
+                                maxWidth={190}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                           />
                         }
                       />
@@ -2171,6 +2351,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                         )}
                                       </If>
                                     </If>
+                                    <UiBadge
+                                      label={threadStrategyBadgeLabel(task().threadStrategy)}
+                                      tone="neutral"
+                                    />
+                                    <If when={task().runtimeMode}>
+                                      {(mode) => (
+                                        <UiBadge label={mode()} tone="neutral" mono />
+                                      )}
+                                    </If>
+                                    <If when={task().workspaceMode}>
+                                      {(mode) => (
+                                        <UiBadge label={mode()} tone="neutral" mono />
+                                      )}
+                                    </If>
                                   </View>
                                   <Text class="text-xs text-foreground/90 select-text">
                                     {task().prompt}
@@ -2186,12 +2380,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                     )}
                                   </If>
                                 </View>
-                                <SettingsSwitch
-                                  checked={task().enabled}
-                                  onChange={(checked) => void toggleScheduledTask(task(), checked)}
-                                  accessibilityLabel={`Toggle ${task().name}`}
-                                  testID={`settings-task-toggle-${task().id}`}
-                                />
+                                <View class="shrink-0 flex-row items-center gap-2">
+                                  <UiIconButton
+                                    icon="pencil"
+                                    size="xs"
+                                    active={editingTaskId() === task().id}
+                                    accessibilityLabel={`Edit ${task().name}`}
+                                    onPress={() => toggleEditTask(task())}
+                                    testID={`schedule-edit-${task().id}`}
+                                  />
+                                  <SettingsSwitch
+                                    checked={task().enabled}
+                                    onChange={(checked) => void toggleScheduledTask(task(), checked)}
+                                    accessibilityLabel={`Toggle ${task().name}`}
+                                    testID={`settings-task-toggle-${task().id}`}
+                                  />
+                                </View>
                               </View>
 
                               <View class="flex-row items-center gap-2">
@@ -2214,6 +2418,179 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                   testID={`settings-task-delete-${task().id}`}
                                 />
                               </View>
+
+                              <If when={editingTaskId() === task().id}>
+                                <View class="mt-1 gap-2.5 rounded-lg border border-border/70 bg-muted/25 p-3">
+                                  <View class="flex-row flex-wrap items-start gap-2.5">
+                                    <View class="flex-1 min-w-0">
+                                      <SettingsField
+                                        label="Task name"
+                                        value={editTaskName()}
+                                        onChange={editTaskName.set}
+                                        placeholder="e.g. Daily repo triage"
+                                        testID={`schedule-edit-name-${task().id}`}
+                                      />
+                                    </View>
+                                    <View class="gap-1">
+                                      <Text class="text-xs font-medium text-muted-foreground">
+                                        Schedule mode
+                                      </Text>
+                                      <Select
+                                        items={SCHEDULE_KIND_ITEMS}
+                                        value={editTaskScheduleKind()}
+                                        onChange={({ value }) => {
+                                          if (value === "cron" || value === "one-shot") {
+                                            editTaskScheduleKind.set(value);
+                                          }
+                                        }}
+                                        accessibilityLabel="Edit schedule mode"
+                                        trigger={
+                                          <SelectTrigger
+                                            label={
+                                              editTaskScheduleKind() === "cron"
+                                                ? "Cron expression"
+                                                : "One-shot ISO"
+                                            }
+                                            minWidth={140}
+                                            maxWidth={176}
+                                          />
+                                        }
+                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                                      />
+                                    </View>
+                                  </View>
+
+                                  <SettingsField
+                                    label={
+                                      editTaskScheduleKind() === "cron"
+                                        ? "Cron expression"
+                                        : "Run at (ISO timestamp)"
+                                    }
+                                    value={editTaskScheduleValue()}
+                                    onChange={editTaskScheduleValue.set}
+                                    placeholder={
+                                      editTaskScheduleKind() === "cron"
+                                        ? "0 9 * * *"
+                                        : "2026-12-24T09:00:00Z"
+                                    }
+                                    mono
+                                    testID={`schedule-edit-value-${task().id}`}
+                                  />
+
+                                  <View class="flex-row flex-wrap items-start gap-2.5">
+                                    <View class="gap-1">
+                                      <Text class="text-xs font-medium text-muted-foreground">
+                                        Thread strategy
+                                      </Text>
+                                      <Select
+                                        items={SCHEDULED_THREAD_STRATEGY_ITEMS}
+                                        value={editTaskThreadStrategy()}
+                                        onChange={({ value }) => {
+                                          if (value === "reuse" || value === "new_thread") {
+                                            editTaskThreadStrategy.set(value);
+                                          }
+                                        }}
+                                        accessibilityLabel="Edit thread strategy"
+                                        trigger={
+                                          <SelectTrigger
+                                            label={threadStrategyLabel(editTaskThreadStrategy())}
+                                            minWidth={148}
+                                            maxWidth={190}
+                                          />
+                                        }
+                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                                      />
+                                    </View>
+                                    <View class="gap-1">
+                                      <Text class="text-xs font-medium text-muted-foreground">
+                                        Runtime mode
+                                      </Text>
+                                      <Select
+                                        items={OPTIONAL_RUNTIME_MODE_ITEMS}
+                                        value={editTaskRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
+                                        onChange={({ value }) => {
+                                          if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                            editTaskRuntimeMode.set(null);
+                                          } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
+                                            editTaskRuntimeMode.set(value as RuntimeMode);
+                                          }
+                                        }}
+                                        accessibilityLabel="Edit runtime mode"
+                                        trigger={
+                                          <SelectTrigger
+                                            label={optionalRuntimeModeLabel(editTaskRuntimeMode())}
+                                            minWidth={148}
+                                            maxWidth={210}
+                                          />
+                                        }
+                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                                      />
+                                    </View>
+                                    <View class="gap-1">
+                                      <Text class="text-xs font-medium text-muted-foreground">
+                                        Workspace mode
+                                      </Text>
+                                      <Select
+                                        items={OPTIONAL_WORKSPACE_MODE_ITEMS}
+                                        value={editTaskWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
+                                        onChange={({ value }) => {
+                                          if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                            editTaskWorkspaceMode.set(null);
+                                          } else if (
+                                            WORKSPACE_MODES.includes(value as WorkspaceMode)
+                                          ) {
+                                            editTaskWorkspaceMode.set(value as WorkspaceMode);
+                                          }
+                                        }}
+                                        accessibilityLabel="Edit workspace mode"
+                                        trigger={
+                                          <SelectTrigger
+                                            label={optionalWorkspaceModeLabel(
+                                              editTaskWorkspaceMode(),
+                                            )}
+                                            minWidth={148}
+                                            maxWidth={210}
+                                          />
+                                        }
+                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                                      />
+                                    </View>
+                                  </View>
+
+                                  <SettingsField
+                                    label="Prompt"
+                                    value={editTaskPrompt()}
+                                    onChange={editTaskPrompt.set}
+                                    placeholder="Summarize failing checks and open PRs…"
+                                    multiline
+                                    minHeight={72}
+                                    testID={`schedule-edit-prompt-${task().id}`}
+                                  />
+
+                                  <View class="flex-row items-center justify-end gap-2 pt-0.5">
+                                    <UiButton
+                                      size="xs"
+                                      variant="ghost"
+                                      label="Cancel"
+                                      disabled={editTaskSaving()}
+                                      onPress={() => editingTaskId.set(null)}
+                                    />
+                                    <UiButton
+                                      size="xs"
+                                      variant="primary"
+                                      label={editTaskSaving() ? "Saving…" : "Save changes"}
+                                      busy={editTaskSaving()}
+                                      disabled={editTaskSaving()}
+                                      onPress={() => void saveEditTask(task())}
+                                      testID={`schedule-edit-save-${task().id}`}
+                                    />
+                                  </View>
+                                </View>
+                              </If>
                             </View>
                           )}
                         </Each>
@@ -2313,6 +2690,88 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             testID="settings-task-new-schedule-value"
                             width={220}
                             mono
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        title="Thread strategy"
+                        description="Reuse the same thread across runs or create a fresh thread each time."
+                        control={
+                          <Select
+                            items={SCHEDULED_THREAD_STRATEGY_ITEMS}
+                            value={taskNewThreadStrategy()}
+                            onChange={({ value }) => {
+                              if (value === "reuse" || value === "new_thread") {
+                                taskNewThreadStrategy.set(value);
+                              }
+                            }}
+                            accessibilityLabel="Task thread strategy"
+                            testID="settings-task-new-thread-strategy"
+                            trigger={
+                              <SelectTrigger
+                                label={threadStrategyLabel(taskNewThreadStrategy())}
+                                minWidth={160}
+                                maxWidth={220}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        title="Runtime mode"
+                        description="Optional permission mode override for scheduled runs."
+                        control={
+                          <Select
+                            items={OPTIONAL_RUNTIME_MODE_ITEMS}
+                            value={taskNewRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
+                            onChange={({ value }) => {
+                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                taskNewRuntimeMode.set(null);
+                              } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
+                                taskNewRuntimeMode.set(value as RuntimeMode);
+                              }
+                            }}
+                            accessibilityLabel="Task runtime mode"
+                            testID="settings-task-new-runtime-mode"
+                            trigger={
+                              <SelectTrigger
+                                label={optionalRuntimeModeLabel(taskNewRuntimeMode())}
+                                minWidth={160}
+                                maxWidth={220}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        title="Workspace mode"
+                        description="Optional workspace isolation override for scheduled runs."
+                        control={
+                          <Select
+                            items={OPTIONAL_WORKSPACE_MODE_ITEMS}
+                            value={taskNewWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
+                            onChange={({ value }) => {
+                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                taskNewWorkspaceMode.set(null);
+                              } else if (WORKSPACE_MODES.includes(value as WorkspaceMode)) {
+                                taskNewWorkspaceMode.set(value as WorkspaceMode);
+                              }
+                            }}
+                            accessibilityLabel="Task workspace mode"
+                            testID="settings-task-new-workspace-mode"
+                            trigger={
+                              <SelectTrigger
+                                label={optionalWorkspaceModeLabel(taskNewWorkspaceMode())}
+                                minWidth={160}
+                                maxWidth={220}
+                              />
+                            }
+                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                           />
                         }
                       />

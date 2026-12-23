@@ -145,6 +145,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         agy_bin: None,
         agy_gemini_dir: Some("/tmp/agy".to_owned()),
         custom_instructions: Some("Be concise.".to_owned()),
+        auto_compact_threshold_tokens: None,
     };
     SettingsStore::save_server_settings(db.connection(), &settings).expect("save settings");
     assert_eq!(
@@ -212,6 +213,10 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         run_at: None,
         prompt: "Do the thing".to_owned(),
         enabled: true,
+        thread_strategy: cgear_contracts::ScheduledThreadStrategy::Reuse,
+        model_selection: None,
+        runtime_mode: None,
+        workspace_mode: None,
         last_run_at: None,
         next_run_at: None,
         last_error: None,

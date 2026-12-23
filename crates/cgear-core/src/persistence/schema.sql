@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS runs (
     error TEXT,
     attachments_json TEXT,
     usage_json TEXT,
+    queue_order INTEGER,
     UNIQUE (thread_id, ordinal)
 );
 
@@ -149,6 +150,8 @@ CREATE TABLE IF NOT EXISTS delegated_tasks (
     has_pending_question INTEGER NOT NULL DEFAULT 0,
     has_pending_approval INTEGER NOT NULL DEFAULT 0,
     client_request_id TEXT,
+    wake_policy TEXT NOT NULL DEFAULT 'on_complete',
+    observed_by_parent_run_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT
@@ -389,6 +392,10 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     run_at TEXT,
     prompt TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
+    thread_strategy TEXT NOT NULL DEFAULT 'reuse',
+    model_selection_json TEXT,
+    runtime_mode TEXT,
+    workspace_mode TEXT,
     last_run_at TEXT,
     next_run_at TEXT,
     last_error TEXT,

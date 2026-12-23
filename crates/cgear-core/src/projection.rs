@@ -2,17 +2,19 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, EffectLane, EnvironmentId, InteractionMode, IsoDateTime, LinkOrigin,
-    ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderDriverKind,
-    ProviderInstanceId, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
-    SessionId, ThreadHandoffRecord, ThreadId, ThreadLineage, ThreadRelationship, ThreadShell,
-    ThreadStatus, TurnItem, TurnItemId, WorkspaceBinding,
+    DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, InteractionMode,
+    IsoDateTime, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
+    ProjectShell, ProviderDriverKind, ProviderInstanceId, RequestId, RunId, RunRecord, RunStatus,
+    RuntimeMode, RuntimeRequest, SessionId, ThreadHandoffRecord, ThreadId, ThreadItemsPage,
+    ThreadLineage, ThreadRelationship, ThreadShell, ThreadStatus, TurnItem, TurnItemId,
+    WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub const DEFAULT_EVENT_RETENTION: i64 = 2_000;
+pub const DEFAULT_INITIAL_THREAD_ITEMS_LIMIT: usize = 150;
 const META_ENVIRONMENT_ID: &str = "environment_id";
 const META_ENVIRONMENT_NAME: &str = "environment_name";
 const META_PRUNED_THROUGH_SEQ: &str = "events_pruned_through_seq";
@@ -595,7 +597,12 @@ impl ProjectionStore {
             return Ok(None);
         };
         let runs = Self::list_runs(conn, thread_id)?;
-        let items = Self::list_turn_items(conn, thread_id)?;
+        let page = Self::list_turn_items_page(
+            conn,
+            thread_id,
+            None,
+            DEFAULT_INITIAL_THREAD_ITEMS_LIMIT,
+        )?;
         let pending_requests = Self::list_pending_requests(conn, thread_id)?;
         let delegated_tasks = Self::list_delegated_tasks(conn, thread_id)?;
         let checkpoints = Self::list_checkpoints(conn, thread_id)?;
@@ -603,10 +610,13 @@ impl ProjectionStore {
         Ok(Some(cgear_contracts::ThreadDetail {
             thread,
             runs,
-            items,
+            items: page.items,
             pending_requests,
             delegated_tasks,
             checkpoints,
+            has_earlier_items: page.has_earlier_items,
+            total_item_count: page.total_item_count,
+            earliest_loaded_item_id: page.earliest_loaded_item_id,
             seq,
         }))
     }
@@ -680,7 +690,7 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json
+                    attachments_json, usage_json, queue_order
              FROM runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_run_row)?;
@@ -696,7 +706,7 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json
+                    attachments_json, usage_json, queue_order
              FROM runs WHERE status IN ('queued', 'running') ORDER BY requested_at ASC",
         )?;
         let rows = stmt.query_map([], map_run_row)?;
@@ -712,7 +722,7 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json
+                    attachments_json, usage_json, queue_order
              FROM runs WHERE id = ?1",
             [run_id.as_str()],
             map_run_row,
@@ -744,8 +754,8 @@ impl ProjectionStore {
                 id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                 runtime_mode, interaction_mode, created_by, creation_source,
                 parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                attachments_json, usage_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                attachments_json, usage_json, queue_order
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 model_selection_json = excluded.model_selection_json,
@@ -755,7 +765,8 @@ impl ProjectionStore {
                 completed_at = excluded.completed_at,
                 error = excluded.error,
                 attachments_json = excluded.attachments_json,
-                usage_json = excluded.usage_json",
+                usage_json = excluded.usage_json,
+                queue_order = excluded.queue_order",
             params![
                 run.id.as_str(),
                 run.thread_id.as_str(),
@@ -775,6 +786,7 @@ impl ProjectionStore {
                 run.error,
                 attachments_json,
                 usage_json,
+                run.queue_order,
             ],
         )?;
         Ok(())
@@ -791,6 +803,111 @@ impl ProjectionStore {
             out.push(serde_json::from_str(&json)?);
         }
         Ok(out)
+    }
+
+    /// Returns a chronologically ordered page of turn items for `thread_id`.
+    /// When `before_item_id` is `None`, returns the latest `limit` items.
+    /// When `before_item_id` is `Some(id)`, returns up to `limit` items strictly before that item.
+    pub fn list_turn_items_page(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        before_item_id: Option<&str>,
+        limit: usize,
+    ) -> Result<ThreadItemsPage> {
+        let total_item_count = Self::count_turn_items(conn, thread_id)? as usize;
+        if limit == 0 {
+            let has_earlier_items = match before_item_id {
+                None => total_item_count > 0,
+                Some(cursor_id) => {
+                    let cursor_ordinal: Option<i64> = conn
+                        .query_row(
+                            "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
+                            params![thread_id.as_str(), cursor_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match cursor_ordinal {
+                        Some(ord) => {
+                            let count_before: i64 = conn.query_row(
+                                "SELECT COUNT(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
+                                params![thread_id.as_str(), ord],
+                                |row| row.get(0),
+                            )?;
+                            count_before > 0
+                        }
+                        None => false,
+                    }
+                }
+            };
+            return Ok(ThreadItemsPage {
+                items: Vec::new(),
+                has_earlier_items,
+                total_item_count,
+                earliest_loaded_item_id: None,
+            });
+        }
+
+        let fetch_limit = (limit.saturating_add(1)) as i64;
+        let mut raw_rows: Vec<(String, String)> = Vec::new();
+        if let Some(cursor_id) = before_item_id {
+            let cursor_ordinal: Option<i64> = conn
+                .query_row(
+                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
+                    params![thread_id.as_str(), cursor_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(ord) = cursor_ordinal else {
+                return Ok(ThreadItemsPage {
+                    items: Vec::new(),
+                    has_earlier_items: false,
+                    total_item_count,
+                    earliest_loaded_item_id: None,
+                });
+            };
+            let mut stmt = conn.prepare(
+                "SELECT id, payload_json FROM turn_items
+                 WHERE thread_id = ?1 AND ordinal < ?2
+                 ORDER BY ordinal DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str(), ord, fetch_limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, payload_json FROM turn_items
+                 WHERE thread_id = ?1
+                 ORDER BY ordinal DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str(), fetch_limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        }
+
+        let has_earlier_items = raw_rows.len() > limit;
+        if has_earlier_items {
+            raw_rows.truncate(limit);
+        }
+        raw_rows.reverse();
+
+        let earliest_loaded_item_id = raw_rows.first().map(|(id, _)| TurnItemId::new(id.clone()));
+        let mut items = Vec::with_capacity(raw_rows.len());
+        for (_, json) in raw_rows {
+            items.push(serde_json::from_str(&json)?);
+        }
+
+        Ok(ThreadItemsPage {
+            items,
+            has_earlier_items,
+            total_item_count,
+            earliest_loaded_item_id,
+        })
     }
 
     pub fn get_turn_item(conn: &Connection, item_id: &TurnItemId) -> Result<Option<TurnItem>> {
@@ -950,7 +1067,8 @@ impl ProjectionStore {
             "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
-                    client_request_id, created_at, updated_at, completed_at
+                    client_request_id, wake_policy, observed_by_parent_run_id,
+                    created_at, updated_at, completed_at
              FROM delegated_tasks WHERE parent_thread_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([parent_thread_id.as_str()], map_delegated_task_row)?;
@@ -969,7 +1087,8 @@ impl ProjectionStore {
             "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
-                    client_request_id, created_at, updated_at, completed_at
+                    client_request_id, wake_policy, observed_by_parent_run_id,
+                    created_at, updated_at, completed_at
              FROM delegated_tasks WHERE task_id = ?1",
             [task_id.as_str()],
             map_delegated_task_row,
@@ -986,7 +1105,8 @@ impl ProjectionStore {
             "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
-                    client_request_id, created_at, updated_at, completed_at
+                    client_request_id, wake_policy, observed_by_parent_run_id,
+                    created_at, updated_at, completed_at
              FROM delegated_tasks WHERE child_thread_id = ?1 ORDER BY created_at DESC LIMIT 1",
             [child_thread_id.as_str()],
             map_delegated_task_row,
@@ -1004,7 +1124,8 @@ impl ProjectionStore {
             "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
-                    client_request_id, created_at, updated_at, completed_at
+                    client_request_id, wake_policy, observed_by_parent_run_id,
+                    created_at, updated_at, completed_at
              FROM delegated_tasks WHERE parent_run_id = ?1 AND client_request_id = ?2",
             params![parent_run_id.as_str(), client_request_id],
             map_delegated_task_row,
@@ -1022,14 +1143,16 @@ impl ProjectionStore {
         let interaction_mode = enum_to_str(&task.interaction_mode)?;
         let work_state = enum_to_str(&task.work_state)?;
         let status = enum_to_str(&task.status)?;
+        let wake_policy = enum_to_str(&task.wake_policy)?;
 
         tx.execute(
             "INSERT INTO delegated_tasks (
                 task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
                 title, role, model_selection_json, runtime_mode, interaction_mode,
                 work_state, status, summary, has_pending_question, has_pending_approval,
-                client_request_id, created_at, updated_at, completed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                client_request_id, wake_policy, observed_by_parent_run_id,
+                created_at, updated_at, completed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(task_id) DO UPDATE SET
                 child_run_id = excluded.child_run_id,
                 work_state = excluded.work_state,
@@ -1037,6 +1160,8 @@ impl ProjectionStore {
                 summary = excluded.summary,
                 has_pending_question = excluded.has_pending_question,
                 has_pending_approval = excluded.has_pending_approval,
+                wake_policy = excluded.wake_policy,
+                observed_by_parent_run_id = excluded.observed_by_parent_run_id,
                 updated_at = excluded.updated_at,
                 completed_at = excluded.completed_at",
             params![
@@ -1056,6 +1181,8 @@ impl ProjectionStore {
                 i64::from(task.has_pending_question),
                 i64::from(task.has_pending_approval),
                 task.client_request_id,
+                wake_policy,
+                task.observed_by_parent_run_id.as_ref().map(RunId::as_str),
                 task.created_at.as_str(),
                 task.updated_at.as_str(),
                 task.completed_at.as_ref().map(IsoDateTime::as_str),
@@ -1625,6 +1752,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         .map(|raw| serde_json::from_str(&raw))
         .transpose()
         .map_err(|error| from_sql_err(error.into()))?;
+    let queue_order: Option<i64> = row.get(18)?;
 
     Ok(RunRecord {
         id: RunId::new(row.get::<_, String>(0)?),
@@ -1645,6 +1773,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         error: row.get(15)?,
         attachments,
         usage,
+        queue_order,
     })
 }
 
@@ -1660,7 +1789,13 @@ fn map_delegated_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delegated
         enum_from_str(&row.get::<_, String>(10)?).map_err(from_sql_err)?;
     let status: RunStatus =
         enum_from_str(&row.get::<_, String>(11)?).map_err(from_sql_err)?;
-    let completed_at: Option<String> = row.get(18)?;
+    let wake_policy_raw: Option<String> = row.get(16)?;
+    let wake_policy: DelegatedWakePolicy = match wake_policy_raw.as_deref() {
+        Some(raw) => enum_from_str(raw).map_err(from_sql_err)?,
+        None => DelegatedWakePolicy::OnComplete,
+    };
+    let observed_by_parent_run_id: Option<String> = row.get(17)?;
+    let completed_at: Option<String> = row.get(20)?;
 
     Ok(DelegatedTaskRecord {
         task_id: DelegatedTaskId::new(row.get::<_, String>(0)?),
@@ -1679,8 +1814,10 @@ fn map_delegated_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delegated
         has_pending_question: row.get::<_, i64>(13)? != 0,
         has_pending_approval: row.get::<_, i64>(14)? != 0,
         client_request_id: row.get(15)?,
-        created_at: IsoDateTime::new(row.get::<_, String>(16)?),
-        updated_at: IsoDateTime::new(row.get::<_, String>(17)?),
+        wake_policy,
+        observed_by_parent_run_id: observed_by_parent_run_id.map(RunId::new),
+        created_at: IsoDateTime::new(row.get::<_, String>(18)?),
+        updated_at: IsoDateTime::new(row.get::<_, String>(19)?),
         completed_at: completed_at.map(IsoDateTime::new),
     })
 }

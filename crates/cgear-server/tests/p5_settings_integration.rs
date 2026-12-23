@@ -596,7 +596,34 @@ async fn phase5_settings_mcp_scheduler_sessions_and_mcp_tool() {
     .await;
     assert_eq!(status, 200, "re-enable task failed: {body}");
 
-    // Run now creates a thread in the task's project and dispatches a run.
+    // PATCH edits name, prompt, cronExpr, strategy, modelSelection, runtimeMode, workspaceMode.
+    let (status, body) = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/scheduled-tasks/{task_id}"),
+        Some(&admin_token),
+        Some(&json!({
+            "name": "Nightly checks v2",
+            "prompt": "Run the nightly checks v2",
+            "cronExpr": "10 4 * * *",
+            "threadStrategy": "new_thread",
+            "modelSelection": { "instanceId": "mock", "model": "mock-model-v2", "options": [] },
+            "runtimeMode": "auto",
+            "workspaceMode": "shared"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "PATCH scheduled task failed: {body}");
+    let patched_task: Value = serde_json::from_str(&body).expect("patched task");
+    assert_eq!(patched_task["name"], "Nightly checks v2");
+    assert_eq!(patched_task["prompt"], "Run the nightly checks v2");
+    assert_eq!(patched_task["cronExpression"], "10 4 * * *");
+    assert_eq!(patched_task["threadStrategy"], "new_thread");
+    assert_eq!(patched_task["modelSelection"]["model"], "mock-model-v2");
+    assert_eq!(patched_task["runtimeMode"], "auto");
+    assert_eq!(patched_task["workspaceMode"], "shared");
+
+    // Run now twice under `new_thread` strategy -> creates two distinct threads with configured overrides.
     let (status, body) = http_request(
         addr,
         "POST",
@@ -605,26 +632,84 @@ async fn phase5_settings_mcp_scheduler_sessions_and_mcp_tool() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "run scheduled task now failed: {body}");
+    assert_eq!(status, 200, "run scheduled task now #1 failed: {body}");
     let ran: Value = serde_json::from_str(&body).expect("run-now json");
     let created_thread_id = ran["threadId"].as_str().expect("threadId").to_owned();
     let created_run_id = ran["runId"].as_str().expect("runId").to_owned();
     assert!(ran["task"]["lastRunAt"].as_str().is_some());
-    assert_eq!(ran["task"]["threadId"], created_thread_id);
-    let _ = created_run_id;
+    assert!(ran["task"]["threadId"].is_null(), "new_thread strategy must not bind threadId");
     let created_thread = ThreadId::new(created_thread_id.clone());
-    assert!(
-        orchestrator
-            .get_thread_shell(&created_thread)
-            .expect("get created thread")
-            .is_some()
-    );
     let detail = orchestrator
         .get_thread_detail(&created_thread)
         .expect("detail")
         .expect("thread detail");
-    assert_eq!(detail.thread.title, "Nightly checks");
+    assert_eq!(detail.thread.title, "Nightly checks v2");
+    assert_eq!(detail.thread.model_selection.model, "mock-model-v2");
+    assert_eq!(detail.thread.runtime_mode, RuntimeMode::Auto);
     assert!(detail.runs.iter().any(|run| run.id.as_str() == created_run_id));
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/api/scheduled-tasks/{task_id}/run"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "run scheduled task now #2 failed: {body}");
+    let ran2: Value = serde_json::from_str(&body).expect("run-now #2 json");
+    let created_thread_id_2 = ran2["threadId"].as_str().expect("threadId #2").to_owned();
+    assert_ne!(created_thread_id, created_thread_id_2, "new_thread must create fresh thread per run");
+
+    // GET /api/threads/{thread_id}/items supports backward paging.
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        &format!("/api/threads/{created_thread_id}/items?limit=10"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "GET /api/threads/.../items failed: {body}");
+    let page: Value = serde_json::from_str(&body).expect("items page json");
+    assert_eq!(page["hasEarlierItems"], false);
+    assert!(page["totalItemCount"].as_u64().unwrap() >= 1);
+    assert!(!page["items"].as_array().unwrap().is_empty());
+
+    // MCP delegate_task supports wakePolicy: "silent" and task_status stamps observedByParentRunId.
+    let delegated = mcp_call_tool(
+        addr,
+        &mcp_token,
+        20,
+        "delegate_task",
+        json!({
+            "task": "Quiet child check",
+            "title": "Silent MCP Child",
+            "wakePolicy": "silent"
+        }),
+    )
+    .await;
+    assert_eq!(delegated["isError"], false, "delegate_task silent failed: {delegated}");
+    assert_eq!(delegated["structuredContent"]["wakePolicy"], "silent");
+    let delegated_task_id = delegated["structuredContent"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    let status_res = mcp_call_tool(
+        addr,
+        &mcp_token,
+        21,
+        "task_status",
+        json!({ "taskId": delegated_task_id }),
+    )
+    .await;
+    assert_eq!(status_res["isError"], false, "task_status failed: {status_res}");
+    assert!(
+        status_res["structuredContent"]["observedByParentRunId"]
+            .as_str()
+            .is_some(),
+        "task_status must stamp observedByParentRunId: {status_res}"
+    );
 
     // One-shot task fires on scheduler tick and disables itself.
     let (status, body) = http_request(

@@ -397,6 +397,8 @@ function turnItemSearchText(item: TurnItem): string {
 
 export function Timeline(props: TimelineProps) {
   const stickToBottom = signal(true);
+  const loadingEarlier = signal(false);
+  const loadEarlierError = signal<string | null>(null);
   const forkError = signal<string | null>(null);
   const forkingRunId = signal<RunId | null>(null);
   const searchOpen = signal(false);
@@ -438,6 +440,20 @@ export function Timeline(props: TimelineProps) {
     return store()?.threads().find((entry) => entry.id === id) ?? null;
   });
   const items = computed(() => detail()?.items ?? []);
+  const hasEarlierItems = computed(() => detail()?.hasEarlierItems === true);
+  const remainingEarlierCount = computed<number | null>(() => {
+    const total = detail()?.totalItemCount;
+    if (typeof total !== "number" || !Number.isFinite(total)) return null;
+    const remaining = total - items().length;
+    return remaining > 0 ? remaining : null;
+  });
+  const loadEarlierLabel = computed(() => {
+    if (loadingEarlier()) return "Loading earlier…";
+    const remaining = remainingEarlierCount();
+    return remaining !== null
+      ? `Load earlier messages (${remaining} more)`
+      : "Load earlier messages";
+  });
   const runsById = computed(() => {
     const map = new Map<RunId, RunRecord>();
     for (const run of detail()?.runs ?? []) {
@@ -742,6 +758,8 @@ export function Timeline(props: TimelineProps) {
     if (activeThreadId !== lastThreadId) {
       lastThreadId = activeThreadId;
       stickToBottom.set(true);
+      loadingEarlier.set(false);
+      loadEarlierError.set(null);
       forkError.set(null);
       forkingRunId.set(null);
       searchOpen.set(false);
@@ -763,6 +781,33 @@ export function Timeline(props: TimelineProps) {
     const distanceFromBottom =
       event.contentSize.height - (event.offset.y + event.size.height);
     stickToBottom.set(distanceFromBottom <= 32);
+  };
+
+  const loadEarlier = async () => {
+    if (loadingEarlier()) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    if (environmentId === null || threadId === null) return;
+    loadEarlierError.set(null);
+    stickToBottom.set(false);
+    loadingEarlier.set(true);
+    try {
+      await props.registry.loadEarlierThreadItems(environmentId, threadId);
+    } catch (error) {
+      if (
+        props.registry.activeEnvironmentId() === environmentId &&
+        targetThreadId() === threadId
+      ) {
+        loadEarlierError.set(describeError(error));
+      }
+    } finally {
+      if (
+        props.registry.activeEnvironmentId() === environmentId &&
+        targetThreadId() === threadId
+      ) {
+        loadingEarlier.set(false);
+      }
+    }
   };
 
   const jumpToLatest = () => {
@@ -895,6 +940,29 @@ export function Timeline(props: TimelineProps) {
           class={props.embedded === true ? "w-full px-3.5 py-3" : "w-full self-center px-5 py-5"}
           style={props.embedded === true ? undefined : { maxWidth: 736 }}
         >
+          <If when={hasEarlierItems() || loadEarlierError() !== null}>
+            <View class="mb-4 gap-1.5">
+              <If when={hasEarlierItems()}>
+                <View class="flex-row items-center gap-3">
+                  <View class="h-px flex-1 bg-border/70" />
+                  <Button
+                    disabled={loadingEarlier()}
+                    accessibilityLabel={loadEarlierLabel()}
+                    onPress={() => void loadEarlier()}
+                    testID="timeline-load-earlier"
+                    class="shrink-0 flex-row items-center gap-1.5 rounded-full border border-border/70 bg-muted/30 px-3 py-1 text-xs text-muted-foreground transition hover:bg-accent/60 hover:text-foreground active:opacity-80 disabled:opacity-50"
+                  >
+                    <Text class="text-xs font-medium">{loadEarlierLabel()}</Text>
+                  </Button>
+                  <View class="h-px flex-1 bg-border/70" />
+                </View>
+              </If>
+              <If when={loadEarlierError() !== null}>
+                <UiErrorBanner message={loadEarlierError()} />
+              </If>
+            </View>
+          </If>
+
           <If when={forkError() !== null}>
             <View class="mb-4">
               <UiErrorBanner message={forkError()} />

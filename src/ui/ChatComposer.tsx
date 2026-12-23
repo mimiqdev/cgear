@@ -373,6 +373,11 @@ export function ChatComposer(props: ChatComposerProps) {
   const attachImageName = signal("");
   const attachError = signal<string | null>(null);
 
+  // Inline queued-run editing state
+  const editingQueuedRunId = signal<string | null>(null);
+  const editingQueuedText = signal("");
+  const busyQueuedRunId = signal<string | null>(null);
+
   // @ file mention autocomplete state
   const mentionSuggestions = signal<MentionSuggestion[]>([]);
   const mentionLoading = signal(false);
@@ -423,6 +428,9 @@ export function ChatComposer(props: ChatComposerProps) {
       attachments.set([]);
       historyIndex.set(-1);
       historyDraft.set("");
+      editingQueuedRunId.set(null);
+      editingQueuedText.set("");
+      busyQueuedRunId.set(null);
       if (environmentId !== null && threadId !== null) {
         const key = `${environmentId}:${threadId}`;
         stashedDrafts.set(
@@ -614,11 +622,20 @@ export function ChatComposer(props: ChatComposerProps) {
   const queuedEntries = computed(() => {
     const currentDetail = detail();
     if (currentDetail === null) return [];
+    const activeRunId = activeThread()?.activeRunId ?? null;
     const items = currentDetail.items;
     return currentDetail.runs
-      .filter((run) => run.status === "queued")
+      .filter((run) => run.status === "queued" && run.id !== activeRunId)
       .slice()
-      .sort((a, b) => a.ordinal - b.ordinal)
+      .sort((a, b) => {
+        const orderDiff =
+          (a.queueOrder ?? Number.MAX_SAFE_INTEGER) -
+          (b.queueOrder ?? Number.MAX_SAFE_INTEGER);
+        if (orderDiff !== 0) return orderDiff;
+        const createdDiff = a.requestedAt.localeCompare(b.requestedAt);
+        if (createdDiff !== 0) return createdDiff;
+        return a.ordinal - b.ordinal;
+      })
       .map((run) => {
         const message = items.find(
           (item) => item.type === "user_message" && item.runId === run.id,
@@ -634,6 +651,15 @@ export function ChatComposer(props: ChatComposerProps) {
               : collapsed;
         return { run, rawText, preview };
       });
+  });
+
+  effect(() => {
+    const editingId = editingQueuedRunId();
+    if (editingId === null) return;
+    if (!queuedEntries().some((entry) => entry.run.id === editingId)) {
+      editingQueuedRunId.set(null);
+      editingQueuedText.set("");
+    }
   });
   const mentionMenuOpen = computed(
     () => activeMention() !== null && (mentionSuggestions().length > 0 || mentionLoading()),
@@ -1173,45 +1199,126 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const cancelQueuedRun = async (runId: string) => {
+    if (busyQueuedRunId() !== null) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
     error.set(null);
+    busyQueuedRunId.set(runId);
     try {
       await dispatchChecked(props.registry, environmentId, {
         type: "runCancelQueued",
         threadId: thread.id,
         runId,
       });
+      if (editingQueuedRunId() === runId) {
+        editingQueuedRunId.set(null);
+        editingQueuedText.set("");
+      }
     } catch (cancelError) {
       error.set(describeError(cancelError));
+    } finally {
+      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
     }
   };
 
-  const steerQueuedNow = async (runId: string, text: string) => {
+  const steerQueuedNow = async (runId: string) => {
+    if (busyQueuedRunId() !== null) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
-    const targetRunId = activeRunningRunId();
-    if (environmentId === null || thread === null || targetRunId === null) return;
-    const trimmed = text.trim();
-    if (trimmed === "") return;
+    if (environmentId === null || thread === null) return;
     error.set(null);
+    busyQueuedRunId.set(runId);
     try {
-      await dispatchChecked(props.registry, environmentId, {
-        type: "runCancelQueued",
-        threadId: thread.id,
+      const receipt = await props.registry.promoteQueuedRunToSteer(
+        environmentId,
+        thread.id,
         runId,
-      });
-      await dispatchChecked(props.registry, environmentId, {
-        type: "runSteer",
-        threadId: thread.id,
-        targetRunId,
-        text: trimmed,
-        createdBy: "user",
-        creationSource: "client",
-      });
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected promoting the queued message.");
+      }
+      if (editingQueuedRunId() === runId) {
+        editingQueuedRunId.set(null);
+        editingQueuedText.set("");
+      }
     } catch (steerError) {
       error.set(describeError(steerError));
+    } finally {
+      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+    }
+  };
+
+  const startEditQueuedRun = (runId: string, rawText: string) => {
+    if (busyQueuedRunId() !== null) return;
+    error.set(null);
+    editingQueuedRunId.set(runId);
+    editingQueuedText.set(rawText);
+  };
+
+  const cancelEditQueuedRun = () => {
+    if (busyQueuedRunId() !== null) return;
+    editingQueuedRunId.set(null);
+    editingQueuedText.set("");
+  };
+
+  const saveEditQueuedRun = async (runId: string) => {
+    if (busyQueuedRunId() !== null) return;
+    const trimmed = editingQueuedText().trim();
+    if (trimmed === "") return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    error.set(null);
+    busyQueuedRunId.set(runId);
+    try {
+      const receipt = await props.registry.editQueuedRun(
+        environmentId,
+        thread.id,
+        runId,
+        trimmed,
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected editing the queued message.");
+      }
+      editingQueuedRunId.set(null);
+      editingQueuedText.set("");
+    } catch (editError) {
+      error.set(describeError(editError));
+    } finally {
+      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
+    }
+  };
+
+  const moveQueuedRun = async (runId: string, delta: -1 | 1) => {
+    if (busyQueuedRunId() !== null) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    const ids = queuedEntries().map((entry) => entry.run.id);
+    const fromIndex = ids.indexOf(runId);
+    if (fromIndex === -1) return;
+    const toIndex = fromIndex + delta;
+    if (toIndex < 0 || toIndex >= ids.length) return;
+    const nextIds = ids.slice();
+    const moved = nextIds[fromIndex]!;
+    nextIds[fromIndex] = nextIds[toIndex]!;
+    nextIds[toIndex] = moved;
+    error.set(null);
+    busyQueuedRunId.set(runId);
+    try {
+      const receipt = await props.registry.reorderQueuedRuns(
+        environmentId,
+        thread.id,
+        nextIds,
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected reordering queued messages.");
+      }
+    } catch (reorderError) {
+      error.set(describeError(reorderError));
+    } finally {
+      if (busyQueuedRunId() === runId) busyQueuedRunId.set(null);
     }
   };
 
@@ -1442,35 +1549,109 @@ export function ChatComposer(props: ChatComposerProps) {
             </View>
             <View class="gap-0.5">
               <Each of={queuedEntries()} key={(entry) => entry.run.id}>
-                {(entry) => (
+                {(entry, index) => (
                   <View class="flex-row items-center gap-1.5 rounded-lg px-1.5 py-1 hover:bg-accent/40">
-                    <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                      {entry().preview}
-                    </Text>
-                    <If
-                      when={
-                        supportsActiveSteering() &&
-                        activeRunningRunId() !== null &&
-                        entry().rawText.trim() !== ""
-                      }
-                    >
-                      <Button
-                        accessibilityLabel="Steer now"
-                        testID={`composer-steer-queued-${entry().run.id}`}
-                        onPress={() => void steerQueuedNow(entry().run.id, entry().rawText)}
-                        class="h-6 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80"
-                      >
-                        <UiIcon name="cornerUpRight" class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="text-xs font-medium">Steer now</Text>
-                      </Button>
+                    <If when={editingQueuedRunId() === entry().run.id}>
+                      <Input
+                        value={editingQueuedText()}
+                        onChange={({ value }) => editingQueuedText.set(value)}
+                        onSubmit={() => void saveEditQueuedRun(entry().run.id)}
+                        onKeyDown={(event) => {
+                          if (event.isComposing) return;
+                          if (event.key === "Escape") cancelEditQueuedRun();
+                        }}
+                        autoFocus
+                        autoCapitalize="sentences"
+                        autoCorrect={false}
+                        submitBehavior="submit"
+                        disabled={busyQueuedRunId() !== null}
+                        testID={`queued-edit-input-${entry().run.id}`}
+                        class="h-6 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                      />
+                      <UiIconButton
+                        icon="check"
+                        size="xs"
+                        tone="primary"
+                        accessibilityLabel="Save queued message"
+                        disabled={
+                          busyQueuedRunId() !== null || editingQueuedText().trim() === ""
+                        }
+                        testID={`queued-edit-save-${entry().run.id}`}
+                        onPress={() => void saveEditQueuedRun(entry().run.id)}
+                      />
+                      <UiIconButton
+                        icon="x"
+                        size="xs"
+                        accessibilityLabel="Cancel editing queued message"
+                        disabled={busyQueuedRunId() !== null}
+                        testID={`queued-edit-cancel-${entry().run.id}`}
+                        onPress={cancelEditQueuedRun}
+                      />
                     </If>
-                    <UiIconButton
-                      icon="x"
-                      size="xs"
-                      accessibilityLabel="Cancel queued message"
-                      testID={`composer-cancel-queued-${entry().run.id}`}
-                      onPress={() => void cancelQueuedRun(entry().run.id)}
-                    />
+                    <If when={editingQueuedRunId() !== entry().run.id}>
+                      <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                        {entry().preview}
+                      </Text>
+                      <If when={queuedEntries().length >= 2}>
+                        <UiIconButton
+                          icon="chevronUp"
+                          size="xs"
+                          accessibilityLabel="Move queued message up"
+                          disabled={busyQueuedRunId() !== null || index() === 0}
+                          testID={`queued-up-${entry().run.id}`}
+                          onPress={() => void moveQueuedRun(entry().run.id, -1)}
+                        />
+                        <UiIconButton
+                          icon="chevronDown"
+                          size="xs"
+                          accessibilityLabel="Move queued message down"
+                          disabled={
+                            busyQueuedRunId() !== null ||
+                            index() === queuedEntries().length - 1
+                          }
+                          testID={`queued-down-${entry().run.id}`}
+                          onPress={() => void moveQueuedRun(entry().run.id, 1)}
+                        />
+                      </If>
+                      <If
+                        when={
+                          (activeRunningRunId() === null || supportsActiveSteering()) &&
+                          entry().rawText.trim() !== ""
+                        }
+                      >
+                        <Button
+                          accessibilityLabel="Steer now"
+                          disabled={busyQueuedRunId() !== null}
+                          testID={`queued-steer-${entry().run.id}`}
+                          onPress={() => void steerQueuedNow(entry().run.id)}
+                          class="h-6 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80 disabled:opacity-35"
+                        >
+                          <UiIcon
+                            name="cornerUpRight"
+                            class="size-3 shrink-0 tint-muted-foreground"
+                          />
+                          <Text class="text-xs font-medium">Steer now</Text>
+                        </Button>
+                      </If>
+                      <UiIconButton
+                        icon="pencil"
+                        size="xs"
+                        accessibilityLabel="Edit queued message"
+                        disabled={busyQueuedRunId() !== null}
+                        testID={`queued-edit-${entry().run.id}`}
+                        onPress={() =>
+                          startEditQueuedRun(entry().run.id, entry().rawText)
+                        }
+                      />
+                      <UiIconButton
+                        icon="x"
+                        size="xs"
+                        accessibilityLabel="Cancel queued message"
+                        disabled={busyQueuedRunId() !== null}
+                        testID={`composer-cancel-queued-${entry().run.id}`}
+                        onPress={() => void cancelQueuedRun(entry().run.id)}
+                      />
+                    </If>
                   </View>
                 )}
               </Each>

@@ -43,7 +43,57 @@ impl Database {
             .context("failed to set busy_timeout")?;
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to initialize sqlite schema")?;
+        Self::ensure_column(&conn, "runs", "queue_order", "INTEGER")?;
+        Self::ensure_column(
+            &conn,
+            "delegated_tasks",
+            "wake_policy",
+            "TEXT NOT NULL DEFAULT 'on_complete'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "delegated_tasks",
+            "observed_by_parent_run_id",
+            "TEXT",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "scheduled_tasks",
+            "thread_strategy",
+            "TEXT NOT NULL DEFAULT 'reuse'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "scheduled_tasks",
+            "model_selection_json",
+            "TEXT",
+        )?;
+        Self::ensure_column(&conn, "scheduled_tasks", "runtime_mode", "TEXT")?;
+        Self::ensure_column(&conn, "scheduled_tasks", "workspace_mode", "TEXT")?;
         Ok(Self { conn })
+    }
+
+    fn ensure_column(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma)?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == column);
+        drop(stmt);
+        if !exists {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
+            conn.execute(&alter, []).with_context(|| {
+                format!("failed to add column {table}.{column}")
+            })?;
+        }
+        Ok(())
     }
 
     pub fn connection(&self) -> &Connection {

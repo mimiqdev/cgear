@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, SecondsFormat, Timelike, Utc};
 use cgear_contracts::{
     Actor, CommandId, CommandReceiptStatus, CreationSource, InteractionMode, IsoDateTime,
     ModelSelection, OrchestrationCommand, ProjectId, ProviderInstanceId, RunId, ScheduledTaskRecord,
-    ThreadId, WorkspaceMode,
+    ScheduledThreadStrategy, ThreadId, WorkspaceMode,
 };
 use cgear_core::{Orchestrator, ProjectionStore, SettingsStore};
 use tokio::sync::watch;
@@ -224,7 +224,9 @@ async fn ensure_target_thread(
     orch: &Orchestrator,
     task: &ScheduledTaskRecord,
 ) -> Result<ThreadId, SchedulerError> {
-    if let Some(thread_id) = &task.thread_id {
+    if task.thread_strategy == ScheduledThreadStrategy::Reuse
+        && let Some(thread_id) = &task.thread_id
+    {
         let existing = {
             let db = orch
                 .db()
@@ -249,15 +251,21 @@ async fn ensure_target_thread(
         (project, settings)
     };
 
-    let model_selection = project
-        .default_model_selection
+    let model_selection = task
+        .model_selection
+        .clone()
+        .or(project.default_model_selection)
         .unwrap_or_else(|| ModelSelection {
             instance_id: ProviderInstanceId::new("pi"),
             model: "inherit".to_owned(),
             options: Vec::new(),
         });
+    let runtime_mode = task.runtime_mode.unwrap_or(settings.default_runtime_mode);
+    let effective_workspace_mode = task
+        .workspace_mode
+        .unwrap_or(settings.default_workspace_mode);
     let thread_id = ThreadId::generate();
-    let workspace_mode = match settings.default_workspace_mode {
+    let workspace_mode = match effective_workspace_mode {
         WorkspaceMode::Shared => None,
         WorkspaceMode::Worktree => Some(WorkspaceMode::Worktree),
     };
@@ -268,7 +276,7 @@ async fn ensure_target_thread(
             project_id: task.project_id.clone(),
             title: task.name.clone(),
             model_selection,
-            runtime_mode: settings.default_runtime_mode,
+            runtime_mode,
             interaction_mode: InteractionMode::Default,
             created_by: Actor::Agent,
             creation_source: CreationSource::Server,
@@ -310,7 +318,9 @@ async fn execute_task(
             return Err(err);
         }
     };
-    task.thread_id = Some(thread_id.clone());
+    if task.thread_strategy == ScheduledThreadStrategy::Reuse {
+        task.thread_id = Some(thread_id.clone());
+    }
 
     let run_id = RunId::generate();
     let receipt = match orch
@@ -411,6 +421,9 @@ pub async fn tick_scheduler(orch: &Orchestrator) -> Result<usize, SchedulerError
         if let Err(err) = execute_task(orch, &task.id, true).await {
             tracing::warn!(task_id = %task.id, error = %err, "scheduled task run failed");
         }
+    }
+    if let Err(err) = orch.maybe_idle_compact().await {
+        tracing::warn!(error = %err, "idle auto-compaction pass failed");
     }
     Ok(fired)
 }

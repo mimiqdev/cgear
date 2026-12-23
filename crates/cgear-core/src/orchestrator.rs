@@ -5,13 +5,13 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ApprovalDecision, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, EnvironmentId, HandoffId, HandoffTransferPayload,
+    DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderEvent,
     RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest, RuntimeRequestKind,
     SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction, ThreadGoalStatus,
-    ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId, ThreadLineage,
-    ThreadRelationship, ThreadShell, ThreadStatus, ToolCallStatus, TurnItem,
+    ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId, ThreadItemsPage,
+    ThreadLineage, ThreadRelationship, ThreadShell, ThreadStatus, ToolCallStatus, TurnItem,
     TurnItemId, WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
     narrow_runtime_mode,
 };
@@ -66,6 +66,7 @@ pub struct CreateDelegatedTaskInput {
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub client_request_id: Option<String>,
+    pub wake_policy: DelegatedWakePolicy,
 }
 
 #[derive(Debug)]
@@ -218,6 +219,25 @@ impl Orchestrator {
         ProjectionStore::get_thread_detail(db.connection(), thread_id)
     }
 
+    pub fn get_thread_items_page(
+        &self,
+        thread_id: &ThreadId,
+        before_item_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Option<ThreadItemsPage>> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        let conn = db.connection();
+        if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(ProjectionStore::list_turn_items_page(
+            conn,
+            thread_id,
+            before_item_id,
+            limit,
+        )?))
+    }
+
     pub fn list_delegated_tasks(
         &self,
         parent_thread_id: &ThreadId,
@@ -262,17 +282,23 @@ impl Orchestrator {
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
     ) -> Result<CommandReceipt> {
-        if let OrchestrationCommand::RunSendMessage {
-            ref mut attachments,
-            ..
-        } = command
-        {
-            if !attachments.is_empty() {
+        match &mut command {
+            OrchestrationCommand::RunSendMessage { attachments, .. } if !attachments.is_empty() => {
                 if let Some(store) = self.attachment_store() {
                     let offloaded = store.offload_attachments(std::mem::take(attachments))?;
                     *attachments = offloaded;
                 }
             }
+            OrchestrationCommand::RunEditQueued {
+                attachments: Some(attachments),
+                ..
+            } if !attachments.is_empty() => {
+                if let Some(store) = self.attachment_store() {
+                    let offloaded = store.offload_attachments(std::mem::take(attachments))?;
+                    *attachments = offloaded;
+                }
+            }
+            _ => {}
         }
         if let OrchestrationCommand::CheckpointRollback {
             command_id,
@@ -1194,6 +1220,7 @@ impl Orchestrator {
                 error: None,
                 attachments: Vec::new(),
                 usage: None,
+                queue_order: None,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -1321,6 +1348,7 @@ impl Orchestrator {
             interaction_mode: input.interaction_mode,
             client_request_id: input.client_request_id,
             isolation: None,
+            wake_policy: input.wake_policy,
         };
 
         let outcome = self
@@ -1354,21 +1382,42 @@ impl Orchestrator {
     }
 
     /// Transitions a finished delegated task from `ResultAvailable` to `Completed`
-    /// after the parent thread reads its result via `task_status`.
+    /// after the parent thread reads its result via `task_status` or receives a completion wake.
     pub async fn mark_delegated_task_delivered(
         &self,
         task_id: &DelegatedTaskId,
     ) -> Result<Option<DelegatedTaskRecord>> {
+        self.mark_delegated_task_delivered_by(task_id, None).await
+    }
+
+    /// Transitions a finished delegated task from `ResultAvailable` to `Completed` and
+    /// optionally records `observer_run_id` as `observed_by_parent_run_id`.
+    pub async fn mark_delegated_task_delivered_by(
+        &self,
+        task_id: &DelegatedTaskId,
+        observer_run_id: Option<&RunId>,
+    ) -> Result<Option<DelegatedTaskRecord>> {
         let _guard = self.command_lock.lock().await;
         let now = IsoDateTime::now();
+        let observer = observer_run_id.cloned();
         let mut updated_task = None;
 
         self.sink.write_internal_with(|tx| {
             let Some(mut task) = ProjectionStore::get_delegated_task(tx, task_id)? else {
                 return Ok(InternalWrite::default());
             };
+            let mut changed = false;
             if task.work_state == DelegatedTaskWorkState::ResultAvailable {
                 task.work_state = DelegatedTaskWorkState::Completed;
+                changed = true;
+            }
+            if task.observed_by_parent_run_id.is_none()
+                && let Some(ref run_id) = observer
+            {
+                task.observed_by_parent_run_id = Some(run_id.clone());
+                changed = true;
+            }
+            if changed {
                 task.updated_at = now.clone();
                 let ev = PendingEvent {
                     aggregate_kind: AggregateKind::Thread,
@@ -1388,6 +1437,105 @@ impl Orchestrator {
         })?;
 
         Ok(updated_task)
+    }
+
+    /// Records `observer_run_id` on a delegated task when the parent run reads its status
+    /// before completion, without changing `work_state`.
+    pub async fn mark_delegated_task_observed(
+        &self,
+        task_id: &DelegatedTaskId,
+        observer_run_id: &RunId,
+    ) -> Result<Option<DelegatedTaskRecord>> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let observer = observer_run_id.clone();
+        let mut updated_task = None;
+
+        self.sink.write_internal_with(|tx| {
+            let Some(mut task) = ProjectionStore::get_delegated_task(tx, task_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            if task.observed_by_parent_run_id.is_none() {
+                task.observed_by_parent_run_id = Some(observer);
+                task.updated_at = now.clone();
+                let ev = PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: task.parent_thread_id.to_string(),
+                    event: OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
+                };
+                updated_task = Some(task);
+                return Ok(InternalWrite {
+                    events: vec![ev],
+                    ..Default::default()
+                });
+            }
+            updated_task = Some(task);
+            Ok(InternalWrite::default())
+        })?;
+
+        Ok(updated_task)
+    }
+
+    /// Compacts idle, non-archived, non-locked threads whose cumulative token usage since
+    /// the last compaction exceeds `ServerSettings::auto_compact_threshold_tokens`.
+    pub async fn maybe_idle_compact(&self) -> Result<usize> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let threshold = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            SettingsStore::get_server_settings(db.connection())?.auto_compact_threshold_tokens
+        };
+        let Some(threshold) = threshold.filter(|t| *t > 0) else {
+            return Ok(0);
+        };
+        let candidate_ids: Vec<ThreadId> = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            ProjectionStore::list_threads(db.connection(), false)?
+                .into_iter()
+                .filter(|t| {
+                    t.status == ThreadStatus::Idle
+                        && t.active_run_id.is_none()
+                        && t.pending_request_count == 0
+                        && check_handoff_mutation_lock(t).is_none()
+                })
+                .map(|t| t.id)
+                .collect()
+        };
+
+        let mut compacted = 0usize;
+        for thread_id in candidate_ids {
+            let did_compact = self.sink.write_internal_with(|tx| {
+                let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                    return Ok(InternalWrite::default());
+                };
+                if thread.archived_at.is_some()
+                    || thread.status != ThreadStatus::Idle
+                    || thread.active_run_id.is_some()
+                    || thread.pending_request_count > 0
+                    || check_handoff_mutation_lock(&thread).is_some()
+                {
+                    return Ok(InternalWrite::default());
+                }
+                let runs = ProjectionStore::list_runs(tx, &thread_id)?;
+                if runs.iter().any(|r| r.status.is_active()) {
+                    return Ok(InternalWrite::default());
+                }
+                if !needs_auto_compaction(tx, &thread_id, threshold)? {
+                    return Ok(InternalWrite::default());
+                }
+                let (events, effects) =
+                    apply_compaction(tx, &mut thread, None, &now)?;
+                Ok(InternalWrite {
+                    events,
+                    effects,
+                    ..Default::default()
+                })
+            })?;
+            if !did_compact.is_empty() {
+                compacted += 1;
+            }
+        }
+        Ok(compacted)
     }
 
     /// Feeds a normalized `ProviderEvent` from an active adapter session into the
@@ -1942,6 +2090,7 @@ impl Orchestrator {
                                     error: None,
                                     attachments: Vec::new(),
                                     usage: None,
+                                    queue_order: None,
                                 };
                                 let cont_item = TurnItem::UserMessage {
                                     id: TurnItemId::generate(),
@@ -2003,10 +2152,28 @@ impl Orchestrator {
                         thread.active_run_id = None;
                         thread.status = ThreadStatus::Idle;
                     }
-                    events.push(thread_event(
-                        &thread_id,
-                        OrchestrationEvent::ThreadUpdated { thread },
-                    ));
+                    let should_auto_compact = thread.status == ThreadStatus::Idle
+                        && thread.active_run_id.is_none()
+                        && thread.archived_at.is_none()
+                        && check_handoff_mutation_lock(&thread).is_none()
+                        && SettingsStore::get_server_settings(tx)
+                            .ok()
+                            .and_then(|s| s.auto_compact_threshold_tokens)
+                            .filter(|t| *t > 0)
+                            .is_some_and(|threshold| {
+                                needs_auto_compaction(tx, &thread_id, threshold).unwrap_or(false)
+                            });
+                    if should_auto_compact {
+                        let (compact_events, compact_effects) =
+                            apply_compaction(tx, &mut thread, None, &completed_at)?;
+                        events.extend(compact_events);
+                        effects.extend(compact_effects);
+                    } else {
+                        events.push(thread_event(
+                            &thread_id,
+                            OrchestrationEvent::ThreadUpdated { thread },
+                        ));
+                    }
 
                     // Notify parent thread if this was a delegated task run.
                     if let Some(ref task_id) = run.delegated_task_id
@@ -2030,30 +2197,32 @@ impl Orchestrator {
                             &task.parent_thread_id,
                             OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
                         ));
-                        notifications.push(NotificationMailboxEntry {
-                            id: format!("ntf_{}", Uuid::new_v4()),
-                            thread_id: task.parent_thread_id.clone(),
-                            source_kind: "delegated_task".to_owned(),
-                            source_id: task.task_id.to_string(),
-                            payload_json: json!({
-                                "taskId": task.task_id,
-                                "childThreadId": task.child_thread_id,
-                                "status": "completed",
-                                "summary": task.summary,
-                            })
-                            .to_string(),
-                            status: "pending".to_owned(),
-                            created_at: completed_at,
-                            delivered_at: None,
-                        });
-                        effects.push(PendingEffect::new(
-                            task.parent_thread_id.clone(),
-                            OutboxEffect::DeliverDelegatedResult {
-                                parent_thread_id: task.parent_thread_id,
-                                parent_run_id: task.parent_run_id,
-                                task_id: task.task_id,
-                            },
-                        ));
+                        if task.wake_policy == DelegatedWakePolicy::OnComplete {
+                            notifications.push(NotificationMailboxEntry {
+                                id: format!("ntf_{}", Uuid::new_v4()),
+                                thread_id: task.parent_thread_id.clone(),
+                                source_kind: "delegated_task".to_owned(),
+                                source_id: task.task_id.to_string(),
+                                payload_json: json!({
+                                    "taskId": task.task_id,
+                                    "childThreadId": task.child_thread_id,
+                                    "status": "completed",
+                                    "summary": task.summary,
+                                })
+                                .to_string(),
+                                status: "pending".to_owned(),
+                                created_at: completed_at,
+                                delivered_at: None,
+                            });
+                            effects.push(PendingEffect::new(
+                                task.parent_thread_id.clone(),
+                                OutboxEffect::DeliverDelegatedResult {
+                                    parent_thread_id: task.parent_thread_id,
+                                    parent_run_id: task.parent_run_id,
+                                    task_id: task.task_id,
+                                },
+                            ));
+                        }
                     }
 
                     Ok(InternalWrite {
@@ -2160,30 +2329,32 @@ impl Orchestrator {
                             &task.parent_thread_id,
                             OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
                         ));
-                        notifications.push(NotificationMailboxEntry {
-                            id: format!("ntf_{}", Uuid::new_v4()),
-                            thread_id: task.parent_thread_id.clone(),
-                            source_kind: "delegated_task".to_owned(),
-                            source_id: task.task_id.to_string(),
-                            payload_json: json!({
-                                "taskId": task.task_id,
-                                "childThreadId": task.child_thread_id,
-                                "status": "failed",
-                                "error": message,
-                            })
-                            .to_string(),
-                            status: "pending".to_owned(),
-                            created_at: failed_at,
-                            delivered_at: None,
-                        });
-                        effects.push(PendingEffect::new(
-                            task.parent_thread_id.clone(),
-                            OutboxEffect::DeliverDelegatedResult {
-                                parent_thread_id: task.parent_thread_id,
-                                parent_run_id: task.parent_run_id,
-                                task_id: task.task_id,
-                            },
-                        ));
+                        if task.wake_policy == DelegatedWakePolicy::OnComplete {
+                            notifications.push(NotificationMailboxEntry {
+                                id: format!("ntf_{}", Uuid::new_v4()),
+                                thread_id: task.parent_thread_id.clone(),
+                                source_kind: "delegated_task".to_owned(),
+                                source_id: task.task_id.to_string(),
+                                payload_json: json!({
+                                    "taskId": task.task_id,
+                                    "childThreadId": task.child_thread_id,
+                                    "status": "failed",
+                                    "error": message,
+                                })
+                                .to_string(),
+                                status: "pending".to_owned(),
+                                created_at: failed_at,
+                                delivered_at: None,
+                            });
+                            effects.push(PendingEffect::new(
+                                task.parent_thread_id.clone(),
+                                OutboxEffect::DeliverDelegatedResult {
+                                    parent_thread_id: task.parent_thread_id,
+                                    parent_run_id: task.parent_run_id,
+                                    task_id: task.task_id,
+                                },
+                            ));
+                        }
                     }
 
                     Ok(InternalWrite {
@@ -2602,6 +2773,63 @@ fn make_system_note(
     }
 }
 
+fn needs_auto_compaction(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    threshold_tokens: u64,
+) -> Result<bool> {
+    let items = ProjectionStore::list_turn_items(tx, thread_id)?;
+    let last_compact_idx = items.iter().rposition(|item| {
+        matches!(item, TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted"))
+    });
+    // Never auto-compact twice in a row with no new conversation items in between.
+    if let Some(idx) = last_compact_idx {
+        let has_new_turn = items[idx + 1..].iter().any(|item| {
+            matches!(
+                item,
+                TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. }
+            )
+        });
+        if !has_new_turn {
+            return Ok(false);
+        }
+    }
+
+    let runs = ProjectionStore::list_runs(tx, thread_id)?;
+    let cutoff_ordinal: u64 = match last_compact_idx {
+        Some(idx) => {
+            let run_ordinals: HashMap<&RunId, u64> =
+                runs.iter().map(|r| (&r.id, r.ordinal)).collect();
+            items[..idx]
+                .iter()
+                .filter_map(|item| {
+                    turn_item_run_id(item).and_then(|rid| run_ordinals.get(rid).copied())
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        None => 0,
+    };
+
+    let used_tokens: u64 = runs
+        .iter()
+        .filter(|r| r.ordinal > cutoff_ordinal && r.status == RunStatus::Completed)
+        .filter_map(|r| r.usage.as_ref())
+        .map(|u| {
+            if u.total_tokens > 0 {
+                u.total_tokens
+            } else {
+                u.input_tokens
+                    .saturating_add(u.output_tokens)
+                    .saturating_add(u.cache_read_tokens)
+                    .saturating_add(u.cache_write_tokens)
+            }
+        })
+        .fold(0u64, u64::saturating_add);
+
+    Ok(used_tokens >= threshold_tokens)
+}
+
 fn apply_compaction(
     tx: &Transaction<'_>,
     thread: &mut ThreadShell,
@@ -2913,6 +3141,7 @@ fn build_command(
                     error: None,
                     attachments: Vec::new(),
                     usage: None,
+                    queue_order: None,
                 };
                 let user_item = TurnItem::UserMessage {
                     id: TurnItemId::generate(),
@@ -3182,6 +3411,124 @@ fn build_command(
                 aggregate_id: new_thread_id.to_string(),
                 command_type,
                 events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadMergeFork {
+            command_id,
+            fork_thread_id,
+            target_thread_id,
+            summary,
+        } => {
+            let Some(fork) = ProjectionStore::get_thread_shell(tx, &fork_thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: fork_thread_id.to_string(),
+                    command_type,
+                    error: format!("fork thread {fork_thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &fork) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: fork_thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            let resolved_target_id = target_thread_id
+                .or_else(|| fork.lineage.parent_thread_id.clone());
+            let Some(target_id) = resolved_target_id else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: fork_thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "fork thread {fork_thread_id} has no parent thread; specify targetThreadId"
+                    ),
+                });
+            };
+            if target_id == fork_thread_id {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: fork_thread_id.to_string(),
+                    command_type,
+                    error: "cannot merge a thread into itself".to_owned(),
+                });
+            }
+            let Some(mut target) = ProjectionStore::get_thread_shell(tx, &target_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: format!("target thread {target_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &target) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&target) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+
+            let body = match summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => truncate_utf8_prefix(explicit, 16_000),
+                None => {
+                    let fork_items = ProjectionStore::list_turn_items(tx, &fork_thread_id)?;
+                    let mut assistant_messages: Vec<String> = fork_items
+                        .into_iter()
+                        .rev()
+                        .filter_map(|item| match item {
+                            TurnItem::AssistantMessage { text, .. }
+                                if !text.trim().is_empty() =>
+                            {
+                                Some(text.trim().to_owned())
+                            }
+                            _ => None,
+                        })
+                        .take(3)
+                        .collect();
+                    assistant_messages.reverse();
+                    if assistant_messages.is_empty() {
+                        "No assistant findings recorded.".to_owned()
+                    } else {
+                        truncate_utf8_prefix(&assistant_messages.join("\n\n---\n\n"), 8_000)
+                    }
+                }
+            };
+
+            let note_message = format!("Merged fork \"{}\" ({}):\n{body}", fork.title, fork.id);
+            let note = make_system_note(&target_id, None, note_message, &now);
+            ProjectionStore::upsert_turn_item(tx, &note)?;
+            target.item_count = ProjectionStore::count_turn_items(tx, &target_id)?;
+            target.updated_at = now;
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: target_id.to_string(),
+                command_type,
+                events: vec![
+                    thread_event(
+                        &target_id,
+                        OrchestrationEvent::TurnItemUpserted { item: note },
+                    ),
+                    thread_event(
+                        &target_id,
+                        OrchestrationEvent::ThreadUpdated { thread: target },
+                    ),
+                ],
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -3558,6 +3905,7 @@ fn build_command(
                 error: None,
                 attachments: attachments.clone(),
                 usage: None,
+                queue_order: None,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -3859,6 +4207,416 @@ fn build_command(
                 notifications: Vec::new(),
             }))
         }
+        OrchestrationCommand::RunPromoteQueuedToSteer {
+            command_id,
+            thread_id,
+            run_id,
+        } => {
+            let aggregate_id = thread_id.to_string();
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: err,
+                });
+            }
+            if thread.active_run_id.as_ref() == Some(&run_id) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("run {run_id} is already the active run"),
+                });
+            }
+            let Some(mut queued_run) = ProjectionStore::get_run(tx, &run_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("run {run_id} not found"),
+                });
+            };
+            if queued_run.thread_id != thread_id || queued_run.status != RunStatus::Queued {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("run {run_id} is not a queued follow-up run"),
+                });
+            }
+
+            let prompt_text =
+                latest_user_prompt_for_run(tx, &thread_id, &run_id)?.unwrap_or_default();
+            let attachments = queued_run.attachments.clone();
+            let created_by = queued_run.created_by;
+            let creation_source = queued_run.creation_source;
+            let run_selection = queued_run.model_selection.clone();
+
+            queued_run.status = RunStatus::Cancelled;
+            queued_run.completed_at = Some(now.clone());
+            queued_run.queue_order = None;
+            let mut events = vec![thread_event(
+                &thread_id,
+                OrchestrationEvent::RunUpdated { run: queued_run },
+            )];
+            let mut effects = Vec::new();
+
+            let active_target = if let Some(ref active_id) = thread.active_run_id {
+                ProjectionStore::get_run(tx, active_id)?
+                    .filter(|r| r.status.is_active())
+                    .map(|r| r.id)
+            } else {
+                None
+            };
+
+            if let Some(ref target_run_id) = active_target
+                && let Some(session) = ProjectionStore::get_active_provider_session(tx, &thread_id)?
+            {
+                let steer_item = TurnItem::UserMessage {
+                    id: TurnItemId::generate(),
+                    thread_id: thread_id.clone(),
+                    run_id: Some(target_run_id.clone()),
+                    created_by,
+                    creation_source,
+                    sender_thread_id: None,
+                    text: prompt_text.clone(),
+                    attachments,
+                    created_at: now.clone(),
+                };
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::TurnItemUpserted { item: steer_item },
+                ));
+                thread.item_count = thread.item_count.saturating_add(1);
+                thread.latest_message_preview = Some(preview_text(&prompt_text));
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+                effects.push(PendingEffect::new(
+                    thread_id.clone(),
+                    OutboxEffect::SteerTurn {
+                        session_id: session.session_id,
+                        thread_id,
+                        run_id: target_run_id.clone(),
+                        text: prompt_text,
+                    },
+                ));
+            } else if active_target.is_none() {
+                // Thread became idle before promotion arrived: start a fresh run now.
+                let new_run_id = RunId::generate();
+                let ordinal = ProjectionStore::next_run_ordinal(tx, &thread_id)?;
+                let effective_mode = narrow_runtime_mode(max_mode, thread.runtime_mode);
+                let new_run = RunRecord {
+                    id: new_run_id.clone(),
+                    thread_id: thread_id.clone(),
+                    ordinal,
+                    status: RunStatus::Queued,
+                    provider_instance_id: run_selection.instance_id.clone(),
+                    model_selection: run_selection,
+                    runtime_mode: effective_mode,
+                    interaction_mode: thread.interaction_mode,
+                    created_by,
+                    creation_source,
+                    parent_run_id: None,
+                    delegated_task_id: None,
+                    requested_at: now.clone(),
+                    started_at: None,
+                    completed_at: None,
+                    error: None,
+                    attachments: attachments.clone(),
+                    usage: None,
+                    queue_order: None,
+                };
+                let user_item = TurnItem::UserMessage {
+                    id: TurnItemId::generate(),
+                    thread_id: thread_id.clone(),
+                    run_id: Some(new_run_id.clone()),
+                    created_by,
+                    creation_source,
+                    sender_thread_id: None,
+                    text: prompt_text.clone(),
+                    attachments,
+                    created_at: now.clone(),
+                };
+                thread.status = ThreadStatus::Running;
+                thread.active_run_id = Some(new_run_id.clone());
+                thread.latest_run_id = Some(new_run_id.clone());
+                thread.item_count = thread.item_count.saturating_add(1);
+                thread.latest_message_preview = Some(preview_text(&prompt_text));
+                thread.last_error = None;
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RunUpdated { run: new_run },
+                ));
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::TurnItemUpserted { item: user_item },
+                ));
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+                effects.push(PendingEffect::new(
+                    thread_id.clone(),
+                    OutboxEffect::StartTurn {
+                        thread_id,
+                        run_id: new_run_id,
+                        prompt: prompt_text,
+                    },
+                ));
+            } else {
+                // Active run exists but no live provider session yet (e.g., still starting):
+                // reject instead of silently dropping the queued message.
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: format!("thread {thread_id} has no active provider session to steer"),
+                });
+            }
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id,
+                command_type,
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::RunEditQueued {
+            command_id,
+            thread_id,
+            run_id,
+            text,
+            attachments,
+        } => {
+            if text.trim().is_empty() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: "edited queued message text must not be empty".to_owned(),
+                });
+            }
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if thread.active_run_id.as_ref() == Some(&run_id) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} is already active and cannot be edited"),
+                });
+            }
+            let Some(mut run) = ProjectionStore::get_run(tx, &run_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} not found"),
+                });
+            };
+            if run.thread_id != thread_id || run.status != RunStatus::Queued {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} is not queued"),
+                });
+            }
+
+            if let Some(new_attachments) = attachments {
+                run.attachments = new_attachments;
+            }
+            let items = ProjectionStore::list_turn_items(tx, &thread_id)?;
+            let Some(mut user_item) = items.into_iter().find(|item| {
+                matches!(
+                    item,
+                    TurnItem::UserMessage { run_id: Some(rid), .. } if rid == &run_id
+                )
+            }) else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("no user message item found for queued run {run_id}"),
+                });
+            };
+            if let TurnItem::UserMessage {
+                text: item_text,
+                attachments: item_attachments,
+                ..
+            } = &mut user_item
+            {
+                *item_text = text.clone();
+                *item_attachments = run.attachments.clone();
+            }
+
+            let mut events = vec![
+                thread_event(&thread_id, OrchestrationEvent::RunUpdated { run }),
+                thread_event(
+                    &thread_id,
+                    OrchestrationEvent::TurnItemUpserted { item: user_item },
+                ),
+            ];
+            if thread.latest_run_id.as_ref() == Some(&run_id) {
+                thread.latest_message_preview = Some(preview_text(&text));
+            }
+            thread.updated_at = now;
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            ));
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::RunReorderQueued {
+            command_id,
+            thread_id,
+            run_ids,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+
+            let mut queued_runs: Vec<RunRecord> = ProjectionStore::list_runs(tx, &thread_id)?
+                .into_iter()
+                .filter(|r| {
+                    r.status == RunStatus::Queued
+                        && thread.active_run_id.as_ref() != Some(&r.id)
+                })
+                .collect();
+            queued_runs.sort_by_key(|r| (r.queue_order.unwrap_or(i64::MAX), r.ordinal));
+
+            let mut by_id: HashMap<RunId, RunRecord> = queued_runs
+                .iter()
+                .cloned()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut ordered: Vec<RunRecord> = Vec::with_capacity(queued_runs.len());
+            for rid in &run_ids {
+                if !seen.insert(rid.clone()) {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: format!("duplicate run id {rid} in reorder list"),
+                    });
+                }
+                let Some(run) = by_id.remove(rid) else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: format!("run {rid} is not a queued follow-up run on thread {thread_id}"),
+                    });
+                };
+                ordered.push(run);
+            }
+            for run in queued_runs {
+                if !seen.contains(&run.id) {
+                    ordered.push(run);
+                }
+            }
+
+            let mut events = Vec::new();
+            for (idx, mut run) in ordered.into_iter().enumerate() {
+                run.queue_order = Some((idx as i64) + 1);
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RunUpdated { run },
+                ));
+            }
+            thread.updated_at = now;
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            ));
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
         OrchestrationCommand::RuntimeRequestRespond {
             command_id,
             thread_id,
@@ -4052,6 +4810,7 @@ fn build_command(
             interaction_mode,
             client_request_id,
             isolation,
+            wake_policy,
         } => {
             if let Some(ref req_id) = client_request_id
                 && ProjectionStore::find_delegated_task_by_client_request(
@@ -4180,6 +4939,7 @@ fn build_command(
                 error: None,
                 attachments: Vec::new(),
                 usage: None,
+                queue_order: None,
             };
             let child_prompt_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -4209,6 +4969,8 @@ fn build_command(
                 has_pending_question: false,
                 has_pending_approval: false,
                 client_request_id,
+                wake_policy,
+                observed_by_parent_run_id: None,
                 created_at: now.clone(),
                 updated_at: now,
                 completed_at: None,
@@ -4568,8 +5330,23 @@ fn stop_delegated_task(
 }
 
 fn find_next_queued_run(tx: &Transaction<'_>, thread_id: &ThreadId) -> Result<Option<RunRecord>> {
-    let runs = ProjectionStore::list_runs(tx, thread_id)?;
-    Ok(runs.into_iter().find(|r| r.status == RunStatus::Queued))
+    let mut queued: Vec<RunRecord> = ProjectionStore::list_runs(tx, thread_id)?
+        .into_iter()
+        .filter(|r| r.status == RunStatus::Queued)
+        .collect();
+    queued.sort_by_key(|r| (r.queue_order.unwrap_or(i64::MAX), r.ordinal));
+    Ok(queued.into_iter().next())
+}
+
+fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
 }
 
 fn latest_user_prompt_for_run(

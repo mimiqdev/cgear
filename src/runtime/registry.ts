@@ -49,6 +49,7 @@ import type {
   ThreadGoalAction,
   ThreadHandoffRecord,
   ThreadId,
+  ThreadItemsPage,
   ThreadPullRequestSnapshot,
   WorkspaceMode,
 } from "../contracts";
@@ -80,6 +81,7 @@ import {
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
   fetchTerminals as fetchTerminalsHttp,
+  fetchThreadItemsPage as fetchThreadItemsPageHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
@@ -1540,6 +1542,86 @@ export class ClientRegistry {
       threadId,
       pinned,
     });
+  }
+
+  async promoteQueuedRunToSteer(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    runId: RunId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "runPromoteQueuedToSteer",
+      threadId,
+      runId,
+    });
+  }
+
+  async editQueuedRun(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    runId: RunId,
+    text: string,
+    attachments?: ChatAttachment[],
+  ): Promise<CommandReceipt> {
+    const command: OrchestrationCommandInput = {
+      type: "runEditQueued",
+      threadId,
+      runId,
+      text,
+    };
+    if (attachments !== undefined) command.attachments = attachments;
+    return this.dispatchCommand(environmentId, command);
+  }
+
+  async reorderQueuedRuns(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    runIds: RunId[],
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "runReorderQueued",
+      threadId,
+      runIds,
+    });
+  }
+
+  async loadEarlierThreadItems(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    limit?: number,
+  ): Promise<ThreadItemsPage | null> {
+    const connection = this.requireConnection(environmentId);
+    const detail = connection.store.getThreadDetail(threadId);
+    if (detail === null || detail.hasEarlierItems !== true) {
+      return null;
+    }
+    const beforeItemId = detail.earliestLoadedItemId ?? detail.items[0]?.id;
+    const options: { beforeItemId?: string; limit?: number } = {};
+    if (beforeItemId !== undefined) options.beforeItemId = beforeItemId;
+    if (limit !== undefined) options.limit = limit;
+    const page = await fetchThreadItemsPageHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      options,
+    );
+    connection.store.prependEarlierItems(threadId, page);
+    return page;
+  }
+
+  async mergeForkThread(
+    environmentId: EnvironmentId,
+    forkThreadId: ThreadId,
+    targetThreadId?: ThreadId,
+    summary?: string,
+  ): Promise<CommandReceipt> {
+    const command: OrchestrationCommandInput = {
+      type: "threadMergeFork",
+      forkThreadId,
+    };
+    if (targetThreadId !== undefined) command.targetThreadId = targetThreadId;
+    if (summary !== undefined) command.summary = summary;
+    return this.dispatchCommand(environmentId, command);
   }
 
   async forkThread(

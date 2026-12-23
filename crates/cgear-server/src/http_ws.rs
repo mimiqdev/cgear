@@ -17,7 +17,7 @@ use cgear_contracts::{
     AuthScope, ChatAttachment, EnvironmentDescriptor, EnvironmentId, LinkOrigin,
     OrchestrationCommand, PairingExchangeRequest, PairingExchangeResponse, PeerLinkId,
     ProjectShell, ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail,
-    ThreadId, WsClientFrame, WsServerFrame, narrow_runtime_mode,
+    ThreadId, ThreadItemsPage, WsClientFrame, WsServerFrame, narrow_runtime_mode,
 };
 use cgear_core::{
     AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, is_valid_attachment_id,
@@ -380,6 +380,35 @@ async fn get_thread_detail(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
     Ok(Json(detail))
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadItemsQuery {
+    #[serde(rename = "beforeItemId")]
+    before_item_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_thread_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<ThreadItemsQuery>,
+) -> ApiResult<ThreadItemsPage> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let before = query
+        .before_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let page = state
+        .orchestrator
+        .get_thread_items_page(&tid, before, limit)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+    Ok(Json(page))
 }
 
 async fn get_providers(
@@ -939,6 +968,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/attachments/{id}", get(get_attachment))
         .route("/api/projects", get(get_projects))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
+        .route("/api/threads/{thread_id}/items", get(get_thread_items))
         .route("/api/providers", get(get_providers))
         .route("/api/providers/{id}/models", get(get_provider_models))
         .route("/api/ws-ticket", post(post_ws_ticket))
@@ -1081,7 +1111,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/scheduled-tasks/{id}",
-            put(settings_api::put_scheduled_task).delete(settings_api::delete_scheduled_task),
+            put(settings_api::put_scheduled_task)
+                .patch(settings_api::put_scheduled_task)
+                .delete(settings_api::delete_scheduled_task),
         )
         .route(
             "/api/scheduled-tasks/{id}/run",

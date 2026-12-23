@@ -6,8 +6,9 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, AuthorizedSessionInfo, CreateInviteResponse, IsoDateTime, McpServerConfig,
-    McpTransport, ProjectId, ProviderInstanceDescriptor, ProviderInstanceId, RuntimeMode,
-    ScheduledTaskRecord, ServerSettings, SessionId, ThreadId, narrow_runtime_mode,
+    McpTransport, ModelSelection, ProjectId, ProviderInstanceDescriptor, ProviderInstanceId,
+    RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, SessionId, ThreadId,
+    WorkspaceMode, narrow_runtime_mode,
 };
 use cgear_core::{ProjectionStore, SettingsStore};
 use serde_json::{Value, json};
@@ -73,6 +74,86 @@ fn parse_run_at_value(value: &str) -> Result<IsoDateTime, ApiError> {
         ))
     })?;
     Ok(IsoDateTime::new(trimmed))
+}
+
+fn parse_thread_strategy_field(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<ScheduledThreadStrategy>, ApiError> {
+    let Some(value) = ["threadStrategy", "thread_strategy"]
+        .iter()
+        .find_map(|key| obj.get(*key))
+    else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(ScheduledThreadStrategy::Reuse));
+    }
+    let parsed: ScheduledThreadStrategy = serde_json::from_value(value.clone()).map_err(|err| {
+        ApiError::bad_request(format!(
+            "Invalid threadStrategy; expected 'reuse' or 'new_thread': {err}"
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn parse_optional_model_selection_field(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<Option<ModelSelection>>, ApiError> {
+    let Some(value) = ["modelSelection", "model_selection"]
+        .iter()
+        .find_map(|key| obj.get(*key))
+    else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let parsed: ModelSelection = serde_json::from_value(value.clone())
+        .map_err(|err| ApiError::bad_request(format!("Invalid modelSelection: {err}")))?;
+    Ok(Some(Some(parsed)))
+}
+
+fn parse_optional_runtime_mode_field(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<Option<RuntimeMode>>, ApiError> {
+    let Some(value) = ["runtimeMode", "runtime_mode"]
+        .iter()
+        .find_map(|key| obj.get(*key))
+    else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(raw) = value.as_str() else {
+        return Err(ApiError::bad_request("`runtimeMode` must be a string or null."));
+    };
+    let mode = runtime_mode_from_str(raw).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "Invalid runtimeMode `{raw}`; expected approval-required, auto-accept-edits, auto, or full-access."
+        ))
+    })?;
+    Ok(Some(Some(mode)))
+}
+
+fn parse_optional_workspace_mode_field(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<Option<WorkspaceMode>>, ApiError> {
+    let Some(value) = ["workspaceMode", "workspace_mode"]
+        .iter()
+        .find_map(|key| obj.get(*key))
+    else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some(None));
+    }
+    let parsed: WorkspaceMode = serde_json::from_value(value.clone()).map_err(|err| {
+        ApiError::bad_request(format!(
+            "Invalid workspaceMode; expected 'shared' or 'worktree': {err}"
+        ))
+    })?;
+    Ok(Some(Some(parsed)))
 }
 
 fn parse_transport(value: &Value) -> Result<McpTransport, ApiError> {
@@ -295,7 +376,7 @@ pub(crate) async fn post_scheduled_task(
     let thread_id = non_empty_string_field(obj, &["threadId", "thread_id"])?.map(ThreadId::new);
     let mut project_id = non_empty_string_field(obj, &["projectId", "project_id"])?
         .map(ProjectId::new);
-    let cron_expression = match optional_string_field(obj, &["cronExpression", "cron"])? {
+    let cron_expression = match optional_string_field(obj, &["cronExpression", "cronExpr", "cron"])? {
         None | Some(None) => None,
         Some(Some(expr)) => Some(parse_cron_value(&expr)?),
     };
@@ -310,6 +391,10 @@ pub(crate) async fn post_scheduled_task(
             return Err(ApiError::bad_request("`enabled` must be a boolean."));
         }
     };
+    let thread_strategy = parse_thread_strategy_field(obj)?.unwrap_or_default();
+    let model_selection = parse_optional_model_selection_field(obj)?.flatten();
+    let runtime_mode = parse_optional_runtime_mode_field(obj)?.flatten();
+    let workspace_mode = parse_optional_workspace_mode_field(obj)?.flatten();
 
     {
         let db = state.db();
@@ -363,6 +448,10 @@ pub(crate) async fn post_scheduled_task(
         run_at,
         prompt,
         enabled,
+        thread_strategy,
+        model_selection,
+        runtime_mode,
+        workspace_mode,
         last_run_at: None,
         next_run_at,
         last_error: None,
@@ -437,7 +526,7 @@ pub(crate) async fn put_scheduled_task(
             }
         }
     }
-    if let Some(cron_value) = optional_string_field(obj, &["cronExpression", "cron"])? {
+    if let Some(cron_value) = optional_string_field(obj, &["cronExpression", "cronExpr", "cron"])? {
         task.cron_expression = match cron_value {
             None => None,
             Some(expr) => Some(parse_cron_value(&expr)?),
@@ -458,6 +547,18 @@ pub(crate) async fn put_scheduled_task(
         if task.enabled && task.next_run_at.is_none() {
             recompute_next = true;
         }
+    }
+    if let Some(strategy) = parse_thread_strategy_field(obj)? {
+        task.thread_strategy = strategy;
+    }
+    if let Some(model_sel) = parse_optional_model_selection_field(obj)? {
+        task.model_selection = model_sel;
+    }
+    if let Some(rt_mode) = parse_optional_runtime_mode_field(obj)? {
+        task.runtime_mode = rt_mode;
+    }
+    if let Some(ws_mode) = parse_optional_workspace_mode_field(obj)? {
+        task.workspace_mode = ws_mode;
     }
     if recompute_next {
         task.next_run_at = task.run_at.clone().or_else(|| {

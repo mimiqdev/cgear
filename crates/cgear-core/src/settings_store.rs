@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use cgear_contracts::{
-    IsoDateTime, McpServerConfig, McpTransport, ScheduledTaskRecord, ServerSettings,
+    IsoDateTime, McpServerConfig, McpTransport, ModelSelection, RuntimeMode,
+    ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, WorkspaceMode,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::projection::{enum_from_str, enum_to_str};
 
 const SERVER_SETTINGS_KEY: &str = "server";
 
@@ -82,6 +85,7 @@ impl SettingsStore {
     pub fn list_scheduled_tasks(conn: &Connection) -> Result<Vec<ScheduledTaskRecord>> {
         let mut stmt = conn.prepare(
             "SELECT id, project_id, thread_id, name, cron_expression, run_at, prompt, enabled,
+                    thread_strategy, model_selection_json, runtime_mode, workspace_mode,
                     last_run_at, next_run_at, last_error, created_at, updated_at
              FROM scheduled_tasks ORDER BY created_at ASC, id ASC",
         )?;
@@ -99,6 +103,7 @@ impl SettingsStore {
     ) -> Result<Option<ScheduledTaskRecord>> {
         conn.query_row(
             "SELECT id, project_id, thread_id, name, cron_expression, run_at, prompt, enabled,
+                    thread_strategy, model_selection_json, runtime_mode, workspace_mode,
                     last_run_at, next_run_at, last_error, created_at, updated_at
              FROM scheduled_tasks WHERE id = ?1",
             [id],
@@ -109,11 +114,20 @@ impl SettingsStore {
     }
 
     pub fn upsert_scheduled_task(conn: &Connection, task: &ScheduledTaskRecord) -> Result<()> {
+        let thread_strategy = enum_to_str(&task.thread_strategy)?;
+        let model_selection_json = task
+            .model_selection
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let runtime_mode = task.runtime_mode.as_ref().map(enum_to_str).transpose()?;
+        let workspace_mode = task.workspace_mode.as_ref().map(enum_to_str).transpose()?;
         conn.execute(
             "INSERT INTO scheduled_tasks (
                 id, project_id, thread_id, name, cron_expression, run_at, prompt, enabled,
+                thread_strategy, model_selection_json, runtime_mode, workspace_mode,
                 last_run_at, next_run_at, last_error, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 project_id = excluded.project_id,
                 thread_id = excluded.thread_id,
@@ -122,6 +136,10 @@ impl SettingsStore {
                 run_at = excluded.run_at,
                 prompt = excluded.prompt,
                 enabled = excluded.enabled,
+                thread_strategy = excluded.thread_strategy,
+                model_selection_json = excluded.model_selection_json,
+                runtime_mode = excluded.runtime_mode,
+                workspace_mode = excluded.workspace_mode,
                 last_run_at = excluded.last_run_at,
                 next_run_at = excluded.next_run_at,
                 last_error = excluded.last_error,
@@ -135,6 +153,10 @@ impl SettingsStore {
                 task.run_at.as_ref().map(IsoDateTime::as_str),
                 task.prompt,
                 i64::from(task.enabled),
+                thread_strategy,
+                model_selection_json,
+                runtime_mode,
+                workspace_mode,
                 task.last_run_at.as_ref().map(IsoDateTime::as_str),
                 task.next_run_at.as_ref().map(IsoDateTime::as_str),
                 task.last_error,
@@ -173,8 +195,30 @@ fn map_scheduled_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Scheduled
     let project_id: String = row.get(1)?;
     let thread_id: Option<String> = row.get(2)?;
     let run_at: Option<String> = row.get(5)?;
-    let last_run_at: Option<String> = row.get(8)?;
-    let next_run_at: Option<String> = row.get(9)?;
+    let strategy_raw: Option<String> = row.get(8)?;
+    let thread_strategy: ScheduledThreadStrategy = match strategy_raw.as_deref() {
+        Some(raw) => enum_from_str(raw).map_err(from_sql_err)?,
+        None => ScheduledThreadStrategy::Reuse,
+    };
+    let model_selection_json: Option<String> = row.get(9)?;
+    let model_selection: Option<ModelSelection> = model_selection_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+    let runtime_mode_raw: Option<String> = row.get(10)?;
+    let runtime_mode: Option<RuntimeMode> = runtime_mode_raw
+        .as_deref()
+        .map(enum_from_str)
+        .transpose()
+        .map_err(from_sql_err)?;
+    let workspace_mode_raw: Option<String> = row.get(11)?;
+    let workspace_mode: Option<WorkspaceMode> = workspace_mode_raw
+        .as_deref()
+        .map(enum_from_str)
+        .transpose()
+        .map_err(from_sql_err)?;
+    let last_run_at: Option<String> = row.get(12)?;
+    let next_run_at: Option<String> = row.get(13)?;
     Ok(ScheduledTaskRecord {
         id: row.get(0)?,
         project_id: project_id.into(),
@@ -184,10 +228,14 @@ fn map_scheduled_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Scheduled
         run_at: run_at.map(IsoDateTime::new),
         prompt: row.get(6)?,
         enabled: row.get::<_, i64>(7)? != 0,
+        thread_strategy,
+        model_selection,
+        runtime_mode,
+        workspace_mode,
         last_run_at: last_run_at.map(IsoDateTime::new),
         next_run_at: next_run_at.map(IsoDateTime::new),
-        last_error: row.get(10)?,
-        created_at: IsoDateTime::new(row.get::<_, String>(11)?),
-        updated_at: IsoDateTime::new(row.get::<_, String>(12)?),
+        last_error: row.get(14)?,
+        created_at: IsoDateTime::new(row.get::<_, String>(15)?),
+        updated_at: IsoDateTime::new(row.get::<_, String>(16)?),
     })
 }

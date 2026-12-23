@@ -30,6 +30,7 @@ import type {
   IsoDateTime,
   McpServerConfig,
   McpTransport,
+  ModelSelection,
   OrchestrationCommand,
   PairingExchangeRequest,
   PairingExchangeResponse,
@@ -46,6 +47,7 @@ import type {
   RunId,
   RuntimeMode,
   ScheduledTaskRecord,
+  ScheduledThreadStrategy,
   ServerSettings,
   SessionId,
   ShellStreamMessage,
@@ -55,8 +57,10 @@ import type {
   ThreadHandoffMode,
   ThreadHandoffRecord,
   ThreadId,
+  ThreadItemsPage,
   ThreadPullRequestSnapshot,
   ThreadStreamMessage,
+  WorkspaceMode,
   WsClientFrame,
   WsServerFrame,
 } from "../contracts";
@@ -513,6 +517,29 @@ function putJsonInit(token: string, body: unknown): RequestInit {
     headers: authJsonHeaders(token),
     body: JSON.stringify(body),
   };
+}
+
+export interface ThreadItemsPageOptions {
+  beforeItemId?: string;
+  limit?: number;
+}
+
+export async function fetchThreadItemsPage(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  options?: ThreadItemsPageOptions,
+  signal?: AbortSignal,
+): Promise<ThreadItemsPage> {
+  const query = encodeQuery([
+    ["beforeItemId", options?.beforeItemId],
+    ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/items${query}`),
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadItemsPage>(payload, "thread items page");
 }
 
 export async function fetchVcsStatus(
@@ -1026,6 +1053,10 @@ export interface ScheduledTaskCreateRequest {
   cronExpression?: string | null;
   runAt?: IsoDateTime | null;
   enabled?: boolean;
+  threadStrategy?: ScheduledThreadStrategy;
+  modelSelection?: ModelSelection | null;
+  runtimeMode?: RuntimeMode | null;
+  workspaceMode?: WorkspaceMode | null;
 }
 
 export interface ScheduledTaskUpdateRequest {
@@ -1036,6 +1067,10 @@ export interface ScheduledTaskUpdateRequest {
   cronExpression?: string | null;
   runAt?: IsoDateTime | null;
   enabled?: boolean;
+  threadStrategy?: ScheduledThreadStrategy;
+  modelSelection?: ModelSelection | null;
+  runtimeMode?: RuntimeMode | null;
+  workspaceMode?: WorkspaceMode | null;
 }
 
 export interface CreateInviteRequest {

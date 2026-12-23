@@ -23,6 +23,7 @@ import type {
   TerminalSessionInfo,
   ThreadDetail,
   ThreadHandoffRecord,
+  ThreadItemsPage,
   ThreadShell,
 } from "../contracts";
 import { EnvironmentStore, peerThreadKey } from "./environmentStore";
@@ -38,6 +39,7 @@ import {
   fetchMcpServers,
   fetchScheduledTasks,
   fetchServerSettings,
+  fetchThreadItemsPage,
   fetchVcsBranches,
   refreshProviderDescriptor,
   revokeAuthorizedSession,
@@ -2258,6 +2260,198 @@ test("phase 1 git, diff, commits, stacked action, and PR CI runtime helpers", as
     ).toBe(true);
 
     await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("phase 2 runtime: paging prepend, queued-run commands, fork merge, and scheduled task strategy", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; body: unknown }> = [];
+  const store = new EnvironmentStore("env-p2");
+  const initialDetail: ThreadDetail = {
+    ...makeDetail(makeThread("t1", "p1")),
+    items: [
+      {
+        type: "system_note",
+        id: "item-2",
+        threadId: "t1",
+        runId: null,
+        message: "two",
+        level: "info",
+        createdAt: "2026-01-01T00:00:02Z",
+      },
+      {
+        type: "system_note",
+        id: "item-3",
+        threadId: "t1",
+        runId: null,
+        message: "three",
+        level: "info",
+        createdAt: "2026-01-01T00:00:03Z",
+      },
+    ],
+    hasEarlierItems: true,
+    totalItemCount: 3,
+    earliestLoadedItemId: "item-2",
+    seq: 5,
+  };
+  store.applyThreadMessage({ type: "snapshot", seq: 5, detail: initialDetail });
+  store.prependEarlierItems("t1", {
+    items: [
+      {
+        type: "system_note",
+        id: "item-1",
+        threadId: "t1",
+        runId: null,
+        message: "one",
+        level: "info",
+        createdAt: "2026-01-01T00:00:01Z",
+      },
+      // Duplicate item-2 must be deduplicated cleanly.
+      initialDetail.items[0]!,
+    ],
+    hasEarlierItems: false,
+    totalItemCount: 3,
+    earliestLoadedItemId: "item-1",
+  });
+  const merged = store.getThreadDetail("t1")!;
+  expect(merged.items.map((item) => item.id)).toEqual(["item-1", "item-2", "item-3"]);
+  expect(merged.hasEarlierItems).toBe(false);
+  expect(merged.totalItemCount).toBe(3);
+  expect(merged.earliestLoadedItemId).toBe("item-1");
+
+  const pagePayload: ThreadItemsPage = {
+    items: [
+      {
+        type: "system_note",
+        id: "item-0",
+        threadId: "t1",
+        runId: null,
+        message: "zero",
+        level: "info",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    ],
+    hasEarlierItems: false,
+    totalItemCount: 4,
+    earliestLoadedItemId: "item-0",
+  };
+  const taskPayload: ScheduledTaskRecord = {
+    id: "sched-p2",
+    projectId: "p1",
+    threadId: null,
+    name: "Fresh run",
+    cronExpression: "0 * * * *",
+    runAt: null,
+    prompt: "Check status",
+    enabled: true,
+    threadStrategy: "new_thread",
+    modelSelection: { instanceId: "pi", model: "model-x" },
+    runtimeMode: "auto",
+    workspaceMode: "worktree",
+    lastRunAt: null,
+    nextRunAt: "2026-01-01T01:00:00Z",
+    lastError: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+    requests.push({ url, method, body });
+    const json = (data: unknown) =>
+      new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    if (url.includes("/api/threads/t1/items")) return json(pagePayload);
+    if (url.endsWith("/api/rpc/dispatch")) {
+      const cmd = body as { commandId?: string; type?: string };
+      return json({
+        commandId: cmd.commandId ?? "cmd-1",
+        aggregateKind: "thread",
+        aggregateId: "t1",
+        commandType: cmd.type ?? "unknown",
+        acceptedAt: "2026-01-01T00:00:00Z",
+        resultSequence: 10,
+        status: "accepted",
+      });
+    }
+    if (url.endsWith("/api/scheduled-tasks") && method === "POST") return json(taskPayload);
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const fetchedPage = await fetchThreadItemsPage("http://127.0.0.1:8080", "tok", "t1", {
+      beforeItemId: "item-1",
+      limit: 50,
+    });
+    expect(fetchedPage.items[0]?.id).toBe("item-0");
+    expect(requests[0]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/items?beforeItemId=item-1&limit=50",
+    );
+
+    await saveEnvironment({
+      environmentId: "env-p2",
+      displayName: "Phase 2",
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      sessionId: "sess-p2",
+      token: "tok",
+      maxRuntimeMode: "full-access",
+    });
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.init();
+    const regStore = registry.getStore("env-p2")!;
+    regStore.applyThreadMessage({
+      type: "snapshot",
+      seq: 5,
+      detail: {
+        ...initialDetail,
+        items: [initialDetail.items[0]!],
+        hasEarlierItems: true,
+        earliestLoadedItemId: "item-2",
+      },
+    });
+
+    const loaded = await registry.loadEarlierThreadItems("env-p2", "t1", 25);
+    expect(loaded?.items[0]?.id).toBe("item-0");
+    expect(regStore.getThreadDetail("t1")?.items.map((i) => i.id)).toEqual(["item-0", "item-2"]);
+    expect(regStore.getThreadDetail("t1")?.hasEarlierItems).toBe(false);
+
+    await registry.promoteQueuedRunToSteer("env-p2", "t1", "r2");
+    await registry.editQueuedRun("env-p2", "t1", "r2", "edited prompt");
+    await registry.reorderQueuedRuns("env-p2", "t1", ["r3", "r2"]);
+    await registry.mergeForkThread("env-p2", "fork-1", "t1", "fork summary");
+    const createdTask = await registry.createScheduledTask("env-p2", {
+      name: "Fresh run",
+      prompt: "Check status",
+      projectId: "p1",
+      cronExpression: "0 * * * *",
+      threadStrategy: "new_thread",
+      modelSelection: { instanceId: "pi", model: "model-x" },
+      runtimeMode: "auto",
+      workspaceMode: "worktree",
+    });
+    expect(createdTask.threadStrategy).toBe("new_thread");
+
+    const dispatchedTypes = requests
+      .filter((r) => r.url.endsWith("/api/rpc/dispatch"))
+      .map((r) => (r.body as { type: string }).type);
+    expect(dispatchedTypes).toEqual([
+      "runPromoteQueuedToSteer",
+      "runEditQueued",
+      "runReorderQueued",
+      "threadMergeFork",
+    ]);
+
+    await registry.forgetEnvironment("env-p2");
   } finally {
     globalThis.fetch = originalFetch;
   }

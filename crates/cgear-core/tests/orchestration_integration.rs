@@ -696,6 +696,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: Some("req-once".to_owned()),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();
@@ -712,6 +713,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: Some("req-once".to_owned()),
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();

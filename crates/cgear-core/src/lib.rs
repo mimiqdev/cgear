@@ -13,9 +13,10 @@ pub use attachments::{AttachmentStore, MAX_ATTACHMENT_BYTES, is_valid_attachment
 pub use effect_worker::{
     EffectWorker, MAX_RESTART_RESENDS, MAX_RESTART_RESUME_AGE_SECS, MAX_USAGE_LIMIT_RETRIES,
     McpEnvInjection, McpSessionFactory, ProviderEventIngestor, ProviderRegistry,
-    ProviderRuntimeRecoveryService, ProviderSessionManager, RecoverySummary, RegisteredProvider,
+    ProviderRuntimeRecoveryService, ProviderSessionManager, ProviderSessionTransition,
+    ProviderSessionTransitionInput, RecoverySummary, RegisteredProvider,
     USAGE_LIMIT_RETRY_NOTE_PREFIX, build_orchestration_instructions,
-    classify_usage_limit_retry_secs,
+    classify_usage_limit_retry_secs, decide_session_transition,
 };
 pub use event_sink::{
     CommandCommit, CommandDecision, CommitOutcome, EventSink, InternalWrite, PendingEffect,
@@ -28,9 +29,9 @@ pub use orchestrator::{
 pub use peer_store::PeerStore;
 pub use persistence::Database;
 pub use projection::{
-    DEFAULT_EVENT_RETENTION, EnvironmentMeta, NotificationMailboxEntry, ProjectionStore,
-    ProviderSessionRecord, RestartRecoveryState, ShellSnapshotData, StoredEvent,
-    StoredOutboxEffect,
+    DEFAULT_EVENT_RETENTION, DEFAULT_INITIAL_THREAD_ITEMS_LIMIT, EnvironmentMeta,
+    NotificationMailboxEntry, ProjectionStore, ProviderSessionRecord, RestartRecoveryState,
+    ShellSnapshotData, StoredEvent, StoredOutboxEffect,
 };
 pub use settings_store::SettingsStore;
 pub use streams::{

@@ -623,6 +623,8 @@ export interface UserInputQuestion {
 
 export type SystemNoteLevel = "info" | "warning" | "error";
 
+export type DelegatedWakePolicy = "on_complete" | "silent";
+
 export type DelegatedTaskWorkState =
   | "working"
   | "waiting_for_children"
@@ -712,6 +714,7 @@ export interface RunRecord {
   error: string | null;
   attachments?: ChatAttachment[];
   usage?: TokenUsage;
+  queueOrder?: number;
 }
 
 export type TurnItem =
@@ -836,9 +839,18 @@ export interface DelegatedTaskRecord {
   hasPendingQuestion: boolean;
   hasPendingApproval: boolean;
   clientRequestId?: string;
+  wakePolicy?: DelegatedWakePolicy;
+  observedByParentRunId?: RunId;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   completedAt: IsoDateTime | null;
+}
+
+export interface ThreadItemsPage {
+  items: TurnItem[];
+  hasEarlierItems: boolean;
+  totalItemCount: number;
+  earliestLoadedItemId?: TurnItemId;
 }
 
 export interface ThreadDetail {
@@ -848,6 +860,9 @@ export interface ThreadDetail {
   pendingRequests: RuntimeRequest[];
   delegatedTasks: DelegatedTaskRecord[];
   checkpoints: CheckpointRecord[];
+  hasEarlierItems?: boolean;
+  totalItemCount?: number;
+  earliestLoadedItemId?: TurnItemId;
   seq: number;
 }
 
@@ -922,6 +937,13 @@ export type OrchestrationCommand =
       workspaceMode?: WorkspaceMode;
     }
   | {
+      type: "threadMergeFork";
+      commandId: CommandId;
+      forkThreadId: ThreadId;
+      targetThreadId?: ThreadId;
+      summary?: string;
+    }
+  | {
       type: "threadArchive";
       commandId: CommandId;
       threadId: ThreadId;
@@ -972,6 +994,26 @@ export type OrchestrationCommand =
       runId: RunId;
     }
   | {
+      type: "runPromoteQueuedToSteer";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
+    }
+  | {
+      type: "runEditQueued";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
+      text: string;
+      attachments?: ChatAttachment[];
+    }
+  | {
+      type: "runReorderQueued";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runIds: RunId[];
+    }
+  | {
       type: "runtimeRequestRespond";
       commandId: CommandId;
       threadId: ThreadId;
@@ -997,6 +1039,7 @@ export type OrchestrationCommand =
       interactionMode: InteractionMode;
       clientRequestId?: string;
       isolation?: WorkspaceMode;
+      wakePolicy?: DelegatedWakePolicy;
     }
   | {
       type: "delegatedTaskCancel";
@@ -1243,6 +1286,7 @@ export interface ServerSettings {
   agyBin: string | null;
   agyGeminiDir: string | null;
   customInstructions: string | null;
+  autoCompactThresholdTokens?: number | null;
 }
 
 export type McpTransport =
@@ -1267,6 +1311,8 @@ export interface McpServerConfig {
   updatedAt: IsoDateTime;
 }
 
+export type ScheduledThreadStrategy = "reuse" | "new_thread";
+
 export interface ScheduledTaskRecord {
   id: string;
   projectId: ProjectId;
@@ -1276,6 +1322,10 @@ export interface ScheduledTaskRecord {
   runAt: IsoDateTime | null;
   prompt: string;
   enabled: boolean;
+  threadStrategy?: ScheduledThreadStrategy;
+  modelSelection?: ModelSelection;
+  runtimeMode?: RuntimeMode;
+  workspaceMode?: WorkspaceMode;
   lastRunAt: IsoDateTime | null;
   nextRunAt: IsoDateTime | null;
   lastError: string | null;

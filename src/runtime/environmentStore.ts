@@ -13,6 +13,7 @@ import type {
   TerminalId,
   ThreadDetail,
   ThreadId,
+  ThreadItemsPage,
   ThreadShell,
   ThreadStreamMessage,
   TurnItem,
@@ -628,6 +629,26 @@ export class EnvironmentStore {
   getThreadDetail(threadId: ThreadId): ThreadDetail | null {
     this.detailsRevision();
     return this.threadDetails.get(threadId) ?? null;
+  }
+
+  prependEarlierItems(threadId: ThreadId, page: ThreadItemsPage): void {
+    const detail = this.threadDetails.get(threadId);
+    if (detail === undefined) return;
+    const existingIds = new Set(detail.items.map((item) => item.id));
+    const earlier = page.items.filter((item) => !existingIds.has(item.id));
+    const mergedItems = earlier.length > 0 ? [...earlier, ...detail.items] : detail.items;
+    const nextDetail: ThreadDetail = {
+      ...detail,
+      items: mergedItems,
+      hasEarlierItems: page.hasEarlierItems,
+      totalItemCount: Math.max(page.totalItemCount, mergedItems.length),
+    };
+    const earliest = page.earliestLoadedItemId ?? mergedItems[0]?.id;
+    if (earliest !== undefined) {
+      nextDetail.earliestLoadedItemId = earliest;
+    }
+    this.threadDetails.set(threadId, nextDetail);
+    this.detailsRevision.update((revision) => revision + 1);
   }
 
   getThreadSeq(threadId: ThreadId): number {

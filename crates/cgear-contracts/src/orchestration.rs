@@ -174,6 +174,14 @@ pub enum SystemNoteLevel {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedWakePolicy {
+    #[default]
+    OnComplete,
+    Silent,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelegatedTaskWorkState {
@@ -301,6 +309,8 @@ pub struct RunRecord {
     pub attachments: Vec<ChatAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_order: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -457,9 +467,25 @@ pub struct DelegatedTaskRecord {
     pub has_pending_approval: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
+    #[serde(default)]
+    pub wake_policy: DelegatedWakePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_by_parent_run_id: Option<RunId>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
     pub completed_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadItemsPage {
+    pub items: Vec<TurnItem>,
+    #[serde(default)]
+    pub has_earlier_items: bool,
+    #[serde(default)]
+    pub total_item_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_loaded_item_id: Option<TurnItemId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -472,6 +498,12 @@ pub struct ThreadDetail {
     pub delegated_tasks: Vec<DelegatedTaskRecord>,
     #[serde(default)]
     pub checkpoints: Vec<CheckpointRecord>,
+    #[serde(default)]
+    pub has_earlier_items: bool,
+    #[serde(default)]
+    pub total_item_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_loaded_item_id: Option<TurnItemId>,
     pub seq: u64,
 }
 
@@ -575,6 +607,15 @@ pub enum OrchestrationCommand {
         workspace_mode: Option<WorkspaceMode>,
     },
     #[serde(rename_all = "camelCase")]
+    ThreadMergeFork {
+        command_id: CommandId,
+        fork_thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
     ThreadArchive {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -631,6 +672,27 @@ pub enum OrchestrationCommand {
         run_id: RunId,
     },
     #[serde(rename_all = "camelCase")]
+    RunPromoteQueuedToSteer {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunEditQueued {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachments: Option<Vec<ChatAttachment>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunReorderQueued {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_ids: Vec<RunId>,
+    },
+    #[serde(rename_all = "camelCase")]
     RuntimeRequestRespond {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -662,6 +724,8 @@ pub enum OrchestrationCommand {
         client_request_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         isolation: Option<WorkspaceMode>,
+        #[serde(default)]
+        wake_policy: DelegatedWakePolicy,
     },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCancel {
@@ -701,6 +765,7 @@ impl OrchestrationCommand {
             | Self::ThreadCreate { command_id, .. }
             | Self::ThreadUpdate { command_id, .. }
             | Self::ThreadFork { command_id, .. }
+            | Self::ThreadMergeFork { command_id, .. }
             | Self::ThreadArchive { command_id, .. }
             | Self::ThreadUnarchive { command_id, .. }
             | Self::ThreadDelete { command_id, .. }
@@ -708,6 +773,9 @@ impl OrchestrationCommand {
             | Self::RunSteer { command_id, .. }
             | Self::RunInterrupt { command_id, .. }
             | Self::RunCancelQueued { command_id, .. }
+            | Self::RunPromoteQueuedToSteer { command_id, .. }
+            | Self::RunEditQueued { command_id, .. }
+            | Self::RunReorderQueued { command_id, .. }
             | Self::RuntimeRequestRespond { command_id, .. }
             | Self::DelegatedTaskCreate { command_id, .. }
             | Self::DelegatedTaskCancel { command_id, .. }
@@ -725,6 +793,7 @@ impl OrchestrationCommand {
             Self::ThreadCreate { .. } => "threadCreate",
             Self::ThreadUpdate { .. } => "threadUpdate",
             Self::ThreadFork { .. } => "threadFork",
+            Self::ThreadMergeFork { .. } => "threadMergeFork",
             Self::ThreadArchive { .. } => "threadArchive",
             Self::ThreadUnarchive { .. } => "threadUnarchive",
             Self::ThreadDelete { .. } => "threadDelete",
@@ -732,6 +801,9 @@ impl OrchestrationCommand {
             Self::RunSteer { .. } => "runSteer",
             Self::RunInterrupt { .. } => "runInterrupt",
             Self::RunCancelQueued { .. } => "runCancelQueued",
+            Self::RunPromoteQueuedToSteer { .. } => "runPromoteQueuedToSteer",
+            Self::RunEditQueued { .. } => "runEditQueued",
+            Self::RunReorderQueued { .. } => "runReorderQueued",
             Self::RuntimeRequestRespond { .. } => "runtimeRequestRespond",
             Self::DelegatedTaskCreate { .. } => "delegatedTaskCreate",
             Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",

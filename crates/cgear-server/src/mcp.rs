@@ -527,6 +527,20 @@ impl OrchestratorMcpService {
             Some(raw) => Some(parse_isolation_arg(&raw)?),
             None => None,
         };
+        let wake_policy = match optional_str(args, &["wakePolicy", "wake_policy"])? {
+            None => cgear_contracts::DelegatedWakePolicy::OnComplete,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "on_complete" | "oncomplete" | "always" => {
+                    cgear_contracts::DelegatedWakePolicy::OnComplete
+                }
+                "silent" | "none" => cgear_contracts::DelegatedWakePolicy::Silent,
+                other => {
+                    return Err(McpToolError::invalid(format!(
+                        "Invalid wakePolicy `{other}`; expected `on_complete` or `silent`."
+                    )));
+                }
+            },
+        };
         let remote_target = optional_str(
             args,
             &["environmentId", "environment_id", "linkId", "link_id"],
@@ -620,6 +634,7 @@ impl OrchestratorMcpService {
             interaction_mode,
             client_request_id,
             isolation,
+            wake_policy,
         };
         let receipt = self
             .orchestrator
@@ -858,12 +873,20 @@ impl OrchestratorMcpService {
             {
                 if let Some(updated) = self
                     .orchestrator
-                    .mark_delegated_task_delivered(&task_id)
+                    .mark_delegated_task_delivered_by(&task_id, Some(&self.scope.parent_run_id))
                     .await
                     .map_err(|e| McpToolError::internal(e.to_string()))?
                 {
                     task = updated;
                 }
+            } else if task.observed_by_parent_run_id.is_none()
+                && let Some(updated) = self
+                    .orchestrator
+                    .mark_delegated_task_observed(&task_id, &self.scope.parent_run_id)
+                    .await
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+            {
+                task = updated;
             }
             return serde_json::to_value(&task).map_err(|e| McpToolError::internal(e.to_string()));
         }
@@ -1565,6 +1588,10 @@ impl OrchestratorMcpService {
                 run_at: run_at_iso,
                 prompt,
                 enabled,
+                thread_strategy: cgear_contracts::ScheduledThreadStrategy::Reuse,
+                model_selection: None,
+                runtime_mode: None,
+                workspace_mode: None,
                 last_run_at: None,
                 next_run_at,
                 last_error: None,
@@ -2083,6 +2110,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "runtimeMode": { "type": "string", "enum": ["approval-required", "auto-accept-edits", "auto", "full-access"], "description": "Omit to inherit the parent run's runtimeMode. Narrower modes pause for human approval; only set when the user asks for a supervised child." },
                     "interactionMode": { "type": "string", "enum": ["default", "plan"] },
                     "isolation": { "type": "string", "enum": ["shared", "worktree"] },
+                    "wakePolicy": { "type": "string", "enum": ["on_complete", "silent"], "description": "Whether completing this task wakes the parent thread (default on_complete)." },
                     "environmentId": { "type": "string", "description": "Optional linked peer environment id or link id for cross-machine delegation." },
                     "linkId": { "type": "string", "description": "Alias for environmentId." },
                     "projectId": { "type": "string", "description": "Optional target project id on the remote peer." }

@@ -552,6 +552,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 error: None,
                 attachments: Vec::new(),
                 usage: None,
+                queue_order: None,
             },
         )?;
         ProjectionStore::upsert_checkpoint(

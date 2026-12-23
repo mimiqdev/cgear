@@ -194,6 +194,11 @@ export function ChatHeader(props: ChatHeaderProps) {
   const createPrBusy = signal(false);
   const createPrError = signal<string | null>(null);
 
+  const mergeForkDialogOpen = signal(false);
+  const mergeForkSummary = signal("");
+  const mergeForkBusy = signal(false);
+  const mergeForkError = signal<string | null>(null);
+
   let lastThreadId: string | null = null;
   let renameDismissed = false;
   let titleClickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -229,6 +234,11 @@ export function ChatHeader(props: ChatHeaderProps) {
     return projects().find((project) => project.id === projectId) ?? null;
   });
   const parentId = computed(() => activeThread()?.lineage.parentThreadId ?? null);
+  const isForkThread = computed(
+    () =>
+      activeThread()?.lineage.relationshipToParent === "fork" &&
+      activeThread()?.lineage.parentThreadId !== null,
+  );
   const parentThread = computed(() => {
     const id = parentId();
     if (id === null) return null;
@@ -290,6 +300,46 @@ export function ChatHeader(props: ChatHeaderProps) {
     ciRerunFeedback.set(null);
     createPrDialogOpen.set(false);
     createPrError.set(null);
+  };
+
+  const resetMergeForkState = () => {
+    mergeForkDialogOpen.set(false);
+    mergeForkSummary.set("");
+    mergeForkBusy.set(false);
+    mergeForkError.set(null);
+  };
+
+  const openMergeForkDialog = () => {
+    mergeForkSummary.set("");
+    mergeForkError.set(null);
+    mergeForkDialogOpen.set(true);
+  };
+
+  const submitMergeFork = async () => {
+    const envId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    const targetParentId = parentId();
+    if (envId === null || thread === null || targetParentId === null || mergeForkBusy()) return;
+    const summary = mergeForkSummary().trim();
+    mergeForkBusy.set(true);
+    mergeForkError.set(null);
+    try {
+      const receipt = await props.registry.mergeForkThread(
+        envId,
+        thread.id,
+        targetParentId,
+        summary || undefined,
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected the merge fork command.");
+      }
+      resetMergeForkState();
+      props.registry.selectThread(targetParentId);
+    } catch (err) {
+      mergeForkError.set(describeError(err));
+    } finally {
+      mergeForkBusy.set(false);
+    }
   };
 
   const openPrDialog = () => {
@@ -412,6 +462,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       titleDraft.set("");
       actionError.set(null);
       resetPrUiState();
+      resetMergeForkState();
       if (envId !== null && threadId !== null) {
         void refreshPullRequest(false);
       }
@@ -556,6 +607,16 @@ export function ChatHeader(props: ChatHeaderProps) {
         disabled: actionBusy() !== null,
         onSelect: () => void forkCurrentThread(),
       },
+      ...(isForkThread()
+        ? [
+            {
+              label: "Merge fork back to parent…",
+              icon: ICONS.cornerUpRight,
+              disabled: actionBusy() !== null || mergeForkBusy(),
+              onSelect: openMergeForkDialog,
+            },
+          ]
+        : []),
       {
         label: "Handoff to peer",
         icon: ICONS.arrowRightLeft,
@@ -1146,6 +1207,76 @@ export function ChatHeader(props: ChatHeaderProps) {
           </View>
 
           <UiErrorBanner message={createPrError()} />
+        </View>
+      </Dialog>
+
+      <Dialog
+        open={mergeForkDialogOpen()}
+        animation="fade"
+        role="dialog"
+        testID="merge-fork-dialog"
+        accessibilityLabel="Merge fork back to parent"
+        onOpenChange={({ open }) => {
+          mergeForkDialogOpen.set(open);
+          if (!open) mergeForkError.set(null);
+        }}
+        backdropClass="bg-black/40"
+        class="m-auto w-full max-w-lg rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+      >
+        <View class="gap-3 p-5">
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-base font-semibold text-foreground">
+              Merge fork back to parent
+            </Text>
+            <UiIconButton
+              icon="x"
+              size="sm"
+              accessibilityLabel="Close merge fork dialog"
+              onPress={() => mergeForkDialogOpen.set(false)}
+            />
+          </View>
+
+          <Text class="text-xs leading-relaxed text-muted-foreground">
+            {`A structured summary of this fork's findings will be appended to ${
+              parentThread()?.title ? `"${parentThread()!.title}"` : "the parent thread"
+            }.`}
+          </Text>
+
+          <View class="gap-1 min-w-0">
+            <Text class="text-xs font-medium text-muted-foreground">Summary (optional)</Text>
+            <Input
+              testID="merge-fork-summary"
+              value={mergeForkSummary()}
+              onChange={({ value }) => mergeForkSummary.set(value)}
+              placeholder="Optional custom summary (leave blank to summarize latest assistant reply)…"
+              multiline
+              submitBehavior="newline"
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={{ minHeight: 96 }}
+              class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+            />
+          </View>
+
+          <UiErrorBanner message={mergeForkError()} />
+
+          <View class="flex-row items-center justify-end gap-2 pt-1">
+            <UiButton
+              size="sm"
+              variant="ghost"
+              label="Cancel"
+              disabled={mergeForkBusy()}
+              onPress={() => mergeForkDialogOpen.set(false)}
+            />
+            <UiButton
+              size="sm"
+              variant="primary"
+              label={mergeForkBusy() ? "Merging…" : "Merge to parent"}
+              busy={mergeForkBusy()}
+              onPress={() => void submitMergeFork()}
+              testID="merge-fork-submit"
+            />
+          </View>
         </View>
       </Dialog>
     </View>

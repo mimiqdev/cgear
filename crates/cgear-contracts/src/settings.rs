@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{IsoDateTime, ProjectId, SessionId, ThreadId};
 use crate::permissions::RuntimeMode;
+use crate::provider::ModelSelection;
 use crate::rpc::AuthScope;
 use crate::workspace::WorkspaceMode;
 
@@ -38,6 +39,8 @@ pub struct ServerSettings {
     pub agy_gemini_dir: Option<String>,
     #[serde(default)]
     pub custom_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_threshold_tokens: Option<u64>,
 }
 
 impl Default for ServerSettings {
@@ -51,6 +54,7 @@ impl Default for ServerSettings {
             agy_bin: None,
             agy_gemini_dir: None,
             custom_instructions: None,
+            auto_compact_threshold_tokens: None,
         }
     }
 }
@@ -85,6 +89,14 @@ pub struct McpServerConfig {
     pub updated_at: IsoDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledThreadStrategy {
+    #[default]
+    Reuse,
+    NewThread,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledTaskRecord {
@@ -96,6 +108,14 @@ pub struct ScheduledTaskRecord {
     pub run_at: Option<IsoDateTime>,
     pub prompt: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub thread_strategy: ScheduledThreadStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<RuntimeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
     pub last_run_at: Option<IsoDateTime>,
     pub next_run_at: Option<IsoDateTime>,
     pub last_error: Option<String>,
