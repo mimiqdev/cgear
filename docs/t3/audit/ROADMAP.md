@@ -4,7 +4,7 @@
 
 ## 2026-12-23 复核中
 
-[基线与截图](baseline.md)已复现 A09 窄窗口发送按钮不可见和 A30 首次暂存不可用。优先处理日常输入阻塞，最终排序待分区复核。以下勾选保留历史交付状态。
+[基线与截图](baseline.md)已复现 A09 窄窗口发送按钮不可见和 A30 首次暂存不可用；[分区复核](baseline.md#分区复核)已完成 [UI](review-ui.md)、[后端](review-runtime.md)、[工作区](review-workspace.md)、[服务](review-services.md)、[扩展](review-extensions.md) 全部 127 项静态审计，优先处理日常输入阻塞，并据复核校正范围冲突项（B11、B36、B50）。以下勾选保留历史交付状态。
 
 ## Phase 1–3 合并后复核（da8f4b9）
 

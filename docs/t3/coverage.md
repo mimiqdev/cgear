@@ -4,7 +4,7 @@
 
 按[移植范围](../../T3_CODE_SCOPE.md)对照 T3 Code `739704f1`。下方旧表中的 mmq 路径和缺口仅反映当时的审查结果。复核时记录当前 C-Gear 路径、实现状态和实际验收证据。
 
-[2026-12-23 复核基线](audit/baseline.md)记录 127 个模块编号、283 条 RPC 的入口初筛和浏览器复现证据。
+[2026-12-23 复核基线](audit/baseline.md)记录 127 个模块编号、283 条 RPC 的入口初筛、分区复核和浏览器复现证据。分区复核见 [UI 轴复审](audit/review-ui.md)、[后端语义与恢复](audit/review-runtime.md)、[工作区端到端](audit/review-workspace.md)、[未开始模块 B02/B04–B23](audit/review-services.md) 与 [未开始模块 B24–B52](audit/review-extensions.md)。
 
 2026-12-23 · B 多模型与目标、B 委派。已修复父线程等待可唤醒子任务期间重复追加 Goal 提示的问题。[调度边界与测试](orchestration.md#goal-等待子任务2026-12-23)。Rust 集成测试覆盖结果回送，尚未验证真实多服务商长时间运行。
 

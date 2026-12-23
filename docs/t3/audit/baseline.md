@@ -17,6 +17,18 @@
 
 例如上游 `orchestration.searchThreads`、`searchThread`、`searchThreadStream` 分开声明。本地 [ThreadSearchQuery](../../../crates/cgear-server/src/workspace_api.rs) 支持 q、projectId 和 limit，get_thread_search 一次返回结果。仍需分别验证跨线程搜索、单线程定位和流式回传。
 
+## 分区复核
+
+在相同固定基线上完成静态分区复核，未运行测试、构建检查或服务：
+
+- [UI 轴复审](review-ui.md)：A01–A14、A27–A41、B01，按键盘焦点、视觉与交互列出差距和优先级；校正旧结论中 A04、A10、A32、B01 已过时的部分。A07 命令面板、A28 补全列为高优先级交互缺口。
+- [后端语义与恢复复核](review-runtime.md)：A15–A26、A42–A59；列出已修、部分已修与仍缺项，P1 集中在 A18 配对授权、A19 凭据存储、A22 交接链接围栏、A45 队列命令语义。
+- [工作区端到端复核](review-workspace.md)：A60–A75 与 B03；复核已交付的检查点/检索/文件编辑，并列出 Git 订阅、工作树选项、大差异、PR 活动、终端渲染与重连仍有缺口。
+- [未开始模块复核（B02、B04–B23）](review-services.md)：逐项判定范围、现状与验收路径。B05、B07 排除；B11 属 P3 验收但路线图标为暂不计划，需按范围修正；其余多列为暂缓或 Backlog。
+- [未开始模块复核（B24–B52）](review-extensions.md)：B32 排除；B36 的 Claude 驱动、B50 的内嵌浏览器与预览与范围目标冲突，路线图暂不计划表述需修正；B33 计划卡片、B40 用量、B41 导入、B43 工作流、B44 多仓任务目录属范围内待实现。
+
+以上复核仅确认源码位置的差距和范围判定，不改变模块完成状态；验收仍需实际运行与证据。
+
 ## 浏览器复现
 
 使用已有 release 二进制与已打包 NSH Web 资源，独立临时数据目录、临时 Git 项目、随机回环端口和全新 Chromium 会话。未重建产物，截图代表当时的开发包。通过 CLI 创建一次性邀请码，在页面填写地址、端口和邀请码，点击 Pair and connect。项目出现后点击 New thread，等待编辑器出现。未发送消息。
