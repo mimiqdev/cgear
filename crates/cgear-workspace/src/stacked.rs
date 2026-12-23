@@ -56,15 +56,16 @@ pub fn run_with_progress(
     };
     let mut phase = "prepare";
     let execute = || -> Result<()> {
-        let expected = req.expected_branch.as_deref().or(branch.as_deref());
+        let mut expected = req.expected_branch.as_deref().or(branch.as_deref());
+        let created;
         guard(root, expected, None)?;
         ensure!(
-            req.action == GitStackedAction::Commit || branch.is_some(),
+            req.feature_branch || req.action == GitStackedAction::Commit || branch.is_some(),
             "Cannot push from detached HEAD."
         );
         if let Some(resume) = &req.resume {
             ensure!(
-                !req.stage_all && req.expected_branch.is_some(),
+                !req.feature_branch && !req.stage_all && req.expected_branch.is_some(),
                 "Retry requires the original branch and must not stage changes."
             );
             ensure!(
@@ -78,6 +79,21 @@ pub fn run_with_progress(
             result.commit = Some(resume.commit.clone());
         } else {
             ensure!(!req.message.trim().is_empty(), "Enter a commit message.");
+            if req.feature_branch {
+                ensure!(req.expected_branch.as_deref() == branch.as_deref(), "Review the starting branch before continuing.");
+                phase = "branch";
+                report(phase, None);
+                created = match crate::feature_branch::checkout(root, expected, req.message.trim(), req.stage_all) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        result.branch = vcs::current_branch(root);
+                        return Err(error);
+                    }
+                };
+                result.branch = Some(created.clone());
+                expected = Some(&created);
+                success(&mut result, phase, format!("Checked out {created}."));
+            }
             if req.stage_all {
                 phase = "stage";
                 report(phase, None);
@@ -109,8 +125,8 @@ pub fn run_with_progress(
             phase = "push";
             report(phase, None);
             guard(root, expected, result.commit.as_deref())?;
-            let mut pushed = vcs::git_push(root, false)?;
-            if !pushed.ok && pushed.error_kind == Some(GitActionErrorKind::NoUpstream) {
+            let mut pushed = vcs::git_push(root, req.feature_branch)?;
+            if !req.feature_branch && !pushed.ok && pushed.error_kind == Some(GitActionErrorKind::NoUpstream) {
                 guard(root, expected, result.commit.as_deref())?;
                 pushed = vcs::git_push(root, true)?;
             }

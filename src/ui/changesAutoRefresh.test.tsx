@@ -499,3 +499,31 @@ test("default push confirms once, cancels without writes and drops switched targ
     app.dispose();
   }
 });
+
+test("new branch requires selected changes and keeps the draft on branch failure", async () => {
+  const net = makeNetwork();
+  let writes = 0;
+  net.routes[`POST ${BASE}/api/threads/t-a/vcs/stacked-action`] = () => {
+    writes++;
+    return { status: 200, body: {
+      ok: false, branch: "main", steps: [{ step: "branch", ok: false, summary: "branch failed" }],
+      error: "Checkout changed",
+    } };
+  };
+  const app = await open("./changesAutoRefresh.fixture.tsx", {
+    platform: "linux", width: 900, height: 820, clock: {}, network: net.routes,
+  });
+  try {
+    await app.press("id:fix-setup");
+    await app.waitFor("id:vcs-file-unstaged-src/a.ts");
+    await app.type("id:vcs-commit-input", "Keep my draft");
+    await app.waitFor("id:vcs-commit-feature", { state: "gone" });
+    await app.press("id:vcs-commit-stage-all");
+    await app.press("id:vcs-commit-feature");
+    await app.waitFor("id:vcs-stacked-result");
+    expect(writes).toBe(1);
+    expect(app.value("id:vcs-commit-input")).toBe("Keep my draft");
+  } finally {
+    app.dispose();
+  }
+});

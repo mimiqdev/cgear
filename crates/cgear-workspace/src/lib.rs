@@ -19,6 +19,7 @@ pub use cgear_contracts::{
 };
 
 pub mod checkpoint;
+mod feature_branch;
 pub mod filesystem;
 pub mod folders;
 pub mod forge;

@@ -5,6 +5,7 @@ import {
   keymap,
   Scroll,
   signal,
+  untracked,
   Text,
   View,
   type InputRef,
@@ -276,6 +277,21 @@ export function BranchToolbar(props: BranchToolbarProps) {
       showSpinner: false,
       refKind: "local",
       query: "",
+    });
+  });
+
+  // Reuse accepted status reads and Changes subscriptions. Observations
+  // invalidate the list only, never initiate checkout or keep a socket alive.
+  effect(() => {
+    const env = environmentId();
+    const tid = threadId();
+    const checkout = store()?.observedCheckout();
+    if (!env || !tid || checkout?.threadId !== tid) return;
+    untracked(() => {
+      if (busy() || currentBranch() === checkout.branch) return;
+      clearSearchTimer();
+      loadingMore.set(false);
+      void loadBranches(env, tid, { showSpinner: loading() });
     });
   });
 

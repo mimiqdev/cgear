@@ -167,6 +167,30 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       };
       client.on("request", countStatus);
       const git = (...args) => execFileSync("git", args, { cwd: projectDir, stdio: "ignore" });
+      const gitRead = (...args) => execFileSync("git", args, { cwd: projectDir, encoding: "utf8" }).trim();
+      const baseSha = gitRead("rev-parse", "main");
+      fs.appendFileSync(path.join(projectDir, "README.md"), "Feature-only edit\n");
+      git("add", "README.md");
+      await client.getByTestId("vcs-commit-feature").waitFor();
+      await message.fill("Verify isolation");
+      await client.getByTestId("vcs-commit-submit").click();
+      const featureResponse = client.waitForResponse(res => res.url().endsWith("/vcs/stacked-action"));
+      await client.getByTestId("vcs-default-feature").click();
+      const featureResult = await (await featureResponse).json();
+      await client.getByTestId("vcs-stacked-retry").waitFor();
+      await branch.getByText(/^feature\/verify/).waitFor();
+      const footerBranch = client.getByTestId("branch-toolbar-trigger");
+      await footerBranch.filter({hasText: "feature/verify"}).waitFor();
+      record("stacked-feature", featureResult.branch === "feature/verify-isolation" &&
+        gitRead("branch", "--show-current") === featureResult.branch &&
+        featureResult.steps.map(s => s.step).join("/") === "branch/commit/push" &&
+        gitRead("rev-parse", "main") === baseSha && gitRead("rev-parse", "HEAD") === featureResult.commit &&
+        gitRead("rev-parse", "HEAD^") === baseSha,
+        "feature checkout protects main and leaves the failed push retryable on the created branch");
+      git("switch", "main");
+      git("branch", "-D", "feature/verify-isolation");
+      await footerBranch.filter({hasText: "main"}).waitFor();
+      await branch.getByText("main", {exact: true}).waitFor();
       const row = client.getByTestId("vcs-file-unstaged-README.md");
       for (let i = 0; i < 100 && !vcsFrames.some(f => f.threadId === threadId && f.snapshot); i++) await client.waitForTimeout(30);
       const readsAtStart = polls;
@@ -189,7 +213,6 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       const readme = path.join(projectDir, "README.md");
       // No remote exists until after the first push fails. The retry must
       // use the resulting commit even when new work has since been staged.
-      const gitRead = (...args) => execFileSync("git", args, { cwd: projectDir, encoding: "utf8" }).trim();
       const localRemote = path.join(projectDir, ".git", "verify-destination");
       git("init", "--bare", localRemote);
       fs.appendFileSync(readme, "first change\n");

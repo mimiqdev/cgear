@@ -202,3 +202,67 @@ fn immediate_hook_flushes_final_line_before_completion() {
         if hook_name == "pre-commit")).unwrap();
     assert!(output < end, "{events:?}");
 }
+
+#[test]
+fn feature_commit_checks_selection_and_preserves_base_and_unstaged_files() {
+    let r = Repo::new();
+    r.initial();
+    let old = r.git(&["rev-parse", "HEAD"]);
+    let mut req = json!({"action":"commit", "featureBranch":true, "expectedBranch":"main",
+        "message":"Résumé changes\n\nDetails"});
+    assert!(!r.run(req.clone()).ok);
+    fs::write(r.0.join("a"), "staged").unwrap();
+    assert!(!r.run(req.clone()).ok);
+    assert_eq!(r.git(&["branch","--show-current"]), "main");
+    r.git(&["add", "a"]);
+    fs::write(r.0.join("a"), "later").unwrap();
+    r.git(&["branch", "feature/resume-changes"]);
+    req["expectedBranch"] = json!("stale");
+    assert!(!r.run(req.clone()).ok);
+    req["expectedBranch"] = json!("main");
+    let res = r.run(req);
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.branch.as_deref(), Some("feature/resume-changes-2"));
+    assert_eq!(r.git(&["rev-parse", "main"]), old);
+    assert_eq!(r.git(&["show", "HEAD:a"]), "staged");
+    assert_eq!(fs::read_to_string(r.0.join("a")).unwrap(), "later");
+}
+
+#[test]
+fn feature_push_reserves_remote_names_and_does_not_track_main() {
+    let r = Repo::new();
+    r.initial();
+    let old = r.git(&["rev-parse", "HEAD"]);
+    r.git(&["init", "--bare", ".git/destination"]);
+    r.git(&["remote","add","origin",r.0.join(".git/destination").to_str().unwrap()]);
+    r.git(&["push","-u","origin","main","main:refs/heads/feature/change"]);
+    r.git(&["config","branch.autoSetupMerge","always"]);
+    fs::write(r.0.join("a"), "second").unwrap();
+    let res = r.run(json!({"action":"commit_push","featureBranch":true,"expectedBranch":"main",
+        "stageAll":true,"message":"Change"}));
+    assert!(res.ok, "{res:?}");
+    assert_eq!(r.git(&["rev-parse","--abbrev-ref","@{u}"]), "origin/feature/change-2");
+    assert_eq!(r.git(&["rev-parse","origin/main"]), old);
+    assert_eq!(r.git(&["rev-parse","origin/feature/change"]), old);
+    assert_eq!(res.steps.iter().map(|s| &*s.step).collect::<Vec<_>>(), ["branch","stage","commit","push"]);
+}
+
+#[test]
+fn unborn_and_detached_feature_branches_and_retry_guard() {
+    let r = Repo::new();
+    let res = r.run(json!({"action":"commit_push","featureBranch":true,"expectedBranch":"main",
+        "stageAll":true,"message":"First"}));
+    assert_eq!(res.steps.last().unwrap().step, "push", "{res:?}");
+    let sha = res.commit.unwrap();
+    assert_eq!(r.git(&["branch","--show-current"]), "feature/first");
+    let retry = r.run(json!({"action":"commit_push","featureBranch":true,"expectedBranch":"feature/first",
+        "resume":{"step":"push","commit":sha}}));
+    assert_eq!(retry.steps[0].step, "prepare");
+    assert!(!retry.ok);
+    r.git(&["switch","--detach"]);
+    fs::write(r.0.join("a"), "second").unwrap();
+    let res = r.run(json!({"action":"commit","featureBranch":true,"stageAll":true,"message":"Second"}));
+    assert!(res.ok, "{res:?}");
+    assert_eq!(r.git(&["branch","--show-current"]), "feature/second");
+    assert_eq!(r.git(&["rev-parse","HEAD^"]), sha);
+}

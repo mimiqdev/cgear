@@ -347,6 +347,8 @@ pub struct GitStackedActionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_id: Option<String>,
     pub action: GitStackedAction,
+    #[serde(default)]
+    pub feature_branch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

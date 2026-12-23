@@ -1806,6 +1806,10 @@ export class ClientRegistry {
   }
 
   observeVcsBranch(environmentId: EnvironmentId, threadId: ThreadId, status: GitStatusSnapshot) {
+    const store = this.connections.get(environmentId)?.store;
+    const branch = status.branch ?? null;
+    store?.observedCheckout.update(last =>
+      last?.threadId === threadId && last.branch === branch ? last : { threadId, branch });
     const previous = this.getThreadPullRequest(environmentId, threadId);
     if (previous && previous.branch !== status.branch) this.reloadBranchPr(environmentId, threadId);
   }

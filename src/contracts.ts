@@ -270,6 +270,7 @@ export type GitHookProgress =
 export interface GitStackedActionRequest {
   actionId?: string;
   action: GitStackedAction;
+  featureBranch?: boolean;
   expectedBranch?: string;
   resume?: { step: "push" | "pull_request"; commit: string };
   message: string;

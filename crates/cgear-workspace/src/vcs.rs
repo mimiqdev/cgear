@@ -1460,7 +1460,7 @@ fn is_git_worktree(root: &Path) -> bool {
     output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
 }
 
-fn primary_remote(root: &Path) -> Option<String> {
+pub(crate) fn primary_remote(root: &Path) -> Option<String> {
     if git_succeeds(root, &["remote", "get-url", "origin"]) {
         return Some("origin".to_owned());
     }

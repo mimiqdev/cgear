@@ -119,6 +119,7 @@ export class EnvironmentStore {
     if (target && target.threadId === frame.threadId) target.report(frame.phase, frame.hook);
   }
 
+  readonly observedCheckout = signal<{ threadId: ThreadId; branch: string | null } | null>(null);
   readonly vcsStatusStreams = new VcsStatusStreams();
   readonly pullRequestStreams = new PullRequestStreams();
   readonly commandOutputs = new CommandOutputStreams();
@@ -925,6 +926,7 @@ export class EnvironmentStore {
   /** Clears all cached server data (used when an environment is forgotten). */
   reset(): void {
     this.gitActions.clear();
+    this.observedCheckout.set(null);
     this.vcsStatusStreams.reset();
     this.pullRequestStreams.reset();
     this.commandOutputs.reset();

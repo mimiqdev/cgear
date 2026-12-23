@@ -163,6 +163,8 @@ function stackedActionLabel(action: GitStackedAction, busy: boolean): string {
 
 function stackedStepLabel(step: string): string {
   switch (step) {
+    case "branch":
+      return "Branch";
     case "stage":
       return "Stage";
     case "commit":
@@ -771,6 +773,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const confirmDiscardKey = signal<string | null>(null);
   const pendingPush = signal<{
     env: string; tid: string; branch: string; label: string; proceed: () => void;
+    feature?: () => void;
   } | null>(null);
   let pushGeneration = 0;
   const pendingRollback = signal<PendingCheckpointRollback | null>(null);
@@ -2679,13 +2682,14 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const confirmDefaultPush = () => {
+  const confirmDefaultPush = (feature = false) => {
     const pending = pendingPush();
     if (!pending) return;
     pendingPush.set(null);
     if (pending.env !== environmentId() || pending.tid !== threadId() ||
         pending.branch !== currentBranch() || !status()?.isDefaultRef) return;
-    pending.proceed();
+    if (feature) pending.feature?.();
+    else pending.proceed();
   };
 
   const handleGitPush = async (setUpstream = false, confirmed = false) => {
@@ -2842,7 +2846,8 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   };
 
-  const runStackedAction = async (retry = false, confirmed?: GitStackedActionRequest) => {
+  const featureSelection = (all: boolean) => all ? rows().length > 0 : stagedRows().length > 0;
+  const runStackedAction = async (retry = false, confirmed?: GitStackedActionRequest, feature = false) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || commitBusy()) return;
@@ -2853,6 +2858,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const request: GitStackedActionRequest | null = confirmed ?? (retry ? retryAction() : {
       action,
       message: commitMessage().trim(),
+      ...(feature ? { featureBranch: true } : {}),
       stageAll: stageAll(),
       ...(branch ? { expectedBranch: branch } : {}),
       ...(action === "commit_push_pr" && title ? { prTitle: title } : {}),
@@ -2863,13 +2869,21 @@ export function ChangesTab(props: ChangesTabProps) {
       actionError.set("Enter a commit message.");
       return;
     }
-    if (request.action !== "commit" && (!branch || request.expectedBranch !== branch)) {
+    if (request.featureBranch && (!featureSelection(request.stageAll) ||
+        (request.expectedBranch ?? null) !== branch)) {
+      actionError.set("Check the starting branch and select changes before creating a feature branch.");
+      return;
+    }
+    if (!request.featureBranch && request.action !== "commit" && (!branch || request.expectedBranch !== branch)) {
       actionError.set("Check out the intended branch and refresh before pushing.");
       return;
     }
-    if (!confirmed && request.action !== "commit" && branch && status()?.isDefaultRef) {
+    if (!confirmed && !request.featureBranch && request.action !== "commit" && branch && status()?.isDefaultRef) {
       pendingPush.set({ env, tid, branch,
         label: retry ? "Retry " + stackedStepLabel(request.resume?.step ?? "push") : stackedActionLabel(request.action, false),
+        feature: !retry && featureSelection(request.stageAll)
+          ? () => void runStackedAction(false, { ...request, featureBranch: true })
+          : undefined,
         proceed: () => void runStackedAction(retry, request) });
       return;
     }
@@ -2897,6 +2911,7 @@ export function ChangesTab(props: ChangesTabProps) {
           return;
         }
         switch (phase) {
+          case "branch": gitProgress.set("Preparing feature branch…"); break;
           case "prepare": gitProgress.set("Checking branch…"); break;
           case "stage": gitProgress.set("Staging changes…"); break;
           case "commit": gitProgress.set("Committing…"); break;
@@ -2912,7 +2927,7 @@ export function ChangesTab(props: ChangesTabProps) {
       if (result.ok) retryAction.set(null);
       if (result.commit && result.branch && (failed === "push" || failed === "pull_request")) {
         retryAction.set({
-          ...request, stageAll: false, expectedBranch: result.branch,
+          ...request, featureBranch: false, stageAll: false, expectedBranch: result.branch,
           resume: { step: failed, commit: result.commit },
         });
       }
@@ -4749,6 +4764,12 @@ export function ChangesTab(props: ChangesTabProps) {
                   testID="vcs-commit-submit"
                 />
               </View>
+              <If when={featureSelection(stageAll())}>
+                <UiButton size="xs" variant="secondary" label={stackedActionLabel(stackedAction(), false) + " on new branch"}
+                  disabled={commitBusy() || gitOpBusy() !== null || commitMessage().trim() === ""}
+                  onPress={() => void runStackedAction(false, undefined, true)}
+                  testID="vcs-commit-feature" />
+              </If>
               <If when={commitBusy()}>
                 <View class="flex-row items-center gap-2" testID="vcs-stacked-progress">
                   <Text class="text-xs text-muted-foreground" role="status">{gitProgress()}</Text>
@@ -4931,15 +4952,24 @@ export function ChangesTab(props: ChangesTabProps) {
       >
         <View class="gap-3 p-5">
           <Text class="text-base font-semibold">{`${pendingPush()?.label} on ${pendingPush()?.branch}?`}</Text>
-          <Text class="text-sm text-muted-foreground">This is the default branch. To keep changes separate, cancel and switch branches first.</Text>
+          <Text class="text-sm text-muted-foreground">
+            {pendingPush()?.feature
+              ? "This is the default branch. You can commit on a new branch named from your commit message."
+              : "This is the default branch. To keep changes separate, cancel and switch branches first."}
+          </Text>
+          <If when={pendingPush()?.feature !== undefined}>
+            <UiButton label="Check out feature branch & continue" variant="primary" testID="vcs-default-feature"
+              disabled={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef || commitBusy() || gitOpBusy() !== null}
+              onPress={() => confirmDefaultPush(true)} />
+          </If>
           <If when={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef}>
             <Text role="alert" class="text-sm text-destructive">Branch changed. Cancel and review the new target.</Text>
           </If>
           <View class="flex-row justify-end gap-2">
             <UiButton label="Cancel" testID="vcs-default-cancel" onPress={() => pendingPush.set(null)} />
-            <UiButton label="Continue" variant="primary" testID="vcs-default-confirm"
+            <UiButton label="Continue" variant={pendingPush()?.feature ? "secondary" : "primary"} testID="vcs-default-confirm"
               disabled={pendingPush()?.branch !== currentBranch() || !status()?.isDefaultRef || commitBusy() || gitOpBusy() !== null}
-              onPress={confirmDefaultPush} />
+              onPress={() => confirmDefaultPush()} />
           </View>
         </View>
       </Dialog>

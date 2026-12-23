@@ -37,6 +37,8 @@ Edit a queued message and choose Undo to restore its previous text while it rema
 
 In the Web composer, a failed image upload keeps the preview and blocks sending until you retry or remove it. HTML code blocks offer a static preview. Mermaid and SVG blocks display source only. Use Open parent above a subagent’s composer to return to its parent thread.
 
+Select staged changes or enable **Stage all**, then choose **Commit on new branch** in Changes. The button follows the selected commit, push and PR action. The default branch prompt also offers this choice. The branch name comes from the first line of your commit message. If a later step fails, the new branch stays checked out.
+
 During a commit, Changes shows the active Git hook and the latest output line when available. Avoid printing secrets in hooks. In Changes, use **Retry push** or **Retry PR** after a partial commit succeeds. These actions check the original branch and commit before continuing. If the connection dropped without a result, check the Git log and remote before repeating the action.
 
 Use `cgear invite --read-only-with-terminals` only for a trusted viewer. It grants workspace reads and terminal observation **across the entire environment**, including file contents, thread history and terminal output. It cannot start, resize, clear, write to or close terminals. A session with just `orchestration:read` cannot list or observe terminals.
