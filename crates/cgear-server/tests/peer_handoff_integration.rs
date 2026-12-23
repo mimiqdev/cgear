@@ -681,6 +681,31 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     std::fs::write(wt_path.join("notes.txt"), "mutated after checkpoint\n")?;
     std::fs::write(wt_path.join("extra.tmp"), "should vanish\n")?;
 
+    // Fail a real checkout after preflight, then retry the same HTTP request.
+    // Keep the fixture filter outside the files participating in the rollback.
+    let attrs = wt_path.join(run_git(&wt_path, &["rev-parse", "--git-path", "info/attributes"]));
+    std::fs::create_dir_all(attrs.parent().unwrap())?;
+    std::fs::write(&attrs, "notes.txt filter=checkpoint-test\n")?;
+    run_git(&wt_path, &["config", "filter.checkpoint-test.required", "true"]);
+    run_git(&wt_path, &["config", "filter.checkpoint-test.clean", "cat"]);
+    run_git(&wt_path, &["config", "filter.checkpoint-test.smudge",
+        r#"input=$(cat); case "$input" in alpha*) exit 1;; esac; printf '%s\n' "$input""#]);
+    let index_before = run_git(&wt_path, &["write-tree"]);
+    let failure = client
+        .post(&format!("{}/api/threads/{thread_id}/checkpoints/{run_id}/rollback", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .send()
+        .await?;
+    let status = failure.status();
+    let body = failure.text();
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("pre-rollback state"), "{body}");
+    assert_eq!(run_git(&wt_path, &["write-tree"]), index_before);
+    assert_eq!(std::fs::read_to_string(wt_path.join("notes.txt"))?, "mutated after checkpoint\n");
+    assert_eq!(std::fs::read_to_string(wt_path.join("extra.tmp"))?, "should vanish\n");
+    std::fs::remove_file(attrs)?;
+    run_git(&wt_path, &["config", "--remove-section", "filter.checkpoint-test"]);
+
     let rb_res: Value = client
         .post(&format!(
             "{}/api/threads/{thread_id}/checkpoints/{run_id}/rollback",

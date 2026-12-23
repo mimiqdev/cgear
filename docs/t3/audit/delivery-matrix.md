@@ -88,7 +88,7 @@
 | [A62 分支选择](review-workspace.md#L16) | 工作区 | [Web 部分已测](a62-ui-batch1.md) | A60 | 本地远程筛选、分页、仓库状态、默认分支与变基或二分查找时的工作树归属已测，已测复核目标 HEAD 后打开唯一匹配线程，当前线程工作树重绑待补 |
 | [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [基准选择和指定新分支](a63-batch1.md) | A62 | [按 PR 头提交新建](a68-head.md)与[关联分支快进](a63-refresh.md)已测，已有分支检出和自选目录待补 |
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | [扫描](b44-folders.md)与[创建、失败保护、检查点及回收前只读检查](b44-worktree.md)通过 | A63 | 生命周期回收、增删仓库和布局命令审批 |
-| [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围和多仓预检已测](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
+| [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围和多仓预检已测](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 按轮分仓比较与[执行失败逆序恢复](a64-recovery.md)已测，仍缺跨仓原子保证 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | [文件清单、分组翻页与单文件回退](a66-metadata.md) 已测，固定提交范围支持补丁指纹缓存和整文件展开，工作区三种范围展开已测，工作区 Review all 的未跟踪文件增量补齐已在隔离 Chromium 验证 |
 | [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，[本机恢复](a65-storage.md)，已测跨页写入等待和按记录合并，未实时同步 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |

@@ -205,48 +205,48 @@ fn with_working_tree_index<T>(root: &Path, action: impl FnOnce(&Path) -> Result<
 }
 
 fn prepare_snapshot(root: &Path, message: &str) -> Result<(String, String)> {
-    with_working_tree_index(root, |index_path| {
-        let has_head = git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-        let tree_sha = write_index_tree(root, index_path)?;
+    let tree = working_tree_tree_sha(root)?;
+    let head = if git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        Some(run_git_stdout(root, &["rev-parse", "HEAD"])?)
+    } else {
+        None
+    };
+    Ok((commit_tree(root, &tree, head.as_deref(), message)?, tree))
+}
 
-        let head = if has_head {
-            Some(run_git_stdout(root, &["rev-parse", "HEAD"])?)
-        } else {
-            None
-        };
-        let mut commit_args: Vec<&str> = vec!["commit-tree", tree_sha.as_str()];
-        if let Some(parent) = head.as_deref() {
-            commit_args.push("-p");
-            commit_args.push(parent);
-        }
-        commit_args.push("-m");
-        commit_args.push(message);
+fn commit_tree(root: &Path, tree_sha: &str, head: Option<&str>, message: &str) -> Result<String> {
+    let mut commit_args: Vec<&str> = vec!["commit-tree", tree_sha];
+    if let Some(parent) = head {
+        commit_args.push("-p");
+        commit_args.push(parent);
+    }
+    commit_args.push("-m");
+    commit_args.push(message);
 
-        let mut commit_command: Command = git_base_command(root);
-        commit_command
-            .env("GIT_AUTHOR_NAME", "c-gear")
-            .env("GIT_AUTHOR_EMAIL", "mmq@localhost")
-            .env("GIT_COMMITTER_NAME", "c-gear")
-            .env("GIT_COMMITTER_EMAIL", "mmq@localhost")
-            .args(&commit_args);
-        let commit_output = commit_command
-            .output()
-            .context("failed to spawn git commit-tree")?;
-        if !commit_output.status.success() {
-            bail!(
-                "git commit-tree failed: {}",
-                String::from_utf8_lossy(&commit_output.stderr).trim()
-            );
-        }
-        let commit_sha = String::from_utf8_lossy(&commit_output.stdout)
-            .trim()
-            .to_owned();
-        if commit_sha.is_empty() {
-            bail!("git commit-tree produced an empty commit id");
-        }
+    let mut commit_command: Command = git_base_command(root);
+    commit_command
+        .env("GIT_AUTHOR_NAME", "c-gear")
+        .env("GIT_AUTHOR_EMAIL", "mmq@localhost")
+        .env("GIT_COMMITTER_NAME", "c-gear")
+        .env("GIT_COMMITTER_EMAIL", "mmq@localhost")
+        .args(&commit_args);
+    let commit_output = commit_command
+        .output()
+        .context("failed to spawn git commit-tree")?;
+    if !commit_output.status.success() {
+        bail!(
+            "git commit-tree failed: {}",
+            String::from_utf8_lossy(&commit_output.stderr).trim()
+        );
+    }
+    let commit_sha = String::from_utf8_lossy(&commit_output.stdout)
+        .trim()
+        .to_owned();
+    if commit_sha.is_empty() {
+        bail!("git commit-tree produced an empty commit id");
+    }
 
-        Ok((commit_sha, tree_sha))
-    })
+    Ok(commit_sha)
 }
 
 /// Idempotently capture the pre-thread baseline working tree of `root_path` (and any nested Git
@@ -346,6 +346,7 @@ struct RestoreTarget {
     tree: String,
     cleanup: Vec<PathBuf>,
     preflight_tree: Option<String>,
+    index_tree: Option<String>,
     backup_tree: Option<String>,
 }
 
@@ -536,6 +537,14 @@ fn restore_plan(
             tree,
             cleanup,
             preflight_tree,
+            index_tree: if capture_preflight {
+                Some(
+                    run_git_stdout(path, &["write-tree"])
+                        .with_context(|| format!("cannot snapshot index for {label}"))?,
+                )
+            } else {
+                None
+            },
             backup_tree: None,
         });
     }
@@ -1081,12 +1090,15 @@ fn capture_pre_rewind_snapshots(targets: &mut [RestoreTarget], recovery_ref: &st
     let result = (|| -> Result<()> {
         for target in targets.iter_mut() {
             let message = format!("cgear pre-rewind {recovery_ref}");
-            let (commit, tree) = prepare_snapshot(&target.root, &message).with_context(|| {
-                format!(
-                    "cannot capture pre-rewind snapshot for repository {}",
-                    target.label
-                )
-            })?;
+            let tree = working_tree_tree_sha(&target.root)?;
+            let staged = target
+                .index_tree
+                .as_deref()
+                .context("missing preflight index")?;
+            // Keep both trees reachable from a single recovery ref, even if
+            // recovery itself fails. Its first parent holds the staged tree.
+            let index_commit = commit_tree(&target.root, staged, None, "cgear pre-rewind index")?;
+            let commit = commit_tree(&target.root, &tree, Some(&index_commit), &message)?;
             if let Some(preflight_tree) = target.preflight_tree.as_deref()
                 && preflight_tree != tree
             {
@@ -1131,27 +1143,52 @@ fn recover_pre_rewind_snapshot(target: &RestoreTarget, recovery_ref: &str) -> Re
         .context("missing pre-rewind snapshot tree")?;
     let current_tree = working_tree_tree_sha(&target.root)
         .with_context(|| format!("cannot inspect repository {} during recovery", target.label))?;
-    if current_tree == backup_tree {
-        return Ok(());
+    let staged = target
+        .index_tree
+        .as_deref()
+        .context("missing preflight index")?;
+    let live = run_git_stdout(&target.root, &["write-tree"])?;
+    ensure!(
+        live == staged || live == target.tree,
+        "index changed during rewind in {}",
+        target.label
+    );
+    let mut expected_index = live;
+    if current_tree != backup_tree {
+        let (recovery_tree, cleanup) = build_recovery_tree(
+            &target.root,
+            backup_tree,
+            &target.tree,
+            &current_tree,
+        )
+        .with_context(|| {
+            format!(
+                "cannot build recovery tree for repository {} (pre-rewind snapshot {recovery_ref})",
+                target.label
+            )
+        })?;
+        restore_tree(&target.root, &recovery_tree, &cleanup).with_context(|| {
+            format!(
+                "cannot restore pre-rewind snapshot {recovery_ref} for repository {}",
+                target.label
+            )
+        })?;
+        expected_index = recovery_tree;
     }
-    let (recovery_tree, cleanup) = build_recovery_tree(
-        &target.root,
-        backup_tree,
-        &target.tree,
-        &current_tree,
-    )
-    .with_context(|| {
-        format!(
-            "cannot build recovery tree for repository {} (pre-rewind snapshot {recovery_ref})",
-            target.label
-        )
-    })?;
-    restore_tree(&target.root, &recovery_tree, &cleanup).with_context(|| {
-        format!(
-            "cannot restore pre-rewind snapshot {recovery_ref} for repository {}",
-            target.label
-        )
-    })
+    // Restore just the index, leaving recovered working files and untracked paths alone.
+    let after = run_git_stdout(&target.root, &["write-tree"])?;
+    ensure!(
+        after == expected_index || after == staged,
+        "index changed during recovery in {}",
+        target.label
+    );
+    if after != staged {
+        run_git_stdout(
+            &target.root,
+            &["read-tree", "--no-recurse-submodules", staged],
+        )?;
+    }
+    Ok(())
 }
 
 /// Restore the working tree of `root_path` to the tree captured by `git_ref`. Untracked,
@@ -1187,6 +1224,20 @@ pub fn rollback_to_checkpoint(root_path: impl AsRef<Path>, git_ref: &str) -> Res
                 target.label
             ));
             break;
+        }
+        match run_git_stdout(&target.root, &["write-tree"]) {
+            Ok(tree) if Some(&tree) == target.index_tree.as_ref() => {}
+            Ok(_) => {
+                failure = Some(anyhow::anyhow!(
+                    "repository {} index changed after rollback snapshot; refusing to overwrite concurrent changes",
+                    target.label
+                ));
+                break;
+            }
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
         }
         attempted.push(index);
         if let Err(error) = restore_tree(&target.root, &target.tree, &target.cleanup)

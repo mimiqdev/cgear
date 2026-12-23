@@ -151,6 +151,8 @@ printf '%s\n' "$content"
         capture_checkpoint(&root, &tid, &RunId::new("run_one")).expect("checkpoint");
 
     write_file(&root, "root.txt", "root later\n");
+    write_file(&a, "tracked", "staged only");
+    git(&a, &["add", "tracked"]);
     write_file(&a, "tracked", "a later\n");
     write_file(&a, "other", "a later other\n");
     write_file(&a, "note.txt", "a untracked\n");
@@ -159,7 +161,14 @@ printf '%s\n' "$content"
     write_file(&b, "other", "b later other\n");
     write_file(&b, "note.txt", "b untracked\n");
 
+    let staged = git(&a, &["write-tree"]);
     let error = rollback_to_checkpoint(&root, &reference).expect_err("smudge failure");
+    assert_eq!(git(&a, &["write-tree"]), staged);
+    assert_eq!(git(&a, &["show", ":tracked"]), "staged only");
+    assert_eq!(
+        git(&a, &["status", "--porcelain", "--", "note.txt"]),
+        "?? note.txt"
+    );
     let message = format!("{error:#}");
     assert!(message.contains("failed to restore"), "{message}");
     assert!(message.contains("smudge filter"), "{message}");
@@ -293,6 +302,15 @@ printf '%s\n' "$content"
 
 #[test]
 fn rollback_refuses_to_overwrite_a_checkout_changed_during_execution() {
+    check_sibling_change(false);
+}
+
+#[test]
+fn rollback_preserves_index_only_change_in_next_checkout() {
+    check_sibling_change(true);
+}
+
+fn check_sibling_change(index_only: bool) {
     let temp = TestDir::new("pre-write-concurrent");
     let root = temp.join("project");
     fs::create_dir_all(&root).expect("create root");
@@ -322,11 +340,21 @@ fn rollback_refuses_to_overwrite_a_checkout_changed_during_execution() {
             r#"#!/bin/sh
 content=$(cat)
 if [ "$content" = "a target" ]; then
-  printf 'concurrent edit\n' > '{}'
+  {}
 fi
 printf '%s\n' "$content"
 "#,
-            b.join("tracked").display(),
+            if index_only {
+                format!(
+                    "unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_PREFIX; git -C '{}' add tracked || exit 1",
+                    b.display()
+                )
+            } else {
+                format!(
+                    r"printf 'concurrent edit\n' > '{}'",
+                    b.join("tracked").display()
+                )
+            },
         ),
     );
     configure_smudge_filter(&a, "inject", &script);
@@ -347,6 +375,10 @@ printf '%s\n' "$content"
         "{message}"
     );
     assert!(message.contains("b"), "{message}");
+    if index_only {
+        assert!(message.contains("index changed"), "{message}");
+        assert_eq!(git(&b, &["show", ":tracked"]), "b later");
+    }
 
     assert_eq!(fs::read_to_string(a.join("tracked")).unwrap(), "a later\n");
     assert_eq!(
@@ -355,7 +387,11 @@ printf '%s\n' "$content"
     );
     assert_eq!(
         fs::read_to_string(b.join("tracked")).unwrap(),
-        "concurrent edit\n"
+        if index_only {
+            "b later\n"
+        } else {
+            "concurrent edit\n"
+        }
     );
     assert_eq!(
         fs::read_to_string(b.join("other")).unwrap(),
@@ -424,6 +460,10 @@ fn unrecovered_pre_rewind_snapshot_is_kept_as_recovery_evidence() {
     assert_eq!(
         git(&b, &["show", &format!("{recovery_ref}:note.txt")]),
         "b untracked"
+    );
+    assert_eq!(
+        git(&b, &["rev-parse", &format!("{recovery_ref}^1^{{tree}}")]),
+        git(&b, &["rev-parse", "HEAD^{tree}"])
     );
     let target_sha = git(&b, &["rev-parse", &reference]);
     assert_ne!(
