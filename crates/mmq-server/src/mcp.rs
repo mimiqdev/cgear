@@ -1411,7 +1411,7 @@ impl OrchestratorMcpService {
             .filter(|s| !s.is_empty());
         let max_per_provider = optional_u64(args, &["limit"])?
             .map(|n| (n as usize).clamp(1, 200))
-            .unwrap_or(if search.is_some() { 25 } else { 12 });
+            .unwrap_or(if search.is_some() { 20 } else { 5 });
 
         let raw_providers = self.registry.list_descriptors().await;
         let providers: Vec<Value> = raw_providers
@@ -1636,7 +1636,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "search": { "type": "string", "description": "Optional case-insensitive substring filter for provider or model IDs/labels." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max models returned per provider (defaults to 12, or 25 with search)." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max models returned per provider (defaults to 5, or 20 with search)." }
                 },
                 "additionalProperties": false
             },
