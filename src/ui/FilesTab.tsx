@@ -483,6 +483,7 @@ export function FilesTab(props: FilesTabProps) {
   let editorFocused = false;
   const treeControllers = new Map<string, AbortController>();
   const resultRowRefs = new Map<string, ViewRef>();
+  const groupHeaderRefs = new Map<string, ViewRef>();
 
   const isCurrentContext = (env: string, tid: string, epoch: number) =>
     mounted && epoch === contextEpoch && environmentId() === env && threadId() === tid;
@@ -655,6 +656,7 @@ export function FilesTab(props: FilesTabProps) {
     abortSearchRequest();
     abortFileRequest();
     resultRowRefs.clear();
+    groupHeaderRefs.clear();
     searchInputRef = null;
     editorInputRef = null;
     conflictReloadCancelRef = null;
@@ -827,13 +829,20 @@ export function FilesTab(props: FilesTabProps) {
     showMoreContentMatches();
   };
 
-  const toggleSearchGroup = (path: string) => {
+  const toggleSearchGroup = (path: string, focusHeader: boolean) => {
     collapsedSearchGroups.update((current) => {
       const next = { ...current };
       if (next[path] === true) delete next[path];
       else next[path] = true;
       return next;
     });
+    if (focusHeader) {
+      groupHeaderRefs.get(path)?.focus();
+      queueMicrotask(() => {
+        if (!hasCurrentSearchOutcome()) return;
+        groupHeaderRefs.get(path)?.focus();
+      });
+    }
   };
 
   const expandSearchGroup = (path: string) => {
@@ -1721,6 +1730,7 @@ export function FilesTab(props: FilesTabProps) {
     searchError.set(null);
     searchImeComposing.set(false);
     resultRowRefs.clear();
+    groupHeaderRefs.clear();
     lastRequestedPath = null;
     resetFileState();
     sessionState = emptyFilesContextState();
@@ -2308,18 +2318,27 @@ export function FilesTab(props: FilesTabProps) {
                         return (
                           <View class="gap-0.5">
                             <Button
+                              ref={(el) => {
+                                if (el === null || el === undefined) {
+                                  groupHeaderRefs.delete(group().path);
+                                } else {
+                                  groupHeaderRefs.set(group().path, el);
+                                }
+                              }}
                               accessibilityLabel={`${
                                 collapsed() ? "Expand" : "Collapse"
                               } ${group().path}, ${matchCount()} ${
                                 matchCount() === 1 ? "match" : "matches"
                               }`}
                               accessibilityState={{ expanded: !collapsed() }}
-                              onPress={() => toggleSearchGroup(group().path)}
+                              onPress={() =>
+                                toggleSearchGroup(group().path, true)
+                              }
                               testID={`files-search-group-${group().path}`}
-                              class="min-h-7 w-full min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 py-0.5 transition active:opacity-80"
+                              class="sticky top-0 z-10 shrink-0 min-h-7 w-full min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 py-0.5 backdrop-blur-sm transition focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:opacity-80"
                               classList={{
-                                "bg-muted/40 hover:bg-accent/60": !collapsed(),
-                                "hover:bg-accent/50": collapsed(),
+                                "bg-muted/95 hover:bg-accent/95": !collapsed(),
+                                "bg-popover/95 hover:bg-accent/95": collapsed(),
                               }}
                             >
                               <UiIcon

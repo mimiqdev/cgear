@@ -22,6 +22,7 @@ interface Dataset {
   readonly groupMatches?: FileSearchMatch[];
   readonly windowMatches?: FileSearchMatch[];
   readonly longPathMatches?: FileSearchMatch[];
+  readonly stickyMatches?: FileSearchMatch[];
   readonly ignoredFiles: IgnoredFileEntry[];
   readonly ignoredTruncated: boolean;
 }
@@ -120,6 +121,23 @@ function numberedFile(lineCount: number, prefix: string): string {
 
 const WINDOW_MATCHES = buildWindowMatches();
 
+function buildStickyMatches(): FileSearchMatch[] {
+  const matches: FileSearchMatch[] = [];
+  for (const path of ["alpha.ts", "beta.ts", "gamma.ts"]) {
+    for (let line = 1; line <= 15; line += 1) {
+      matches.push({
+        path,
+        line,
+        preview: `sticky ${path} line ${line}`,
+        matchRanges: [{ start: 0, end: 6 }],
+      });
+    }
+  }
+  return matches;
+}
+
+const STICKY_MATCHES = buildStickyMatches();
+
 const LONG_SEARCH_PATH =
   "packages/workspace-browser/src/features/deeply/nested/component/ExtremelyLongFileNameThatShouldRemainReadableInNarrowPanels.tsx";
 
@@ -174,11 +192,15 @@ function seedDatasets(): Map<string, Dataset> {
       ".env.local": "SECRET=1\n",
       "window.ts": numberedFile(135, "line"),
       "later.ts": numberedFile(20, "later line"),
+      "alpha.ts": numberedFile(15, "alpha line"),
+      "beta.ts": numberedFile(15, "beta line"),
+      "gamma.ts": numberedFile(15, "gamma line"),
     },
     needleMatches: [NEEDLE_APP, NEEDLE_README],
     groupMatches: GROUP_MATCHES,
     windowMatches: WINDOW_MATCHES,
     longPathMatches: LONG_PATH_MATCHES,
+    stickyMatches: STICKY_MATCHES,
     ignoredFiles: [
       { path: "dist/bundle.js", byteLength: 1536 },
       { path: ".env.local", byteLength: 20 },
@@ -394,6 +416,9 @@ export function FilesTabFixture() {
     }
     if (query === "longlines") {
       return { matches: dataset.longPathMatches ?? [], truncated: false };
+    }
+    if (query === "sticky") {
+      return { matches: dataset.stickyMatches ?? [], truncated: false };
     }
     if (query === "truncated") {
       return {
