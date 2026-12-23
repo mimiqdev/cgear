@@ -12,3 +12,7 @@
 隔离验证采用 previewTarget、previewPanel 和 verify 的 preview-direct。后者在 Chromium 拦截第二个 origin 并返回测试 HTML，验证 Go、Enter 切换、两个请求无 Authorization 头及关闭卸载。无头夹具另验断线、撤权、换线程后不自动重开。真实开发服务与原生宿主待验。
 
 本批 nsh check、nsh test 483 项、Web 打包、release 构建、a18_access_control_integration 4 项、server_integration 1 项及隔离 Chromium --approval 85 项通过。
+
+## 2026-12-24 重连验收
+
+隔离 Chromium --approval 共 132 项通过，证据 `2026-12-23T20-06-16-272Z-f8942373-f052-4b5d-8bbd-c286909fc141` 的 preview-disconnect。预览页打开时主动关闭主客户端与隔离服务的 WebSocket。原 iframe 卸载，建立新连接并恢复地址栏后，没有自动重新加载预览页。页面由 Playwright 的独立 origin 夹具提供，未验证真实跨机网络。

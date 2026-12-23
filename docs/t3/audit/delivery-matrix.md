@@ -104,7 +104,7 @@
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [多窗格与焦点部分已测](a74-keyboard.md) | A73 | [分隔条拖动与重置](a74-resize.md)、拆分窗格与焦点恢复已测，终端聚焦后键盘退出待补 |
 | [A29 终端上下文](review-ui.md#L41) | 对话 | [快照范围已测](a29-terminal.md) | A72、A27 | 草稿隔离已测，原生选区与结构化引用待补 |
 | [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行已测](b03-scripts.md) | A72、A10 | [编辑、导入、删除与冲突重试](b03-editor.md)已测，自动执行与停止待补 |
-| [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连](b50-direct.md)与[视口旋转已测](b50-viewport.md) | A75、A17 | 断线卸载已测，进程归属和隧道待补 |
+| [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连](b50-direct.md)与[视口旋转已测](b50-viewport.md) | A75、A17 | 断线卸载及重连不自动重开已在 Chromium 验证，进程归属和隧道待补 |
 
 ## 5 · 2 项
 

@@ -22,6 +22,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const terminalArrows = [];
     const terminalSizes = [];
     const creations = [];
+    let primarySocket;
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       pages.push(page);
@@ -31,6 +32,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       // Release both answers only after both clients have actually submitted.
       await page.routeWebSocket(url => url.host === new URL(baseUrl).host, ws => {
         const server = ws.connectToServer();
+        if (page === pages[0]) primarySocket = { ws, server };
         const approvalRequests = new Set();
         ws.onMessage(message => {
           const frame = JSON.parse(message.toString());
@@ -591,6 +593,19 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.getByTestId("preview-page").waitFor({ state: "detached" });
         record("preview-direct", previewRequests.length === 2 && previewRequests[1].url() === previewOrigin + "/second" &&
           previewRequests.every(req => !req.headers().authorization), "two isolated addresses, no bearer, iframe disposed");
+        // Interrupt only this isolated client's transport with the page open.
+        await address.fill("localhost:" + new URL(previewOrigin).port + "/disconnect");
+        await client.getByTestId("preview-go").click();
+        await pageFixture.waitFor();
+        const disconnected = primarySocket;
+        await disconnected.ws.close({ code: 1001, reason: "verify disconnect" });
+        await disconnected.server.close();
+        await client.getByTestId("preview-page").waitFor({state: "detached"});
+        await address.waitFor({timeout: 15000});
+        record("preview-disconnect", primarySocket !== disconnected && previewRequests.length === 3 &&
+          previewRequests[2].url() === previewOrigin + "/disconnect" &&
+          await client.locator('iframe[src^="' + previewOrigin + '/"]').count() === 0,
+          "disconnect destroys the frame and reconnection waits for explicit navigation");
         await client.getByTestId("inspector-tab-preview").click({ button: "middle" });
         await client.getByTestId("right-panel-add-surface").click();
         await client.getByTestId("right-panel-add-terminal").click();
