@@ -9,12 +9,20 @@ import {
   detectNavigationFocusHint,
   formatSkippedNavigationMessage,
   isEditableElementLike,
-  resolveNavigationShortcutAction,
   type FocusableHintElementLike,
   type NavigationDirection,
   type NavigationEvent,
   type NavigationTarget,
 } from "../runtime/navigationHistory";
+import {
+  isImeOrDeadKeyEvent,
+  keybindingsStore as defaultKeybindingsStore,
+  matchKeybindingEvent,
+  orderedRulesForKeymap,
+  shortcutConflictKey,
+  type KeybindingCommandId,
+  type KeybindingsStore,
+} from "./keybindings";
 import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
 import { clearComposerCache } from "./composerDraftState";
@@ -80,6 +88,8 @@ export interface WorkspaceProps {
   registry?: ClientRegistry;
   /** Optional storage override (used by isolated tests). */
   storage?: WebStorageLike;
+  /** Optional keybindings store override (used by isolated tests). */
+  keybindings?: KeybindingsStore;
   /** Optional reactive viewport width override (used by headless resize tests). */
   viewportWidthOverride?: Accessor<number | null>;
 }
@@ -89,6 +99,7 @@ export interface WorkspaceProps {
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
   const storage = props.storage;
+  const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
   const panelSessionCache = createRightPanelSessionCache(storage);
 
   const sidebarWidth = signal(readInitialSidebarWidth(storage));
@@ -480,7 +491,7 @@ export function Workspace(props: WorkspaceProps) {
   const navFocusMemory = createNavigationFocusMemory();
   let navFocusRestoreSeq = 0;
   let pendingShortcut = false;
-  let navShortcutHandledInTick = false;
+  const handledChordsInTick = new Set<string>();
 
   const isAnyDialogOpen = () =>
     commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen();
@@ -711,6 +722,13 @@ export function Workspace(props: WorkspaceProps) {
     void registry.init().catch((error) => initError.set(describeError(error)));
   });
 
+  // Hydrate persisted keybindings from NSH Storage and stay synced across windows.
+  effect(() => {
+    void activeKeybindings.hydrate();
+    const unsubscribe = activeKeybindings.subscribeStorageChanges();
+    return () => unsubscribe();
+  });
+
   // NSH can consume Escape before the browser's window listener runs.
   effect(() => {
     const action = resolveEscapeOverlayAction({
@@ -727,27 +745,79 @@ export function Workspace(props: WorkspaceProps) {
     }
   });
 
-  // Back/forward navigation shortcuts via NSH keymap.
-  const runNavShortcut = (direction: NavigationDirection) => {
-    if (
-      isAnyDialogOpen() ||
-      layout().mobileSidebarVisible ||
-      layout().overlayInspectorVisible ||
-      citationEditorOpen()
-    ) {
-      return;
+  // Shared single-fire shortcut dispatcher used by both NSH keymap and window keydown.
+  const runShortcutCommand = (command: KeybindingCommandId, conflictKey: string): boolean => {
+    if (activeKeybindings.isRecording()) return false;
+    if (handledChordsInTick.has(conflictKey)) return true;
+
+    let handled = false;
+    switch (command) {
+      case "commandPalette.toggle":
+        if (!commandPaletteOpen()) closeOverlaysForDialog();
+        commandPaletteOpen.update((open) => !open);
+        handled = true;
+        break;
+      case "settings.toggle":
+        if (!settingsOpen()) closeOverlaysForDialog();
+        settingsOpen.update((open) => !open);
+        handled = true;
+        break;
+      case "sidebar.toggle":
+        if (isAnyDialogOpen()) return false;
+        setSidebarOpen(!sidebarOpen());
+        handled = true;
+        break;
+      case "navigation.back":
+      case "navigation.forward":
+        if (
+          isAnyDialogOpen() ||
+          layout().mobileSidebarVisible ||
+          layout().overlayInspectorVisible ||
+          citationEditorOpen()
+        ) {
+          return false;
+        }
+        performHistoryNavigation(command === "navigation.back" ? "back" : "forward");
+        handled = true;
+        break;
     }
-    if (navShortcutHandledInTick) return;
-    navShortcutHandledInTick = true;
-    queueMicrotask(() => {
-      navShortcutHandledInTick = false;
-    });
-    performHistoryNavigation(direction);
+
+    if (handled) {
+      handledChordsInTick.add(conflictKey);
+      queueMicrotask(() => {
+        handledChordsInTick.delete(conflictKey);
+      });
+    }
+    return handled;
   };
-  cleanup(keymap.bind("alt+left", () => runNavShortcut("back"), { when: "notEditing", repeat: false }));
-  cleanup(keymap.bind("alt+right", () => runNavShortcut("forward"), { when: "notEditing", repeat: false }));
-  cleanup(keymap.bind("mod+[", () => runNavShortcut("back"), { when: "always", repeat: false }));
-  cleanup(keymap.bind("mod+]", () => runNavShortcut("forward"), { when: "always", repeat: false }));
+
+  // Bind active customizable shortcuts via NSH keymap (defaults first, custom last so custom wins).
+  // Unbind completely while recording so the recorder receives chords instead of executing them.
+  effect(() => {
+    if (activeKeybindings.isRecording()) return;
+    const ordered = orderedRulesForKeymap(activeKeybindings.rules());
+    const unbinders: Array<() => void> = [];
+    for (const rule of ordered) {
+      const conflictKey = shortcutConflictKey(rule.key);
+      if (conflictKey === null) continue;
+      try {
+        unbinders.push(
+          keymap.bind(
+            rule.key,
+            () => {
+              runShortcutCommand(rule.command, conflictKey);
+            },
+            { when: rule.when, repeat: false },
+          ),
+        );
+      } catch {
+        // Ignore platform-rejected chords; validation in KeybindingsSettings prevents saving them.
+      }
+    }
+    return () => {
+      for (const unbind of unbinders) unbind();
+    };
+  });
 
   // Remember focus target per (env, project, thread) and cancel stale focus restores on user input.
   const doc = (
@@ -787,6 +857,9 @@ export function Workspace(props: WorkspaceProps) {
     const onKeyDown = (raw: unknown) => {
       const event = raw as {
         key?: string;
+        code?: string;
+        keyCode?: number;
+        isComposing?: boolean;
         metaKey?: boolean;
         ctrlKey?: boolean;
         altKey?: boolean;
@@ -795,47 +868,26 @@ export function Workspace(props: WorkspaceProps) {
         target?: FocusableHintElementLike | null;
         defaultPrevented?: boolean;
         preventDefault?: () => void;
+        getModifierState?: (key: string) => boolean;
       };
-      const mod = Boolean(event.metaKey || event.ctrlKey);
-      const key = (event.key ?? "").toLowerCase();
-      if (mod && key === "k") {
-        event.preventDefault?.();
-        if (!commandPaletteOpen()) closeOverlaysForDialog();
-        commandPaletteOpen.update((open) => !open);
-        return;
-      }
-      if (mod && key === ",") {
-        event.preventDefault?.();
-        if (!settingsOpen()) closeOverlaysForDialog();
-        settingsOpen.update((open) => !open);
-        return;
-      }
-      if (mod && key === "b") {
-        if (isAnyDialogOpen()) return;
-        event.preventDefault?.();
-        setSidebarOpen(!sidebarOpen());
-        return;
-      }
-      const navDirection = resolveNavigationShortcutAction(event, {
-        dialogOpen: isAnyDialogOpen(),
-        overlayOpen: layout().mobileSidebarVisible || layout().overlayInspectorVisible,
-        citationEditorOpen: citationEditorOpen(),
-        isEditable: isEditableElementLike(event.target ?? (captureDomActiveElement() as FocusableHintElementLike | null)),
+      if (isImeOrDeadKeyEvent(event)) return;
+      if (activeKeybindings.isRecording()) return;
+
+      const isEditable = isEditableElementLike(
+        event.target ?? (captureDomActiveElement() as FocusableHintElementLike | null),
+      );
+      const matched = matchKeybindingEvent(activeKeybindings.rules(), event, {
+        isEditable,
+        recording: activeKeybindings.isRecording(),
       });
-      if (navDirection !== null) {
-        if (navShortcutHandledInTick) {
-          event.preventDefault?.();
-          return;
-        }
-        navShortcutHandledInTick = true;
-        queueMicrotask(() => {
-          navShortcutHandledInTick = false;
-        });
-        if (performHistoryNavigation(navDirection)) {
+      if (matched !== null) {
+        if (runShortcutCommand(matched.rule.command, matched.conflictKey)) {
           event.preventDefault?.();
         }
         return;
       }
+
+      const key = (event.key ?? "").toLowerCase();
       if (key === "escape") {
         // Ignore held Escape repeats so closing a nested popup never dismisses an overlay underneath.
         if (event.repeat) {
@@ -1288,6 +1340,7 @@ export function Workspace(props: WorkspaceProps) {
         }}
       />
       <SettingsDialog
+        keybindings={activeKeybindings}
         registry={registry}
         open={settingsOpen()}
         initialSection={settingsInitialSection()}

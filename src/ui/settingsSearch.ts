@@ -365,16 +365,16 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     terms: ["task", "prompt", "schedule", "message"],
   },
 
-  // Keybindings & Diagnostics (read-only anchor references; diagnostics content untouched)
+  // Keybindings & Diagnostics
   {
     id: "keybindings-reference",
     title: "Keyboard shortcuts",
-    description: "Reference table of workspace keyboard shortcuts",
+    description: "Record, change or reset workspace shortcuts on this device",
     section: "diagnostics",
     targetId: "keybindings-reference",
-    scope: "reference",
+    scope: "device",
     secondary: true,
-    terms: ["keybindings", "shortcuts", "hotkey", "command palette", "settings", "sidebar", "esc"],
+    terms: ["keybindings", "shortcuts", "hotkey", "record", "conflict", "navigation", "command palette", "settings", "sidebar", "esc"],
   },
   {
     id: "server-diagnostics",

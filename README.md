@@ -30,6 +30,10 @@ Use Add project to browse a folder, select an existing project by its environmen
 
 Ctrl-click a thread (Cmd-click on macOS) to select it together with the open thread. Shift-click to select a range of visible rows. On touchscreens, choose Select threads in the sidebar menu and use Range. Batch actions run one thread at a time. Cancel stops remaining actions and keeps completed changes. Delete requires confirmation.
 
+In Settings, search for “theme”. Select an Auto, Light or Dark tile to preview it. Apply saves the choice on this device. Revert discards the preview, and Undo restores the previous saved choice. The Theme dropdown saves immediately.
+
+Search Settings for “keyboard shortcuts” to record shortcuts for the palette, settings, sidebar and history navigation. Escape cancels recording. Use Outside inputs to protect editing, and reset either conflicting shortcut to restore its default.
+
 Search Settings for “inherit model” and open Sources to inspect or reset a project override. New threads use the project override first, then the last model used for that project on this device, then the provider default. Resetting the override leaves existing threads unchanged.
 
 Search for “protocol version” to reach connection diagnostics. Check session queries the selected server. Copy uses the NSH clipboard capability to write a report with credentials redacted. Review server addresses, session IDs and labels before sharing. Clear credential removes the local credential and requires pairing again.

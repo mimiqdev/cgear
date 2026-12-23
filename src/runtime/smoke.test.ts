@@ -1147,6 +1147,23 @@ test("registry loads and updates theme, recent models, project model, and runtim
     expect(registry.getPreferredRuntimeMode("env-1")).toBe("full-access");
     expect(registry.getPreferredRuntimeMode("env-2")).toBe("auto");
 
+    const write = Storage.setItem.bind(Storage);
+    let failed = false;
+    try {
+      Storage.setItem = async (key, value) => {
+        if (key === "cgear.theme") throw new Error("theme write refused");
+        await write(key, value);
+      };
+      await registry.setTheme("dark");
+    } catch {
+      failed = true;
+    } finally {
+      Storage.setItem = write;
+    }
+    expect(failed).toBe(true);
+    expect(registry.theme()).toBe("light");
+    expect(await loadTheme()).toBe("light");
+
     await registry.setTheme("dark");
     expect(registry.theme()).toBe("dark");
     expect(await loadTheme()).toBe("dark");

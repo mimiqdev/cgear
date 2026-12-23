@@ -757,7 +757,6 @@ export function Sidebar(props: SidebarProps) {
 
   const cycleTheme = () => {
     const next = nextTheme(theme());
-    setColorScheme(next);
     void props.registry.setTheme(next).catch((error) => {
       sidebarError.set(describeError(error));
     });

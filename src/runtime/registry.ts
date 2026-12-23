@@ -1553,8 +1553,8 @@ export class ClientRegistry {
   // --- preferences ---------------------------------------------------------
 
   async setTheme(theme: ThemePreference): Promise<void> {
-    this.theme.set(theme);
     await saveTheme(theme);
+    this.theme.set(theme);
   }
 
   getRecentModels(environmentId: EnvironmentId): RecentModelEntry[] {

@@ -1,5 +1,5 @@
 import type { InputRef, JSX, ViewRef } from "nsh";
-import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, colorScheme, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
 
 import type {
@@ -31,6 +31,25 @@ import {
   runtimeModeLabel,
   type StatusMeta,
 } from "./logic";
+import { AppearanceSettings } from "./AppearanceSettings";
+import {
+  activeAppearanceTheme,
+  beginThemePreview,
+  completeThemeSave,
+  createAppearanceState,
+  failThemeSave,
+  hasActiveThemePreview,
+  markThemeSaving,
+  revertThemePreview,
+  shouldApplyThemeResult,
+  shouldRevertThemeOnEscape,
+  syncSavedTheme,
+  themeModeLabel,
+  type AppearanceDraftState,
+  type AppearanceSaveKind,
+} from "./appearanceSettings";
+import { KeybindingsSettings } from "./KeybindingsSettings";
+import type { KeybindingsStore } from "./keybindings";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { UiIcon, UiIconButton } from "./icons";
@@ -58,6 +77,7 @@ import {
 } from "./settingsSearch";
 
 export interface SettingsDialogProps {
+  keybindings?: KeybindingsStore;
   registry: ClientRegistry;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -189,7 +209,7 @@ const THEME_ITEMS = [
 ];
 
 function themeLabel(theme: ThemePreference): string {
-  return theme === "dark" ? "Dark" : theme === "light" ? "Light" : "Auto";
+  return themeModeLabel(theme);
 }
 
 const RUNTIME_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
@@ -286,40 +306,6 @@ function optionalRuntimeModeLabel(mode: RuntimeMode | null): string {
 function optionalWorkspaceModeLabel(mode: WorkspaceMode | null): string {
   return mode === null ? "Server default" : workspaceModeLabel(mode);
 }
-
-interface KeybindingEntry {
-  readonly keys: string;
-  readonly action: string;
-  readonly detail: string;
-}
-
-const KEYBINDINGS: readonly KeybindingEntry[] = [
-  {
-    keys: "⌘/Ctrl+K",
-    action: "Command palette",
-    detail: "Search threads, projects, and quick actions",
-  },
-  {
-    keys: "⌘/Ctrl+,",
-    action: "Settings",
-    detail: "Open this settings dialog",
-  },
-  {
-    keys: "⌘/Ctrl+B",
-    action: "Toggle sidebar",
-    detail: "Show or collapse the workspace navigation sidebar",
-  },
-  {
-    keys: "Esc",
-    action: "Interrupt active run",
-    detail: "Stop the running agent turn or close an active overlay",
-  },
-  {
-    keys: "Enter / Shift+Enter",
-    action: "Send / Newline",
-    detail: "Submit the composer message or insert a line break",
-  },
-];
 
 const DEFAULT_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
@@ -638,7 +624,7 @@ function SettingsScopeBanner(props: {
     >
       <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
         {props.scopedProject !== null
-          ? `Viewing “${props.scopedProject.title}” on ${props.environmentName}. Server settings apply to all projects. You can choose a default model for this project.`
+          ? `Viewing “${props.scopedProject.title}” on ${props.environmentName}. Server settings apply to all projects. You can choose a default model for this project. Theme stays local to this device.`
           : props.section === "general"
             ? `Applying server defaults for All projects on ${props.environmentName}. Theme is saved locally on this device.`
             : `Applying settings for All projects on ${props.environmentName}.`}
@@ -728,6 +714,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingJumpTimer: ReturnType<typeof setTimeout> | null = null;
   let searchInputRef: InputRef | undefined;
+  let themeFocusHandle: { focus: () => void } | null = null;
   const targetRefs = new Map<SettingsTargetId, ViewRef>();
   const controlRefs = new Map<SettingsTargetId, { focus: () => void }>();
   const resultRefs = new Map<SettingsTargetId, ViewRef>();
@@ -763,6 +750,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
         savedPillTimer = null;
       }
       clearJumpTimers();
+      if (hasActiveThemePreview(appearanceState())) {
+        setColorScheme(appearanceState().savedTheme);
+      }
+      themeFocusHandle = null;
       targetRefs.clear();
       controlRefs.clear();
       resultRefs.clear();
@@ -789,7 +780,25 @@ export function SettingsDialog(props: SettingsDialogProps) {
     return environments().find((entry) => entry.environmentId === id) ?? null;
   });
   const activeStore = computed(() => props.registry.activeStore());
-  const currentTheme = computed(() => props.registry.theme());
+  const appearanceState = signal<AppearanceDraftState>(
+    createAppearanceState(props.registry.theme()),
+  );
+  const resolvedSystemScheme = signal<"light" | "dark">("light");
+  const currentTheme = computed(() => activeAppearanceTheme(appearanceState()));
+
+  effect(() => {
+    const persisted = props.registry.theme();
+    if (appearanceState().saving) return;
+    appearanceState.update((state) => syncSavedTheme(state, persisted));
+  });
+
+  effect(() => {
+    const active = activeAppearanceTheme(appearanceState());
+    const current = colorScheme();
+    if (active === "system" && (current === "light" || current === "dark")) {
+      resolvedSystemScheme.set(current);
+    }
+  });
   const providers = computed(() => activeStore()?.providers() ?? []);
   const projects = computed(() => activeStore()?.projects() ?? []);
   const connectionState = computed(() => activeStore()?.connectionState() ?? "disconnected");
@@ -825,6 +834,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   // Projects scope (null = "All projects" scope / Choose a project view).
   const scopedProjectId = signal<ProjectId | null>(null);
   const dialogOpenGeneration = signal(0);
+  let cancelKeyRecording: (() => boolean) | null = null;
   const projectEscapeGuard = signal(false);
   let projectEscapeRevert: (() => boolean) | null = null;
 
@@ -1029,6 +1039,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (!open) {
       wasDialogOpen = false;
       lastLoadKey = "";
+      if (hasActiveThemePreview(appearanceState())) {
+        const saved = appearanceState().savedTheme;
+        appearanceState.update((state) => revertThemePreview(state));
+        setColorScheme(saved);
+      }
       searchQuery.set("");
       activeResultIndex.set(0);
       highlightedTargetId.set(null);
@@ -1318,20 +1333,69 @@ export function SettingsDialog(props: SettingsDialogProps) {
     settingsWriteQueue = settingsWriteQueue.then(task, task);
   };
 
-  const selectTheme = (theme: ThemePreference) => {
+  const focusThemeTileIfGeneral = () => {
+    if (section() !== "general") return;
+    setTimeout(() => {
+      themeFocusHandle?.focus();
+    }, 0);
+  };
+
+  const previewTheme = (candidate: ThemePreference) => {
+    const next = beginThemePreview(appearanceState(), candidate);
+    appearanceState.set(next);
+    setColorScheme(activeAppearanceTheme(next));
+  };
+
+  const revertPreviewTheme = () => {
+    const next = revertThemePreview(appearanceState());
+    appearanceState.set(next);
+    setColorScheme(next.savedTheme);
+    focusThemeTileIfGeneral();
+  };
+
+  const commitTheme = (theme: ThemePreference, kind: AppearanceSaveKind) => {
     const seq = ++themeSeq;
+    const previousSaved = appearanceState().savedTheme;
     clearSavedPill();
     generalError.set(null);
     generalSuccess.set(null);
+    appearanceState.update((state) => markThemeSaving(state));
     setColorScheme(theme);
     void props.registry
       .setTheme(theme)
       .then(() => {
-        if (seq === themeSeq) flashSavedPill();
+        if (!shouldApplyThemeResult(themeSeq, seq)) return;
+        appearanceState.update((state) => completeThemeSave(state, theme, kind));
+        flashSavedPill();
+        focusThemeTileIfGeneral();
       })
       .catch((error) => {
-        if (seq === themeSeq) generalError.set(describeError(error));
+        if (!shouldApplyThemeResult(themeSeq, seq)) return;
+        setColorScheme(previousSaved);
+        appearanceState.update((state) =>
+          failThemeSave(state, describeError(error), theme, kind),
+        );
       });
+  };
+
+  const selectTheme = (theme: ThemePreference) => {
+    commitTheme(theme, "apply");
+  };
+
+  const undoThemeChange = () => {
+    const undo = appearanceState().undoTheme;
+    if (undo === null) return;
+    commitTheme(undo, "undo");
+  };
+
+  const resetThemeToAuto = () => {
+    commitTheme("system", "reset");
+  };
+
+  const retryThemeSave = () => {
+    const state = appearanceState();
+    if (state.failedTheme === null || state.failedKind === null) return;
+    commitTheme(state.failedTheme, state.failedKind);
   };
 
   const saveGeneralDefaults = () => {
@@ -1875,11 +1939,23 @@ export function SettingsDialog(props: SettingsDialogProps) {
       testID="settings-dialog"
       closeOnEscape={false}
       onCancel={() => {
+        if (cancelKeyRecording?.()) return;
         if (section() === "projects" && projectEscapeGuard() && projectEscapeRevert?.()) {
           return;
         }
         if (shouldClearSearchOnEscape(searchQuery(), section(), projectEscapeGuard())) {
           clearSearch(true);
+          return;
+        }
+        if (
+          shouldRevertThemeOnEscape(
+            appearanceState(),
+            searchQuery(),
+            section(),
+            projectEscapeGuard(),
+          )
+        ) {
+          revertPreviewTheme();
           return;
         }
         props.onOpenChange(false);
@@ -2283,7 +2359,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     highlighted={highlightedTargetId() === "theme"}
                     onTargetRef={registerTargetRef}
                     title="Theme"
-                    description="Follow your system setting or lock the interface to dark or light mode."
+                    description="Preview a mode live before applying. Persisted on this device only."
                     control={
                       <Select
                         items={THEME_ITEMS}
@@ -2306,7 +2382,24 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                       />
                     }
-                  />
+                  >
+                    <AppearanceSettings
+                      state={appearanceState()}
+                      systemScheme={resolvedSystemScheme()}
+                      environmentName={activeEnvironment()?.displayName ?? null}
+                      scopedProjectTitle={scopedProject()?.title ?? null}
+                      onPreview={previewTheme}
+                      onApply={(mode) => commitTheme(mode, "apply")}
+                      onRevert={revertPreviewTheme}
+                      onUndo={undoThemeChange}
+                      onReset={resetThemeToAuto}
+                      onRetry={retryThemeSave}
+                      onRegisterFocusActive={(handle) => {
+                        themeFocusHandle = handle;
+                        registerControlRef("theme", handle);
+                      }}
+                    />
+                  </SettingsRow>
                 </SettingsGroup>
 
                 <If
@@ -4135,7 +4228,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
               <View class="gap-5">
                 <SettingsSectionHeading
                   title="Keybindings & Diagnostics"
-                  description="Keyboard shortcut reference and live connection diagnostics for the active server."
+                  description="Customize shortcuts on this device and check the active server connection."
                 />
 
                 <TargetAnchor
@@ -4145,28 +4238,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 >
                   <SettingsGroup
                     label="Keyboard Shortcuts"
-                    description="Core shortcuts available across the workspace."
+                    description="Record a shortcut or choose when it works."
                   >
-                  <Each of={KEYBINDINGS} key={(binding) => binding.keys}>
-                    {(binding) => (
-                      <View class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2.5 last:border-b-0">
-                        <View class="flex-1 min-w-0 gap-0.5">
-                          <Text class="text-sm font-medium text-foreground">
-                            {binding().action}
-                          </Text>
-                          <Text class="text-xs text-muted-foreground">
-                            {binding().detail}
-                          </Text>
-                        </View>
-                        <View class="shrink-0 rounded-md border border-border bg-muted/60 px-2 py-1">
-                          <Text class="font-mono text-xs font-medium text-foreground">
-                            {binding().keys}
-                          </Text>
-                        </View>
-                      </View>
-                    )}
-                  </Each>
-                </SettingsGroup>
+                    <KeybindingsSettings
+                      store={props.keybindings}
+                      registerEscapeCancel={(cancel) => { cancelKeyRecording = cancel; }}
+                    />
+                  </SettingsGroup>
                 </TargetAnchor>
 
                 <TargetAnchor

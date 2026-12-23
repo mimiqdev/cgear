@@ -483,6 +483,75 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     record("sidebar-range-pin", (await request("threads/" + created.threadId)).thread.pinnedAt != null &&
       (await request("threads/" + seeded.threadId)).thread.pinnedAt != null,
       "Shift selects both rows and both pins persist on the isolated server");
+
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.getByTestId("open-settings").click();
+    await settingsSearch.fill("theme");
+    await page.getByTestId("settings-search-result-theme").click();
+    const themeTile = mode => page.getByTestId("settings-theme-tile-" + mode);
+    const storedTheme = () => page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.endsWith("cgear.theme"));
+      return key ? JSON.parse(localStorage.getItem(key)) : "system";
+    });
+    await themeTile("dark").click();
+    await page.locator(".nsh-scheme-dark").waitFor();
+    const unchanged = await storedTheme() === "system";
+    await page.getByTestId("settings-theme-revert").click();
+    await page.locator(".nsh-scheme-dark").waitFor({ state: "detached" });
+    record("theme-preview", unchanged && await storedTheme() === "system",
+      "dark preview and revert leave device storage untouched");
+    await themeTile("dark").click();
+    await page.getByTestId("settings-theme-apply").click();
+    await page.getByTestId("settings-theme-undo").waitFor();
+    const persistedDark = await storedTheme() === "dark";
+    await page.getByTestId("settings-theme-undo").click();
+    await page.getByTestId("settings-theme-undo").waitFor({ state: "detached" });
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.locator(".nsh-dark").waitFor();
+    record("theme-undo", persistedDark && await storedTheme() === "system",
+      "undo restores Auto and the workspace follows dark system appearance");
+    await themeTile("light").click();
+    await page.getByTestId("settings-theme-apply").click();
+    await page.getByTestId("settings-theme-undo").waitFor();
+    await page.reload();
+    await firstRow.waitFor();
+    await page.locator(".nsh-scheme-light").waitFor();
+    record("theme-reload", await storedTheme() === "light" && await page.locator(".nsh-dark").count() === 0,
+      "explicit light appearance survives reload on a dark system");
+
+    await page.getByTestId("open-settings").click();
+    await settingsSearch.fill("keyboard shortcuts");
+    await page.getByTestId("settings-search-result-keybindings-reference").click();
+    const paletteKey = page.getByTestId("keybinding-pill-commandPalette.toggle");
+    const recorder = page.getByTestId("keybinding-input-commandPalette.toggle");
+    const waitForShortcutFocus = id => page.waitForFunction(
+      expected => document.activeElement?.closest("[data-testid]")?.dataset.testid === expected, id,
+    );
+    await paletteKey.click();
+    await waitForShortcutFocus("keybinding-input-commandPalette.toggle");
+    await page.keyboard.press("Escape");
+    await recorder.waitFor({ state: "detached" });
+    await waitForShortcutFocus("keybinding-pill-commandPalette.toggle");
+    record("shortcut-escape", await page.getByTestId("settings-close").isVisible(),
+      "Escape cancels recording without closing settings");
+    await paletteKey.click();
+    await waitForShortcutFocus("keybinding-input-commandPalette.toggle");
+    await page.keyboard.press("ControlOrMeta+Shift+p");
+    await page.getByTestId("keybinding-reset-commandPalette.toggle").waitFor();
+    await page.getByTestId("keybinding-pill-sidebar.toggle").click();
+    await waitForShortcutFocus("keybinding-input-sidebar.toggle");
+    await page.keyboard.press("ControlOrMeta+Shift+p");
+    await page.getByTestId("keybinding-conflict-sidebar.toggle").waitFor();
+    record("shortcut-conflict", await page.getByTestId("keybinding-conflict-commandPalette.toggle").isVisible(),
+      "the same custom chord marks both conflicting commands");
+    await page.getByTestId("keybinding-reset-sidebar.toggle").click();
+    await page.getByTestId("keybinding-conflict-commandPalette.toggle").waitFor({ state: "detached" });
+    await page.reload();
+    await firstRow.waitFor();
+    await page.keyboard.press("ControlOrMeta+Shift+p");
+    await page.getByTestId("command-palette").waitFor();
+    record("shortcut-reload", await page.getByTestId("command-palette-input").isVisible(),
+      "custom shortcut opens the palette after reload");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });
