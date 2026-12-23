@@ -2,6 +2,8 @@
 
 ## 本轮复核
 
+[工程路线图](audit/ROADMAP.md)与[127 项逐项交付矩阵](audit/delivery-matrix.md)记录模块责任、前置能力、状态与验收依据。
+
 按[移植范围](../../T3_CODE_SCOPE.md)对照 T3 Code `739704f1`。下方旧表中的 mmq 路径和缺口仅反映当时的审查结果。复核时记录当前 C-Gear 路径、实现状态和实际验收证据。
 
 [2026-12-23 复核基线](audit/baseline.md)记录 127 个模块编号、283 条 RPC 的入口初筛、分区复核和浏览器复现证据。分区复核见 [UI 轴复审](audit/review-ui.md)、[后端语义与恢复](audit/review-runtime.md)、[工作区端到端](audit/review-workspace.md)、[未开始模块 B02/B04–B23](audit/review-services.md) 与 [未开始模块 B24–B52](audit/review-extensions.md)。
