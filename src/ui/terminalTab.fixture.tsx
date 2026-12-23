@@ -1,4 +1,4 @@
-import { computed, mount, signal, Storage, Text, View } from "nsh";
+import { cleanup, computed, mount, signal, Storage, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
 import type {
@@ -89,6 +89,25 @@ export function TerminalTabFixture() {
   const focusAnchor = signal(false);
   const log = signal<string[]>([]);
   const inputLog = signal<string[]>([]);
+  const openedLinks = signal<string[]>([]);
+  const openedFiles = signal<string[]>([]);
+  const globalWithOpen = globalThis as {
+    open?: (url: string, target?: string, features?: string) => unknown;
+  };
+  const previousOpen = globalWithOpen.open;
+  const recordExternalOpen = (url: string) => {
+    openedLinks.update((list) => [...list, url]);
+    return {};
+  };
+  globalWithOpen.open = recordExternalOpen;
+  cleanup(() => {
+    if (globalWithOpen.open === recordExternalOpen) {
+      globalWithOpen.open = previousOpen;
+    }
+  });
+  const recordOpenFile = (path: string, line?: number) => {
+    openedFiles.update((list) => [...list, line === undefined ? path : `${path}:${line}`]);
+  };
   let environmentId: string | null = null;
   let envBId: string | null = null;
 
@@ -362,6 +381,22 @@ export function TerminalTabFixture() {
         }>
           <Text class="text-xs">Find output 2</Text>
         </Button>
+        <Button testID="fix-find-links" onPress={() =>
+          emit(
+            "term-1",
+            "fetch https://example.com/docs?q=1. and src/app.ts:42\r\ncontext needle line with src/ui/TerminalTab.tsx:120:8\r\nunsafe /etc/passwd:1 ../secret.ts:7 javascript:alert(1)\r\n",
+          )
+        }>
+          <Text class="text-xs">Find links</Text>
+        </Button>
+        <Button testID="fix-find-links-more" onPress={() =>
+          emit(
+            "term-1",
+            "later https://example.com/later?x=1 and src/next.ts:9\r\n",
+          )
+        }>
+          <Text class="text-xs">More find links</Text>
+        </Button>
         <Button testID="fix-remount" onPress={() => mounted.update((value) => !value)}>
           <Text class="text-xs">Remount</Text>
         </Button>
@@ -451,6 +486,12 @@ export function TerminalTabFixture() {
         <Text testID="fix-draft-env-b" class="text-[10px] font-mono text-muted-foreground">
           {draftEnvB()}
         </Text>
+        <Text testID="fix-opened-links" class="text-[10px] font-mono text-muted-foreground">
+          {openedLinks().join(" || ")}
+        </Text>
+        <Text testID="fix-opened-files" class="text-[10px] font-mono text-muted-foreground">
+          {openedFiles().join(" || ")}
+        </Text>
       </View>
 
       <If when={focusAnchor()}>
@@ -466,7 +507,11 @@ export function TerminalTabFixture() {
 
       <View class="flex-1 min-h-0 rounded-md border border-border">
         <If when={ready() && mounted()}>
-          <TerminalTab registry={registry} storage={storage} />
+          <TerminalTab
+            registry={registry}
+            storage={storage}
+            onOpenFile={recordOpenFile}
+          />
         </If>
       </View>
     </View>
