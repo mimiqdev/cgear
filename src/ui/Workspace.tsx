@@ -1,6 +1,7 @@
 import { cleanup, computed, effect, signal, Text, View, windowSize } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 
+import type { ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { clientRegistry } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
@@ -14,30 +15,194 @@ import { RightPanel } from "./RightPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
 import { Timeline, type QuotedSnippet } from "./Timeline";
+import { UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
 
 export interface WorkspaceProps {
   registry?: ClientRegistry;
 }
 
+const RIGHT_PANEL_WIDTH_STORAGE_KEY = "mmq.ui.rightPanelWidth";
+const RIGHT_PANEL_DEFAULT_WIDTH = 540;
+const RIGHT_PANEL_MIN_WIDTH = 360;
+const RIGHT_PANEL_MAX_WIDTH_FRACTION = 0.7;
+/** Below this, the sibling chat column's composer overflows. */
+const SIBLING_COLUMN_MIN_WIDTH = 360;
+const RIGHT_PANEL_FALLBACK_MAX_WIDTH = 1008;
+const SIDEBAR_WIDTH_STORAGE_KEY = "mmq.ui.sidebarWidth";
+const SIDEBAR_DEFAULT_WIDTH = 280;
+const SIDEBAR_MIN_WIDTH = 220;
+const SIDEBAR_MAX_WIDTH = 420;
+
+interface WebStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+function resolveWebStorage(): WebStorageLike | undefined {
+  try {
+    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
+    if (
+      storage !== undefined &&
+      storage !== null &&
+      typeof storage.getItem === "function" &&
+      typeof storage.setItem === "function"
+    ) {
+      return storage;
+    }
+  } catch {
+    // Storage may be unavailable or blocked in restricted contexts.
+  }
+  return undefined;
+}
+
+function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width)));
+}
+
+function readInitialSidebarWidth(): number {
+  const storage = resolveWebStorage();
+  if (storage === undefined) return SIDEBAR_DEFAULT_WIDTH;
+  try {
+    const raw = storage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (raw === null) return SIDEBAR_DEFAULT_WIDTH;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampSidebarWidth(parsed) : SIDEBAR_DEFAULT_WIDTH;
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function writeSidebarWidth(width: number): void {
+  const storage = resolveWebStorage();
+  if (storage === undefined) return;
+  try {
+    storage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clampSidebarWidth(width)));
+  } catch {
+    // Ignore storage quota or privacy errors.
+  }
+}
+
+function clearSidebarWidth(): void {
+  const storage = resolveWebStorage();
+  if (storage === undefined || typeof storage.removeItem !== "function") return;
+  try {
+    storage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function clampRightPanelWidth(width: number): number {
+  if (!Number.isFinite(width)) return RIGHT_PANEL_DEFAULT_WIDTH;
+  return Math.max(RIGHT_PANEL_MIN_WIDTH, Math.round(width));
+}
+
+function readInitialRightPanelWidth(): number {
+  const storage = resolveWebStorage();
+  if (storage === undefined) return RIGHT_PANEL_DEFAULT_WIDTH;
+  try {
+    const raw = storage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY);
+    if (raw === null) return RIGHT_PANEL_DEFAULT_WIDTH;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampRightPanelWidth(parsed) : RIGHT_PANEL_DEFAULT_WIDTH;
+  } catch {
+    return RIGHT_PANEL_DEFAULT_WIDTH;
+  }
+}
+
+function writeRightPanelWidth(width: number): void {
+  const storage = resolveWebStorage();
+  if (storage === undefined) return;
+  try {
+    storage.setItem(RIGHT_PANEL_WIDTH_STORAGE_KEY, String(clampRightPanelWidth(width)));
+  } catch {
+    // Ignore storage quota or privacy errors.
+  }
+}
+
+function readWindowInnerWidth(): number | null {
+  const maybeWindow = (globalThis as { window?: { innerWidth?: unknown } }).window;
+  if (
+    maybeWindow !== undefined &&
+    typeof maybeWindow.innerWidth === "number" &&
+    Number.isFinite(maybeWindow.innerWidth) &&
+    maybeWindow.innerWidth > 0
+  ) {
+    return maybeWindow.innerWidth;
+  }
+  return null;
+}
+
 const INSPECTOR_NARROW_BREAKPOINT = 1000;
 
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
-  const sidebarWidth = signal(280);
+  const sidebarWidth = signal(readInitialSidebarWidth());
   const sidebarOpen = signal(true);
-  const inspectorWidth = signal(380);
+  const resetSidebarWidth = () => {
+    clearSidebarWidth();
+    sidebarWidth.set(SIDEBAR_DEFAULT_WIDTH);
+  };
+  const inspectorWidth = signal(readInitialRightPanelWidth());
   const inspectorOpen = signal(windowSize().width >= INSPECTOR_NARROW_BREAKPOINT);
+  const inspectorMaximized = signal(false);
+  const viewportWidth = signal<number | null>(readWindowInnerWidth());
+  const browserWindow = (
+    globalThis as {
+      window?: {
+        innerWidth?: unknown;
+        addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+        removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+      };
+    }
+  ).window;
+  if (
+    browserWindow !== undefined &&
+    typeof browserWindow.addEventListener === "function" &&
+    typeof browserWindow.removeEventListener === "function"
+  ) {
+    const onResize = () => {
+      viewportWidth.set(readWindowInnerWidth());
+    };
+    browserWindow.addEventListener("resize", onResize);
+    cleanup(() => browserWindow.removeEventListener?.("resize", onResize));
+  }
+  const rightPanelMaxWidth = computed(() => {
+    const vw = viewportWidth();
+    if (vw === null) return RIGHT_PANEL_FALLBACK_MAX_WIDTH;
+    const occupiedSidebar = sidebarOpen() ? sidebarWidth() : 0;
+    return Math.max(
+      RIGHT_PANEL_MIN_WIDTH,
+      Math.min(
+        Math.floor(vw * RIGHT_PANEL_MAX_WIDTH_FRACTION),
+        vw - occupiedSidebar - SIBLING_COLUMN_MIN_WIDTH,
+      ),
+    );
+  });
+  effect(() => {
+    if (!inspectorOpen() && inspectorMaximized()) {
+      inspectorMaximized.set(false);
+    }
+  });
   const pairingOpen = signal(false);
   const handoffOpen = signal(false);
   const commandPaletteOpen = signal(false);
   const settingsOpen = signal(false);
   const requestedFilePath = signal<string | null>(null);
+  const requestedSubagentId = signal<ThreadId | null>(null);
   const pendingQuote = signal<QuotedSnippet | null>(null);
   const initError = signal<string | null>(null);
 
   const openFileInInspector = (path: string) => {
     requestedFilePath.set(path);
+    inspectorOpen.set(true);
+  };
+
+  const openSubagentInInspector = (childThreadId: ThreadId) => {
+    requestedSubagentId.set(childThreadId);
     inspectorOpen.set(true);
   };
 
@@ -171,16 +336,19 @@ export function Workspace(props: WorkspaceProps) {
       <ResizablePanelGroup
         axis="horizontal"
         class="flex-1 min-h-0"
-        handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
+        handleClass="bg-sidebar-border group-hover:bg-ring group-active:bg-primary"
         handleAccessibilityLabel="Resize sidebar"
       >
         <ResizablePanel
           size={sidebarWidth()}
-          minSize={230}
-          maxSize={420}
+          minSize={SIDEBAR_MIN_WIDTH}
+          maxSize={SIDEBAR_MAX_WIDTH}
           fixed
           visible={sidebarOpen()}
-          onResize={({ size }) => sidebarWidth.set(size)}
+          onResize={({ size }) => {
+            const clamped = clampSidebarWidth(size);
+            writeSidebarWidth(clamped);
+          }}
           class="h-full"
         >
           <Sidebar
@@ -188,11 +356,28 @@ export function Workspace(props: WorkspaceProps) {
             onOpenPairing={() => pairingOpen.set(true)}
             onOpenCommandPalette={() => commandPaletteOpen.set(true)}
             onOpenSettings={() => settingsOpen.set(true)}
+            onCollapseSidebar={() => sidebarOpen.set(false)}
+            onResetSidebarWidth={resetSidebarWidth}
           />
         </ResizablePanel>
 
-        <ResizablePanel class="h-full min-w-0">
-          <View class="h-full flex-1 flex-col min-w-0 bg-background">
+        <ResizablePanel
+          class="h-full min-w-0"
+          visible={!(inspectorOpen() && inspectorMaximized())}
+        >
+          <View class="relative h-full flex-1 flex-col min-w-0 bg-background">
+            <If when={!sidebarOpen()}>
+              <View class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90">
+                <UiIconButton
+                  icon="panelLeft"
+                  size="sm"
+                  accessibilityLabel="Show sidebar"
+                  onPress={() => sidebarOpen.set(true)}
+                  testID="workspace-show-sidebar"
+                />
+              </View>
+            </If>
+
             <ChatHeader
               registry={registry}
               inspectorOpen={inspectorOpen()}
@@ -211,6 +396,7 @@ export function Workspace(props: WorkspaceProps) {
               <Timeline
                 registry={registry}
                 onOpenFile={openFileInInspector}
+                onOpenSubagent={openSubagentInInspector}
                 onQuoteText={(quote) => pendingQuote.set(quote)}
               />
               <ApprovalBar registry={registry} />
@@ -231,20 +417,37 @@ export function Workspace(props: WorkspaceProps) {
         </ResizablePanel>
 
         <ResizablePanel
-          size={inspectorWidth()}
-          minSize={300}
-          maxSize={640}
-          fixed
+          size={
+            inspectorOpen() && inspectorMaximized()
+              ? undefined
+              : Math.min(inspectorWidth(), rightPanelMaxWidth())
+          }
+          minSize={RIGHT_PANEL_MIN_WIDTH}
+          maxSize={inspectorOpen() && inspectorMaximized() ? undefined : rightPanelMaxWidth()}
+          fixed={!(inspectorOpen() && inspectorMaximized())}
           visible={inspectorOpen()}
-          onResize={({ size }) => inspectorWidth.set(size)}
-          class="h-full"
+          onResize={({ size }) => {
+            if (inspectorMaximized()) return;
+            const clamped = Math.max(
+              RIGHT_PANEL_MIN_WIDTH,
+              Math.min(rightPanelMaxWidth(), Math.round(size)),
+            );
+            inspectorWidth.set(clamped);
+            writeRightPanelWidth(clamped);
+          }}
+          class="h-full min-w-0"
         >
           <If when={inspectorOpen()}>
             <RightPanel
               registry={registry}
               onClose={() => inspectorOpen.set(false)}
+              maximized={inspectorMaximized()}
+              onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
               requestedFilePath={requestedFilePath()}
               onClearRequestedFile={() => requestedFilePath.set(null)}
+              requestedSubagentId={requestedSubagentId()}
+              onClearRequestedSubagent={() => requestedSubagentId.set(null)}
+              onOpenFile={openFileInInspector}
             />
           </If>
         </ResizablePanel>
@@ -299,10 +502,12 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
   });
 
   return (
-    <View class="flex-1 min-h-0 items-center justify-center p-8">
-      <View class="w-full max-w-md items-center gap-3 rounded-xl border border-dashed border-border bg-card px-6 py-8">
+    <View class="flex-1 min-h-0 items-center justify-center bg-background p-8">
+      <View class="w-full max-w-sm items-center gap-3 px-6 py-8">
         <If when={environments().length === 0}>
-          <Text class="text-base font-semibold text-foreground">Pair an mmq-server</Text>
+          <Text class="text-base font-medium tracking-tight text-foreground">
+            Pair an mmq-server
+          </Text>
           <Text class="text-center text-sm text-muted-foreground">
             Connect to a server by direct IP and one-time invite code. For this machine, loopback
             127.0.0.1:7319 works out of the box.
@@ -319,7 +524,7 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
         </If>
 
         <If when={environments().length > 0 && projects().length === 0}>
-          <Text class="text-base font-semibold text-foreground">
+          <Text class="text-base font-medium tracking-tight text-foreground">
             {connectionState() === "connected" ? "No projects yet" : "Waiting for server…"}
           </Text>
           <Text class="text-center text-sm text-muted-foreground">
@@ -339,14 +544,13 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
         </If>
 
         <If when={projects().length > 0}>
-          <Text class="text-base font-semibold text-foreground">
+          <Text class="text-base font-medium tracking-tight text-foreground">
             {activeProjectTitle() !== null
               ? `Select a thread in ${activeProjectTitle()}`
               : "Select a thread"}
           </Text>
           <Text class="text-center text-sm text-muted-foreground">
-            Choose a thread from the sidebar, or press New on a project to start a fresh
-            conversation.
+            Choose a thread from the sidebar, or start a fresh conversation from any project.
           </Text>
         </If>
       </View>

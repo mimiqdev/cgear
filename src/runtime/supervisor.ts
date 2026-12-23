@@ -94,6 +94,7 @@ export class EnvironmentSupervisor {
   private failureCount = 0;
   private socket: RpcWebSocket | null = null;
   private subscribedThreadId: ThreadId | null = null;
+  private readonly sideThreadSubscriptions = new Map<ThreadId, number>();
   private readonly peerThreadSubscriptions = new Map<string, PeerThreadSubscription>();
   private readonly activeTerminals = new Map<TerminalId, ThreadId>();
   private retryTimer: number | undefined;
@@ -212,6 +213,37 @@ export class EnvironmentSupervisor {
 
   unsubscribeThread(threadId: ThreadId): void {
     if (this.subscribedThreadId === threadId) this.subscribedThreadId = null;
+    if (this.sideThreadSubscriptions.has(threadId)) return;
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    void socket.unsubscribeThread(threadId).catch(() => undefined);
+  }
+
+  /**
+   * Ref-counted subscription for threads viewed outside the main selection
+   * (such as subagent panes in the right sidebar).
+   */
+  subscribeSideThread(threadId: ThreadId, afterSeq?: number): void {
+    const count = this.sideThreadSubscriptions.get(threadId) ?? 0;
+    this.sideThreadSubscriptions.set(threadId, count + 1);
+    if (count > 0) return;
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    const seq = afterSeq ?? this.store.getThreadSeq(threadId);
+    void socket.subscribeThread(threadId, seq > 0 ? seq : undefined).catch((error) => {
+      if (!this.stopped) this.store.lastError.set(messageOf(error));
+    });
+  }
+
+  unsubscribeSideThread(threadId: ThreadId): void {
+    const count = this.sideThreadSubscriptions.get(threadId);
+    if (count === undefined) return;
+    if (count > 1) {
+      this.sideThreadSubscriptions.set(threadId, count - 1);
+      return;
+    }
+    this.sideThreadSubscriptions.delete(threadId);
+    if (threadId === this.store.activeThreadId() || threadId === this.subscribedThreadId) return;
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     void socket.unsubscribeThread(threadId).catch(() => undefined);
@@ -411,6 +443,12 @@ export class EnvironmentSupervisor {
       this.subscribedThreadId = threadId;
       const threadSeq = this.store.getThreadSeq(threadId);
       await socket.subscribeThread(threadId, threadSeq > 0 ? threadSeq : undefined);
+    }
+
+    for (const sideThreadId of this.sideThreadSubscriptions.keys()) {
+      if (sideThreadId === threadId) continue;
+      const sideSeq = this.store.getThreadSeq(sideThreadId);
+      await socket.subscribeThread(sideThreadId, sideSeq > 0 ? sideSeq : undefined);
     }
 
     for (const subscription of this.peerThreadSubscriptions.values()) {

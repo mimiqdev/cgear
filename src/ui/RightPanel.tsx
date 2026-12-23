@@ -1,29 +1,110 @@
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Tab, Tabs } from "nsh/base";
+import { Button, Tab, Tabs } from "nsh/base";
+import { Menu, type MenuItem } from "nsh/desktop";
 
+import type { ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { ChangesTab } from "./ChangesTab";
 import { FilesTab } from "./FilesTab";
-import { UiIcon, UiIconButton } from "./icons";
+import { ICONS, UiIcon, UiIconButton, type IconName } from "./icons";
 import { describeError, runtimeModeLabel } from "./logic";
+import {
+  isSubagentStatusActive,
+  SideThreadPane,
+  SubagentsTab,
+  summarizeSubagents,
+  type SubagentListEntry,
+} from "./SubagentsTab";
 import { TerminalTab } from "./TerminalTab";
 
-export type InspectorTab = "changes" | "files" | "terminal" | "peers";
+export type RightPanelSurface =
+  | { id: "changes"; kind: "changes" }
+  | { id: "files"; kind: "files" }
+  | { id: "subagents"; kind: "subagents" }
+  | { id: "terminal"; kind: "terminal" }
+  | { id: "peers"; kind: "peers" }
+  | { id: `thread:${ThreadId}`; kind: "thread"; threadId: ThreadId };
 
 export interface RightPanelProps {
   registry: ClientRegistry;
   onClose?: () => void;
+  maximized?: boolean;
+  onToggleMaximize?: () => void;
   requestedFilePath?: string | null;
   onClearRequestedFile?: () => void;
+  requestedSubagentId?: ThreadId | null;
+  onClearRequestedSubagent?: () => void;
+  onOpenFile?: (path: string) => void;
+}
+
+const DEFAULT_SURFACE: RightPanelSurface = { id: "changes", kind: "changes" };
+
+function threadSurface(threadId: ThreadId): Extract<RightPanelSurface, { kind: "thread" }> {
+  return {
+    id: `thread:${threadId}`,
+    kind: "thread",
+    threadId,
+  };
+}
+
+function surfaceIcon(kind: RightPanelSurface["kind"]): IconName {
+  switch (kind) {
+    case "changes":
+      return "gitBranch";
+    case "files":
+      return "fileCode";
+    case "subagents":
+    case "thread":
+      return "bot";
+    case "terminal":
+      return "terminal";
+    case "peers":
+      return "server";
+  }
+}
+
+function surfaceTestId(surface: RightPanelSurface): string {
+  switch (surface.kind) {
+    case "changes":
+    case "files":
+    case "subagents":
+    case "terminal":
+    case "peers":
+      return `inspector-tab-${surface.kind}`;
+    case "thread":
+      return `inspector-tab-thread-${surface.threadId}`;
+  }
 }
 
 export function RightPanel(props: RightPanelProps) {
-  const activeTab = signal<InspectorTab>("changes");
+  const surfaces = signal<RightPanelSurface[]>([DEFAULT_SURFACE]);
+  const activeSurfaceId = signal<string>(DEFAULT_SURFACE.id);
+  const hoveredTabId = signal<string | null>(null);
 
-  effect(() => {
-    const requested = props.requestedFilePath ?? null;
-    if (requested !== null) activeTab.set("files");
-  });
+  const openOrActivateSurface = (surface: RightPanelSurface) => {
+    const current = surfaces();
+    if (!current.some((entry) => entry.id === surface.id)) {
+      surfaces.set([...current, surface]);
+    }
+    activeSurfaceId.set(surface.id);
+  };
+
+  const closeSurface = (surfaceId: string) => {
+    const current = surfaces();
+    const index = current.findIndex((entry) => entry.id === surfaceId);
+    if (index === -1) return;
+    const next = current.filter((entry) => entry.id !== surfaceId);
+    if (next.length === 0) {
+      surfaces.set([DEFAULT_SURFACE]);
+      activeSurfaceId.set(DEFAULT_SURFACE.id);
+      props.onClose?.();
+      return;
+    }
+    surfaces.set(next);
+    if (activeSurfaceId() === surfaceId) {
+      activeSurfaceId.set(next[Math.min(index, next.length - 1)]!.id);
+    }
+  };
 
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const store = computed(() => props.registry.activeStore());
@@ -31,128 +112,365 @@ export function RightPanel(props: RightPanelProps) {
   const ready = computed(
     () => environmentId() !== null && store() !== null && threadId() !== null,
   );
+  const subagentSummary = computed(() => summarizeSubagents(store(), threadId()));
+  const subagentById = computed(() => {
+    const map = new Map<ThreadId, SubagentListEntry>();
+    for (const entry of subagentSummary().entries) {
+      map.set(entry.id, entry);
+    }
+    return map;
+  });
+  const subagentBadgeCount = computed(() =>
+    subagentSummary().runningCount > 0
+      ? subagentSummary().runningCount
+      : subagentSummary().totalCount,
+  );
+  const subagentBadgeRunning = computed(() => subagentSummary().runningCount > 0);
+
+  const surfaceTitle = (surface: RightPanelSurface): string => {
+    switch (surface.kind) {
+      case "changes":
+        return "Changes";
+      case "files":
+        return "Files";
+      case "subagents":
+        return "Subagents";
+      case "terminal":
+        return "Terminal";
+      case "peers":
+        return "Peers";
+      case "thread": {
+        const entry = subagentById().get(surface.threadId);
+        const thread = store()?.threads().find((t) => t.id === surface.threadId);
+        return thread?.title || entry?.title || "Subagent";
+      }
+    }
+  };
+
+  const isThreadSurfaceRunning = (subId: ThreadId): boolean => {
+    const entry = subagentById().get(subId);
+    if (entry !== undefined) return isSubagentStatusActive(entry.status);
+    const thread = store()?.threads().find((t) => t.id === subId);
+    return thread?.status === "running" || thread?.status === "waiting_approval";
+  };
+
+  const isThreadSurfaceWaiting = (subId: ThreadId): boolean => {
+    const entry = subagentById().get(subId);
+    if (entry !== undefined) return entry.status === "waiting_approval";
+    const thread = store()?.threads().find((t) => t.id === subId);
+    return thread?.status === "waiting_approval";
+  };
+
+  effect(() => {
+    const requested = props.requestedFilePath ?? null;
+    if (requested !== null) {
+      openOrActivateSurface({ id: "files", kind: "files" });
+    }
+  });
+
+  effect(() => {
+    const requested = props.requestedSubagentId ?? null;
+    if (requested !== null) {
+      openOrActivateSurface(threadSurface(requested));
+      props.onClearRequestedSubagent?.();
+    }
+  });
+
+  const changedFileCount = signal(0);
+  let lastCountContext = "";
+  let lastParentThreadId: ThreadId | null = null;
+  effect(() => {
+    const envId = environmentId();
+    const activeParentId = threadId();
+    const contextKey = `${envId ?? ""}:${activeParentId ?? ""}`;
+    if (contextKey !== lastCountContext) {
+      lastCountContext = contextKey;
+      changedFileCount.set(0);
+    }
+    if (activeParentId !== lastParentThreadId) {
+      const hadPrevious = lastParentThreadId !== null;
+      lastParentThreadId = activeParentId;
+      if (hadPrevious) {
+        const currentStore = store();
+        const validChildIds = new Set<ThreadId>(
+          summarizeSubagents(currentStore, activeParentId).entries.map((entry) => entry.id),
+        );
+        const current = surfaces();
+        const pruned = current.filter((surface) => {
+          if (surface.kind !== "thread") return true;
+          if (activeParentId === null) return false;
+          if (validChildIds.has(surface.threadId)) return true;
+          const shell = currentStore?.threads().find((t) => t.id === surface.threadId);
+          return shell?.lineage.parentThreadId === activeParentId;
+        });
+        const next = pruned.length > 0 ? pruned : [DEFAULT_SURFACE];
+        if (next.length !== current.length) {
+          surfaces.set(next);
+          if (!next.some((entry) => entry.id === activeSurfaceId())) {
+            activeSurfaceId.set(next[0]!.id);
+          }
+        }
+      }
+    }
+  });
+
+  const activeSurface = computed<RightPanelSurface>(
+    () => surfaces().find((entry) => entry.id === activeSurfaceId()) ?? surfaces()[0] ?? DEFAULT_SURFACE,
+  );
+  const activeThreadSurfaceId = computed<ThreadId | null>(() => {
+    const surface = activeSurface();
+    return surface.kind === "thread" ? surface.threadId : null;
+  });
+
+  const openAddSurfaceMenu = () => {
+    const openIds = new Set(surfaces().map((entry) => entry.id));
+    const items: MenuItem[] = [
+      {
+        label: "Changes",
+        icon: ICONS.gitBranch,
+        checked: openIds.has("changes"),
+        onSelect: () => openOrActivateSurface({ id: "changes", kind: "changes" }),
+      },
+      {
+        label: "Files",
+        icon: ICONS.fileCode,
+        checked: openIds.has("files"),
+        onSelect: () => openOrActivateSurface({ id: "files", kind: "files" }),
+      },
+      {
+        label: "Subagents",
+        icon: ICONS.bot,
+        checked: openIds.has("subagents"),
+        onSelect: () => openOrActivateSurface({ id: "subagents", kind: "subagents" }),
+      },
+      {
+        label: "Terminal",
+        icon: ICONS.terminal,
+        checked: openIds.has("terminal"),
+        onSelect: () => openOrActivateSurface({ id: "terminal", kind: "terminal" }),
+      },
+      {
+        label: "Peers",
+        icon: ICONS.server,
+        checked: openIds.has("peers"),
+        onSelect: () => openOrActivateSurface({ id: "peers", kind: "peers" }),
+      },
+    ];
+    const recentSubagents = subagentSummary().entries.slice(0, 8);
+    if (recentSubagents.length > 0) {
+      items.push({ type: "separator" });
+      for (const entry of recentSubagents) {
+        const target = threadSurface(entry.id);
+        items.push({
+          label: entry.title,
+          icon: ICONS.bot,
+          checked: openIds.has(target.id),
+          onSelect: () => openOrActivateSurface(target),
+        });
+      }
+    }
+    try {
+      void Menu.popup(items).catch(() => undefined);
+    } catch {
+      // Ignore popup failures on non-menu hosts.
+    }
+  };
 
   return (
-    <View class="h-full min-h-0 flex-col border-l border-border/60 bg-background text-foreground">
-      <View class="h-11 shrink-0 border-b border-border/60 bg-background px-2 flex-row items-center justify-between gap-1">
-        <Tabs
-          orientation="horizontal"
-          class="flex-1 min-w-0 flex-row items-center gap-0.5 overflow-hidden"
-          accessibilityLabel="Inspector sections"
+    <View class="h-full min-h-0 flex-col overflow-hidden border-l border-border/60 bg-background text-foreground">
+      <View class="h-[52px] shrink-0 border-b border-border/60 bg-background px-2 flex-row items-center justify-between gap-1">
+        <Scroll
+          horizontal
+          scrollbar={false}
+          class="flex-1 min-w-0"
+          contentClass="flex-row items-center gap-0.5 pr-1"
         >
-          <Tab
-            selected={activeTab() === "changes"}
-            onPress={() => activeTab.set("changes")}
-            testID="inspector-tab-changes"
-            class="h-7 shrink-0 flex-row items-center gap-1 rounded-md px-1 transition active:opacity-80"
-            classList={{
-              "bg-accent text-foreground": activeTab() === "changes",
-              "text-muted-foreground hover:bg-accent/50 hover:text-foreground":
-                activeTab() !== "changes",
-            }}
+          <Tabs
+            orientation="horizontal"
+            class="flex-row items-center gap-0.5"
+            accessibilityLabel="Inspector sections"
           >
-            <UiIcon
-              name="gitBranch"
-              class={
-                activeTab() === "changes"
-                  ? "size-3 shrink-0 tint-foreground"
-                  : "size-3 shrink-0 tint-muted-foreground"
-              }
-            />
-            <Text class="text-xs font-medium">Changes</Text>
-          </Tab>
-          <Tab
-            selected={activeTab() === "files"}
-            onPress={() => activeTab.set("files")}
-            testID="inspector-tab-files"
-            class="h-7 shrink-0 flex-row items-center gap-1 rounded-md px-1 transition active:opacity-80"
-            classList={{
-              "bg-accent text-foreground": activeTab() === "files",
-              "text-muted-foreground hover:bg-accent/50 hover:text-foreground":
-                activeTab() !== "files",
-            }}
-          >
-            <UiIcon
-              name="fileCode"
-              class={
-                activeTab() === "files"
-                  ? "size-3 shrink-0 tint-foreground"
-                  : "size-3 shrink-0 tint-muted-foreground"
-              }
-            />
-            <Text class="text-xs font-medium">Files</Text>
-          </Tab>
-          <Tab
-            selected={activeTab() === "terminal"}
-            onPress={() => activeTab.set("terminal")}
-            testID="inspector-tab-terminal"
-            class="h-7 shrink-0 flex-row items-center gap-1 rounded-md px-1 transition active:opacity-80"
-            classList={{
-              "bg-accent text-foreground": activeTab() === "terminal",
-              "text-muted-foreground hover:bg-accent/50 hover:text-foreground":
-                activeTab() !== "terminal",
-            }}
-          >
-            <UiIcon
-              name="terminal"
-              class={
-                activeTab() === "terminal"
-                  ? "size-3 shrink-0 tint-foreground"
-                  : "size-3 shrink-0 tint-muted-foreground"
-              }
-            />
-            <Text class="text-xs font-medium">Terminal</Text>
-          </Tab>
-          <Tab
-            selected={activeTab() === "peers"}
-            onPress={() => activeTab.set("peers")}
-            testID="inspector-tab-peers"
-            class="h-7 shrink-0 flex-row items-center gap-1 rounded-md px-1 transition active:opacity-80"
-            classList={{
-              "bg-accent text-foreground": activeTab() === "peers",
-              "text-muted-foreground hover:bg-accent/50 hover:text-foreground":
-                activeTab() !== "peers",
-            }}
-          >
-            <UiIcon
-              name="server"
-              class={
-                activeTab() === "peers"
-                  ? "size-3 shrink-0 tint-foreground"
-                  : "size-3 shrink-0 tint-muted-foreground"
-              }
-            />
-            <Text class="text-xs font-medium">Peers</Text>
-          </Tab>
-        </Tabs>
-        <If when={props.onClose !== undefined}>
+            <Each of={surfaces()} key={(surface) => surface.id}>
+              {(surface) => {
+                const isActive = computed(() => activeSurface().id === surface().id);
+                const isHovered = computed(() => hoveredTabId() === surface().id);
+                const label = computed(() => surfaceTitle(surface()));
+                const threadRunning = computed(() => {
+                  const s = surface();
+                  return s.kind === "thread" && isThreadSurfaceRunning(s.threadId);
+                });
+                const threadWaiting = computed(() => {
+                  const s = surface();
+                  return s.kind === "thread" && isThreadSurfaceWaiting(s.threadId);
+                });
+                return (
+                  <View
+                    onMouseEnter={() => hoveredTabId.set(surface().id)}
+                    onMouseLeave={() => {
+                      if (hoveredTabId() === surface().id) hoveredTabId.set(null);
+                    }}
+                    class="h-7 shrink-0 flex-row items-center rounded-md transition"
+                    classList={{
+                      "bg-accent text-foreground": isActive(),
+                      "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                        !isActive(),
+                    }}
+                  >
+                    <Tab
+                      selected={isActive()}
+                      onPress={() => activeSurfaceId.set(surface().id)}
+                      testID={surfaceTestId(surface())}
+                      class="h-7 shrink-0 flex-row items-center gap-1 rounded-md pl-1.5 pr-1 active:opacity-80"
+                    >
+                      <UiIcon
+                        name={surfaceIcon(surface().kind)}
+                        class={
+                          isActive()
+                            ? "size-3 shrink-0 tint-foreground"
+                            : "size-3 shrink-0 tint-muted-foreground"
+                        }
+                      />
+                      <If when={threadRunning()}>
+                        <View
+                          class="size-1.5 shrink-0 rounded-full"
+                          classList={{
+                            "bg-amber-500": threadWaiting(),
+                            "bg-sky-500": !threadWaiting(),
+                          }}
+                        />
+                      </If>
+                      <Text
+                        class="truncate text-xs font-medium"
+                        style={surface().kind === "thread" ? { maxWidth: 120 } : undefined}
+                      >
+                        {label()}
+                      </Text>
+                      <If when={surface().kind === "changes" && changedFileCount() > 0}>
+                        <View
+                          class="shrink-0 flex-row items-center justify-center rounded-full bg-muted px-1"
+                          style={{ minWidth: 16, height: 16 }}
+                          testID="inspector-changes-count"
+                        >
+                          <Text class="text-[10px] font-mono leading-none text-muted-foreground">
+                            {changedFileCount() > 99 ? "99+" : String(changedFileCount())}
+                          </Text>
+                        </View>
+                      </If>
+                      <If when={surface().kind === "subagents" && subagentBadgeCount() > 0}>
+                        <View
+                          class="shrink-0 flex-row items-center justify-center rounded-full px-1"
+                          classList={{
+                            "bg-sky-500/20": subagentBadgeRunning(),
+                            "bg-muted": !subagentBadgeRunning(),
+                          }}
+                          style={{ minWidth: 16, height: 16 }}
+                          testID="inspector-subagents-count"
+                        >
+                          <Text
+                            class="text-[10px] font-mono leading-none"
+                            classList={{
+                              "text-sky-700 dark:text-sky-300": subagentBadgeRunning(),
+                              "text-muted-foreground": !subagentBadgeRunning(),
+                            }}
+                          >
+                            {subagentBadgeCount() > 99 ? "99+" : String(subagentBadgeCount())}
+                          </Text>
+                        </View>
+                      </If>
+                    </Tab>
+                    <Button
+                      onPress={() => closeSurface(surface().id)}
+                      accessibilityLabel={`Close ${label()}`}
+                      testID={`inspector-tab-close-${surface().id}`}
+                      class="mr-0.5 size-4 shrink-0 items-center justify-center rounded-sm transition hover:bg-background/80 active:opacity-70"
+                      classList={{
+                        "opacity-75 hover:opacity-100": isActive() || isHovered(),
+                        "opacity-0": !isActive() && !isHovered(),
+                      }}
+                    >
+                      <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
+                    </Button>
+                  </View>
+                );
+              }}
+            </Each>
+          </Tabs>
           <UiIconButton
-            icon="x"
+            icon="plus"
             size="xs"
-            accessibilityLabel="Close inspector"
-            onPress={() => props.onClose?.()}
-            testID="inspector-close"
+            accessibilityLabel="Add panel surface"
+            onPress={openAddSurfaceMenu}
+            testID="right-panel-add-surface"
           />
-        </If>
+        </Scroll>
+        <View class="shrink-0 flex-row items-center gap-0.5">
+          <If when={props.onToggleMaximize !== undefined}>
+            <UiIconButton
+              icon={props.maximized ? "minimize2" : "maximize2"}
+              size="xs"
+              accessibilityLabel={props.maximized ? "Restore panel width" : "Maximize panel"}
+              onPress={() => props.onToggleMaximize?.()}
+              testID="right-panel-maximize"
+            />
+          </If>
+          <If when={props.onClose !== undefined}>
+            <UiIconButton
+              icon="x"
+              size="xs"
+              accessibilityLabel="Close inspector"
+              onPress={() => props.onClose?.()}
+              testID="inspector-close"
+            />
+          </If>
+        </View>
       </View>
 
       <If when={ready()}>
         <View class="flex-1 min-h-0">
-          <If when={activeTab() === "changes"}>
-            <ChangesTab registry={props.registry} />
+          <If when={activeSurface().kind === "changes"}>
+            <ChangesTab
+              registry={props.registry}
+              onChangedFileCount={(count) => changedFileCount.set(count)}
+            />
           </If>
-          <If when={activeTab() === "files"}>
+          <If when={activeSurface().kind === "files"}>
             <FilesTab
               registry={props.registry}
               requestedFilePath={props.requestedFilePath ?? null}
               onFileOpened={() => props.onClearRequestedFile?.()}
             />
           </If>
-          <If when={activeTab() === "terminal"}>
+          <If when={activeSurface().kind === "subagents"}>
+            <SubagentsTab
+              registry={props.registry}
+              selectedSubagentId={null}
+              onSelectSubagent={(subId) => {
+                if (subId !== null) {
+                  openOrActivateSurface(threadSurface(subId));
+                }
+              }}
+              onOpenInMainView={(subId) => props.registry.selectThread(subId)}
+              onOpenFile={props.onOpenFile}
+            />
+          </If>
+          <If when={activeSurface().kind === "terminal"}>
             <TerminalTab registry={props.registry} />
           </If>
-          <If when={activeTab() === "peers"}>
+          <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />
+          </If>
+          <If when={activeThreadSurfaceId()}>
+            {(subId) => (
+              <SideThreadPane
+                registry={props.registry}
+                threadId={subId()}
+                onBackToSubagents={() => openOrActivateSurface({ id: "subagents", kind: "subagents" })}
+                onOpenInMainView={(targetId) => props.registry.selectThread(targetId)}
+                onClose={() => closeSurface(`thread:${subId()}`)}
+                onOpenFile={props.onOpenFile}
+                onOpenSubagent={(childId) => openOrActivateSurface(threadSurface(childId))}
+              />
+            )}
           </If>
         </View>
       </If>

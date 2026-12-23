@@ -189,15 +189,19 @@ export class EnvironmentStore {
         this.shellSeq.set(msg.seq);
         this.pruneUnreadThreads(present);
       });
+      let pruned = false;
       for (const threadId of [...this.threadDetails.keys()]) {
         if (!present.has(threadId)) {
           this.threadDetails.delete(threadId);
           this.threadSeqMap.delete(threadId);
+          pruned = true;
         }
       }
       const activeThread = this.activeThreadId();
       if (activeThread !== null && !present.has(activeThread)) {
         this.activeThreadId.set(null);
+        this.detailsRevision.update((revision) => revision + 1);
+      } else if (pruned) {
         this.detailsRevision.update((revision) => revision + 1);
       }
       for (const thread of msg.threads) {
@@ -269,10 +273,12 @@ export class EnvironmentStore {
   }
 
   private removeThreadFromCache(threadId: ThreadId): void {
-    this.threadDetails.delete(threadId);
+    const hadDetail = this.threadDetails.delete(threadId);
     this.threadSeqMap.delete(threadId);
     if (this.activeThreadId() === threadId) {
       this.activeThreadId.set(null);
+      this.detailsRevision.update((revision) => revision + 1);
+    } else if (hadDetail) {
       this.detailsRevision.update((revision) => revision + 1);
     }
   }
@@ -281,9 +287,7 @@ export class EnvironmentStore {
     const detail = this.threadDetails.get(thread.id);
     if (detail === undefined || detail.thread === thread) return;
     this.threadDetails.set(thread.id, { ...detail, thread });
-    if (this.activeThreadId() === thread.id) {
-      this.detailsRevision.update((revision) => revision + 1);
-    }
+    this.detailsRevision.update((revision) => revision + 1);
   }
 
   private noteIncomingThreadShell(previous: ThreadShell | undefined, next: ThreadShell): void {
@@ -362,9 +366,7 @@ export class EnvironmentStore {
     if (result === null) return;
     this.threadDetails.set(threadId, result.detail);
     this.threadSeqMap.set(threadId, result.seq);
-    if (this.activeThreadId() === threadId) {
-      this.detailsRevision.update((revision) => revision + 1);
-    }
+    this.detailsRevision.update((revision) => revision + 1);
   }
 
   /** Applies a peer thread stream message to the remote thread cache. */
@@ -624,6 +626,7 @@ export class EnvironmentStore {
   }
 
   getThreadDetail(threadId: ThreadId): ThreadDetail | null {
+    this.detailsRevision();
     return this.threadDetails.get(threadId) ?? null;
   }
 

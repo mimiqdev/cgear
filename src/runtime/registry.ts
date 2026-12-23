@@ -1128,6 +1128,26 @@ export class ClientRegistry {
     connection.supervisor.unsubscribePeerThread(linkId, remoteThreadId);
   }
 
+  /**
+   * Ref-counted side-thread stream subscription (for right-sidebar subagent
+   * panes). Returns an idempotent disposer that decrements the refcount.
+   */
+  subscribeSideThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    afterSeq?: number,
+  ): () => void {
+    const connection = this.connections.get(environmentId);
+    if (connection === undefined) return () => {};
+    connection.supervisor.subscribeSideThread(threadId, afterSeq);
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      connection.supervisor.unsubscribeSideThread(threadId);
+    };
+  }
+
   async previewHandoff(
     environmentId: EnvironmentId,
     threadId: ThreadId,

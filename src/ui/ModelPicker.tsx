@@ -1,11 +1,17 @@
 import type { Accessor } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, Input } from "nsh/base";
+import { Button, Dialog, Input, Select } from "nsh/base";
 
-import type { ModelSelection, ProviderInstanceId } from "../contracts";
+import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
-import { modelLabelForSelection, modelsForInstance } from "./logic";
+import {
+  RUNTIME_MODES,
+  modelLabelForSelection,
+  modelsForInstance,
+  runtimeModeLabel,
+  thinkingLabel,
+} from "./logic";
 
 export interface ModelPickerProps {
   registry: ClientRegistry;
@@ -13,6 +19,13 @@ export interface ModelPickerProps {
   onSelect: (instanceId: ProviderInstanceId, modelId: string) => void;
   disabled?: boolean;
   testID?: string;
+  effortOptionId?: string;
+  effortValues?: string[];
+  effortValue?: string;
+  onSelectEffort?: (val: string) => void;
+  runtimeMode?: RuntimeMode;
+  allowedRuntimeModes?: RuntimeMode[];
+  onSelectRuntimeMode?: (mode: RuntimeMode) => void;
 }
 
 interface ModelCatalogEntry {
@@ -30,7 +43,66 @@ interface ModelCatalogEntry {
 interface ProviderFilterOption {
   id: string;
   label: string;
+  monogram: string;
   count: number;
+}
+
+interface WebStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+const FAVORITES_STORAGE_KEY = "mmq.ui.favoriteModels";
+const favoriteModelsMemory = new Set<string>();
+
+function resolveFavoritesStorage(): WebStorageLike | undefined {
+  try {
+    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
+    if (
+      storage !== undefined &&
+      storage !== null &&
+      typeof storage.getItem === "function" &&
+      typeof storage.setItem === "function"
+    ) {
+      return storage;
+    }
+  } catch {
+    // Blocked by privacy settings; use memory fallback.
+  }
+  return undefined;
+}
+
+function loadFavoriteKeys(): string[] {
+  const storage = resolveFavoritesStorage();
+  if (storage !== undefined) {
+    try {
+      const raw = storage.getItem(FAVORITES_STORAGE_KEY);
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter((item): item is string => typeof item === "string" && item !== "");
+          favoriteModelsMemory.clear();
+          for (const key of valid) favoriteModelsMemory.add(key);
+          return valid;
+        }
+      }
+    } catch {
+      // Ignore malformed storage payload.
+    }
+  }
+  return [...favoriteModelsMemory];
+}
+
+function saveFavoriteKeys(keys: string[]): void {
+  favoriteModelsMemory.clear();
+  for (const key of keys) favoriteModelsMemory.add(key);
+  const storage = resolveFavoritesStorage();
+  if (storage === undefined) return;
+  try {
+    storage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(keys));
+  } catch {
+    // Ignore quota or privacy errors.
+  }
 }
 
 function formatContextWindow(tokens: number | undefined): string | null {
@@ -45,17 +117,39 @@ function formatContextWindow(tokens: number | undefined): string | null {
 }
 
 function entryKey(instanceId: ProviderInstanceId, modelId: string): string {
-  return `${instanceId}\u0000${modelId}`;
+  return `${instanceId}:${modelId}`;
+}
+
+function monogramOf(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed === "") return "?";
+  return trimmed.slice(0, 1).toUpperCase();
 }
 
 export function ModelPicker(props: ModelPickerProps) {
   const open = signal(false);
   const query = signal("");
   const providerFilter = signal<string>("all");
+  const favoriteKeys = signal<string[]>(loadFavoriteKeys());
+  const highlightedIndex = signal(0);
+  let navKeyGate = false;
 
   const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const providers = computed(() => store()?.providers() ?? []);
+
+  const favoriteSet = computed(() => new Set(favoriteKeys()));
+
+  const isFavorite = (key: string): boolean => favoriteSet().has(key);
+
+  const toggleFavorite = (key: string) => {
+    const current = favoriteKeys();
+    const next = current.includes(key)
+      ? current.filter((item) => item !== key)
+      : [...current, key];
+    favoriteKeys.set(next);
+    saveFavoriteKeys(next);
+  };
 
   const catalog = computed<ModelCatalogEntry[]>(() => {
     const currentStore = store();
@@ -130,22 +224,37 @@ export function ModelPicker(props: ModelPickerProps) {
       counts.set(entry.instanceId, (counts.get(entry.instanceId) ?? 0) + 1);
     }
 
-    const tabs: ProviderFilterOption[] = [{ id: "all", label: "All", count: entries.length }];
+    const tabs: ProviderFilterOption[] = [
+      { id: "all", label: "All", monogram: "All", count: entries.length },
+    ];
     const added = new Set<string>();
     for (const provider of providers()) {
       const count = counts.get(provider.instanceId) ?? 0;
-      tabs.push({ id: provider.instanceId, label: provider.displayName, count });
+      tabs.push({
+        id: provider.instanceId,
+        label: provider.displayName,
+        monogram: monogramOf(provider.displayName),
+        count,
+      });
       added.add(provider.instanceId);
     }
     for (const [instanceId, count] of counts) {
       if (added.has(instanceId)) continue;
-      tabs.push({ id: instanceId, label: instanceId, count });
+      tabs.push({
+        id: instanceId,
+        label: instanceId,
+        monogram: monogramOf(instanceId),
+        count,
+      });
     }
     return tabs;
   });
 
+  const searching = computed(() => query().trim() !== "");
+
   const filteredEntries = computed<ModelCatalogEntry[]>(() => {
-    const activeFilter = providerFilter();
+    const activeFilter = searching() ? "all" : providerFilter();
+    const favs = favoriteSet();
     const tokens = query()
       .trim()
       .toLowerCase()
@@ -153,14 +262,18 @@ export function ModelPicker(props: ModelPickerProps) {
       .filter((part) => part !== "");
 
     return catalog().filter((entry) => {
-      if (activeFilter !== "all" && entry.instanceId !== activeFilter) return false;
+      if (activeFilter === "favorites") {
+        if (!favs.has(entry.key)) return false;
+      } else if (activeFilter !== "all" && entry.instanceId !== activeFilter) {
+        return false;
+      }
       if (tokens.length === 0) return true;
       return tokens.every((token) => entry.searchText.includes(token));
     });
   });
 
   const recentEntries = computed<ModelCatalogEntry[]>(() => {
-    if (query().trim() !== "") return [];
+    if (searching() || providerFilter() === "favorites") return [];
     const envId = environmentId();
     if (envId === null) return [];
     const filter = providerFilter();
@@ -169,13 +282,14 @@ export function ModelPicker(props: ModelPickerProps) {
     const resolved: ModelCatalogEntry[] = [];
     for (const item of recent) {
       if (filter !== "all" && item.instanceId !== filter) continue;
-      const found = lookup.get(entryKey(item.instanceId, item.model));
+      const key = entryKey(item.instanceId, item.model);
+      const found = lookup.get(key);
       if (found !== undefined) {
         resolved.push(found);
       } else {
         const provider = providers().find((p) => p.instanceId === item.instanceId);
         resolved.push({
-          key: entryKey(item.instanceId, item.model),
+          key,
           instanceId: item.instanceId,
           providerName: provider?.displayName ?? item.instanceId,
           driver: provider?.driver ?? item.instanceId,
@@ -190,6 +304,11 @@ export function ModelPicker(props: ModelPickerProps) {
     return resolved;
   });
 
+  const navigableEntries = computed<ModelCatalogEntry[]>(() => [
+    ...recentEntries(),
+    ...filteredEntries(),
+  ]);
+
   const activeProviderLabel = computed(() => {
     const sel = props.selection;
     if (sel === null) return null;
@@ -197,7 +316,45 @@ export function ModelPicker(props: ModelPickerProps) {
     return matched?.displayName ?? sel.instanceId;
   });
 
+  const activeProviderMonogram = computed(() => {
+    const name = activeProviderLabel();
+    if (name === null) return null;
+    return monogramOf(name);
+  });
+
   const triggerLabel = computed(() => modelLabelForSelection(store(), props.selection));
+
+  const effortSuffix = computed(() => {
+    const val = props.effortValue;
+    if (val === undefined || val === "") return null;
+    return thinkingLabel(val);
+  });
+
+  const showEffortColumn = computed(
+    () =>
+      (props.effortValues !== undefined && props.effortValues.length > 0) ||
+      (props.allowedRuntimeModes !== undefined && props.allowedRuntimeModes.length > 0),
+  );
+
+  const effortOptions = computed(() => {
+    const vals = props.effortValues ?? [];
+    const current = props.effortValue;
+    if (current !== undefined && current !== "" && !vals.includes(current)) {
+      return [current, ...vals];
+    }
+    return vals;
+  });
+
+  const runtimeSelectItems = computed(() => {
+    const allowed = new Set(props.allowedRuntimeModes ?? []);
+    return RUNTIME_MODES.map((mode) => ({
+      value: mode,
+      title: allowed.has(mode)
+        ? runtimeModeLabel(mode)
+        : `${runtimeModeLabel(mode)} (blocked by limit)`,
+      disabled: !allowed.has(mode),
+    }));
+  });
 
   const isSelected = (entry: ModelCatalogEntry): boolean => {
     const sel = props.selection;
@@ -206,14 +363,32 @@ export function ModelPicker(props: ModelPickerProps) {
 
   effect(() => {
     const activeFilter = providerFilter();
-    if (activeFilter !== "all" && !providerFilters().some((tab) => tab.id === activeFilter)) {
+    if (
+      activeFilter !== "all" &&
+      activeFilter !== "favorites" &&
+      !providerFilters().some((tab) => tab.id === activeFilter)
+    ) {
       providerFilter.set("all");
     }
+  });
+
+  effect(() => {
+    query();
+    providerFilter();
+    highlightedIndex.set(0);
+  });
+
+  effect(() => {
+    const count = navigableEntries().length;
+    const current = highlightedIndex();
+    if (count === 0 && current !== 0) highlightedIndex.set(0);
+    else if (count > 0 && current >= count) highlightedIndex.set(count - 1);
   });
 
   const closePicker = () => {
     open.set(false);
     query.set("");
+    highlightedIndex.set(0);
   };
 
   const selectEntry = (entry: ModelCatalogEntry) => {
@@ -225,10 +400,40 @@ export function ModelPicker(props: ModelPickerProps) {
     providerFilters().filter((tab) => tab.id !== "all"),
   );
 
-  const submitSearch = () => {
-    const first = filteredEntries()[0];
-    if (first !== undefined) {
-      selectEntry(first);
+  const moveHighlight = (delta: number) => {
+    if (navKeyGate) return;
+    const list = navigableEntries();
+    if (list.length === 0) return;
+    navKeyGate = true;
+    queueMicrotask(() => {
+      navKeyGate = false;
+    });
+    const next = (highlightedIndex() + delta + list.length) % list.length;
+    highlightedIndex.set(next);
+  };
+
+  const submitHighlighted = () => {
+    const list = navigableEntries();
+    const chosen = list[highlightedIndex()] ?? list[0];
+    if (chosen !== undefined) {
+      selectEntry(chosen);
+    }
+  };
+
+  const handleDialogKeyDown = (event: { key?: string; isComposing?: boolean }) => {
+    if (event.isComposing) return;
+    if (event.key === "ArrowDown") {
+      moveHighlight(1);
+    } else if (event.key === "ArrowUp") {
+      moveHighlight(-1);
+    }
+  };
+
+  const handleRuntimeModeChange = (value: string | null) => {
+    if (value === null || props.onSelectRuntimeMode === undefined) return;
+    const mode = RUNTIME_MODES.find((entry) => entry === value);
+    if (mode !== undefined) {
+      props.onSelectRuntimeMode(mode);
     }
   };
 
@@ -239,24 +444,29 @@ export function ModelPicker(props: ModelPickerProps) {
         accessibilityLabel="Model"
         onPress={() => open.set(true)}
         testID={props.testID ?? "model-picker-trigger"}
-        class="h-7 flex-row items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent/80 hover:text-foreground active:opacity-80 disabled:opacity-40"
-        style={{ maxWidth: 240 }}
+        class="h-7 flex-row items-center gap-1.5 rounded-full bg-transparent px-2 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80 disabled:opacity-40"
+        style={{ maxWidth: 280 }}
       >
-        <View class="flex-row items-center gap-1 min-w-0">
-          <If when={activeProviderLabel()}>
-            {(providerName) => (
-              <Text class="shrink-0 text-xs text-muted-foreground/80">
-                {providerName()}
-              </Text>
+        <View class="flex-row items-center gap-1.5 min-w-0">
+          <If when={activeProviderMonogram()}>
+            {(initial) => (
+              <View class="size-4 shrink-0 items-center justify-center rounded-full bg-muted/90">
+                <Text class="text-xs font-semibold leading-none text-muted-foreground">
+                  {initial()}
+                </Text>
+              </View>
             )}
-          </If>
-          <If when={activeProviderLabel() !== null}>
-            <Text class="shrink-0 text-xs text-muted-foreground/45">/</Text>
           </If>
           <Text class="min-w-0 truncate text-xs font-medium text-foreground">
             {triggerLabel()}
           </Text>
-          <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
+          <If when={effortSuffix()}>
+            {(suffix) => (
+              <Text class="shrink-0 text-xs text-muted-foreground">
+                {`· ${suffix()}`}
+              </Text>
+            )}
+          </If>
         </View>
       </Button>
 
@@ -271,37 +481,76 @@ export function ModelPicker(props: ModelPickerProps) {
         }}
         backdropClass="bg-black/40"
         testID="model-picker-dialog"
-        class="m-auto w-full max-w-2xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
+        class="m-auto w-full max-w-3xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
       >
-        <View style={{ height: 480 }} class="flex-row">
-          <View
-            style={{ width: 164 }}
-            class="shrink-0 border-r border-border/60 bg-muted/30 p-2 gap-1"
-          >
-            <Scroll class="flex-1 min-h-0" contentClass="gap-1">
-              <ProviderSidebarRow
-                label="All"
-                count={catalog().length}
-                selected={providerFilter() === "all"}
+        <View style={{ height: 460 }} class="flex-row" onKeyDown={handleDialogKeyDown}>
+          <If when={!searching()}>
+            <View
+              style={{ width: 48 }}
+              class="shrink-0 border-r border-border/60 bg-muted/30 py-2 items-center gap-1.5"
+              testID="model-picker-rail"
+            >
+              <RailItem
+                active={providerFilter() === "favorites"}
+                accessibilityLabel="Favorites"
+                onPress={() => providerFilter.set("favorites")}
+                testID="model-picker-filter-favorites"
+              >
+                <UiIcon
+                  name="star"
+                  class={
+                    providerFilter() === "favorites"
+                      ? "size-4 shrink-0 tint-foreground"
+                      : "size-4 shrink-0 tint-muted-foreground"
+                  }
+                />
+              </RailItem>
+
+              <RailItem
+                active={providerFilter() === "all"}
+                accessibilityLabel="All providers"
                 onPress={() => providerFilter.set("all")}
                 testID="model-picker-filter-all"
-              />
+              >
+                <Text
+                  class="text-xs font-semibold"
+                  classList={{
+                    "text-foreground": providerFilter() === "all",
+                    "text-muted-foreground": providerFilter() !== "all",
+                  }}
+                >
+                  All
+                </Text>
+              </RailItem>
+
               <If when={providerOnlyFilters().length > 0}>
-                <View class="my-1 border-b border-border/60" />
+                <View class="my-0.5 w-6 border-b border-border/60" />
               </If>
-              <Each of={providerOnlyFilters()} key={(tab) => tab.id}>
-                {(tab) => (
-                  <ProviderSidebarRow
-                    label={tab().label}
-                    count={tab().count}
-                    selected={providerFilter() === tab().id}
-                    onPress={() => providerFilter.set(tab().id)}
-                    testID={`model-picker-filter-${tab().id}`}
-                  />
-                )}
-              </Each>
-            </Scroll>
-          </View>
+
+              <Scroll class="flex-1 min-h-0 w-full" contentClass="items-center gap-1.5">
+                <Each of={providerOnlyFilters()} key={(tab) => tab.id}>
+                  {(tab) => (
+                    <RailItem
+                      active={providerFilter() === tab().id}
+                      accessibilityLabel={tab().label}
+                      onPress={() => providerFilter.set(tab().id)}
+                      testID={`model-picker-filter-${tab().id}`}
+                    >
+                      <Text
+                        class="text-xs font-semibold"
+                        classList={{
+                          "text-foreground": providerFilter() === tab().id,
+                          "text-muted-foreground": providerFilter() !== tab().id,
+                        }}
+                      >
+                        {tab().monogram}
+                      </Text>
+                    </RailItem>
+                  )}
+                </Each>
+              </Scroll>
+            </View>
+          </If>
 
           <View class="flex-1 min-w-0 min-h-0">
             <View class="shrink-0 flex-row items-center gap-2 border-b border-border/60 px-3 py-2">
@@ -309,7 +558,8 @@ export function ModelPicker(props: ModelPickerProps) {
               <Input
                 value={query()}
                 onChange={({ value }) => query.set(value)}
-                onSubmit={submitSearch}
+                onSubmit={submitHighlighted}
+                onKeyDown={handleDialogKeyDown}
                 placeholder="Search models…"
                 autoFocus
                 autoCapitalize="none"
@@ -333,12 +583,15 @@ export function ModelPicker(props: ModelPickerProps) {
                   Recent
                 </Text>
                 <Each of={recentEntries()} key={(entry) => `recent:${entry.key}`}>
-                  {(entry) => (
+                  {(entry, index) => (
                     <ModelListRow
                       entry={entry}
                       active={isSelected(entry())}
-                      showProvider={providerFilter() === "all"}
+                      highlighted={highlightedIndex() === index()}
+                      favorite={isFavorite(entry().key)}
+                      showProvider={providerFilter() === "all" || searching()}
                       onSelect={() => selectEntry(entry())}
+                      onToggleFavorite={() => toggleFavorite(entry().key)}
                       testID={`model-picker-recent-${entry().instanceId}-${entry().modelId}`}
                     />
                   )}
@@ -350,101 +603,216 @@ export function ModelPicker(props: ModelPickerProps) {
 
               <If when={filteredEntries().length === 0}>
                 <View class="items-center gap-1 px-4 py-12">
-                  <Text class="text-sm font-medium text-foreground">No matching models</Text>
+                  <Text class="text-sm font-medium text-foreground">
+                    {providerFilter() === "favorites" && !searching()
+                      ? "No favorite models"
+                      : "No matching models"}
+                  </Text>
                   <Text class="text-xs text-muted-foreground">
-                    Try another search term or switch providers.
+                    {providerFilter() === "favorites" && !searching()
+                      ? "Click the star next to a model to pin it here."
+                      : "Try another search term or switch providers."}
                   </Text>
                 </View>
               </If>
 
               <Each of={filteredEntries()} key={(entry) => entry.key}>
-                {(entry) => (
+                {(entry, index) => (
                   <ModelListRow
                     entry={entry}
                     active={isSelected(entry())}
-                    showProvider={providerFilter() === "all"}
+                    highlighted={highlightedIndex() === recentEntries().length + index()}
+                    favorite={isFavorite(entry().key)}
+                    showProvider={
+                      providerFilter() === "all" ||
+                      providerFilter() === "favorites" ||
+                      searching()
+                    }
                     onSelect={() => selectEntry(entry())}
+                    onToggleFavorite={() => toggleFavorite(entry().key)}
                   />
                 )}
               </Each>
             </Scroll>
           </View>
+
+          <If when={showEffortColumn()}>
+            <View
+              style={{ width: 176 }}
+              class="shrink-0 flex-col justify-between gap-2 border-l border-border/60 bg-muted/20 p-2.5"
+              testID="model-picker-effort-column"
+            >
+              <View class="flex-1 min-h-0 gap-1.5">
+                <Text class="px-2 pt-0.5 text-xs font-medium text-muted-foreground">
+                  {props.effortOptionId === "reasoningEffort" ? "Effort" : "Thinking"}
+                </Text>
+                <If when={effortOptions().length === 0}>
+                  <Text class="px-2 py-1 text-xs text-muted-foreground">
+                    No effort levels
+                  </Text>
+                </If>
+                <If when={effortOptions().length > 0}>
+                  <Scroll class="flex-1 min-h-0" contentClass="gap-0.5">
+                    <Each of={effortOptions()} key={(level) => level}>
+                      {(level) => (
+                        <Button
+                          selected={props.effortValue === level()}
+                          disabled={props.onSelectEffort === undefined}
+                          onPress={() => props.onSelectEffort?.(level())}
+                          testID={`model-picker-effort-${level()}`}
+                          class="h-8 w-full flex-row items-center justify-between rounded-md px-2.5 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                          classList={{
+                            "bg-accent text-foreground font-medium":
+                              props.effortValue === level(),
+                            "text-muted-foreground hover:text-foreground":
+                              props.effortValue !== level(),
+                          }}
+                        >
+                          <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
+                            <Text class="truncate text-xs">
+                              {thinkingLabel(level())}
+                            </Text>
+                            <If when={props.effortValue === level()}>
+                              <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                            </If>
+                          </View>
+                        </Button>
+                      )}
+                    </Each>
+                  </Scroll>
+                </If>
+              </View>
+
+              <If
+                when={
+                  props.allowedRuntimeModes !== undefined &&
+                  props.allowedRuntimeModes.length > 0
+                }
+              >
+                <View class="shrink-0 gap-1.5 border-t border-border/60 pt-2">
+                  <View class="flex-row items-center gap-1 px-1">
+                    <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
+                    <Text class="text-xs font-medium text-muted-foreground">Permissions</Text>
+                  </View>
+                  <Select
+                    items={runtimeSelectItems()}
+                    value={props.runtimeMode ?? "approval-required"}
+                    onChange={({ value }) => handleRuntimeModeChange(value)}
+                    accessibilityLabel="Permissions"
+                    trigger={
+                      <View
+                        testID="model-picker-permissions-trigger"
+                        class="h-7 w-full flex-row items-center justify-between gap-1 rounded-md border border-border/70 bg-background/70 px-2 text-xs text-foreground hover:bg-accent/70"
+                      >
+                        <Text class="min-w-0 flex-1 truncate text-xs font-medium">
+                          {runtimeModeLabel(props.runtimeMode ?? "approval-required")}
+                        </Text>
+                        <UiIcon
+                          name="chevronUp"
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                      </View>
+                    }
+                    popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
+                    itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                  />
+                </View>
+              </If>
+            </View>
+          </If>
         </View>
       </Dialog>
     </>
   );
 }
 
-function ProviderSidebarRow(props: {
-  label: string;
-  count: number;
-  selected: boolean;
+function RailItem(props: {
+  active: boolean;
+  accessibilityLabel: string;
   onPress: () => void;
   testID?: string;
+  children: unknown;
 }) {
   return (
-    <Button
-      selected={props.selected}
-      onPress={props.onPress}
-      testID={props.testID}
-      class="h-8 w-full flex-row items-center rounded-md px-2 text-xs transition active:opacity-80"
-      classList={{
-        "bg-background text-foreground shadow-sm": props.selected,
-        "text-muted-foreground hover:bg-accent/60 hover:text-foreground": !props.selected,
-      }}
-    >
-      <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
-        <Text class="min-w-0 flex-1 truncate text-xs font-medium">{props.label}</Text>
-        <Text class="shrink-0 text-xs font-mono text-muted-foreground">
-          {String(props.count)}
-        </Text>
-      </View>
-    </Button>
+    <View class="relative w-full items-center justify-center">
+      <If when={props.active}>
+        <View
+          class="absolute left-0 h-5 w-0.5 rounded-r-full bg-primary"
+          style={{ left: 0 }}
+        />
+      </If>
+      <Button
+        selected={props.active}
+        accessibilityLabel={props.accessibilityLabel}
+        onPress={props.onPress}
+        testID={props.testID}
+        class="size-8 items-center justify-center rounded-lg transition active:opacity-80"
+        classList={{
+          "bg-background shadow-sm": props.active,
+          "hover:bg-accent/60": !props.active,
+        }}
+      >
+        <View class="items-center justify-center">{props.children as never}</View>
+      </Button>
+    </View>
   );
 }
 
 function ModelListRow(props: {
   entry: Accessor<ModelCatalogEntry>;
   active: boolean;
+  highlighted: boolean;
+  favorite: boolean;
   showProvider?: boolean;
   onSelect: () => void;
+  onToggleFavorite: () => void;
   testID?: string;
 }) {
   return (
     <View
-      role="button"
-      onPress={props.onSelect}
       testID={props.testID}
-      class="h-9 flex-row items-center gap-2 rounded-lg px-2.5 transition active:opacity-80"
+      class="h-8 flex-row items-center gap-1 rounded-lg px-1.5 transition"
       classList={{
-        "bg-accent/70": props.active,
-        "hover:bg-accent/70": !props.active,
+        "bg-accent/80": props.highlighted,
+        "bg-accent/50": !props.highlighted && props.active,
+        "hover:bg-accent/60": !props.highlighted && !props.active,
       }}
     >
-      <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">
-        {props.entry().label}
-      </Text>
-      <If when={props.entry().modelId !== props.entry().label}>
-        <Text class="min-w-0 shrink truncate text-xs font-mono text-muted-foreground/75">
-          {props.entry().modelId}
+      <View
+        role="button"
+        onPress={props.onSelect}
+        class="flex-1 min-w-0 h-full flex-row items-center gap-2 px-1 active:opacity-80"
+      >
+        <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">
+          {props.entry().label}
         </Text>
-      </If>
-      <View class="flex-1" />
-      <If when={props.showProvider === true}>
-        <Text class="shrink-0 text-xs text-muted-foreground/70">
-          {props.entry().providerName}
-        </Text>
-      </If>
-      <If when={props.entry().contextLabel}>
-        {(ctx) => (
-          <Text class="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 text-xs font-mono text-muted-foreground">
-            {ctx()}
+        <If when={props.showProvider === true}>
+          <Text class="shrink-0 text-xs text-muted-foreground/70">
+            {props.entry().providerName}
           </Text>
-        )}
-      </If>
-      <If when={props.active}>
-        <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
-      </If>
+        </If>
+        <View class="flex-1" />
+        <If when={props.entry().contextLabel}>
+          {(ctx) => (
+            <Text class="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 text-xs font-mono text-muted-foreground">
+              {ctx()}
+            </Text>
+          )}
+        </If>
+        <If when={props.active}>
+          <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+        </If>
+      </View>
+      <UiIconButton
+        icon="star"
+        size="xs"
+        active={props.favorite}
+        accessibilityLabel={
+          props.favorite ? `Remove ${props.entry().label} from favorites` : `Add ${props.entry().label} to favorites`
+        }
+        onPress={props.onToggleFavorite}
+        testID={`model-picker-fav-${props.entry().instanceId}-${props.entry().modelId}`}
+      />
     </View>
   );
 }

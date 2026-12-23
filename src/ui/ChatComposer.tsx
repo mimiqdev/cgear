@@ -1,14 +1,16 @@
 import type { InputRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
-import { Button, Input, Select } from "nsh/base";
+import { Button, Input } from "nsh/base";
 
 import type {
   ChatAttachment,
   ModelSelection,
   ProviderInstanceId,
   RuntimeMode,
+  ThreadId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { BranchToolbar } from "./BranchToolbar";
 import { ModelPicker } from "./ModelPicker";
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -23,14 +25,14 @@ import {
   formatBytes,
   primaryEffortOption,
   runtimeModeAllowed,
-  runtimeModeLabel,
-  thinkingLabel,
   withModelOption,
 } from "./logic";
-import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
+import { UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
   registry: ClientRegistry;
+  threadId?: ThreadId | null;
+  embedded?: boolean;
   pendingQuote?: { text: string; author: string } | null;
   onClearQuote?: () => void;
 }
@@ -355,6 +357,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const busyAction = signal<string | null>(null);
   const error = signal<string | null>(null);
   const stashedDrafts = signal<string[]>([]);
+  const stashPanelOpen = signal(false);
+  const runningSendMode = signal<"steer" | "queue">("steer");
   const sentHistory = signal<string[]>([]);
   const historyIndex = signal<number>(-1);
   const historyDraft = signal("");
@@ -382,10 +386,16 @@ export function ChatComposer(props: ChatComposerProps) {
   let imagePickerInput: WebFileInputLike | null = null;
 
   const store = computed(() => props.registry.activeStore());
-  const detail = computed(() => store()?.activeThreadDetail() ?? null);
+  const targetThreadId = computed<ThreadId | null>(() =>
+    props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),
+  );
+  const detail = computed(() => {
+    const id = targetThreadId();
+    return id !== null ? (store()?.getThreadDetail(id) ?? null) : null;
+  });
   const threads = computed(() => store()?.threads() ?? []);
   const activeThread = computed(() => {
-    const threadId = props.registry.activeThreadId();
+    const threadId = targetThreadId();
     if (threadId === null) return null;
     const currentDetail = detail();
     if (currentDetail !== null && currentDetail.thread.id === threadId) {
@@ -400,7 +410,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   effect(() => {
     const environmentId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
+    const threadId = targetThreadId();
     const contextKey = `${environmentId ?? ""}:${threadId ?? ""}`;
     error.set(null);
     attachError.set(null);
@@ -448,7 +458,7 @@ export function ChatComposer(props: ChatComposerProps) {
   effect(() => {
     const mention = activeMention();
     const environmentId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
+    const threadId = targetThreadId();
     if (mention === null || environmentId === null || threadId === null) {
       mentionGeneration += 1;
       mentionSuggestions.set([]);
@@ -550,47 +560,37 @@ export function ChatComposer(props: ChatComposerProps) {
   const modelSelection = computed(() => activeThread()?.modelSelection ?? null);
   const modelInfo = computed(() => findModelInfoForSelection(store(), modelSelection()));
   const effortState = computed(() => currentEffortValue(modelInfo(), modelSelection()));
-  const thinkingValue = computed(() => effortState()?.value ?? "off");
-  const thinkingLabelPrefix = computed(() => effortState()?.label ?? "Thinking");
-  const thinkingItems = computed(() => {
-    const state = effortState();
-    if (state === null) return [];
-    const values = state.values.includes(state.value)
-      ? state.values
-      : [state.value, ...state.values];
-    return values.map((level) => ({
-      value: level,
-      title: thinkingLabel(level),
-      disabled: false,
-    }));
-  });
   const runtimeCeiling = computed(() =>
     effectiveRuntimeModeCeiling(savedEnvironment(), activeThread(), threads()),
   );
   const runtimeValue = computed<RuntimeMode>(
     () => activeThread()?.runtimeMode ?? "approval-required",
   );
-  const runtimeItems = computed(() => {
+  const allowedRuntimeModes = computed<RuntimeMode[]>(() => {
     const ceiling = runtimeCeiling();
-    return RUNTIME_MODES.map((mode) => {
-      const allowed = runtimeModeAllowed(mode, ceiling);
-      return {
-        value: mode,
-        title: allowed
-          ? runtimeModeLabel(mode)
-          : `${runtimeModeLabel(mode)} (blocked by session limit)`,
-        disabled: !allowed,
-      };
-    });
+    return RUNTIME_MODES.filter((mode) => runtimeModeAllowed(mode, ceiling));
+  });
+  const runtimeWarningLabel = computed(() => {
+    switch (runtimeValue()) {
+      case "approval-required":
+        return "Approval";
+      case "auto-accept-edits":
+        return "Accept edits";
+      case "auto":
+        return "Auto";
+      case "full-access":
+        return null;
+    }
   });
   const running = computed(() => {
     const thread = activeThread();
     if (thread === null) return false;
     return thread.status === "running" || thread.status === "waiting_approval";
   });
-  const canSend = computed(
-    () => busyAction() === null && (draft().trim() !== "" || attachments().length > 0),
+  const hasContent = computed(
+    () => draft().trim() !== "" || attachments().length > 0,
   );
+  const canSend = computed(() => busyAction() === null && hasContent());
   const supportsActiveSteering = computed(() => {
     const selection = activeThread()?.modelSelection ?? modelSelection();
     if (selection === null) return false;
@@ -598,6 +598,18 @@ export function ChatComposer(props: ChatComposerProps) {
       (entry) => entry.instanceId === selection.instanceId,
     );
     return provider?.capabilities?.turns?.supportsActiveSteering === true;
+  });
+  const effectiveRunningMode = computed<"steer" | "queue">(() =>
+    supportsActiveSteering() ? runningSendMode() : "queue",
+  );
+  const activeRunningRunId = computed(() => {
+    const thread = activeThread();
+    if (thread === null) return null;
+    return (
+      thread.activeRunId ??
+      detail()?.runs.find((run) => run.status === "running")?.id ??
+      null
+    );
   });
   const queuedEntries = computed(() => {
     const currentDetail = detail();
@@ -620,7 +632,7 @@ export function ChatComposer(props: ChatComposerProps) {
             : collapsed.length > 120
               ? `${collapsed.slice(0, 117)}…`
               : collapsed;
-        return { run, preview };
+        return { run, rawText, preview };
       });
   });
   const mentionMenuOpen = computed(
@@ -630,7 +642,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const changeDraft = (value: string) => {
     draft.set(value);
     const environmentId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
+    const threadId = targetThreadId();
     if (environmentId !== null && threadId !== null) {
       void props.registry
         .setDraft(environmentId, threadId, value)
@@ -648,7 +660,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const currentComposerKey = (): string | null => {
     const environmentId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
+    const threadId = targetThreadId();
     if (environmentId === null || threadId === null) return null;
     return `${environmentId}:${threadId}`;
   };
@@ -747,6 +759,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const next = list.filter((_, entryIndex) => entryIndex !== index);
     stashedDrafts.set(next);
     persistStashedDrafts(next);
+    if (next.length === 0) stashPanelOpen.set(false);
     resetHistoryNavigation();
     changeDraft(text);
   };
@@ -757,6 +770,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const next = list.filter((_, entryIndex) => entryIndex !== index);
     stashedDrafts.set(next);
     persistStashedDrafts(next);
+    if (next.length === 0) stashPanelOpen.set(false);
   };
 
   const historyUpArmed = computed(() => {
@@ -983,6 +997,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   if (
+    props.embedded !== true &&
     typeof webHost.addEventListener === "function" &&
     typeof webHost.removeEventListener === "function"
   ) {
@@ -1015,7 +1030,7 @@ export function ChatComposer(props: ChatComposerProps) {
     composerInput?.commitComposition();
     props.onClearQuote?.();
     const environmentId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
+    const threadId = targetThreadId();
     if (environmentId !== null && threadId !== null) {
       void props.registry.clearDraft(environmentId, threadId).catch(() => undefined);
     }
@@ -1173,13 +1188,39 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
+  const steerQueuedNow = async (runId: string, text: string) => {
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    const targetRunId = activeRunningRunId();
+    if (environmentId === null || thread === null || targetRunId === null) return;
+    const trimmed = text.trim();
+    if (trimmed === "") return;
+    error.set(null);
+    try {
+      await dispatchChecked(props.registry, environmentId, {
+        type: "runCancelQueued",
+        threadId: thread.id,
+        runId,
+      });
+      await dispatchChecked(props.registry, environmentId, {
+        type: "runSteer",
+        threadId: thread.id,
+        targetRunId,
+        text: trimmed,
+        createdBy: "user",
+        creationSource: "client",
+      });
+    } catch (steerError) {
+      error.set(describeError(steerError));
+    }
+  };
+
   const stopRun = async () => {
     if (busyAction() !== null) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
-    const runId =
-      thread.activeRunId ?? detail()?.runs.find((run) => run.status === "running")?.id ?? null;
+    const runId = activeRunningRunId();
     if (runId === null) return;
     error.set(null);
     busyAction.set("stop");
@@ -1199,39 +1240,30 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const submitFromKeyboard = () => {
     if (!canSend()) return;
-    if (running()) void runAction("queue");
-    else void runAction("send");
-  };
-
-  const compactCurrentThread = async () => {
-    if (busyAction() !== null) return;
-    const environmentId = props.registry.activeEnvironmentId();
-    const thread = activeThread();
-    if (environmentId === null || thread === null) return;
-    if (running()) return;
-    error.set(null);
-    busyAction.set("compact");
-    try {
-      const receipt = await props.registry.compactThread(environmentId, thread.id);
-      if (receipt.status !== "accepted") {
-        throw new Error(receipt.error ?? "The server rejected thread compaction.");
+    if (running()) {
+      const mode = effectiveRunningMode();
+      if (mode === "steer" && draft().trim() !== "") {
+        void runAction("steer");
+      } else {
+        void runAction("queue");
       }
-    } catch (compactError) {
-      error.set(describeError(compactError));
-    } finally {
-      busyAction.set(null);
+    } else {
+      void runAction("send");
     }
   };
 
-  const prefillGoal = () => {
-    const current = draft();
-    if (current.startsWith("/goal")) return;
-    changeDraft(current.trim() === "" ? "/goal " : `/goal ${current}`);
-  };
-
   return (
-    <View class="shrink-0 bg-background px-4 pb-3 pt-1">
-      <View class="w-full self-center gap-1.5" style={{ maxWidth: 780 }}>
+    <View
+      class={
+        props.embedded === true
+          ? "shrink-0 bg-background px-2.5 pb-2.5 pt-1"
+          : "shrink-0 bg-background px-4 pb-3 pt-1"
+      }
+    >
+      <View
+        class="w-full self-center gap-1.5"
+        style={props.embedded === true ? undefined : { maxWidth: 736 }}
+      >
         <If when={activeMention() !== null && (mentionSuggestions().length > 0 || mentionLoading())}>
           <View
             testID="composer-mention-list"
@@ -1411,10 +1443,27 @@ export function ChatComposer(props: ChatComposerProps) {
             <View class="gap-0.5">
               <Each of={queuedEntries()} key={(entry) => entry.run.id}>
                 {(entry) => (
-                  <View class="flex-row items-center gap-2 rounded-lg px-1.5 py-1 hover:bg-accent/40">
+                  <View class="flex-row items-center gap-1.5 rounded-lg px-1.5 py-1 hover:bg-accent/40">
                     <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
                       {entry().preview}
                     </Text>
+                    <If
+                      when={
+                        supportsActiveSteering() &&
+                        activeRunningRunId() !== null &&
+                        entry().rawText.trim() !== ""
+                      }
+                    >
+                      <Button
+                        accessibilityLabel="Steer now"
+                        testID={`composer-steer-queued-${entry().run.id}`}
+                        onPress={() => void steerQueuedNow(entry().run.id, entry().rawText)}
+                        class="h-6 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80"
+                      >
+                        <UiIcon name="cornerUpRight" class="size-3 shrink-0 tint-muted-foreground" />
+                        <Text class="text-xs font-medium">Steer now</Text>
+                      </Button>
+                    </If>
                     <UiIconButton
                       icon="x"
                       size="xs"
@@ -1429,32 +1478,61 @@ export function ChatComposer(props: ChatComposerProps) {
           </View>
         </If>
 
-        <If when={stashedDrafts().length > 0}>
+        <If when={stashPanelOpen() && (stashedDrafts().length > 0 || draft().trim() !== "")}>
           <View
             testID="composer-stashed-drafts"
-            class="flex-row flex-wrap items-center gap-1.5"
+            class="gap-1.5 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
           >
-            <Each of={stashedDrafts()} key={(text, index) => `${index}:${text}`}>
-              {(text, index) => (
-                <View class="max-w-56 flex-row items-center gap-1 rounded-full border border-border/70 bg-muted/40 pl-2 pr-0.5">
-                  <Button
-                    onPress={() => restoreStashedDraft(index())}
-                    accessibilityLabel={`Restore stashed draft: ${text()}`}
-                    testID={`composer-stashed-draft-${index()}`}
-                    class="min-w-0 flex-1 rounded-sm py-0.5 hover:opacity-80"
-                  >
-                    <Text class="truncate text-xs text-foreground">{text()}</Text>
-                  </Button>
-                  <UiIconButton
-                    icon="x"
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row items-center gap-1.5">
+                <UiIcon name="bookmark" class="size-3 shrink-0 tint-muted-foreground" />
+                <Text class="text-xs font-medium text-muted-foreground">
+                  {`Stashed drafts (${stashedDrafts().length})`}
+                </Text>
+              </View>
+              <View class="flex-row items-center gap-1">
+                <If when={draft().trim() !== ""}>
+                  <UiButton
                     size="xs"
-                    accessibilityLabel="Delete stashed draft"
-                    testID={`composer-delete-stashed-${index()}`}
-                    onPress={() => deleteStashedDraft(index())}
+                    variant="secondary"
+                    label="Stash current"
+                    onPress={stashDraft}
+                    testID="composer-stash-current"
                   />
-                </View>
-              )}
-            </Each>
+                </If>
+                <UiIconButton
+                  icon="x"
+                  size="xs"
+                  accessibilityLabel="Close stash panel"
+                  onPress={() => stashPanelOpen.set(false)}
+                />
+              </View>
+            </View>
+            <If when={stashedDrafts().length > 0}>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Each of={stashedDrafts()} key={(text, index) => `${index}:${text}`}>
+                  {(text, index) => (
+                    <View class="max-w-56 flex-row items-center gap-1 rounded-full border border-border/70 bg-background/70 pl-2 pr-0.5">
+                      <Button
+                        onPress={() => restoreStashedDraft(index())}
+                        accessibilityLabel={`Restore stashed draft: ${text()}`}
+                        testID={`composer-stashed-draft-${index()}`}
+                        class="min-w-0 flex-1 rounded-sm py-0.5 hover:opacity-80"
+                      >
+                        <Text class="truncate text-xs text-foreground">{text()}</Text>
+                      </Button>
+                      <UiIconButton
+                        icon="x"
+                        size="xs"
+                        accessibilityLabel="Delete stashed draft"
+                        testID={`composer-delete-stashed-${index()}`}
+                        onPress={() => deleteStashedDraft(index())}
+                      />
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
           </View>
         </If>
 
@@ -1497,39 +1575,75 @@ export function ChatComposer(props: ChatComposerProps) {
               </If>
 
               <If when={attachments().length > 0}>
-                <View class="flex-row flex-wrap items-center gap-1.5" testID="composer-attachments">
+                <View class="flex-row flex-wrap items-center gap-2" testID="composer-attachments">
                   <Each of={attachments()} key={(item) => item.id}>
                     {(item) => (
-                      <View class="h-6 flex-row items-center gap-1.5 rounded-full border border-border/70 bg-muted/50 pl-2 pr-0.5">
-                        <If when={attachmentImageSrc(item()) ?? (hasImagePreview(item()) ? `data:${item().mimeType};base64,${item().dataBase64 ?? ""}` : null)}>
+                      <>
+                        <If
+                          when={
+                            attachmentImageSrc(item()) ??
+                            (hasImagePreview(item())
+                              ? `data:${item().mimeType};base64,${item().dataBase64 ?? ""}`
+                              : null)
+                          }
+                        >
                           {(src) => (
-                            <Image
-                              src={src()}
-                              class="size-4 shrink-0 rounded-sm object-cover"
-                            />
+                            <View class="h-11 flex-row items-center gap-2 rounded-lg border border-border/70 bg-muted/40 p-1 pr-1.5">
+                              <Image
+                                src={src()}
+                                class="size-9 shrink-0 rounded-md object-cover"
+                              />
+                              <View class="min-w-0 max-w-40 gap-0.5">
+                                <Text class="truncate text-xs font-medium text-foreground">
+                                  {item().name}
+                                </Text>
+                                <If when={item().sizeBytes !== undefined}>
+                                  <Text class="text-xs font-mono text-muted-foreground">
+                                    {formatBytes(item().sizeBytes ?? 0)}
+                                  </Text>
+                                </If>
+                              </View>
+                              <UiIconButton
+                                icon="x"
+                                size="xs"
+                                accessibilityLabel={`Remove ${item().name}`}
+                                onPress={() => removeAttachment(item().id)}
+                              />
+                            </View>
                           )}
                         </If>
-                        <If when={attachmentImageSrc(item()) === null && !hasImagePreview(item())}>
-                          <UiIcon
-                            name={item().filePath !== undefined ? "fileCode" : "paperclip"}
-                            class="size-3 shrink-0 tint-muted-foreground"
-                          />
+                        <If
+                          when={
+                            attachmentImageSrc(item()) === null &&
+                            !hasImagePreview(item())
+                          }
+                        >
+                          <View class="h-9 flex-row items-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-2 pr-1">
+                            <View class="size-6 shrink-0 items-center justify-center rounded-md bg-background/80">
+                              <UiIcon
+                                name={item().filePath !== undefined ? "fileCode" : "paperclip"}
+                                class="size-3.5 shrink-0 tint-muted-foreground"
+                              />
+                            </View>
+                            <View class="min-w-0 max-w-44 gap-0.5">
+                              <Text class="truncate text-xs font-mono text-foreground">
+                                {item().name}
+                              </Text>
+                              <If when={item().sizeBytes !== undefined}>
+                                <Text class="text-xs font-mono text-muted-foreground">
+                                  {formatBytes(item().sizeBytes ?? 0)}
+                                </Text>
+                              </If>
+                            </View>
+                            <UiIconButton
+                              icon="x"
+                              size="xs"
+                              accessibilityLabel={`Remove ${item().name}`}
+                              onPress={() => removeAttachment(item().id)}
+                            />
+                          </View>
                         </If>
-                        <Text class="max-w-44 truncate text-xs font-mono text-foreground">
-                          {item().name}
-                        </Text>
-                        <If when={item().sizeBytes !== undefined}>
-                          <Text class="text-xs font-mono text-muted-foreground">
-                            {formatBytes(item().sizeBytes ?? 0)}
-                          </Text>
-                        </If>
-                        <UiIconButton
-                          icon="x"
-                          size="xs"
-                          accessibilityLabel={`Remove ${item().name}`}
-                          onPress={() => removeAttachment(item().id)}
-                        />
-                      </View>
+                      </>
                     )}
                   </Each>
                 </View>
@@ -1561,7 +1675,7 @@ export function ChatComposer(props: ChatComposerProps) {
             style={{ minHeight: 40, maxHeight: 160 }}
           />
 
-          <View class="mt-2 flex-row items-center gap-1">
+          <View class="mt-2 flex-row items-center gap-1.5">
             <UiIconButton
               icon="paperclip"
               size="sm"
@@ -1574,117 +1688,123 @@ export function ChatComposer(props: ChatComposerProps) {
               onPress={() => attachPanelOpen.update((open) => !open)}
               testID="composer-attach"
             />
-            <If when={draft().trim() !== ""}>
+            <If when={stashedDrafts().length > 0 || stashPanelOpen()}>
               <UiIconButton
                 icon="bookmark"
                 size="sm"
-                accessibilityLabel="Stash draft"
-                onPress={stashDraft}
+                active={stashPanelOpen()}
+                accessibilityLabel={
+                  stashPanelOpen() ? "Hide stashed drafts" : "Show stashed drafts"
+                }
+                onPress={() => stashPanelOpen.update((open) => !open)}
                 testID="composer-stash-draft"
               />
             </If>
+            <If when={runtimeWarningLabel()}>
+              {(label) => (
+                <View
+                  testID="composer-permission-pill"
+                  class="h-6 flex-row items-center gap-1 rounded-full bg-amber-500/10 px-2"
+                >
+                  <UiIcon
+                    name="shield"
+                    class="size-3 shrink-0 tint-amber-700 dark:tint-amber-400"
+                  />
+                  <Text class="text-xs font-medium text-amber-800 dark:text-amber-300">
+                    {label()}
+                  </Text>
+                </View>
+              )}
+            </If>
+
+            <View class="flex-1" />
+
             <ModelPicker
               registry={props.registry}
               selection={modelSelection()}
               onSelect={changeModel}
               disabled={activeThread() === null}
+              effortOptionId={effortState()?.optionId}
+              effortValues={effortState()?.values}
+              effortValue={effortState()?.value}
+              onSelectEffort={(val) => changeThinking(val)}
+              runtimeMode={runtimeValue()}
+              allowedRuntimeModes={allowedRuntimeModes()}
+              onSelectRuntimeMode={(mode) => changeRuntimeMode(mode)}
             />
-            <If when={thinkingItems().length > 0}>
-              <Select
-                items={thinkingItems()}
-                value={thinkingValue()}
-                onChange={({ value }) => changeThinking(value)}
-                accessibilityLabel={thinkingLabelPrefix()}
-                trigger={
-                  <SelectTrigger
-                    label={thinkingLabel(thinkingValue())}
-                    minWidth={56}
-                    maxWidth={110}
-                  />
+
+            <If when={running() && hasContent() && supportsActiveSteering()}>
+              <Button
+                accessibilityLabel={
+                  effectiveRunningMode() === "steer"
+                    ? "Switch to queue mode"
+                    : "Switch to steer mode"
                 }
-                popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
-                itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-              />
-            </If>
-            <Select
-              items={runtimeItems()}
-              value={runtimeValue()}
-              onChange={({ value }) => changeRuntimeMode(value)}
-              accessibilityLabel="Thread permission"
-              trigger={
-                <View
-                  class="h-7 flex-row items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent/80 hover:text-foreground"
-                  style={{ maxWidth: 168 }}
-                >
-                  <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
-                  <Text class="min-w-0 truncate text-xs font-medium">
-                    {runtimeModeLabel(runtimeValue())}
-                  </Text>
-                  <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
-                </View>
-              }
-              popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
-              itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-            />
-            <If when={!running()}>
-              <UiButton
-                size="xs"
-                variant="ghost"
-                label="/goal"
-                mono
-                accessibilityLabel="Prefill goal command"
-                disabled={activeThread() === null}
-                onPress={prefillGoal}
-                testID="composer-goal"
-              />
-              <UiButton
-                size="xs"
-                variant="ghost"
-                label="/compact"
-                mono
-                accessibilityLabel="Compact thread context"
-                disabled={activeThread() === null || busyAction() !== null}
-                busy={busyAction() === "compact"}
-                onPress={() => void compactCurrentThread()}
-                testID="composer-compact"
-              />
-            </If>
-
-            <View class="flex-1" />
-
-            <If when={running()}>
-              <View class="flex-row items-center gap-1">
-                <If when={supportsActiveSteering()}>
-                  <UiIconButton
-                    icon="cornerUpRight"
-                    size="sm"
-                    accessibilityLabel="Steer active turn"
-                    disabled={busyAction() !== null || draft().trim() === ""}
-                    onPress={() => void runAction("steer")}
-                    testID="composer-steer"
-                  />
-                </If>
-                <UiIconButton
-                  icon="listPlus"
-                  size="sm"
-                  accessibilityLabel="Queue message"
-                  disabled={!canSend()}
-                  onPress={() => void runAction("queue")}
-                  testID="composer-queue"
+                onPress={() =>
+                  runningSendMode.update((m) => (m === "steer" ? "queue" : "steer"))
+                }
+                testID="composer-run-mode-toggle"
+                class="h-6 flex-row items-center gap-1 rounded-full border border-border/70 bg-muted/50 px-2 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
+              >
+                <UiIcon
+                  name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
+                  class="size-3 shrink-0 tint-muted-foreground"
                 />
-                <Button
-                  disabled={busyAction() !== null}
-                  accessibilityLabel="Stop generation"
-                  onPress={() => void stopRun()}
-                  testID="composer-stop"
-                  class="size-7 shrink-0 items-center justify-center rounded-full bg-red-600 shadow-sm transition hover:bg-red-700 active:opacity-80 disabled:opacity-40 dark:bg-red-500 dark:hover:bg-red-400"
-                >
-                  <View class="items-center justify-center">
-                    <UiIcon name="square" class="size-3 shrink-0 tint-white" />
-                  </View>
-                </Button>
-              </View>
+                <Text class="text-xs font-medium">
+                  {effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
+                </Text>
+              </Button>
             </If>
+
+            <If when={running() && hasContent()}>
+              <UiIconButton
+                icon="square"
+                size="sm"
+                tone="danger"
+                accessibilityLabel="Stop generation"
+                disabled={busyAction() !== null}
+                onPress={() => void stopRun()}
+                testID="composer-stop"
+              />
+              <Button
+                disabled={
+                  busyAction() !== null ||
+                  (effectiveRunningMode() === "steer" ? draft().trim() === "" : !hasContent())
+                }
+                accessibilityLabel={
+                  effectiveRunningMode() === "steer" ? "Steer message" : "Queue message"
+                }
+                onPress={() =>
+                  void runAction(effectiveRunningMode() === "steer" ? "steer" : "queue")
+                }
+                testID={
+                  effectiveRunningMode() === "steer" ? "composer-steer" : "composer-queue"
+                }
+                class="size-8 shrink-0 items-center justify-center rounded-full bg-primary shadow-sm transition hover:bg-primary/90 active:opacity-80 disabled:opacity-35"
+              >
+                <View class="items-center justify-center">
+                  <UiIcon
+                    name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
+                    class="size-4 shrink-0 tint-primary-foreground"
+                  />
+                </View>
+              </Button>
+            </If>
+
+            <If when={running() && !hasContent()}>
+              <Button
+                disabled={busyAction() !== null}
+                accessibilityLabel="Stop generation"
+                onPress={() => void stopRun()}
+                testID="composer-stop"
+                class="size-8 shrink-0 items-center justify-center rounded-full bg-red-600/90 shadow-sm transition hover:bg-red-600 active:opacity-80 disabled:opacity-40 dark:bg-red-500/90 dark:hover:bg-red-500"
+              >
+                <View class="items-center justify-center">
+                  <UiIcon name="square" class="size-3 shrink-0 tint-white" />
+                </View>
+              </Button>
+            </If>
+
             <If when={!running()}>
               <Button
                 disabled={!canSend()}
@@ -1692,15 +1812,19 @@ export function ChatComposer(props: ChatComposerProps) {
                 accessibilityLabel="Send message"
                 onPress={() => void runAction("send")}
                 testID="composer-send"
-                class="size-7 shrink-0 items-center justify-center rounded-full bg-primary shadow-sm transition hover:bg-primary/90 active:opacity-80 disabled:opacity-35"
+                class="size-8 shrink-0 items-center justify-center rounded-full bg-primary shadow-sm transition hover:bg-primary/90 active:opacity-80 disabled:opacity-35"
               >
                 <View class="items-center justify-center">
-                  <UiIcon name="arrowUp" class="size-3.5 shrink-0 tint-primary-foreground" />
+                  <UiIcon name="arrowUp" class="size-4 shrink-0 tint-primary-foreground" />
                 </View>
               </Button>
             </If>
           </View>
         </View>
+
+        <If when={props.embedded !== true}>
+          <BranchToolbar registry={props.registry} />
+        </If>
       </View>
     </View>
   );

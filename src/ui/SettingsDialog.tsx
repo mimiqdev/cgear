@@ -1,6 +1,6 @@
 import type { JSX } from "nsh";
-import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
-import { Dialog, Input, Select, Tab, Tabs } from "nsh/base";
+import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
 
 import type {
   AuthorizedSessionInfo,
@@ -25,13 +25,14 @@ import {
   runtimeModeLabel,
   type StatusMeta,
 } from "./logic";
+import { UiIcon, UiIconButton } from "./icons";
+import type { IconName } from "./icons";
 import {
   SelectTrigger,
   UiBadge,
   UiButton,
   UiErrorBanner,
   UiStat,
-  UiToggle,
 } from "./primitives";
 
 export interface SettingsDialogProps {
@@ -56,22 +57,75 @@ interface SectionNavItem {
   readonly id: SettingsSection;
   readonly label: string;
   readonly description: string;
+  readonly icon: IconName;
+  readonly keywords: string;
 }
 
 const SECTION_NAV: readonly SectionNavItem[] = [
-  { id: "general", label: "General", description: "Theme & server defaults" },
-  { id: "providers", label: "Providers", description: "Models & binary paths" },
-  { id: "mcp", label: "MCP Servers", description: "stdio & HTTP tools" },
-  { id: "environments", label: "Environments", description: "Invites & sessions" },
-  { id: "scheduler", label: "Scheduled Tasks", description: "Cron & one-shot jobs" },
-  { id: "diagnostics", label: "Diagnostics", description: "Shortcuts & status" },
+  {
+    id: "general",
+    label: "General",
+    description: "Theme & server defaults",
+    icon: "slidersHorizontal",
+    keywords:
+      "theme appearance dark light system auto runtime mode workspace shared worktree auto title instructions server defaults",
+  },
+  {
+    id: "providers",
+    label: "Providers",
+    description: "Models & binary paths",
+    icon: "sparkles",
+    keywords: "providers models pi codex antigravity agy binary path refresh gemini dir",
+  },
+  {
+    id: "mcp",
+    label: "MCP Servers",
+    description: "stdio & HTTP tools",
+    icon: "server",
+    keywords: "mcp servers tools stdio http command args env headers url add delete",
+  },
+  {
+    id: "environments",
+    label: "Environments",
+    description: "Invites & sessions",
+    icon: "shield",
+    keywords: "environments sessions invites pairing code ttl revoke device pair machine",
+  },
+  {
+    id: "scheduler",
+    label: "Scheduled Tasks",
+    description: "Cron & one-shot jobs",
+    icon: "clock",
+    keywords: "scheduled tasks cron one-shot prompt run now schedule automation",
+  },
+  {
+    id: "diagnostics",
+    label: "Diagnostics",
+    description: "Shortcuts & status",
+    icon: "command",
+    keywords: "diagnostics shortcuts keybindings status protocol version connection server",
+  },
 ];
 
-const THEME_OPTIONS: ReadonlyArray<{ readonly value: ThemePreference; readonly label: string }> = [
-  { value: "system", label: "Auto" },
-  { value: "dark", label: "Dark" },
-  { value: "light", label: "Light" },
+function matchesSectionQuery(item: SectionNavItem, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (q === "") return true;
+  const haystack = `${item.label} ${item.description} ${item.keywords}`.toLowerCase();
+  return q
+    .split(/\s+/)
+    .filter((part) => part !== "")
+    .every((part) => haystack.includes(part));
+}
+
+const THEME_ITEMS = [
+  { value: "system", title: "Auto" },
+  { value: "dark", title: "Dark" },
+  { value: "light", title: "Light" },
 ];
+
+function themeLabel(theme: ThemePreference): string {
+  return theme === "dark" ? "Dark" : theme === "light" ? "Light" : "Auto";
+}
 
 const RUNTIME_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
   value: mode,
@@ -224,7 +278,7 @@ function formatMcpTransportMeta(transport: McpTransport): string | null {
 }
 
 interface SettingsFieldProps {
-  label: string;
+  label?: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
@@ -239,7 +293,11 @@ interface SettingsFieldProps {
 function SettingsField(props: SettingsFieldProps) {
   return (
     <View class="gap-1 min-w-0">
-      <Text class="text-xs font-medium text-muted-foreground">{props.label}</Text>
+      <If when={props.label}>
+        {(label) => (
+          <Text class="text-xs font-medium text-muted-foreground">{label()}</Text>
+        )}
+      </If>
       <Input
         testID={props.testID}
         value={props.value}
@@ -265,11 +323,113 @@ function SettingsField(props: SettingsFieldProps) {
   );
 }
 
-interface SettingsRowCardProps {
+function SettingsSwitch(props: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  accessibilityLabel: string;
+  testID?: string;
+}) {
+  return (
+    <Switch
+      checked={props.checked}
+      onChange={({ checked }) => props.onChange(checked)}
+      accessibilityLabel={props.accessibilityLabel}
+      testID={props.testID}
+      trackClass="h-5 w-9 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
+      thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
+    />
+  );
+}
+
+function SettingsShortInput(props: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  testID: string;
+  width?: number;
+  mono?: boolean;
+}) {
+  return (
+    <View style={{ width: props.width ?? 236 }}>
+      <Input
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        placeholder={props.placeholder}
+        autoCapitalize="none"
+        autoCorrect={false}
+        submitBehavior="submit"
+        testID={props.testID}
+        class="w-full h-7 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+        classList={{ "font-mono": props.mono === true }}
+      />
+    </View>
+  );
+}
+
+interface SettingsGroupProps {
+  label?: string;
+  description?: string;
+  action?: JSX.Element;
+  children?: JSX.Element;
+}
+
+function SettingsGroup(props: SettingsGroupProps) {
+  return (
+    <View class="gap-2">
+      <If when={props.label}>
+        {(label) => (
+          <View class="flex-row items-center justify-between gap-2 px-1">
+            <View class="flex-1 min-w-0 gap-0.5">
+              <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                {label()}
+              </Text>
+              <If when={props.description}>
+                {(description) => (
+                  <Text class="text-xs text-muted-foreground">{description()}</Text>
+                )}
+              </If>
+            </View>
+            {props.action}
+          </View>
+        )}
+      </If>
+      <View class="overflow-hidden rounded-xl border border-border/70 bg-card">
+        {props.children}
+      </View>
+    </View>
+  );
+}
+
+interface SettingsRowProps {
   title: string;
   description?: string;
-  trailing?: JSX.Element;
+  control?: JSX.Element;
   children?: JSX.Element;
+  testID?: string;
+}
+
+function SettingsRow(props: SettingsRowProps) {
+  return (
+    <View
+      testID={props.testID}
+      class="gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0"
+    >
+      <View class="flex-row items-center justify-between gap-4">
+        <View class="flex-1 min-w-0 gap-0.5">
+          <Text class="text-sm font-medium text-foreground">{props.title}</Text>
+          <If when={props.description}>
+            {(description) => (
+              <Text class="text-xs text-muted-foreground">{description()}</Text>
+            )}
+          </If>
+        </View>
+        <If when={props.control !== undefined}>
+          <View class="shrink-0 flex-row items-center gap-2">{props.control}</View>
+        </If>
+      </View>
+      {props.children}
+    </View>
+  );
 }
 
 function SettingsSectionHeading(props: {
@@ -282,7 +442,7 @@ function SettingsSectionHeading(props: {
   actionTestID?: string;
 }) {
   return (
-    <View class="flex-row items-start justify-between gap-3 border-b border-border/70 pb-3">
+    <View class="flex-row items-start justify-between gap-3 px-1">
       <View class="flex-1 min-w-0 gap-0.5">
         <Text class="text-base font-semibold text-foreground">{props.title}</Text>
         <Text class="text-xs text-muted-foreground">{props.description}</Text>
@@ -302,28 +462,9 @@ function SettingsSectionHeading(props: {
   );
 }
 
-function SettingsCard(props: SettingsRowCardProps) {
-  return (
-    <View class="gap-3 rounded-lg border border-border/80 bg-background p-4">
-      <View class="flex-row items-start justify-between gap-3">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-sm font-medium text-foreground">{props.title}</Text>
-          <If when={props.description}>
-            {(description) => (
-              <Text class="text-xs text-muted-foreground">{description()}</Text>
-            )}
-          </If>
-        </View>
-        {props.trailing}
-      </View>
-      {props.children}
-    </View>
-  );
-}
-
 function NoServerNotice(props: { onOpenPairing?: () => void }) {
   return (
-    <View class="gap-2.5 rounded-lg border border-border/80 bg-background p-4">
+    <View class="gap-2.5 rounded-xl border border-border/70 bg-card p-4">
       <Text class="text-sm font-medium text-foreground">No active server selected</Text>
       <Text class="text-xs text-muted-foreground">
         Pair or select an mmq-server environment to edit server settings, manage providers, configure MCP
@@ -346,7 +487,7 @@ function NoServerNotice(props: { onOpenPairing?: () => void }) {
 
 function DiagnosticRow(props: { label: string; value: string; mono?: boolean }) {
   return (
-    <View class="flex-row items-center justify-between gap-4 border-b border-border/50 py-1.5">
+    <View class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2 last:border-b-0">
       <Text class="text-xs text-muted-foreground">{props.label}</Text>
       <Text
         class="text-xs font-medium text-foreground select-text truncate"
@@ -360,6 +501,23 @@ function DiagnosticRow(props: { label: string; value: string; mono?: boolean }) 
 
 export function SettingsDialog(props: SettingsDialogProps) {
   const section = signal<SettingsSection>("general");
+  const searchQuery = signal("");
+  const savedPill = signal(false);
+  let savedPillTimer: ReturnType<typeof setTimeout> | null = null;
+
+  effect(() => {
+    cleanup(() => {
+      if (savedPillTimer !== null) {
+        clearTimeout(savedPillTimer);
+        savedPillTimer = null;
+      }
+    });
+  });
+
+  const filteredSections = computed(() => {
+    const q = searchQuery();
+    return SECTION_NAV.filter((item) => matchesSectionQuery(item, q));
+  });
 
   const activeEnvironmentId = computed(() => props.registry.activeEnvironmentId());
   const environments = computed(() => props.registry.environments());
@@ -392,9 +550,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const defaultWorkspaceMode = signal<WorkspaceMode>(DEFAULT_SETTINGS.defaultWorkspaceMode);
   const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
   const customInstructions = signal("");
-  const generalSaving = signal(false);
   const generalError = signal<string | null>(null);
   const generalSuccess = signal<string | null>(null);
+  const instructionsSaving = signal(false);
 
   const piBin = signal("");
   const codexBin = signal("");
@@ -455,6 +613,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   let loadGeneration = 0;
   let lastLoadKey = "";
+  let settingsWriteQueue: Promise<void> = Promise.resolve();
+  let generalSaveSeq = 0;
+  let instructionsSaveSeq = 0;
+  let pathsSaveSeq = 0;
+  let themeSeq = 0;
 
   const applySettingsToForm = (loaded: ServerSettings) => {
     settingsBase.set(loaded);
@@ -558,6 +721,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
     const envId = activeEnvironmentId();
     if (!open) {
       lastLoadKey = "";
+      searchQuery.set("");
+      savedPill.set(false);
+      if (savedPillTimer !== null) {
+        clearTimeout(savedPillTimer);
+        savedPillTimer = null;
+      }
       return;
     }
     const key = envId ?? "__none__";
@@ -628,38 +797,95 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   // --- Handlers: General & Appearance --------------------------------------
 
-  const selectTheme = (theme: ThemePreference) => {
-    setColorScheme(theme);
-    void props.registry.setTheme(theme);
+  const clearSavedPill = () => {
+    if (savedPillTimer !== null) {
+      clearTimeout(savedPillTimer);
+      savedPillTimer = null;
+    }
+    savedPill.set(false);
   };
 
-  const saveGeneralSettings = async () => {
-    const envId = activeEnvironmentId();
-    if (envId === null || generalSaving()) return;
-    generalSaving.set(true);
+  const flashSavedPill = () => {
+    savedPill.set(true);
+    if (savedPillTimer !== null) clearTimeout(savedPillTimer);
+    savedPillTimer = setTimeout(() => {
+      savedPill.set(false);
+      savedPillTimer = null;
+    }, 1600);
+  };
+
+  const enqueueSettingsWrite = (task: () => Promise<void>): void => {
+    settingsWriteQueue = settingsWriteQueue.then(task, task);
+  };
+
+  const selectTheme = (theme: ThemePreference) => {
+    const seq = ++themeSeq;
+    clearSavedPill();
     generalError.set(null);
     generalSuccess.set(null);
-    try {
-      const base = settingsBase();
-      const payload: ServerSettings = {
-        ...base,
-        defaultRuntimeMode: defaultRuntimeMode(),
-        defaultWorkspaceMode: defaultWorkspaceMode(),
-        autoTitleEnabled: autoTitleEnabled(),
-        customInstructions: normalizeOptionalString(customInstructions()),
-      };
-      const saved = await props.registry.saveServerSettings(envId, payload);
-      settingsBase.set(saved);
-      defaultRuntimeMode.set(saved.defaultRuntimeMode);
-      defaultWorkspaceMode.set(saved.defaultWorkspaceMode);
-      autoTitleEnabled.set(saved.autoTitleEnabled);
-      customInstructions.set(saved.customInstructions ?? "");
-      generalSuccess.set("Server settings saved.");
-    } catch (error) {
-      generalError.set(describeError(error));
-    } finally {
-      generalSaving.set(false);
-    }
+    setColorScheme(theme);
+    void props.registry
+      .setTheme(theme)
+      .then(() => {
+        if (seq === themeSeq) flashSavedPill();
+      })
+      .catch((error) => {
+        if (seq === themeSeq) generalError.set(describeError(error));
+      });
+  };
+
+  const saveGeneralDefaults = () => {
+    const envId = activeEnvironmentId();
+    if (envId === null) return;
+    const seq = ++generalSaveSeq;
+    generalError.set(null);
+    generalSuccess.set(null);
+    clearSavedPill();
+    enqueueSettingsWrite(async () => {
+      if (seq !== generalSaveSeq) return;
+      try {
+        const payload: ServerSettings = {
+          ...settingsBase(),
+          defaultRuntimeMode: defaultRuntimeMode(),
+          defaultWorkspaceMode: defaultWorkspaceMode(),
+          autoTitleEnabled: autoTitleEnabled(),
+        };
+        const saved = await props.registry.saveServerSettings(envId, payload);
+        settingsBase.set(saved);
+        if (seq === generalSaveSeq) flashSavedPill();
+      } catch (error) {
+        if (seq === generalSaveSeq) generalError.set(describeError(error));
+      }
+    });
+  };
+
+  const saveCustomInstructions = () => {
+    const envId = activeEnvironmentId();
+    if (envId === null || instructionsSaving()) return;
+    const seq = ++instructionsSaveSeq;
+    instructionsSaving.set(true);
+    generalError.set(null);
+    generalSuccess.set(null);
+    clearSavedPill();
+    enqueueSettingsWrite(async () => {
+      try {
+        const payload: ServerSettings = {
+          ...settingsBase(),
+          customInstructions: normalizeOptionalString(customInstructions()),
+        };
+        const saved = await props.registry.saveServerSettings(envId, payload);
+        settingsBase.set(saved);
+        customInstructions.set(saved.customInstructions ?? "");
+        if (seq === instructionsSaveSeq) {
+          generalSuccess.set("Custom instructions saved.");
+          flashSavedPill();
+        }
+      } catch (error) {
+        if (seq === instructionsSaveSeq) generalError.set(describeError(error));
+      } finally {
+        if (seq === instructionsSaveSeq) instructionsSaving.set(false);
+      }
+    });
   };
 
   // --- Handlers: Providers -------------------------------------------------
@@ -699,33 +925,39 @@ export function SettingsDialog(props: SettingsDialogProps) {
     }
   };
 
-  const saveProviderPaths = async () => {
+  const saveProviderPaths = () => {
     const envId = activeEnvironmentId();
     if (envId === null || pathsSaving()) return;
+    const seq = ++pathsSaveSeq;
     pathsSaving.set(true);
     pathsError.set(null);
     pathsSuccess.set(null);
-    try {
-      const base = settingsBase();
-      const payload: ServerSettings = {
-        ...base,
-        piBin: normalizeOptionalString(piBin()),
-        codexBin: normalizeOptionalString(codexBin()),
-        agyBin: normalizeOptionalString(agyBin()),
-        agyGeminiDir: normalizeOptionalString(agyGeminiDir()),
-      };
-      const saved = await props.registry.saveServerSettings(envId, payload);
-      settingsBase.set(saved);
-      piBin.set(saved.piBin ?? "");
-      codexBin.set(saved.codexBin ?? "");
-      agyBin.set(saved.agyBin ?? "");
-      agyGeminiDir.set(saved.agyGeminiDir ?? "");
-      pathsSuccess.set("Provider paths saved.");
-    } catch (error) {
-      pathsError.set(describeError(error));
-    } finally {
-      pathsSaving.set(false);
-    }
+    clearSavedPill();
+    enqueueSettingsWrite(async () => {
+      try {
+        const payload: ServerSettings = {
+          ...settingsBase(),
+          piBin: normalizeOptionalString(piBin()),
+          codexBin: normalizeOptionalString(codexBin()),
+          agyBin: normalizeOptionalString(agyBin()),
+          agyGeminiDir: normalizeOptionalString(agyGeminiDir()),
+        };
+        const saved = await props.registry.saveServerSettings(envId, payload);
+        settingsBase.set(saved);
+        piBin.set(saved.piBin ?? "");
+        codexBin.set(saved.codexBin ?? "");
+        agyBin.set(saved.agyBin ?? "");
+        agyGeminiDir.set(saved.agyGeminiDir ?? "");
+        if (seq === pathsSaveSeq) {
+          pathsSuccess.set("Provider paths saved.");
+          flashSavedPill();
+        }
+      } catch (error) {
+        if (seq === pathsSaveSeq) pathsError.set(describeError(error));
+      } finally {
+        if (seq === pathsSaveSeq) pathsSaving.set(false);
+      }
+    });
   };
 
   // --- Handlers: MCP Servers -----------------------------------------------
@@ -989,21 +1221,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
       backdropClass="bg-black/45"
       class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
     >
-      <View style={{ height: 620 }}>
+      <View style={{ height: 580 }}>
         {/* Header */}
-        <View class="flex-row items-center justify-between gap-3 border-b border-border px-5 py-3.5 shrink-0">
-          <View class="flex-1 min-w-0 gap-0.5">
-            <View class="flex-row items-center gap-2">
-              <Text class="text-base font-semibold text-foreground">Settings</Text>
-              <If when={activeEnvironment() !== null}>
-                <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
-              </If>
+        <View class="shrink-0 flex-row items-center justify-between gap-3 border-b border-border px-5 py-3">
+          <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
+            <View class="size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/40">
+              <UiIcon name="settings" class="size-4 tint-foreground" />
             </View>
-            <Text class="text-xs text-muted-foreground truncate">
-              {activeEnvironment() !== null
-                ? `${activeEnvironment()?.displayName ?? ""} · ${formatHostPort(activeEnvironment()!)}`
-                : "No active server connected"}
-            </Text>
+            <View class="flex-1 min-w-0 gap-0.5">
+              <View class="flex-row items-center gap-2">
+                <Text class="text-base font-semibold text-foreground">Settings</Text>
+                <If when={activeEnvironment() !== null}>
+                  <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
+                </If>
+                <If when={savedPill()}>
+                  <UiBadge label="Saved" tone="success" testID="settings-saved-pill" />
+                </If>
+              </View>
+              <Text class="text-xs text-muted-foreground truncate">
+                {activeEnvironment() !== null
+                  ? `${activeEnvironment()?.displayName ?? ""} · ${formatHostPort(activeEnvironment()!)}`
+                  : "No active server connected"}
+              </Text>
+            </View>
           </View>
           <UiButton
             variant="ghost"
@@ -1018,119 +1258,177 @@ export function SettingsDialog(props: SettingsDialogProps) {
         {/* Body: left rail + scrollable content pane */}
         <View class="flex-row flex-1 min-h-0">
           <View
-            class="shrink-0 border-r border-border bg-muted/30 p-2.5 gap-2"
-            style={{ width: 212 }}
+            class="shrink-0 border-r border-border/70 bg-muted/20 p-2.5 gap-2"
+            style={{ width: 224 }}
           >
-            <Text class="px-2 pt-1 text-xs font-medium text-muted-foreground">Configuration</Text>
+            <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-lg border border-border/70 bg-background px-2.5">
+              <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Input
+                value={searchQuery()}
+                onChange={({ value }) => {
+                  searchQuery.set(value);
+                  const matches = SECTION_NAV.filter((item) =>
+                    matchesSectionQuery(item, value),
+                  );
+                  if (
+                    matches.length > 0 &&
+                    !matches.some((item) => item.id === section())
+                  ) {
+                    section.set(matches[0]!.id);
+                  }
+                }}
+                placeholder="Search settings…"
+                accessibilityLabel="Search settings"
+                autoCapitalize="none"
+                autoCorrect={false}
+                submitBehavior="submit"
+                testID="settings-search-input"
+                class="flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+              />
+              <If when={searchQuery() !== ""}>
+                <UiIconButton
+                  icon="x"
+                  size="xs"
+                  accessibilityLabel="Clear settings search"
+                  onPress={() => searchQuery.set("")}
+                  testID="settings-search-clear"
+                />
+              </If>
+            </View>
+
             <Tabs
               orientation="vertical"
               class="gap-1"
               accessibilityLabel="Settings sections"
             >
-              <Each of={SECTION_NAV} key={(item) => item.id}>
+              <Each of={filteredSections()} key={(item) => item.id}>
                 {(item) => (
                   <Tab
                     selected={section() === item().id}
                     onPress={() => section.set(item().id)}
                     testID={`settings-nav-${item().id}`}
-                    class="w-full rounded-md px-2.5 py-2 text-left transition hover:bg-accent/70"
+                    class="w-full rounded-lg px-2.5 py-2 text-left transition hover:bg-accent/70"
                     classList={{
                       "bg-background border border-border/80 shadow-sm":
                         section() === item().id,
                       "border border-transparent": section() !== item().id,
                     }}
                   >
-                    <View class="gap-0.5">
-                      <View class="flex-row items-center justify-between gap-1.5">
-                        <Text
-                          class="text-xs font-medium truncate"
-                          classList={{
-                            "text-foreground": section() === item().id,
-                            "text-muted-foreground": section() !== item().id,
-                          }}
-                        >
-                          {item().label}
+                    <View class="flex-row items-center gap-2">
+                      <UiIcon
+                        name={item().icon}
+                        class={`size-3.5 shrink-0 ${
+                          section() === item().id ? "tint-foreground" : "tint-muted-foreground"
+                        }`}
+                      />
+                      <View class="flex-1 min-w-0 gap-0.5">
+                        <View class="flex-row items-center justify-between gap-1.5">
+                          <Text
+                            class="text-xs font-medium truncate"
+                            classList={{
+                              "text-foreground": section() === item().id,
+                              "text-muted-foreground": section() !== item().id,
+                            }}
+                          >
+                            {item().label}
+                          </Text>
+                          <If when={navBadgeFor(item().id)}>
+                            {(count) => (
+                              <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-mono leading-none text-muted-foreground">
+                                {count()}
+                              </Text>
+                            )}
+                          </If>
+                        </View>
+                        <Text class="text-[11px] text-muted-foreground truncate">
+                          {item().description}
                         </Text>
-                        <If when={navBadgeFor(item().id)}>
-                          {(count) => (
-                            <Text class="rounded-full bg-muted px-1.5 py-0.5 text-xs font-mono leading-none text-muted-foreground">
-                              {count()}
-                            </Text>
-                          )}
-                        </If>
                       </View>
-                      <Text class="text-xs text-muted-foreground truncate">
-                        {item().description}
-                      </Text>
                     </View>
                   </Tab>
                 )}
               </Each>
             </Tabs>
+            <If when={filteredSections().length === 0}>
+              <Text class="px-2 py-3 text-xs text-muted-foreground">
+                No matching settings.
+              </Text>
+            </If>
           </View>
 
-          <Scroll class="flex-1 min-w-0 min-h-0" contentClass="gap-4 p-5">
+          <Scroll class="flex-1 min-w-0 min-h-0" contentClass="gap-5 p-5">
             {/* 1. General & Appearance */}
             <If when={section() === "general"}>
-              <View class="gap-4">
+              <View class="gap-5">
                 <SettingsSectionHeading
                   title="General & Appearance"
                   description="Choose your local interface theme and default orchestration behavior for the active server."
                 />
 
-                <SettingsCard
-                  title="Appearance"
-                  description="Follow your operating system setting or lock the app to dark or light mode."
-                >
-                  <View class="flex-row items-center gap-2">
-                    <Each of={THEME_OPTIONS} key={(option) => option.value}>
-                      {(option) => (
-                        <UiButton
-                          size="sm"
-                          variant={currentTheme() === option().value ? "primary" : "secondary"}
-                          selected={currentTheme() === option().value}
-                          label={option().label}
-                          onPress={() => selectTheme(option().value)}
-                          testID={`settings-theme-${option().value}`}
-                        />
-                      )}
-                    </Each>
-                  </View>
-                </SettingsCard>
+                <SettingsGroup label="Appearance">
+                  <SettingsRow
+                    title="Theme"
+                    description="Follow your system setting or lock the interface to dark or light mode."
+                    control={
+                      <Select
+                        items={THEME_ITEMS}
+                        value={currentTheme()}
+                        onChange={({ value }) => {
+                          if (value === "system" || value === "dark" || value === "light") {
+                            selectTheme(value);
+                          }
+                        }}
+                        accessibilityLabel="Theme"
+                        testID="settings-theme"
+                        trigger={
+                          <SelectTrigger
+                            label={themeLabel(currentTheme())}
+                            minWidth={120}
+                            maxWidth={150}
+                          />
+                        }
+                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                      />
+                    }
+                  />
+                </SettingsGroup>
 
                 <If
                   when={activeEnvironmentId() !== null}
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
-                  <UiErrorBanner
-                    message={settingsError()}
-                    actionLabel="Retry"
-                    onAction={() => {
-                      const envId = activeEnvironmentId();
-                      if (envId !== null) void loadSettings(envId, ++loadGeneration);
-                    }}
-                  />
+                  <View class="gap-5">
+                    <UiErrorBanner
+                      message={settingsError()}
+                      actionLabel="Retry"
+                      onAction={() => {
+                        const envId = activeEnvironmentId();
+                        if (envId !== null) void loadSettings(envId, ++loadGeneration);
+                      }}
+                    />
+                    <UiErrorBanner message={generalError()} />
+                    <UiErrorBanner message={generalSuccess()} tone="success" />
 
-                  <SettingsCard
-                    title="Server Defaults"
-                    description={
-                      settingsLoading()
-                        ? "Loading defaults from the active server…"
-                        : "Applied to newly created threads on this server."
-                    }
-                  >
-                    <View class="gap-3">
-                      <View class="flex-row flex-wrap items-start gap-4">
-                        <View class="flex-1 min-w-0 gap-1">
-                          <Text class="text-xs font-medium text-muted-foreground">
-                            Default runtime mode
-                          </Text>
+                    <SettingsGroup
+                      label="Server Defaults"
+                      description={
+                        settingsLoading()
+                          ? "Loading defaults from the active server…"
+                          : "Applied to newly created threads on this server."
+                      }
+                    >
+                      <SettingsRow
+                        title="Default runtime mode"
+                        description={runtimeModeDescription(defaultRuntimeMode())}
+                        control={
                           <Select
                             items={RUNTIME_MODE_ITEMS}
                             value={defaultRuntimeMode()}
                             onChange={({ value }) => {
                               if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
                                 defaultRuntimeMode.set(value as RuntimeMode);
+                                saveGeneralDefaults();
                               }
                             }}
                             accessibilityLabel="Default runtime mode"
@@ -1145,15 +1443,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
                             itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                           />
-                          <Text class="text-xs text-muted-foreground">
-                            {runtimeModeDescription(defaultRuntimeMode())}
-                          </Text>
-                        </View>
-
-                        <View class="flex-1 min-w-0 gap-1">
-                          <Text class="text-xs font-medium text-muted-foreground">
-                            Default workspace mode
-                          </Text>
+                        }
+                      />
+                      <SettingsRow
+                        title="Default workspace mode"
+                        description="Choose whether threads share the checkout or create an isolated git worktree."
+                        control={
                           <Select
                             items={WORKSPACE_MODE_ITEMS}
                             value={defaultWorkspaceMode()}
@@ -1163,6 +1458,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                 WORKSPACE_MODES.includes(value as WorkspaceMode)
                               ) {
                                 defaultWorkspaceMode.set(value as WorkspaceMode);
+                                saveGeneralDefaults();
                               }
                             }}
                             accessibilityLabel="Default workspace mode"
@@ -1177,54 +1473,61 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
                             itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                           />
-                          <Text class="text-xs text-muted-foreground">
-                            Choose whether threads share the checkout or create a worktree.
-                          </Text>
-                        </View>
-                      </View>
-
-                      <View class="border-t border-border/60 pt-3">
-                        <UiToggle
-                          checked={autoTitleEnabled()}
-                          onChange={autoTitleEnabled.set}
-                          label="Automatically generate thread titles"
-                          accessibilityLabel="Auto title enabled"
-                        />
-                      </View>
-
-                      <SettingsField
-                        label="Custom instructions"
-                        value={customInstructions()}
-                        onChange={customInstructions.set}
-                        placeholder="Optional instructions prepended to agent sessions on this server…"
-                        multiline
-                        minHeight={96}
-                        testID="settings-custom-instructions"
+                        }
                       />
+                      <SettingsRow
+                        title="Automatic thread titles"
+                        description="Automatically generate concise titles for new threads."
+                        control={
+                          <SettingsSwitch
+                            checked={autoTitleEnabled()}
+                            onChange={(checked) => {
+                              autoTitleEnabled.set(checked);
+                              saveGeneralDefaults();
+                            }}
+                            accessibilityLabel="Auto title enabled"
+                            testID="settings-auto-title"
+                          />
+                        }
+                      />
+                    </SettingsGroup>
 
-                      <UiErrorBanner message={generalError()} />
-                      <UiErrorBanner message={generalSuccess()} tone="success" />
-
-                      <View class="flex-row items-center gap-2 pt-1">
-                        <UiButton
-                          variant="primary"
-                          size="sm"
-                          label={generalSaving() ? "Saving…" : "Save settings"}
-                          busy={generalSaving()}
-                          disabled={generalSaving() || settingsLoading()}
-                          onPress={() => void saveGeneralSettings()}
-                          testID="settings-save-general"
-                        />
-                      </View>
-                    </View>
-                  </SettingsCard>
+                    <SettingsGroup label="Custom Instructions">
+                      <SettingsRow
+                        title="Custom instructions"
+                        description="Optional instructions prepended to agent sessions on this server."
+                      >
+                        <View class="gap-2">
+                          <SettingsField
+                            value={customInstructions()}
+                            onChange={customInstructions.set}
+                            placeholder="Optional instructions prepended to agent sessions on this server…"
+                            multiline
+                            minHeight={96}
+                            testID="settings-custom-instructions"
+                          />
+                          <View class="flex-row items-center justify-end gap-2">
+                            <UiButton
+                              variant="primary"
+                              size="xs"
+                              label={instructionsSaving() ? "Saving…" : "Save instructions"}
+                              busy={instructionsSaving()}
+                              disabled={instructionsSaving() || settingsLoading()}
+                              onPress={() => void saveCustomInstructions()}
+                              testID="settings-save-instructions"
+                            />
+                          </View>
+                        </View>
+                      </SettingsRow>
+                    </SettingsGroup>
+                  </View>
                 </If>
               </View>
             </If>
 
             {/* 2. Providers */}
             <If when={section() === "providers"}>
-              <View class="gap-4">
+              <View class="gap-5">
                 <SettingsSectionHeading
                   title="Providers"
                   description="Inspect registered agent drivers, refresh discovered models, and configure binary paths."
@@ -1239,25 +1542,27 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   when={activeEnvironmentId() !== null}
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
-                  <UiErrorBanner message={providersError()} />
-                  <UiErrorBanner message={providersSuccess()} tone="success" />
+                  <View class="gap-5">
+                    <UiErrorBanner message={providersError()} />
+                    <UiErrorBanner message={providersSuccess()} tone="success" />
 
-                  <SettingsCard
-                    title={`Registered Providers (${providers().length})`}
-                    description="Pi, Codex, and Antigravity instances reported by the active server."
-                  >
-                    <If
-                      when={providers().length > 0}
-                      else={
-                        <Text class="text-xs text-muted-foreground">
-                          No providers reported yet. Try refreshing the provider list.
-                        </Text>
-                      }
+                    <SettingsGroup
+                      label={`Registered Providers (${providers().length})`}
+                      description="Pi, Codex, and Antigravity instances reported by the active server."
                     >
-                      <View class="gap-2">
+                      <If
+                        when={providers().length > 0}
+                        else={
+                          <View class="px-3.5 py-3">
+                            <Text class="text-xs text-muted-foreground">
+                              No providers reported yet. Try refreshing the provider list.
+                            </Text>
+                          </View>
+                        }
+                      >
                         <Each of={providers()} key={(provider) => provider.instanceId}>
                           {(provider) => (
-                            <View class="flex-row items-center justify-between gap-3 rounded-md border border-border/70 bg-card p-3">
+                            <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0">
                               <View class="flex-1 min-w-0 gap-1">
                                 <View class="flex-row flex-wrap items-center gap-1.5">
                                   <Text class="text-sm font-medium text-foreground truncate">
@@ -1304,68 +1609,73 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             </View>
                           )}
                         </Each>
-                      </View>
-                    </If>
-                  </SettingsCard>
+                      </If>
+                    </SettingsGroup>
 
-                  <SettingsCard
-                    title="Binary & Profile Paths"
-                    description="Leave blank to let mmq-server auto-detect executables and profile directories."
-                  >
-                    <View class="gap-3">
-                      <View class="flex-row flex-wrap items-start gap-3">
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label="Pi binary path"
+                    <SettingsGroup
+                      label="Binary & Profile Paths"
+                      description="Leave blank to let mmq-server auto-detect executables and profile directories."
+                    >
+                      <SettingsRow
+                        title="Pi binary path"
+                        description="Leave blank to auto-detect."
+                        control={
+                          <SettingsShortInput
                             value={piBin()}
                             onChange={piBin.set}
                             placeholder="pi (auto-detected)"
-                            mono
                             testID="settings-path-pi"
+                            mono
                           />
-                        </View>
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label="Codex binary path"
+                        }
+                      />
+                      <SettingsRow
+                        title="Codex binary path"
+                        description="Leave blank to auto-detect."
+                        control={
+                          <SettingsShortInput
                             value={codexBin()}
                             onChange={codexBin.set}
                             placeholder="codex (auto-detected)"
-                            mono
                             testID="settings-path-codex"
+                            mono
                           />
-                        </View>
-                      </View>
-
-                      <View class="flex-row flex-wrap items-start gap-3">
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label="Antigravity binary path"
+                        }
+                      />
+                      <SettingsRow
+                        title="Antigravity binary path"
+                        description="Leave blank to auto-detect."
+                        control={
+                          <SettingsShortInput
                             value={agyBin()}
                             onChange={agyBin.set}
                             placeholder="agy (auto-detected)"
-                            mono
                             testID="settings-path-agy"
+                            mono
                           />
-                        </View>
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label="Antigravity Gemini dir"
+                        }
+                      />
+                      <SettingsRow
+                        title="Antigravity Gemini dir"
+                        description="Profile directory for Antigravity."
+                        control={
+                          <SettingsShortInput
                             value={agyGeminiDir()}
                             onChange={agyGeminiDir.set}
                             placeholder="~/.gemini"
-                            mono
                             testID="settings-path-agy-gemini"
+                            mono
                           />
+                        }
+                      />
+                      <View class="flex-row items-center justify-between gap-3 px-3.5 py-2.5">
+                        <View class="flex-1 min-w-0 gap-1">
+                          <UiErrorBanner message={pathsError()} />
+                          <UiErrorBanner message={pathsSuccess()} tone="success" />
                         </View>
-                      </View>
-
-                      <UiErrorBanner message={pathsError()} />
-                      <UiErrorBanner message={pathsSuccess()} tone="success" />
-
-                      <View class="flex-row items-center gap-2 pt-1">
                         <UiButton
                           variant="primary"
-                          size="sm"
+                          size="xs"
                           label={pathsSaving() ? "Saving…" : "Save paths"}
                           busy={pathsSaving()}
                           disabled={pathsSaving() || settingsLoading()}
@@ -1373,15 +1683,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           testID="settings-save-paths"
                         />
                       </View>
-                    </View>
-                  </SettingsCard>
+                    </SettingsGroup>
+                  </View>
                 </If>
               </View>
             </If>
 
             {/* 3. MCP Servers */}
             <If when={section() === "mcp"}>
-              <View class="gap-4">
+              <View class="gap-5">
                 <SettingsSectionHeading
                   title="MCP Servers"
                   description="Manage Model Context Protocol tool servers exposed to agent sessions."
@@ -1399,27 +1709,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   when={activeEnvironmentId() !== null}
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
-                  <UiErrorBanner message={mcpError()} />
-                  <UiErrorBanner message={mcpSuccess()} tone="success" />
+                  <View class="gap-5">
+                    <UiErrorBanner message={mcpError()} />
+                    <UiErrorBanner message={mcpSuccess()} tone="success" />
 
-                  <SettingsCard
-                    title={`Configured Servers (${mcpServers().length})`}
-                    description="Toggle servers on or off without removing their configuration."
-                  >
-                    <If
-                      when={mcpServers().length > 0}
-                      else={
-                        <Text class="text-xs text-muted-foreground">
-                          {mcpLoading()
-                            ? "Loading MCP servers…"
-                            : "No MCP servers configured yet. Add a stdio or HTTP server below."}
-                        </Text>
-                      }
+                    <SettingsGroup
+                      label={`Configured Servers (${mcpServers().length})`}
+                      description="Toggle servers on or off without removing their configuration."
                     >
-                      <View class="gap-2">
+                      <If
+                        when={mcpServers().length > 0}
+                        else={
+                          <View class="px-3.5 py-3">
+                            <Text class="text-xs text-muted-foreground">
+                              {mcpLoading()
+                                ? "Loading MCP servers…"
+                                : "No MCP servers configured yet. Add a stdio or HTTP server below."}
+                            </Text>
+                          </View>
+                        }
+                      >
                         <Each of={mcpServers()} key={(server) => server.id}>
                           {(server) => (
-                            <View class="flex-row items-center justify-between gap-3 rounded-md border border-border/70 bg-card p-3">
+                            <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0">
                               <View class="flex-1 min-w-0 gap-1">
                                 <View class="flex-row flex-wrap items-center gap-1.5">
                                   <Text class="text-sm font-medium text-foreground truncate">
@@ -1441,11 +1753,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                 </Text>
                               </View>
                               <View class="flex-row items-center gap-3 shrink-0">
-                                <UiToggle
+                                <SettingsSwitch
                                   checked={server().enabled}
                                   onChange={(checked) => void toggleMcpServer(server(), checked)}
-                                  label={server().enabled ? "Enabled" : "Disabled"}
                                   accessibilityLabel={`Toggle ${server().name}`}
+                                  testID={`settings-mcp-toggle-${server().id}`}
                                 />
                                 <UiButton
                                   size="xs"
@@ -1460,131 +1772,131 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             </View>
                           )}
                         </Each>
-                      </View>
-                    </If>
-                  </SettingsCard>
+                      </If>
+                    </SettingsGroup>
 
-                  <SettingsCard
-                    title="Add MCP server"
-                    description="Configure a local stdio process or a remote HTTP endpoint."
-                  >
-                    <View class="gap-3">
-                      <View class="flex-row flex-wrap items-end gap-3">
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label="Server name"
-                            value={mcpNewName()}
-                            onChange={mcpNewName.set}
-                            placeholder="e.g. filesystem"
-                            testID="settings-mcp-new-name"
-                          />
-                        </View>
-                        <View class="gap-1">
-                          <Text class="text-xs font-medium text-muted-foreground">Transport</Text>
-                          <Select
-                            items={MCP_TRANSPORT_ITEMS}
-                            value={mcpNewKind()}
-                            onChange={({ value }) => {
-                              if (value === "stdio" || value === "http") {
-                                mcpNewKind.set(value);
-                              }
-                            }}
-                            accessibilityLabel="MCP server transport"
-                            testID="settings-mcp-new-transport"
-                            trigger={
-                              <SelectTrigger
-                                label={mcpNewKind()}
-                                minWidth={104}
-                                maxWidth={140}
-                                mono
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                          />
-                        </View>
-                      </View>
-
-                      <If when={mcpNewKind() === "stdio"}>
-                        <View class="gap-2.5">
-                          <View class="flex-row flex-wrap items-start gap-3">
-                            <View class="flex-1 min-w-0">
-                              <SettingsField
-                                label="Command"
-                                value={mcpNewCommand()}
-                                onChange={mcpNewCommand.set}
-                                placeholder="npx"
-                                mono
-                                testID="settings-mcp-new-command"
-                              />
-                            </View>
-                            <View class="flex-1 min-w-0">
-                              <SettingsField
-                                label="Arguments (space-separated)"
-                                value={mcpNewArgs()}
-                                onChange={mcpNewArgs.set}
-                                placeholder="-y @modelcontextprotocol/server-filesystem ."
-                                mono
-                                testID="settings-mcp-new-args"
-                              />
-                            </View>
+                    <SettingsGroup
+                      label="Add MCP Server"
+                      description="Configure a local stdio process or a remote HTTP endpoint."
+                    >
+                      <View class="gap-3 p-3.5">
+                        <View class="flex-row flex-wrap items-end gap-3">
+                          <View class="flex-1 min-w-0">
+                            <SettingsField
+                              label="Server name"
+                              value={mcpNewName()}
+                              onChange={mcpNewName.set}
+                              placeholder="e.g. filesystem"
+                              testID="settings-mcp-new-name"
+                            />
                           </View>
-                          <SettingsField
-                            label="Environment variables (optional, KEY=VAL per line)"
-                            value={mcpNewEnv()}
-                            onChange={mcpNewEnv.set}
-                            placeholder={"API_KEY=...\nLOG_LEVEL=info"}
-                            multiline
-                            minHeight={64}
-                            mono
-                            testID="settings-mcp-new-env"
+                          <View class="gap-1">
+                            <Text class="text-xs font-medium text-muted-foreground">Transport</Text>
+                            <Select
+                              items={MCP_TRANSPORT_ITEMS}
+                              value={mcpNewKind()}
+                              onChange={({ value }) => {
+                                if (value === "stdio" || value === "http") {
+                                  mcpNewKind.set(value);
+                                }
+                              }}
+                              accessibilityLabel="MCP server transport"
+                              testID="settings-mcp-new-transport"
+                              trigger={
+                                <SelectTrigger
+                                  label={mcpNewKind()}
+                                  minWidth={104}
+                                  maxWidth={140}
+                                  mono
+                                />
+                              }
+                              popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                              itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                            />
+                          </View>
+                        </View>
+
+                        <If when={mcpNewKind() === "stdio"}>
+                          <View class="gap-2.5">
+                            <View class="flex-row flex-wrap items-start gap-3">
+                              <View class="flex-1 min-w-0">
+                                <SettingsField
+                                  label="Command"
+                                  value={mcpNewCommand()}
+                                  onChange={mcpNewCommand.set}
+                                  placeholder="npx"
+                                  mono
+                                  testID="settings-mcp-new-command"
+                                />
+                              </View>
+                              <View class="flex-1 min-w-0">
+                                <SettingsField
+                                  label="Arguments (space-separated)"
+                                  value={mcpNewArgs()}
+                                  onChange={mcpNewArgs.set}
+                                  placeholder="-y @modelcontextprotocol/server-filesystem ."
+                                  mono
+                                  testID="settings-mcp-new-args"
+                                />
+                              </View>
+                            </View>
+                            <SettingsField
+                              label="Environment variables (optional, KEY=VAL per line)"
+                              value={mcpNewEnv()}
+                              onChange={mcpNewEnv.set}
+                              placeholder={"API_KEY=...\nLOG_LEVEL=info"}
+                              multiline
+                              minHeight={64}
+                              mono
+                              testID="settings-mcp-new-env"
+                            />
+                          </View>
+                        </If>
+
+                        <If when={mcpNewKind() === "http"}>
+                          <View class="gap-2.5">
+                            <SettingsField
+                              label="Server URL"
+                              value={mcpNewUrl()}
+                              onChange={mcpNewUrl.set}
+                              placeholder="http://127.0.0.1:8080/mcp"
+                              mono
+                              testID="settings-mcp-new-url"
+                            />
+                            <SettingsField
+                              label="Headers (optional, Header: Value per line)"
+                              value={mcpNewHeaders()}
+                              onChange={mcpNewHeaders.set}
+                              placeholder="Authorization: Bearer ..."
+                              multiline
+                              minHeight={64}
+                              mono
+                              testID="settings-mcp-new-headers"
+                            />
+                          </View>
+                        </If>
+
+                        <View class="flex-row items-center justify-end gap-2 pt-1">
+                          <UiButton
+                            variant="primary"
+                            size="xs"
+                            label={mcpCreating() ? "Adding…" : "Add MCP server"}
+                            busy={mcpCreating()}
+                            disabled={mcpCreating()}
+                            onPress={() => void addMcpServer()}
+                            testID="settings-mcp-add"
                           />
                         </View>
-                      </If>
-
-                      <If when={mcpNewKind() === "http"}>
-                        <View class="gap-2.5">
-                          <SettingsField
-                            label="Server URL"
-                            value={mcpNewUrl()}
-                            onChange={mcpNewUrl.set}
-                            placeholder="http://127.0.0.1:8080/mcp"
-                            mono
-                            testID="settings-mcp-new-url"
-                          />
-                          <SettingsField
-                            label="Headers (optional, Header: Value per line)"
-                            value={mcpNewHeaders()}
-                            onChange={mcpNewHeaders.set}
-                            placeholder="Authorization: Bearer ..."
-                            multiline
-                            minHeight={64}
-                            mono
-                            testID="settings-mcp-new-headers"
-                          />
-                        </View>
-                      </If>
-
-                      <View class="flex-row items-center gap-2 pt-1">
-                        <UiButton
-                          variant="primary"
-                          size="sm"
-                          label={mcpCreating() ? "Adding…" : "Add MCP server"}
-                          busy={mcpCreating()}
-                          disabled={mcpCreating()}
-                          onPress={() => void addMcpServer()}
-                          testID="settings-mcp-add"
-                        />
                       </View>
-                    </View>
-                  </SettingsCard>
+                    </SettingsGroup>
+                  </View>
                 </If>
               </View>
             </If>
 
             {/* 4. Environments & Sessions */}
             <If when={section() === "environments"}>
-              <View class="gap-4">
+              <View class="gap-5">
                 <SettingsSectionHeading
                   title="Environments & Sessions"
                   description="Generate one-time pairing invites, review authorized device sessions, and pair other machines."
@@ -1597,38 +1909,42 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   when={activeEnvironmentId() !== null}
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
-                  <SettingsCard
-                    title="Generate Pairing Invite"
-                    description="Create a single-use code for another device or peer to connect to this server."
-                  >
-                    <View class="gap-3">
-                      <View class="flex-row flex-wrap items-start gap-3">
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label="Label (optional)"
+                  <View class="gap-5">
+                    <SettingsGroup
+                      label="Generate Pairing Invite"
+                      description="Create a single-use code for another device or peer to connect to this server."
+                    >
+                      <SettingsRow
+                        title="Invite label"
+                        description="Optional label shown for the paired device."
+                        control={
+                          <SettingsShortInput
                             value={inviteLabel()}
                             onChange={inviteLabel.set}
                             placeholder="e.g. Laptop"
                             testID="settings-invite-label"
+                            width={200}
                           />
-                        </View>
-                        <View style={{ width: 120 }}>
-                          <SettingsField
-                            label="TTL (seconds)"
+                        }
+                      />
+                      <SettingsRow
+                        title="TTL (seconds)"
+                        description="How long the invite stays valid."
+                        control={
+                          <SettingsShortInput
                             value={inviteTtl()}
                             onChange={inviteTtl.set}
                             placeholder="600"
-                            mono
                             testID="settings-invite-ttl"
+                            width={100}
+                            mono
                           />
-                        </View>
-                      </View>
-
-                      <View class="flex-row flex-wrap items-end justify-between gap-3">
-                        <View class="gap-1">
-                          <Text class="text-xs font-medium text-muted-foreground">
-                            Max runtime mode
-                          </Text>
+                        }
+                      />
+                      <SettingsRow
+                        title="Max runtime mode"
+                        description="Permission ceiling for the paired client."
+                        control={
                           <Select
                             items={RUNTIME_MODE_ITEMS}
                             value={inviteMaxMode()}
@@ -1649,10 +1965,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
                             itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                           />
+                        }
+                      />
+                      <View class="flex-row items-center justify-between gap-3 px-3.5 py-2.5">
+                        <View class="flex-1 min-w-0">
+                          <UiErrorBanner message={inviteError()} />
                         </View>
                         <UiButton
                           variant="primary"
-                          size="sm"
+                          size="xs"
                           label={inviteBusy() ? "Generating…" : "Generate invite"}
                           busy={inviteBusy()}
                           disabled={inviteBusy()}
@@ -1661,72 +1982,75 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         />
                       </View>
 
-                      <UiErrorBanner message={inviteError()} />
-
                       <If when={generatedInvite()}>
                         {(invite) => (
-                          <View
-                            testID="settings-invite-result"
-                            class="gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3.5"
-                          >
-                            <View class="flex-row items-center justify-between gap-2">
-                              <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                One-time pairing invite code
+                          <View class="px-3.5 py-3">
+                            <View
+                              testID="settings-invite-result"
+                              class="gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3.5"
+                            >
+                              <View class="flex-row items-center justify-between gap-2">
+                                <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                                  One-time pairing invite code
+                                </Text>
+                                <UiBadge
+                                  label={runtimeModeLabel(invite().maxRuntimeMode)}
+                                  tone="success"
+                                />
+                              </View>
+                              <Text class="rounded-md border border-emerald-500/25 bg-background px-3 py-2 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
+                                {invite().code}
                               </Text>
-                              <UiBadge
-                                label={runtimeModeLabel(invite().maxRuntimeMode)}
-                                tone="success"
-                              />
+                              <Text class="text-xs text-muted-foreground select-text">
+                                {`Expires: ${formatTimestamp(invite().expiresAt)}${
+                                  invite().label ? ` · Label: ${invite().label}` : ""
+                                }`}
+                              </Text>
                             </View>
-                            <Text class="rounded-md border border-emerald-500/25 bg-background px-3 py-2 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
-                              {invite().code}
-                            </Text>
-                            <Text class="text-xs text-muted-foreground select-text">
-                              {`Expires: ${formatTimestamp(invite().expiresAt)}${
-                                invite().label ? ` · Label: ${invite().label}` : ""
-                              }`}
-                            </Text>
                           </View>
                         )}
                       </If>
-                    </View>
-                  </SettingsCard>
+                    </SettingsGroup>
 
-                  <SettingsCard
-                    title={`Authorized Sessions (${sessions().length})`}
-                    description="Active and revoked client sessions authorized on this server."
-                    trailing={
-                      <UiButton
-                        size="xs"
-                        variant="secondary"
-                        label={sessionsLoading() ? "Refreshing…" : "Refresh"}
-                        busy={sessionsLoading()}
-                        disabled={sessionsLoading()}
-                        onPress={() => {
-                          const envId = activeEnvironmentId();
-                          if (envId !== null) void loadSessions(envId, loadGeneration);
-                        }}
-                        testID="settings-sessions-refresh"
-                      />
-                    }
-                  >
-                    <UiErrorBanner message={sessionsError()} />
-                    <UiErrorBanner message={sessionsSuccess()} tone="success" />
-
-                    <If
-                      when={sessions().length > 0}
-                      else={
-                        <Text class="text-xs text-muted-foreground">
-                          {sessionsLoading()
-                            ? "Loading authorized sessions…"
-                            : "No authorized sessions returned by this server."}
-                        </Text>
+                    <SettingsGroup
+                      label={`Authorized Sessions (${sessions().length})`}
+                      description="Active and revoked client sessions authorized on this server."
+                      action={
+                        <UiButton
+                          size="xs"
+                          variant="secondary"
+                          label={sessionsLoading() ? "Refreshing…" : "Refresh"}
+                          busy={sessionsLoading()}
+                          disabled={sessionsLoading()}
+                          onPress={() => {
+                            const envId = activeEnvironmentId();
+                            if (envId !== null) void loadSessions(envId, loadGeneration);
+                          }}
+                          testID="settings-sessions-refresh"
+                        />
                       }
                     >
-                      <View class="gap-2">
+                      <If when={sessionsError() !== null || sessionsSuccess() !== null}>
+                        <View class="gap-2 border-b border-border/50 px-3.5 py-2.5">
+                          <UiErrorBanner message={sessionsError()} />
+                          <UiErrorBanner message={sessionsSuccess()} tone="success" />
+                        </View>
+                      </If>
+                      <If
+                        when={sessions().length > 0}
+                        else={
+                          <View class="px-3.5 py-3">
+                            <Text class="text-xs text-muted-foreground">
+                              {sessionsLoading()
+                                ? "Loading authorized sessions…"
+                                : "No authorized sessions returned by this server."}
+                            </Text>
+                          </View>
+                        }
+                      >
                         <Each of={sessions()} key={(entry) => entry.sessionId}>
                           {(entry) => (
-                            <View class="flex-row items-center justify-between gap-3 rounded-md border border-border/70 bg-card p-3">
+                            <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0">
                               <View class="flex-1 min-w-0 gap-1">
                                 <View class="flex-row flex-wrap items-center gap-1.5">
                                   <Text class="text-sm font-medium text-foreground truncate">
@@ -1772,16 +2096,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             </View>
                           )}
                         </Each>
-                      </View>
-                    </If>
-                  </SettingsCard>
+                      </If>
+                    </SettingsGroup>
+                  </View>
                 </If>
               </View>
             </If>
 
             {/* 5. Scheduled Tasks */}
             <If when={section() === "scheduler"}>
-              <View class="gap-4">
+              <View class="gap-5">
                 <SettingsSectionHeading
                   title="Scheduled Tasks"
                   description="Automate recurring cron prompts or one-shot runs on the active server."
@@ -1799,27 +2123,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   when={activeEnvironmentId() !== null}
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
-                  <UiErrorBanner message={tasksError()} />
-                  <UiErrorBanner message={tasksSuccess()} tone="success" />
+                  <View class="gap-5">
+                    <UiErrorBanner message={tasksError()} />
+                    <UiErrorBanner message={tasksSuccess()} tone="success" />
 
-                  <SettingsCard
-                    title={`Tasks (${scheduledTasks().length})`}
-                    description="Enable, trigger immediately, or delete scheduled prompts."
-                  >
-                    <If
-                      when={scheduledTasks().length > 0}
-                      else={
-                        <Text class="text-xs text-muted-foreground">
-                          {tasksLoading()
-                            ? "Loading scheduled tasks…"
-                            : "No scheduled tasks yet. Create one below."}
-                        </Text>
-                      }
+                    <SettingsGroup
+                      label={`Tasks (${scheduledTasks().length})`}
+                      description="Enable, trigger immediately, or delete scheduled prompts."
                     >
-                      <View class="gap-2">
+                      <If
+                        when={scheduledTasks().length > 0}
+                        else={
+                          <View class="px-3.5 py-3">
+                            <Text class="text-xs text-muted-foreground">
+                              {tasksLoading()
+                                ? "Loading scheduled tasks…"
+                                : "No scheduled tasks yet. Create one below."}
+                            </Text>
+                          </View>
+                        }
+                      >
                         <Each of={scheduledTasks()} key={(task) => task.id}>
                           {(task) => (
-                            <View class="gap-2 rounded-md border border-border/70 bg-card p-3">
+                            <View class="gap-2 border-b border-border/50 px-3.5 py-3 last:border-b-0">
                               <View class="flex-row items-start justify-between gap-3">
                                 <View class="flex-1 min-w-0 gap-1">
                                   <View class="flex-row flex-wrap items-center gap-1.5">
@@ -1860,17 +2186,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                     )}
                                   </If>
                                 </View>
-                                <View class="flex-row flex-wrap items-center gap-2 shrink-0">
-                                  <UiToggle
-                                    checked={task().enabled}
-                                    onChange={(checked) => void toggleScheduledTask(task(), checked)}
-                                    label={task().enabled ? "Enabled" : "Paused"}
-                                    accessibilityLabel={`Toggle ${task().name}`}
-                                  />
-                                </View>
+                                <SettingsSwitch
+                                  checked={task().enabled}
+                                  onChange={(checked) => void toggleScheduledTask(task(), checked)}
+                                  accessibilityLabel={`Toggle ${task().name}`}
+                                  testID={`settings-task-toggle-${task().id}`}
+                                />
                               </View>
 
-                              <View class="flex-row items-center gap-2 border-t border-border/50 pt-2">
+                              <View class="flex-row items-center gap-2">
                                 <UiButton
                                   size="xs"
                                   variant="secondary"
@@ -1893,18 +2217,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             </View>
                           )}
                         </Each>
-                      </View>
-                    </If>
-                  </SettingsCard>
+                      </If>
+                    </SettingsGroup>
 
-                  <SettingsCard
-                    title="New scheduled task"
-                    description="Schedule a prompt using a cron expression or a single ISO timestamp."
-                  >
-                    <View class="gap-3">
-                      <View class="flex-row flex-wrap items-end gap-3">
-                        <View class="gap-1">
-                          <Text class="text-xs font-medium text-muted-foreground">Project</Text>
+                    <SettingsGroup
+                      label="New Scheduled Task"
+                      description="Schedule a prompt using a cron expression or a single ISO timestamp."
+                    >
+                      <SettingsRow
+                        title="Project"
+                        description="Project context for the scheduled run."
+                        control={
                           <Select
                             items={projectItems()}
                             value={taskNewProjectId()}
@@ -1922,23 +2245,25 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
                             itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                           />
-                        </View>
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label="Task name"
+                        }
+                      />
+                      <SettingsRow
+                        title="Task name"
+                        description="Shown in the task list and notifications."
+                        control={
+                          <SettingsShortInput
                             value={taskNewName()}
                             onChange={taskNewName.set}
                             placeholder="e.g. Daily repo triage"
                             testID="settings-task-new-name"
+                            width={240}
                           />
-                        </View>
-                      </View>
-
-                      <View class="flex-row flex-wrap items-end gap-3">
-                        <View class="gap-1">
-                          <Text class="text-xs font-medium text-muted-foreground">
-                            Schedule mode
-                          </Text>
+                        }
+                      />
+                      <SettingsRow
+                        title="Schedule mode"
+                        description="Choose a recurring cron expression or a one-shot timestamp."
+                        control={
                           <Select
                             items={SCHEDULE_KIND_ITEMS}
                             value={taskNewScheduleKind()}
@@ -1963,14 +2288,21 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
                             itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
                           />
-                        </View>
-                        <View class="flex-1 min-w-0">
-                          <SettingsField
-                            label={
-                              taskNewScheduleKind() === "cron"
-                                ? "Cron expression"
-                                : "Run at (ISO timestamp)"
-                            }
+                        }
+                      />
+                      <SettingsRow
+                        title={
+                          taskNewScheduleKind() === "cron"
+                            ? "Cron expression"
+                            : "Run at (ISO timestamp)"
+                        }
+                        description={
+                          taskNewScheduleKind() === "cron"
+                            ? "Five-field cron expression in UTC."
+                            : "ISO-8601 timestamp for the one-shot run."
+                        }
+                        control={
+                          <SettingsShortInput
                             value={taskNewScheduleValue()}
                             onChange={taskNewScheduleValue.set}
                             placeholder={
@@ -1978,156 +2310,159 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                 ? "0 9 * * *"
                                 : "2026-12-24T09:00:00Z"
                             }
-                            mono
                             testID="settings-task-new-schedule-value"
+                            width={220}
+                            mono
                           />
-                        </View>
-                      </View>
-
-                      <SettingsField
-                        label="Prompt"
-                        value={taskNewPrompt()}
-                        onChange={taskNewPrompt.set}
-                        placeholder="Summarize failing checks and open PRs…"
-                        multiline
-                        minHeight={72}
-                        testID="settings-task-new-prompt"
+                        }
                       />
-
-                      <View class="flex-row items-center gap-2 pt-1">
-                        <UiButton
-                          variant="primary"
-                          size="sm"
-                          label={taskCreating() ? "Creating…" : "Create task"}
-                          busy={taskCreating()}
-                          disabled={taskCreating()}
-                          onPress={() => void createTask()}
-                          testID="settings-task-create"
-                        />
-                      </View>
-                    </View>
-                  </SettingsCard>
+                      <SettingsRow
+                        title="Prompt"
+                        description="What the agent should do when the task runs."
+                      >
+                        <View class="gap-2">
+                          <SettingsField
+                            value={taskNewPrompt()}
+                            onChange={taskNewPrompt.set}
+                            placeholder="Summarize failing checks and open PRs…"
+                            multiline
+                            minHeight={72}
+                            testID="settings-task-new-prompt"
+                          />
+                          <View class="flex-row items-center justify-end gap-2">
+                            <UiButton
+                              variant="primary"
+                              size="xs"
+                              label={taskCreating() ? "Creating…" : "Create task"}
+                              busy={taskCreating()}
+                              disabled={taskCreating()}
+                              onPress={() => void createTask()}
+                              testID="settings-task-create"
+                            />
+                          </View>
+                        </View>
+                      </SettingsRow>
+                    </SettingsGroup>
+                  </View>
                 </If>
               </View>
             </If>
 
             {/* 6. Keybindings & Diagnostics */}
             <If when={section() === "diagnostics"}>
-              <View class="gap-4">
+              <View class="gap-5">
                 <SettingsSectionHeading
                   title="Keybindings & Diagnostics"
                   description="Keyboard shortcut reference and live connection diagnostics for the active server."
                 />
 
-                <SettingsCard
-                  title="Keyboard Shortcuts"
+                <SettingsGroup
+                  label="Keyboard Shortcuts"
                   description="Core shortcuts available across the workspace."
                 >
-                  <View class="gap-1">
-                    <Each of={KEYBINDINGS} key={(binding) => binding.keys}>
-                      {(binding) => (
-                        <View class="flex-row items-center justify-between gap-4 border-b border-border/50 py-2">
-                          <View class="flex-1 min-w-0 gap-0.5">
-                            <Text class="text-xs font-medium text-foreground">
-                              {binding().action}
-                            </Text>
-                            <Text class="text-xs text-muted-foreground">
-                              {binding().detail}
-                            </Text>
-                          </View>
-                          <View class="shrink-0 rounded-md border border-border bg-muted/60 px-2 py-1">
-                            <Text class="font-mono text-xs font-medium text-foreground">
-                              {binding().keys}
-                            </Text>
-                          </View>
+                  <Each of={KEYBINDINGS} key={(binding) => binding.keys}>
+                    {(binding) => (
+                      <View class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2.5 last:border-b-0">
+                        <View class="flex-1 min-w-0 gap-0.5">
+                          <Text class="text-sm font-medium text-foreground">
+                            {binding().action}
+                          </Text>
+                          <Text class="text-xs text-muted-foreground">
+                            {binding().detail}
+                          </Text>
                         </View>
-                      )}
-                    </Each>
-                  </View>
-                </SettingsCard>
+                        <View class="shrink-0 rounded-md border border-border bg-muted/60 px-2 py-1">
+                          <Text class="font-mono text-xs font-medium text-foreground">
+                            {binding().keys}
+                          </Text>
+                        </View>
+                      </View>
+                    )}
+                  </Each>
+                </SettingsGroup>
 
-                <SettingsCard
-                  title="Active Server Diagnostics"
-                  description="Live snapshot of the currently selected mmq-server environment."
-                  trailing={
-                    <If when={activeEnvironment() !== null}>
-                      <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
-                    </If>
-                  }
+                <If
+                  when={activeEnvironment() !== null}
+                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
-                  <If
-                    when={activeEnvironment() !== null}
-                    else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
+                  <SettingsGroup
+                    label="Active Server Diagnostics"
+                    description="Live snapshot of the currently selected mmq-server environment."
+                    action={
+                      <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
+                    }
                   >
-                    <View class="gap-3">
-                      <View class="flex-row items-stretch gap-2.5">
-                        <UiStat label="Providers" value={String(providers().length)} mono />
-                        <UiStat label="Projects" value={String(projects().length)} mono />
-                        <UiStat label="Threads" value={String(threads().length)} mono />
-                      </View>
-
-                      <View class="gap-0.5">
-                        <DiagnosticRow
-                          label="Environment ID"
-                          value={activeEnvironment()?.environmentId ?? "—"}
-                          mono
-                        />
-                        <DiagnosticRow
-                          label="Host : Port"
-                          value={
-                            activeEnvironment() !== null
-                              ? formatHostPort(activeEnvironment()!)
-                              : "—"
-                          }
-                          mono
-                        />
-                        <DiagnosticRow
-                          label="Connection state"
-                          value={connectionStatus().label}
-                        />
-                        <DiagnosticRow
-                          label="Protocol version"
-                          value={
-                            descriptor() !== null
-                              ? String(descriptor()!.protocolVersion)
-                              : "—"
-                          }
-                          mono
-                        />
-                        <DiagnosticRow
-                          label="Server version"
-                          value={descriptor()?.version ?? "—"}
-                          mono
-                        />
-                        <DiagnosticRow
-                          label="Provider count"
-                          value={String(providers().length)}
-                          mono
-                        />
-                        <DiagnosticRow
-                          label="Project count"
-                          value={String(projects().length)}
-                          mono
-                        />
-                        <DiagnosticRow
-                          label="Thread count"
-                          value={String(threads().length)}
-                          mono
-                        />
-                        <DiagnosticRow
-                          label="Session max permission"
-                          value={
-                            activeConnection() !== null
-                              ? runtimeModeLabel(activeConnection()!.saved.maxRuntimeMode)
-                              : "—"
-                          }
-                        />
-                      </View>
-
-                      <UiErrorBanner message={connectionError()} />
+                    <View class="flex-row items-stretch gap-2.5 p-3.5">
+                      <UiStat label="Providers" value={String(providers().length)} mono />
+                      <UiStat label="Projects" value={String(projects().length)} mono />
+                      <UiStat label="Threads" value={String(threads().length)} mono />
                     </View>
-                  </If>
-                </SettingsCard>
+
+                    <View class="border-t border-border/50">
+                      <DiagnosticRow
+                        label="Environment ID"
+                        value={activeEnvironment()?.environmentId ?? "—"}
+                        mono
+                      />
+                      <DiagnosticRow
+                        label="Host : Port"
+                        value={
+                          activeEnvironment() !== null
+                            ? formatHostPort(activeEnvironment()!)
+                            : "—"
+                        }
+                        mono
+                      />
+                      <DiagnosticRow
+                        label="Connection state"
+                        value={connectionStatus().label}
+                      />
+                      <DiagnosticRow
+                        label="Protocol version"
+                        value={
+                          descriptor() !== null
+                            ? String(descriptor()!.protocolVersion)
+                            : "—"
+                        }
+                        mono
+                      />
+                      <DiagnosticRow
+                        label="Server version"
+                        value={descriptor()?.version ?? "—"}
+                        mono
+                      />
+                      <DiagnosticRow
+                        label="Provider count"
+                        value={String(providers().length)}
+                        mono
+                      />
+                      <DiagnosticRow
+                        label="Project count"
+                        value={String(projects().length)}
+                        mono
+                      />
+                      <DiagnosticRow
+                        label="Thread count"
+                        value={String(threads().length)}
+                        mono
+                      />
+                      <DiagnosticRow
+                        label="Session max permission"
+                        value={
+                          activeConnection() !== null
+                            ? runtimeModeLabel(activeConnection()!.saved.maxRuntimeMode)
+                            : "—"
+                        }
+                      />
+                    </View>
+
+                    <If when={connectionError() !== null}>
+                      <View class="border-t border-border/50 px-3.5 py-2.5">
+                        <UiErrorBanner message={connectionError()} />
+                      </View>
+                    </If>
+                  </SettingsGroup>
+                </If>
               </View>
             </If>
           </Scroll>

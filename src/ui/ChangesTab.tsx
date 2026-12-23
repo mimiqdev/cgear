@@ -26,7 +26,10 @@ import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChangesTabProps {
   registry: ClientRegistry;
+  onChangedFileCount?: (count: number) => void;
 }
+
+type DiffScope = "all" | "staged" | "unstaged";
 
 function vcsStatusLetter(status: GitChangeStatus): string {
   switch (status) {
@@ -366,6 +369,10 @@ export function ChangesTab(props: ChangesTabProps) {
   const commitBusy = signal(false);
   const commitResult = signal<string | null>(null);
 
+  const diffScope = signal<DiffScope>("all");
+  const wrapText = signal(true);
+  const filesOpen = signal(true);
+
   const selectedKey = signal<string | null>(null);
   const diff = signal<GitFilePatch | null>(null);
   const diffLoading = signal(false);
@@ -388,10 +395,41 @@ export function ChangesTab(props: ChangesTabProps) {
   const rows = computed(() => vcsEntryRows(status()));
   const unstagedRows = computed(() => rows().filter((row) => !row.staged));
   const stagedRows = computed(() => rows().filter((row) => row.staged));
+  const visibleUnstagedRows = computed(() =>
+    diffScope() === "staged" ? [] : unstagedRows(),
+  );
+  const visibleStagedRows = computed(() =>
+    diffScope() === "unstaged" ? [] : stagedRows(),
+  );
+  const visibleRows = computed(() =>
+    diffScope() === "staged"
+      ? visibleStagedRows()
+      : diffScope() === "unstaged"
+        ? visibleUnstagedRows()
+        : rows(),
+  );
   const diffLines = computed(() => {
     const patch = diff();
     if (patch === null) return [];
     return classifyDiffLines(patch.patch);
+  });
+  const diffStats = computed(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const line of diffLines()) {
+      if (line.kind === "add") additions += 1;
+      else if (line.kind === "del") deletions += 1;
+    }
+    return { additions, deletions };
+  });
+  const selectedStaged = computed(
+    () => selectedKey()?.startsWith("staged:") === true,
+  );
+  const selectedPath = computed(() => {
+    const key = selectedKey();
+    if (key === null) return null;
+    const separator = key.indexOf(":");
+    return separator === -1 ? key : key.slice(separator + 1);
   });
   const reviewDiffLines = computed(() => {
     const patch = diff();
@@ -439,6 +477,17 @@ export function ChangesTab(props: ChangesTabProps) {
     diffLoading.set(false);
   };
 
+  const setScope = (next: DiffScope) => {
+    if (diffScope() === next) return;
+    diffScope.set(next);
+    const key = selectedKey();
+    if (key === null) return;
+    const staged = key.startsWith("staged:");
+    if ((next === "staged" && !staged) || (next === "unstaged" && staged)) {
+      clearSelectedDiff();
+    }
+  };
+
   const refresh = async () => {
     const env = environmentId();
     const tid = threadId();
@@ -464,6 +513,13 @@ export function ChangesTab(props: ChangesTabProps) {
       checkpoints.set(nextCheckpoints);
       branches.set(nextBranches);
       branchError.set(branchFetchError);
+      const selected = selectedKey();
+      if (
+        selected !== null &&
+        !vcsEntryRows(nextStatus).some((row) => row.key === selected)
+      ) {
+        clearSelectedDiff();
+      }
     } catch (fetchError) {
       if (mine !== generation) return;
       error.set(describeError(fetchError));
@@ -490,6 +546,8 @@ export function ChangesTab(props: ChangesTabProps) {
     newBranchName.set("");
     commitMessage.set("");
     commitResult.set(null);
+    diffScope.set("all");
+    filesOpen.set(true);
     selectedKey.set(null);
     diff.set(null);
     diffError.set(null);
@@ -505,6 +563,11 @@ export function ChangesTab(props: ChangesTabProps) {
     if (env !== null && tid !== null) {
       void refresh();
     }
+  });
+
+  effect(() => {
+    const count = status()?.entries.length ?? 0;
+    props.onChangedFileCount?.(count);
   });
 
   const selectFile = async (row: VcsEntryRow) => {
@@ -814,14 +877,6 @@ export function ChangesTab(props: ChangesTabProps) {
           }}
           testID="vcs-new-branch-toggle"
         />
-        <UiIconButton
-          icon="refresh"
-          size="xs"
-          accessibilityLabel={loading() ? "Refreshing changes" : "Refresh changes"}
-          disabled={loading()}
-          onPress={() => void refresh()}
-          testID="vcs-refresh"
-        />
       </View>
 
       <If when={newBranchOpen()}>
@@ -855,25 +910,142 @@ export function ChangesTab(props: ChangesTabProps) {
         </View>
       </If>
 
-      <Scroll class="flex-1 min-h-0" contentClass="gap-2 p-2">
-        <UiErrorBanner message={error()} />
-        <UiErrorBanner message={actionError()} />
-
-        <If when={loading() && status() === null}>
-          <Text class="px-1 text-xs text-muted-foreground">Loading changes…</Text>
+      <View
+        class="shrink-0 h-9 border-b border-border/60 px-2 flex-row items-center gap-1.5"
+        testID="vcs-diff-toolbar"
+      >
+        <View
+          class="flex-row items-center gap-0.5 rounded-md bg-muted/60 p-0.5"
+          testID="vcs-scope-toggle"
+        >
+          <Button
+            selected={diffScope() === "all"}
+            onPress={() => setScope("all")}
+            accessibilityLabel="Show all changes"
+            testID="vcs-scope-all"
+            class="h-6 flex-row items-center rounded px-1.5 transition active:opacity-80"
+            classList={{
+              "bg-background text-foreground": diffScope() === "all",
+              "text-muted-foreground hover:text-foreground": diffScope() !== "all",
+            }}
+          >
+            <Text class="text-xs font-medium">All</Text>
+          </Button>
+          <Button
+            selected={diffScope() === "staged"}
+            onPress={() => setScope("staged")}
+            accessibilityLabel="Show staged changes"
+            testID="vcs-scope-staged"
+            class="h-6 flex-row items-center rounded px-1.5 transition active:opacity-80"
+            classList={{
+              "bg-background text-foreground": diffScope() === "staged",
+              "text-muted-foreground hover:text-foreground": diffScope() !== "staged",
+            }}
+          >
+            <Text class="text-xs font-medium">Staged</Text>
+          </Button>
+          <Button
+            selected={diffScope() === "unstaged"}
+            onPress={() => setScope("unstaged")}
+            accessibilityLabel="Show unstaged changes"
+            testID="vcs-scope-unstaged"
+            class="h-6 flex-row items-center rounded px-1.5 transition active:opacity-80"
+            classList={{
+              "bg-background text-foreground": diffScope() === "unstaged",
+              "text-muted-foreground hover:text-foreground": diffScope() !== "unstaged",
+            }}
+          >
+            <Text class="text-xs font-medium">Unstaged</Text>
+          </Button>
+        </View>
+        <View class="flex-1" />
+        <If when={diff() !== null && diff()?.binary !== true}>
+          <View
+            class="flex-row items-center gap-1"
+            testID="vcs-diff-stats"
+            accessibilityLabel={`${diffStats().additions} additions, ${diffStats().deletions} deletions`}
+          >
+            <Text class="text-xs font-mono font-medium text-emerald-600 dark:text-emerald-400">
+              {`+${diffStats().additions}`}
+            </Text>
+            <Text class="text-xs font-mono font-medium text-red-600 dark:text-red-400">
+              {`-${diffStats().deletions}`}
+            </Text>
+          </View>
         </If>
+        <UiIconButton
+          icon="wrapText"
+          size="xs"
+          active={wrapText()}
+          accessibilityLabel={wrapText() ? "Disable line wrapping" : "Enable line wrapping"}
+          onPress={() => wrapText.update((value) => !value)}
+          testID="vcs-wrap-toggle"
+        />
+        <UiIconButton
+          icon="refresh"
+          size="xs"
+          accessibilityLabel={loading() ? "Refreshing changes" : "Refresh changes"}
+          disabled={loading()}
+          onPress={() => void refresh()}
+          testID="vcs-refresh"
+        />
+      </View>
 
-        <If when={status() !== null && !loading() && rows().length === 0}>
-          <Text class="px-1 text-xs text-muted-foreground">No uncommitted changes.</Text>
-        </If>
+      <If when={error() !== null || actionError() !== null}>
+        <View class="shrink-0 gap-1 px-2 pt-1.5">
+          <UiErrorBanner message={error()} />
+          <UiErrorBanner message={actionError()} />
+        </View>
+      </If>
 
-        <If when={unstagedRows().length > 0}>
+      <View class="shrink-0 border-b border-border/60" testID="vcs-files-section">
+        <Button
+          onPress={() => filesOpen.update((open) => !open)}
+          accessibilityLabel={filesOpen() ? "Collapse changed files" : "Expand changed files"}
+          expanded={filesOpen()}
+          testID="vcs-files-toggle"
+          class="h-8 w-full flex-row items-center gap-1.5 px-2 transition hover:bg-accent/40 active:opacity-80"
+        >
+          <UiIcon
+            name={filesOpen() ? "chevronDown" : "chevronRight"}
+            class="size-3 shrink-0 tint-muted-foreground"
+          />
+          <Text class="text-xs font-medium text-muted-foreground">Changed files</Text>
+          <Text class="text-xs font-mono text-muted-foreground/60">
+            {`${visibleRows().length}`}
+          </Text>
+          <View class="flex-1" />
+          <If when={loading() && status() === null}>
+            <Text class="text-xs text-muted-foreground/60">Loading…</Text>
+          </If>
+        </Button>
+        <If when={filesOpen()}>
+          <Scroll
+            class="shrink-0"
+            style={{ maxHeight: 168 }}
+            contentClass="gap-0.5 px-1.5 pb-1.5"
+          >
+            <If when={loading() && status() === null}>
+              <Text class="px-1 py-1 text-xs text-muted-foreground">Loading changes…</Text>
+            </If>
+
+            <If when={status() !== null && !loading() && rows().length === 0}>
+              <Text class="px-1 py-1 text-xs text-muted-foreground">No uncommitted changes.</Text>
+            </If>
+
+            <If when={status() !== null && rows().length > 0 && visibleRows().length === 0}>
+              <Text class="px-1 py-1 text-xs text-muted-foreground">
+                {diffScope() === "staged" ? "No staged changes." : "No unstaged changes."}
+              </Text>
+            </If>
+
+            <If when={visibleUnstagedRows().length > 0}>
           <View class="gap-0.5">
             <Text class="px-1 text-xs font-medium text-muted-foreground">
-              {`Unstaged (${unstagedRows().length})`}
+              {`Unstaged (${visibleUnstagedRows().length})`}
             </Text>
             <View class="gap-0.5">
-              <Each of={unstagedRows()} key={(row) => row.key}>
+              <Each of={visibleUnstagedRows()} key={(row) => row.key}>
                 {(row) => (
                   <VcsFileRow
                     row={row}
@@ -893,13 +1065,13 @@ export function ChangesTab(props: ChangesTabProps) {
           </View>
         </If>
 
-        <If when={stagedRows().length > 0}>
+        <If when={visibleStagedRows().length > 0}>
           <View class="gap-0.5">
             <Text class="px-1 text-xs font-medium text-muted-foreground">
-              {`Staged (${stagedRows().length})`}
+              {`Staged (${visibleStagedRows().length})`}
             </Text>
             <View class="gap-0.5">
-              <Each of={stagedRows()} key={(row) => row.key}>
+              <Each of={visibleStagedRows()} key={(row) => row.key}>
                 {(row) => (
                   <VcsFileRow
                     row={row}
@@ -916,37 +1088,69 @@ export function ChangesTab(props: ChangesTabProps) {
                 )}
               </Each>
             </View>
+          </View>
+        </If>
+
+          </Scroll>
+        </If>
+      </View>
+
+      <View class="flex-1 min-h-0 flex-col" testID="vcs-diff-viewer">
+        <If when={selectedKey() === null}>
+          <View class="flex-1 items-center justify-center px-4">
+            <Text class="text-center text-xs text-muted-foreground/70">
+              Select a changed file to view its diff.
+            </Text>
           </View>
         </If>
 
         <If when={selectedKey() !== null}>
-          <View class="gap-1.5">
-            <Text class="px-1 text-xs font-medium text-muted-foreground">
-              {selectedKey()?.startsWith("staged:") ? "Staged diff" : "Unstaged diff"}
+          <View
+            class="shrink-0 h-8 border-b border-border/60 px-2 flex-row items-center gap-1.5"
+            testID="vcs-diff-header"
+          >
+            <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
+              {selectedPath() ?? ""}
             </Text>
-            <UiErrorBanner message={diffError()} />
-            <If when={diffLoading()}>
-              <Text class="px-1 text-xs text-muted-foreground">Loading diff…</Text>
+            <Text class="shrink-0 text-xs text-muted-foreground/70">
+              {selectedStaged() ? "Staged" : "Unstaged"}
+            </Text>
+          </View>
+          <If when={diffError() !== null}>
+            <View class="shrink-0 px-2 pt-1.5">
+              <UiErrorBanner message={diffError()} />
+            </View>
+          </If>
+          <If when={diffLoading()}>
+            <View class="flex-1 items-center justify-center">
+              <Text class="text-xs text-muted-foreground">Loading diff…</Text>
+            </View>
+          </If>
+          <If when={!diffLoading() && diff() !== null}>
+            <If when={diff()?.binary === true}>
+              <View class="flex-1 items-center justify-center px-4">
+                <Text class="text-center text-xs text-muted-foreground">
+                  Binary file cannot be shown as text.
+                </Text>
+              </View>
             </If>
-            <If when={diff() !== null}>
-              <View class="gap-1.5">
-                <If when={diff()?.binary === true}>
-                  <Text class="px-1 text-xs text-muted-foreground">
-                    Binary file cannot be shown as text.
-                  </Text>
-                </If>
-                <If when={diff()?.truncated === true}>
+            <If when={diff()?.binary !== true}>
+              <If when={diff()?.truncated === true}>
+                <View class="shrink-0 px-2 pt-1.5">
                   <UiErrorBanner
                     tone="warning"
                     message="This diff is truncated by the server."
                   />
-                </If>
-                <If when={diff()?.binary !== true && diffLines().length === 0}>
-                  <Text class="px-1 text-xs text-muted-foreground">No diff output.</Text>
-                </If>
-                <If when={diff()?.binary !== true && reviewDiffLines().length > 0}>
-                  <View class="overflow-hidden rounded-md border border-border/60 bg-background">
-                    <Scroll style={{ maxHeight: 320 }} contentClass="py-1">
+                </View>
+              </If>
+              <If when={diffLines().length === 0}>
+                <View class="flex-1 items-center justify-center px-4">
+                  <Text class="text-center text-xs text-muted-foreground">No diff output.</Text>
+                </View>
+              </If>
+              <If when={reviewDiffLines().length > 0}>
+                <Scroll class="flex-1 min-h-0" contentClass="py-1">
                       <View class="min-w-full">
                         <Each of={reviewDiffLines()} key="index">
                           {(line) => {
@@ -998,7 +1202,10 @@ export function ChangesTab(props: ChangesTabProps) {
                                     </Text>
                                     <Text
                                       class="flex-1 min-w-0 text-xs font-mono select-text"
-                                      classList={diffLineClassList(line().kind, highlighted())}
+                                      classList={{
+                                        ...diffLineClassList(line().kind, highlighted()),
+                                        "whitespace-nowrap": !wrapText(),
+                                      }}
                                     >
                                       {line().text === "" ? " " : line().text}
                                     </Text>
@@ -1008,7 +1215,10 @@ export function ChangesTab(props: ChangesTabProps) {
                                   <View class="px-2" classList={diffLineClassList(line().kind)}>
                                     <Text
                                       class="text-xs font-mono select-text"
-                                      classList={diffLineClassList(line().kind)}
+                                      classList={{
+                                        ...diffLineClassList(line().kind),
+                                        "whitespace-nowrap": !wrapText(),
+                                      }}
                                     >
                                       {line().text === "" ? " " : line().text}
                                     </Text>
@@ -1062,13 +1272,17 @@ export function ChangesTab(props: ChangesTabProps) {
                         </Each>
                       </View>
                     </Scroll>
-                  </View>
-                </If>
-              </View>
+              </If>
             </If>
-          </View>
+          </If>
         </If>
+      </View>
 
+      <Scroll
+        class="shrink-0 border-t border-border/60"
+        style={{ maxHeight: 230 }}
+        contentClass="gap-2 p-2"
+      >
         <View
           class="gap-1.5 rounded-md border border-border/60 bg-muted/20 p-2"
           testID="vcs-review-panel"

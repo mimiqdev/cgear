@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Dialog, Input } from "nsh/base";
 
 import type { EnvironmentId, ProjectId, ThreadId } from "../contracts";
@@ -88,10 +88,17 @@ function matchesQuery(
     .every((part) => haystack.includes(part));
 }
 
+interface PaletteRow {
+  readonly key: string;
+  readonly disabled: boolean;
+  readonly run: () => void;
+}
+
 export function CommandPalette(props: CommandPaletteProps) {
   const query = signal("");
   const actionError = signal<string | null>(null);
   const actionBusy = signal<string | null>(null);
+  const selectedIndex = signal(0);
 
   const normalizedQuery = computed(() => query().trim().toLowerCase());
 
@@ -295,29 +302,92 @@ export function CommandPalette(props: CommandPaletteProps) {
     );
   });
 
-  effect(() => {
-    if (!props.open) {
-      query.set("");
-      actionError.set(null);
+  const rows = computed<PaletteRow[]>(() => {
+    const list: PaletteRow[] = [];
+    for (const item of threadItems()) {
+      list.push({ key: item.key, disabled: false, run: () => selectThread(item) });
     }
+    for (const item of projectItems()) {
+      list.push({ key: item.key, disabled: false, run: () => selectProject(item) });
+    }
+    for (const item of actionItems()) {
+      list.push({ key: item.key, disabled: item.disabled, run: item.run });
+    }
+    return list;
   });
 
-  const activateFirstMatch = () => {
-    const thread = threadItems()[0];
-    if (thread !== undefined) {
-      selectThread(thread);
-      return;
-    }
-    const project = projectItems()[0];
-    if (project !== undefined) {
-      selectProject(project);
-      return;
-    }
-    const action = actionItems()[0];
-    if (action !== undefined && !action.disabled) {
-      action.run();
-    }
+  const effectiveIndex = computed(() => {
+    const count = rows().length;
+    if (count === 0) return 0;
+    return Math.min(Math.max(selectedIndex(), 0), count - 1);
+  });
+
+  const moveSelection = (delta: number) => {
+    const count = rows().length;
+    if (count === 0) return;
+    selectedIndex.set((effectiveIndex() + delta + count) % count);
   };
+
+  const activateSelected = () => {
+    const list = rows();
+    if (list.length === 0) return;
+    const row = list[effectiveIndex()];
+    if (row !== undefined && !row.disabled) row.run();
+  };
+
+  const isRowSelected = (index: number): boolean => effectiveIndex() === index;
+
+  const projectRowOffset = computed(() => threadItems().length);
+  const actionRowOffset = computed(() => threadItems().length + projectItems().length);
+
+  const win = globalThis as unknown as {
+    addEventListener?: (type: string, fn: (event: unknown) => void) => void;
+    removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  };
+
+  effect(() => {
+    const open = props.open;
+    if (!open) {
+      query.set("");
+      actionError.set(null);
+      selectedIndex.set(0);
+      return;
+    }
+    selectedIndex.set(0);
+    if (
+      typeof win.addEventListener !== "function" ||
+      typeof win.removeEventListener !== "function"
+    ) {
+      return;
+    }
+    const onKeyDown = (raw: unknown) => {
+      const event = raw as {
+        key?: string;
+        isComposing?: boolean;
+        defaultPrevented?: boolean;
+        metaKey?: boolean;
+        ctrlKey?: boolean;
+        altKey?: boolean;
+        preventDefault?: () => void;
+      };
+      if (event.isComposing) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const key = event.key ?? "";
+      if (key === "ArrowDown") {
+        event.preventDefault?.();
+        moveSelection(1);
+      } else if (key === "ArrowUp") {
+        event.preventDefault?.();
+        moveSelection(-1);
+      } else if (key === "Enter") {
+        if (event.defaultPrevented) return;
+        event.preventDefault?.();
+        activateSelected();
+      }
+    };
+    win.addEventListener("keydown", onKeyDown);
+    cleanup(() => win.removeEventListener?.("keydown", onKeyDown));
+  });
 
   const hasMatches = computed(
     () =>
@@ -344,9 +414,15 @@ export function CommandPalette(props: CommandPaletteProps) {
             value={query()}
             onChange={({ value }) => {
               query.set(value);
+              selectedIndex.set(0);
               actionError.set(null);
             }}
-            onSubmit={() => activateFirstMatch()}
+            onSubmit={() => activateSelected()}
+            onKeyDown={(event) => {
+              if (event.isComposing) return;
+              if (event.key === "ArrowDown") moveSelection(1);
+              else if (event.key === "ArrowUp") moveSelection(-1);
+            }}
             placeholder="Search threads, projects, branches, and actions…"
             autoFocus={props.open}
             autoCapitalize="none"
@@ -383,12 +459,18 @@ export function CommandPalette(props: CommandPaletteProps) {
                 {`Threads (${threadItems().length})`}
               </Text>
               <Each of={threadItems()} key={(item) => item.key}>
-                {(item) => (
+                {(item, index) => (
                   <Button
                     onPress={() => selectThread(item())}
+                    onMouseEnter={() => selectedIndex.set(index())}
+                    selected={isRowSelected(index())}
                     accessibilityLabel={`Open thread ${item().title} on ${item().environmentName}`}
                     testID={`command-palette-thread-${item().threadId}`}
-                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent/60 active:opacity-80"
+                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80"
+                    classList={{
+                      "bg-accent text-accent-foreground": isRowSelected(index()),
+                      "hover:bg-accent/60": !isRowSelected(index()),
+                    }}
                   >
                     <If when={item().unread}>
                       <View class="size-1.5 shrink-0 rounded-full bg-primary" />
@@ -427,12 +509,18 @@ export function CommandPalette(props: CommandPaletteProps) {
                 {`Projects (${projectItems().length})`}
               </Text>
               <Each of={projectItems()} key={(item) => item.key}>
-                {(item) => (
+                {(item, index) => (
                   <Button
                     onPress={() => selectProject(item())}
+                    onMouseEnter={() => selectedIndex.set(projectRowOffset() + index())}
+                    selected={isRowSelected(projectRowOffset() + index())}
                     accessibilityLabel={`Open project ${item().title} on ${item().environmentName}`}
                     testID={`command-palette-project-${item().projectId}`}
-                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent/60 active:opacity-80"
+                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80"
+                    classList={{
+                      "bg-accent text-accent-foreground": isRowSelected(projectRowOffset() + index()),
+                      "hover:bg-accent/60": !isRowSelected(projectRowOffset() + index()),
+                    }}
                   >
                     <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
                     <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
@@ -453,15 +541,21 @@ export function CommandPalette(props: CommandPaletteProps) {
                 Quick actions
               </Text>
               <Each of={actionItems()} key={(item) => item.key}>
-                {(item) => (
+                {(item, index) => (
                   <Button
                     onPress={() => {
                       if (!item().disabled) item().run();
                     }}
+                    onMouseEnter={() => selectedIndex.set(actionRowOffset() + index())}
+                    selected={isRowSelected(actionRowOffset() + index())}
                     disabled={item().disabled}
                     accessibilityLabel={item().title}
                     testID={`command-palette-action-${item().key}`}
-                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent/60 active:opacity-80 disabled:opacity-40"
+                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80 disabled:opacity-40"
+                    classList={{
+                      "bg-accent text-accent-foreground": isRowSelected(actionRowOffset() + index()),
+                      "hover:bg-accent/60": !isRowSelected(actionRowOffset() + index()),
+                    }}
                   >
                     <UiIcon name="command" class="size-3.5 shrink-0 tint-muted-foreground" />
                     <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
@@ -500,11 +594,12 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
         </Scroll>
 
-        <View class="shrink-0 h-9 border-t border-border/60 px-3.5 flex-row items-center justify-between">
-          <Text class="text-xs text-muted-foreground/70">
-            Enter opens the first match
-          </Text>
-          <Text class="text-xs text-muted-foreground/70">Esc closes</Text>
+        <View class="shrink-0 border-t border-border/60 px-3 py-1.5 flex-row items-center justify-between text-[11px] text-muted-foreground">
+          <View class="flex-row items-center gap-3">
+            <Text class="text-[11px] text-muted-foreground">↑↓ Navigate</Text>
+            <Text class="text-[11px] text-muted-foreground">↵ Select</Text>
+          </View>
+          <Text class="text-[11px] text-muted-foreground">Esc Close</Text>
         </View>
       </View>
     </Dialog>

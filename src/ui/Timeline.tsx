@@ -7,6 +7,7 @@ import type {
   DelegatedTaskRecord,
   RunId,
   RunRecord,
+  ThreadId,
   ToolCallStatus,
   TurnItem,
 } from "../contracts";
@@ -26,7 +27,10 @@ export type QuotedSnippet = { text: string; author: string };
 
 export interface TimelineProps {
   registry: ClientRegistry;
+  threadId?: ThreadId | null;
+  embedded?: boolean;
   onOpenFile?: (path: string) => void;
+  onOpenSubagent?: (childThreadId: ThreadId) => void;
   onQuoteText?: (quote: QuotedSnippet) => void;
 }
 
@@ -37,6 +41,36 @@ type ToolCallItem = Extract<TurnItem, { type: "tool_call" }>;
 type RuntimeRequestItem = Extract<TurnItem, { type: "runtime_request" }>;
 type ErrorItem = Extract<TurnItem, { type: "error" }>;
 type SystemNoteItem = Extract<TurnItem, { type: "system_note" }>;
+type WorkLogItem = ReasoningItem | ToolCallItem;
+type NonWorkLogItem = Exclude<TurnItem, WorkLogItem>;
+
+type ToolCallCategory = "read" | "search" | "edit" | "command" | "tool";
+
+type TimelineSegment =
+  | {
+      kind: "work_group";
+      key: string;
+      items: WorkLogItem[];
+      lastId: string;
+      runId: RunId | null;
+      running: boolean;
+      hasFailure: boolean;
+      summary: string;
+      liveLabel: string;
+      liveIcon: IconName;
+      hasSearchMatch: boolean;
+      hasActiveSearchMatch: boolean;
+      spacingClass: string;
+    }
+  | {
+      kind: "item";
+      key: string;
+      item: NonWorkLogItem;
+      groupedWithPrevious: boolean;
+      groupedWithNext: boolean;
+      isLatestAssistant: boolean;
+      spacingClass: string;
+    };
 
 function formatTokenCount(count: number): string {
   if (count >= 1_000_000) {
@@ -46,6 +80,36 @@ function formatTokenCount(count: number): string {
     return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
   }
   return `${Math.max(0, Math.round(count))}`;
+}
+
+function formatRelativeTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const diffSec = Math.round((Date.now() - date.getTime()) / 1000);
+  if (diffSec < 45) return "just now";
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHour = Math.round(diffMin / 60);
+  if (diffHour < 24) return `${diffHour}h ago`;
+  return formatClock(iso);
+}
+
+function handleMarkdownLink(url: string, onOpenFile?: (path: string) => void): void {
+  const trimmed = url.trim();
+  if (trimmed === "") return;
+  if (/^https?:\/\//i.test(trimmed)) {
+    const win = (
+      globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
+    ).open;
+    if (typeof win === "function") {
+      win(trimmed, "_blank", "noopener,noreferrer");
+    }
+    return;
+  }
+  if (onOpenFile !== undefined) {
+    const filePath = trimmed.replace(/^file:\/\//i, "");
+    if (filePath !== "") onOpenFile(filePath);
+  }
 }
 
 function userMessageAuthor(item: UserMessageItem): string {
@@ -119,6 +183,120 @@ function firstLinePreview(text: string, maxLen = 96): string {
     .find((entry) => entry !== "");
   if (line === undefined) return "";
   return line.length > maxLen ? `${line.slice(0, maxLen)}…` : line;
+}
+
+function isWorkLogItem(item: TurnItem): item is WorkLogItem {
+  return item.type === "reasoning" || item.type === "tool_call";
+}
+
+function classifyToolCall(item: ToolCallItem): ToolCallCategory {
+  const name = item.toolName.toLowerCase();
+  if (
+    extractToolCommand(item.input) !== null ||
+    /^(bash|sh|shell|exec|terminal|cmd|run_command|command|run)/.test(name) ||
+    /shell|exec|command|terminal/.test(name)
+  ) {
+    return "command";
+  }
+  if (/edit|write|patch|replace|create_file|delete|remove|insert|modify|update_file/.test(name)) {
+    return "edit";
+  }
+  if (/search|grep|rg|find|glob|list_dir|list_files|browse|query|lookup/.test(name)) {
+    return "search";
+  }
+  if (/read|cat|view|open_file|get_file|inspect|stat|fetch/.test(name)) {
+    return "read";
+  }
+  return "tool";
+}
+
+function summarizeWorkGroup(entries: readonly WorkLogItem[]): {
+  summary: string;
+  running: boolean;
+  hasFailure: boolean;
+  liveLabel: string;
+  liveIcon: IconName;
+} {
+  let reads = 0;
+  let searches = 0;
+  let edits = 0;
+  let commands = 0;
+  let tools = 0;
+  let thoughts = 0;
+  let running = false;
+  let hasFailure = false;
+  let activeEntry: WorkLogItem | null = null;
+
+  for (const entry of entries) {
+    if (entry.type === "reasoning") {
+      thoughts += 1;
+      if (entry.streaming) {
+        running = true;
+        activeEntry = entry;
+      }
+    } else {
+      const category = classifyToolCall(entry);
+      if (category === "read") reads += 1;
+      else if (category === "search") searches += 1;
+      else if (category === "edit") edits += 1;
+      else if (category === "command") commands += 1;
+      else tools += 1;
+
+      if (entry.status === "inProgress" || entry.status === "pending") {
+        running = true;
+        activeEntry = entry;
+      }
+      if (entry.status === "failed" || (entry.exitCode !== undefined && entry.exitCode !== 0)) {
+        hasFailure = true;
+      }
+    }
+  }
+
+  const toolCount = reads + searches + edits + commands + tools;
+  let summary: string;
+  if (toolCount === 0) {
+    summary = thoughts > 1 ? `Thought · ${thoughts} steps` : "Thought";
+  } else if (reads === 0 && searches === 0 && edits === 0 && commands === 0) {
+    summary =
+      thoughts > 0
+        ? `Thought · ${tools} tool call${tools === 1 ? "" : "s"}`
+        : `Ran ${tools} tool call${tools === 1 ? "" : "s"}`;
+  } else {
+    const parts: string[] = [];
+    if (reads > 0) parts.push(`explored ${reads} file${reads === 1 ? "" : "s"}`);
+    if (searches > 0) parts.push(`searched ${searches} time${searches === 1 ? "" : "s"}`);
+    if (edits > 0) parts.push(`edited ${edits} file${edits === 1 ? "" : "s"}`);
+    if (commands > 0) parts.push(`ran ${commands} command${commands === 1 ? "" : "s"}`);
+    if (tools > 0) parts.push(`used ${tools} tool${tools === 1 ? "" : "s"}`);
+    const joined = parts.join(", ");
+    summary = joined.charAt(0).toUpperCase() + joined.slice(1);
+  }
+
+  const fallbackEntry = activeEntry ?? entries[entries.length - 1] ?? null;
+  let liveLabel = "Working…";
+  let liveIcon: IconName = "sparkles";
+  if (fallbackEntry !== null) {
+    if (fallbackEntry.type === "reasoning") {
+      liveLabel = fallbackEntry.streaming ? "Thinking…" : "Thought";
+      liveIcon = "sparkles";
+    } else {
+      const cmd = extractToolCommand(fallbackEntry.input);
+      const paths = extractToolPaths(fallbackEntry.input);
+      if (cmd !== null) {
+        const preview = cmd.length > 72 ? `${cmd.slice(0, 72)}…` : cmd;
+        liveLabel = `Running ${preview}…`;
+        liveIcon = "terminal";
+      } else if (paths[0] !== undefined) {
+        liveLabel = `Running ${fallbackEntry.toolName} ${paths[0]}…`;
+        liveIcon = "fileCode";
+      } else {
+        liveLabel = `Running ${fallbackEntry.toolName}…`;
+        liveIcon = "wrench";
+      }
+    }
+  }
+
+  return { summary, running, hasFailure, liveLabel, liveIcon };
 }
 
 function toolStatusDotClass(status: ToolCallStatus): Record<string, boolean> {
@@ -225,6 +403,7 @@ export function Timeline(props: TimelineProps) {
   const searchQuery = signal("");
   const activeMatchIndex = signal(0);
   const selectionQuote = signal<string | null>(null);
+  const expandedWorkGroups = signal<Record<string, boolean>>({});
   let bottomAnchor: ViewRef | undefined;
   let lastThreadId: string | null = null;
   let ignoreSubmitFromShiftEnter = false;
@@ -243,13 +422,20 @@ export function Timeline(props: TimelineProps) {
     if (envId === null) return null;
     return props.registry.attachmentUrl(envId, attachment.id);
   };
-  const detail = computed(() => store()?.activeThreadDetail() ?? null);
+
+  const targetThreadId = computed<ThreadId | null>(() =>
+    props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),
+  );
+  const detail = computed(() => {
+    const id = targetThreadId();
+    return id !== null ? (store()?.getThreadDetail(id) ?? null) : null;
+  });
   const thread = computed(() => {
     const currentDetail = detail();
     if (currentDetail !== null) return currentDetail.thread;
-    const activeThreadId = props.registry.activeThreadId();
-    if (activeThreadId === null) return null;
-    return store()?.threads().find((entry) => entry.id === activeThreadId) ?? null;
+    const id = targetThreadId();
+    if (id === null) return null;
+    return store()?.threads().find((entry) => entry.id === id) ?? null;
   });
   const items = computed(() => detail()?.items ?? []);
   const runsById = computed(() => {
@@ -278,6 +464,17 @@ export function Timeline(props: TimelineProps) {
       }
     }
     return map;
+  });
+
+  const latestAssistantId = computed<string | null>(() => {
+    const list = items();
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const entry = list[i];
+      if (entry !== undefined && entry.type === "assistant_message") {
+        return entry.id;
+      }
+    }
+    return null;
   });
 
   const delegatedTasksByParentRun = computed(() => {
@@ -316,12 +513,96 @@ export function Timeline(props: TimelineProps) {
     if (ids.length === 0) return null;
     return ids[activeSearchMatchIndex()] ?? null;
   });
+
+  const segments = computed<TimelineSegment[]>(() => {
+    const list = items();
+    const matches = searchMatchSet();
+    const activeMatch = activeSearchMatchId();
+    const latestAsst = latestAssistantId();
+
+    const raw: Array<
+      | { kind: "work_group"; items: WorkLogItem[] }
+      | { kind: "item"; item: NonWorkLogItem }
+    > = [];
+
+    for (const item of list) {
+      if (isWorkLogItem(item)) {
+        const prev = raw[raw.length - 1];
+        if (prev !== undefined && prev.kind === "work_group") {
+          prev.items.push(item);
+        } else {
+          raw.push({ kind: "work_group", items: [item] });
+        }
+      } else {
+        raw.push({ kind: "item", item });
+      }
+    }
+
+    return raw.map((entry, index): TimelineSegment => {
+      const prev = raw[index - 1];
+      const next = raw[index + 1];
+      const isLast = index === raw.length - 1;
+
+      if (entry.kind === "work_group") {
+        const first = entry.items[0]!;
+        const last = entry.items[entry.items.length - 1]!;
+        const meta = summarizeWorkGroup(entry.items);
+        const hasSearchMatch = entry.items.some((it) => matches.has(it.id));
+        const hasActiveSearchMatch = entry.items.some((it) => activeMatch === it.id);
+        const spacingClass = isLast
+          ? "mb-0"
+          : next?.kind === "item" && next.item.type === "assistant_message"
+            ? "mb-2"
+            : "mb-4";
+        return {
+          kind: "work_group",
+          key: `wg:${first.id}`,
+          items: entry.items,
+          lastId: last.id,
+          runId: last.runId,
+          running: meta.running,
+          hasFailure: meta.hasFailure,
+          summary: meta.summary,
+          liveLabel: meta.liveLabel,
+          liveIcon: meta.liveIcon,
+          hasSearchMatch,
+          hasActiveSearchMatch,
+          spacingClass,
+        };
+      }
+
+      const isUser = entry.item.type === "user_message";
+      const groupedWithPrevious =
+        isUser && prev !== undefined && prev.kind === "item" && prev.item.type === "user_message";
+      const groupedWithNext =
+        isUser && next !== undefined && next.kind === "item" && next.item.type === "user_message";
+      const spacingClass = isLast ? "mb-0" : groupedWithNext ? "mb-1" : "mb-4";
+
+      return {
+        kind: "item",
+        key: entry.item.id,
+        item: entry.item,
+        groupedWithPrevious,
+        groupedWithNext,
+        isLatestAssistant: entry.item.type === "assistant_message" && entry.item.id === latestAsst,
+        spacingClass,
+      };
+    });
+  });
+
   const selectionPreview = computed(() => {
     const text = selectionQuote();
     if (text === null) return "";
     const collapsed = text.replace(/\s+/g, " ").trim();
     return collapsed.length > 72 ? `${collapsed.slice(0, 72)}…` : collapsed;
   });
+
+  const toggleWorkGroup = (groupKey: string) => {
+    expandedWorkGroups.update((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  };
 
   const openSearch = () => {
     searchOpen.set(true);
@@ -434,7 +715,9 @@ export function Timeline(props: TimelineProps) {
     browserGlobal.addEventListener("pointerup", refreshSelectionQuote);
     browserGlobal.addEventListener("mouseup", refreshSelectionQuote);
     browserGlobal.addEventListener("selectionchange", refreshSelectionQuote);
-    browserGlobal.addEventListener("keydown", onGlobalKeyDown);
+    if (props.embedded !== true) {
+      browserGlobal.addEventListener("keydown", onGlobalKeyDown);
+    }
   }
   const browserDocument = browserGlobal.document;
   if (browserDocument !== undefined && typeof browserDocument.addEventListener === "function") {
@@ -444,7 +727,9 @@ export function Timeline(props: TimelineProps) {
     browserGlobal.removeEventListener?.("pointerup", refreshSelectionQuote);
     browserGlobal.removeEventListener?.("mouseup", refreshSelectionQuote);
     browserGlobal.removeEventListener?.("selectionchange", refreshSelectionQuote);
-    browserGlobal.removeEventListener?.("keydown", onGlobalKeyDown);
+    if (props.embedded !== true) {
+      browserGlobal.removeEventListener?.("keydown", onGlobalKeyDown);
+    }
     browserDocument?.removeEventListener?.("selectionchange", refreshSelectionQuote);
     if (ignoreSubmitTimer !== null) {
       clearTimeout(ignoreSubmitTimer);
@@ -453,7 +738,7 @@ export function Timeline(props: TimelineProps) {
   });
 
   effect(() => {
-    const activeThreadId = props.registry.activeThreadId();
+    const activeThreadId = targetThreadId();
     if (activeThreadId !== lastThreadId) {
       lastThreadId = activeThreadId;
       stickToBottom.set(true);
@@ -463,11 +748,11 @@ export function Timeline(props: TimelineProps) {
       searchQuery.set("");
       activeMatchIndex.set(0);
       selectionQuote.set(null);
+      expandedWorkGroups.set({});
     }
   });
 
   effect(() => {
-    // Follow the latest output as it streams in while the reader rests at the bottom.
     const list = items();
     if (list.length > 0 && stickToBottom()) {
       bottomAnchor?.reveal({ vertical: "end", animated: false });
@@ -511,20 +796,20 @@ export function Timeline(props: TimelineProps) {
     return true;
   };
 
-  const delegatedTasksAfterItem = (item: TurnItem): DelegatedTaskRecord[] => {
-    if (item.runId === null) return [];
-    if (lastItemIdByRun().get(item.runId) !== item.id) return [];
-    return delegatedTasksByParentRun().get(item.runId) ?? [];
+  const delegatedTasksAfterId = (itemId: string, runId: RunId | null): DelegatedTaskRecord[] => {
+    if (runId === null) return [];
+    if (lastItemIdByRun().get(runId) !== itemId) return [];
+    return delegatedTasksByParentRun().get(runId) ?? [];
   };
 
   return (
     <View class="flex-1 min-h-0 flex-col relative bg-background">
       <If when={searchOpen()}>
         <View
-          class="shrink-0 border-b border-border/60 bg-background/95 px-6 py-1.5"
+          class="shrink-0 border-b border-border/60 bg-background/95 px-5 py-1.5"
           testID="timeline-search-bar"
         >
-          <View class="w-full self-center flex-row items-center gap-1.5" style={{ maxWidth: 780 }}>
+          <View class="w-full self-center flex-row items-center gap-1.5" style={{ maxWidth: 736 }}>
             <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
             <Input
               value={searchQuery()}
@@ -607,13 +892,17 @@ export function Timeline(props: TimelineProps) {
         testID="timeline-scroll"
       >
         <View
-          class="w-full self-center gap-5 px-6 py-6"
-          style={{ maxWidth: 780 }}
+          class={props.embedded === true ? "w-full px-3.5 py-3" : "w-full self-center px-5 py-5"}
+          style={props.embedded === true ? undefined : { maxWidth: 736 }}
         >
-          <UiErrorBanner message={forkError()} />
+          <If when={forkError() !== null}>
+            <View class="mb-4">
+              <UiErrorBanner message={forkError()} />
+            </View>
+          </If>
 
           <If when={thread()?.status === "interrupted"}>
-            <View class="flex-row items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
+            <View class="mb-4 flex-row items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
               <View class="mt-1.5 size-1.5 shrink-0 rounded-full bg-amber-500" />
               <View class="flex-1 gap-0.5">
                 <Text class="text-xs font-medium text-foreground">
@@ -633,7 +922,7 @@ export function Timeline(props: TimelineProps) {
               (thread()?.lastError ?? "") !== ""
             }
           >
-            <View class="flex-row items-start gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2">
+            <View class="mb-4 flex-row items-start gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2">
               <View class="mt-1.5 size-1.5 shrink-0 rounded-full bg-red-500" />
               <Text class="flex-1 text-xs text-red-800 dark:text-red-200 select-text">
                 {thread()?.lastError}
@@ -641,7 +930,7 @@ export function Timeline(props: TimelineProps) {
             </View>
           </If>
 
-          <If when={items().length === 0 && orphanDelegatedTasks().length === 0}>
+          <If when={segments().length === 0 && orphanDelegatedTasks().length === 0}>
             <View class="items-center gap-1.5 px-4 py-16">
               <UiIcon name="sparkles" class="size-5 shrink-0 tint-muted-foreground opacity-60" />
               <Text class="text-sm font-medium text-foreground">No messages yet</Text>
@@ -651,54 +940,126 @@ export function Timeline(props: TimelineProps) {
             </View>
           </If>
 
-          <Each of={items()} key={(item) => item.id}>
-            {(item) => (
-              <View
-                class="gap-2 rounded-lg"
-                classList={{
-                  "ring-1 ring-amber-500/50 bg-amber-500/5":
-                    searchMatchSet().has(item().id) && activeSearchMatchId() !== item().id,
-                  "ring-2 ring-primary/60 bg-amber-500/5": activeSearchMatchId() === item().id,
-                }}
-              >
-                <TimelineItem
-                  item={item}
-                  onOpenFile={props.onOpenFile}
-                  onQuoteText={props.onQuoteText}
-                  resolveImageSrc={resolveAttachmentImageSrc}
-                  onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
-                  runsById={runsById}
-                  showFork={canForkItem(item())}
-                  forking={item().runId !== null && forkingRunId() === item().runId}
-                  onFork={() => {
-                    const runId = item().runId;
-                    if (runId !== null) void forkFromRun(runId);
-                  }}
-                />
-                <If when={delegatedTasksAfterItem(item()).length > 0}>
-                  <View class="gap-1.5">
-                    <Each of={delegatedTasksAfterItem(item())} key={(task) => task.taskId}>
-                      {(task) => (
-                        <DelegatedTaskRow
-                          task={task}
-                          onOpenChild={() => props.registry.selectThread(task().childThreadId)}
+          <Each of={segments()} key={(seg) => seg.key}>
+            {(seg) => (
+              <View class={seg().spacingClass}>
+                <If when={seg().kind === "work_group"}>
+                  {() => {
+                    const group = computed(
+                      () => seg() as Extract<TimelineSegment, { kind: "work_group" }>,
+                    );
+                    const tasks = computed(() =>
+                      delegatedTasksAfterId(group().lastId, group().runId),
+                    );
+                    return (
+                      <View class="gap-2">
+                        <WorkGroupView
+                          group={group}
+                          expanded={computed(() => expandedWorkGroups()[group().key] === true)}
+                          onToggle={() => toggleWorkGroup(group().key)}
+                          onOpenFile={props.onOpenFile}
                         />
-                      )}
-                    </Each>
-                  </View>
+                        <If when={tasks().length > 0}>
+                          <View class="gap-1.5">
+                            <Each of={tasks()} key={(task) => task.taskId}>
+                              {(task) => (
+                                <DelegatedTaskRow
+                                  task={task}
+                                  onOpenChild={() => {
+                                    const childId = task().childThreadId;
+                                    if (props.onOpenSubagent !== undefined) {
+                                      props.onOpenSubagent(childId);
+                                    } else {
+                                      props.registry.selectThread(childId);
+                                    }
+                                  }}
+                                />
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </If>
+                <If when={seg().kind === "item"}>
+                  {() => {
+                    const entry = computed(
+                      () => seg() as Extract<TimelineSegment, { kind: "item" }>,
+                    );
+                    const item = computed(() => entry().item);
+                    const tasks = computed(() =>
+                      delegatedTasksAfterId(item().id, item().runId),
+                    );
+                    return (
+                      <View
+                        class="gap-2 rounded-lg"
+                        classList={{
+                          "ring-1 ring-amber-500/50 bg-amber-500/5":
+                            searchMatchSet().has(item().id) && activeSearchMatchId() !== item().id,
+                          "ring-2 ring-primary/60 bg-amber-500/5":
+                            activeSearchMatchId() === item().id,
+                        }}
+                      >
+                        <NonWorkTimelineItem
+                          item={item}
+                          groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
+                          groupedWithNext={computed(() => entry().groupedWithNext)}
+                          isLatestAssistant={computed(() => entry().isLatestAssistant)}
+                          onOpenFile={props.onOpenFile}
+                          onQuoteText={props.onQuoteText}
+                          resolveImageSrc={resolveAttachmentImageSrc}
+                          onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
+                          runsById={runsById}
+                          showFork={canForkItem(item())}
+                          forking={item().runId !== null && forkingRunId() === item().runId}
+                          onFork={() => {
+                            const runId = item().runId;
+                            if (runId !== null) void forkFromRun(runId);
+                          }}
+                        />
+                        <If when={tasks().length > 0}>
+                          <View class="gap-1.5">
+                            <Each of={tasks()} key={(task) => task.taskId}>
+                              {(task) => (
+                                <DelegatedTaskRow
+                                  task={task}
+                                  onOpenChild={() => {
+                                    const childId = task().childThreadId;
+                                    if (props.onOpenSubagent !== undefined) {
+                                      props.onOpenSubagent(childId);
+                                    } else {
+                                      props.registry.selectThread(childId);
+                                    }
+                                  }}
+                                />
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+                      </View>
+                    );
+                  }}
                 </If>
               </View>
             )}
           </Each>
 
           <If when={orphanDelegatedTasks().length > 0}>
-            <View class="gap-1.5">
+            <View class="mt-4 gap-1.5">
               <Text class="text-xs font-medium text-muted-foreground">Delegated tasks</Text>
               <Each of={orphanDelegatedTasks()} key={(task) => task.taskId}>
                 {(task) => (
                   <DelegatedTaskRow
                     task={task}
-                    onOpenChild={() => props.registry.selectThread(task().childThreadId)}
+                    onOpenChild={() => {
+                      const childId = task().childThreadId;
+                      if (props.onOpenSubagent !== undefined) {
+                        props.onOpenSubagent(childId);
+                      } else {
+                        props.registry.selectThread(childId);
+                      }
+                    }}
                   />
                 )}
               </Each>
@@ -739,9 +1100,9 @@ export function Timeline(props: TimelineProps) {
             onPress={jumpToLatest}
             accessibilityLabel="Jump to latest message"
             testID="timeline-jump-latest"
-            class="flex-row items-center gap-1.5 rounded-full border border-border/80 bg-background/95 px-3 py-1 shadow-sm hover:bg-accent active:opacity-80"
+            class="size-8 items-center justify-center rounded-full border border-border/80 bg-background/95 shadow-sm hover:bg-accent active:opacity-80"
           >
-            <Text class="text-xs font-medium text-foreground">Jump to latest</Text>
+            <UiIcon name="arrowDown" class="size-4 shrink-0 tint-foreground" />
           </Button>
         </View>
       </If>
@@ -796,8 +1157,90 @@ export function Timeline(props: TimelineProps) {
   );
 }
 
-function TimelineItem(props: {
-  item: Accessor<TurnItem>;
+function WorkGroupView(props: {
+  group: Accessor<Extract<TimelineSegment, { kind: "work_group" }>>;
+  expanded: Accessor<boolean>;
+  onToggle: () => void;
+  onOpenFile: ((path: string) => void) | undefined;
+}) {
+  const label = computed(() => (props.group().running ? props.group().liveLabel : props.group().summary));
+  const icon = computed<IconName>(() => (props.group().running ? props.group().liveIcon : "wrench"));
+
+  return (
+    <View
+      class="rounded-md"
+      classList={{
+        "ring-1 ring-amber-500/50 bg-amber-500/5":
+          props.group().hasSearchMatch && !props.group().hasActiveSearchMatch,
+        "ring-2 ring-primary/60 bg-amber-500/5": props.group().hasActiveSearchMatch,
+      }}
+    >
+      <Collapsible
+        open={props.expanded()}
+        reveal
+        content={
+          <View class="ml-5 mt-1 gap-0">
+            <Each of={props.group().items} key={(entry) => entry.id}>
+              {(entry) => (
+                <>
+                  <If when={entry().type === "reasoning"}>
+                    <ReasoningRow
+                      item={entry as Accessor<ReasoningItem>}
+                      onOpenFile={props.onOpenFile}
+                    />
+                  </If>
+                  <If when={entry().type === "tool_call"}>
+                    <ToolCallRow
+                      item={entry as Accessor<ToolCallItem>}
+                      onOpenFile={props.onOpenFile}
+                    />
+                  </If>
+                </>
+              )}
+            </Each>
+          </View>
+        }
+      >
+        <View
+          role="button"
+          accessibilityState={{ expanded: props.expanded() }}
+          accessibilityLabel={
+            props.group().hasFailure ? `${label()}, tool call failed` : label()
+          }
+          onPress={props.onToggle}
+          testID={`work-group-${props.group().key}`}
+          class="min-h-6 flex-row items-center gap-2 rounded-md px-1 py-0.5 hover:bg-accent/40 active:opacity-70"
+        >
+          <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Text
+            class="min-w-0 truncate text-xs text-muted-foreground"
+            classList={{
+              "text-foreground": props.group().running,
+            }}
+          >
+            {label()}
+          </Text>
+          <If when={props.group().running}>
+            <View class="size-1.5 shrink-0 rounded-full bg-sky-500" />
+          </If>
+          <If when={!props.group().running && props.group().hasFailure}>
+            <View class="size-1.5 shrink-0 rounded-full bg-red-500" />
+          </If>
+          <UiIcon
+            name={props.expanded() ? "chevronDown" : "chevronRight"}
+            class="size-3 shrink-0 tint-muted-foreground"
+          />
+        </View>
+      </Collapsible>
+    </View>
+  );
+}
+
+function NonWorkTimelineItem(props: {
+  item: Accessor<NonWorkLogItem>;
+  groupedWithPrevious: Accessor<boolean>;
+  groupedWithNext: Accessor<boolean>;
+  isLatestAssistant: Accessor<boolean>;
   onOpenFile: ((path: string) => void) | undefined;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
@@ -812,6 +1255,8 @@ function TimelineItem(props: {
       <If when={props.item().type === "user_message"}>
         <UserMessageRow
           item={props.item as Accessor<UserMessageItem>}
+          groupedWithPrevious={props.groupedWithPrevious}
+          groupedWithNext={props.groupedWithNext}
           onOpenFile={props.onOpenFile}
           onQuoteText={props.onQuoteText}
           resolveImageSrc={props.resolveImageSrc}
@@ -821,20 +1266,13 @@ function TimelineItem(props: {
       <If when={props.item().type === "assistant_message"}>
         <AssistantMessageRow
           item={props.item as Accessor<AssistantMessageItem>}
+          isLatest={props.isLatestAssistant}
           runsById={props.runsById}
+          onOpenFile={props.onOpenFile}
           onQuoteText={props.onQuoteText}
           showFork={props.showFork}
           forking={props.forking}
           onFork={props.onFork}
-        />
-      </If>
-      <If when={props.item().type === "reasoning"}>
-        <ReasoningRow item={props.item as Accessor<ReasoningItem>} />
-      </If>
-      <If when={props.item().type === "tool_call"}>
-        <ToolCallRow
-          item={props.item as Accessor<ToolCallItem>}
-          onOpenFile={props.onOpenFile}
         />
       </If>
       <If when={props.item().type === "runtime_request"}>
@@ -852,11 +1290,14 @@ function TimelineItem(props: {
 
 function UserMessageRow(props: {
   item: Accessor<UserMessageItem>;
+  groupedWithPrevious: Accessor<boolean>;
+  groupedWithNext: Accessor<boolean>;
   onOpenFile: ((path: string) => void) | undefined;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewImage: (attachment: ChatAttachment, src: string) => void;
 }) {
+  const hovered = signal(false);
   const attachments = computed(() => props.item().attachments ?? []);
   const imageAttachments = computed(() =>
     attachments()
@@ -873,122 +1314,143 @@ function UserMessageRow(props: {
   const isExternalAuthor = computed(() => props.item().createdBy !== "user");
 
   return (
-    <View class="gap-1">
-      <If when={isExternalAuthor()}>
+    <View
+      class="gap-1"
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+    >
+      <If when={isExternalAuthor() && !props.groupedWithPrevious}>
         <Text class="self-end pr-1 text-xs text-muted-foreground">{author()}</Text>
       </If>
-      <View
-        class="self-end gap-2 rounded-2xl bg-muted/70 px-3.5 py-2.5"
-        style={{ maxWidth: "85%" }}
-        selectable
-      >
-        <If when={props.item().text !== ""}>
-          <Text class="text-sm leading-relaxed text-foreground">{props.item().text}</Text>
+      <View class="flex-row items-center justify-end gap-1.5">
+        <If when={props.onQuoteText !== undefined}>
+          <View
+            class={
+              hovered()
+                ? "shrink-0 opacity-100 transition-opacity"
+                : "shrink-0 opacity-0 transition-opacity"
+            }
+          >
+            <UiIconButton
+              icon="quote"
+              size="xs"
+              accessibilityLabel="Quote message"
+              onPress={() =>
+                props.onQuoteText?.({
+                  text: props.item().text.slice(0, 400),
+                  author: author(),
+                })
+              }
+              testID={`quote-user-${props.item().id}`}
+            />
+          </View>
         </If>
-        <If when={imageAttachments().length > 0}>
-          <View class="flex-row flex-wrap items-start gap-2" testID="timeline-image-attachments">
-            <Each of={imageAttachments()} key={(entry) => entry.attachment.id}>
-              {(entry) => (
-                <Button
-                  onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
-                  accessibilityLabel={`Preview ${entry().attachment.name}`}
-                  testID={`timeline-image-thumb-${entry().attachment.id}`}
-                  class="overflow-hidden rounded-lg border border-border/70 bg-background/85 hover:border-border active:opacity-85"
-                >
-                  <View class="gap-1 p-1">
-                    <Image
-                      src={entry().src}
-                      style={{ width: 136, height: 92 }}
-                      class="rounded-md bg-muted/40 object-cover"
-                    />
-                    <View class="flex-row items-center justify-between gap-1.5 px-1">
-                      <Text class="max-w-24 truncate text-xs font-mono text-foreground">
-                        {entry().attachment.name}
+        <View
+          class="min-w-0 gap-2 rounded-2xl bg-message-surface px-3.5 py-2.5 text-message-foreground"
+          classList={{
+            "rounded-tr-md": props.groupedWithPrevious(),
+            "rounded-br-md": props.groupedWithNext(),
+          }}
+          style={{ maxWidth: "80%" }}
+          selectable
+        >
+          <If when={props.item().text !== ""}>
+            <Text class="text-sm leading-relaxed text-message-foreground">
+              {props.item().text}
+            </Text>
+          </If>
+          <If when={imageAttachments().length > 0}>
+            <View class="flex-row flex-wrap items-start gap-2" testID="timeline-image-attachments">
+              <Each of={imageAttachments()} key={(entry) => entry.attachment.id}>
+                {(entry) => (
+                  <Button
+                    onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
+                    accessibilityLabel={`Preview ${entry().attachment.name}`}
+                    testID={`timeline-image-thumb-${entry().attachment.id}`}
+                    class="overflow-hidden rounded-lg border border-border/70 bg-background/85 hover:border-border active:opacity-85"
+                  >
+                    <View class="gap-1 p-1">
+                      <Image
+                        src={entry().src}
+                        style={{ width: 136, height: 92 }}
+                        class="rounded-md bg-muted/40 object-cover"
+                      />
+                      <View class="flex-row items-center justify-between gap-1.5 px-1">
+                        <Text class="max-w-24 truncate text-xs font-mono text-foreground">
+                          {entry().attachment.name}
+                        </Text>
+                        <If when={entry().attachment.sizeBytes !== undefined}>
+                          <Text class="text-xs font-mono text-muted-foreground">
+                            {formatBytes(entry().attachment.sizeBytes ?? 0)}
+                          </Text>
+                        </If>
+                      </View>
+                    </View>
+                  </Button>
+                )}
+              </Each>
+            </View>
+          </If>
+          <If when={nonImageAttachments().length > 0}>
+            <View class="flex-row flex-wrap items-center gap-1.5">
+              <Each of={nonImageAttachments()} key={(att) => att.id}>
+                {(att) => (
+                  <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
+                    <Button
+                      onPress={() => {
+                        const path = att().filePath;
+                        if (path !== undefined) props.onOpenFile?.(path);
+                      }}
+                      class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1 hover:bg-background"
+                    >
+                      <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                      <Text class="max-w-48 truncate text-xs font-mono text-foreground">
+                        {att().name}
                       </Text>
-                      <If when={entry().attachment.sizeBytes !== undefined}>
+                    </Button>
+                  </If>
+                )}
+              </Each>
+              <Each of={nonImageAttachments()} key={(att) => `static:${att.id}`}>
+                {(att) => (
+                  <If when={att().filePath === undefined || props.onOpenFile === undefined}>
+                    <View class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1">
+                      <UiIcon
+                        name={att().filePath !== undefined ? "fileCode" : "paperclip"}
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                      <Text class="max-w-48 truncate text-xs font-mono text-foreground">
+                        {att().name}
+                      </Text>
+                      <If when={att().sizeBytes !== undefined}>
                         <Text class="text-xs font-mono text-muted-foreground">
-                          {formatBytes(entry().attachment.sizeBytes ?? 0)}
+                          {formatBytes(att().sizeBytes ?? 0)}
                         </Text>
                       </If>
                     </View>
-                  </View>
-                </Button>
-              )}
-            </Each>
-          </View>
-        </If>
-        <If when={nonImageAttachments().length > 0}>
-          <View class="flex-row flex-wrap items-center gap-1.5">
-            <Each of={nonImageAttachments()} key={(att) => att.id}>
-              {(att) => (
-                <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
-                  <Button
-                    onPress={() => {
-                      const path = att().filePath;
-                      if (path !== undefined) props.onOpenFile?.(path);
-                    }}
-                    class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1 hover:bg-background"
-                  >
-                    <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                    <Text class="max-w-48 truncate text-xs font-mono text-foreground">
-                      {att().name}
-                    </Text>
-                  </Button>
-                </If>
-              )}
-            </Each>
-            <Each of={nonImageAttachments()} key={(att) => `static:${att.id}`}>
-              {(att) => (
-                <If when={att().filePath === undefined || props.onOpenFile === undefined}>
-                  <View class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1">
-                    <UiIcon
-                      name={att().filePath !== undefined ? "fileCode" : "paperclip"}
-                      class="size-3 shrink-0 tint-muted-foreground"
-                    />
-                    <Text class="max-w-48 truncate text-xs font-mono text-foreground">
-                      {att().name}
-                    </Text>
-                    <If when={att().sizeBytes !== undefined}>
-                      <Text class="text-xs font-mono text-muted-foreground">
-                        {formatBytes(att().sizeBytes ?? 0)}
-                      </Text>
-                    </If>
-                  </View>
-                </If>
-              )}
-            </Each>
-          </View>
-        </If>
-      </View>
-      <If when={props.onQuoteText !== undefined}>
-        <View class="self-end flex-row items-center gap-1 pr-1 opacity-60">
-          <UiIconButton
-            icon="quote"
-            size="xs"
-            accessibilityLabel="Quote message"
-            onPress={() =>
-              props.onQuoteText?.({
-                text: props.item().text.slice(0, 400),
-                author: author(),
-              })
-            }
-            testID={`quote-user-${props.item().id}`}
-          />
+                  </If>
+                )}
+              </Each>
+            </View>
+          </If>
         </View>
-      </If>
+      </View>
     </View>
   );
 }
 
 function AssistantMessageRow(props: {
   item: Accessor<AssistantMessageItem>;
+  isLatest: Accessor<boolean>;
   runsById: Accessor<Map<RunId, RunRecord>>;
+  onOpenFile: ((path: string) => void) | undefined;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   showFork: boolean;
   forking: boolean;
   onFork: () => void;
 }) {
   const streaming = computed(() => props.item().streaming);
+  const hovered = signal(false);
   const copied = signal(false);
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
   let copyGeneration = 0;
@@ -1038,8 +1500,16 @@ function AssistantMessageRow(props: {
     return `in ${formatTokenCount(run.usage.inputTokens)} · out ${formatTokenCount(run.usage.outputTokens)}`;
   });
 
+  const timestampText = computed(() =>
+    props.item().streaming ? "" : formatRelativeTimestamp(props.item().createdAt),
+  );
+
   return (
-    <View class="min-w-0 gap-1">
+    <View
+      class="min-w-0 gap-1 px-1 py-0.5"
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+    >
       <TextView
         markdown={props.item().text}
         options={{ streaming: streaming(), preserveLineBreaks: true }}
@@ -1048,7 +1518,7 @@ function AssistantMessageRow(props: {
           streaming() ? <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" /> : undefined
         }
         selectable
-        onLinkPress={() => undefined}
+        onLinkPress={({ url }) => handleMarkdownLink(url, props.onOpenFile)}
         class="text-sm text-foreground"
         classes={{
           paragraph: "text-sm leading-relaxed",
@@ -1060,7 +1530,13 @@ function AssistantMessageRow(props: {
         }}
       />
       <If when={!streaming()}>
-        <View class="flex-row items-center gap-1 pt-0.5 opacity-70">
+        <View
+          class={
+            props.isLatest() || hovered()
+              ? "flex-row items-center gap-1 pt-0.5 opacity-100 transition-opacity"
+              : "flex-row items-center gap-1 pt-0.5 opacity-0 transition-opacity"
+          }
+        >
           <UiIconButton
             icon={copied() ? "check" : "copy"}
             size="xs"
@@ -1092,13 +1568,16 @@ function AssistantMessageRow(props: {
               testID={`fork-from-run-${props.item().runId ?? ""}`}
             />
           </If>
+          <If when={timestampText() !== ""}>
+            <Text class="pl-1 text-xs text-muted-foreground">{timestampText()}</Text>
+          </If>
           <If when={usageText()}>
             {(usage) => (
               <Text
                 testID={`assistant-usage-${props.item().runId ?? ""}`}
                 class="pl-1 text-xs font-mono text-muted-foreground"
               >
-                {usage()}
+                {timestampText() !== "" ? `· ${usage()}` : usage()}
               </Text>
             )}
           </If>
@@ -1108,24 +1587,27 @@ function AssistantMessageRow(props: {
   );
 }
 
-function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
+function ReasoningRow(props: {
+  item: Accessor<ReasoningItem>;
+  onOpenFile: ((path: string) => void) | undefined;
+}) {
   const open = signal(props.item().streaming);
   const streaming = computed(() => props.item().streaming);
   const preview = computed(() => firstLinePreview(props.item().text, 92));
 
   return (
-    <View class="py-1">
+    <View class="mb-0">
       <Collapsible
         open={open()}
         reveal
         content={
-          <View class="ml-5 mt-1 rounded-lg bg-muted/40 px-3 py-2">
+          <View class="ml-5 mb-1 mt-0.5 rounded-lg bg-muted/40 px-3 py-2">
             <TextView
               markdown={props.item().text}
               options={{ streaming: streaming(), preserveLineBreaks: true }}
               codeBlockActions={[{ id: "copy" }]}
               selectable
-              onLinkPress={() => undefined}
+              onLinkPress={({ url }) => handleMarkdownLink(url, props.onOpenFile)}
               class="text-xs text-muted-foreground"
               classes={{
                 paragraph: "text-xs leading-relaxed",
@@ -1140,7 +1622,7 @@ function ReasoningRow(props: { item: Accessor<ReasoningItem> }) {
           role="button"
           accessibilityState={{ expanded: open() }}
           onPress={() => open.update((value) => !value)}
-          class="flex-row items-center gap-2 py-0.5 active:opacity-70"
+          class="min-h-6 flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
         >
           <UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />
           <Text class="shrink-0 text-xs font-medium text-muted-foreground">
@@ -1190,12 +1672,12 @@ function ToolCallRow(props: {
   });
 
   return (
-    <View class="py-1">
+    <View class="mb-0">
       <Collapsible
         open={open()}
         reveal
         content={
-          <View class="ml-5 mt-1 gap-2 rounded-lg bg-muted/40 px-3 py-2">
+          <View class="ml-5 mb-1 mt-0.5 gap-2 rounded-lg bg-muted/40 px-3 py-2">
             <If when={detectedPaths().length > 0}>
               <View class="flex-row flex-wrap items-center gap-1.5">
                 <Each of={detectedPaths()} key={(path) => path}>
@@ -1247,7 +1729,7 @@ function ToolCallRow(props: {
           role="button"
           accessibilityState={{ expanded: open() }}
           onPress={() => open.update((value) => !value)}
-          class="flex-row items-center gap-2 py-0.5 active:opacity-70"
+          class="min-h-6 flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
         >
           <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
           <Text class="shrink-0 text-xs font-medium text-muted-foreground">

@@ -1,10 +1,11 @@
-import { computed, effect, setColorScheme, signal, Text, View } from "nsh";
+import type { PressEvent } from "nsh";
+import { cleanup, computed, effect, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
+import { Menu, type MenuItem } from "nsh/desktop";
 
 import type {
   CiCheckStatus,
   PullRequestInfo,
-  PullRequestReviewState,
   RunRecord,
   ThreadGoal,
   ThreadGoalAction,
@@ -12,8 +13,8 @@ import type {
   TokenUsage,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
-import { describeError } from "./logic";
+import { ICONS, UiIcon, UiIconButton } from "./icons";
+import { describeError, dispatchChecked } from "./logic";
 import { UiErrorBanner } from "./primitives";
 
 export interface ChatHeaderProps {
@@ -59,21 +60,6 @@ function prCiSummary(pr: PullRequestInfo): string | null {
   return "·";
 }
 
-function prReviewLabel(review: PullRequestReviewState): string | null {
-  switch (review) {
-    case "approved":
-      return "Approved";
-    case "changes_requested":
-      return "Changes";
-    case "review_required":
-      return "Review";
-    case "commented":
-      return "Commented";
-    case "none":
-      return null;
-  }
-}
-
 function prCiColorClass(status: CiCheckStatus): Record<string, boolean> {
   return {
     "text-emerald-600 dark:text-emerald-400": status === "passing",
@@ -95,11 +81,27 @@ function openExternalUrl(url: string): void {
 export function ChatHeader(props: ChatHeaderProps) {
   const editingTitle = signal(false);
   const titleDraft = signal("");
+  const titleHovered = signal(false);
+  const menuOpen = signal(false);
   const actionBusy = signal<string | null>(null);
   const actionError = signal<string | null>(null);
   let lastThreadId: string | null = null;
+  let renameDismissed = false;
+  let titleClickTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTitleClickTimer = () => {
+    if (titleClickTimer !== null) {
+      clearTimeout(titleClickTimer);
+      titleClickTimer = null;
+    }
+  };
+
+  cleanup(() => {
+    clearTitleClickTimer();
+  });
 
   const store = computed(() => props.registry.activeStore());
+  const projects = computed(() => store()?.projects() ?? []);
   const threads = computed(() => store()?.threads() ?? []);
   const detail = computed(() => store()?.activeThreadDetail() ?? null);
   const activeThread = computed(() => {
@@ -110,6 +112,11 @@ export function ChatHeader(props: ChatHeaderProps) {
       return currentDetail.thread;
     }
     return threads().find((thread) => thread.id === threadId) ?? null;
+  });
+  const activeProject = computed(() => {
+    const projectId = activeThread()?.projectId ?? props.registry.activeProjectId();
+    if (projectId === null) return null;
+    return projects().find((project) => project.id === projectId) ?? null;
   });
   const parentId = computed(() => activeThread()?.lineage.parentThreadId ?? null);
   const parentThread = computed(() => {
@@ -128,8 +135,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     return latest?.usage ?? null;
   });
   const isPinned = computed(() => (activeThread()?.pinnedAt ?? null) !== null);
-  const branch = computed(() => activeThread()?.workspace?.branch ?? null);
-  const linkOrigin = computed(() => activeThread()?.linkOrigin ?? null);
+  const isArchived = computed(() => (activeThread()?.archivedAt ?? null) !== null);
   const handoff = computed(() => activeThread()?.handoff ?? null);
   const prSnapshot = computed(() => {
     const envId = props.registry.activeEnvironmentId();
@@ -138,19 +144,15 @@ export function ChatHeader(props: ChatHeaderProps) {
     return props.registry.getThreadPullRequest(envId, threadId);
   });
   const pullRequest = computed(() => prSnapshot()?.pullRequest ?? null);
-  const prRefreshing = signal(false);
 
   const refreshPullRequest = async (force = false) => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return;
-    prRefreshing.set(true);
     try {
       await props.registry.fetchThreadPullRequest(envId, threadId, force);
     } catch {
       // Non-fatal: workspaces without a remote or offline gh should not block chat.
-    } finally {
-      prRefreshing.set(false);
     }
   };
 
@@ -163,6 +165,8 @@ export function ChatHeader(props: ChatHeaderProps) {
     const envId = props.registry.activeEnvironmentId();
     if (threadId !== lastThreadId) {
       lastThreadId = threadId;
+      clearTitleClickTimer();
+      renameDismissed = false;
       editingTitle.set(false);
       titleDraft.set("");
       actionError.set(null);
@@ -180,28 +184,31 @@ export function ChatHeader(props: ChatHeaderProps) {
   const beginRename = () => {
     const thread = activeThread();
     if (thread === null) return;
+    clearTitleClickTimer();
+    renameDismissed = false;
     actionError.set(null);
     titleDraft.set(thread.title);
     editingTitle.set(true);
   };
 
   const cancelRename = () => {
+    renameDismissed = true;
     editingTitle.set(false);
     titleDraft.set("");
   };
 
   const commitRename = async () => {
-    if (actionBusy() !== null) return;
+    if (renameDismissed || !editingTitle() || actionBusy() !== null) return;
     const thread = activeThread();
     const environmentId = props.registry.activeEnvironmentId();
-    if (thread === null || environmentId === null) return;
-    const nextTitle = titleDraft().trim();
-    if (nextTitle === "") {
-      actionError.set("Thread title cannot be empty.");
+    if (thread === null || environmentId === null) {
+      editingTitle.set(false);
       return;
     }
-    if (nextTitle === thread.title) {
-      cancelRename();
+    const nextTitle = titleDraft().trim();
+    if (nextTitle === "" || nextTitle === thread.title) {
+      editingTitle.set(false);
+      titleDraft.set("");
       return;
     }
     actionError.set(null);
@@ -258,6 +265,100 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   };
 
+  const toggleArchive = async () => {
+    if (actionBusy() !== null) return;
+    const thread = activeThread();
+    const environmentId = props.registry.activeEnvironmentId();
+    if (thread === null || environmentId === null) return;
+    actionError.set(null);
+    actionBusy.set("archive");
+    try {
+      if (thread.archivedAt !== null) {
+        await dispatchChecked(props.registry, environmentId, {
+          type: "threadUnarchive",
+          threadId: thread.id,
+        });
+      } else {
+        await dispatchChecked(props.registry, environmentId, {
+          type: "threadArchive",
+          threadId: thread.id,
+        });
+      }
+    } catch (archiveError) {
+      actionError.set(describeError(archiveError));
+    } finally {
+      actionBusy.set(null);
+    }
+  };
+
+  const openThreadMenu = (at?: { x: number; y: number }) => {
+    const thread = activeThread();
+    if (thread === null) return;
+    menuOpen.set(true);
+    const items: MenuItem[] = [
+      {
+        label: "Rename",
+        icon: ICONS.pencil,
+        disabled: actionBusy() !== null,
+        onSelect: beginRename,
+      },
+      {
+        label: isPinned() ? "Unpin" : "Pin",
+        icon: ICONS.pin,
+        disabled: actionBusy() !== null,
+        onSelect: () => void togglePin(),
+      },
+      {
+        label: "Fork thread",
+        icon: ICONS.gitFork,
+        disabled: actionBusy() !== null,
+        onSelect: () => void forkCurrentThread(),
+      },
+      {
+        label: "Handoff to peer",
+        icon: ICONS.arrowRightLeft,
+        onSelect: () => props.onOpenHandoff?.(),
+      },
+      {
+        label: isArchived() ? "Restore" : "Archive",
+        icon: ICONS.archive,
+        disabled: actionBusy() !== null,
+        onSelect: () => void toggleArchive(),
+      },
+      { type: "separator" },
+      {
+        label: "Command Palette",
+        shortcut: "mod+k",
+        icon: ICONS.command,
+        onSelect: () => props.onOpenCommandPalette?.(),
+      },
+    ];
+    try {
+      const pending = Menu.popup(items, at);
+      void pending.finally(() => menuOpen.set(false));
+    } catch {
+      menuOpen.set(false);
+    }
+  };
+
+  const handleTitlePress = (event: PressEvent) => {
+    if (event.clickCount >= 2) {
+      clearTitleClickTimer();
+      beginRename();
+      return;
+    }
+    const at = { x: event.pagePosition.x, y: event.pagePosition.y + 6 };
+    if (event.clickCount === 0) {
+      openThreadMenu(at);
+      return;
+    }
+    clearTitleClickTimer();
+    titleClickTimer = setTimeout(() => {
+      titleClickTimer = null;
+      openThreadMenu(at);
+    }, 200);
+  };
+
   const updateGoal = async (action: ThreadGoalAction) => {
     if (actionBusy() !== null) return;
     const thread = activeThread();
@@ -279,244 +380,148 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   return (
     <View class="shrink-0 border-b border-border/60 bg-background">
-      <View class="h-11 shrink-0 flex-row items-center gap-2 px-4">
+      <View class="h-[52px] shrink-0 flex-row items-center gap-2 px-4">
         <View class="flex-1 min-w-0 flex-row items-center gap-2">
+          <If when={activeProject()}>
+            {(project) => (
+              <View class="shrink flex-row items-center gap-2 min-w-0">
+                <View class="min-w-0 shrink flex-row items-center gap-1.5">
+                  <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                  <Text
+                    testID="header-project-name"
+                    class="truncate text-sm text-muted-foreground"
+                  >
+                    {project().title}
+                  </Text>
+                </View>
+                <Text class="shrink-0 text-sm text-muted-foreground/50">/</Text>
+              </View>
+            )}
+          </If>
+
           <If when={parentId() !== null}>
-            <View class="shrink-0 flex-row items-center gap-1.5">
+            <View class="shrink-0 flex-row items-center gap-2">
               <Button
                 onPress={goToParent}
                 accessibilityLabel="Go to parent thread"
                 testID="back-to-parent"
-                class="rounded-sm px-1 py-0.5 hover:bg-accent/80"
+                class="rounded-sm px-1 py-0.5 hover:bg-accent/60"
               >
-                <Text class="text-xs text-muted-foreground hover:text-foreground">
+                <Text class="truncate text-sm text-muted-foreground hover:text-foreground">
                   {`← ${parentThread()?.title ?? "Parent"}`}
                 </Text>
               </Button>
-              <Text class="text-xs text-muted-foreground/50">/</Text>
+              <Text class="shrink-0 text-sm text-muted-foreground/50">/</Text>
             </View>
           </If>
 
           <If when={editingTitle() && activeThread() !== null}>
-            <View class="flex-1 min-w-0 flex-row items-center gap-1">
-              <Input
-                value={titleDraft()}
-                onChange={({ value }) => titleDraft.set(value)}
-                onSubmit={() => void commitRename()}
-                onKeyDown={(event) => {
-                  if (!event.isComposing && event.key === "Escape") {
-                    cancelRename();
-                  }
-                }}
-                autoFocus
-                submitBehavior="submit"
-                placeholder="Thread title"
-                accessibilityLabel="Thread title"
-                testID="header-rename-input"
-                class="h-7 flex-1 min-w-0 rounded-md border border-ring bg-background px-2 text-sm font-medium text-foreground"
-              />
-              <UiIconButton
-                icon="check"
-                size="xs"
-                tone="primary"
-                accessibilityLabel="Save thread title"
-                disabled={actionBusy() !== null}
-                onPress={() => void commitRename()}
-                testID="header-rename-save"
-              />
-              <UiIconButton
-                icon="x"
-                size="xs"
-                accessibilityLabel="Cancel rename"
-                onPress={cancelRename}
-                testID="header-rename-cancel"
-              />
-            </View>
+            <Input
+              value={titleDraft()}
+              onChange={({ value }) => titleDraft.set(value)}
+              onSubmit={() => void commitRename()}
+              onBlur={() => void commitRename()}
+              onKeyDown={(event) => {
+                if (event.isComposing) return;
+                if (event.key === "Escape") {
+                  cancelRename();
+                }
+              }}
+              autoFocus
+              selectTextOnFocus
+              submitBehavior="submit"
+              placeholder="Thread title"
+              accessibilityLabel="Thread title"
+              testID="header-rename-input"
+              class="h-7 flex-1 min-w-0 rounded-sm bg-transparent px-1 text-sm font-medium text-foreground ring-1 ring-inset ring-ring/50 focus:ring-ring"
+            />
           </If>
 
           <If when={!editingTitle()}>
-            <If when={activeThread() !== null}>
-              <Button
-                onPress={beginRename}
-                accessibilityLabel="Rename thread"
-                testID="header-title-button"
-                class="min-w-0 shrink rounded-sm px-1 py-0.5 hover:bg-accent/70"
-              >
-                <Text class="truncate text-sm font-medium text-foreground">
-                  {activeThread()?.title}
-                </Text>
-              </Button>
+            <If when={activeThread()}>
+              {(thread) => (
+                <View
+                  role="button"
+                  accessibilityState={{ expanded: menuOpen() }}
+                  accessibilityLabel={`Thread actions for ${thread().title}`}
+                  testID="header-title-button"
+                  onPress={handleTitlePress}
+                  onContextMenu={(event) => openThreadMenu(event.pagePosition)}
+                  onMouseEnter={() => titleHovered.set(true)}
+                  onMouseLeave={() => titleHovered.set(false)}
+                  class="min-w-0 shrink flex-row items-center gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <Text class="truncate text-sm font-medium text-foreground">
+                    {thread().title}
+                  </Text>
+                  <UiIcon
+                    name="chevronDown"
+                    class={
+                      titleHovered() || menuOpen()
+                        ? "size-3.5 shrink-0 tint-muted-foreground opacity-100 transition-opacity"
+                        : "size-3.5 shrink-0 tint-muted-foreground opacity-45 transition-opacity"
+                    }
+                  />
+                </View>
+              )}
             </If>
             <If when={activeThread() === null}>
               <Text class="truncate text-sm font-medium text-foreground">mmq-studio</Text>
             </If>
-
-            <If when={branch()}>
-              {(branchName) => (
-                <View
-                  testID="header-branch"
-                  class="shrink-0 flex-row items-center gap-1 rounded-md bg-muted/60 px-1.5 py-0.5"
-                >
-                  <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
-                  <Text class="truncate text-xs font-mono text-muted-foreground">
-                    {branchName()}
-                  </Text>
-                </View>
-              )}
-            </If>
-
-            <If when={pullRequest()}>
-              {(pr) => {
-                const ciText = prCiSummary(pr());
-                const reviewText = prReviewLabel(pr().reviewState);
-                return (
-                  <View
-                    testID="header-pr-badge"
-                    class="shrink-0 flex-row items-center gap-1 rounded-md border border-border/60 bg-muted/40 px-1.5 py-0.5"
-                  >
-                    <Button
-                      onPress={() => openExternalUrl(pr().url)}
-                      accessibilityLabel={`Open pull request #${pr().number}: ${pr().title}`}
-                      testID="header-pr-link"
-                      class="flex-row items-center gap-1 rounded-sm hover:opacity-80"
-                    >
-                      <UiIcon
-                        name="gitPullRequest"
-                        class="size-3 shrink-0 tint-muted-foreground"
-                      />
-                      <Text
-                        class="text-xs font-mono font-medium"
-                        classList={{
-                          "text-emerald-600 dark:text-emerald-400": pr().state === "open",
-                          "text-purple-600 dark:text-purple-400": pr().state === "merged",
-                          "text-red-600 dark:text-red-400": pr().state === "closed",
-                          "text-muted-foreground": pr().state === "draft",
-                        }}
-                      >
-                        {`#${pr().number}`}
-                      </Text>
-                      <If when={ciText !== null}>
-                        <Text
-                          testID="header-pr-ci"
-                          class="text-xs font-mono"
-                          classList={prCiColorClass(pr().ciStatus)}
-                        >
-                          {ciText}
-                        </Text>
-                      </If>
-                      <If when={reviewText !== null}>
-                        <Text
-                          testID="header-pr-review"
-                          class="text-xs"
-                          classList={{
-                            "text-emerald-600 dark:text-emerald-400":
-                              pr().reviewState === "approved",
-                            "text-red-600 dark:text-red-400":
-                              pr().reviewState === "changes_requested",
-                            "text-muted-foreground":
-                              pr().reviewState !== "approved" &&
-                              pr().reviewState !== "changes_requested",
-                          }}
-                        >
-                          {reviewText}
-                        </Text>
-                      </If>
-                    </Button>
-                    <UiIconButton
-                      icon="refresh"
-                      size="xs"
-                      accessibilityLabel="Refresh pull request status"
-                      disabled={prRefreshing()}
-                      onPress={() => void refreshPullRequest(true)}
-                      testID="header-pr-refresh"
-                    />
-                  </View>
-                );
-              }}
-            </If>
-
-            <If when={isPinned()}>
-              <Text
-                testID="header-pinned"
-                class="shrink-0 rounded-sm bg-muted/50 px-1.5 py-0.5 text-xs text-muted-foreground"
-              >
-                Pinned
-              </Text>
-            </If>
-            <If when={linkOrigin()}>
-              {(origin) => (
-                <Text
-                  testID="header-link-origin"
-                  class="shrink-0 rounded-sm px-1.5 py-0.5 text-xs"
-                  classList={{
-                    "bg-amber-500/12 text-amber-700 dark:text-amber-300": origin().fenced,
-                    "bg-sky-500/12 text-sky-700 dark:text-sky-300": !origin().fenced,
-                  }}
-                >
-                  {origin().fenced ? "Linked · fenced" : "Linked"}
-                </Text>
-              )}
-            </If>
-            <If when={handoff()}>
-              {(record) => (
-                <Text
-                  testID="header-handoff"
-                  class="shrink-0 rounded-sm px-1.5 py-0.5 text-xs"
-                  classList={{
-                    "bg-red-500/12 text-red-700 dark:text-red-300":
-                      record().status === "failed",
-                    "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300":
-                      record().status === "released" || record().status === "adopted",
-                    "bg-amber-500/12 text-amber-700 dark:text-amber-300":
-                      record().status !== "failed" &&
-                      record().status !== "released" &&
-                      record().status !== "adopted",
-                  }}
-                >
-                  Handoff
-                </Text>
-              )}
-            </If>
           </If>
         </View>
 
-        <View class="shrink-0 flex-row items-center gap-1">
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <If when={pullRequest()}>
+            {(pr) => {
+              const ciText = prCiSummary(pr());
+              return (
+                <Button
+                  onPress={() => openExternalUrl(pr().url)}
+                  accessibilityLabel={`Open pull request #${pr().number}: ${pr().title}`}
+                  testID="header-pr-link"
+                  class="h-7 shrink-0 flex-row items-center gap-1 rounded-full border border-border/60 bg-muted/40 px-2 hover:bg-accent/70 active:opacity-80"
+                >
+                  <UiIcon
+                    name="gitPullRequest"
+                    class="size-3 shrink-0 tint-muted-foreground"
+                  />
+                  <Text
+                    class="text-xs font-mono font-medium"
+                    classList={{
+                      "text-emerald-600 dark:text-emerald-400": pr().state === "open",
+                      "text-purple-600 dark:text-purple-400": pr().state === "merged",
+                      "text-red-600 dark:text-red-400": pr().state === "closed",
+                      "text-muted-foreground": pr().state === "draft",
+                    }}
+                  >
+                    {`#${pr().number}`}
+                  </Text>
+                  <If when={ciText !== null}>
+                    <Text
+                      testID="header-pr-ci"
+                      class="text-xs font-mono"
+                      classList={prCiColorClass(pr().ciStatus)}
+                    >
+                      {ciText}
+                    </Text>
+                  </If>
+                </Button>
+              );
+            }}
+          </If>
+
           <If when={latestUsage()}>
             {(usage) => (
               <Text
                 testID="header-token-usage"
-                class="mr-1 shrink-0 text-xs font-mono text-muted-foreground"
+                class="mr-0.5 shrink-0 text-xs font-mono text-muted-foreground/80"
               >
                 {`${formatTokenCount(usage().totalTokens)} tok`}
               </Text>
             )}
           </If>
-          <If when={activeThread() !== null}>
-            <UiIconButton
-              icon="pin"
-              size="sm"
-              active={isPinned()}
-              accessibilityLabel={isPinned() ? "Unpin thread" : "Pin thread"}
-              disabled={actionBusy() !== null}
-              onPress={() => void togglePin()}
-              testID="header-pin-button"
-            />
-            <UiIconButton
-              icon="gitFork"
-              size="sm"
-              accessibilityLabel="Fork thread"
-              disabled={actionBusy() !== null}
-              onPress={() => void forkCurrentThread()}
-              testID="header-fork-button"
-            />
-            <UiIconButton
-              icon="arrowRightLeft"
-              size="sm"
-              accessibilityLabel="Open thread handoff dialog"
-              onPress={() => props.onOpenHandoff?.()}
-              testID="open-handoff"
-            />
-          </If>
+
           <UiIconButton
             icon="command"
             size="sm"
