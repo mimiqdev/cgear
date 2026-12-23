@@ -94,3 +94,26 @@ flowchart TB
 ```sh
 node scripts/inventory-t3.mjs "$T3" --check
 ```
+
+## 会话恢复与排队选择（2026-12-23 设计复核）
+
+对照 T3 Code `739704f1`，本地基线 `7925b64`。以下为 A50 与 A45 的集成约束和验收条件，尚未整体验收。
+
+### A50 会话身份
+
+- **兼容性**。上游 `apps/server/src/provider/Drivers/CodexDriver.ts` 的 continuation key 描述哪些实例可共享上下文。C-Gear 的 [会话判定](../../crates/cgear-core/src/effect_worker.rs)目前按 driver 和实例 ID 隔离。共享 home 的跨实例恢复须先由适配器提供兼容性元数据。
+- **恢复句柄**。[会话投影](../../crates/cgear-core/src/projection.rs)记录适配器打开会话时返回的 `provider_sessions.native_thread_id`。重建时检查最近会话的兼容性，禁止跨越中间一次不兼容切换回取旧句柄。Pi 使用 session 文件或 ID，Codex 使用线程 ID，Antigravity 使用 ACP 会话 ID。单轮事件的 `native_turn_id` 只能标识该轮。
+- **验收**。从正常发消息开始，让模拟适配器返回不同的会话和轮次 ID。清空运行时会话后再次发送，检查适配器实际收到的恢复参数。覆盖同实例重开、切换实例、已停止会话及模型选项变化。另测真实 CLI 恢复与句柄失效的行为。
+
+### A45 排队与转引导
+
+上游 `apps/server/src/orchestration-v2/Orchestrator.ts` 的 `queuedRunModelSelection`、`followsThreadSelection` 和 `dispatchSteerIntoRun` 决定交付时用哪个模型。[本地命令处理](../../crates/cgear-core/src/orchestrator.rs)的正常出队走 StartTurn，转引导走 SteerTurn。当前引导效果只传文本与目标标识，[客户端编辑命令](../../src/runtime/registry.ts)只支持文本和附件。
+
+| 操作 | 后续实现与验收条件 |
+|---|---|
+| 入队后切换线程模型 | 消息显式指定的选择保持固定，未指定的普通排队消息在启动时读取线程选择。重启后保持同样行为 |
+| 编辑排队消息 | 单改文字保留选择方式，显式改模型后固定该项。编辑时不修改正在运行的会话 |
+| 转引导 | 先解析排队项的有效选择，再走与正常启动一致的切换决策。不能应用时保留队列并返回原因，避免静默使用旧模型 |
+| 并发结算 | 目标轮已结束时重新确认交付路径，验证消息和附件只交付一次，命令重试不重复执行 |
+
+共享契约需同步核对 Rust 命令与事件、SQLite 投影、[TypeScript 镜像](../../src/contracts.ts)、客户端分派和 NSH 队列编辑器。测试须从命令入口走到模拟适配器，分别记录实际 provider、模型、选项和交付次数。
