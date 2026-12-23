@@ -1,4 +1,4 @@
-import type { Accessor, PressEvent } from "nsh";
+import type { Accessor, InputRef, KeyEvent, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
 import type { ListRef, ViewRef } from "nsh";
 import { Button, Dialog, Input, Select, Switch } from "nsh/base";
@@ -53,6 +53,7 @@ import {
   type VcsEntryRow,
 } from "./logic";
 import {
+  adjacentReviewLine,
   createReviewAnnotation,
   formatReviewMessage,
   parseReviewPatchSections,
@@ -534,6 +535,8 @@ function VcsFileRow(props: VcsFileRowProps) {
 interface ReviewComposerProps {
   target: Accessor<ReviewCommentTarget | null>;
   draft: Accessor<string>;
+  autoFocus: Accessor<boolean>;
+  focusRequest: Accessor<number>;
   onDraftChange: (value: string) => void;
   onCancel: () => void;
   onSubmit: () => void;
@@ -541,6 +544,17 @@ interface ReviewComposerProps {
 }
 
 function ReviewComposer(props: ReviewComposerProps) {
+  let inputRef: InputRef | null = null;
+  let observedFocusRequest = props.focusRequest();
+  effect(() => {
+    const request = props.focusRequest();
+    if (request === observedFocusRequest) return;
+    observedFocusRequest = request;
+    queueMicrotask(() => {
+      if (request !== props.focusRequest()) return;
+      inputRef?.focus();
+    });
+  });
   const targetLabel = computed(() => {
     const target = props.target();
     if (target === null) return "";
@@ -567,6 +581,9 @@ function ReviewComposer(props: ReviewComposerProps) {
         </Text>
       </View>
       <Input
+        ref={(el) => {
+          inputRef = el;
+        }}
         value={props.draft()}
         onChange={({ value }) => props.onDraftChange(value)}
         onSubmit={props.onSubmit}
@@ -577,7 +594,7 @@ function ReviewComposer(props: ReviewComposerProps) {
           }
         }}
         placeholder="Add a review comment…"
-        autoFocus
+        autoFocus={props.autoFocus()}
         autoCapitalize="none"
         autoCorrect={false}
         submitBehavior="submit"
@@ -714,6 +731,8 @@ export function ChangesTab(props: ChangesTabProps) {
   const annotations = signal<ReviewAnnotation[]>([]);
   const commentTarget = signal<ReviewCommentTarget | null>(null);
   const commentDraft = signal("");
+  const composerAutoFocus = signal(true);
+  const composerFocusRequest = signal(0);
   const detachedDraft = signal<ReviewSessionDraft | null>(null);
   const reviewBusy = signal(false);
 
@@ -737,6 +756,9 @@ export function ChangesTab(props: ChangesTabProps) {
   let commentOriginKey: string | null = null;
   let rangeAnchorLine: ReviewDiffLine | null = null;
   let rangeAnchorContextKey: string | null = null;
+  let rangeEndpointLine: ReviewDiffLine | null = null;
+  let rangeEndpointContextKey: string | null = null;
+  let pendingLineFocusKey: string | null = null;
   let reviewContextInitialized = false;
   let lastReviewContextKey: string | null = null;
   let activeDraftAnchor: ReviewAnnotation | null = null;
@@ -1298,18 +1320,65 @@ export function ChangesTab(props: ChangesTabProps) {
   // A refreshed virtual list may only mount the first few rows. Reveal the
   // resolved endpoint so its editor can mount even thousands of lines down.
   let reviewList: ListRef | null = null;
+  const reviewLineListIndex = (key: string): number =>
+    splitView()
+      ? splitRows().findIndex(
+          (row) =>
+            row.kind === "pair" &&
+            (row.left?.annotationKey === key || row.right?.annotationKey === key),
+        )
+      : reviewDiffLines().findIndex((line) => line.annotationKey === key);
+  const revealLineKey = (
+    key: string | null,
+    focus: boolean,
+    remaining = 4,
+  ) => {
+    if (key === null) return;
+    const context = activeReviewContext()?.key ?? null;
+    const listKey = reviewListKey();
+    queueMicrotask(() => {
+      if (
+        !mounted ||
+        (activeReviewContext()?.key ?? null) !== context ||
+        reviewListKey() !== listKey ||
+        (focus && pendingLineFocusKey !== key)
+      ) {
+        return;
+      }
+      const node = lineRefs.get(key);
+      if (node !== undefined && node !== null) {
+        if (focus) {
+          pendingLineFocusKey = null;
+          node.focus();
+        }
+        return;
+      }
+      if (reviewList !== null) {
+        const index = reviewLineListIndex(key);
+        if (index >= 0) {
+          reviewList.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+        }
+      }
+      if (focus && remaining > 0) {
+        revealLineKey(key, true, remaining - 1);
+      } else if (focus) {
+        pendingLineFocusKey = null;
+      }
+    });
+  };
   const revealDraft = () => {
     const key = commentTarget()?.line.annotationKey;
     if (!key) return;
     const context = reviewListKey();
     queueMicrotask(() => {
-      if (!mounted || !reviewList || context !== reviewListKey() ||
-          commentTarget()?.line.annotationKey !== key) return;
-      const index = splitView()
-        ? splitRows().findIndex((row) => row.kind === "pair" &&
-            (row.left?.annotationKey === key || row.right?.annotationKey === key))
-        : reviewDiffLines().findIndex((line) => line.annotationKey === key);
-      if (index >= 0) reviewList.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+      if (
+        !mounted ||
+        context !== reviewListKey() ||
+        commentTarget()?.line.annotationKey !== key
+      ) {
+        return;
+      }
+      revealLineKey(key, false);
     });
   };
   const attachReviewList = (list: ListRef | null) => {
@@ -1330,6 +1399,9 @@ export function ChangesTab(props: ChangesTabProps) {
     commentOriginKey = null;
     rangeAnchorLine = null;
     rangeAnchorContextKey = null;
+    rangeEndpointLine = null;
+    rangeEndpointContextKey = null;
+    pendingLineFocusKey = null;
     activeDraftAnchor = null;
   };
 
@@ -2207,6 +2279,12 @@ export function ChangesTab(props: ChangesTabProps) {
     reviewContextInitialized = false;
     lastReviewContextKey = null;
     commentOriginKey = null;
+    rangeAnchorLine = null;
+    rangeAnchorContextKey = null;
+    rangeEndpointLine = null;
+    rangeEndpointContextKey = null;
+    pendingLineFocusKey = null;
+    composerAutoFocus.set(true);
     status.set(null);
     notAGitRepo.set(false);
     checkpoints.set([]);
@@ -2290,6 +2368,7 @@ export function ChangesTab(props: ChangesTabProps) {
     reviewGeneration += 1;
     rollbackGeneration += 1;
     lineRefs.clear();
+    pendingLineFocusKey = null;
     if (activeRefresh !== null) {
       activeRefresh.controller.abort();
       activeRefresh = null;
@@ -2387,7 +2466,14 @@ export function ChangesTab(props: ChangesTabProps) {
           contextBefore: [...line.contextBefore],
           contextAfter: [...line.contextAfter],
         });
+        const firstResolved = resolved.resolvedLines[0]!;
         activeDraftAnchor = stored.anchor;
+        rangeAnchorLine = copyLine(firstResolved);
+        rangeAnchorContextKey = context.key;
+        rangeEndpointLine = copyLine(targetLine);
+        rangeEndpointContextKey = context.key;
+        commentOriginKey = targetLine.annotationKey;
+        composerAutoFocus.set(true);
         commentTarget.set({
           contextKey: context.key,
           line: copyLine(targetLine),
@@ -2875,10 +2961,8 @@ export function ChangesTab(props: ChangesTabProps) {
 
   const focusLineKey = (key: string | null) => {
     if (key === null) return;
-    queueMicrotask(() => {
-      if (!mounted) return;
-      lineRefs.get(key)?.focus();
-    });
+    pendingLineFocusKey = key;
+    revealLineKey(key, true);
   };
 
   const reviewLineAccessibilityLabel = (line: ReviewDiffLine): string => {
@@ -2902,6 +2986,102 @@ export function ChangesTab(props: ChangesTabProps) {
     contextAfter: [...line.contextAfter],
   });
 
+  const focusComposerInput = () => {
+    composerFocusRequest.update((value) => value + 1);
+  };
+
+  const moveReviewFocus = (line: ReviewDiffLine, direction: -1 | 1) => {
+    const context = activeReviewContext();
+    if (context === null) return;
+    const neighbor = adjacentReviewLine(reviewDiffLines(), line, direction);
+    if (neighbor === null) return;
+    const current = commentTarget();
+    if (current !== null && current.contextKey === context.key) {
+      const text = commentDraft();
+      const nextTarget: ReviewCommentTarget = {
+        contextKey: context.key,
+        line: copyReviewLine(neighbor),
+        lines: [copyReviewLine(neighbor)],
+      };
+      rangeAnchorLine = copyReviewLine(neighbor);
+      rangeAnchorContextKey = context.key;
+      rangeEndpointLine = copyReviewLine(neighbor);
+      rangeEndpointContextKey = context.key;
+      commentOriginKey = neighbor.annotationKey;
+      commentTarget.set(nextTarget);
+      activeDraftAnchor = createDraftAnchor(context, nextTarget);
+      persistOpenDraft(context, nextTarget, text);
+      detachedDraft.set(null);
+      composerAutoFocus.set(false);
+    }
+    focusLineKey(neighbor.annotationKey);
+  };
+
+  const extendOrContractReviewRange = (
+    line: ReviewDiffLine,
+    direction: -1 | 1,
+  ) => {
+    const context = activeReviewContext();
+    if (context === null || line.annotationKey === null) return;
+    const lines = reviewDiffLines();
+    const hasRange =
+      rangeAnchorLine !== null &&
+      rangeAnchorContextKey === context.key &&
+      rangeEndpointLine !== null &&
+      rangeEndpointContextKey === context.key;
+    const anchor = hasRange ? rangeAnchorLine! : line;
+    const endpoint = hasRange ? rangeEndpointLine! : line;
+    const neighbor = adjacentReviewLine(lines, endpoint, direction);
+    if (neighbor === null) return;
+    const selection = selectReviewLineRange(lines, anchor, neighbor);
+    if (selection === null || selection.length === 0) return;
+    const activeEndpoint =
+      selection.find(
+        (entry) => entry.annotationKey === neighbor.annotationKey,
+      ) ?? neighbor;
+    const targetLine = selection[selection.length - 1]!;
+    const current = commentTarget();
+    const hadOpenTarget = current !== null && current.contextKey === context.key;
+    const text = hadOpenTarget ? commentDraft() : "";
+    rangeAnchorLine = copyReviewLine(anchor);
+    rangeAnchorContextKey = context.key;
+    rangeEndpointLine = copyReviewLine(activeEndpoint);
+    rangeEndpointContextKey = context.key;
+    commentOriginKey = activeEndpoint.annotationKey;
+    const nextTarget: ReviewCommentTarget = {
+      contextKey: context.key,
+      line: copyReviewLine(targetLine),
+      lines: selection.map(copyReviewLine),
+    };
+    commentTarget.set(nextTarget);
+    if (!hadOpenTarget) commentDraft.set("");
+    activeDraftAnchor = createDraftAnchor(context, nextTarget);
+    persistOpenDraft(context, nextTarget, text);
+    detachedDraft.set(null);
+    composerAutoFocus.set(false);
+    focusLineKey(activeEndpoint.annotationKey);
+  };
+
+  const handleReviewLineKeyDown = (line: ReviewDiffLine, event: KeyEvent) => {
+    if (event.isComposing || event.defaultPrevented) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const modifiers = event.modifiers;
+    if (
+      modifiers.control ||
+      modifiers.alt ||
+      modifiers.platform ||
+      modifiers.altGraph
+    ) {
+      return;
+    }
+    const direction = event.key === "ArrowUp" ? -1 : 1;
+    if (modifiers.shift) {
+      extendOrContractReviewRange(line, direction);
+    } else {
+      moveReviewFocus(line, direction);
+    }
+  };
+
   const openCommentComposer = (line: ReviewDiffLine, event?: PressEvent) => {
     const context = activeReviewContext();
     if (
@@ -2915,7 +3095,18 @@ export function ChangesTab(props: ChangesTabProps) {
       return;
     }
     const current = commentTarget();
+    const keyboardActivation = event !== undefined && event.clickCount === 0;
     if (
+      keyboardActivation &&
+      current !== null &&
+      current.contextKey === context.key &&
+      current.lines.some((entry) => entry.annotationKey === line.annotationKey)
+    ) {
+      focusComposerInput();
+      return;
+    }
+    if (
+      !keyboardActivation &&
       event?.modifiers.shift === true &&
       rangeAnchorLine !== null &&
       rangeAnchorContextKey === context.key
@@ -2929,6 +3120,8 @@ export function ChangesTab(props: ChangesTabProps) {
         const targetLine = selection[selection.length - 1]!;
         const hadOpenTarget = current !== null && current.contextKey === context.key;
         commentOriginKey = line.annotationKey;
+        rangeEndpointLine = copyReviewLine(line);
+        rangeEndpointContextKey = context.key;
         const nextTarget: ReviewCommentTarget = {
           contextKey: context.key,
           line: copyReviewLine(targetLine),
@@ -2940,17 +3133,21 @@ export function ChangesTab(props: ChangesTabProps) {
         activeDraftAnchor = createDraftAnchor(context, nextTarget);
         persistOpenDraft(context, nextTarget, text);
         detachedDraft.set(null);
+        composerAutoFocus.set(false);
         return;
       }
     }
     rangeAnchorLine = copyReviewLine(line);
     rangeAnchorContextKey = context.key;
+    rangeEndpointLine = copyReviewLine(line);
+    rangeEndpointContextKey = context.key;
     if (
       current !== null &&
       current.contextKey === context.key &&
       current.line.annotationKey === line.annotationKey &&
       current.lines.length === 1
     ) {
+      if (keyboardActivation) focusComposerInput();
       return;
     }
     commentOriginKey = line.annotationKey;
@@ -2964,6 +3161,8 @@ export function ChangesTab(props: ChangesTabProps) {
     activeDraftAnchor = createDraftAnchor(context, nextTarget);
     persistOpenDraft(context, nextTarget, "");
     detachedDraft.set(null);
+    composerAutoFocus.set(true);
+    focusComposerInput();
   };
 
   const cancelComment = () => {
@@ -3132,9 +3331,12 @@ export function ChangesTab(props: ChangesTabProps) {
     if (clickable) {
       return (
         <View
-          ref={(node) => registerLineRef(line.annotationKey, node)}
+          ref={(node) => {
+            if (line.side === side) registerLineRef(line.annotationKey, node);
+          }}
           role="button"
           onPress={(event) => openCommentComposer(line, event)}
+          onKeyDown={(event) => handleReviewLineKeyDown(line, event)}
           accessibilityLabel={reviewLineAccessibilityLabel(line)}
           class="flex-1 min-w-0 min-h-5 flex-row items-start gap-1 px-1.5 active:opacity-80"
           classList={colorClasses}
@@ -3938,6 +4140,7 @@ export function ChangesTab(props: ChangesTabProps) {
                                     }
                                     role="button"
                                     onPress={(event) => openCommentComposer(line(), event)}
+                                    onKeyDown={(event) => handleReviewLineKeyDown(line(), event)}
                                     accessibilityLabel={reviewLineAccessibilityLabel(line())}
                                     testID={
                                       line().lineNumber === null
@@ -3980,6 +4183,8 @@ export function ChangesTab(props: ChangesTabProps) {
                                   <ReviewComposer
                                     target={commentTarget}
                                     draft={commentDraft}
+                                    autoFocus={composerAutoFocus}
+                                    focusRequest={composerFocusRequest}
                                     onDraftChange={changeCommentDraft}
                                     onCancel={cancelComment}
                                     onSubmit={() => addAnnotation(false)}
@@ -4081,6 +4286,8 @@ export function ChangesTab(props: ChangesTabProps) {
                                   <ReviewComposer
                                     target={commentTarget}
                                     draft={commentDraft}
+                                    autoFocus={composerAutoFocus}
+                                    focusRequest={composerFocusRequest}
                                     onDraftChange={changeCommentDraft}
                                     onCancel={cancelComment}
                                     onSubmit={() => addAnnotation(false)}

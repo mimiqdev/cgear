@@ -648,6 +648,41 @@ function annotationLineFromDiffLine(
 }
 
 /**
+ * Returns the next reviewable row on the same file, repository and side.
+ * Keyboard focus and range endpoints stop at a file, repository or side boundary
+ * instead of jumping over metadata, opposite-side rows, or another file.
+ */
+export function adjacentReviewLine(
+  lines: readonly ReviewDiffLine[],
+  from: ReviewDiffLine,
+  direction: -1 | 1,
+): ReviewDiffLine | null {
+  if (
+    !from.annotatable ||
+    from.annotationKey === null ||
+    from.filePath === null ||
+    from.side === null
+  ) {
+    return null;
+  }
+  const side = from.side;
+  const candidates = lines.filter(
+    (line) =>
+      line.annotatable &&
+      line.annotationKey !== null &&
+      line.repositoryKey === from.repositoryKey &&
+      line.filePath === from.filePath &&
+      line.side === side &&
+      isLineSelectableOnSide(line, side),
+  );
+  const index = candidates.findIndex(
+    (line) => line.annotationKey === from.annotationKey,
+  );
+  if (index < 0) return null;
+  return candidates[index + direction] ?? null;
+}
+
+/**
  * Returns the contiguous same-file, same-side selection between two diff rows.
  * Context rows stay selectable on either side; opposite-side rows are skipped.
  */

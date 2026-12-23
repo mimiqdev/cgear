@@ -1,6 +1,7 @@
 import { describe, expect, test } from "nsh/test";
 
 import {
+  adjacentReviewLine,
   createReviewAnnotation,
   formatReviewMessage,
   parseReviewPatchSections,
@@ -762,5 +763,95 @@ describe("reviewDiff range annotations and quotes", () => {
       lines.filter((line) => line.repositoryKey === "/work/web"),
     )[0]!;
     expect(webOnly.status).toBe("unresolved");
+  });
+
+  test("steps keyboard focus and range endpoints only within one file, repository and side", () => {
+    const keyboardPatch = `diff --git a/src/keyboard.ts b/src/keyboard.ts
+--- a/src/keyboard.ts
++++ b/src/keyboard.ts
+@@ -1,6 +1,5 @@
+ context one
+-old alpha
+-old beta
++new alpha
+ context two
+-old gamma
++new beta
+ context three
+diff --git a/src/other.ts b/src/other.ts
+--- a/src/other.ts
++++ b/src/other.ts
+@@ -1,1 +1,2 @@
+ base
++other added
+`;
+    const lines = parseReviewPatchSections([{ patch: keyboardPatch }]);
+    const find = (text: string) =>
+      lines.find((line) => line.lineText === text)!;
+
+    const newAlpha = find("new alpha");
+    expect(adjacentReviewLine(lines, newAlpha, 1)?.lineText).toBe("context two");
+    expect(
+      adjacentReviewLine(lines, find("context two"), 1)?.lineText,
+    ).toBe("new beta");
+    expect(
+      adjacentReviewLine(lines, find("new beta"), 1)?.lineText,
+    ).toBe("context three");
+    // The next row is another file, so keyboard navigation stops instead of crossing.
+    expect(adjacentReviewLine(lines, find("context three"), 1)).toBeNull();
+    expect(adjacentReviewLine(lines, newAlpha, -1)?.lineText).toBe(
+      "context one",
+    );
+    expect(adjacentReviewLine(lines, find("context one"), -1)).toBeNull();
+
+    const oldAlpha = find("old alpha");
+    expect(adjacentReviewLine(lines, oldAlpha, 1)?.lineText).toBe("old beta");
+    // Shared context rows belong to the new side, so the old-side endpoint skips them.
+    expect(adjacentReviewLine(lines, find("old beta"), 1)?.lineText).toBe(
+      "old gamma",
+    );
+    expect(adjacentReviewLine(lines, find("old gamma"), 1)).toBeNull();
+    // A new-side row never steps onto deleted lines on the old side.
+    expect(adjacentReviewLine(lines, find("new alpha"), -1)?.lineText).toBe(
+      "context one",
+    );
+    expect(adjacentReviewLine(lines, find("new beta"), -1)?.lineText).toBe(
+      "context two",
+    );
+
+    // The old-side range still spans shared context rows between its endpoints.
+    const oldRange = selectReviewLineRange(
+      lines,
+      oldAlpha,
+      find("old gamma"),
+    )!;
+    expect(oldRange.map((line) => [line.kind, line.lineText])).toEqual([
+      ["del", "old alpha"],
+      ["del", "old beta"],
+      ["context", "context two"],
+      ["del", "old gamma"],
+    ]);
+  });
+
+  test("keeps same-path keyboard ranges isolated across repositories", () => {
+    const lines = parseReviewPatchSections([
+      {
+        patch:
+          "diff --git a/src/shared.ts b/src/shared.ts\n--- a/src/shared.ts\n+++ b/src/shared.ts\n@@ -0,0 +1,2 @@\n+root one\n+root two\n",
+        repositoryKey: "/work/root",
+        repositoryName: "root",
+      },
+      {
+        patch:
+          "diff --git a/src/shared.ts b/src/shared.ts\n--- a/src/shared.ts\n+++ b/src/shared.ts\n@@ -0,0 +1,2 @@\n+web one\n+web two\n",
+        repositoryKey: "/work/web",
+        repositoryName: "web",
+        repositoryRelativePath: "packages/web",
+      },
+    ]);
+    const rootTwo = lines.find((line) => line.lineText === "root two")!;
+    const webOne = lines.find((line) => line.lineText === "web one")!;
+    expect(adjacentReviewLine(lines, rootTwo, 1)).toBeNull();
+    expect(adjacentReviewLine(lines, webOne, -1)).toBeNull();
   });
 });
