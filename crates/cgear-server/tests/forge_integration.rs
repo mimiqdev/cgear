@@ -603,7 +603,7 @@ exit 1
     let create = |sha: &str| json!({
         "type":"threadCreate", "commandId":CommandId::generate(), "threadId":ThreadId::generate(),
         "projectId":project_id, "title":"Review", "workspaceMode":"worktree",
-        "worktreePullRequest":{"url":preview["url"], "headSha":sha}, "worktreeBranch":"review/101",
+        "worktreePullRequest":{"url":preview["url"], "headSha":sha}, "worktreeBranch":{"kind":"new","name":"review/101"},
         "modelSelection":{"instanceId":"pi", "model":"inherit", "options":[]},
         "runtimeMode":"full-access", "interactionMode":"default", "createdBy":"user", "creationSource":"client"
     });
@@ -612,7 +612,8 @@ exit 1
         ("workspaceMode", json!("shared")),
         ("worktreeBaseRef", json!("refs/heads/main")),
         ("worktreeRepositories", json!(["sub"])),
-        ("worktreeBranch", json!("review/101")), // PR ref and preview disagree.
+        ("worktreeBranch", json!({"kind":"existing","name":"main","headSha":base})),
+        ("worktreeBranch", json!({"kind":"new","name":"review/101"})), // PR ref and preview disagree.
     ] {
         let mut command = create(&base);
         command[field] = value;

@@ -43,6 +43,8 @@ The branch picker follows external checkouts even when **Changes** is closed. It
 
 In **New worktree thread**, choose a starting point and optionally enter a **new** branch name. Leave it blank for an automatic name. For a task spanning several repositories, choose a name available in every selected repository. Nested repositories start from their own HEAD.
 
+To work directly on an existing local branch, deselect any nested repositories, select an unused local branch and leave the new name blank. Choose **Check out existing branch** after checking the displayed commit. **Create worktree** still creates a separate branch from that starting point. If the selected branch moves, choose **Refresh branches** and review the new commit before trying again.
+
 To review a PR in a separate worktree, select **From pull request…** and enter its number or URL. Check the source repository and commit before creating the thread. C-Gear fetches the confirmed commit from a configured remote. If the head changes, refresh the preview and check it again. This creates a new local branch, leaves the original checkout alone and excludes nested repositories. C-Gear records the PR URL in the local Git branch configuration so that a custom review branch can still display the original PR.
 
 To bring a review branch up to date, open the PR in the thread header and refresh its details. If the local and remote commits differ, review the commit IDs and choose **Fast-forward worktree**. The update stops if you have local edits, untracked files, divergent commits or an active Git operation. The original project checkout stays on its current branch.

@@ -120,3 +120,9 @@
 
 [项目 PR 查询](a68-lookup.md) 与[按指定提交新建审阅分支](a68-head.md)已接入。
 [审阅工作树快进](a63-refresh.md)已接入已关联的单仓隔离线程。
+
+## 2026-12-24 主线分支选择契约
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 packages/contracts/src/git.ts 164–172、apps/server/src/vcs/GitVcsDriverCore.ts 10849–10904 及 apps/web/src/components/BranchToolbar.tsx。上游按 newRefName 是否存在决定是否创建分支。C-Gear 把两种操作分成独立按钮，保留自动分支作为默认行为。
+
+当前 threadCreate 的 worktreeBranch 使用 `{kind: "new", name}` 或 `{kind: "existing", name, headSha}`，取代上文早期的短名字符串。工作树对话框读取完整提交，只有未占用的本地分支、未选子仓且新名称留空时才提供直接检出。用户同时选择 PR 或单独基点时服务端拒绝直接检出。PR 仍只允许创建新的分支。不同环境必须同步更新协议。

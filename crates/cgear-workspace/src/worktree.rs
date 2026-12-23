@@ -151,7 +151,7 @@ impl GitWorktreeBackend {
         // Never use --force: Git must refuse an occupied branch or concurrent target.
         let output = match run_existing_branch_git(
             &repo,
-            &["worktree", "add", "--", &target_string, &branch],
+            &["worktree", "add", "--no-guess-remote", "--", &target_string, &branch],
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -642,6 +642,26 @@ impl WorkspaceBackend for GitWorktreeBackend {
             tracing::warn!(%err, "could not record the PR for the review branch");
         }
         Ok(())
+    }
+
+    async fn checkout_existing_branch(
+        &self,
+        repo_root: &str,
+        thread_id: &ThreadId,
+        branch: &str,
+        expected_sha: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        let backend = self.clone();
+        let repo = repo_root.to_owned();
+        let thread = thread_id.clone();
+        let branch = branch.to_owned();
+        let sha = expected_sha.to_owned();
+        tokio::task::spawn_blocking(move || {
+            backend.prepare_existing_branch(&repo, &thread, &branch, &sha)
+        })
+        .await
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?
+        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))
     }
 
     async fn prepare_task_folder(

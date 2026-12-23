@@ -184,7 +184,7 @@ function makeNetwork(recorded: RecordedCommand[], options?: FixtureNetworkOption
         status: 200,
         body: {
           isRepo: true, current: "main", hasPrimaryRemote: true, totalCount: 2,
-          branches: [{ name: "origin/topic", current: false, isDefault: false, isRemote: more }],
+          refsRevision: 1, branches: [{ name: "origin/topic", headSha: "a".repeat(40), current: false, isDefault: false, isRemote: more }],
           hasMore: !more, nextCursor: more ? undefined : 1,
         },
       };
@@ -483,7 +483,7 @@ test("restores keyboard focus on Escape and routes new threads to exact (env, pr
     await app.press("id:worktree-base-create");
     await app.waitUntil(() => recorded.length === 2, { timeout: 2000 });
     expect(recorded[1]!.command.worktreeRepositories).toEqual(["packages/web"]);
-    expect(recorded[1]!.command.worktreeBranch).toBe("feature/login");
+    expect(recorded[1]!.command.worktreeBranch).toEqual({kind: "new", name: "feature/login"});
     expect(recorded[1]!.command.worktreeBaseRef).toBe("refs/remotes/origin/topic");
     expect(recorded[1]!.env).toBe("alpha");
     expect(recorded[1]!.command.projectId).toBe("proj-a1");
@@ -592,9 +592,140 @@ test("worktree creation pins the last resolved PR and excludes branch and nested
     await app.press("id:worktree-base-create");
     await app.waitUntil(() => recorded.length === 1);
     expect(recorded[0]!.command.worktreePullRequest).toEqual({ url, headSha: sha });
-    expect(recorded[0]!.command.worktreeBranch).toBe("review/9");
+    expect(recorded[0]!.command.worktreeBranch).toEqual({kind: "new", name: "review/9"});
     expect(recorded[0]!.command.worktreeBaseRef).toBe(undefined);
     expect(recorded[0]!.command.worktreeRepositories).toBe(undefined);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("checkout pins only an unoccupied local branch and never combines a new name or child repositories", async () => {
+  const recorded: RecordedCommand[] = [];
+  const app = await open("./addProjectDialog.fixture.tsx", {
+    platform: "linux", width: 1120, height: 760, network: makeNetwork(recorded),
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.rightClick("id:project-proj-a1");
+    await app.press("id:sidebar-menu-project-new-worktree");
+    await app.waitFor("id:worktree-repository-api");
+    await app.press("id:worktree-base-refs/heads/origin/topic");
+    const action = "id:worktree-checkout-existing";
+    expect(app.shows(action)).toBe(false);
+    await app.press("id:worktree-repository-api");
+    await app.press("id:worktree-repository-packages/web");
+    await app.waitFor(action);
+    await app.press("id:worktree-base-more");
+    await app.press("id:worktree-base-refs/remotes/origin/topic");
+    expect(app.shows(action)).toBe(false);
+    await app.press("id:worktree-base-refs/heads/origin/topic");
+    await app.type("id:worktree-new-branch", "other");
+    expect(app.shows(action)).toBe(false);
+    await app.keyboard.press("mod+a");
+    await app.keyboard.press("Backspace");
+    await app.waitFor(action);
+    await app.press(action);
+    await app.waitUntil(() => recorded.length === 1);
+    const { command } = recorded[0]!;
+    expect(command.worktreeBranch).toEqual({kind: "existing", name: "origin/topic", headSha: "a".repeat(40)});
+    expect(command.worktreeBaseRef).toBe(undefined);
+    expect(command.worktreeRepositories).toBe(undefined);
+    expect(command.worktreePullRequest).toBe(undefined);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a moved local branch requires a fresh selection and cannot fall back to a new branch", async () => {
+  const recorded: RecordedCommand[] = [];
+  let revision = 1;
+  const app = await open("./addProjectDialog.fixture.tsx", {
+    platform: "linux", width: 1120, height: 760,
+    network: {
+      ...makeNetwork(recorded, {
+        onDispatch: (_env, command) => recorded.length !== 1 ? null : {
+          status: 200,
+          body: {
+            commandId: command.commandId, aggregateKind: "thread", aggregateId: command.threadId,
+            commandType: "threadCreate", acceptedAt: "2026-12-23T00:00:00Z",
+            resultSequence: 1, status: "rejected", error: "The selected branch moved.",
+          },
+        },
+      }),
+      "GET http://127.0.0.1:7371/api/projects/proj-a1/vcs/branches*": () => ({
+        status: 200, body: {
+          isRepo: true, current: "main", hasPrimaryRemote: true, refsRevision: revision,
+          branches: [
+            { name: "main", current: true, isDefault: true, headSha: "c".repeat(40) },
+            { name: "held", current: false, worktreePath: "/srv/other", headSha: "a".repeat(40) },
+            { name: "local", current: false, headSha: String(revision).repeat(40) },
+          ],
+        },
+      }),
+    },
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.rightClick("id:project-proj-a1");
+    await app.press("id:sidebar-menu-project-new-worktree");
+    await app.waitFor("id:worktree-repository-api");
+    await app.press("id:worktree-repository-api");
+    await app.press("id:worktree-repository-packages/web");
+    const checkout = "id:worktree-checkout-existing";
+    for (const ref of ["main", "held"]) {
+      await app.press("id:worktree-base-refs/heads/" + ref);
+      expect(app.shows(checkout)).toBe(false);
+    }
+    await app.press("id:worktree-base-refs/heads/local");
+    revision = 2;
+    await app.press(checkout);
+    await app.waitFor("id:worktree-refresh-existing");
+    expect(app.shows(checkout)).toBe(false);
+    expect(app.enabled("id:worktree-base-create")).toBe(false);
+    await app.press("id:worktree-refresh-existing");
+    await app.waitFor("id:worktree-base-refs/heads/local");
+    expect(app.shows(checkout)).toBe(false);
+    await app.press("id:worktree-base-refs/heads/local");
+    await app.press(checkout);
+    await app.waitFor("id:worktree-base-dialog", {state: "gone"});
+    expect(recorded.map(({command}) => command.worktreeBranch)).toEqual([
+      {kind: "existing", name: "local", headSha: "1".repeat(40)},
+      {kind: "existing", name: "local", headSha: "2".repeat(40)},
+    ]);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("retry after an unconfirmed worktree creation repeats the exact same command", async () => {
+  const recorded: RecordedCommand[] = [];
+  const app = await open("./addProjectDialog.fixture.tsx", {
+    platform: "linux", width: 1120, height: 760,
+    network: makeNetwork(recorded, {
+      onDispatch: () => recorded.length === 1
+        ? { status: 503, body: { code: "unavailable", message: "Server busy", retryable: true } }
+        : null,
+    }),
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.rightClick("id:project-proj-a1");
+    await app.press("id:sidebar-menu-project-new-worktree");
+    await app.waitFor("id:worktree-repository-api");
+    await app.press("id:worktree-repository-api");
+    await app.press("id:worktree-repository-packages/web");
+    await app.press("id:worktree-base-refs/heads/origin/topic");
+    await app.press("id:worktree-checkout-existing");
+    await app.waitFor("id:worktree-create-retry");
+    expect(app.shows("id:worktree-base-create")).toBe(false);
+    expect(app.shows("id:worktree-refresh-existing")).toBe(false);
+    await app.press("id:worktree-create-retry");
+    await app.waitFor("id:worktree-base-dialog", {state: "gone"});
+    expect(recorded.length).toBe(2);
+    expect(typeof recorded[0]!.command.commandId).toBe("string");
+    expect(typeof recorded[0]!.command.threadId).toBe("string");
+    expect(recorded[1]).toEqual(recorded[0]);
   } finally {
     app.dispose();
   }

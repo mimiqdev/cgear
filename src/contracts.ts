@@ -440,6 +440,10 @@ export interface PullRequestInfo {
   updatedAt?: string;
 }
 
+export type WorktreeBranch =
+  | { kind: "new"; name: string }
+  | { kind: "existing"; name: string; headSha: string };
+
 export interface WorktreePullRequest {
   url: string;
   headSha: string;
@@ -1189,7 +1193,7 @@ export type OrchestrationCommand =
       creationSource: CreationSource;
       initialText?: string;
       worktreeBaseRef?: string;
-      worktreeBranch?: string;
+      worktreeBranch?: WorktreeBranch;
       worktreePullRequest?: WorktreePullRequest;
       worktreeRepositories?: string[];
       workspaceMode?: WorkspaceMode;

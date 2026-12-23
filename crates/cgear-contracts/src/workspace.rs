@@ -111,6 +111,14 @@ impl std::error::Error for WorkspaceBackendError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum WorktreeBranch {
+    New { name: String },
+    Existing { name: String, head_sha: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreePullRequest {
     pub url: String,
     pub head_sha: String,
@@ -150,6 +158,19 @@ pub trait WorkspaceBackend: Send + Sync {
         Err(WorkspaceBackendError::Unsupported {
             backend: self.kind(),
             operation: "record pull request checkout".to_owned(),
+        })
+    }
+
+    async fn checkout_existing_branch(
+        &self,
+        _repo_root: &str,
+        _thread_id: &ThreadId,
+        _branch: &str,
+        _expected_sha: &str,
+    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
+        Err(WorkspaceBackendError::Unsupported {
+            backend: self.kind(),
+            operation: "checkout existing branch".to_owned(),
         })
     }
 

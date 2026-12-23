@@ -167,6 +167,28 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await client.getByTestId("branch-toolbar-option-origin/first").waitFor({state: "detached"});
       record("refs-revision", await client.getByTestId("branch-toolbar-option-origin/second").isVisible() &&
         gitRead("branch", "--show-current") === "main", "open remote filter follows ref creation and deletion without checkout");
+      await client.keyboard.press("Escape");
+      git("branch", "existing/topic", reviewBase);
+      const localRefs = () => gitRead("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads");
+
+      await client.getByTestId("project-" + projectId).hover();
+      await client.getByTestId("new-worktree-thread-" + projectId).click();
+      await client.getByTestId("worktree-base-refs/heads/existing/topic").click();
+      const checkoutExisting = client.getByTestId("worktree-checkout-existing");
+      await checkoutExisting.waitFor();
+      git("update-ref", "refs/heads/existing/topic", reviewTip, reviewBase);
+      const previousRefs = localRefs();
+      await checkoutExisting.click();
+      await client.getByTestId("worktree-refresh-existing").click();
+      record("checkout-existing-stale", previousRefs === localRefs() &&
+        !gitRead("worktree", "list", "--porcelain").includes("branch refs/heads/existing/topic"),
+        "a moved local branch requires fresh selection");
+      await client.getByTestId("worktree-base-refs/heads/existing/topic").click();
+      await checkoutExisting.filter({hasText: reviewTip.slice(0, 8)}).click();
+      await client.getByTestId("worktree-base-dialog").waitFor({state: "detached"});
+      record("checkout-existing", previousRefs === localRefs() &&
+        gitRead("worktree", "list", "--porcelain").includes("branch refs/heads/existing/topic") &&
+        gitRead("branch", "--show-current") === "main", "linked checkout uses the existing local ref and leaves main untouched");
       return;
     }
     {
@@ -612,6 +634,10 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
             await waitForReviewWrite(reopened);
             record("review-write", true, "pending indicator waits for the cross-page storage lock");
             await reopened.getByTestId("vcs-review-annotations").filter({hasText: "Keep range unified"}).waitFor();
+            await client.getByTestId("vcs-review-annotations").filter({hasText: "Keep range unified"}).waitFor();
+            record("review-live-add", await draft.inputValue() === "Keep range unified" &&
+              (await target.innerText()).includes("README.md:" + start + "-" + (start + 2)),
+              "another page confirms an annotation without replacing the active range draft");
           });
         }
         await draft.fill("");
@@ -630,8 +656,11 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
             await saved.waitFor({state: "detached"});
             await waitForReviewWrite(reopened);
           });
+          await notes.waitFor({state: "detached"});
+          record("review-live-delete", true, "clearing both annotations in another page updates the original view");
+        } else {
+          await client.getByTestId("vcs-clear-review").click();
         }
-        await client.getByTestId("vcs-clear-review").click();
         await list.getByText(/Review sample 5996$/).first().click();
         await client.getByTestId("vcs-review-comment-cancel").click();
         await client.keyboard.press("Shift+ArrowDown");

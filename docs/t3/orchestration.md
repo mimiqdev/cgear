@@ -12,6 +12,8 @@
 
 2026-12-24 [A21 远端线程](audit/a21-batch1.md)的中继断线会单独续订，沿用已接收序号。主机连接和其他线程保持在线，审批与写请求不会自动重发。已验证回环服务和客户端夹具，物理双机待验。
 
+2026-12-24 [A63 工作树分支](audit/a63-batch1.md) 的 threadCreate.worktreeBranch 使用带 kind 的对象。省略时自动命名，new 带 name，existing 带 name 和完整 headSha。existing 限单仓 worktree，不与 worktreeBaseRef、worktreePullRequest 或非空 worktreeRepositories 同传。分支列表 headSha 返回完整对象 ID。服务端与客户端应配套更新，命令回执按原 commandId 去重。
+
 2026-12-24 [B44 多仓工作树](audit/b44-worktree.md) 已联测。新建工作树时可勾选项目内仓库，threadCreate.worktreeRepositories 传入相对路径，workspace.repositories 保存实际布局。普通容器和 Git 项目根都已验证分仓比较与回退。多仓交接仅传对话，预览 source 为 null。创建失败时按归属清理，线程结束后的目录回收仍待实现。
 
 2026-12-24 [委派恢复](audit/a24-batch1.md) 未启动的唤醒可在核实后用 Resume queue 恢复。投递中进程中断且无法确认收件时，先查看子线程结果，系统不会自动重发。

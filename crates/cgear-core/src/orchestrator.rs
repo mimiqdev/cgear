@@ -13,7 +13,7 @@ use cgear_contracts::{
     ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId,
     ThreadItemsPage, ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
     ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
-    WorkspaceBinding, WorkspaceMode, narrow_runtime_mode,
+    WorkspaceBinding, WorkspaceMode, WorktreeBranch, narrow_runtime_mode,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
@@ -443,7 +443,7 @@ impl Orchestrator {
         let pr_base = if let OrchestrationCommand::ThreadCreate {
             command_id, project_id, thread_id, worktree_pull_request: Some(selection),
             workspace_mode: Some(WorkspaceMode::Worktree), worktree_base_ref: None,
-            worktree_repositories, ..
+            worktree_repositories, worktree_branch: None | Some(WorktreeBranch::New { .. }), ..
         } = &command && worktree_repositories.is_empty() {
             {
                 let db = self.db.lock().expect("database mutex poisoned");
@@ -810,10 +810,19 @@ impl Orchestrator {
             _ => None,
         };
         let new_branch = match command {
-            OrchestrationCommand::ThreadCreate { worktree_branch, .. } => worktree_branch.as_deref(),
+            OrchestrationCommand::ThreadCreate { worktree_branch: Some(WorktreeBranch::New { name }), .. } => Some(name.as_str()),
             _ => None,
         };
         let prepared = match command {
+            OrchestrationCommand::ThreadCreate {
+                worktree_branch: Some(WorktreeBranch::Existing { name, head_sha }),
+                worktree_repositories, worktree_pull_request, ..
+            } => {
+                if base_ref.is_some() || worktree_pull_request.is_some() || !worktree_repositories.is_empty() {
+                    return Err((target_thread_id.to_string(), "An existing branch requires a single checkout with no separate base or pull request".to_owned()));
+                }
+                backend.checkout_existing_branch(&repo_root, &target_thread_id, name, head_sha).await
+            }
             OrchestrationCommand::ThreadCreate { worktree_repositories, .. }
                 if !worktree_repositories.is_empty() =>
             {

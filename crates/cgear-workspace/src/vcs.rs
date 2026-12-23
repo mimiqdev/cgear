@@ -1237,7 +1237,7 @@ pub fn git_list_branches_paged(
 
     let args = [
         "for-each-ref",
-        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname:short)%09%(objectname)",
+        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname)",
         "refs/heads",
         "refs/remotes",
     ];
@@ -1261,7 +1261,7 @@ pub fn git_list_branches_paged(
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 6 {
+        if fields.len() != 5 {
             continue;
         }
         let full_ref = fields[0];

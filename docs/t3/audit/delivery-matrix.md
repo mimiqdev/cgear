@@ -86,11 +86,11 @@
 |---|---|---|---|---|
 | [A60 Git 基本操作](review-workspace.md#L14) | 工作区 | [Web 部分已测](a60-batch1.md) | A04 | 逐文件字面路径和已暂存删除恢复已在临时仓库验证。本地状态、上游分歧、默认分支差距和检查点已接入 WS，断线恢复和退订已测，Linux HEAD 监视和按权限刷新上游已在临时仓库验证，已接通只读分支订阅，引用变化刷新已打开的分支菜单已通过 Chromium 验证 |
 | [A62 分支选择](review-workspace.md#L16) | 工作区 | [Web 部分已测](a62-ui-batch1.md) | A60 | 本地远程筛选、分页、仓库状态、默认分支与变基或二分查找时的工作树归属已测，已测复核目标 HEAD 后打开唯一匹配线程，当前线程工作树重绑待补 |
-| [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [基准选择和指定新分支](a63-batch1.md) | A62 | [按 PR 头提交新建](a68-head.md)与[关联分支快进](a63-refresh.md)已测，已有分支检出和自选目录待补 |
+| [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [基准选择和指定新分支](a63-batch1.md) | A62 | [按 PR 头提交新建](a68-head.md)与[关联分支快进](a63-refresh.md)已测，[已有本地分支检出](a63-existing.md)已测，自选目录待补 |
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | [扫描](b44-folders.md)与[创建、失败保护、检查点及回收前只读检查](b44-worktree.md)通过 | A63 | 生命周期回收、增删仓库和布局命令审批 |
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围和多仓预检已测](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 按轮分仓比较与[执行失败逆序恢复](a64-recovery.md)已测，仍缺跨仓原子保证 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | [文件清单、分组翻页与单文件回退](a66-metadata.md) 已测，固定提交范围支持补丁指纹缓存和整文件展开，工作区三种范围展开已测，工作区 Review all 的未跟踪文件增量补齐已在隔离 Chromium 验证 |
-| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，[本机恢复](a65-storage.md)，已测跨页写入等待和按记录合并，未实时同步 |
+| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，[本机恢复](a65-storage.md)，[已确认批注跨页增删与草稿保护](a65-sync.md)已通过 Chromium 验证 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 默认分支推送确认、分支校验、分步恢复和实时阶段及提交钩子输出已测，特性分支可从默认分支确认框创建，[逐文件选择](a61-files-ui.md)与 [PR 来源](a61-files.md)已测，真实推送至本地裸仓库，托管接口使用模拟 CLI |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离与活动分页 Web 已测](a68-branch.md) | A61 | PR 活动、GitHub 讨论串与回复读取已测，CI 状态推送与独立创建前确认已测，已接入头提交变化提示与[跨仓来源及按编号预览](a68-head.md)，产物待补 |

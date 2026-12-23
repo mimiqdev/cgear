@@ -629,9 +629,9 @@ pub enum OrchestrationCommand {
         initial_text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_base_ref: Option<String>,
-        /// New local branch, shared by all selected checkouts. Never adopts an existing branch.
+        /// Omit for an automatic branch. Existing branches require an explicit pinned local checkout.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree_branch: Option<String>,
+        worktree_branch: Option<crate::workspace::WorktreeBranch>,
         /// Pin the reviewed URL and exact head. The server re-resolves both before checkout.
         #[serde(skip_serializing_if = "Option::is_none")]
         worktree_pull_request: Option<crate::workspace::WorktreePullRequest>,

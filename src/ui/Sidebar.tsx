@@ -11,10 +11,10 @@ import type {
   ThreadShell,
   ThreadStatus,
   WorkspaceMode,
-  WorktreePullRequest,
 } from "../contracts";
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
 import {
+  CommandRejectedError,
   loadCollapsedProjects,
   saveCollapsedProjects,
 } from "../runtime";
@@ -797,21 +797,17 @@ export function Sidebar(props: SidebarProps) {
     environmentId: EnvironmentId,
     projectId: ProjectId,
     mode: WorkspaceMode,
-    selection?: { target: WorktreeTarget; ref?: string; branch?: string; repositories?: string[]; pr?: WorktreePullRequest },
   ) => {
-    if (mode === "worktree" && !selection) {
+    if (mode === "worktree") {
       worktreeTargets.set([{ environmentId, projectId, context: worktreeContext() }]);
       return;
     }
-    if (selection && (worktreeTargets()[0] !== selection.target || selection.target.context !== worktreeContext())) return;
     const store = props.registry.getStore(environmentId);
     if (store === null) {
-      if (selection) throw new Error("Server disconnected.");
       sidebarError.set("Pair and connect a server before creating a thread.");
       return;
     }
     if (!store.projects().some((p) => p.id === projectId)) {
-      if (selection) throw new Error("Project no longer exists.");
       sidebarError.set("Selected project no longer exists on this server.");
       return;
     }
@@ -832,17 +828,10 @@ export function Sidebar(props: SidebarProps) {
         createdBy: "user",
         creationSource: "client",
         workspaceMode: mode,
-        worktreeBaseRef: selection?.ref,
-        worktreeBranch: selection?.branch,
-        worktreePullRequest: selection?.pr,
-        worktreeRepositories: selection?.repositories,
       });
-      if (selection && (worktreeTargets()[0] !== selection.target || selection.target.context !== worktreeContext())) return;
-      if (selection) worktreeTargets.set([]);
       clearIncompatibleScope(environmentId, projectId);
       props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
     } catch (error) {
-      if (selection) throw error;
       sidebarError.set(describeError(error));
     }
   };
@@ -2710,7 +2699,17 @@ export function Sidebar(props: SidebarProps) {
             registry={props.registry}
             target={target()}
             onClose={() => worktreeTargets.set([])}
-            onCreate={(ref, repositories, branch, pr) => createThread(target().environmentId, target().projectId, "worktree", { target: target(), ref, repositories, branch, pr })}
+            onCreate={async (command) => {
+              const owner = target();
+              const current = () => worktreeTargets()[0] === owner && owner.context === worktreeContext();
+              if (!current()) return;
+              const receipt = await props.registry.dispatchCommand(owner.environmentId, command);
+              if (!current()) return;
+              if (receipt.status !== "accepted") throw new CommandRejectedError(null, receipt);
+              worktreeTargets.set([]);
+              clearIncompatibleScope(owner.environmentId, owner.projectId);
+              props.registry.selectEnvironmentProjectThread(owner.environmentId, owner.projectId, command.threadId);
+            }}
           />
         )}
       </Each>

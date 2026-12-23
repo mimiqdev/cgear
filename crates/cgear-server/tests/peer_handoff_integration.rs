@@ -1603,7 +1603,7 @@ async fn worktree_project_base_before_first_thread() -> Result<()> {
             .json(&json!({
                 "type": "threadCreate", "commandId": CommandId::generate(), "threadId": tid,
                 "projectId": id, "title": "Base", "workspaceMode": mode, "worktreeBaseRef": name,
-                "worktreeBranch": new_branch,
+                "worktreeBranch": new_branch.map(|name| json!({"kind":"new","name":name})),
                 "modelSelection": {"instanceId":"pi", "model":"inherit", "options":[]},
                 "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
             }))
@@ -1627,6 +1627,47 @@ async fn worktree_project_base_before_first_thread() -> Result<()> {
         }
         assert_eq!(run_git(root, &["rev-parse", "HEAD"]), base);
         assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), head);
+    }
+    // Never fall back to creating a new branch when an explicit checkout is stale or busy.
+    assert_eq!(refs["branches"][0]["headSha"], base);
+    run_git(&repo, &["branch", "topic/attach", &base]);
+    let before = run_git(&repo, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]);
+    let mut count = run_git(&repo, &["worktree", "list"]).lines().count();
+    for (mode, sha, base_ref, repositories, accepted) in [
+        ("shared", &base, None, vec![], false),
+        ("worktree", &head, None, vec![], false),
+        ("worktree", &base, release, vec![], false),
+        ("worktree", &base, None, vec!["api"], false),
+        ("worktree", &base, None, vec![], true),
+        ("worktree", &base, None, vec![], false),
+    ] {
+        let tid = ThreadId::generate();
+        let cmd = json!({
+            "type": "threadCreate", "commandId": CommandId::generate(), "threadId": tid,
+            "projectId": id, "title": "Existing", "workspaceMode": mode,
+            "worktreeBaseRef": base_ref, "worktreeRepositories": repositories,
+            "worktreeBranch": {"kind":"existing","name":"topic/attach","headSha":sha},
+            "modelSelection": {"instanceId":"pi", "model":"inherit", "options":[]},
+            "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
+        });
+        for _ in 0..2 {
+            let receipt: Value = client.post(&format!("{}/api/rpc/dispatch", srv.base_url))
+                .bearer_auth(&srv.admin_token).json(&cmd).send().await?.json()?;
+            assert_eq!(receipt["status"], if accepted { "accepted" } else { "rejected" }, "{receipt}");
+        }
+        if accepted {
+            count += 1;
+            let detail: Value = client.get(&format!("{}/api/threads/{tid}", srv.base_url))
+                .bearer_auth(&srv.admin_token).send().await?.json()?;
+            let workspace = &detail["thread"]["workspace"];
+            assert_eq!(workspace["branch"], "topic/attach");
+            assert_eq!(workspace["baseCommit"], base);
+            let attached = Path::new(workspace["rootPath"].as_str().unwrap());
+            assert_eq!(run_git(attached, &["symbolic-ref", "HEAD"]), "refs/heads/topic/attach");
+        }
+        assert_eq!(run_git(&repo, &["worktree", "list"]).lines().count(), count);
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(run_git(&repo, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]), before);
     }
     Ok(())
 }
@@ -1697,7 +1738,7 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
             let command = json!({
                 "type": "threadCreate", "commandId": CommandId::generate(), "threadId": tid,
                 "projectId": pid, "title": "Task", "workspaceMode": mode, "worktreeRepositories":paths,
-                "worktreeBranch":"review/combined",
+                "worktreeBranch":{"kind":"new","name":"review/combined"},
                 "modelSelection":{"instanceId":"pi", "model":"inherit","options":[]},
                 "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
             });
