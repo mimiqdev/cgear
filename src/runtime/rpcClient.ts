@@ -8,13 +8,17 @@ import type {
   CiRerunResponse,
   CommandReceipt,
   CreateInviteResponse,
+  EnsureScratchProjectRequest,
+  EnsureScratchProjectResponse,
   EnvironmentDescriptor,
   EnvironmentId,
   FileContent,
   FileEntry,
+  FileEntrySearchResult,
   FileSearchMatch,
   FileWriteRequest,
   FileWriteResult,
+  FsBrowseResult,
   GitBranchesSnapshot,
   GitCommitRequest,
   GitCommitResult,
@@ -37,6 +41,7 @@ import type {
   PeerLinkId,
   PeerLinkRecord,
   ProjectId,
+  ProjectScriptsSnapshot,
   ProjectShell,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
@@ -59,6 +64,7 @@ import type {
   ThreadId,
   ThreadItemsPage,
   ThreadPullRequestSnapshot,
+  ThreadSearchResult,
   ThreadStreamMessage,
   WorkspaceMode,
   WsClientFrame,
@@ -896,19 +902,117 @@ export async function writeRemoteFile(
   return expectRecord<FileWriteResult>(payload, "file write");
 }
 
+export interface FileSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+}
+
+export interface ThreadSearchOptions {
+  projectId?: ProjectId;
+  limit?: number;
+}
+
+export async function browseFilesystem(
+  baseUrl: string,
+  token: string,
+  path?: string,
+  signal?: AbortSignal,
+): Promise<FsBrowseResult> {
+  const query = encodeQuery([["path", path !== undefined && path !== "" ? path : undefined]]);
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/fs/browse${query}`),
+    getInit(token, signal),
+  );
+  return expectRecord<FsBrowseResult>(payload, "filesystem browse");
+}
+
+export async function ensureScratchProject(
+  baseUrl: string,
+  token: string,
+  request?: EnsureScratchProjectRequest,
+): Promise<EnsureScratchProjectResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/projects/scratch"),
+    postJsonInit(token, request ?? {}),
+  );
+  return expectRecord<EnsureScratchProjectResponse>(payload, "scratch project");
+}
+
+export async function searchFileEntries(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  query: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<FileEntrySearchResult> {
+  const suffix = encodeQuery([
+    ["query", query],
+    ["limit", limit !== undefined ? String(limit) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/files/entries") + suffix,
+    getInit(token, signal),
+  );
+  return expectRecord<FileEntrySearchResult>(payload, "file entry search");
+}
+
 export async function searchRemoteFiles(
   baseUrl: string,
   token: string,
   threadId: ThreadId,
   query: string,
   signal?: AbortSignal,
+  options?: FileSearchOptions,
 ): Promise<FileSearchMatch[]> {
-  const suffix = encodeQuery([["q", query]]);
+  const suffix = encodeQuery([
+    ["q", query],
+    [
+      "caseSensitive",
+      options?.caseSensitive !== undefined ? (options.caseSensitive ? "true" : "false") : undefined,
+    ],
+    [
+      "wholeWord",
+      options?.wholeWord !== undefined ? (options.wholeWord ? "true" : "false") : undefined,
+    ],
+  ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/files/search") + suffix,
     getInit(token, signal),
   );
   return expectArray<FileSearchMatch>(payload, "file search");
+}
+
+export async function searchThreads(
+  baseUrl: string,
+  token: string,
+  query: string,
+  options?: ThreadSearchOptions,
+  signal?: AbortSignal,
+): Promise<ThreadSearchResult> {
+  const suffix = encodeQuery([
+    ["q", query],
+    ["projectId", options?.projectId],
+    ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/threads/search${suffix}`),
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadSearchResult>(payload, "thread search");
+}
+
+export async function fetchProjectScripts(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<ProjectScriptsSnapshot> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/scripts"),
+    getInit(token, signal),
+  );
+  return expectRecord<ProjectScriptsSnapshot>(payload, "project scripts");
 }
 
 export async function createTerminal(

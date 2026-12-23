@@ -10,11 +10,12 @@ use cgear_contracts::{
 };
 use cgear_workspace::{
     GitWorktreeBackend, LayerFsStubBackend, PtyEvent, PtyManager, apply_handoff_bundle,
-    branch_name_for_thread, capture_checkpoint, check_rollback_safety, classify_git_error,
-    export_handoff_bundle, git_checkout_branch, git_commit, git_diff_scoped, git_discard_file,
-    git_file_diff, git_init, git_list_branch_commits, git_list_branches,
-    git_list_branches_filtered, git_pull, git_push, git_stage_file, git_status, git_unstage_file,
-    list_entries, read_file, resolve_safe_path, rollback_to_checkpoint, search_files,
+    branch_name_for_thread, browse_directory, capture_checkpoint, check_rollback_safety,
+    classify_git_error, discover_project_scripts, export_handoff_bundle, git_checkout_branch,
+    git_commit, git_diff_scoped, git_discard_file, git_file_diff, git_init,
+    git_list_branch_commits, git_list_branches, git_list_branches_filtered, git_pull, git_push,
+    git_stage_file, git_status, git_unstage_file, list_entries, read_file, resolve_safe_path,
+    rollback_to_checkpoint, search_file_entries, search_files, search_files_with_options,
     summarize_handoff_workspace, write_file,
 };
 
@@ -991,4 +992,135 @@ fn git_remote_branches_commits_and_scoped_diffs() {
     )
     .expect("checkpoint vs main");
     assert!(cp_vs_main.patch.contains("new feature"));
+}
+
+#[test]
+fn browse_directory_filters_hidden_and_marks_git_repos() {
+    let temp = TestDir::new("browse");
+    let root = temp.path();
+    fs::create_dir_all(root.join("alpha/.git")).unwrap();
+    fs::create_dir_all(root.join("Beta")).unwrap();
+    fs::create_dir_all(root.join(".hidden")).unwrap();
+    fs::write(root.join("README.md"), "not a dir").unwrap();
+
+    let result = browse_directory(Some(root.to_str().unwrap())).expect("browse root");
+    let canonical = fs::canonicalize(root).unwrap();
+    assert_eq!(result.path, canonical.to_string_lossy());
+    assert_eq!(
+        result.parent_path.as_deref(),
+        canonical.parent().and_then(|p| p.to_str())
+    );
+    let names: Vec<&str> = result.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "Beta"]);
+    assert!(result.entries[0].is_dir);
+    assert!(result.entries[0].is_git_repo);
+    assert!(!result.entries[1].is_git_repo);
+
+    // Browsing into a dot-prefixed directory includes hidden children.
+    fs::create_dir_all(root.join(".hidden/.nested")).unwrap();
+    fs::create_dir_all(root.join(".hidden/visible")).unwrap();
+    let hidden_browse =
+        browse_directory(Some(root.join(".hidden").to_str().unwrap())).expect("browse hidden");
+    let hidden_names: Vec<&str> = hidden_browse
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(hidden_names, vec![".nested", "visible"]);
+}
+
+#[test]
+fn search_file_entries_and_search_files_with_options() {
+    let temp = TestDir::new("p3-search");
+    let root = temp.path();
+    fs::create_dir_all(root.join("src/ui")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(root.join("target/debug")).unwrap();
+    fs::create_dir_all(root.join(".nsh/out")).unwrap();
+
+    fs::write(
+        root.join("src/ui/Sidebar.tsx"),
+        "const Foo = 1;\nconst fooBar = 2;\nconst foo = 3;\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() { /* foo */ }\n").unwrap();
+    fs::write(root.join("node_modules/pkg/index.js"), "foo\n").unwrap();
+    fs::write(root.join(".nsh/out/bundle.js"), "foo\n").unwrap();
+    fs::write(root.join("target/debug/Sidebar.o"), "foo\n").unwrap();
+
+    // Entry search skips ignored dirs and supports substring + subsequence + truncation.
+    let sub = search_file_entries(root, "sidebar", 10).expect("entry substring search");
+    assert!(!sub.truncated);
+    assert_eq!(sub.matches.len(), 1);
+    assert_eq!(sub.matches[0].path, "src/ui/Sidebar.tsx");
+    assert_eq!(sub.matches[0].name, "Sidebar.tsx");
+    assert!(!sub.matches[0].is_dir);
+
+    let subseq = search_file_entries(root, "suisb", 10).expect("entry subsequence search");
+    assert_eq!(subseq.matches.len(), 1);
+    assert_eq!(subseq.matches[0].path, "src/ui/Sidebar.tsx");
+
+    let capped = search_file_entries(root, "", 2).expect("entry empty query cap");
+    assert!(capped.truncated);
+    assert_eq!(capped.matches.len(), 2);
+
+    // Content search options: default (case-insensitive substring), case-sensitive, whole-word.
+    let all_hits = search_files_with_options(root, "foo", 20, false, false).expect("default");
+    assert_eq!(all_hits.len(), 4);
+
+    let case_hits = search_files_with_options(root, "Foo", 20, true, false).expect("case");
+    assert_eq!(case_hits.len(), 1);
+    assert_eq!(case_hits[0].line, 1);
+
+    let word_hits = search_files_with_options(root, "foo", 20, false, true).expect("whole word");
+    assert_eq!(word_hits.len(), 3);
+    assert!(word_hits.iter().all(|h| !h.preview.contains("fooBar")));
+
+    let exact_word = search_files_with_options(root, "foo", 20, true, true).expect("both");
+    assert_eq!(exact_word.len(), 2);
+}
+
+#[test]
+fn discover_project_scripts_merges_and_deduplicates() {
+    let temp = TestDir::new("scripts");
+    let root = temp.path();
+
+    fs::write(
+        root.join(".cgear.json"),
+        r#"{"scripts":[{"name":"Dev","command":"cargo watch -x run"},{"name":"Check","command":"node scripts/check.mjs"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".t3.json"),
+        r#"{"scripts":[{"name":"dev","command":"should-be-deduped"},{"name":"Lint","command":"cargo clippy"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"dev":"vite","build":"vite build","empty":"   "}}"#,
+    )
+    .unwrap();
+
+    let snap = discover_project_scripts(root).expect("discover scripts");
+    let summary: Vec<(&str, &str, &str)> = snap
+        .scripts
+        .iter()
+        .map(|s| (s.name.as_str(), s.command.as_str(), s.source.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Dev", "cargo watch -x run", "cgear"),
+            ("Check", "node scripts/check.mjs", "cgear"),
+            ("Lint", "cargo clippy", "t3"),
+            ("build", "npm run build", "package.json"),
+        ]
+    );
+
+    // Presence of bun.lock switches package.json runner to `bun run`.
+    fs::write(root.join("bun.lock"), "").unwrap();
+    let bun_snap = discover_project_scripts(root).expect("discover bun scripts");
+    let build = bun_snap.scripts.iter().find(|s| s.name == "build").unwrap();
+    assert_eq!(build.command, "bun run build");
 }

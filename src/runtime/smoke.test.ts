@@ -28,6 +28,7 @@ import type {
 } from "../contracts";
 import { EnvironmentStore, peerThreadKey } from "./environmentStore";
 import {
+  browseFilesystem,
   checkoutVcsBranch,
   createMcpServer,
   createPairingInvite,
@@ -35,8 +36,10 @@ import {
   deleteMcpServer,
   deleteScheduledTask,
   discardVcsFile,
+  ensureScratchProject,
   fetchAuthorizedSessions,
   fetchMcpServers,
+  fetchProjectScripts,
   fetchScheduledTasks,
   fetchServerSettings,
   fetchThreadItemsPage,
@@ -44,6 +47,9 @@ import {
   refreshProviderDescriptor,
   revokeAuthorizedSession,
   runScheduledTaskNow,
+  searchFileEntries,
+  searchRemoteFiles,
+  searchThreads,
   updateMcpServer,
   updateScheduledTask,
   updateServerSettings,
@@ -2452,6 +2458,168 @@ test("phase 2 runtime: paging prepend, queued-run commands, fork merge, and sche
     ]);
 
     await registry.forgetEnvironment("env-p2");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("phase 3 ergonomics HTTP routes and navigation history", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; body: unknown }> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+    requests.push({ url, method, body });
+    const json = (data: unknown) =>
+      new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    if (url.includes("/api/fs/browse")) {
+      return json({
+        path: "/home/dev",
+        parentPath: "/home",
+        entries: [{ name: "repo", path: "/home/dev/repo", isDir: true, isGitRepo: true }],
+      });
+    }
+    if (url.endsWith("/api/projects/scratch") && method === "POST") {
+      return json({ project });
+    }
+    if (url.includes("/api/threads/search")) {
+      return json({
+        query: "alpha",
+        hits: [
+          {
+            threadId: "t1",
+            projectId: "p1",
+            threadTitle: "Thread t1",
+            itemId: "i1",
+            snippet: "alpha hit",
+            updatedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+      });
+    }
+    if (url.includes("/api/threads/t1/files/entries")) {
+      return json({
+        query: "side",
+        matches: [{ path: "src/ui/Sidebar.tsx", name: "Sidebar.tsx", isDir: false }],
+        truncated: false,
+      });
+    }
+    if (url.includes("/api/threads/t1/files/search")) {
+      return json([{ path: "src/main.rs", line: 1, preview: "fn main()" }]);
+    }
+    if (url.endsWith("/api/threads/t1/scripts")) {
+      return json({
+        scripts: [{ id: "cgear:test", name: "test", command: "cargo test", source: "cgear" }],
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const browse = await browseFilesystem("http://127.0.0.1:8080", "tok", "/home/dev");
+    expect(browse.entries[0]?.isGitRepo).toBe(true);
+    expect(requests[0]?.url).toBe("http://127.0.0.1:8080/api/fs/browse?path=%2Fhome%2Fdev");
+
+    const scratch = await ensureScratchProject("http://127.0.0.1:8080", "tok", { name: "Notes" });
+    expect(scratch.project.id).toBe("p1");
+    expect(requests[1]?.method).toBe("POST");
+
+    const entries = await searchFileEntries("http://127.0.0.1:8080", "tok", "t1", "side", 20);
+    expect(entries.matches[0]?.name).toBe("Sidebar.tsx");
+    expect(requests[2]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/files/entries?query=side&limit=20",
+    );
+
+    const fileHits = await searchRemoteFiles("http://127.0.0.1:8080", "tok", "t1", "main", undefined, {
+      caseSensitive: true,
+      wholeWord: true,
+    });
+    expect(fileHits.length).toBe(1);
+    expect(requests[3]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/files/search?q=main&caseSensitive=true&wholeWord=true",
+    );
+
+    const threadHits = await searchThreads("http://127.0.0.1:8080", "tok", "alpha", {
+      projectId: "p1",
+      limit: 15,
+    });
+    expect(threadHits.hits[0]?.threadId).toBe("t1");
+    expect(requests[4]?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/search?q=alpha&projectId=p1&limit=15",
+    );
+
+    const scripts = await fetchProjectScripts("http://127.0.0.1:8080", "tok", "t1");
+    expect(scripts.scripts[0]?.source).toBe("cgear");
+
+    // Navigation history (A06) on ClientRegistry
+    await saveEnvironment({
+      environmentId: "env-nav",
+      displayName: "Nav",
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      sessionId: "sess-nav",
+      token: "tok",
+      maxRuntimeMode: "full-access",
+    });
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.init();
+    const store = registry.getStore("env-nav")!;
+    store.applyShellMessage({
+      type: "snapshot",
+      seq: 1,
+      projects: [project],
+      threads: [makeThread("t1"), makeThread("t2"), makeThread("t3")],
+    });
+
+    expect(registry.canGoBack()).toBe(false);
+    expect(registry.canGoForward()).toBe(false);
+
+    registry.selectThread("t1");
+    expect(registry.canGoBack()).toBe(true);
+    registry.selectThread("t2");
+    // Duplicate selection does not push another entry.
+    registry.selectThread("t2");
+    expect(registry.activeThreadId()).toBe("t2");
+
+    expect(registry.goBack()).toBe(true);
+    expect(registry.activeThreadId()).toBe("t1");
+    expect(registry.canGoForward()).toBe(true);
+
+    // Navigating to a new thread truncates forward history.
+    registry.selectThread("t3");
+    expect(registry.activeThreadId()).toBe("t3");
+    expect(registry.canGoForward()).toBe(false);
+    expect(registry.goBack()).toBe(true);
+    expect(registry.activeThreadId()).toBe("t1");
+    expect(registry.goForward()).toBe(true);
+    expect(registry.activeThreadId()).toBe("t3");
+
+    // Verify bounded 50-entry cap.
+    for (let i = 0; i < 60; i += 1) {
+      registry.selectThread(i % 2 === 0 ? "t1" : "t2");
+    }
+    let backSteps = 0;
+    while (registry.goBack()) backSteps += 1;
+    expect(backSteps).toBe(49);
+
+    // Registry Phase 3 HTTP wrapper smoke check.
+    expect((await registry.browseFilesystem("env-nav")).path).toBe("/home/dev");
+    expect((await registry.ensureScratchProject("env-nav")).project.id).toBe("p1");
+    expect((await registry.searchFileEntries("env-nav", "t1", "side")).matches.length).toBe(1);
+    expect((await registry.searchThreads("env-nav", "alpha")).hits.length).toBe(1);
+    expect((await registry.listProjectScripts("env-nav", "t1")).scripts.length).toBe(1);
+
+    await registry.forgetEnvironment("env-nav");
+    expect(registry.canGoBack()).toBe(false);
+    expect(registry.canGoForward()).toBe(false);
   } finally {
     globalThis.fetch = originalFetch;
   }

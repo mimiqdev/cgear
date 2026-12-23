@@ -125,6 +125,13 @@ impl AppState {
         self
     }
 
+    pub fn scratch_root(&self) -> PathBuf {
+        self.worktrees_root
+            .parent()
+            .unwrap_or(&self.worktrees_root)
+            .join("scratch")
+    }
+
     pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, cgear_core::Database> {
         self.orchestrator
             .db()
@@ -967,6 +974,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/attachments/{id}", get(get_attachment))
         .route("/api/projects", get(get_projects))
+        .route(
+            "/api/projects/scratch",
+            post(workspace_api::post_scratch_project),
+        )
+        .route("/api/fs/browse", get(workspace_api::get_fs_browse))
+        .route("/api/threads/search", get(workspace_api::get_thread_search))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
         .route("/api/threads/{thread_id}/items", get(get_thread_items))
         .route("/api/providers", get(get_providers))
@@ -1059,8 +1072,16 @@ pub fn build_router(state: AppState) -> Router {
             post(workspace_api::post_file_write),
         )
         .route(
+            "/api/threads/{thread_id}/files/entries",
+            get(workspace_api::get_file_entries),
+        )
+        .route(
             "/api/threads/{thread_id}/files/search",
             get(workspace_api::get_file_search),
+        )
+        .route(
+            "/api/threads/{thread_id}/scripts",
+            get(workspace_api::get_project_scripts),
         )
         .route(
             "/api/threads/{thread_id}/terminals",

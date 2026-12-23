@@ -430,6 +430,42 @@ export interface FileSearchMatch {
   preview: string;
 }
 
+export interface FsBrowseEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isGitRepo: boolean;
+}
+
+export interface FsBrowseResult {
+  path: string;
+  parentPath?: string;
+  entries: FsBrowseEntry[];
+}
+
+export interface FileEntryMatch {
+  path: string;
+  name: string;
+  isDir: boolean;
+}
+
+export interface FileEntrySearchResult {
+  query: string;
+  matches: FileEntryMatch[];
+  truncated: boolean;
+}
+
+export interface ProjectScript {
+  id: string;
+  name: string;
+  command: string;
+  source: "cgear" | "t3" | "package.json";
+}
+
+export interface ProjectScriptsSnapshot {
+  scripts: ProjectScript[];
+}
+
 export interface TerminalSessionInfo {
   id: TerminalId;
   threadId: ThreadId;
@@ -664,6 +700,28 @@ export interface ProjectShell {
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   archivedAt: IsoDateTime | null;
+}
+
+export interface EnsureScratchProjectRequest {
+  name?: string;
+}
+
+export interface EnsureScratchProjectResponse {
+  project: ProjectShell;
+}
+
+export interface ThreadSearchHit {
+  threadId: ThreadId;
+  projectId: ProjectId;
+  threadTitle: string;
+  itemId?: TurnItemId;
+  snippet: string;
+  updatedAt: string;
+}
+
+export interface ThreadSearchResult {
+  query: string;
+  hits: ThreadSearchHit[];
 }
 
 export interface ThreadShell {

@@ -384,6 +384,7 @@ export function Workspace(props: WorkspaceProps) {
               onToggleInspector={() => inspectorOpen.update((open) => !open)}
               onOpenHandoff={() => handoffOpen.set(true)}
               onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+              onOpenTerminal={() => inspectorOpen.set(true)}
             />
 
             <If when={!registry.initialized()}>

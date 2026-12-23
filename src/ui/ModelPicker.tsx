@@ -1,8 +1,14 @@
 import type { Accessor } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, Input, Select } from "nsh/base";
+import { Button, Dialog, Input, Select, Switch } from "nsh/base";
 
-import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "../contracts";
+import type {
+  ModelSelection,
+  ProviderInstanceId,
+  ProviderModelOption,
+  ProviderOptionValue,
+  RuntimeMode,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -23,9 +29,94 @@ export interface ModelPickerProps {
   effortValues?: string[];
   effortValue?: string;
   onSelectEffort?: (val: string) => void;
+  modelOptions?: readonly ProviderModelOption[];
+  selectedOptions?: Readonly<Record<string, unknown>>;
+  onChangeModelOption?: (optionId: string, value: unknown) => void;
   runtimeMode?: RuntimeMode;
   allowedRuntimeModes?: RuntimeMode[];
   onSelectRuntimeMode?: (mode: RuntimeMode) => void;
+}
+
+const MODEL_OPTION_LABELS: Readonly<Record<string, string>> = {
+  agent: "Agent",
+  effort: "Effort",
+  reasoningEffort: "Effort",
+  variant: "Reasoning",
+  thinking: "Thinking",
+  thought_level: "Thinking",
+  serviceTier: "Service tier",
+  fastMode: "Fast mode",
+  contextWindow: "Context window",
+};
+
+const EFFORT_OPTION_IDS = new Set(["thinking", "reasoningEffort", "thought_level"]);
+
+function optionDisplayLabel(id: string): string {
+  const known = MODEL_OPTION_LABELS[id];
+  if (known !== undefined) return known;
+  return id
+    .replace(/_/g, " ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/^./, (ch) => ch.toUpperCase());
+}
+
+function isBooleanModelOption(option: ProviderModelOption): boolean {
+  if (option.values.length === 0) return false;
+  if (option.values.every((value) => typeof value === "boolean")) return true;
+  if (option.values.length === 2) {
+    const normalized = option.values
+      .map((value) => (typeof value === "string" ? value.toLowerCase() : String(value)))
+      .sort();
+    return normalized[0] === "false" && normalized[1] === "true";
+  }
+  return false;
+}
+
+function toBooleanValue(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") return value.toLowerCase() === "true";
+  return Boolean(value);
+}
+
+function booleanTargetValue(option: ProviderModelOption, next: boolean): ProviderOptionValue {
+  const match = option.values.find((value) => toBooleanValue(value) === next);
+  if (match !== undefined) return match;
+  if (option.values.every((value) => typeof value === "string")) {
+    return next ? "true" : "false";
+  }
+  return next;
+}
+
+function formatOptionChoiceLabel(optionId: string, value: ProviderOptionValue): string {
+  if (typeof value === "boolean") return value ? "On" : "Off";
+  if (EFFORT_OPTION_IDS.has(optionId) || optionId === "effort" || optionId === "variant") {
+    return thinkingLabel(value);
+  }
+  if (/^[a-z][a-z0-9_-]*$/.test(value)) {
+    return value.replace(/[-_]/g, " ").replace(/^./, (ch) => ch.toUpperCase());
+  }
+  return value;
+}
+
+function formatSavedOptionValue(value: unknown): string {
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function sameOptionValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "boolean" && typeof b === "string") {
+    return String(a) === b.toLowerCase();
+  }
+  if (typeof a === "string" && typeof b === "boolean") {
+    return a.toLowerCase() === String(b);
+  }
+  return false;
 }
 
 interface ModelCatalogEntry {
@@ -324,17 +415,69 @@ export function ModelPicker(props: ModelPickerProps) {
 
   const triggerLabel = computed(() => modelLabelForSelection(store(), props.selection));
 
+  const hasDynamicOptions = computed(
+    () => props.modelOptions !== undefined && props.modelOptions.length > 0,
+  );
+
   const effortSuffix = computed(() => {
+    if (hasDynamicOptions()) {
+      const opts = props.modelOptions ?? [];
+      const primary = opts.find((opt) => EFFORT_OPTION_IDS.has(opt.id));
+      if (primary !== undefined && !isBooleanModelOption(primary)) {
+        const selected = props.selectedOptions?.[primary.id];
+        const raw =
+          selected !== undefined ? selected : (primary.default ?? primary.values[0]);
+        if (typeof raw === "string" && raw !== "") return thinkingLabel(raw);
+      }
+    }
     const val = props.effortValue;
     if (val === undefined || val === "") return null;
     return thinkingLabel(val);
   });
 
+  const savedUnknownOptions = computed(() => {
+    const selected = props.selectedOptions;
+    if (selected === undefined) return [];
+    const known = new Set(
+      hasDynamicOptions()
+        ? (props.modelOptions ?? []).map((opt) => opt.id)
+        : props.effortOptionId !== undefined
+          ? [props.effortOptionId]
+          : [],
+    );
+    const entries: Array<{ key: string; display: string }> = [];
+    for (const [key, value] of Object.entries(selected)) {
+      if (value === undefined || value === null || known.has(key)) continue;
+      entries.push({ key, display: formatSavedOptionValue(value) });
+    }
+    return entries;
+  });
+
   const showEffortColumn = computed(
     () =>
+      hasDynamicOptions() ||
       (props.effortValues !== undefined && props.effortValues.length > 0) ||
+      savedUnknownOptions().length > 0 ||
       (props.allowedRuntimeModes !== undefined && props.allowedRuntimeModes.length > 0),
   );
+
+  const optionCurrentValue = (option: ProviderModelOption): unknown => {
+    const selected = props.selectedOptions?.[option.id];
+    if (selected !== undefined) return selected;
+    if (option.default !== undefined) return option.default;
+    return option.values[0];
+  };
+
+  const optionDisplayValues = (option: ProviderModelOption): ProviderOptionValue[] => {
+    const current = props.selectedOptions?.[option.id];
+    if (
+      (typeof current === "string" || typeof current === "boolean") &&
+      !option.values.some((val) => sameOptionValue(val, current))
+    ) {
+      return [current, ...option.values];
+    }
+    return option.values;
+  };
 
   const effortOptions = computed(() => {
     const vals = props.effortValues ?? [];
@@ -643,43 +786,125 @@ export function ModelPicker(props: ModelPickerProps) {
               testID="model-picker-effort-column"
             >
               <View class="flex-1 min-h-0 gap-1.5">
-                <Text class="px-2 pt-0.5 text-xs font-medium text-muted-foreground">
-                  {props.effortOptionId === "reasoningEffort" ? "Effort" : "Thinking"}
-                </Text>
-                <If when={effortOptions().length === 0}>
-                  <Text class="px-2 py-1 text-xs text-muted-foreground">
-                    No effort levels
-                  </Text>
-                </If>
-                <If when={effortOptions().length > 0}>
-                  <Scroll class="flex-1 min-h-0" contentClass="gap-0.5">
-                    <Each of={effortOptions()} key={(level) => level}>
-                      {(level) => (
-                        <Button
-                          selected={props.effortValue === level()}
-                          disabled={props.onSelectEffort === undefined}
-                          onPress={() => props.onSelectEffort?.(level())}
-                          testID={`model-picker-effort-${level()}`}
-                          class="h-8 w-full flex-row items-center justify-between rounded-md px-2.5 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
-                          classList={{
-                            "bg-accent text-foreground font-medium":
-                              props.effortValue === level(),
-                            "text-muted-foreground hover:text-foreground":
-                              props.effortValue !== level(),
-                          }}
-                        >
-                          <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
-                            <Text class="truncate text-xs">
-                              {thinkingLabel(level())}
-                            </Text>
-                            <If when={props.effortValue === level()}>
-                              <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
-                            </If>
-                          </View>
-                        </Button>
+                <If when={hasDynamicOptions()}>
+                  <Scroll class="flex-1 min-h-0" contentClass="gap-2.5">
+                    <Each of={props.modelOptions ?? []} key={(opt) => opt.id}>
+                      {(opt) => (
+                        <View class="gap-1">
+                          <If when={isBooleanModelOption(opt())}>
+                            <View class="h-7 flex-row items-center justify-between gap-2 px-1">
+                              <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+                                {optionDisplayLabel(opt().id)}
+                              </Text>
+                              <Switch
+                                checked={toBooleanValue(optionCurrentValue(opt()))}
+                                disabled={props.onChangeModelOption === undefined}
+                                onChange={({ checked }) =>
+                                  props.onChangeModelOption?.(
+                                    opt().id,
+                                    booleanTargetValue(opt(), checked),
+                                  )
+                                }
+                                accessibilityLabel={optionDisplayLabel(opt().id)}
+                                testID={`model-picker-option-${opt().id}`}
+                                trackClass="h-4 w-7 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
+                                thumbClass="size-3 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-3 transition-transform"
+                              />
+                            </View>
+                          </If>
+                          <If when={!isBooleanModelOption(opt())}>
+                            <View class="gap-1 px-1">
+                              <Text class="text-xs font-medium text-muted-foreground">
+                                {optionDisplayLabel(opt().id)}
+                              </Text>
+                              <View class="flex-row flex-wrap gap-1">
+                                <Each
+                                  of={optionDisplayValues(opt())}
+                                  key={(val) => `${opt().id}:${String(val)}`}
+                                >
+                                  {(val) => (
+                                    <Button
+                                      selected={sameOptionValue(optionCurrentValue(opt()), val())}
+                                      disabled={props.onChangeModelOption === undefined}
+                                      onPress={() =>
+                                        props.onChangeModelOption?.(opt().id, val())
+                                      }
+                                      testID={`model-picker-option-${opt().id}-${String(val())}`}
+                                      class="h-6 flex-row items-center gap-1 rounded-md border px-2 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                                      classList={{
+                                        "border-primary/50 bg-accent text-foreground font-medium":
+                                          sameOptionValue(optionCurrentValue(opt()), val()),
+                                        "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground":
+                                          !sameOptionValue(optionCurrentValue(opt()), val()),
+                                      }}
+                                    >
+                                      <Text class="text-xs">
+                                        {formatOptionChoiceLabel(opt().id, val())}
+                                      </Text>
+                                    </Button>
+                                  )}
+                                </Each>
+                              </View>
+                            </View>
+                          </If>
+                        </View>
                       )}
                     </Each>
                   </Scroll>
+                </If>
+                <If when={!hasDynamicOptions()}>
+                  <Text class="px-2 pt-0.5 text-xs font-medium text-muted-foreground">
+                    {props.effortOptionId === "reasoningEffort" ? "Effort" : "Thinking"}
+                  </Text>
+                  <If when={effortOptions().length === 0}>
+                    <Text class="px-2 py-1 text-xs text-muted-foreground">
+                      No effort levels
+                    </Text>
+                  </If>
+                  <If when={effortOptions().length > 0}>
+                    <Scroll class="flex-1 min-h-0" contentClass="gap-0.5">
+                      <Each of={effortOptions()} key={(level) => level}>
+                        {(level) => (
+                          <Button
+                            selected={props.effortValue === level()}
+                            disabled={props.onSelectEffort === undefined}
+                            onPress={() => props.onSelectEffort?.(level())}
+                            testID={`model-picker-effort-${level()}`}
+                            class="h-8 w-full flex-row items-center justify-between rounded-md px-2.5 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                            classList={{
+                              "bg-accent text-foreground font-medium":
+                                props.effortValue === level(),
+                              "text-muted-foreground hover:text-foreground":
+                                props.effortValue !== level(),
+                            }}
+                          >
+                            <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
+                              <Text class="truncate text-xs">
+                                {thinkingLabel(level())}
+                              </Text>
+                              <If when={props.effortValue === level()}>
+                                <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                              </If>
+                            </View>
+                          </Button>
+                        )}
+                      </Each>
+                    </Scroll>
+                  </If>
+                </If>
+                <If when={savedUnknownOptions().length > 0}>
+                  <View
+                    class="shrink-0 gap-0.5 border-t border-border/50 px-1 pt-1.5"
+                    testID="model-picker-saved-options"
+                  >
+                    <Each of={savedUnknownOptions()} key={(entry) => entry.key}>
+                      {(entry) => (
+                        <Text class="truncate text-[11px] text-muted-foreground">
+                          {`Saved: ${entry().key}=${entry().display}`}
+                        </Text>
+                      )}
+                    </Each>
+                  </View>
                 </If>
               </View>
 

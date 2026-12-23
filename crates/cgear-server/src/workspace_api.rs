@@ -11,12 +11,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, CheckpointRecord, CheckpointRollbackSafety, CiLogsResponse, CiRerunResponse,
-    FileContent, FileEntry, FileSearchMatch, FileWriteRequest, FileWriteResult,
-    GitActionErrorKind, GitBranchesSnapshot, GitCommitRequest, GitCommitResult,
-    GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitStackedAction,
+    CommandId, CommandReceiptStatus, EnsureScratchProjectRequest, EnsureScratchProjectResponse,
+    FileContent, FileEntry, FileEntrySearchResult, FileSearchMatch, FileWriteRequest,
+    FileWriteResult, FsBrowseResult, GitActionErrorKind, GitBranchesSnapshot, GitCommitRequest,
+    GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitStackedAction,
     GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult, GitStatusSnapshot,
-    PullRequestCreateRequest, PullRequestInfo, RunId, TerminalCreateRequest, TerminalId,
-    TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot, VcsDiffSnapshot,
+    OrchestrationCommand, ProjectId, ProjectScriptsSnapshot, PullRequestCreateRequest,
+    PullRequestInfo, RunId, TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId,
+    ThreadPullRequestSnapshot, ThreadSearchResult, VcsDiffSnapshot,
 };
 use cgear_core::{CheckpointEngine, ProjectionStore};
 use cgear_workspace::{checkpoint, filesystem, forge, vcs};
@@ -251,8 +253,38 @@ pub struct FileReadQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileSearchQuery {
     pub q: String,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct FsBrowseQuery {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct FileEntriesQuery {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -848,11 +880,176 @@ pub(crate) async fn get_file_search(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let q = query.q;
-    let matches = tokio::task::spawn_blocking(move || filesystem::search_files(root, &q, 100))
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .map_err(|err| map_workspace_err("fs_error", err))?;
+    let case_sensitive = query.case_sensitive;
+    let whole_word = query.whole_word;
+    let matches = tokio::task::spawn_blocking(move || {
+        filesystem::search_files_with_options(root, &q, 100, case_sensitive, whole_word)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("fs_error", err))?;
     Ok(Json(matches))
+}
+
+pub(crate) async fn get_fs_browse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FsBrowseQuery>,
+) -> ApiResult<FsBrowseResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let path = query.path;
+    let result =
+        tokio::task::spawn_blocking(move || filesystem::browse_directory(path.as_deref()))
+            .await
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map_err(|err| map_workspace_err("fs_error", err))?;
+    Ok(Json(result))
+}
+
+fn scratch_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "scratch".to_owned()
+    } else {
+        out
+    }
+}
+
+pub(crate) async fn post_scratch_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<EnsureScratchProjectResponse> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let parsed: EnsureScratchProjectRequest = parse_optional_json(&body)?;
+    let raw_name = parsed
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = raw_name.unwrap_or("Scratch").to_owned();
+    let slug = scratch_slug(&title);
+
+    let scratch_dir = state.scratch_root().join(&slug);
+    std::fs::create_dir_all(&scratch_dir).map_err(|err| {
+        ApiError::internal(format!(
+            "Failed to create scratch directory {}: {err}",
+            scratch_dir.display()
+        ))
+    })?;
+    let canonical_dir = std::fs::canonicalize(&scratch_dir).unwrap_or(scratch_dir);
+    let workspace_root = canonical_dir.to_string_lossy().into_owned();
+
+    // Reuse an existing active project pointing to the same workspace root.
+    let existing = {
+        let db = state.db();
+        ProjectionStore::list_projects(db.connection(), false)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .into_iter()
+            .find(|proj| {
+                if proj.workspace_root == workspace_root {
+                    return true;
+                }
+                std::fs::canonicalize(&proj.workspace_root)
+                    .map(|p| p == canonical_dir)
+                    .unwrap_or(false)
+            })
+    };
+    if let Some(project) = existing {
+        return Ok(Json(EnsureScratchProjectResponse { project }));
+    }
+
+    let project_id = ProjectId::generate();
+    let receipt = state
+        .orchestrator
+        .dispatch_with_ceiling(
+            OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: project_id.clone(),
+                title,
+                workspace_root,
+                default_model_selection: None,
+            },
+            session.max_runtime_mode,
+        )
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    if receipt.status != CommandReceiptStatus::Accepted {
+        return Err(ApiError::bad_request(
+            receipt
+                .error
+                .unwrap_or_else(|| "Failed to create scratch project.".to_owned()),
+        ));
+    }
+
+    let project = state
+        .orchestrator
+        .get_project_shell(&project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::internal("Created scratch project not found.".to_owned()))?;
+    Ok(Json(EnsureScratchProjectResponse { project }))
+}
+
+pub(crate) async fn get_thread_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ThreadSearchQuery>,
+) -> ApiResult<ThreadSearchResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let result = state
+        .orchestrator
+        .search_threads(&query.q, query.project_id.as_deref(), limit)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(result))
+}
+
+pub(crate) async fn get_file_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<FileEntriesQuery>,
+) -> ApiResult<FileEntrySearchResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let q = query.query;
+    let limit = query.limit.unwrap_or(80).clamp(1, 500);
+    let result =
+        tokio::task::spawn_blocking(move || filesystem::search_file_entries(root, &q, limit))
+            .await
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map_err(|err| map_workspace_err("fs_error", err))?;
+    Ok(Json(result))
+}
+
+pub(crate) async fn get_project_scripts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<ProjectScriptsSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let snapshot =
+        tokio::task::spawn_blocking(move || filesystem::discover_project_scripts(root))
+            .await
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map_err(|err| map_workspace_err("fs_error", err))?;
+    Ok(Json(snapshot))
 }
 
 pub(crate) async fn post_terminal_create(

@@ -11,9 +11,9 @@ use cgear_contracts::{
     RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest, RuntimeRequestKind,
     SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction, ThreadGoalStatus,
     ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId, ThreadItemsPage,
-    ThreadLineage, ThreadRelationship, ThreadShell, ThreadStatus, ToolCallStatus, TurnItem,
-    TurnItemId, WorkspaceBackend, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
-    narrow_runtime_mode,
+    ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell, ThreadStatus,
+    ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
+    WorkspaceBinding, WorkspaceMode, narrow_runtime_mode,
 };
 use rusqlite::Transaction;
 use serde_json::json;
@@ -236,6 +236,16 @@ impl Orchestrator {
             before_item_id,
             limit,
         )?))
+    }
+
+    pub fn search_threads(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<ThreadSearchResult> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        ProjectionStore::search_threads(db.connection(), query, project_id, limit)
     }
 
     pub fn list_delegated_tasks(

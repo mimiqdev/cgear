@@ -10,12 +10,16 @@ import type {
   CommandId,
   CommandReceipt,
   CreateInviteResponse,
+  EnsureScratchProjectRequest,
+  EnsureScratchProjectResponse,
   EnvironmentId,
   FileContent,
   FileEntry,
+  FileEntrySearchResult,
   FileSearchMatch,
   FileWriteRequest,
   FileWriteResult,
+  FsBrowseResult,
   GitBranchesSnapshot,
   GitCommitRequest,
   GitCommitResult,
@@ -33,6 +37,7 @@ import type {
   PeerLinkId,
   PeerLinkRecord,
   ProjectId,
+  ProjectScriptsSnapshot,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
@@ -51,10 +56,12 @@ import type {
   ThreadId,
   ThreadItemsPage,
   ThreadPullRequestSnapshot,
+  ThreadSearchResult,
   WorkspaceMode,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
 import {
+  browseFilesystem as browseFilesystemHttp,
   buildAttachmentUrl,
   buildHttpBaseUrl,
   cancelThreadHandoff as cancelThreadHandoffHttp,
@@ -69,6 +76,7 @@ import {
   deleteScheduledTask as deleteScheduledTaskHttp,
   deleteTerminal as deleteTerminalHttp,
   discardVcsFile as discardVcsFileHttp,
+  ensureScratchProject as ensureScratchProjectHttp,
   exchangePairingCode,
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
@@ -76,6 +84,7 @@ import {
   fetchMcpServers as fetchMcpServersHttp,
   fetchModels,
   fetchPeerLinks as fetchPeerLinksHttp,
+  fetchProjectScripts as fetchProjectScriptsHttp,
   fetchProviders,
   fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
@@ -100,7 +109,9 @@ import {
   revokePeerLink as revokePeerLinkHttp,
   rollbackCheckpoint as rollbackCheckpointHttp,
   runScheduledTaskNow as runScheduledTaskNowHttp,
+  searchFileEntries as searchFileEntriesHttp,
   searchRemoteFiles as searchRemoteFilesHttp,
+  searchThreads as searchThreadsHttp,
   stageVcsFile as stageVcsFileHttp,
   startThreadHandoff as startThreadHandoffHttp,
   unstageVcsFile as unstageVcsFileHttp,
@@ -113,6 +124,7 @@ import {
   type CiRerunOptions,
   type CreateInviteRequest,
   type DirectTarget,
+  type FileSearchOptions,
   type HandoffPreviewRequest,
   type HandoffPreviewResponse,
   type McpServerCreateRequest,
@@ -123,6 +135,7 @@ import {
   type ScheduledTaskCreateRequest,
   type ScheduledTaskUpdateRequest,
   type StartHandoffRequest,
+  type ThreadSearchOptions,
   type UploadAttachmentInput,
   type VcsBranchesOptions,
   type VcsDiffOptions,
@@ -188,6 +201,22 @@ export interface ForkThreadOptions {
   workspaceMode?: WorkspaceMode;
 }
 
+export interface NavigationEntry {
+  environmentId: EnvironmentId;
+  projectId: ProjectId | null;
+  threadId: ThreadId | null;
+}
+
+const MAX_NAVIGATION_HISTORY = 50;
+
+function sameNavigationEntry(a: NavigationEntry, b: NavigationEntry): boolean {
+  return (
+    a.environmentId === b.environmentId &&
+    a.projectId === b.projectId &&
+    a.threadId === b.threadId
+  );
+}
+
 function targetOf(saved: SavedEnvironment): DirectTarget {
   return { host: saved.host, port: saved.port, useTls: saved.useTls };
 }
@@ -223,9 +252,14 @@ export class ClientRegistry {
   readonly storesByEnvironment: Signal<Record<EnvironmentId, EnvironmentStore>> = signal<
     Record<EnvironmentId, EnvironmentStore>
   >({});
+  readonly canGoBack: Accessor<boolean>;
+  readonly canGoForward: Accessor<boolean>;
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
   private readonly connectionsRevision = signal<number>(0);
+  private readonly navHistory = signal<NavigationEntry[]>([]);
+  private readonly navIndex = signal<number>(-1);
+  private isTraversingHistory = false;
   private readonly projectModelsByEnv = signal<
     Record<EnvironmentId, Record<ProjectId, ModelSelection>>
   >({});
@@ -247,6 +281,12 @@ export class ClientRegistry {
       const environmentId = this.activeEnvironmentId();
       if (environmentId === null) return null;
       return this.connections.get(environmentId)?.store ?? null;
+    });
+    this.canGoBack = computed(() => this.navIndex() > 0);
+    this.canGoForward = computed(() => {
+      const idx = this.navIndex();
+      const len = this.navHistory().length;
+      return idx >= 0 && idx < len - 1;
     });
   }
 
@@ -338,6 +378,13 @@ export class ClientRegistry {
       this.activeEnvironmentId.set(environmentId);
       this.activeProjectId.set(projectId);
       this.activeThreadId.set(threadId);
+      if (environmentId !== null) {
+        this.navHistory.set([{ environmentId, projectId, threadId }]);
+        this.navIndex.set(0);
+      } else {
+        this.navHistory.set([]);
+        this.navIndex.set(-1);
+      }
     });
     if (environmentId !== null) {
       const connection = this.connections.get(environmentId);
@@ -514,6 +561,7 @@ export class ClientRegistry {
     this.environments.update((environments) =>
       environments.filter((entry) => entry.environmentId !== environmentId),
     );
+    this.pruneNavigationHistoryForEnvironment(environmentId);
 
     if (wasActive) {
       this.lastSelection = { environmentId: null, projectId: null, threadId: null };
@@ -578,6 +626,88 @@ export class ClientRegistry {
     this.applySelection(environmentId, projectId, threadId);
   }
 
+  goBack(): boolean {
+    const history = this.navHistory();
+    let idx = this.navIndex();
+    while (idx > 0) {
+      idx -= 1;
+      const entry = history[idx];
+      if (entry !== undefined && this.connections.has(entry.environmentId)) {
+        this.traverseHistoryTo(idx, entry);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  goForward(): boolean {
+    const history = this.navHistory();
+    let idx = this.navIndex();
+    while (idx >= 0 && idx < history.length - 1) {
+      idx += 1;
+      const entry = history[idx];
+      if (entry !== undefined && this.connections.has(entry.environmentId)) {
+        this.traverseHistoryTo(idx, entry);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private traverseHistoryTo(index: number, entry: NavigationEntry): void {
+    this.isTraversingHistory = true;
+    try {
+      this.navIndex.set(index);
+      this.applySelection(entry.environmentId, entry.projectId, entry.threadId);
+    } finally {
+      this.isTraversingHistory = false;
+    }
+  }
+
+  private pushNavigationHistory(entry: NavigationEntry): void {
+    if (this.isTraversingHistory) return;
+    const history = this.navHistory();
+    const index = this.navIndex();
+    const current = index >= 0 && index < history.length ? history[index] : undefined;
+    if (current !== undefined && sameNavigationEntry(current, entry)) return;
+
+    const base = index >= 0 ? history.slice(0, index + 1) : [];
+    base.push(entry);
+    const trimmed =
+      base.length > MAX_NAVIGATION_HISTORY
+        ? base.slice(base.length - MAX_NAVIGATION_HISTORY)
+        : base;
+    batch(() => {
+      this.navHistory.set(trimmed);
+      this.navIndex.set(trimmed.length - 1);
+    });
+  }
+
+  private pruneNavigationHistoryForEnvironment(environmentId: EnvironmentId): void {
+    const history = this.navHistory();
+    if (history.length === 0) return;
+    const currentIndex = this.navIndex();
+    let removedBeforeOrAt = 0;
+    const filtered: NavigationEntry[] = [];
+    for (let i = 0; i < history.length; i += 1) {
+      const entry = history[i]!;
+      if (entry.environmentId === environmentId) {
+        if (i <= currentIndex) removedBeforeOrAt += 1;
+        continue;
+      }
+      filtered.push(entry);
+    }
+    if (filtered.length === history.length) return;
+    const nextIndex =
+      filtered.length === 0
+        ? -1
+        : Math.max(0, Math.min(filtered.length - 1, currentIndex - removedBeforeOrAt));
+    batch(() => {
+      this.navHistory.set(filtered);
+      this.navIndex.set(nextIndex);
+    });
+  }
+
   private applySelection(
     environmentId: EnvironmentId | null,
     projectId: ProjectId | null,
@@ -607,6 +737,10 @@ export class ClientRegistry {
       this.activeProjectId.set(projectId);
       this.activeThreadId.set(threadId);
     });
+
+    if (environmentId !== null) {
+      this.pushNavigationHistory({ environmentId, projectId, threadId });
+    }
 
     const connection = environmentId === null ? undefined : this.connections.get(environmentId);
     if (connection !== undefined) {
@@ -1113,6 +1247,7 @@ export class ClientRegistry {
     threadId: ThreadId,
     query: string,
     signal?: AbortSignal,
+    options?: FileSearchOptions,
   ): Promise<FileSearchMatch[]> {
     const connection = this.requireConnection(environmentId);
     return searchRemoteFilesHttp(
@@ -1120,6 +1255,81 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       query,
+      signal,
+      options,
+    );
+  }
+
+  async browseFilesystem(
+    environmentId: EnvironmentId,
+    path?: string,
+    signal?: AbortSignal,
+  ): Promise<FsBrowseResult> {
+    const connection = this.requireConnection(environmentId);
+    return browseFilesystemHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      path,
+      signal,
+    );
+  }
+
+  async ensureScratchProject(
+    environmentId: EnvironmentId,
+    request?: EnsureScratchProjectRequest,
+  ): Promise<EnsureScratchProjectResponse> {
+    const connection = this.requireConnection(environmentId);
+    return ensureScratchProjectHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
+    );
+  }
+
+  async searchFileEntries(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    query: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ): Promise<FileEntrySearchResult> {
+    const connection = this.requireConnection(environmentId);
+    return searchFileEntriesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      query,
+      limit,
+      signal,
+    );
+  }
+
+  async searchThreads(
+    environmentId: EnvironmentId,
+    query: string,
+    options?: ThreadSearchOptions,
+    signal?: AbortSignal,
+  ): Promise<ThreadSearchResult> {
+    const connection = this.requireConnection(environmentId);
+    return searchThreadsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      query,
+      options,
+      signal,
+    );
+  }
+
+  async listProjectScripts(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<ProjectScriptsSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectScriptsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
       signal,
     );
   }

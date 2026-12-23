@@ -1,0 +1,289 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cgear_contracts::{
+    Actor, CommandId, CreationSource, InteractionMode, ModelSelection, OrchestrationCommand,
+    ProviderInstanceId, RunId, RuntimeMode, ThreadId,
+};
+use cgear_core::{Database, Orchestrator, OrchestratorConfig, ProviderRegistry};
+use cgear_server::auth::{create_invite, default_scopes};
+use cgear_server::{AppState, start_server};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
+    let body_text = body.map(|value| value.to_string());
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    if let Some(token) = bearer {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(ref text) = body_text {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            text.len()
+        ));
+    }
+    request.push_str("\r\n");
+    if let Some(ref text) = body_text {
+        request.push_str(text);
+    }
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read response");
+    let split_idx = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header separator");
+    let head = String::from_utf8_lossy(&buf[..split_idx]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("http status");
+    let json: Value = serde_json::from_slice(&buf[split_idx + 4..]).expect("json body");
+    (status, json)
+}
+
+#[tokio::test]
+async fn phase3_ergonomics_http_routes() {
+    let temp = TempDir::new("cgear-phase3-it");
+    let db = Database::open(&temp.path().join("cgear.db")).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+
+    let invite = {
+        let mut db = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("phase3-test".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("create invite")
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        temp.path().join("worktrees"),
+    );
+    let server_handle = tokio::spawn(async move {
+        let _ = start_server(listener, state).await;
+    });
+
+    let (status, auth) = http_request(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": invite.code, "deviceLabel": "test" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let token = auth["accessToken"].as_str().unwrap().to_owned();
+
+    // POST /api/projects/scratch creates and then reuses the same project.
+    let (status, scratch1) = http_request(
+        addr,
+        "POST",
+        "/api/projects/scratch",
+        Some(&token),
+        Some(&json!({ "name": "My Scratch Pad" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{scratch1}");
+    let project_id = scratch1["project"]["id"].as_str().unwrap().to_owned();
+    let ws_root = PathBuf::from(scratch1["project"]["workspaceRoot"].as_str().unwrap());
+    assert!(ws_root.is_dir());
+    assert!(ws_root.ends_with("scratch/my-scratch-pad"));
+
+    let (status, scratch2) = http_request(
+        addr,
+        "POST",
+        "/api/projects/scratch",
+        Some(&token),
+        Some(&json!({ "name": "My Scratch Pad" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{scratch2}");
+    assert_eq!(scratch2["project"]["id"].as_str(), Some(project_id.as_str()));
+
+    // Populate workspace files and scripts.
+    std::fs::create_dir_all(ws_root.join("src")).unwrap();
+    std::fs::write(
+        ws_root.join("src/hello.rs"),
+        "fn main() { let Foo = 1; let fooBar = 2; let foo = 3; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_root.join(".cgear.json"),
+        r#"{"scripts":[{"name":"Test","command":"cargo test"}]}"#,
+    )
+    .unwrap();
+
+    // GET /api/fs/browse
+    let (status, browse) = http_request(
+        addr,
+        "GET",
+        &format!("/api/fs/browse?path={}", ws_root.to_string_lossy()),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{browse}");
+    assert_eq!(browse["entries"][0]["name"], "src");
+    assert_eq!(browse["entries"][0]["isDir"], true);
+
+    // Create a thread in the scratch project with searchable text.
+    let tid = ThreadId::new("t-p3-search");
+    let receipt = orchestrator
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            project_id: cgear_contracts::ProjectId::new(project_id.clone()),
+            title: "Ergonomics smoke thread".to_owned(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "test".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            workspace_mode: None,
+            link_origin: None,
+        })
+        .await
+        .expect("create thread");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+
+    let receipt = orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+            run_id: RunId::generate(),
+            text: "Checking CobaltCompass integration".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send message");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+
+    // GET /api/threads/search (must not collide with /api/threads/{thread_id})
+    let (status, search) = http_request(
+        addr,
+        "GET",
+        &format!("/api/threads/search?q=cobaltcompass&projectId={project_id}&limit=10"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{search}");
+    assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(search["hits"][0]["threadId"], tid.as_str());
+    assert!(search["hits"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("CobaltCompass"));
+
+    // GET /api/threads/{id}/files/entries
+    let (status, entries) = http_request(
+        addr,
+        "GET",
+        "/api/threads/t-p3-search/files/entries?query=hello&limit=80",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{entries}");
+    assert_eq!(entries["truncated"], false);
+    assert_eq!(entries["matches"][0]["path"], "src/hello.rs");
+
+    // GET /api/threads/{id}/files/search with caseSensitive & wholeWord
+    let (status, cs_hits) = http_request(
+        addr,
+        "GET",
+        "/api/threads/t-p3-search/files/search?q=foo&caseSensitive=true&wholeWord=true",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{cs_hits}");
+    assert_eq!(cs_hits.as_array().unwrap().len(), 1);
+
+    // GET /api/threads/{id}/scripts
+    let (status, scripts) = http_request(
+        addr,
+        "GET",
+        "/api/threads/t-p3-search/scripts",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{scripts}");
+    assert_eq!(scripts["scripts"][0]["name"], "Test");
+    assert_eq!(scripts["scripts"][0]["command"], "cargo test");
+    assert_eq!(scripts["scripts"][0]["source"], "cgear");
+
+    server_handle.abort();
+}

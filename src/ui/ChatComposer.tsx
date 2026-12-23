@@ -567,6 +567,14 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const modelSelection = computed(() => activeThread()?.modelSelection ?? null);
   const modelInfo = computed(() => findModelInfoForSelection(store(), modelSelection()));
+  const modelOptions = computed(() => modelInfo()?.options ?? []);
+  const selectedOptionsMap = computed<Record<string, unknown>>(() => {
+    const map: Record<string, unknown> = {};
+    for (const entry of modelSelection()?.options ?? []) {
+      map[entry.id] = entry.value;
+    }
+    return map;
+  });
   const effortState = computed(() => currentEffortValue(modelInfo(), modelSelection()));
   const runtimeCeiling = computed(() =>
     effectiveRuntimeModeCeiling(savedEnvironment(), activeThread(), threads()),
@@ -1114,6 +1122,27 @@ export function ChatComposer(props: ChatComposerProps) {
     void updateThread({
       modelSelection: withModelOption(thread.modelSelection, state.optionId, value),
     });
+  };
+
+  const changeModelOption = (optionId: string, value: unknown) => {
+    if (typeof value !== "string" && typeof value !== "boolean") return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (thread === null) return;
+    const nextOptions = (thread.modelSelection.options ?? []).filter(
+      (entry) => entry.id !== optionId,
+    );
+    nextOptions.push({ id: optionId, value });
+    const nextSelection: ModelSelection = {
+      ...thread.modelSelection,
+      options: nextOptions,
+    };
+    if (environmentId !== null) {
+      void props.registry
+        .recordModelUsage(environmentId, thread.projectId, nextSelection)
+        .catch(() => undefined);
+    }
+    void updateThread({ modelSelection: nextSelection });
   };
 
   const changeRuntimeMode = (value: string | null) => {
@@ -1909,6 +1938,9 @@ export function ChatComposer(props: ChatComposerProps) {
               effortValues={effortState()?.values}
               effortValue={effortState()?.value}
               onSelectEffort={(val) => changeThinking(val)}
+              modelOptions={modelOptions().length > 0 ? modelOptions() : undefined}
+              selectedOptions={selectedOptionsMap()}
+              onChangeModelOption={changeModelOption}
               runtimeMode={runtimeValue()}
               allowedRuntimeModes={allowedRuntimeModes()}
               onSelectRuntimeMode={(mode) => changeRuntimeMode(mode)}

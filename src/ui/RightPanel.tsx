@@ -38,6 +38,7 @@ export interface RightPanelProps {
 }
 
 const DEFAULT_SURFACE: RightPanelSurface = { id: "changes", kind: "changes" };
+const MAX_CLOSED_SURFACES = 10;
 
 function threadSurface(threadId: ThreadId): Extract<RightPanelSurface, { kind: "thread" }> {
   return {
@@ -79,6 +80,7 @@ function surfaceTestId(surface: RightPanelSurface): string {
 export function RightPanel(props: RightPanelProps) {
   const surfaces = signal<RightPanelSurface[]>([DEFAULT_SURFACE]);
   const activeSurfaceId = signal<string>(DEFAULT_SURFACE.id);
+  const closedSurfaces = signal<RightPanelSurface[]>([]);
   const hoveredTabId = signal<string | null>(null);
 
   const openOrActivateSurface = (surface: RightPanelSurface) => {
@@ -86,6 +88,7 @@ export function RightPanel(props: RightPanelProps) {
     if (!current.some((entry) => entry.id === surface.id)) {
       surfaces.set([...current, surface]);
     }
+    closedSurfaces.update((stack) => stack.filter((entry) => entry.id !== surface.id));
     activeSurfaceId.set(surface.id);
   };
 
@@ -93,13 +96,26 @@ export function RightPanel(props: RightPanelProps) {
     const current = surfaces();
     const index = current.findIndex((entry) => entry.id === surfaceId);
     if (index === -1) return;
+    const closing = current[index]!;
     const next = current.filter((entry) => entry.id !== surfaceId);
     if (next.length === 0) {
+      if (closing.id !== DEFAULT_SURFACE.id) {
+        closedSurfaces.update((stack) =>
+          [...stack.filter((entry) => entry.id !== closing.id), closing].slice(
+            -MAX_CLOSED_SURFACES,
+          ),
+        );
+      }
       surfaces.set([DEFAULT_SURFACE]);
       activeSurfaceId.set(DEFAULT_SURFACE.id);
       props.onClose?.();
       return;
     }
+    closedSurfaces.update((stack) =>
+      [...stack.filter((entry) => entry.id !== closing.id), closing].slice(
+        -MAX_CLOSED_SURFACES,
+      ),
+    );
     surfaces.set(next);
     if (activeSurfaceId() === surfaceId) {
       activeSurfaceId.set(next[Math.min(index, next.length - 1)]!.id);
@@ -222,6 +238,27 @@ export function RightPanel(props: RightPanelProps) {
     return surface.kind === "thread" ? surface.threadId : null;
   });
 
+  const reopenClosedTab = () => {
+    const openIds = new Set(surfaces().map((entry) => entry.id));
+    const stack = closedSurfaces();
+    const activeParentId = threadId();
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      const candidate = stack[i]!;
+      if (openIds.has(candidate.id)) continue;
+      if (candidate.kind === "thread") {
+        const existsInSubagents = subagentById().has(candidate.threadId);
+        const shell = store()?.threads().find((t) => t.id === candidate.threadId);
+        if (!existsInSubagents && shell?.lineage.parentThreadId !== activeParentId) {
+          continue;
+        }
+      }
+      closedSurfaces.set(stack.slice(0, i));
+      openOrActivateSurface(candidate);
+      return;
+    }
+    closedSurfaces.set([]);
+  };
+
   const openAddSurfaceMenu = () => {
     const openIds = new Set(surfaces().map((entry) => entry.id));
     const items: MenuItem[] = [
@@ -268,6 +305,14 @@ export function RightPanel(props: RightPanelProps) {
           onSelect: () => openOrActivateSurface(target),
         });
       }
+    }
+    if (closedSurfaces().length > 0) {
+      items.push({ type: "separator" });
+      items.push({
+        label: "Reopen closed tab",
+        icon: ICONS.rotateCcw,
+        onSelect: reopenClosedTab,
+      });
     }
     try {
       void Menu.popup(items).catch(() => undefined);

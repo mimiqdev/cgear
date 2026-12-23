@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Dialog, Input } from "nsh/base";
 
-import type { EnvironmentId, ProjectId, ThreadId } from "../contracts";
+import type { EnvironmentId, ProjectId, ThreadId, ThreadSearchHit } from "../contracts";
 import type { ClientRegistry, ThemePreference } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -35,6 +35,16 @@ interface PaletteThreadItem {
   readonly status: StatusMeta;
   readonly pinned: boolean;
   readonly unread: boolean;
+}
+
+interface PaletteMessageItem {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly threadId: ThreadId;
+  readonly threadTitle: string;
+  readonly snippet: string;
+  readonly environmentName: string;
 }
 
 interface PaletteProjectItem {
@@ -99,6 +109,10 @@ export function CommandPalette(props: CommandPaletteProps) {
   const actionError = signal<string | null>(null);
   const actionBusy = signal<string | null>(null);
   const selectedIndex = signal(0);
+  const messageHits = signal<ThreadSearchHit[]>([]);
+  const messageSearchLoading = signal(false);
+  const messageSearchEnvId = signal<EnvironmentId | null>(null);
+  let searchGeneration = 0;
 
   const normalizedQuery = computed(() => query().trim().toLowerCase());
 
@@ -130,6 +144,23 @@ export function CommandPalette(props: CommandPaletteProps) {
       }
     }
     return items;
+  });
+
+  const messageItems = computed<PaletteMessageItem[]>(() => {
+    const envId = messageSearchEnvId();
+    if (envId === null) return [];
+    const environmentName =
+      props.registry.allEnvironmentEntries().find((entry) => entry.environmentId === envId)?.saved
+        .displayName ?? envId;
+    return messageHits().map((hit, idx) => ({
+      key: `msg:${envId}:${hit.threadId}:${hit.itemId ?? idx}`,
+      environmentId: envId,
+      projectId: hit.projectId,
+      threadId: hit.threadId,
+      threadTitle: hit.threadTitle,
+      snippet: hit.snippet,
+      environmentName,
+    }));
   });
 
   const projectItems = computed<PaletteProjectItem[]>(() => {
@@ -169,6 +200,15 @@ export function CommandPalette(props: CommandPaletteProps) {
   };
 
   const selectThread = (item: PaletteThreadItem) => {
+    props.registry.selectEnvironmentProjectThread(
+      item.environmentId,
+      item.projectId,
+      item.threadId,
+    );
+    close();
+  };
+
+  const selectMessage = (item: PaletteMessageItem) => {
     props.registry.selectEnvironmentProjectThread(
       item.environmentId,
       item.projectId,
@@ -307,6 +347,9 @@ export function CommandPalette(props: CommandPaletteProps) {
     for (const item of threadItems()) {
       list.push({ key: item.key, disabled: false, run: () => selectThread(item) });
     }
+    for (const item of messageItems()) {
+      list.push({ key: item.key, disabled: false, run: () => selectMessage(item) });
+    }
     for (const item of projectItems()) {
       list.push({ key: item.key, disabled: false, run: () => selectProject(item) });
     }
@@ -337,8 +380,11 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   const isRowSelected = (index: number): boolean => effectiveIndex() === index;
 
-  const projectRowOffset = computed(() => threadItems().length);
-  const actionRowOffset = computed(() => threadItems().length + projectItems().length);
+  const messageRowOffset = computed(() => threadItems().length);
+  const projectRowOffset = computed(() => threadItems().length + messageItems().length);
+  const actionRowOffset = computed(
+    () => threadItems().length + messageItems().length + projectItems().length,
+  );
 
   const win = globalThis as unknown as {
     addEventListener?: (type: string, fn: (event: unknown) => void) => void;
@@ -389,9 +435,52 @@ export function CommandPalette(props: CommandPaletteProps) {
     cleanup(() => win.removeEventListener?.("keydown", onKeyDown));
   });
 
+  effect(() => {
+    const open = props.open;
+    const trimmed = query().trim();
+    const envId =
+      props.registry.activeEnvironmentId() ??
+      props.registry.allEnvironmentEntries()[0]?.environmentId ??
+      null;
+    if (!open || trimmed.length < 2 || envId === null) {
+      searchGeneration += 1;
+      messageHits.set([]);
+      messageSearchLoading.set(false);
+      messageSearchEnvId.set(null);
+      return;
+    }
+    const mine = ++searchGeneration;
+    messageSearchLoading.set(true);
+    messageSearchEnvId.set(envId);
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void props.registry
+        .searchThreads(envId, trimmed, undefined, controller.signal)
+        .then((result) => {
+          if (mine !== searchGeneration) return;
+          messageHits.set(result.hits);
+        })
+        .catch(() => {
+          if (mine !== searchGeneration) return;
+          messageHits.set([]);
+        })
+        .finally(() => {
+          if (mine === searchGeneration) {
+            messageSearchLoading.set(false);
+          }
+        });
+    }, 180);
+    cleanup(() => {
+      clearTimeout(timer);
+      controller.abort();
+    });
+  });
+
   const hasMatches = computed(
     () =>
       threadItems().length > 0 ||
+      messageItems().length > 0 ||
+      messageSearchLoading() ||
       projectItems().length > 0 ||
       actionItems().length > 0,
   );
@@ -496,6 +585,48 @@ export function CommandPalette(props: CommandPaletteProps) {
                       {item().branch !== null
                         ? `${item().environmentName} · ${item().branch}`
                         : item().environmentName}
+                    </Text>
+                  </Button>
+                )}
+              </Each>
+            </View>
+          </If>
+
+          <If when={messageItems().length > 0 || (messageSearchLoading() && query().trim().length >= 2)}>
+            <View class="gap-0.5">
+              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+                {messageSearchLoading() && messageItems().length === 0
+                  ? "Messages (searching…)"
+                  : `Messages (${messageItems().length})`}
+              </Text>
+              <Each of={messageItems()} key={(item) => item.key}>
+                {(item, index) => (
+                  <Button
+                    onPress={() => selectMessage(item())}
+                    onMouseEnter={() => selectedIndex.set(messageRowOffset() + index())}
+                    selected={isRowSelected(messageRowOffset() + index())}
+                    accessibilityLabel={`Open thread ${item().threadTitle} matching message`}
+                    testID={`command-palette-message-${item().threadId}`}
+                    class="w-full flex-col items-start gap-0.5 rounded-md px-2.5 py-1.5 transition active:opacity-80"
+                    classList={{
+                      "bg-accent text-accent-foreground": isRowSelected(messageRowOffset() + index()),
+                      "hover:bg-accent/60": !isRowSelected(messageRowOffset() + index()),
+                    }}
+                  >
+                    <View class="w-full min-w-0 flex-row items-center gap-2">
+                      <UiIcon name="search" class="size-3 shrink-0 tint-muted-foreground" />
+                      <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                        {item().threadTitle}
+                      </Text>
+                      <Text
+                        class="shrink-0 truncate text-xs text-muted-foreground/70"
+                        style={{ maxWidth: 140 }}
+                      >
+                        {item().environmentName}
+                      </Text>
+                    </View>
+                    <Text class="w-full pl-5 truncate text-xs text-muted-foreground/80">
+                      {item().snippet}
                     </Text>
                   </Button>
                 )}

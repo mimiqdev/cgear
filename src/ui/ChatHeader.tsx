@@ -5,6 +5,7 @@ import { Menu, type MenuItem } from "nsh/desktop";
 
 import type {
   CiCheckStatus,
+  ProjectScript,
   PullRequestCheck,
   PullRequestInfo,
   PullRequestReviewState,
@@ -26,6 +27,7 @@ export interface ChatHeaderProps {
   onToggleInspector?: () => void;
   onOpenHandoff?: () => void;
   onOpenCommandPalette?: () => void;
+  onOpenTerminal?: () => void;
 }
 
 function goalStatusLabel(status: ThreadGoalStatus): string {
@@ -199,7 +201,15 @@ export function ChatHeader(props: ChatHeaderProps) {
   const mergeForkBusy = signal(false);
   const mergeForkError = signal<string | null>(null);
 
+  const projectScripts = signal<ProjectScript[]>([]);
+  const scriptsBusy = signal(false);
+  const scriptNotice = signal<{ ok: boolean; message: string } | null>(null);
+
   let lastThreadId: string | null = null;
+  let lastScriptsCacheKey: string | null = null;
+  let scriptsGeneration = 0;
+  const scriptsCache = new Map<string, ProjectScript[]>();
+  let scriptNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   let renameDismissed = false;
   let titleClickTimer: ReturnType<typeof setTimeout> | null = null;
   let ciLogsGeneration = 0;
@@ -211,8 +221,25 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   };
 
+  const clearScriptNoticeTimer = () => {
+    if (scriptNoticeTimer !== null) {
+      clearTimeout(scriptNoticeTimer);
+      scriptNoticeTimer = null;
+    }
+  };
+
+  const showScriptNotice = (ok: boolean, message: string) => {
+    clearScriptNoticeTimer();
+    scriptNotice.set({ ok, message });
+    scriptNoticeTimer = setTimeout(() => {
+      scriptNoticeTimer = null;
+      scriptNotice.set(null);
+    }, 3500);
+  };
+
   cleanup(() => {
     clearTitleClickTimer();
+    clearScriptNoticeTimer();
   });
 
   const store = computed(() => props.registry.activeStore());
@@ -457,6 +484,8 @@ export function ChatHeader(props: ChatHeaderProps) {
     if (threadId !== lastThreadId) {
       lastThreadId = threadId;
       clearTitleClickTimer();
+      clearScriptNoticeTimer();
+      scriptNotice.set(null);
       renameDismissed = false;
       editingTitle.set(false);
       titleDraft.set("");
@@ -468,6 +497,79 @@ export function ChatHeader(props: ChatHeaderProps) {
       }
     }
   });
+
+  effect(() => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    const projectId = activeThread()?.projectId ?? props.registry.activeProjectId();
+    if (envId === null || threadId === null) {
+      lastScriptsCacheKey = null;
+      scriptsGeneration += 1;
+      projectScripts.set([]);
+      return;
+    }
+    const cacheKey = `${envId}:${projectId ?? threadId}`;
+    if (cacheKey === lastScriptsCacheKey) return;
+    lastScriptsCacheKey = cacheKey;
+    const cached = scriptsCache.get(cacheKey);
+    if (cached !== undefined) {
+      projectScripts.set(cached);
+      return;
+    }
+    projectScripts.set([]);
+    const mine = ++scriptsGeneration;
+    void props.registry
+      .listProjectScripts(envId, threadId)
+      .then((snapshot) => {
+        if (mine !== scriptsGeneration) return;
+        const scripts = snapshot.scripts ?? [];
+        scriptsCache.set(cacheKey, scripts);
+        projectScripts.set(scripts);
+      })
+      .catch(() => {
+        if (mine !== scriptsGeneration) return;
+        projectScripts.set([]);
+      });
+  });
+
+  const runProjectScript = async (script: ProjectScript) => {
+    if (scriptsBusy()) return;
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null) return;
+    scriptsBusy.set(true);
+    actionError.set(null);
+    try {
+      const terminal = await props.registry.createTerminal(envId, threadId, {
+        cols: 80,
+        rows: 24,
+      });
+      await props.registry.attachTerminal(envId, threadId, terminal.id);
+      await props.registry.sendTerminalInput(envId, terminal.id, `${script.command}\n`);
+      showScriptNotice(true, `Started “${script.name}” in terminal.`);
+      props.onOpenTerminal?.();
+    } catch (scriptError) {
+      showScriptNotice(false, describeError(scriptError));
+    } finally {
+      scriptsBusy.set(false);
+    }
+  };
+
+  const openScriptsMenu = () => {
+    const scripts = projectScripts();
+    if (scripts.length === 0) return;
+    const items: MenuItem[] = scripts.map((script) => ({
+      label: `${script.name}  (${script.source})`,
+      icon: ICONS.terminal,
+      disabled: scriptsBusy(),
+      onSelect: () => void runProjectScript(script),
+    }));
+    try {
+      void Menu.popup(items).catch(() => undefined);
+    } catch {
+      // Ignore popup failures on non-menu hosts.
+    }
+  };
 
   const goToParent = () => {
     const id = parentId();
@@ -831,6 +933,16 @@ export function ChatHeader(props: ChatHeaderProps) {
             )}
           </If>
 
+          <If when={projectScripts().length > 0}>
+            <UiIconButton
+              icon="play"
+              size="sm"
+              disabled={scriptsBusy()}
+              accessibilityLabel="Run project script"
+              onPress={openScriptsMenu}
+              testID="header-project-scripts"
+            />
+          </If>
           <UiIconButton
             icon="command"
             size="sm"
@@ -909,6 +1021,20 @@ export function ChatHeader(props: ChatHeaderProps) {
             {`Released to ${handoff()?.targetEnvironmentId ?? "another host"}.`}
           </Text>
         </View>
+      </If>
+
+      <If when={scriptNotice()}>
+        {(notice) => (
+          <View
+            testID="header-script-notice"
+            class="border-t border-border/50 px-4 py-1.5"
+          >
+            <UiErrorBanner
+              message={notice().message}
+              tone={notice().ok ? "success" : "error"}
+            />
+          </View>
+        )}
       </If>
 
       <If when={actionError() !== null}>

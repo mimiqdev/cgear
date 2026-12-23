@@ -5,6 +5,7 @@ import { Button, Dialog, Input } from "nsh/base";
 
 import type {
   EnvironmentId,
+  FsBrowseResult,
   ProjectId,
   ProjectShell,
   ThreadShell,
@@ -496,6 +497,20 @@ export function Sidebar(props: SidebarProps) {
     });
   };
 
+  const createScratchProject = async (environmentId: EnvironmentId) => {
+    sidebarError.set(null);
+    try {
+      const response = await props.registry.ensureScratchProject(environmentId);
+      props.registry.selectEnvironmentProjectThread(
+        environmentId,
+        response.project.id,
+        null,
+      );
+    } catch (error) {
+      sidebarError.set(describeError(error));
+    }
+  };
+
   const openFilterMenu = (event?: PressEvent) => {
     const targetEnvId =
       props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null;
@@ -512,6 +527,10 @@ export function Sidebar(props: SidebarProps) {
       items.push({
         label: "Add project…",
         onSelect: () => addProjectEnvId.set(targetEnvId),
+      });
+      items.push({
+        label: "New scratch project",
+        onSelect: () => void createScratchProject(targetEnvId),
       });
     }
     const at =
@@ -551,6 +570,30 @@ export function Sidebar(props: SidebarProps) {
           <Text class="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
             C-Gear
           </Text>
+          <View class="shrink-0 flex-row items-center gap-0.5">
+            <Button
+              testID="sidebar-nav-back"
+              accessibilityLabel="Navigate back"
+              disabled={!props.registry.canGoBack()}
+              onPress={() => {
+                props.registry.goBack();
+              }}
+              class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
+            >
+              <Text class="text-xs leading-none">←</Text>
+            </Button>
+            <Button
+              testID="sidebar-nav-forward"
+              accessibilityLabel="Navigate forward"
+              disabled={!props.registry.canGoForward()}
+              onPress={() => {
+                props.registry.goForward();
+              }}
+              class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
+            >
+              <Text class="text-xs leading-none">→</Text>
+            </Button>
+          </View>
         </View>
         <View class="shrink-0 flex-row items-center gap-0.5">
           <If when={props.onCollapseSidebar !== undefined}>
@@ -1350,17 +1393,90 @@ function AddProjectDialog(props: AddProjectDialogProps) {
   const title = signal("");
   const workspaceRoot = signal("");
   const busy = signal(false);
+  const scratchBusy = signal(false);
   const error = signal<string | null>(null);
+  const browserOpen = signal(false);
+  const browseResult = signal<FsBrowseResult | null>(null);
+  const browseLoading = signal(false);
+  const browseError = signal<string | null>(null);
+  let browseGeneration = 0;
+
+  const browseDirs = computed(() =>
+    (browseResult()?.entries ?? []).filter((entry) => entry.isDir),
+  );
 
   effect(() => {
-    if (props.environmentId !== null) {
-      error.set(null);
+    browseGeneration += 1;
+    error.set(null);
+    browseError.set(null);
+    browseLoading.set(false);
+    if (props.environmentId === null) {
+      browserOpen.set(false);
+      browseResult.set(null);
     }
   });
 
+  const loadDirectory = async (targetPath?: string) => {
+    const envId = props.environmentId;
+    if (envId === null) return;
+    const mine = ++browseGeneration;
+    browseLoading.set(true);
+    browseError.set(null);
+    try {
+      const result = await props.registry.browseFilesystem(envId, targetPath);
+      if (mine !== browseGeneration) return;
+      browseResult.set(result);
+    } catch (err) {
+      if (mine !== browseGeneration) return;
+      browseError.set(describeError(err));
+    } finally {
+      if (mine === browseGeneration) browseLoading.set(false);
+    }
+  };
+
+  const toggleBrowser = () => {
+    const next = !browserOpen();
+    browserOpen.set(next);
+    if (next) {
+      const trimmed = workspaceRoot().trim();
+      void loadDirectory(trimmed !== "" ? trimmed : undefined);
+    } else {
+      browseGeneration += 1;
+      browseLoading.set(false);
+      browseError.set(null);
+    }
+  };
+
+  const useCurrentFolder = () => {
+    const current = browseResult()?.path;
+    if (current === undefined || current === "") return;
+    workspaceRoot.set(current);
+    browserOpen.set(false);
+  };
+
+  const createScratch = async () => {
+    const envId = props.environmentId;
+    if (busy() || scratchBusy() || envId === null) return;
+    scratchBusy.set(true);
+    error.set(null);
+    try {
+      const response = await props.registry.ensureScratchProject(envId);
+      props.registry.selectEnvironmentProjectThread(envId, response.project.id, null);
+      title.set("");
+      workspaceRoot.set("");
+      browserOpen.set(false);
+      browseResult.set(null);
+      props.onClose();
+    } catch (createError) {
+      error.set(describeError(createError));
+    } finally {
+      scratchBusy.set(false);
+    }
+  };
+
   const submit = async () => {
     const envId = props.environmentId;
-    if (busy() || envId === null) return;
+    if (busy() || scratchBusy() || envId === null) return;
     const pathValue = workspaceRoot().trim();
     if (pathValue === "") {
       error.set("Enter a workspace directory path.");
@@ -1380,6 +1496,8 @@ function AddProjectDialog(props: AddProjectDialogProps) {
       props.registry.selectEnvironmentProjectThread(envId, projectId, null);
       title.set("");
       workspaceRoot.set("");
+      browserOpen.set(false);
+      browseResult.set(null);
       props.onClose();
     } catch (createError) {
       error.set(describeError(createError));
@@ -1396,8 +1514,8 @@ function AddProjectDialog(props: AddProjectDialogProps) {
       backdropClass="bg-black/40"
       class="w-full max-w-md overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
     >
-      <View class="gap-3">
-        <View class="flex-row items-center justify-between gap-2">
+      <View class="flex-col gap-3" style={{ height: 460 }}>
+        <View class="shrink-0 flex-row items-center justify-between gap-2">
           <View class="gap-0.5">
             <Text class="text-sm font-semibold text-foreground">Add project</Text>
             <Text class="text-xs text-muted-foreground">
@@ -1411,35 +1529,133 @@ function AddProjectDialog(props: AddProjectDialogProps) {
             onPress={props.onClose}
           />
         </View>
-        <UiField
-          label="Workspace path"
-          value={workspaceRoot()}
-          onChange={workspaceRoot.set}
-          placeholder="/home/me/code/project"
-          mono
-          testID="add-project-path"
-          onSubmit={() => void submit()}
-        />
-        <UiField
-          label="Title (optional)"
-          value={title()}
-          onChange={title.set}
-          placeholder={basenameFromPath(workspaceRoot()) || "Auto-filled from folder name"}
-          testID="add-project-title"
-          onSubmit={() => void submit()}
-        />
-        <UiErrorBanner message={error()} />
-        <View class="flex-row items-center justify-end gap-2 pt-1">
-          <UiButton size="sm" variant="ghost" label="Cancel" onPress={props.onClose} />
+        <View class="shrink-0 flex-row items-end gap-2">
+          <UiField
+            label="Workspace path"
+            value={workspaceRoot()}
+            onChange={workspaceRoot.set}
+            placeholder="/home/me/code/project"
+            mono
+            testID="add-project-path"
+            onSubmit={() => void submit()}
+          />
           <UiButton
             size="sm"
-            variant="primary"
-            label={busy() ? "Adding…" : "Add project"}
-            busy={busy()}
-            disabled={busy() || workspaceRoot().trim() === ""}
-            onPress={() => void submit()}
-            testID="add-project-submit"
+            variant="secondary"
+            label={browserOpen() ? "Hide" : "Browse…"}
+            onPress={toggleBrowser}
+            testID="add-project-browse"
           />
+        </View>
+        <If when={browserOpen()}>
+          <View class="flex-1 min-h-0 flex-col overflow-hidden rounded-lg border border-border/70 bg-background/60">
+            <View class="shrink-0 border-b border-border/60 px-2.5 py-1.5 flex-row items-center justify-between gap-2">
+              <Text class="flex-1 min-w-0 truncate font-mono text-xs text-muted-foreground">
+                {browseResult()?.path ?? (browseLoading() ? "Loading…" : "Select a directory")}
+              </Text>
+              <UiButton
+                size="xs"
+                variant="secondary"
+                label="Use current folder"
+                disabled={browseLoading() || browseResult() === null}
+                onPress={useCurrentFolder}
+                testID="add-project-use-dir"
+              />
+            </View>
+            <If when={browseError() !== null}>
+              <View class="shrink-0 p-2">
+                <UiErrorBanner message={browseError()} />
+              </View>
+            </If>
+            <Scroll class="flex-1 min-h-0" contentClass="p-1 gap-0.5">
+              <If when={browseLoading() && browseResult() === null}>
+                <Text class="px-2 py-2 text-xs text-muted-foreground">Loading folders…</Text>
+              </If>
+              <If when={browseResult()?.parentPath}>
+                {(parentPath) => (
+                  <Button
+                    accessibilityLabel="Open parent directory"
+                    onPress={() => void loadDirectory(parentPath())}
+                    class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/70 active:opacity-80"
+                  >
+                    <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="flex-1 min-w-0 truncate font-mono text-xs text-foreground">
+                      ..
+                    </Text>
+                  </Button>
+                )}
+              </If>
+              <Each of={browseDirs()} key={(entry) => entry.path}>
+                {(entry) => (
+                  <Button
+                    accessibilityLabel={`Open folder ${entry().name}`}
+                    onPress={() => void loadDirectory(entry().path)}
+                    class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/70 active:opacity-80"
+                  >
+                    <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                      {entry().name}
+                    </Text>
+                    <If when={entry().isGitRepo}>
+                      <View class="shrink-0 rounded-sm bg-muted px-1.5 py-0.5">
+                        <Text class="text-[10px] font-mono leading-none text-muted-foreground">
+                          git
+                        </Text>
+                      </View>
+                    </If>
+                  </Button>
+                )}
+              </Each>
+              <If
+                when={
+                  !browseLoading() &&
+                  browseResult() !== null &&
+                  browseDirs().length === 0
+                }
+              >
+                <Text class="px-2 py-2 text-xs text-muted-foreground">
+                  No subdirectories in this folder.
+                </Text>
+              </If>
+            </Scroll>
+          </View>
+        </If>
+        <View class="shrink-0">
+          <UiField
+            label="Title (optional)"
+            value={title()}
+            onChange={title.set}
+            placeholder={basenameFromPath(workspaceRoot()) || "Auto-filled from folder name"}
+            testID="add-project-title"
+            onSubmit={() => void submit()}
+          />
+        </View>
+        <UiErrorBanner message={error()} />
+        <If when={!browserOpen()}>
+          <View class="flex-1" />
+        </If>
+        <View class="shrink-0 flex-row items-center justify-between gap-2 pt-1">
+          <UiButton
+            size="sm"
+            variant="secondary"
+            label={scratchBusy() ? "Creating…" : "Create scratch project"}
+            busy={scratchBusy()}
+            disabled={busy() || scratchBusy()}
+            onPress={() => void createScratch()}
+            testID="add-project-scratch"
+          />
+          <View class="flex-row items-center gap-2">
+            <UiButton size="sm" variant="ghost" label="Cancel" onPress={props.onClose} />
+            <UiButton
+              size="sm"
+              variant="primary"
+              label={busy() ? "Adding…" : "Add project"}
+              busy={busy()}
+              disabled={busy() || scratchBusy() || workspaceRoot().trim() === ""}
+              onPress={() => void submit()}
+              testID="add-project-submit"
+            />
+          </View>
         </View>
       </View>
     </Dialog>

@@ -3,16 +3,17 @@
 
 pub use cgear_contracts::{
     CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiCheckStatus, CiLogsResponse,
-    CiLogsResult, CiRerunResponse, CiRerunResult, FileContent, FileEntry, FileSearchMatch,
-    FileWriteRequest, FileWriteResult, ForgeKind, GitActionErrorKind, GitBranchInfo,
-    GitBranchesSnapshot, GitChangeEntry, GitChangeStatus, GitCommitRequest, GitCommitResult,
-    GitCommitSummary, GitCommitsSnapshot, GitDiffScope, GitFilePatch, GitOperationResult,
-    GitStackedAction, GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult,
-    GitStatusSnapshot, HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary,
-    PullRequestCheck, PullRequestCreateRequest, PullRequestInfo, PullRequestReviewState,
-    PullRequestState, TerminalCreateRequest, TerminalId, TerminalSessionInfo,
-    ThreadPullRequestSnapshot, VcsDiffSnapshot, WorkspaceBackend, WorkspaceBackendError,
-    WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
+    CiLogsResult, CiRerunResponse, CiRerunResult, FileContent, FileEntry, FileEntryMatch,
+    FileEntrySearchResult, FileSearchMatch, FileWriteRequest, FileWriteResult, ForgeKind,
+    FsBrowseEntry, FsBrowseResult, GitActionErrorKind, GitBranchInfo, GitBranchesSnapshot,
+    GitChangeEntry, GitChangeStatus, GitCommitRequest, GitCommitResult, GitCommitSummary,
+    GitCommitsSnapshot, GitDiffScope, GitFilePatch, GitOperationResult, GitStackedAction,
+    GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult, GitStatusSnapshot,
+    HandoffUntrackedFile, HandoffWorkspaceBundle, HandoffWorkspaceSummary, ProjectScript,
+    ProjectScriptsSnapshot, PullRequestCheck, PullRequestCreateRequest, PullRequestInfo,
+    PullRequestReviewState, PullRequestState, TerminalCreateRequest, TerminalId,
+    TerminalSessionInfo, ThreadPullRequestSnapshot, VcsDiffSnapshot, WorkspaceBackend,
+    WorkspaceBackendError, WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode,
 };
 
 pub mod checkpoint;
@@ -26,7 +27,8 @@ pub use checkpoint::{
     capture_checkpoint, check_rollback_safety, checkpoint_ref, rollback_to_checkpoint,
 };
 pub use filesystem::{
-    list_entries, read_file, resolve_safe_path, search_files, write_file,
+    browse_directory, discover_project_scripts, list_entries, read_file, resolve_safe_path,
+    search_file_entries, search_files, search_files_with_options, write_file,
 };
 pub use forge::{
     DEFAULT_MAX_CI_LOG_BYTES, ForgeRemote, create_pull_request, current_branch,

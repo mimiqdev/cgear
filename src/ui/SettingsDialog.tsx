@@ -315,6 +315,15 @@ function parseDelimitedLines(
   return { ok: true, value: result };
 }
 
+function formatKeyValueLines(
+  record: Record<string, string>,
+  separator: string,
+): string {
+  return Object.entries(record)
+    .map(([key, value]) => `${key}${separator}${value}`)
+    .join("\n");
+}
+
 function formatMcpTransportSummary(transport: McpTransport): string {
   if (transport.type === "stdio") {
     const args = transport.args.length > 0 ? ` ${transport.args.join(" ")}` : "";
@@ -641,6 +650,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const mcpNewUrl = signal("");
   const mcpNewHeaders = signal("");
 
+  const editingMcpId = signal<string | null>(null);
+  const editMcpName = signal("");
+  const editMcpKind = signal<McpTransportKind>("stdio");
+  const editMcpCommand = signal("");
+  const editMcpArgs = signal("");
+  const editMcpEnv = signal("");
+  const editMcpUrl = signal("");
+  const editMcpHeaders = signal("");
+  const editMcpSaving = signal(false);
+
   // Environments & Sessions state.
   const sessions = signal<AuthorizedSessionInfo[]>([]);
   const sessionsLoading = signal(false);
@@ -794,6 +813,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (!open) {
       lastLoadKey = "";
       searchQuery.set("");
+      editingMcpId.set(null);
       editingTaskId.set(null);
       savedPill.set(false);
       if (savedPillTimer !== null) {
@@ -806,6 +826,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (key === lastLoadKey) return;
     lastLoadKey = key;
     generatedInvite.set(null);
+    editingMcpId.set(null);
     editingTaskId.set(null);
     if (envId === null) {
       loadGeneration += 1;
@@ -1054,6 +1075,88 @@ export function SettingsDialog(props: SettingsDialogProps) {
     }
   };
 
+  const toggleEditMcp = (server: McpServerConfig) => {
+    mcpError.set(null);
+    mcpSuccess.set(null);
+    if (editingMcpId() === server.id) {
+      editingMcpId.set(null);
+      return;
+    }
+    editMcpName.set(server.name);
+    if (server.transport.type === "stdio") {
+      editMcpKind.set("stdio");
+      editMcpCommand.set(server.transport.command);
+      editMcpArgs.set(server.transport.args.join(" "));
+      editMcpEnv.set(formatKeyValueLines(server.transport.env, "="));
+      editMcpUrl.set("");
+      editMcpHeaders.set("");
+    } else {
+      editMcpKind.set("http");
+      editMcpUrl.set(server.transport.url);
+      editMcpHeaders.set(formatKeyValueLines(server.transport.headers, ": "));
+      editMcpCommand.set("");
+      editMcpArgs.set("");
+      editMcpEnv.set("");
+    }
+    editingMcpId.set(server.id);
+  };
+
+  const saveEditMcp = async (server: McpServerConfig) => {
+    const envId = activeEnvironmentId();
+    if (envId === null || editMcpSaving()) return;
+    const name = editMcpName().trim();
+    if (name === "") {
+      mcpError.set("Server name is required.");
+      return;
+    }
+
+    let transport: McpTransport;
+    if (editMcpKind() === "stdio") {
+      const command = editMcpCommand().trim();
+      if (command === "") {
+        mcpError.set("Command is required for stdio MCP servers.");
+        return;
+      }
+      const parsedEnv = parseDelimitedLines(editMcpEnv(), "=", "environment variable", "KEY=VAL");
+      if (!parsedEnv.ok) {
+        mcpError.set(parsedEnv.error);
+        return;
+      }
+      const argsRaw = editMcpArgs().trim();
+      const args = argsRaw === "" ? [] : argsRaw.split(/\s+/);
+      transport = { type: "stdio", command, args, env: parsedEnv.value };
+    } else {
+      const url = editMcpUrl().trim();
+      if (url === "") {
+        mcpError.set("URL is required for HTTP MCP servers.");
+        return;
+      }
+      const parsedHeaders = parseDelimitedLines(editMcpHeaders(), ":", "header", "Header: Value");
+      if (!parsedHeaders.ok) {
+        mcpError.set(parsedHeaders.error);
+        return;
+      }
+      transport = { type: "http", url, headers: parsedHeaders.value };
+    }
+
+    editMcpSaving.set(true);
+    mcpError.set(null);
+    mcpSuccess.set(null);
+    try {
+      const updated = await props.registry.updateMcpServer(envId, server.id, {
+        name,
+        transport,
+      });
+      mcpServers.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+      editingMcpId.set(null);
+      mcpSuccess.set(`Updated ${updated.name}.`);
+    } catch (error) {
+      mcpError.set(describeError(error));
+    } finally {
+      editMcpSaving.set(false);
+    }
+  };
+
   const removeMcpServer = async (server: McpServerConfig) => {
     const envId = activeEnvironmentId();
     if (envId === null || mcpBusyId() !== null) return;
@@ -1063,6 +1166,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     try {
       await props.registry.deleteMcpServer(envId, server.id);
       mcpServers.update((list) => list.filter((item) => item.id !== server.id));
+      if (editingMcpId() === server.id) editingMcpId.set(null);
       mcpSuccess.set(`Deleted ${server.name}.`);
     } catch (error) {
       mcpError.set(describeError(error));
@@ -1911,44 +2015,157 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       >
                         <Each of={mcpServers()} key={(server) => server.id}>
                           {(server) => (
-                            <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0">
-                              <View class="flex-1 min-w-0 gap-1">
-                                <View class="flex-row flex-wrap items-center gap-1.5">
-                                  <Text class="text-sm font-medium text-foreground truncate">
-                                    {server().name}
+                            <View class="gap-2 border-b border-border/50 px-3.5 py-3 last:border-b-0">
+                              <View class="flex-row items-center justify-between gap-3">
+                                <View class="flex-1 min-w-0 gap-1">
+                                  <View class="flex-row flex-wrap items-center gap-1.5">
+                                    <Text class="text-sm font-medium text-foreground truncate">
+                                      {server().name}
+                                    </Text>
+                                    <UiBadge
+                                      label={server().transport.type}
+                                      tone={server().transport.type === "http" ? "info" : "neutral"}
+                                      mono
+                                    />
+                                    <If when={formatMcpTransportMeta(server().transport)}>
+                                      {(meta) => (
+                                        <Text class="text-xs text-muted-foreground">{meta()}</Text>
+                                      )}
+                                    </If>
+                                  </View>
+                                  <Text class="text-xs font-mono text-muted-foreground truncate select-text">
+                                    {formatMcpTransportSummary(server().transport)}
                                   </Text>
-                                  <UiBadge
-                                    label={server().transport.type}
-                                    tone={server().transport.type === "http" ? "info" : "neutral"}
-                                    mono
-                                  />
-                                  <If when={formatMcpTransportMeta(server().transport)}>
-                                    {(meta) => (
-                                      <Text class="text-xs text-muted-foreground">{meta()}</Text>
-                                    )}
-                                  </If>
                                 </View>
-                                <Text class="text-xs font-mono text-muted-foreground truncate select-text">
-                                  {formatMcpTransportSummary(server().transport)}
-                                </Text>
+                                <View class="flex-row items-center gap-2 shrink-0">
+                                  <UiIconButton
+                                    icon="pencil"
+                                    size="xs"
+                                    active={editingMcpId() === server().id}
+                                    accessibilityLabel={`Edit ${server().name}`}
+                                    disabled={mcpBusyId() !== null || editMcpSaving()}
+                                    onPress={() => toggleEditMcp(server())}
+                                    testID={`mcp-edit-${server().id}`}
+                                  />
+                                  <SettingsSwitch
+                                    checked={server().enabled}
+                                    onChange={(checked) => void toggleMcpServer(server(), checked)}
+                                    accessibilityLabel={`Toggle ${server().name}`}
+                                    testID={`settings-mcp-toggle-${server().id}`}
+                                  />
+                                  <UiButton
+                                    size="xs"
+                                    variant="danger"
+                                    label={mcpBusyId() === server().id ? "Deleting…" : "Delete"}
+                                    busy={mcpBusyId() === server().id}
+                                    disabled={mcpBusyId() !== null}
+                                    onPress={() => void removeMcpServer(server())}
+                                    testID={`settings-mcp-delete-${server().id}`}
+                                  />
+                                </View>
                               </View>
-                              <View class="flex-row items-center gap-3 shrink-0">
-                                <SettingsSwitch
-                                  checked={server().enabled}
-                                  onChange={(checked) => void toggleMcpServer(server(), checked)}
-                                  accessibilityLabel={`Toggle ${server().name}`}
-                                  testID={`settings-mcp-toggle-${server().id}`}
-                                />
-                                <UiButton
-                                  size="xs"
-                                  variant="danger"
-                                  label={mcpBusyId() === server().id ? "Deleting…" : "Delete"}
-                                  busy={mcpBusyId() === server().id}
-                                  disabled={mcpBusyId() !== null}
-                                  onPress={() => void removeMcpServer(server())}
-                                  testID={`settings-mcp-delete-${server().id}`}
-                                />
-                              </View>
+
+                              <If when={editingMcpId() === server().id}>
+                                <View class="mt-1 gap-2.5 rounded-lg border border-border/70 bg-muted/25 p-3">
+                                  <View class="flex-row items-end gap-2.5">
+                                    <View class="flex-1 min-w-0">
+                                      <SettingsField
+                                        label="Server name"
+                                        value={editMcpName()}
+                                        onChange={editMcpName.set}
+                                        placeholder="e.g. filesystem"
+                                        testID={`mcp-edit-name-${server().id}`}
+                                      />
+                                    </View>
+                                    <View class="pb-1.5">
+                                      <UiBadge
+                                        label={editMcpKind()}
+                                        tone={editMcpKind() === "http" ? "info" : "neutral"}
+                                        mono
+                                      />
+                                    </View>
+                                  </View>
+
+                                  <If when={editMcpKind() === "stdio"}>
+                                    <View class="gap-2.5">
+                                      <View class="flex-row flex-wrap items-start gap-2.5">
+                                        <View class="flex-1 min-w-0">
+                                          <SettingsField
+                                            label="Command"
+                                            value={editMcpCommand()}
+                                            onChange={editMcpCommand.set}
+                                            placeholder="npx"
+                                            mono
+                                            testID={`mcp-edit-command-${server().id}`}
+                                          />
+                                        </View>
+                                        <View class="flex-1 min-w-0">
+                                          <SettingsField
+                                            label="Arguments (space-separated)"
+                                            value={editMcpArgs()}
+                                            onChange={editMcpArgs.set}
+                                            placeholder="-y @modelcontextprotocol/server-filesystem ."
+                                            mono
+                                            testID={`mcp-edit-args-${server().id}`}
+                                          />
+                                        </View>
+                                      </View>
+                                      <SettingsField
+                                        label="Environment variables (optional, KEY=VAL per line)"
+                                        value={editMcpEnv()}
+                                        onChange={editMcpEnv.set}
+                                        placeholder={"API_KEY=...\nLOG_LEVEL=info"}
+                                        multiline
+                                        minHeight={64}
+                                        mono
+                                        testID={`mcp-edit-env-${server().id}`}
+                                      />
+                                    </View>
+                                  </If>
+
+                                  <If when={editMcpKind() === "http"}>
+                                    <View class="gap-2.5">
+                                      <SettingsField
+                                        label="Server URL"
+                                        value={editMcpUrl()}
+                                        onChange={editMcpUrl.set}
+                                        placeholder="http://127.0.0.1:8080/mcp"
+                                        mono
+                                        testID={`mcp-edit-url-${server().id}`}
+                                      />
+                                      <SettingsField
+                                        label="Headers (optional, Header: Value per line)"
+                                        value={editMcpHeaders()}
+                                        onChange={editMcpHeaders.set}
+                                        placeholder="Authorization: Bearer ..."
+                                        multiline
+                                        minHeight={64}
+                                        mono
+                                        testID={`mcp-edit-headers-${server().id}`}
+                                      />
+                                    </View>
+                                  </If>
+
+                                  <View class="flex-row items-center justify-end gap-2 pt-0.5">
+                                    <UiButton
+                                      size="xs"
+                                      variant="ghost"
+                                      label="Cancel"
+                                      disabled={editMcpSaving()}
+                                      onPress={() => editingMcpId.set(null)}
+                                    />
+                                    <UiButton
+                                      size="xs"
+                                      variant="primary"
+                                      label={editMcpSaving() ? "Saving…" : "Save changes"}
+                                      busy={editMcpSaving()}
+                                      disabled={editMcpSaving()}
+                                      onPress={() => void saveEditMcp(server())}
+                                      testID={`mcp-edit-save-${server().id}`}
+                                    />
+                                  </View>
+                                </View>
+                              </If>
                             </View>
                           )}
                         </Each>

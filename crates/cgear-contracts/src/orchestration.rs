@@ -966,3 +966,35 @@ pub enum ThreadStreamMessage {
     #[serde(rename_all = "camelCase")]
     Synchronized { seq: u64 },
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsureScratchProjectRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsureScratchProjectResponse {
+    pub project: ProjectShell,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchHit {
+    pub thread_id: ThreadId,
+    pub project_id: ProjectId,
+    pub thread_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<TurnItemId>,
+    pub snippet: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchResult {
+    pub query: String,
+    pub hits: Vec<ThreadSearchHit>,
+}
