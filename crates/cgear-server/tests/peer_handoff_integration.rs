@@ -1840,3 +1840,385 @@ async fn concurrent_workspace_import_reuses_checkout_and_rejects_changed_target(
     assert_eq!(std::fs::read_to_string(destination.join("README.md"))?, "hello world\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> {
+    let tmp = TempDir::new("phase5-dual-loopback");
+    let origin = tmp.path().join("origin.git");
+    run_git(
+        tmp.path(),
+        &["init", "--bare", "-q", &origin.to_string_lossy()],
+    );
+    let repo_a = tmp.path().join("repo-a");
+    let base_sha = init_git_repo(&repo_a);
+    run_git(
+        &repo_a,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    );
+    run_git(&repo_a, &["push", "-q", "-u", "origin", "main"]);
+    let repo_b = tmp.path().join("repo-b");
+    clone_repo_from(&origin, &repo_b);
+
+    let invalid_target = tmp.path().join("not-a-git-repository");
+    std::fs::create_dir_all(&invalid_target)?;
+    std::fs::write(invalid_target.join("marker.txt"), "keep target marker\n")?;
+
+    let srv_a = spawn_test_server(&tmp.path().join("host-a"), "Host-A").await?;
+    let srv_b = spawn_test_server(&tmp.path().join("host-b"), "Host-B").await?;
+    let client = PeerHttpClient::default();
+    let project_a = create_project(&client, &srv_a, &repo_a, "App-A").await?;
+    let project_b = create_project(&client, &srv_b, &repo_b, "App-B").await?;
+    let invalid_project = create_project(&client, &srv_b, &invalid_target, "Invalid-B").await?;
+
+    let invite_b = {
+        let mut db = srv_b.state.orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("host-a-link".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            600,
+        )?
+    };
+    let b_addr: std::net::SocketAddr = srv_b.state.listen_addr.parse()?;
+    let pair: Value = client
+        .post(&format!("{}/api/peer-links/pair", srv_a.base_url))
+        .bearer_auth(&srv_a.admin_token)
+        .json(&json!({
+            "host": "127.0.0.1",
+            "port": b_addr.port(),
+            "useTls": false,
+            "code": invite_b.code,
+            "label": "Host-B Link",
+            "maxRuntimeMode": "full-access"
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    let link_id = pair["id"].as_str().unwrap().to_owned();
+
+    let (thread_id, wt_a_root) =
+        create_worktree_thread(&client, &srv_a, &project_a, "Phase5 Portable").await?;
+    let wt_a = PathBuf::from(&wt_a_root);
+
+    std::fs::write(wt_a.join("committed.txt"), "unpushed commit from A\n")?;
+    run_git(&wt_a, &["add", "committed.txt"]);
+    run_git(&wt_a, &["commit", "-q", "-m", "unpushed feature"]);
+    let unpushed_sha = run_git(&wt_a, &["rev-parse", "HEAD"]);
+    assert_ne!(unpushed_sha, base_sha);
+    std::fs::write(
+        wt_a.join("README.md"),
+        "hello world\ntracked edit from A\n",
+    )?;
+    std::fs::write(wt_a.join("scratch.txt"), "untracked from A\n")?;
+    let a_status = run_git(&wt_a, &["status", "--porcelain"]);
+    assert!(
+        a_status.lines().any(|line| line.trim() == "M README.md"),
+        "{a_status}"
+    );
+    assert!(
+        a_status.lines().any(|line| line.trim() == "?? scratch.txt"),
+        "{a_status}"
+    );
+
+    let worktree_count = |repo: &Path| -> usize {
+        run_git(repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count()
+    };
+    assert_eq!(worktree_count(&repo_a), 2);
+    assert_eq!(worktree_count(&repo_b), 1);
+
+    let preview: Value = client
+        .post(&format!(
+            "{}/api/threads/{thread_id}/handoff/preview",
+            srv_a.base_url
+        ))
+        .bearer_auth(&srv_a.admin_token)
+        .json(&json!({
+            "linkId": link_id,
+            "targetProjectId": project_b
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(preview["source"]["unpushedCommits"], 1);
+    let dirty_files = preview["source"]["dirtyFiles"].as_array().unwrap();
+    assert!(dirty_files.iter().any(|path| path == "README.md"));
+    assert!(dirty_files.iter().any(|path| path == "scratch.txt"));
+
+    let start_url = format!(
+        "{}/api/threads/{thread_id}/handoff/start",
+        srv_a.base_url
+    );
+
+    // A deterministic target apply rejection (non-Git project) fails the move
+    // on the source, unlocks it, and leaves no checkout or thread on the target.
+    let failed = client
+        .post(&start_url)
+        .bearer_auth(&srv_a.admin_token)
+        .json(&json!({
+            "linkId": link_id,
+            "targetProjectId": invalid_project,
+            "mode": "with-workspace"
+        }))
+        .send()
+        .await?;
+    assert_eq!(failed.status(), 502);
+    let failed_body: Value = failed.json()?;
+    assert_eq!(failed_body["code"], "handoff_rejected_by_peer");
+    assert_eq!(failed_body["retryable"], false);
+    let a_after_failure: Value = client
+        .get(&format!("{}/api/threads/{thread_id}", srv_a.base_url))
+        .bearer_auth(&srv_a.admin_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(a_after_failure["thread"]["handoff"]["status"], "failed");
+    let failed_handoff_id = a_after_failure["thread"]["handoff"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        a_after_failure["thread"]["handoff"]["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("not a Git repository")),
+        "{}",
+        a_after_failure["thread"]["handoff"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(invalid_target.join("marker.txt"))?,
+        "keep target marker\n"
+    );
+    assert_eq!(std::fs::read_dir(&invalid_target)?.count(), 1);
+    let b_worktrees = tmp.path().join("host-b/worktrees");
+    assert!(
+        !b_worktrees.exists() || std::fs::read_dir(&b_worktrees)?.next().is_none(),
+        "failed apply left a target worktree behind"
+    );
+    let missing_b_thread = client
+        .get(&format!("{}/api/threads/{thread_id}", srv_b.base_url))
+        .bearer_auth(&srv_b.admin_token)
+        .send()
+        .await?;
+    assert_eq!(missing_b_thread.status(), 404);
+    assert_eq!(
+        std::fs::read_to_string(wt_a.join("committed.txt"))?,
+        "unpushed commit from A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_a.join("README.md"))?,
+        "hello world\ntracked edit from A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_a.join("scratch.txt"))?,
+        "untracked from A\n"
+    );
+    assert_eq!(run_git(&wt_a, &["rev-parse", "HEAD"]), unpushed_sha);
+
+    // Retry the same unlocked source thread against a valid target.
+    let started = client
+        .post(&start_url)
+        .bearer_auth(&srv_a.admin_token)
+        .json(&json!({
+            "linkId": link_id,
+            "targetProjectId": project_b,
+            "mode": "with-workspace"
+        }))
+        .send()
+        .await?;
+    assert!(started.is_success());
+    let started: Value = started.json()?;
+    assert_eq!(started["status"], "released");
+    let handoff_id = started["id"].as_str().unwrap().to_owned();
+    assert_ne!(handoff_id, failed_handoff_id);
+
+    let b_detail: Value = client
+        .get(&format!("{}/api/threads/{thread_id}", srv_b.base_url))
+        .bearer_auth(&srv_b.admin_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(b_detail["thread"]["handoff"]["status"], "adopted");
+    assert_eq!(b_detail["thread"]["handoff"]["id"], handoff_id);
+    assert_eq!(b_detail["thread"]["runtimeMode"], "approval-required");
+    let wt_b = PathBuf::from(b_detail["thread"]["workspace"]["rootPath"].as_str().unwrap());
+    assert!(wt_b.exists());
+    assert_ne!(
+        std::fs::canonicalize(&wt_b)?,
+        std::fs::canonicalize(&repo_b)?
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_b.join("committed.txt"))?,
+        "unpushed commit from A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_b.join("README.md"))?,
+        "hello world\ntracked edit from A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_b.join("scratch.txt"))?,
+        "untracked from A\n"
+    );
+    assert_eq!(run_git(&wt_b, &["rev-parse", "HEAD"]), unpushed_sha);
+    assert_eq!(
+        run_git(&wt_b, &["log", "-1", "--format=%s"]),
+        "unpushed feature"
+    );
+    let b_status = run_git(&wt_b, &["status", "--porcelain"]);
+    assert!(
+        b_status.lines().any(|line| line.trim() == "M README.md"),
+        "{b_status}"
+    );
+    assert!(
+        b_status.lines().any(|line| line.trim() == "?? scratch.txt"),
+        "{b_status}"
+    );
+
+    // Both parent repositories keep their original main checkouts.
+    for repo in [&repo_a, &repo_b] {
+        assert_eq!(run_git(repo, &["rev-parse", "HEAD"]), base_sha);
+        assert_eq!(run_git(repo, &["branch", "--show-current"]), "main");
+        assert_eq!(run_git(repo, &["status", "--porcelain"]), "");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md"))?,
+            "hello world\n"
+        );
+        assert!(!repo.join("committed.txt").exists());
+        assert!(!repo.join("scratch.txt").exists());
+    }
+    assert_eq!(worktree_count(&repo_a), 2);
+    assert_eq!(worktree_count(&repo_b), 2);
+
+    // After handoff only the target accepts a new turn; the source is read-only.
+    let blocked_a: Value = client
+        .post(&format!("{}/api/rpc/dispatch", srv_a.base_url))
+        .bearer_auth(&srv_a.admin_token)
+        .json(&OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: ThreadId::new(thread_id.clone()),
+            run_id: RunId::generate(),
+            text: "should stay read-only".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        })
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(blocked_a["status"], "rejected");
+    assert!(
+        blocked_a["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("read-only")),
+        "{blocked_a}"
+    );
+
+    let b_write: Value = client
+        .post(&format!(
+            "{}/api/threads/{thread_id}/files/write",
+            srv_b.base_url
+        ))
+        .bearer_auth(&srv_b.admin_token)
+        .json(&json!({
+            "path": "target-note.txt",
+            "content": "written on B\n"
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(b_write["conflict"], false);
+    assert_eq!(
+        std::fs::read_to_string(wt_b.join("target-note.txt"))?,
+        "written on B\n"
+    );
+    assert!(!wt_a.join("target-note.txt").exists());
+
+    let allowed_b: Value = client
+        .post(&format!("{}/api/rpc/dispatch", srv_b.base_url))
+        .bearer_auth(&srv_b.admin_token)
+        .json(&OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: ThreadId::new(thread_id.clone()),
+            run_id: RunId::generate(),
+            text: "continue on target".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        })
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(allowed_b["status"], "accepted", "{allowed_b}");
+
+    // The source checkout and its files stay as they were after export.
+    assert_eq!(
+        std::fs::read_to_string(wt_a.join("committed.txt"))?,
+        "unpushed commit from A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_a.join("README.md"))?,
+        "hello world\ntracked edit from A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_a.join("scratch.txt"))?,
+        "untracked from A\n"
+    );
+    assert_eq!(run_git(&wt_a, &["status", "--porcelain"]), a_status);
+
+    // Repeating the completed start request is rejected without touching B.
+    let duplicate = client
+        .post(&start_url)
+        .bearer_auth(&srv_a.admin_token)
+        .json(&json!({
+            "linkId": link_id,
+            "targetProjectId": project_b,
+            "mode": "with-workspace"
+        }))
+        .send()
+        .await?;
+    assert_eq!(duplicate.status(), 409);
+    let duplicate_body: Value = duplicate.json()?;
+    assert_eq!(duplicate_body["code"], "handoff_offer_failed");
+    let a_final: Value = client
+        .get(&format!("{}/api/threads/{thread_id}", srv_a.base_url))
+        .bearer_auth(&srv_a.admin_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(a_final["thread"]["handoff"]["id"], handoff_id);
+    assert_eq!(a_final["thread"]["handoff"]["status"], "released");
+    let b_after_duplicate: Value = client
+        .get(&format!("{}/api/threads/{thread_id}", srv_b.base_url))
+        .bearer_auth(&srv_b.admin_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(b_after_duplicate["thread"]["handoff"]["id"], handoff_id);
+    assert_eq!(b_after_duplicate["thread"]["handoff"]["status"], "adopted");
+    assert_eq!(
+        std::fs::read_to_string(wt_b.join("target-note.txt"))?,
+        "written on B\n"
+    );
+    assert_eq!(worktree_count(&repo_a), 2);
+    assert_eq!(worktree_count(&repo_b), 2);
+    assert_eq!(run_git(&repo_a, &["status", "--porcelain"]), "");
+    assert_eq!(run_git(&repo_b, &["status", "--porcelain"]), "");
+    assert_eq!(run_git(&repo_a, &["rev-parse", "HEAD"]), base_sha);
+    assert_eq!(run_git(&repo_b, &["rev-parse", "HEAD"]), base_sha);
+    Ok(())
+}
