@@ -104,6 +104,9 @@ const baseUrl = `http://127.0.0.1:${port}`;
 const serverLogPath = path.join(evidenceDir, "server.log");
 const logStream = fs.createWriteStream(serverLogPath, { flags: "a" });
 
+const fakeGh = path.join(tmpRoot, "fixture-gh.cjs");
+fs.copyFileSync(path.join(repoRoot, ".agents/skills/verify/scripts/fixture-gh.cjs"), fakeGh);
+fs.chmodSync(fakeGh, 0o700);
 const fakePi = path.join(tmpRoot, "holding-pi.cjs");
 const promptLog = path.join(tmpRoot, "prompts");
 fs.copyFileSync(path.join(repoRoot, ".agents/skills/verify/scripts/holding-pi.cjs"), fakePi);
@@ -131,7 +134,7 @@ function spawnServer() {
       "--max-permission",
       "full-access",
     ],
-    { cwd: repoRoot, env: { ...process.env, VERIFY_PROMPTS: promptLog }, stdio: ["ignore", "pipe", "pipe"] },
+    { cwd: repoRoot, env: { ...process.env, CGEAR_GH_BIN: fakeGh, VERIFY_PROMPTS: promptLog }, stdio: ["ignore", "pipe", "pipe"] },
   );
   child.stdout.pipe(logStream, { end: false });
   child.stderr.pipe(logStream, { end: false });

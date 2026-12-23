@@ -8,7 +8,7 @@
 
 DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDrawer.handleBeforeKey。终端输入聚焦后 Tab 发送制表符，方向键发送 CSI，无法用 Tab 退出。TerminalRef 只有 focus，没有 blur 或应用可声明的焦点退出键。建议框架提供可选退出键并在命中时阻止 PTY 收到该键。升级后验证焦点可移回工具栏，普通按键、IME 与 Ctrl+D 仍送到 shell。复现见 [A74 键盘记录](audit/a74-keyboard.md)。
 
-2026-12-24 [A68 PR 活动](audit/a68-branch.md) 已接入评论、评审和提交的按需分页读取。隔离假平台和无头 UI 已测，行内讨论、产物、推送和真实平台待验。
+2026-12-24 [A68 PR 活动](audit/a68-branch.md) 已接入评论、评审和提交的按需分页读取。已用隔离假平台和 Chromium 验证评论翻页、评审、提交与外部切分支关闭旧面板。行内讨论、产物、推送和真实平台待验。
 
 2026-12-24 [A69 文件内容搜索](audit/a69-batch1.md) 在正则编译失败时按原文搜索，返回可选 regexFallbackError，Files 显示降级提示并保留可点击结果。路径和读取错误仍按原流程处理。
 

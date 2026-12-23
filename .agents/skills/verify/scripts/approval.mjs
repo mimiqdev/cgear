@@ -160,6 +160,27 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         "tracked branch reports divergence from its actual upstream after push");
       git("remote", "remove", "origin");
       git("restore", "--staged", "--worktree", "--", "README.md");
+      git("remote", "add", "origin", "https://github.example.invalid/test/sample.git");
+      git("switch", "-c", "verify-pr");
+      const prLink = client.getByTestId("header-pr-link");
+      await prLink.click({ timeout: 5000 });
+      await client.getByTestId("pr-tab-comments").click();
+      await client.getByTestId("pr-activity-1").waitFor();
+      await client.getByTestId("pr-activity-more").click();
+      await client.getByTestId("pr-activity-31").waitFor();
+      record("pr-pagination", await client.getByTestId("pr-activity-1").count() === 1 &&
+        await client.getByTestId("pr-activity-more").count() === 0, "two pages retain the first comment exactly once");
+      await client.getByTestId("pr-tab-reviews").click();
+      await client.getByTestId("pr-activity-32").waitFor();
+      await client.getByTestId("pr-tab-commits").click();
+      await client.getByTestId("pr-activity-abc1234").waitFor();
+      git("switch", "external-change");
+      await prLink.waitFor({ state: "detached", timeout: 5000 });
+      await client.getByTestId("pr-tab-comments").waitFor({ state: "detached", timeout: 5000 });
+      record("pr-branch", await client.getByTestId("pr-activity-abc1234").count() === 0,
+        "local checkout clears the PR and its open activity dialog");
+      git("remote", "remove", "origin");
+      git("branch", "-d", "verify-pr");
       const original = fs.readFileSync(readme);
       fs.appendFileSync(readme, Array.from({ length: 6000 }, (_, i) => "Review sample " + (i + 1) + "\n").join(""));
       await client.getByTestId("vcs-refresh").click();

@@ -16,3 +16,7 @@
 `GET /api/threads/{thread_id}/pull-request/activity` 要求 orchestration:read。参数为 number、url、headBranch、kind、page。仓库由线程工作区远端确定，传入 URL 只用于比较。读取前校验 PR 编号、网页 URL 及来源分支，读取后复核分支与远端。身份不符返回 409。GitHub 使用 gh api，Forgejo 使用 curl。每页 30 条，满页显示加载更多，恰好满页时最后可能再读一次空页。正文按 UTF-8 边界保留至多 8192 字节，显示截断提示。
 
 隔离验证使用临时 Git 仓库、假 gh 与 curl。forge_integration 验证 HTTP 三类活动、分支和 URL 冲突，forge_remote 覆盖 Forgejo 第二页，activity 单测验证大 ID、缺 ID 和多字节截断。NSH handoffAdopt.test.tsx 的 PR 用例使用真实 ChatHeader 和模拟 HTTP，检查按需读取、翻页失败重试、切标签与空态。尚未验证真实账户与浏览器 PR 交互。行内评审线程、回复、反应、产物、主动订阅与跨 PR 列表仍待实现。
+
+## 2026-12-24 隔离浏览器验证
+
+`drive.mjs --approval` 使用打包 Web、临时服务和本地 Git，令 `CGEAR_GH_BIN` 指向临时目录中的 `fixture-gh.cjs`。仿真地址为 `github.example.invalid`。页面从 Changes 的本地分支订阅进入 PR #31，打开评论并加载第 31 条，确认首条只出现一次、末页无下一页。随后读取评审和提交。在弹窗仍打开时由 Git 切回无 PR 的分支，确认标题入口、活动标签和旧提交都消失。未访问真实托管平台，未验证真实账号权限或远端主动推送。
