@@ -21,7 +21,7 @@
 | [A17 连接恢复](review-runtime.md#L17) | 连接 | [部分已测](a17-batch1.md) | A16、A42 | 重连补漏，离线不阻塞其他环境 |
 | [A20 机器互联](review-runtime.md#L20) | 服务 | [部分已测](a20-batch1.md) | A17、A18 | 成对机器绑定与双向撤销 |
 | [A21 远端线程](review-runtime.md#L21) | 连接 | [部分已测](a21-batch1.md) | A20 | 中继断线后按序号续订已分层验证，审批保留执行主机，物理双机待验 |
-| [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与[并发幂等重试](a22-handoff.md)、[弹窗隔离](a22-dialog.md)、[双回环断网、重启、丢回执及按授权自动恢复](a22-loopback-workspace.md) |
+| [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与[并发幂等重试](a22-handoff.md)、[弹窗隔离](a22-dialog.md)、[同目标重试](a22-dialog-retry.md)、[双回环断网、重启、丢回执及按授权自动恢复](a22-loopback-workspace.md) |
 | [A43 线程生命周期](review-runtime.md#L28) | 运行 | [部分已测](a43-batch1.md) | A42 | 归档、恢复和并发删除一致 |
 | [A46 历史读取](review-runtime.md#L31) | 运行 | [部分已测](a46-batch1.md) | A42 | 分页保留完整轮次与定位 |
 | [A48 事件存储维护](review-runtime.md#L33) | 运行 | [部分已测](a48-batch1.md) | A46 | 裁剪后旧游标重取快照 |
@@ -104,7 +104,7 @@
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [多窗格与焦点部分已测](a74-keyboard.md) | A73 | [分隔条拖动与重置](a74-resize.md)、拆分窗格与焦点恢复已测，终端聚焦后键盘退出待补 |
 | [A29 终端上下文](review-ui.md#L41) | 对话 | [快照范围已测](a29-terminal.md) | A72、A27 | 草稿隔离已测，原生选区与结构化引用待补 |
 | [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行与自动预览已测](b03-scripts.md) | A72、A10 | [编辑、导入、删除与冲突重试](b03-editor.md)已测，自动执行与停止待补 |
-| [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连](b50-direct.md)与[视口旋转已测](b50-viewport.md) | A75、A17 | 断线卸载及重连不自动重开已在 Chromium 验证，进程归属和隧道待补 |
+| [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连](b50-direct.md)与[视口旋转](b50-viewport.md)、[键盘与拖拽已测](b50-resize.md) | A75、A17 | 断线卸载及重连不自动重开已在 Chromium 验证，进程归属和隧道待补 |
 
 ## 5 · 2 项
 

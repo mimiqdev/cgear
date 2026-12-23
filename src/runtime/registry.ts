@@ -150,6 +150,7 @@ import {
   gitStackedAction as gitStackedActionHttp,
   listVcsCommits as listVcsCommitsHttp,
   pairPeerLink as pairPeerLinkHttp,
+  fetchThreadShell as fetchThreadShellHttp,
   previewThreadHandoff as previewThreadHandoffHttp,
   readRemoteFile as readRemoteFileHttp,
   refreshProviderDescriptor as refreshProviderDescriptorHttp,
@@ -2741,6 +2742,16 @@ export class ClientRegistry {
       disposed = true;
       connection.supervisor.unsubscribeSideThread(threadId);
     };
+  }
+
+  async fetchThreadShell(environmentId: EnvironmentId, threadId: ThreadId, signal?: AbortSignal) {
+    const connection = this.requireConnection(environmentId);
+    return fetchThreadShellHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
   }
 
   async previewHandoff(

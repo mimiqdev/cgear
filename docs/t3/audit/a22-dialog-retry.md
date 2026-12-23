@@ -78,3 +78,9 @@ git diff --check
 - 首发 502 的线程详情回读使用现有 `registry.getConnection(env)` 的 Direct-IP 凭据与 `GET /api/threads/{id}`，再经现有 `store.reconcileThreadShell` 回填；runtime 尚无独立 `fetchThreadDetail` 方法，未修改 runtime。仅在隔离 fake network 中验证。
 - Retry 的链路唯一性基于本地 peer link 缓存；若用户在弹窗打开期间于其他地方变更链路，需关闭重开弹窗（或依赖既有刷新）更新缓存，界面不会在歧义时猜测。
 - 未在真实双机、真实浏览器/Chromium、TLS 或线上服务上复验；重试成功清除的是客户端显示与 reconciled shell，后续仍以服务端 WS 快照为准。
+
+## 2026-12-24 主线联验
+
+主线已将 502 后的回读移到 ClientRegistry.fetchThreadShell 和 rpcClient，沿用标准超时、重定向拒绝、来源检查和响应校验。重试回执核对原交接、线程、两端环境、项目、模式及 released 状态。错误值以服务端实际回执为准。弹窗说明服务会在授权有效时定期重试。
+
+使用隔离 debug 服务、临时 SQLite、回环模拟目标、打包 Web 与真实 Chromium 执行 `drive.mjs --handoff` 及 `CGEAR_VERIFY_HANDOFF_AUTO=1` 两种路径，各 11 步通过。首次投递返回 503，源端只读且不可取消。分别验证手动重试与无需操作等到下次服务扫描，两条路径均沿用同一交接 ID，最终清除重试按钮并保留源端只读。物理双机未测。

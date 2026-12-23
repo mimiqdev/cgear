@@ -466,4 +466,58 @@ async function checkProviderOrHandoff(page, baseUrl, token, evidenceDir, record,
   record("handoff-adopt", ok && after.linkOrigin?.fenced === false
     && after.linkOrigin.linkId === before.linkOrigin.linkId
     && after.runtimeMode === before.runtimeMode, "origin preserved and runtime permission unchanged");
+  const { createServer } = await import("node:http");
+  const environment = { ...await request("/api/environment"), environmentId: "env_loopback_retry", name: "Retry peer" };
+  const [project] = await request("/api/projects");
+  const attempts = [];
+  let confirm = false;
+  const peer = createServer(async (req, res) => {
+    const reply = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    if (req.url === "/api/environment") return reply(200, environment);
+    if (req.url === "/api/pairing/exchange") return reply(200, {
+      environment, sessionId: "session_fixture", accessToken: "fixture-only", scopes: [],
+      expiresAt: "2099-01-01T00:00:00Z", maxRuntimeMode: "approval-required",
+    });
+    if (req.url === "/api/projects") return reply(200, [{ ...project, id: "dest" }]);
+    if (req.url !== "/api/peer/handoff/receive") return reply(404, {});
+    const data = JSON.parse(text);
+    attempts.push(data.handoffId);
+    if (!confirm) return reply(503, { message: "Delivery unknown" });
+    return reply(200, { ...data.thread.handoff, status: "adopted" });
+  });
+  await new Promise(resolve => peer.listen(0, "127.0.0.1", resolve));
+  try {
+    const link = await request("/api/peer-links/pair", {
+      host: "127.0.0.1", port: peer.address().port, code: "fixture-only",
+    });
+    await page.getByTestId("handoff-refresh-links").click();
+    await page.getByTestId("handoff-link-" + link.id).click();
+    await page.locator('input[data-testid="handoff-target-project"], [data-testid="handoff-target-project"] input').fill("dest");
+    await page.getByTestId("handoff-preview-btn").click();
+    await page.getByTestId("handoff-start").click();
+    await page.getByTestId("handoff-unknown-result").waitFor();
+    const pending = (await request(endpoint)).thread.handoff;
+    record("handoff-uncertain", pending.status === "released" && !!pending.error &&
+      !(await page.getByTestId("handoff-cancel").isVisible()), "503 leaves source read-only with retry available");
+    await page.screenshot({ path: path.join(evidenceDir, "handoff-unknown.png") });
+    const autoRetry = process.env.CGEAR_VERIFY_HANDOFF_AUTO === "1";
+    confirm = true;
+    if (!autoRetry) await page.getByTestId("handoff-retry").click();
+    await page.getByTestId("handoff-unknown-result").waitFor({
+      state: "hidden", timeout: autoRetry ? 40000 : 15000,
+    });
+    const settled = (await request(endpoint)).thread.handoff;
+    record(autoRetry ? "handoff-auto-retry" : "handoff-retry", attempts.length >= 2 && attempts.every(id => id === pending.id) &&
+      settled.id === pending.id && settled.status === "released" && !settled.error &&
+      !(await page.getByTestId("handoff-retry").isVisible()), "original handoff confirmed, retry removed");
+  } finally {
+    peer.closeAllConnections();
+    peer.close();
+  }
+
 }

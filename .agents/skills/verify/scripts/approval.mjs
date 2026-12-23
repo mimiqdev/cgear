@@ -604,6 +604,24 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         const portrait = await readViewport();
         await client.getByTestId("preview-viewport-rotate").click();
         const landscape = await readViewport();
+        const rail = client.getByTestId("preview-viewport-resize-east");
+        await rail.focus();
+        await client.keyboard.press("ArrowRight");
+        const keyboardSize = await readViewport();
+        await client.keyboard.press("Shift+ArrowLeft");
+        const shiftedSize = await readViewport();
+        const edge = await rail.boundingBox();
+        if (!edge) throw new Error("Missing preview resize rail");
+        const x = edge.x + edge.width / 2;
+        const railY = edge.y + edge.height / 2;
+        await client.mouse.move(x, railY);
+        await client.mouse.down();
+        await client.mouse.move(x - 30, railY, { steps: 6 });
+        await client.mouse.up();
+        const draggedSize = await readViewport();
+        record("preview-resize", keyboardSize.join() === "490,320" && shiftedSize.join() === "440,320" &&
+          draggedSize[0] < shiftedSize[0] && draggedSize[1] === 320,
+          JSON.stringify({ keyboardSize, shiftedSize, draggedSize }));
         await client.getByTestId("preview-viewport-fit").click();
         record("preview-viewport", portrait.join() === "320,480" && landscape.join() === "480,320",
           JSON.stringify({portrait, landscape}));

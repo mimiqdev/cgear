@@ -1470,6 +1470,26 @@ export async function revokePeerLink(
     ...(typeof payload.remoteError === "string" ? { remoteError: payload.remoteError } : {}) };
 }
 
+export async function fetchThreadShell(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<ThreadShell> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, ""),
+    getInit(token, signal),
+  );
+  const detail = expectRecord<{ thread: unknown }>(payload, "thread detail");
+  const thread = expectRecord<ThreadShell>(detail.thread, "thread shell");
+  if (thread.id !== threadId || typeof thread.updatedAt !== "string" ||
+      (thread.handoff !== undefined &&
+        (!isRecord(thread.handoff) || thread.handoff.threadId !== threadId))) {
+    throw new Error("Unexpected thread shell in handoff refresh.");
+  }
+  return thread;
+}
+
 export async function previewThreadHandoff(
   baseUrl: string,
   token: string,

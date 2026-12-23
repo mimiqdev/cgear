@@ -6,10 +6,8 @@ import type {
   ProjectShell,
   ThreadHandoffMode,
   ThreadHandoffRecord,
-  ThreadShell,
 } from "../contracts";
 import {
-  buildHttpBaseUrl,
   isAuthHttpError,
   RpcHttpError,
   type ClientRegistry,
@@ -65,32 +63,6 @@ function httpStatusOf(error: unknown): number | null {
     return typeof status === "number" ? status : null;
   }
   return null;
-}
-
-function extractThreadShell(payload: unknown, threadId: string): ThreadShell | null {
-  if (typeof payload !== "object" || payload === null) return null;
-  const candidate = payload as { thread?: unknown };
-  if (typeof candidate.thread !== "object" || candidate.thread === null) return null;
-  const thread = candidate.thread as {
-    id?: unknown;
-    updatedAt?: unknown;
-    handoff?: unknown;
-  };
-  if (thread.id !== threadId || typeof thread.updatedAt !== "string") return null;
-  if (
-    thread.handoff !== undefined &&
-    (typeof thread.handoff !== "object" || thread.handoff === null)
-  ) {
-    return null;
-  }
-  return candidate.thread as ThreadShell;
-}
-
-function clearResolvedRetryError(record: ThreadHandoffRecord): ThreadHandoffRecord {
-  if (record.status !== "released" || !hasHandoffError(record)) return record;
-  const next: ThreadHandoffRecord = { ...record };
-  delete next.error;
-  return next;
 }
 
 export function HandoffDialog(props: HandoffDialogProps) {
@@ -506,21 +478,8 @@ export function HandoffDialog(props: HandoffDialogProps) {
       props.registry.getConnection(env) === connection;
     if (!isCurrent()) return false;
     try {
-      const response = await fetch(
-        `${buildHttpBaseUrl(connection.saved)}/api/threads/${encodeURIComponent(tid)}`,
-        {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${connection.saved.token}`,
-            Accept: "application/json",
-          },
-        },
-      );
-      if (!response.ok || !isCurrent()) return false;
-      const payload: unknown = await response.json();
+      const updatedThread = await props.registry.fetchThreadShell(env, tid);
       if (!isCurrent()) return false;
-      const updatedThread = extractThreadShell(payload, tid);
-      if (updatedThread === null) return false;
       connection.store.reconcileThreadShell(updatedThread);
       return localThreadHasUnknownResult(env, tid);
     } catch {
@@ -635,9 +594,17 @@ export function HandoffDialog(props: HandoffDialogProps) {
       ) {
         return;
       }
-      const nextRecord = clearResolvedRetryError(updated);
-      localRecord.set({ environmentId: env, threadId: tid, record: nextRecord });
-      reconcileThreadHandoff(env, tid, nextRecord);
+      if (
+        updated.id !== record.id || updated.threadId !== tid ||
+        updated.sourceEnvironmentId !== record.sourceEnvironmentId ||
+        updated.targetEnvironmentId !== record.targetEnvironmentId ||
+        updated.targetProjectId !== record.targetProjectId ||
+        updated.mode !== record.mode || updated.status !== "released"
+      ) {
+        throw new Error("Retry returned a different handoff. Refresh the thread before retrying.");
+      }
+      localRecord.set({ environmentId: env, threadId: tid, record: updated });
+      reconcileThreadHandoff(env, tid, updated);
       actionError.set(null);
     } catch (retryError) {
       if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
@@ -937,7 +904,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
                     <View class="flex-row flex-wrap items-center gap-2">
                       <UiBadge label="Unknown result" tone="warning" />
                       <Text class="flex-1 min-w-0 text-xs font-medium text-amber-900 dark:text-amber-100">
-                        Retry the handoff manually to the same target project and mode.
+                        The server retries every 30 seconds while authorized. You can also retry now.
                       </Text>
                     </View>
                     <View class="flex-row flex-wrap items-center gap-2">
