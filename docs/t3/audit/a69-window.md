@@ -93,3 +93,10 @@ NSH 0.11.0 的 `Scroll` 提供 `onScroll`（`offset`、`contentSize`、`size`）
 3. **窗口/折叠状态不跨上下文持久化**：`visibleMatchCount` 与 `collapsedSearchGroups` 均为当前 `FilesTab` 挂载内存状态，新查询、清空、切换线程/环境会重置（与既有折叠语义一致）。
 4. **共享契约/服务端字段仍不在范围**：`FileSearchMatch` 仍为 `line`/`preview`，缺上游 `lineNumber`/`lineContent`、条目 `kind`/`imageOnly` 与游标分页；本批未改后端、共享契约或 `docs/t3/coverage.md`。
 5. **未做全量/浏览器端到端**：仅运行上述定向无头测试与结构检查，未运行 `nsh test` 全量、未打包 Web UI、未运行真实服务端/浏览器验证。
+
+## 2026-12-24 主线集成
+
+对照同一 T3 提交的 `apps/web/src/state/queries.ts:56,514` 以及 `apps/server/src/workspace/WorkspaceSearchIndex.ts:71`。原 HTTP 路由总计最多 100 条，真实请求无法触发第二个窗口。现将跨文件上限改为 500，保留单文件 100 条上限。滚动扩展已取得的结果，不重复扫描仓库。
+
+- `cargo test --offline -p cgear-server --test phase3_ergonomics_integration -- --test-threads=1` 通过。5 个文件恰好 500 条不截断，增加第 501 条后截断。
+- `nsh check`、Files 相关测试 35 项及临时 Web 打包通过。隔离 Chromium 使用两个各有 60 条命中的文件，验证初次挂载 100 条，滚动至底部后挂载 120 条，第 101 项选中第二个文件第 41 行。

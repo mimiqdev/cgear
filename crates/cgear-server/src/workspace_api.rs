@@ -952,7 +952,9 @@ pub(crate) async fn get_file_search(
     let whole_word = query.whole_word;
     let use_regex = query.regex;
     let result = tokio::task::spawn_blocking(move || {
-        filesystem::search_files_content(root, &q, 100, case_sensitive, whole_word, use_regex)
+        // Match T3 PROJECT_CONTENT_SEARCH_LIMIT across files. The workspace
+        // keeps a separate 100-hit per-file budget and the UI windows the result.
+        filesystem::search_files_content(root, &q, 500, case_sensitive, whole_word, use_regex)
     })
     .await
     .map_err(|err| ApiError::internal(err.to_string()))?

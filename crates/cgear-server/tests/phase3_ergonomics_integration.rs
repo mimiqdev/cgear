@@ -279,6 +279,27 @@ async fn phase3_ergonomics_http_routes() {
             .is_empty()
     );
 
+    // A full UI window can be followed by four more without a second scan.
+    for index in 0..5 {
+        std::fs::write(ws_root.join(format!("window-{index}")), "WindowHit\n".repeat(100)).unwrap();
+    }
+    for overflow in [false, true] {
+        if overflow {
+            std::fs::write(ws_root.join("window-extra"), "WindowHit").unwrap();
+        }
+        let (status, hits) = http_request(
+            addr,
+            "GET",
+            "/api/threads/t-p3-search/files/search?q=WindowHit",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(hits["matches"].as_array().unwrap().len(), 500);
+        assert_eq!(hits["truncated"], overflow);
+    }
+
     // GET /api/threads/{id}/files/search with regex=true and invalid regex
     let (status, regex_hits) = http_request(
         addr,

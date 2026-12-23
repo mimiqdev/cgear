@@ -242,6 +242,22 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           "search opens a read-only truncated preview");
         const editable = path.join(searchDir, "review.txt");
         const queryInput = client.getByTestId("files-search-input").locator("input, textarea");
+        for (const file of ["a.txt", "b.txt"]) {
+          fs.writeFileSync(path.join(searchDir, file), "WindowHit\n".repeat(60));
+        }
+        await queryInput.fill("WindowHit");
+        await queryInput.press("Enter");
+        const more = client.getByTestId("files-search-load-more");
+        await more.waitFor();
+        const matchRows = client.locator('[data-testid^="files-search-result-"]');
+        const firstWindow = await matchRows.count();
+        await more.scrollIntoViewIfNeeded();
+        await more.waitFor({ state: "detached" });
+        await matchRows.nth(100).click();
+        await client.getByTestId("files-preview-truncated").waitFor({ state: "detached" });
+        record("file-search-window", firstWindow === 100 && await matchRows.count() === 120 &&
+          await editor.evaluate(el => el.value.startsWith("WindowHit") && el.selectionStart === "WindowHit\n".length * 40),
+          "120 matches across two files, result 101 selects line 41 in the second file");
         fs.writeFileSync(editable, "OriginalTarget (unclosed");
         await client.getByTestId("files-search-regex").click();
         await queryInput.fill("(unclosed");
