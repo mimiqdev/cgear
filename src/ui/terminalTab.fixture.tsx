@@ -1,5 +1,5 @@
 import { computed, mount, signal, Storage, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Button, Input } from "nsh/base";
 
 import type {
   ProjectShell,
@@ -86,6 +86,7 @@ export function TerminalTabFixture() {
   const storage = createMemoryStorage();
   const ready = signal(false);
   const mounted = signal(true);
+  const focusAnchor = signal(false);
   const log = signal<string[]>([]);
   const inputLog = signal<string[]>([]);
   let environmentId: string | null = null;
@@ -347,6 +348,12 @@ export function TerminalTabFixture() {
           <Text class="text-xs">Remount</Text>
         </Button>
         <Button
+          testID="fix-focus-anchor"
+          onPress={() => focusAnchor.update((value) => !value)}
+        >
+          <Text class="text-xs">Focus anchor</Text>
+        </Button>
+        <Button
           testID="fix-output-basic"
           onPress={() =>
             emit("term-1", "hello \x1b[31mred\x1b[0m \x1b[32mgreen\x1b[0m\r\n")
@@ -424,6 +431,17 @@ export function TerminalTabFixture() {
           {draftEnvB()}
         </Text>
       </View>
+
+      <If when={focusAnchor()}>
+        <Input
+          testID="fix-focus-anchor-input"
+          value=""
+          onChange={() => {}}
+          accessibilityLabel="Focus anchor"
+          autoFocus
+          class="h-6 w-24 opacity-0"
+        />
+      </If>
 
       <View class="flex-1 min-h-0 rounded-md border border-border">
         <If when={ready() && mounted()}>

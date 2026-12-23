@@ -10,6 +10,8 @@ import {
   token,
   untracked,
   View,
+  type KeyEvent,
+  type ViewRef,
 } from "nsh";
 import { AlertDialog, Button, Input, Terminal, type TerminalRef } from "nsh/base";
 
@@ -28,9 +30,11 @@ import {
   activateGroupInLayout,
   activateTerminalInLayout,
   addTerminalAsNewGroup,
+  adjacentVisibleTerminalId,
   addTerminalToActiveGroup,
   canSplitActiveGroup,
   createEmptyTerminalLayout,
+  cycleTerminalInLayout,
   normalizeTerminalLayout,
   planTerminalOutputSync,
   readTerminalLayout,
@@ -40,11 +44,15 @@ import {
   terminalGroupLabel,
   terminalLabel,
   terminalLayoutsEqual,
+  terminalPaneKeyAction,
+  terminalSidebarNavigation,
   terminalThreadKey,
   visibleTerminalIds,
   writeTerminalLayout,
   type TerminalLayoutState,
   type TerminalOutputCursor,
+  type TerminalPaneKeyAction,
+  type TerminalSidebarNavigation,
   type TerminalSplitDirection,
   type TerminalStorageLike,
 } from "./terminalPanes";
@@ -70,6 +78,16 @@ interface AttachedTerminal {
   readonly threadId: ThreadId;
 }
 
+type TerminalFocusKind = "terminal" | "pane" | "new-button";
+
+interface TerminalFocusRequest {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly epoch: number;
+  readonly kind: TerminalFocusKind;
+  readonly terminalId: TerminalId | null;
+}
+
 interface TerminalContextPanelState {
   readonly token: number;
   readonly sessionGeneration: string | null;
@@ -93,13 +111,18 @@ function TerminalPane(props: {
   onData: (data: string) => void;
   onResize: (cols: number, rows: number) => void;
   onRegisterApi: (terminalId: TerminalId, api: TerminalRef) => () => void;
+  onRegisterPane: (terminalId: TerminalId, pane: ViewRef) => () => void;
+  onNavigatePane: (terminalId: TerminalId, target: TerminalSidebarNavigation) => void;
+  onEnterPane: (terminalId: TerminalId) => void;
 }) {
   let terminalApi: TerminalRef | null = null;
   let unregisterApi: (() => void) | null = null;
+  let unregisterPane: (() => void) | null = null;
   let cursor: TerminalOutputCursor = EMPTY_TERMINAL_OUTPUT_CURSOR;
   let lastSentCols = 0;
   let lastSentRows = 0;
   const apiRevision = signal(0);
+  const chromeFocused = signal(false);
   const buffer = computed(
     () => props.store.terminalBuffers()[props.terminalId] ?? null,
   );
@@ -133,23 +156,42 @@ function TerminalPane(props: {
     }
   });
 
-  effect(() => {
-    apiRevision();
-    const api = terminalApi;
-    if (api === null || !props.active || readOnly()) return;
-    api.focus();
-  });
+  const onPaneKeyDown = (event: KeyEvent) => {
+    if (!chromeFocused()) return;
+    const action: TerminalPaneKeyAction | null = terminalPaneKeyAction(
+      event,
+      props.splitDirection,
+    );
+    if (action === null) return;
+    if (action.kind === "enter") {
+      props.onEnterPane(props.terminalId);
+    } else {
+      props.onNavigatePane(props.terminalId, action.target);
+    }
+  };
 
   cleanup(() => {
     unregisterApi?.();
     unregisterApi = null;
+    unregisterPane?.();
+    unregisterPane = null;
     terminalApi = null;
   });
 
   return (
     <View
+      ref={(pane) => {
+        unregisterPane?.();
+        unregisterPane = null;
+        if (pane === null || pane === undefined) return;
+        unregisterPane = props.onRegisterPane(props.terminalId, pane);
+      }}
       testID={`terminal-pane-${props.terminalId}`}
-      class="flex-1 min-w-0 min-h-0 flex-col overflow-hidden bg-background"
+      role="group"
+      accessibilityLabel={`${props.label} pane`}
+      accessibilityState={{ selected: props.active }}
+      focusable
+      class="flex-1 min-w-0 min-h-0 flex-col overflow-hidden bg-background focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       classList={{
         "border-primary/70": props.active,
         "border-border/70": !props.active,
@@ -158,6 +200,9 @@ function TerminalPane(props: {
       }}
       onPressDown={() => props.onActivate()}
       onFocusIn={() => props.onActivate()}
+      onFocus={() => chromeFocused.set(true)}
+      onBlur={() => chromeFocused.set(false)}
+      onKeyDown={onPaneKeyDown}
     >
       <View class="flex-1 min-h-0 min-w-0 p-1">
         <Terminal
@@ -242,17 +287,88 @@ export function TerminalTab(props: TerminalTabProps) {
   let persistedLayoutForContext: TerminalLayoutState = createEmptyTerminalLayout();
   const attached = new Map<TerminalId, AttachedTerminal>();
   const terminalApis = new Map<TerminalId, TerminalRef>();
+  const paneRefs = new Map<TerminalId, ViewRef>();
+  const sidebarSelectRefs = new Map<TerminalId, ViewRef>();
+  const sidebarGroupRefs = new Map<string, ViewRef>();
+  const sidebarCloseRefs = new Map<TerminalId, ViewRef>();
+  const refsRevision = signal(0);
+  const focusRequest = signal<TerminalFocusRequest | null>(null);
+  const focusedSidebarKey = signal<string | null>(null);
+  let newTerminalButtonRef: ViewRef | null = null;
+  let refreshButtonRef: ViewRef | null = null;
+  let closeActiveButtonRef: ViewRef | null = null;
   let contextToken = 0;
   let activeAppendToken: number | null = null;
+
+  const bumpRefs = () => refsRevision.update((value) => value + 1);
 
   const registerTerminalApi = (
     terminalId: TerminalId,
     api: TerminalRef,
   ): (() => void) => {
-    terminalApis.set(terminalId, api);
+    if (terminalApis.get(terminalId) !== api) {
+      terminalApis.set(terminalId, api);
+      bumpRefs();
+    }
     return () => {
-      if (terminalApis.get(terminalId) === api) terminalApis.delete(terminalId);
+      if (terminalApis.get(terminalId) === api) {
+        terminalApis.delete(terminalId);
+        bumpRefs();
+      }
     };
+  };
+
+  const registerPane = (
+    terminalId: TerminalId,
+    pane: ViewRef,
+  ): (() => void) => {
+    if (paneRefs.get(terminalId) !== pane) {
+      paneRefs.set(terminalId, pane);
+      bumpRefs();
+    }
+    return () => {
+      if (paneRefs.get(terminalId) === pane) {
+        paneRefs.delete(terminalId);
+        bumpRefs();
+      }
+    };
+  };
+
+  const setSidebarSelectRef = (
+    terminalId: TerminalId,
+    element: ViewRef | null | undefined,
+  ) => {
+    if (element === null || element === undefined) {
+      if (sidebarSelectRefs.delete(terminalId)) bumpRefs();
+      return;
+    }
+    if (sidebarSelectRefs.get(terminalId) === element) return;
+    sidebarSelectRefs.set(terminalId, element);
+    bumpRefs();
+  };
+
+  const setSidebarGroupRef = (
+    groupId: string,
+    element: ViewRef | null | undefined,
+  ) => {
+    if (element === null || element === undefined) {
+      if (sidebarGroupRefs.delete(groupId)) bumpRefs();
+      return;
+    }
+    if (sidebarGroupRefs.get(groupId) === element) return;
+    sidebarGroupRefs.set(groupId, element);
+    bumpRefs();
+  };
+
+  const setSidebarCloseRef = (
+    terminalId: TerminalId,
+    element: ViewRef | null | undefined,
+  ) => {
+    if (element === null || element === undefined) {
+      sidebarCloseRefs.delete(terminalId);
+      return;
+    }
+    sidebarCloseRefs.set(terminalId, element);
   };
 
   const generationOf = (id: TerminalId) =>
@@ -273,6 +389,17 @@ export function TerminalTab(props: TerminalTabProps) {
     epoch === contextEpoch &&
     environmentId() === env &&
     threadId() === tid;
+
+  const requestTerminalFocus = (
+    env: EnvironmentId,
+    tid: ThreadId,
+    epoch: number,
+    kind: TerminalFocusKind,
+    terminalId: TerminalId | null,
+  ) => {
+    if (!isCurrentContext(env, tid, epoch)) return;
+    focusRequest.set({ environmentId: env, threadId: tid, epoch, kind, terminalId });
+  };
 
   const detachAttached = () => {
     for (const [terminalId, info] of [...attached]) {
@@ -353,6 +480,19 @@ export function TerminalTab(props: TerminalTabProps) {
       if (!terminalLayoutsEqual(layout(), reconciled)) {
         layout.set(reconciled);
       }
+      const activeId = reconciled.activeTerminalId;
+      const activeEntry =
+        activeId === ""
+          ? undefined
+          : list.find((entry) => entry.id === activeId);
+      if (
+        activeEntry !== undefined &&
+        canOperate() &&
+        activeEntry.running &&
+        store()?.terminalBuffers()[activeId]?.exited !== true
+      ) {
+        requestTerminalFocus(env, tid, epoch, "terminal", activeId);
+      }
     } catch (listError) {
       if (
         controller.signal.aborted ||
@@ -404,6 +544,13 @@ export function TerminalTab(props: TerminalTabProps) {
     confirmingActionId.set(null);
     resetTerminalContextPanel(true);
     terminalApis.clear();
+    paneRefs.clear();
+    sidebarSelectRefs.clear();
+    sidebarGroupRefs.clear();
+    sidebarCloseRefs.clear();
+    focusRequest.set(null);
+    focusedSidebarKey.set(null);
+    bumpRefs();
     persistedLayoutForContext =
       env !== null && tid !== null
         ? readTerminalLayout(storage, env, tid)
@@ -457,6 +604,12 @@ export function TerminalTab(props: TerminalTabProps) {
     contextToken += 1;
     activeAppendToken = null;
     terminalApis.clear();
+    paneRefs.clear();
+    sidebarSelectRefs.clear();
+    sidebarGroupRefs.clear();
+    sidebarCloseRefs.clear();
+    focusRequest.set(null);
+    focusedSidebarKey.set(null);
     detachAttached();
   });
 
@@ -685,22 +838,38 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   };
 
-  const activateTerminal = (terminalId: TerminalId) => {
+  const activateTerminal = (
+    terminalId: TerminalId,
+    focusKind: "terminal" | "pane" | "none" = "terminal",
+  ) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
-    const next = activateTerminalInLayout(layout(), terminalId);
-    if (terminalLayoutsEqual(next, layout())) return;
-    commitLayout(env, tid, contextEpoch, next);
+    const state = layout();
+    if (!state.terminalIds.includes(terminalId)) return;
+    focusedSidebarKey.set(null);
+    const next = activateTerminalInLayout(state, terminalId);
+    if (!terminalLayoutsEqual(next, state)) {
+      commitLayout(env, tid, contextEpoch, next);
+    }
+    if (focusKind !== "none") {
+      requestTerminalFocus(env, tid, contextEpoch, focusKind, terminalId);
+    }
   };
 
   const activateGroup = (groupId: string) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
-    const next = activateGroupInLayout(layout(), groupId);
-    if (terminalLayoutsEqual(next, layout())) return;
-    commitLayout(env, tid, contextEpoch, next);
+    const state = layout();
+    const next = activateGroupInLayout(state, groupId);
+    if (!terminalLayoutsEqual(next, state)) {
+      commitLayout(env, tid, contextEpoch, next);
+    }
+    focusedSidebarKey.set(null);
+    if (next.activeTerminalId !== "") {
+      requestTerminalFocus(env, tid, contextEpoch, "terminal", next.activeTerminalId);
+    }
   };
 
   const createTerminalInLayout = async (
@@ -744,6 +913,7 @@ export function TerminalTab(props: TerminalTabProps) {
         return;
       }
       commitLayout(env, tid, epoch, next);
+      requestTerminalFocus(env, tid, epoch, "terminal", created.id);
     } catch (createError) {
       if (isCurrentContext(env, tid, epoch)) {
         actionError.set(describeError(createError));
@@ -768,7 +938,13 @@ export function TerminalTab(props: TerminalTabProps) {
       loading.set(false);
       store()?.clearTerminalBuffer(terminalId);
       terminals.update((list) => list.filter((entry) => entry.id !== terminalId));
-      commitLayout(env, tid, epoch, removeTerminalFromLayout(layout(), terminalId));
+      const next = removeTerminalFromLayout(layout(), terminalId);
+      commitLayout(env, tid, epoch, next);
+      if (next.activeTerminalId !== "") {
+        requestTerminalFocus(env, tid, epoch, "terminal", next.activeTerminalId);
+      } else {
+        requestTerminalFocus(env, tid, epoch, "new-button", null);
+      }
     } catch (deleteError) {
       if (isCurrentContext(env, tid, epoch)) {
         actionError.set(describeError(deleteError));
@@ -784,6 +960,144 @@ export function TerminalTab(props: TerminalTabProps) {
     const active = activeTerminal();
     return active !== null && terminalExited(active.id);
   });
+
+  effect(() => {
+    const request = focusRequest();
+    if (request === null) return;
+    if (
+      request.epoch !== contextEpoch ||
+      request.environmentId !== environmentId() ||
+      request.threadId !== threadId()
+    ) {
+      focusRequest.set(null);
+      return;
+    }
+    refsRevision();
+    if (request.kind === "new-button") {
+      const target = canOperate() ? newTerminalButtonRef : refreshButtonRef;
+      if (target === null) return;
+      target.focus();
+      focusRequest.set(null);
+      return;
+    }
+    const terminalId = request.terminalId;
+    if (terminalId === null) {
+      focusRequest.set(null);
+      return;
+    }
+    if (!layout().terminalIds.includes(terminalId)) {
+      focusRequest.set(null);
+      return;
+    }
+    if (request.kind === "terminal" && canOperate() && !terminalExited(terminalId)) {
+      const api = terminalApis.get(terminalId);
+      if (api === undefined) return;
+      api.focus();
+    } else {
+      const target = paneRefs.get(terminalId) ?? sidebarSelectRefs.get(terminalId);
+      if (target === undefined) return;
+      target.focus();
+    }
+    focusRequest.set(null);
+  });
+
+  const sidebarFocusEntries = computed(() => {
+    const entries: Array<{
+      readonly key: string;
+      readonly kind: "group" | "terminal";
+      readonly id: string;
+    }> = [];
+    const showHeaders = showGroupHeaders();
+    for (const group of layout().terminalGroups) {
+      if (showHeaders) entries.push({ key: `group:${group.id}`, kind: "group", id: group.id });
+      for (const terminalId of group.terminalIds) {
+        entries.push({ key: `terminal:${terminalId}`, kind: "terminal", id: terminalId });
+      }
+    }
+    return entries;
+  });
+
+  const handleSidebarKeyDown = (event: KeyEvent) => {
+    const action = terminalSidebarNavigation(event);
+    if (action === null) return;
+    const entries = sidebarFocusEntries();
+    if (entries.length === 0) return;
+    const currentKey = focusedSidebarKey();
+    const index = currentKey === null
+      ? -1
+      : entries.findIndex((entry) => entry.key === currentKey);
+    if (index < 0) return;
+    const nextIndex =
+      action === "first"
+        ? 0
+        : action === "last"
+          ? entries.length - 1
+          : action === "next"
+            ? (index + 1) % entries.length
+            : (index - 1 + entries.length) % entries.length;
+    const target = entries[nextIndex];
+    if (target === undefined) return;
+    focusedSidebarKey.set(target.key);
+    if (target.kind === "group") {
+      sidebarGroupRefs.get(target.id)?.focus();
+    } else {
+      sidebarSelectRefs.get(target.id as TerminalId)?.focus();
+    }
+  };
+
+  const navigatePane = (terminalId: TerminalId, target: TerminalSidebarNavigation) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    const state = layout();
+    if (!state.terminalIds.includes(terminalId)) return;
+    const visible = visibleTerminalIds(state);
+    let nextId: TerminalId | null = null;
+    if (target === "first") {
+      nextId = visible[0] ?? null;
+    } else if (target === "last") {
+      nextId = visible[visible.length - 1] ?? null;
+    } else {
+      nextId = adjacentVisibleTerminalId(state, terminalId, target);
+    }
+    if (nextId === null) return;
+    const next = activateTerminalInLayout(state, nextId);
+    if (!terminalLayoutsEqual(next, state)) {
+      commitLayout(env, tid, contextEpoch, next);
+    }
+    requestTerminalFocus(env, tid, contextEpoch, "pane", nextId);
+  };
+
+  const enterPane = (terminalId: TerminalId) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || !canOperate()) return;
+    const state = layout();
+    if (!state.terminalIds.includes(terminalId)) return;
+    const next = activateTerminalInLayout(state, terminalId);
+    if (!terminalLayoutsEqual(next, state)) {
+      commitLayout(env, tid, contextEpoch, next);
+    }
+    if (terminalExited(terminalId)) return;
+    requestTerminalFocus(env, tid, contextEpoch, "terminal", terminalId);
+  };
+
+  const cycleTerminalFocus = (direction: "previous" | "next") => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    const state = layout();
+    if (state.activeTerminalId === "") return;
+    const nextId = cycleTerminalInLayout(state, state.activeTerminalId, direction);
+    if (nextId === null) return;
+    const next = activateTerminalInLayout(state, nextId);
+    if (!terminalLayoutsEqual(next, state)) {
+      commitLayout(env, tid, contextEpoch, next);
+    }
+    focusedSidebarKey.set(null);
+    requestTerminalFocus(env, tid, contextEpoch, "terminal", nextId);
+  };
+
   const requestHistoryAction = async (action: "clear" | "restart") => {
     const env = environmentId();
     const tid = threadId();
@@ -824,7 +1138,42 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   };
 
-  const requestCloseTerminal = async (terminalId: TerminalId) => {
+  const restoreCloseTriggerFocus = (
+    env: EnvironmentId,
+    tid: ThreadId,
+    epoch: number,
+    terminalId: TerminalId,
+    trigger: "toolbar" | "sidebar" | undefined,
+  ) => {
+    if (!isCurrentContext(env, tid, epoch)) return;
+    const state = layout();
+    if (!state.terminalIds.includes(terminalId)) {
+      if (state.activeTerminalId !== "") {
+        requestTerminalFocus(env, tid, epoch, "terminal", state.activeTerminalId);
+      } else {
+        requestTerminalFocus(env, tid, epoch, "new-button", null);
+      }
+      return;
+    }
+    if (trigger === "toolbar") {
+      if (closeActiveButtonRef !== null) {
+        closeActiveButtonRef.focus();
+        return;
+      }
+    } else if (trigger === "sidebar") {
+      const sidebarClose = sidebarCloseRefs.get(terminalId);
+      if (sidebarClose !== undefined) {
+        sidebarClose.focus();
+        return;
+      }
+    }
+    requestTerminalFocus(env, tid, epoch, "terminal", terminalId);
+  };
+
+  const requestCloseTerminal = async (
+    terminalId: TerminalId,
+    trigger?: "toolbar" | "sidebar",
+  ) => {
     if (!canOperate()) return;
     const env = environmentId();
     const tid = threadId();
@@ -861,6 +1210,8 @@ export function TerminalTab(props: TerminalTabProps) {
         closingId() === null
       ) {
         await closeTerminal(terminalId);
+      } else {
+        restoreCloseTriggerFocus(env, tid, epoch, terminalId, trigger);
       }
     } catch {
       // A dialog that cannot be shown leaves the terminal open.
@@ -927,14 +1278,19 @@ export function TerminalTab(props: TerminalTabProps) {
             </Text>
           </If>
           <View class="flex-1 min-w-0" />
-          <UiButton
-            size="xs"
-            variant="secondary"
-            label={loading() ? "Refreshing…" : "Refresh"}
+          <Button
+            ref={(element) => {
+              refreshButtonRef = element;
+            }}
             disabled={!canRead() || loading()}
             onPress={refreshTerminals}
             testID="terminal-refresh"
-          />
+            class="h-6 flex-row items-center justify-center gap-1.5 rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 hover:text-accent-foreground active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
+          >
+            <Text class="truncate">
+              {loading() ? "Refreshing…" : "Refresh"}
+            </Text>
+          </Button>
           <UiButton
             size="xs"
             variant="secondary"
@@ -988,19 +1344,24 @@ export function TerminalTab(props: TerminalTabProps) {
             onPress={() => void createTerminalInLayout("split", "vertical")}
             testID="terminal-split-vertical"
           />
-          <UiButton
-            size="xs"
-            variant="primary"
-            label={creating() ? "Creating…" : "New terminal"}
+          <Button
+            ref={(element) => {
+              newTerminalButtonRef = element;
+            }}
             busy={creating()}
             disabled={!canOperate() || creating()}
             onPress={() => void createTerminalInLayout("new")}
             testID="terminal-new"
-          />
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label={closingId() !== null ? "Closing…" : "Close"}
+            class="h-6 flex-row items-center justify-center gap-1.5 rounded-md border border-transparent bg-primary px-2 text-xs font-medium text-primary-foreground transition hover:bg-primary/90 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
+          >
+            <Text class="truncate">
+              {creating() ? "Creating…" : "New terminal"}
+            </Text>
+          </Button>
+          <Button
+            ref={(element) => {
+              closeActiveButtonRef = element;
+            }}
             accessibilityLabel="Close active terminal"
             disabled={
               !canOperate() || activeTerminal() === null ||
@@ -1009,9 +1370,38 @@ export function TerminalTab(props: TerminalTabProps) {
             }
             onPress={() => {
               const active = activeTerminal();
-              if (active !== null) void requestCloseTerminal(active.id);
+              if (active !== null) void requestCloseTerminal(active.id, "toolbar");
             }}
             testID="terminal-close-active"
+            class="h-6 flex-row items-center justify-center gap-1.5 rounded-md border border-transparent bg-transparent px-2 text-xs font-medium text-muted-foreground transition hover:bg-accent/80 hover:text-foreground active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
+          >
+            <Text class="truncate">
+              {closingId() !== null ? "Closing…" : "Close"}
+            </Text>
+          </Button>
+          <UiButton
+            size="xs"
+            variant="secondary"
+            label="Prev"
+            accessibilityLabel="Previous terminal pane"
+            disabled={
+              !canRead() || layout().terminalIds.length < 2 ||
+              creating() || closingId() !== null || confirmingActionId() !== null
+            }
+            onPress={() => cycleTerminalFocus("previous")}
+            testID="terminal-previous"
+          />
+          <UiButton
+            size="xs"
+            variant="secondary"
+            label="Next"
+            accessibilityLabel="Next terminal pane"
+            disabled={
+              !canRead() || layout().terminalIds.length < 2 ||
+              creating() || closingId() !== null || confirmingActionId() !== null
+            }
+            onPress={() => cycleTerminalFocus("next")}
+            testID="terminal-next"
           />
         </View>
         <If when={!canOperate()}>
@@ -1186,51 +1576,13 @@ export function TerminalTab(props: TerminalTabProps) {
         </If>
 
         <If when={layout().terminalIds.length > 0 && store() !== null}>
-          <View class="flex-1 min-h-0 flex-row gap-1.5">
-            <View
-              testID="terminal-pane-grid"
-              class="flex-1 min-w-0 min-h-0"
-              classList={{
-                "flex-col": splitDirection() === "vertical",
-                "flex-row": splitDirection() !== "vertical",
-              }}
-            >
-              <Each
-                of={visibleIds()}
-                key={(id) => `${currentContextKey ?? ""}:${id}`}
-              >
-                {(id) => {
-                  const terminal = computed(
-                    () => terminals().find((entry) => entry.id === id()) ?? null,
-                  );
-                  const first = computed(() => visibleIds().indexOf(id()) === 0);
-                  return (
-                    <If when={terminal()}>
-                      {(entry) => (
-                        <TerminalPane
-                          terminalId={id()}
-                          label={labelFor(id())}
-                          active={layout().activeTerminalId === id()}
-                          running={canOperate() && !terminalExited(id())}
-                          first={first()}
-                          splitDirection={splitDirection()}
-                          store={store() as EnvironmentStore}
-                          onActivate={() => activateTerminal(id())}
-                          onData={(data) => handleInput(id(), data)}
-                          onResize={(cols, rows) => handleResize(id(), cols, rows)}
-                          onRegisterApi={registerTerminalApi}
-                        />
-                      )}
-                    </If>
-                  );
-                }}
-              </Each>
-            </View>
-
+          <View class="flex-1 min-h-0 flex-row-reverse gap-1.5">
             <If when={hasSidebar()}>
               <View
                 testID="terminal-sidebar"
                 class="w-36 shrink-0 min-h-0 flex-col border border-border/70 bg-muted/10"
+                onKeyDown={handleSidebarKeyDown}
+                onFocusOut={() => focusedSidebarKey.set(null)}
               >
                 <Scroll class="flex-1 min-h-0" contentClass="gap-0.5 p-1">
                   <Each
@@ -1241,8 +1593,13 @@ export function TerminalTab(props: TerminalTabProps) {
                       <View class="gap-0.5">
                         <If when={showGroupHeaders()}>
                           <Button
+                            ref={(element) => setSidebarGroupRef(group().id, element)}
                             testID={`terminal-group-${group().id}`}
                             accessibilityLabel={`Show ${terminalGroupLabel(group())} group`}
+                            selected={group().terminalIds.includes(
+                              layout().activeTerminalId as TerminalId,
+                            )}
+                            onFocusIn={() => focusedSidebarKey.set(`group:${group().id}`)}
                             onPress={() => activateGroup(group().id)}
                             class="h-[22px] w-full flex-row items-center gap-1 rounded px-1.5 hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                             classList={{
@@ -1285,10 +1642,15 @@ export function TerminalTab(props: TerminalTabProps) {
                                 classList={{ "bg-accent": active() }}
                               >
                                 <Button
+                                  ref={(element) => setSidebarSelectRef(terminalId(), element)}
                                   onPress={() => activateTerminal(terminalId())}
+                                  onFocusIn={() =>
+                                    focusedSidebarKey.set(`terminal:${terminalId()}`)
+                                  }
+                                  selected={active()}
                                   accessibilityLabel={`Select ${label()}`}
                                   testID={`terminal-select-${terminalId()}`}
-                                  class="flex-1 min-w-0 flex-row items-center gap-1 rounded-md px-1.5 py-1 hover:bg-accent"
+                                  class="flex-1 min-w-0 flex-row items-center gap-1 rounded-md px-1.5 py-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                                 >
                                   <View
                                     class="size-1.5 shrink-0 rounded-full"
@@ -1307,18 +1669,32 @@ export function TerminalTab(props: TerminalTabProps) {
                                     {info() === null ? "" : `${info()!.cols}×${info()!.rows}`}
                                   </Text>
                                 </Button>
-                                <UiButton
-                                  size="xs"
-                                  variant="ghost"
-                                  label={closingId() === terminalId() ? "Closing…" : "Close"}
-                                  accessibilityLabel={`Close ${label()}`}
-                                  busy={closingId() === terminalId()}
-                                  disabled={
-                                    !canOperate() || closingId() !== null || confirmingActionId() !== null
+                                <View
+                                  onFocusIn={() =>
+                                    focusedSidebarKey.set(`close:${terminalId()}`)
                                   }
-                                  onPress={() => void requestCloseTerminal(terminalId())}
-                                  testID={`terminal-close-${terminalId()}`}
-                                />
+                                >
+                                  <Button
+                                    ref={(element) =>
+                                      setSidebarCloseRef(terminalId(), element)
+                                    }
+                                    busy={closingId() === terminalId()}
+                                    disabled={
+                                      !canOperate() || closingId() !== null ||
+                                      confirmingActionId() !== null
+                                    }
+                                    accessibilityLabel={`Close ${label()}`}
+                                    onPress={() =>
+                                      void requestCloseTerminal(terminalId(), "sidebar")
+                                    }
+                                    testID={`terminal-close-${terminalId()}`}
+                                    class="h-6 flex-row items-center justify-center gap-1.5 rounded-md border border-transparent bg-transparent px-2 text-xs font-medium text-muted-foreground transition hover:bg-accent/80 hover:text-foreground active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
+                                  >
+                                    <Text class="truncate">
+                                      {closingId() === terminalId() ? "Closing…" : "Close"}
+                                    </Text>
+                                  </Button>
+                                </View>
                               </View>
                             );
                           }}
@@ -1329,6 +1705,49 @@ export function TerminalTab(props: TerminalTabProps) {
                 </Scroll>
               </View>
             </If>
+
+            <View
+              testID="terminal-pane-grid"
+              class="flex-1 min-w-0 min-h-0"
+              classList={{
+                "flex-col": splitDirection() === "vertical",
+                "flex-row": splitDirection() !== "vertical",
+              }}
+            >
+              <Each
+                of={visibleIds()}
+                key={(id) => `${currentContextKey ?? ""}:${id}`}
+              >
+                {(id) => {
+                  const terminal = computed(
+                    () => terminals().find((entry) => entry.id === id()) ?? null,
+                  );
+                  const first = computed(() => visibleIds().indexOf(id()) === 0);
+                  return (
+                    <If when={terminal()}>
+                      {(entry) => (
+                        <TerminalPane
+                          terminalId={id()}
+                          label={labelFor(id())}
+                          active={layout().activeTerminalId === id()}
+                          running={canOperate() && !terminalExited(id())}
+                          first={first()}
+                          splitDirection={splitDirection()}
+                          store={store() as EnvironmentStore}
+                          onActivate={() => activateTerminal(id(), "none")}
+                          onData={(data) => handleInput(id(), data)}
+                          onResize={(cols, rows) => handleResize(id(), cols, rows)}
+                          onRegisterApi={registerTerminalApi}
+                          onRegisterPane={registerPane}
+                          onNavigatePane={navigatePane}
+                          onEnterPane={enterPane}
+                        />
+                      )}
+                    </If>
+                  );
+                }}
+              </Each>
+            </View>
           </View>
         </If>
       </View>
