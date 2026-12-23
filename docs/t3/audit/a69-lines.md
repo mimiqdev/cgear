@@ -74,3 +74,11 @@
 2. **契约字段仍为既有本地接口**：`FileSearchMatch` 仍为 `line`/`preview`/`matchRanges`，未改为上游 `lineNumber`/`lineContent`；本批按范围未改共享契约/服务端。
 3. **窄屏阈值与 CSS `ch` 换算为本地实现**：NSH 不支持 `ch`/`rem` 长度与 CSS 媒体查询，因此列宽用点数近似上游 `max(2.5rem, Nch)`，组头在内容区宽度小于 300 点时切换为两行；未在真实 Chromium/桌面宿主测量像素级字体宽度、`ellipsis-middle` 截断外观或触屏横向手势。
 4. **未做全量/浏览器端到端**：未运行 `nsh test` 全量、Web 打包、隔离 `cgear-server`/Chromium 或 `cargo test`（本批未改 Rust 与共享契约）。共享覆盖表/路线图由协调者统一更新。
+
+## 2026-12-24 主线集成复核
+
+对照同一版本的 `ProjectContentSearchDialog.tsx:129,291–318`。隔离 Chromium 的 `--approval` 新增 `file-search-gutter`。初始窗口 100 条、两个文件共 120 条，最后一条命中在第二个文件的第 100000 行。增量加载后，第 1、61、120 条的行号列均由 40 px 扩为 46 px，三个预览起点均为 x=967 px，行号与预览间距 8 px。原第 101 条命中仍定位到第二个文件第 41 行。测量值来自本次桌面 Web 环境，测试只约束列宽增长、对齐与不重叠。小于 300 点的路径换行仍只做了无头验证。
+
+NSH 类型检查、全量 682 项测试及 Web 打包通过。
+
+使用更新后的 B44 服务端和 A69 Web 包，隔离 Chromium 的 `--approval` 共 152 项通过，包括回收前刷新及行号跨组对齐。

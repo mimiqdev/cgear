@@ -618,7 +618,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         const editable = path.join(searchDir, "review.txt");
         const queryInput = client.getByTestId("files-search-input").locator("input, textarea");
         for (const file of ["a.txt", "b.txt"]) {
-          fs.writeFileSync(path.join(searchDir, file), "WindowHit\n".repeat(60));
+          const gap = file === "b.txt" ? "\n".repeat(99940) : "";
+          fs.writeFileSync(path.join(searchDir, file), "WindowHit\n".repeat(59) + gap + "WindowHit\n");
         }
         await queryInput.fill("WindowHit");
         await queryInput.press("Enter");
@@ -626,8 +627,19 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await more.waitFor();
         const matchRows = client.locator('[data-testid^="files-search-result-"]');
         const firstWindow = await matchRows.count();
+        const firstGutter = await client.getByTestId("files-search-line-0").boundingBox();
         await more.scrollIntoViewIfNeeded();
         await more.waitFor({ state: "detached" });
+        await client.getByTestId("files-search-line-119").filter({hasText: "100000"}).waitFor();
+        const samples = await client.evaluate(() => [0, 60, 119].map(index => {
+          const bounds = part => document.querySelector('[data-testid="files-search-' + part + '-' + index + '"]').getBoundingClientRect();
+          const line = bounds("line");
+          const preview = bounds("preview");
+          return [line.width, preview.x, preview.x - line.right];
+        }));
+        record("file-search-gutter", firstGutter && samples.every(([width, x, gap]) =>
+          width > firstGutter.width && width === samples[0][0] && Math.abs(x - samples[0][1]) < 1 && gap >= 0),
+          JSON.stringify({initial: firstGutter?.width, samples}));
         await matchRows.nth(100).click();
         await client.getByTestId("files-preview-truncated").waitFor({ state: "detached" });
         record("file-search-window", firstWindow === 100 && await matchRows.count() === 120 &&
