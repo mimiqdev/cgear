@@ -86,27 +86,233 @@ impl GitWorktreeBackend {
 
 fn validate_repository(repo_root: &Path) -> Result<PathBuf, WorkspaceBackendError> {
     let canonical = fs::canonicalize(repo_root).map_err(|error| {
-        WorkspaceBackendError::NotARepository(format!(
-            "{}: {error}",
-            repo_root.display()
-        ))
+        WorkspaceBackendError::NotARepository(format!("{}: {error}", repo_root.display()))
     })?;
     let inside = run_git_output(&canonical, &["rev-parse", "--is-inside-work-tree"])
         .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-    if !inside.status.success()
-        || String::from_utf8_lossy(&inside.stdout).trim() != "true"
-    {
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
         return Err(WorkspaceBackendError::NotARepository(
             repo_root.display().to_string(),
         ));
     }
-    if !git_succeeds(&canonical, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+    if !git_succeeds(
+        &canonical,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    ) {
         return Err(WorkspaceBackendError::CommandFailed(format!(
             "repository {} has no commits to branch from",
             repo_root.display()
         )));
     }
+    let prefix = run_git_stdout(&canonical, &["rev-parse", "--show-prefix"])
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    if !prefix.is_empty() {
+        let tracked = run_git_output(&canonical, &["rev-parse", "--verify", "--quiet", "HEAD:./"])
+            .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+        if !tracked.status.success() {
+            let top = run_git_stdout(&canonical, &["rev-parse", "--show-toplevel"])
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| canonical.clone());
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "cannot create a worktree from {} because it is not tracked by the Git repository at {}",
+                repo_root.display(),
+                top.display()
+            )));
+        }
+    }
     Ok(canonical)
+}
+
+fn git_common_dir(path: &Path) -> Result<PathBuf, WorkspaceBackendError> {
+    let raw = run_git_stdout(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    let raw_path = PathBuf::from(raw);
+    let absolute = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        path.join(raw_path)
+    };
+    fs::canonicalize(&absolute).map_err(|error| {
+        WorkspaceBackendError::Io(format!(
+            "failed to resolve git common directory {}: {error}",
+            absolute.display()
+        ))
+    })
+}
+
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LinkedWorktree {
+    root: PathBuf,
+    common_dir: PathBuf,
+    branch: Option<String>,
+    head_commit: Option<String>,
+}
+
+// --short can include "heads/" when a tag shares the branch name.
+fn local_branch_name(stdout: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stdout)
+        .trim_end_matches('\n')
+        .strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// Inspect `root` only when it is itself the top level of a registered linked worktree.
+/// Checks the admin-directory backlink and common Git directory so callers never claim or
+/// delete a main checkout, an unrelated directory, or another repository's worktree.
+fn inspect_linked_worktree(root: &Path) -> Option<LinkedWorktree> {
+    let metadata = fs::symlink_metadata(root).ok()?;
+    if !metadata.file_type().is_dir() {
+        return None;
+    }
+    let dot_git = fs::symlink_metadata(root.join(".git")).ok()?;
+    if !dot_git.file_type().is_file() {
+        return None;
+    }
+    let inside = run_git_stdout(root, &["rev-parse", "--is-inside-work-tree"]).ok()?;
+    if inside != "true" {
+        return None;
+    }
+    let root_real = fs::canonicalize(root).ok()?;
+    let toplevel = PathBuf::from(run_git_stdout(root, &["rev-parse", "--show-toplevel"]).ok()?);
+    if !paths_equal(&root_real, &toplevel) {
+        return None;
+    }
+    let git_dir = PathBuf::from(
+        run_git_stdout(root, &["rev-parse", "--path-format=absolute", "--git-dir"]).ok()?,
+    );
+    let common_dir = PathBuf::from(
+        run_git_stdout(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok()?,
+    );
+    let git_dir_real = fs::canonicalize(&git_dir).ok()?;
+    let common_dir_real = fs::canonicalize(&common_dir).ok()?;
+    if git_dir_real == common_dir_real {
+        return None;
+    }
+    if !paths_equal(git_dir_real.parent()?, &common_dir_real.join("worktrees")) {
+        return None;
+    }
+    let backlink_text = fs::read_to_string(git_dir_real.join("gitdir")).ok()?;
+    let raw_backlink = PathBuf::from(backlink_text.trim());
+    let backlink = if raw_backlink.is_absolute() {
+        raw_backlink
+    } else {
+        git_dir_real.join(raw_backlink)
+    };
+    if backlink.file_name().and_then(|name| name.to_str()) != Some(".git") {
+        return None;
+    }
+    if !paths_equal(backlink.parent()?, &root_real) {
+        return None;
+    }
+    let branch = run_git_output(root, &["symbolic-ref", "--quiet", "HEAD"])
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| local_branch_name(&output.stdout));
+    let head_commit = run_git_stdout(root, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok()
+        .filter(|sha| !sha.is_empty());
+    Some(LinkedWorktree {
+        root: root_real,
+        common_dir: common_dir_real,
+        branch,
+        head_commit,
+    })
+}
+
+fn qualify_base_revision(repo: &Path, revision: &str) -> String {
+    if revision == "-" {
+        return "@{-1}".to_owned();
+    }
+    if !revision.starts_with("refs/") {
+        let local_ref = format!("refs/heads/{revision}");
+        if git_succeeds(repo, &["show-ref", "--verify", "--quiet", &local_ref]) {
+            return local_ref;
+        }
+    }
+    revision.to_owned()
+}
+
+fn resolve_base_commit(
+    repo: &Path,
+    base_ref: Option<&str>,
+) -> Result<String, WorkspaceBackendError> {
+    let trimmed = base_ref.map(str::trim).filter(|value| !value.is_empty());
+    let requested = trimmed.unwrap_or("HEAD");
+    if requested != "-" && requested.starts_with('-') {
+        return Err(WorkspaceBackendError::CommandFailed(format!(
+            "invalid base ref: {requested}"
+        )));
+    }
+    let revision = qualify_base_revision(repo, requested);
+    let spec = format!("{revision}^{{commit}}");
+    run_git_stdout(repo, &["rev-parse", "--verify", &spec]).map_err(|error| {
+        WorkspaceBackendError::CommandFailed(format!(
+            "failed to resolve base ref '{requested}': {error}"
+        ))
+    })
+}
+
+fn cleanup_failed_worktree(repo: &Path, target: &Path, branch: &str, base: &str) -> Option<String> {
+    // A failed post-checkout hook can leave valuable work behind.
+    let exists = match fs::symlink_metadata(target) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Some(error.to_string()),
+    };
+    if exists {
+        let Some(tree) = inspect_linked_worktree(target) else {
+            return Some("preserved unverified worktree path".into());
+        };
+        if tree.branch.as_deref() != Some(branch)
+            || git_common_dir(repo).ok().as_ref() != Some(&tree.common_dir)
+            || tree.head_commit.as_deref() != Some(base)
+        {
+            return Some("preserved worktree with changed ownership or HEAD".into());
+        }
+        let status = run_git_stdout(
+            target,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=normal",
+            ],
+        );
+        if !matches!(status, Ok(ref text) if text.is_empty()) {
+            return Some("preserved worktree with local changes or unknown status".into());
+        }
+        if let Err(error) = run_git_stdout(
+            repo,
+            &["worktree", "remove", "--", &target.to_string_lossy()],
+        ) {
+            return Some(format!("git worktree remove failed: {error}"));
+        }
+    }
+    let branch_ref = format!("refs/heads/{branch}");
+    let listed = run_git_stdout(repo, &["worktree", "list", "--porcelain"]);
+    let checked_out = format!("branch {branch_ref}");
+    if !matches!(listed, Ok(ref text) if !text.lines().any(|line| line == checked_out)) {
+        return Some("preserved branch with active or unknown checkout".into());
+    }
+    // Delete only if the ref still points to the commit we created it at.
+    run_git_stdout(repo, &["update-ref", "--no-deref", "-d", &branch_ref, base])
+        .err()
+        .map(|error| format!("preserved branch: {error}"))
 }
 
 #[async_trait]
@@ -121,26 +327,8 @@ impl WorkspaceBackend for GitWorktreeBackend {
         thread_id: &ThreadId,
         base_ref: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
-        let repo_path = Path::new(repo_root);
-        let repo = validate_repository(repo_path)?;
-
-        let trimmed_base = base_ref.map(str::trim).filter(|value| !value.is_empty());
-        if let Some(base) = trimmed_base
-            && base.starts_with('-')
-        {
-            return Err(WorkspaceBackendError::CommandFailed(format!(
-                "invalid base ref: {base}"
-            )));
-        }
-        let revision = trimmed_base.unwrap_or("HEAD");
-        let spec = format!("{revision}^{{commit}}");
-        let base_commit = run_git_stdout(&repo, &["rev-parse", "--verify", &spec]).map_err(
-            |error| {
-                WorkspaceBackendError::CommandFailed(format!(
-                    "failed to resolve base ref '{revision}': {error}"
-                ))
-            },
-        )?;
+        let repo = validate_repository(Path::new(repo_root))?;
+        let base_commit = resolve_base_commit(&repo, base_ref)?;
 
         fs::create_dir_all(&self.worktrees_root).map_err(|error| {
             WorkspaceBackendError::Io(format!(
@@ -155,15 +343,32 @@ impl WorkspaceBackend for GitWorktreeBackend {
             ))
         })?;
         let target = worktree_path_for_thread(&canonical_worktrees, thread_id);
-        if target.exists() {
+        let target_string = target.to_string_lossy().into_owned();
+        let branch = branch_name_for_thread(thread_id);
+        let branch_ref = format!("refs/heads/{branch}");
+        let repo_common = git_common_dir(&repo)?;
+
+        if fs::symlink_metadata(&target).is_ok() {
+            if let Some(existing) = inspect_linked_worktree(&target)
+                && existing.common_dir == repo_common
+                && existing.branch.as_deref() == Some(branch.as_str())
+                && existing.head_commit.is_some()
+                && git_succeeds(&repo, &["show-ref", "--verify", "--quiet", &branch_ref])
+            {
+                return Ok(WorkspaceBinding {
+                    mode: WorkspaceMode::Worktree,
+                    backend: WorkspaceBackendKind::GitWorktree,
+                    root_path: target_string,
+                    branch: Some(branch),
+                    base_commit: existing.head_commit,
+                });
+            }
             return Err(WorkspaceBackendError::CommandFailed(format!(
                 "worktree path already exists: {}",
                 target.display()
             )));
         }
 
-        let branch = branch_name_for_thread(thread_id);
-        let branch_ref = format!("refs/heads/{branch}");
         if git_succeeds(&repo, &["show-ref", "--verify", "--quiet", &branch_ref]) {
             return Err(WorkspaceBackendError::CommandFailed(format!(
                 "branch {branch} already exists in {}",
@@ -171,18 +376,44 @@ impl WorkspaceBackend for GitWorktreeBackend {
             )));
         }
 
-        let target_string = target.to_string_lossy().into_owned();
-        let output = run_git_output(
+        // Create the branch separately so a branch conflict or concurrent prepare never
+        // claims or deletes a branch this call did not create.
+        let branch_output = run_git_output(
             &repo,
-            &["worktree", "add", "-b", &branch, &target_string, &base_commit],
+            &["branch", "--no-track", "--", &branch, &base_commit],
         )
         .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-        if !output.status.success() {
-            let _ = fs::remove_dir_all(&target);
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !branch_output.status.success() {
+            let detail = String::from_utf8_lossy(&branch_output.stderr)
+                .trim()
+                .to_owned();
             return Err(WorkspaceBackendError::CommandFailed(format!(
-                "git worktree add failed: {detail}"
+                "git branch failed: {detail}"
             )));
+        }
+
+        let output =
+            match run_git_output(&repo, &["worktree", "add", "--", &target_string, &branch]) {
+                Ok(output) => output,
+                Err(error) => {
+                    let cleanup = cleanup_failed_worktree(&repo, &target, &branch, &base_commit);
+                    let message = match cleanup {
+                        Some(cleanup) => format!("{error}; cleanup failed: {cleanup}"),
+                        None => error.to_string(),
+                    };
+                    return Err(WorkspaceBackendError::CommandFailed(message));
+                }
+            };
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let cleanup = cleanup_failed_worktree(&repo, &target, &branch, &base_commit);
+            let message = match cleanup {
+                Some(cleanup) => {
+                    format!("git worktree add failed: {detail}; cleanup failed: {cleanup}")
+                }
+                None => format!("git worktree add failed: {detail}"),
+            };
+            return Err(WorkspaceBackendError::CommandFailed(message));
         }
 
         Ok(WorkspaceBinding {
@@ -198,17 +429,50 @@ impl WorkspaceBackend for GitWorktreeBackend {
         &self,
         binding: &WorkspaceBinding,
     ) -> Result<(), WorkspaceBackendError> {
-        let path = PathBuf::from(&binding.root_path);
-        if !path.exists() {
+        let path = Path::new(&binding.root_path);
+        if fs::symlink_metadata(path).is_err() {
             return Ok(());
         }
-        let path_string = binding.root_path.clone();
-        let output = run_git_output(&path, &["worktree", "remove", "--force", &path_string])
-            .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+        if binding.mode != WorkspaceMode::Worktree
+            || binding.backend != WorkspaceBackendKind::GitWorktree
+        {
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "refusing to remove non-worktree binding at {}",
+                binding.root_path
+            )));
+        }
+        let worktree = inspect_linked_worktree(path).ok_or_else(|| {
+            WorkspaceBackendError::CommandFailed(format!(
+                "'{}' is not a linked git worktree",
+                binding.root_path
+            ))
+        })?;
+        let managed_root = fs::canonicalize(&self.worktrees_root)
+            .map_err(|err| WorkspaceBackendError::Io(err.to_string()))?;
+        if worktree.root.parent() != Some(managed_root.as_path()) {
+            return Err(WorkspaceBackendError::CommandFailed(
+                "worktree is outside managed root".into(),
+            ));
+        }
+        let expected_branch = binding.branch.as_deref().ok_or_else(|| {
+            WorkspaceBackendError::CommandFailed("missing worktree branch".into())
+        })?;
+        if worktree.branch.as_deref() != Some(expected_branch) {
+            return Err(WorkspaceBackendError::CommandFailed(format!(
+                "worktree '{}' is on branch '{}' instead of '{expected_branch}'",
+                binding.root_path,
+                worktree.branch.as_deref().unwrap_or("(detached)")
+            )));
+        }
+        let output = run_git_output(
+            &worktree.root,
+            &["worktree", "remove", "--force", "--", &binding.root_path],
+        )
+        .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
         if output.status.success() {
             return Ok(());
         }
-        if !path.exists() {
+        if fs::symlink_metadata(path).is_err() {
             return Ok(());
         }
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -227,9 +491,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
         }
         let inside = run_git_output(root, &["rev-parse", "--is-inside-work-tree"])
             .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
-        if !inside.status.success()
-            || String::from_utf8_lossy(&inside.stdout).trim() != "true"
-        {
+        if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
             return Err(WorkspaceBackendError::NotARepository(path.to_owned()));
         }
 
@@ -237,11 +499,10 @@ impl WorkspaceBackend for GitWorktreeBackend {
             .map(|value| PathBuf::from(value))
             .unwrap_or_else(|_| fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
 
-        let branch_output = run_git_output(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        let branch_output = run_git_output(root, &["symbolic-ref", "--quiet", "HEAD"])
             .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
         let branch = if branch_output.status.success() {
-            let value = String::from_utf8_lossy(&branch_output.stdout).trim().to_owned();
-            if value.is_empty() { None } else { Some(value) }
+            local_branch_name(&branch_output.stdout)
         } else {
             None
         };
