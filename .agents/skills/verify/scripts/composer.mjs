@@ -218,16 +218,18 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     await page.getByLabel("Close attach panel").click();
     await page.getByTestId("composer-upload-error").waitFor();
     await send.click();
-    await page.getByLabel("Preview retry.png").click();
+    const opener = page.getByLabel("Preview retry.png");
+    await opener.focus();
+    await page.keyboard.press("Enter");
     const zoom = page.getByTestId("image-preview-zoom-level");
     await page.getByTestId("image-preview-zoom-in").click();
     await zoom.filter({ hasText: "150%" }).waitFor();
     await page.getByTestId("image-preview-zoom-reset").click();
     await zoom.filter({ hasText: "100%" }).waitFor();
     await page.keyboard.press("Escape");
-    await page.waitForFunction(el => document.activeElement === el, await input.elementHandle());
+    await page.waitForFunction(el => document.activeElement === el, await opener.elementHandle());
     record("image-preview", await input.inputValue() === draft && dispatches === 0 && sentMessages === 0,
-      "failed image remains previewable and editor focus returns without sending");
+      "failed image remains previewable and focus returns to its opener without sending");
     const retried = uploaded();
     await page.getByLabel("Retry upload for retry.png").click();
     await page.getByTestId("composer-upload-error").waitFor({ state: "hidden" });

@@ -4777,10 +4777,6 @@ export function ChatComposer(props: ChatComposerProps) {
         items={previewItems()}
         initialIndex={activeImagePreview()?.index ?? 0}
         onClose={() => imagePreviewState.set(null)}
-        onRestoreFocus={() => {
-          const originKey = currentComposerKey();
-          if (originKey !== null) restorePreviewFocus(originKey);
-        }}
       />
     </View>
   );

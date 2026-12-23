@@ -106,3 +106,9 @@
 2. **其他入口复用 `ImagePreviewDialog`**：`src/ui/Timeline.tsx` 的消息图片预览与 `ChatComposer.tsx` 排队项缩略图（A32）本批未改，待协调者安排后续批次统一替换接入。
 3. **浏览器与原生宿主实测**：真实剪贴板 Ctrl+V 粘贴图片字节、真实 `Clipboard.writeImage` 跨应用粘贴、Ctrl+滚轮/触控板捏合缩放与 Tab 焦点环/鼠标点击外部遮罩关闭待隔离 Chromium 或原生宿主验证。
 4. **共享文档同步**：`docs/t3/audit/delivery-matrix.md`、`docs/t3/audit/review-ui.md` 与 `docs/t3/coverage.md`（含上述 DELAY 记录）由协调者统一更新。
+
+## 2026-12-24 图片预览焦点更正
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/web/src/components/chat/ExpandedImageDialog.tsx` 150–160 行。NSH 0.10.1 的 ButtonProps 继承 ComponentHostProps 的 ref。Web 宿主 `~/.nsh/runtime/web/nsh.js` 9762 行会自行恢复仍连接的打开元素。此前关于 Web 无法恢复焦点的结论有误。Chromium focusin 记录显示关闭后缩略图先得到焦点，随即被应用的 composerInput.focus() 覆盖。
+
+移除强制聚焦及空回调。浏览器驱动用键盘从上传失败图片的缩略图打开预览，缩放、重置、Escape 后断言 document.activeElement 严格等于打开按钮。隔离 drive.mjs --composer 25 项通过。nsh check、composerImagePreview 2 项和 composerQueue 8 项通过。无头点击不会模拟浏览器键盘聚焦，原生窗口的焦点恢复仍待实测。

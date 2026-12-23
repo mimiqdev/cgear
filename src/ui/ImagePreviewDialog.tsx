@@ -26,8 +26,6 @@ export interface ImagePreviewDialogProps {
   items: readonly ImagePreviewItem[];
   initialIndex?: number;
   onClose: () => void;
-  /** Optional explicit focus restoration hook (e.g. composer input when opener is a button without ref). */
-  onRestoreFocus?: () => void;
 }
 
 export function clampPreviewZoom(zoom: number): number {
@@ -171,9 +169,6 @@ export function ImagePreviewDialog(props: ImagePreviewDialogProps) {
     closing = true;
     clearCopyTimer();
     props.onClose();
-    queueMicrotask(() => {
-      props.onRestoreFocus?.();
-    });
   };
 
   const applyZoom = (direction: "in" | "out" | "reset") => {

@@ -82,9 +82,11 @@
 
 2026-12-23 阶段 2 [A31 图片上传与预览](audit/a31-batch1.md)、[A38 Markdown 静态预览](audit/a38-batch1.md)、[A41 子代理导航](audit/a41-batch1.md)部分已测。NSH 186 项通过，隔离 API 18 步、Chromium 输入框 25 步、审批及时间线 13 步、交接 6 步、重配 7 步通过。使用临时库与模拟 Pi。
 
+**A31 Web 焦点 DELAY 已解除（2026-12-24 更正）**　移除输入框强制抢焦后，Chromium 已验证 Escape 恢复到键盘打开预览的缩略图。原生窗口待测。详见 [A31](audit/a31-batch1.md)。
+
 **DELAY · NSH 0.10.1 b799cb0 · T3 739704f1**
 
-- A31 对照 ExpandedImageDialog.tsx、ImageAnnotationOverlay.tsx。Ctrl+滚轮缩放时 Web 宿主处理手势，Scroll 无缩放变更回调，百分比只能跟随按钮操作。Button 无可用 ref，Escape 暂回焦输入框。见 src/.nsh/types/nsh/types.d.ts、base.d.ts 与 ~/.nsh/runtime/web/nsh.js。建议框架提供缩放回调与按钮聚焦句柄，再测手势、复位与关闭后回到原缩略图。
+- A31 对照 ExpandedImageDialog.tsx、ImageAnnotationOverlay.tsx。Ctrl+滚轮缩放时 Web 宿主处理手势，Scroll 无缩放变更回调，百分比只能跟随按钮操作。见 src/.nsh/types/nsh/types.d.ts、base.d.ts 与 ~/.nsh/runtime/web/nsh.js。建议框架提供缩放回调，再测手势与复位后的百分比。
 - A31 无头测试调用 OffscreenCanvas.convertToBlob 报 ERR_FEATURE_UNAVAILABLE_ON_PLATFORM，test.d.ts 的剪贴板查询不返回图片字节。建议补齐测试宿主导出和图片读取后复测标注像素与复制内容。应用层标注仍待实现。
 - A38 对照 HtmlRenderDialog.tsx、BrowserDocumentFrame.tsx。将带样式和脚本的 HTML 围栏切到预览只显示清洗后的静态内容。当前 nsh.json 未启用 WebView，跨平台宿主缺少可验证的独立来源沙箱。建议框架提供隔离文档、禁用脚本和限制网络与本地资源的策略，再跨端验证样式、资源隔离及焦点。Mermaid 渲染单独待开发。
 

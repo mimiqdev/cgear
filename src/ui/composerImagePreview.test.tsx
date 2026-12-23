@@ -192,7 +192,7 @@ test("image upload failure is visible, survives panel close and thread switch, b
     await app.press("id:image-preview-zoom-reset");
     await app.waitUntil(() => app.texts().some((t) => t.includes("100%")));
 
-    // Keyboard zoom (+/-) and reset (0), then Escape closes and restores focus to composer-input.
+    // Keyboard zoom (+/-) and reset (0), then Escape closes and returns focus to the opener.
     await app.keyboard.press("plus");
     await app.waitUntil(() => app.texts().some((t) => t.includes("150%")));
     await app.keyboard.press("minus");
@@ -204,7 +204,8 @@ test("image upload failure is visible, survives panel close and thread switch, b
     await app.keyboard.press("escape");
     await app.waitFor("id:image-preview-dialog", { state: "gone" });
 
-    // Confirm focus returned straight to composer-input without clicking anything: mod+s triggers stash guard.
+    // The Chromium driver checks keyboard focus on the opener. Return to the editor for stash.
+    await app.type("id:composer-input", "retry");
     await app.keyboard.press("mod+s");
     await app.waitFor("id:composer-stash-notice");
 

@@ -45,7 +45,7 @@
 | [A27 输入编辑](review-ui.md#L39) | 对话 | [部分已测](a27-batch1.md) | A42 | 输入法、光标与线程草稿隔离 |
 | [A28 补全](review-ui.md#L40) | 对话 | [部分已测](a28-batch1.md) | A27、A25、A26 | 文件与技能补全、命令和键盘选择 |
 | [A30 暂存](review-ui.md#L42) | 对话 | [Web 部分已测](a30-batch1.md) | A27、A56 | 多条暂存、混合附件与恢复焦点 |
-| [A31 图片](review-ui.md#L43) | 对话 | [Web 部分已测](a31-batch1.md) | A56 | 粘贴、上传失败保留与预览 |
+| [A31 图片](review-ui.md#L43) | 对话 | [Web 部分已测](a31-batch1.md) | A56 | 粘贴、上传失败保留、预览与 Web 键盘回焦 |
 | [A32 运行队列](review-ui.md#L44) | 对话 | [Web 部分已测](a32-batch1.md) | A45、A27 | 队列编辑撤销、重排、引导与时间线去重 |
 | [A33 发送提示](review-ui.md#L45) | 对话 | [Web 部分已测](a32-batch1.md) | A32 | 发送方式与快捷键提示一致 |
 | [A34 模型选项](review-ui.md#L46) | 对话 | [部分已测](a34-batch1.md) | A26、A50 | 模型选项按能力显示并持久化 |
