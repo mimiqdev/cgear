@@ -120,7 +120,7 @@ test("passive refs observers deduplicate accepted revisions and never request re
   emit(8, "expired");
   emit(8);
   emit(8);
-  stream.apply(frame("1"));
+  stream.apply({ ...frame("1"), snapshot: null });
   emit(8);
   emit(3);
   expect(seen).toEqual([8, 3]);
