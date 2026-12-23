@@ -2,3 +2,5 @@
 target/
 
 __pycache__/
+
+.agents/skills/verify/.evidence/

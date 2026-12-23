@@ -1,0 +1,19 @@
+# Chat, Timeline, ModelPicker & Composer
+
+## Sub-features
+- Thread creation (`shared` or `worktree`), inline rename, pin/unpin, archive, and fork from any completed run.
+- Two-column searchable `ModelPicker` (left provider rail, right search + `Recent` + compact rows) and dynamic effort selector (`thinking` / `reasoningEffort` / `thought_level`).
+- `@` file mention autocomplete, image/file attachment chips, message citations (`Quote`), and `/goal` / `/compact` commands.
+
+## How to get to it (user POV)
+- Click `+` next to a project in the Sidebar to start a thread (`full-access` by default on full-access hosts).
+- Click the borderless model trigger in the bottom Composer bar to open the two-column `ModelPicker`.
+- Type `@` for workspace file suggestions, or click the `paperclip` icon to attach a file or image.
+
+## Driving it with scripts/drive.mjs
+- `scripts/drive.mjs` exercises `threadCreate`, `threadUpdate` (rename + pin), and `threadGoalUpdate` via `POST /api/rpc/dispatch`.
+- `nsh test` verifies NSH UI pairing, model/effort helpers, and runtime stream reducers.
+- `node scripts/check-repo.mjs` guards against `<Dialog>` + `<Scroll class="flex-1">` 0px collapse regressions.
+
+## Gotchas
+- Inside any NSH `<Dialog>`, a `<Scroll class="flex-1">` MUST live inside a container with a definite `style={{ height: ... }}` (not just `maxHeight`), otherwise Yoga collapses the list to 0px.

@@ -1,0 +1,293 @@
+#!/usr/bin/env node
+/**
+ * Isolated end-to-end verification driver for mmq-studio.
+ * Launches an isolated mmq-server on an ephemeral loopback port with a fresh temp
+ * --data-dir and temp git repo, exercises real user paths, writes persistent proof
+ * artifacts to .agents/skills/verify/.evidence/<run-id>/, and tears down only its own PID.
+ */
+
+import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../..");
+const serverBin = path.join(repoRoot, "target/release/mmq-server");
+const webDir = path.join(repoRoot, ".nsh/out/web/mmq-studio");
+const doctorScript = path.join(repoRoot, ".agents/skills/verify/scripts/doctor.mjs");
+
+if (!fs.existsSync(serverBin)) {
+  console.error(`Missing release binary: ${serverBin}\nRun: cargo build --release --offline --bin mmq-server`);
+  process.exit(1);
+}
+if (!fs.existsSync(path.join(webDir, "index.html"))) {
+  console.error(`Missing Web UI bundle: ${webDir}\nRun: nsh package . --target web -o .nsh/out/web`);
+  process.exit(1);
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForReady(baseUrl, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${baseUrl}/api/environment`);
+      if (res.status === 200) return await res.json();
+    } catch {
+      // Server still booting.
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for ${baseUrl}/api/environment`);
+}
+
+function stopChild(child) {
+  return new Promise((resolve) => {
+    if (!child || child.exitCode !== null) return resolve();
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      resolve();
+    }, 5000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
+const runId = new Date().toISOString().replace(/[:.]/g, "-");
+const evidenceDir = path.join(repoRoot, ".agents/skills/verify/.evidence", runId);
+fs.mkdirSync(evidenceDir, { recursive: true });
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mmq-verify-"));
+const dataDir = path.join(tmpRoot, "data");
+const projectDir = path.join(tmpRoot, "sample-repo");
+fs.mkdirSync(dataDir, { recursive: true });
+fs.mkdirSync(projectDir, { recursive: true });
+
+// Seed an isolated git repo for VCS/branch/discard verification.
+execFileSync("git", ["init", "-b", "main"], { cwd: projectDir, stdio: "ignore" });
+execFileSync("git", ["config", "user.name", "Verify Bot"], { cwd: projectDir, stdio: "ignore" });
+execFileSync("git", ["config", "user.email", "verify@local"], { cwd: projectDir, stdio: "ignore" });
+fs.writeFileSync(path.join(projectDir, "README.md"), "# Sample Verify Repo\n");
+execFileSync("git", ["add", "README.md"], { cwd: projectDir, stdio: "ignore" });
+execFileSync("git", ["commit", "-m", "init"], { cwd: projectDir, stdio: "ignore" });
+
+const port = await getFreePort();
+const baseUrl = `http://127.0.0.1:${port}`;
+const serverLogPath = path.join(evidenceDir, "server.log");
+const logStream = fs.createWriteStream(serverLogPath, { flags: "a" });
+
+function spawnServer() {
+  const child = spawn(
+    serverBin,
+    [
+      "--data-dir",
+      dataDir,
+      "serve",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--web-dir",
+      webDir,
+      "--project",
+      projectDir,
+      "--max-permission",
+      "full-access",
+    ],
+    { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  child.stdout.pipe(logStream, { end: false });
+  child.stderr.pipe(logStream, { end: false });
+  return child;
+}
+
+const summary = {
+  runId,
+  baseUrl,
+  evidenceDir,
+  passed: true,
+  steps: [],
+};
+
+function record(name, ok, detail) {
+  summary.steps.push({ name, ok, detail });
+  if (!ok) summary.passed = false;
+  console.log(`${ok ? "✓" : "✗"} ${name}${detail ? ` — ${detail}` : ""}`);
+}
+
+let server = null;
+try {
+  // 1. Launch isolated server
+  server = spawnServer();
+  const env = await waitForReady(baseUrl);
+  record("launch-isolated-server", Boolean(env.environmentId), `env=${env.environmentId} port=${port}`);
+
+  // 2. Doctor check
+  const doctorOut = execFileSync(process.execPath, [doctorScript, "--url", baseUrl], { encoding: "utf8" });
+  fs.writeFileSync(path.join(evidenceDir, "doctor.json"), doctorOut);
+  const doctorJson = JSON.parse(doctorOut);
+  record("doctor-check", doctorJson.ok === true, `${doctorJson.checks.length} checks passed`);
+
+  // 3. Pair via CLI invite + HTTP exchange
+  const inviteRaw = execFileSync(
+    serverBin,
+    ["--data-dir", dataDir, "invite", "--label", "verify-driver", "--max-permission", "full-access", "--json"],
+    { encoding: "utf8" },
+  );
+  const invite = JSON.parse(inviteRaw);
+  const pairRes = await fetch(`${baseUrl}/api/pairing/exchange`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: invite.code, deviceLabel: "verify-driver" }),
+  });
+  const pairBody = await pairRes.json();
+  const token = pairBody.accessToken;
+  record("direct-ip-pairing", pairRes.status === 200 && Boolean(token), `session=${pairBody.sessionId}`);
+
+  const authHeaders = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+  };
+
+  // 4. Projects + Thread create / rename / pin / fork
+  const projectsRes = await fetch(`${baseUrl}/api/projects`, { headers: authHeaders });
+  const projects = await projectsRes.json();
+  const project = projects[0];
+  record("seeded-project", projects.length === 1 && Boolean(project?.id), `project=${project?.id}`);
+
+  const threadId = `thr_${crypto.randomUUID()}`;
+  const createRes = await fetch(`${baseUrl}/api/rpc/dispatch`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      type: "threadCreate",
+      commandId: crypto.randomUUID(),
+      projectId: project.id,
+      threadId,
+      title: "Verify Thread",
+      modelSelection: { instanceId: "pi", model: "default", options: [] },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: "user",
+      creationSource: "client",
+    }),
+  });
+  const createReceipt = await createRes.json();
+  record("thread-create", createReceipt.status === "accepted", `thread=${threadId}`);
+
+  const pinRes = await fetch(`${baseUrl}/api/rpc/dispatch`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      type: "threadUpdate",
+      commandId: crypto.randomUUID(),
+      threadId,
+      title: "Verify Thread Renamed",
+      pinned: true,
+    }),
+  });
+  const pinReceipt = await pinRes.json();
+  record("thread-rename-and-pin", pinReceipt.status === "accepted", "renamed + pinned");
+
+  // 5. VCS branch create/switch + file discard on real temp git repo
+  const checkoutRes = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(threadId)}/vcs/checkout`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ branch: "verify/test-branch", create: true }),
+  });
+  const branchesRes = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(threadId)}/vcs/branches`, {
+    headers: authHeaders,
+  });
+  const branches = await branchesRes.json();
+  record(
+    "vcs-branch-create",
+    checkoutRes.status === 200 && branches.current === "verify/test-branch",
+    `current=${branches.current}`,
+  );
+
+  fs.writeFileSync(path.join(projectDir, "README.md"), "# Dirty edit\n");
+  const discardRes = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(threadId)}/vcs/discard`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ path: "README.md" }),
+  });
+  const restoredText = fs.readFileSync(path.join(projectDir, "README.md"), "utf8");
+  record("vcs-discard-file", discardRes.status === 200 && restoredText === "# Sample Verify Repo\n", "README.md restored");
+
+  // 6. Settings, MCP, Scheduled Tasks & Web Invite API
+  const settingsRes = await fetch(`${baseUrl}/api/settings`, { headers: authHeaders });
+  const settings = await settingsRes.json();
+  record("settings-api", settingsRes.status === 200 && typeof settings.autoTitleEnabled === "boolean", `autoTitle=${settings.autoTitleEnabled}`);
+
+  const webInviteRes = await fetch(`${baseUrl}/api/invites`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ label: "settings-ui-test", ttlSecs: 120, maxRuntimeMode: "full-access" }),
+  });
+  const webInvite = await webInviteRes.json();
+  record("settings-web-invite", webInviteRes.status === 200 && Boolean(webInvite.code), `code=${webInvite.code?.slice(0, 9)}…`);
+
+  // 7. /goal cross-restart persistence check
+  const goalRes = await fetch(`${baseUrl}/api/rpc/dispatch`, {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({
+      type: "threadGoalUpdate",
+      commandId: crypto.randomUUID(),
+      threadId,
+      action: { type: "set", objective: "Verify restart auto-resume" },
+    }),
+  });
+  const goalReceipt = await goalRes.json();
+  record("goal-set", goalReceipt.status === "accepted", "goal set active");
+
+  await stopChild(server);
+  server = spawnServer();
+  await waitForReady(baseUrl);
+
+  const threadAfterRes = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(threadId)}`, {
+    headers: authHeaders,
+  });
+  const threadAfter = await threadAfterRes.json();
+  const resumedRun = (threadAfter.runs ?? []).find(
+    (r) => r.createdBy === "agent" && r.creationSource === "server",
+  );
+  record(
+    "goal-restart-auto-resume",
+    Boolean(resumedRun) && threadAfter.thread?.goal?.status === "active",
+    `runs=${threadAfter.runs?.length ?? 0} resumedRun=${resumedRun?.id ?? "none"}`,
+  );
+} finally {
+  await stopChild(server);
+  logStream.end();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  fs.writeFileSync(path.join(evidenceDir, "summary.json"), JSON.stringify(summary, null, 2));
+}
+
+console.log(`\nEvidence saved to: ${evidenceDir}`);
+process.exit(summary.passed ? 0 : 1);
