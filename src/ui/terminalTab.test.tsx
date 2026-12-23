@@ -716,9 +716,9 @@ test("keyboard cycles panes, moves pane chrome focus, and leaves shell keys to t
     await app.keyboard.press("n");
     await app.waitUntil(() => app.texts().some((text) => text.includes('term-1:"n"')));
 
-    // Pane chrome is the first stop in the grid (tab 15). Arrows move only pane focus.
+    // Pane chrome is the first stop in the grid (tab 16). Arrows move only pane focus.
     await focusTerminalAnchor(app);
-    await pressTabs(app, 15);
+    await pressTabs(app, 16);
     await app.keyboard.press("ArrowRight");
     await app.waitUntil(() => app.accessibility("id:terminal-pane-term-2")?.selected === true);
     await app.keyboard.press("ArrowLeft");
@@ -773,9 +773,9 @@ test("sidebar arrows and close buttons stay keyboard accessible and restore focu
     await app.waitFor("id:terminal-pane-term-2");
     await app.press("id:fix-emit-2");
 
-    // Sidebar select Terminal 1 is tab 11; ArrowDown moves to Terminal 2 and Enter focuses it.
+    // Sidebar select Terminal 1 is tab 12; ArrowDown moves to Terminal 2 and Enter focuses it.
     await focusTerminalAnchor(app);
-    await pressTabs(app, 11);
+    await pressTabs(app, 12);
     await app.keyboard.press("ArrowDown");
     await app.keyboard.press("enter");
     await app.keyboard.press("s");
@@ -790,7 +790,7 @@ test("sidebar arrows and close buttons stay keyboard accessible and restore focu
       return answer;
     });
     await focusTerminalAnchor(app);
-    await pressTabs(app, 12);
+    await pressTabs(app, 13);
     await app.keyboard.press("enter");
     await app.waitUntil(() => dialogCount === 1);
     await app.waitUntil(() => app.enabled("id:terminal-close-term-1"));
@@ -844,9 +844,9 @@ test("closing the last terminal focuses New and observer keyboard focus never wr
     await app.keyboard.press("x");
     await app.keyboard.press("Enter");
 
-    // Sidebar select Terminal 2 (tab 6) -> ArrowDown -> Enter selects Terminal 3's pane.
+    // Sidebar select Terminal 2 (tab 7) -> ArrowDown -> Enter selects Terminal 3's pane.
     await focusTerminalAnchor(app);
-    await pressTabs(app, 6);
+    await pressTabs(app, 7);
     await app.keyboard.press("ArrowDown");
     await app.keyboard.press("enter");
     await app.waitUntil(() => app.accessibility("id:terminal-pane-term-3")?.selected === true);
@@ -1100,7 +1100,7 @@ test("keyboard pane resizing works on pane chrome without stealing shell or IME 
 
     // Chrome Shift+Arrow grows/shrinks the active pane from the keyboard.
     await focusTerminalAnchor(app);
-    await pressTabs(app, 15);
+    await pressTabs(app, 16);
     await app.waitUntil(() => app.accessibility("id:terminal-pane-term-1")?.selected === true);
     const inputsBeforeChromeResize = app.texts("id:fix-inputs")[0] ?? "";
     await app.keyboard.press("shift+ArrowRight");
@@ -1160,6 +1160,234 @@ test("double-clicking a resized divider resets it to the baseline proportions", 
         Math.abs(pane2.width - initialPane2.width) < 2;
     });
     await app.waitUntil(() => !app.shows("id:terminal-reset-pane-sizes"));
+  } finally {
+    app.dispose();
+  }
+});
+
+test("finds matches in a frozen active-pane snapshot with navigation and context lines without PTY input", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-find-output-1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("fifth needle again")),
+    );
+    // No global terminal find shortcut is registered: T3's terminal chord reaches the shell.
+    await app.press("id:terminal-surface-term-1");
+    await app.keyboard.press("ctrl+shift+f");
+    expect(app.shows("id:terminal-find-bar")).toBe(false);
+    const inputsBefore = app.texts("id:fix-inputs")[0] ?? "";
+
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 6 lines"),
+      ),
+    );
+    expect(app.value("id:terminal-find-input")).toBe("");
+    expect(app.texts("id:terminal-find-count")[0] ?? "").toBe("");
+    expect(app.enabled("id:terminal-find-previous")).toBe(false);
+    expect(app.enabled("id:terminal-find-next")).toBe(false);
+
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+    await app.waitFor("id:terminal-find-context-line-5");
+    expect(app.texts("id:terminal-find-context-line-5").join("")).toContain(
+      "fifth needle again",
+    );
+    expect(app.texts("id:terminal-find-context-line-4").join("")).toContain(
+      "context beta",
+    );
+    expect(app.texts("id:terminal-find-context-line-6").join("")).toContain(
+      "context tail",
+    );
+    expect(app.shows("id:terminal-find-context-line-2")).toBe(false);
+
+    await app.press("id:terminal-find-previous");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "2/3");
+    expect(app.texts("id:terminal-find-context-line-3").join("")).toContain(
+      "third NEEDLE here",
+    );
+    await app.press("id:terminal-find-next");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+    await app.press("id:terminal-find-next");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1/3");
+    expect(app.texts("id:terminal-find-context-line-1").join("")).toContain(
+      "first needle appears",
+    );
+    await app.press("id:terminal-find-previous");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+
+    // Repeating Find refocuses and selects the query; Enter and Shift+Enter step.
+    await app.press("id:terminal-find-open");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "1/3");
+    await app.keyboard.press("shift+enter");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+
+    // New output stays outside the frozen snapshot until an explicit refresh.
+    await app.press("id:fix-find-more");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("seventh needle after refresh")),
+    );
+    expect(app.texts("id:terminal-find-count")[0]).toBe("3/3");
+    expect(
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 6 lines"),
+      ),
+    ).toBe(true);
+    await app.press("id:terminal-find-refresh");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 7 lines"),
+      ),
+    );
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/4");
+    await app.press("id:terminal-find-next");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "4/4");
+    expect(app.texts("id:terminal-find-context-line-7").join("")).toContain(
+      "seventh needle after refresh",
+    );
+
+    // No results reports 0/0 red count and disables navigation.
+    await app.clear("id:terminal-find-input");
+    await app.type("id:terminal-find-input", "absent");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "0/0");
+    expect(app.shows("id:terminal-find-no-results")).toBe(true);
+    expect(app.enabled("id:terminal-find-previous")).toBe(false);
+    expect(app.shows("id:terminal-find-context")).toBe(false);
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
+
+    // Escape also closes when keyboard focus moved from the input to a find control.
+    await app.clear("id:terminal-find-input");
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "4/4");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
+    await app.keyboard.press("q");
+    await app.waitUntil(() =>
+      app.texts("id:fix-inputs").some((text) => text.includes('term-1:"q"')),
+    );
+  } finally {
+    app.dispose();
+  }
+});
+
+test("clears terminal find on pane, thread, environment, generation, access and key changes", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-pane-term-1");
+    await app.press("id:fix-find-output-1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("fifth needle again")),
+    );
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 6 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+
+    // Switching the active pane clears the bar even before the new snapshot loads.
+    await app.press("id:terminal-split-horizontal");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+
+    await app.press("id:fix-find-output-2");
+    await app.press("id:terminal-select-term-1");
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 6 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+
+    // Switching threads closes and forgets the query.
+    await app.press("id:fix-thread-b");
+    await app.waitFor("id:terminal-empty");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+    await app.press("id:fix-thread-a");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    expect(app.value("id:terminal-find-input")).toBe("");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 6 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+
+    // Switching environments closes the find bar.
+    await app.press("id:fix-env-b");
+    await app.waitFor("id:terminal-empty");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+    await app.press("id:fix-thread-a");
+    await app.waitFor("id:terminal-pane-term-2");
+    await app.press("id:terminal-select-term-1");
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 6 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+
+    // A history clear changes the session generation and drops the old snapshot.
+    await app.press("id:fix-clear");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 0 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "0/0");
+    await app.press("id:terminal-find-close");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+
+    // Read-only observers can search and navigate without writing to the PTY.
+    await app.press("id:fix-find-output-1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("fifth needle again")),
+    );
+    await app.press("id:fix-observe");
+    await app.waitFor("id:terminal-access");
+    const inputsBefore = app.texts("id:fix-inputs")[0] ?? "";
+    await app.press("id:terminal-find-open");
+    await app.waitFor("id:terminal-find-input");
+    await app.waitUntil(() =>
+      app.texts("id:terminal-find-snapshot").some((text) =>
+        text.includes("Captured snapshot · 6 lines"),
+      ),
+    );
+    await app.type("id:terminal-find-input", "needle");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "3/3");
+    await app.press("id:terminal-find-previous");
+    await app.waitUntil(() => app.texts("id:terminal-find-count")[0] === "2/3");
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
+
+    // Losing terminal read access clears the bar and snapshot.
+    await app.press("id:fix-no-pty");
+    await app.waitFor("id:terminal-find-bar", { state: "gone" });
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe(inputsBefore);
   } finally {
     app.dispose();
   }

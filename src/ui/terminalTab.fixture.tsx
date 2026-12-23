@@ -344,6 +344,24 @@ export function TerminalTabFixture() {
         }>
           <Text class="text-xs">Context lines 2</Text>
         </Button>
+        <Button testID="fix-find-output-1" onPress={() =>
+          emit(
+            "term-1",
+            "first needle appears\r\ncontext alpha\r\nthird NEEDLE here\r\ncontext beta\r\nfifth needle again\r\ncontext tail\r\n",
+          )
+        }>
+          <Text class="text-xs">Find output 1</Text>
+        </Button>
+        <Button testID="fix-find-more" onPress={() =>
+          emit("term-1", "seventh needle after refresh\r\n")
+        }>
+          <Text class="text-xs">More find output</Text>
+        </Button>
+        <Button testID="fix-find-output-2" onPress={() =>
+          emit("term-2", "pane two needle marker\r\n")
+        }>
+          <Text class="text-xs">Find output 2</Text>
+        </Button>
         <Button testID="fix-remount" onPress={() => mounted.update((value) => !value)}>
           <Text class="text-xs">Remount</Text>
         </Button>

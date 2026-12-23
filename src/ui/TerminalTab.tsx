@@ -3,6 +3,7 @@ import {
   colorScheme,
   computed,
   effect,
+  keymap,
   Scroll,
   setColorScheme,
   signal,
@@ -10,6 +11,7 @@ import {
   token,
   untracked,
   View,
+  type InputRef,
   type KeyEvent,
   type ViewRef,
 } from "nsh";
@@ -30,6 +32,7 @@ import type {
   ThreadId,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
+import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { UiErrorBanner, UiButton } from "./primitives";
 import {
@@ -75,6 +78,14 @@ import {
   type TerminalSplitDirection,
   type TerminalStorageLike,
 } from "./terminalPanes";
+import {
+  buildTerminalFindContext,
+  formatTerminalFindCount,
+  reconcileTerminalFindResult,
+  searchTerminalFind,
+  stepTerminalFindResult,
+  type TerminalFindResult,
+} from "./terminalFind";
 import { terminalPaletteForScheme } from "./terminalTheme";
 import {
   TERMINAL_CONTEXT_TEXT_MAX_CHARS,
@@ -115,6 +126,19 @@ interface TerminalContextPanelState {
   readonly epoch: number;
   readonly terminalId: TerminalId;
   readonly terminalLabel: string;
+  readonly lines: readonly string[];
+}
+
+interface TerminalFindTarget {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly epoch: number;
+  readonly terminalId: TerminalId;
+  readonly terminalLabel: string;
+  readonly sessionGeneration: string | null;
+}
+
+interface TerminalFindSnapshotState extends TerminalFindTarget {
   readonly lines: readonly string[];
 }
 
@@ -298,6 +322,14 @@ export function TerminalTab(props: TerminalTabProps) {
   const contextAppending = signal(false);
   const contextError = signal<string | null>(null);
   const contextStatus = signal<string | null>(null);
+  const findTarget = signal<TerminalFindTarget | null>(null);
+  const findSnapshot = signal<TerminalFindSnapshotState | null>(null);
+  const findQuery = signal("");
+  const findResult = signal<TerminalFindResult>({ matches: [], active: -1 });
+  const findCapturing = signal(false);
+  const findError = signal<string | null>(null);
+  const findInputFocused = signal(false);
+  const findBarFocused = signal(false);
   const declaredPaneState = signal<{
     readonly key: string;
     readonly fractions: number[];
@@ -329,6 +361,10 @@ export function TerminalTab(props: TerminalTabProps) {
   let closeActiveButtonRef: ViewRef | null = null;
   let contextToken = 0;
   let activeAppendToken: number | null = null;
+  let findInputRef: InputRef | null = null;
+  let findToken = 0;
+  let ignoreFindSubmitFromShiftEnter = false;
+  let ignoreFindSubmitTimer: ReturnType<typeof setTimeout> | null = null;
 
   const bumpRefs = () => refsRevision.update((value) => value + 1);
 
@@ -413,6 +449,25 @@ export function TerminalTab(props: TerminalTabProps) {
     contextAppending.set(false);
     contextError.set(null);
     if (clearStatus) contextStatus.set(null);
+  };
+  const clearFindSubmitGuard = () => {
+    ignoreFindSubmitFromShiftEnter = false;
+    if (ignoreFindSubmitTimer !== null) {
+      clearTimeout(ignoreFindSubmitTimer);
+      ignoreFindSubmitTimer = null;
+    }
+  };
+  const resetTerminalFind = (clearError = true) => {
+    findToken += 1;
+    findTarget.set(null);
+    findSnapshot.set(null);
+    findQuery.set("");
+    findResult.set({ matches: [], active: -1 });
+    findCapturing.set(false);
+    findInputFocused.set(false);
+    findBarFocused.set(false);
+    if (clearError) findError.set(null);
+    clearFindSubmitGuard();
   };
 
   const isCurrentContext = (env: EnvironmentId, tid: ThreadId, epoch: number) =>
@@ -573,6 +628,7 @@ export function TerminalTab(props: TerminalTabProps) {
     closingId.set(null);
     confirmingActionId.set(null);
     resetTerminalContextPanel(true);
+    resetTerminalFind(true);
     terminalApis.clear();
     paneRefs.clear();
     sidebarSelectRefs.clear();
@@ -628,11 +684,30 @@ export function TerminalTab(props: TerminalTabProps) {
     if (!present) resetTerminalContextPanel(false);
   });
 
+  effect(() => {
+    const target = findTarget();
+    if (target === null) return;
+    const env = environmentId();
+    const tid = threadId();
+    const present =
+      canRead() &&
+      env === target.environmentId &&
+      tid === target.threadId &&
+      contextEpoch === target.epoch &&
+      layout().activeTerminalId === target.terminalId &&
+      layout().terminalIds.includes(target.terminalId) &&
+      terminals().some((entry) => entry.id === target.terminalId) &&
+      generationOf(target.terminalId) === target.sessionGeneration;
+    if (!present) resetTerminalFind(true);
+  });
+
   cleanup(() => {
     listController?.abort();
     listController = null;
     contextToken += 1;
     activeAppendToken = null;
+    findToken += 1;
+    clearFindSubmitGuard();
     terminalApis.clear();
     paneRefs.clear();
     sidebarSelectRefs.clear();
@@ -906,6 +981,194 @@ export function TerminalTab(props: TerminalTabProps) {
       }
     }
   };
+
+  const isFindTargetCurrent = (target: TerminalFindTarget): boolean => {
+    const env = environmentId();
+    const tid = threadId();
+    return (
+      canRead() &&
+      env !== null &&
+      tid !== null &&
+      env === target.environmentId &&
+      tid === target.threadId &&
+      isCurrentContext(target.environmentId, target.threadId, target.epoch) &&
+      layout().activeTerminalId === target.terminalId &&
+      layout().terminalIds.includes(target.terminalId) &&
+      terminals().some((entry) => entry.id === target.terminalId) &&
+      generationOf(target.terminalId) === target.sessionGeneration
+    );
+  };
+
+  const captureTerminalFindSnapshot = async (
+    target: TerminalFindTarget,
+    mode: "open" | "refresh",
+  ) => {
+    const api = terminalApis.get(target.terminalId);
+    if (api === undefined) {
+      if (mode === "open") {
+        resetTerminalFind(true);
+        actionError.set("The active terminal is not ready yet.");
+      } else {
+        findError.set("The active terminal is not ready to refresh the snapshot.");
+      }
+      return;
+    }
+    const token = ++findToken;
+    findCapturing.set(true);
+    findError.set(null);
+    try {
+      const raw = await api.text();
+      if (token !== findToken || !isFindTargetCurrent(target)) return;
+      const lines = terminalContextSnapshotLines(raw);
+      const query = findQuery();
+      const nextResult =
+        mode === "refresh"
+          ? reconcileTerminalFindResult(lines, query, findResult())
+          : searchTerminalFind(lines, query);
+      findSnapshot.set({ ...target, lines });
+      findResult.set(nextResult);
+    } catch (snapshotError) {
+      if (token === findToken && isFindTargetCurrent(target)) {
+        findError.set(describeError(snapshotError));
+      }
+    } finally {
+      if (token === findToken) {
+        findCapturing.set(false);
+        if (!isFindTargetCurrent(target)) resetTerminalFind(true);
+      }
+    }
+  };
+
+  const openTerminalFind = () => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null || !canRead()) return;
+    if (findTarget() !== null) {
+      findInputRef?.focus();
+      if (findQuery() !== "") findInputRef?.setSelection(0, findQuery().length);
+      return;
+    }
+    const terminalId = layout().activeTerminalId;
+    const info =
+      terminalId === ""
+        ? null
+        : (terminals().find((entry) => entry.id === terminalId) ?? null);
+    if (info === null) return;
+    if (!terminalApis.has(terminalId)) {
+      actionError.set("The active terminal is not ready yet.");
+      return;
+    }
+    const target: TerminalFindTarget = {
+      environmentId: env,
+      threadId: tid,
+      epoch: contextEpoch,
+      terminalId,
+      terminalLabel: labelFor(terminalId),
+      sessionGeneration: generationOf(terminalId),
+    };
+    resetTerminalFind(true);
+    findTarget.set(target);
+    actionError.set(null);
+    void captureTerminalFindSnapshot(target, "open");
+  };
+
+  const refreshTerminalFind = () => {
+    const target = findTarget();
+    if (target === null || findCapturing()) return;
+    if (!isFindTargetCurrent(target)) {
+      resetTerminalFind(true);
+      return;
+    }
+    void captureTerminalFindSnapshot(target, "refresh");
+  };
+
+  const changeTerminalFindQuery = (value: string) => {
+    findQuery.set(value);
+    const snapshot = findSnapshot();
+    findResult.set(searchTerminalFind(snapshot?.lines ?? [], value));
+  };
+
+  const stepTerminalFind = (forward: boolean) => {
+    if (findQuery().length === 0) return;
+    const current = findResult();
+    if (current.matches.length === 0) return;
+    findResult.set(stepTerminalFindResult(current, forward));
+  };
+
+  const closeTerminalFind = (restoreFocus = true) => {
+    const target = findTarget();
+    if (target === null) return;
+    const stillCurrent = isFindTargetCurrent(target);
+    resetTerminalFind(true);
+    if (restoreFocus && stillCurrent) {
+      requestTerminalFocus(
+        target.environmentId,
+        target.threadId,
+        target.epoch,
+        "terminal",
+        target.terminalId,
+      );
+    }
+  };
+
+  const findSnapshotLabel = computed(() => {
+    if (findCapturing()) return "Capturing snapshot…";
+    const snapshot = findSnapshot();
+    if (snapshot !== null) {
+      return `Captured snapshot · ${snapshot.lines.length} lines · not live history`;
+    }
+    return "Captured snapshot unavailable";
+  });
+  const findCountLabel = computed(() =>
+    findQuery().length === 0
+      ? ""
+      : formatTerminalFindCount(findResult().active, findResult().matches.length),
+  );
+  const findNoResults = computed(
+    () => findQuery().length > 0 && findResult().matches.length === 0,
+  );
+  const findContextLines = computed(() => {
+    const snapshot = findSnapshot();
+    const result = findResult();
+    if (
+      snapshot === null ||
+      result.active < 0 ||
+      result.active >= result.matches.length
+    ) {
+      return [];
+    }
+    return buildTerminalFindContext(snapshot.lines, result.matches[result.active] ?? null);
+  });
+
+  effect(() => {
+    if (!findInputFocused() || findTarget() === null) return;
+    const unbind = keymap.bind(
+      "shift+enter",
+      () => {
+        ignoreFindSubmitFromShiftEnter = true;
+        if (ignoreFindSubmitTimer !== null) {
+          clearTimeout(ignoreFindSubmitTimer);
+        }
+        ignoreFindSubmitTimer = setTimeout(() => {
+          ignoreFindSubmitTimer = null;
+          ignoreFindSubmitFromShiftEnter = false;
+        }, 0);
+        stepTerminalFind(false);
+      },
+      { when: "always", overFocused: true },
+    );
+    cleanup(unbind);
+  });
+
+  effect(() => {
+    if (!findBarFocused() || findTarget() === null) return;
+    const unbind = keymap.bind(
+      "escape",
+      () => closeTerminalFind(true),
+      { when: "always", overFocused: true },
+    );
+    cleanup(unbind);
+  });
 
   const refreshTerminals = () => {
     const env = environmentId();
@@ -1554,7 +1817,177 @@ export function TerminalTab(props: TerminalTabProps) {
               testID="terminal-reset-pane-sizes"
             />
           </If>
+          <UiButton
+            size="xs"
+            variant="secondary"
+            label="Find"
+            accessibilityLabel="Find in terminal"
+            disabled={
+              !canRead() || activeTerminal() === null ||
+              creating() || closingId() !== null || confirmingActionId() !== null
+            }
+            onPress={openTerminalFind}
+            testID="terminal-find-open"
+          />
         </View>
+        <If when={findTarget()}>
+          {(target) => (
+            <View
+              testID="terminal-find-bar"
+              role="search"
+              accessibilityLabel="Find in terminal"
+              class="gap-1.5 rounded-md border border-border/70 bg-muted/30 p-2"
+              onFocusIn={() => findBarFocused.set(true)}
+              onFocusOut={() => findBarFocused.set(false)}
+              onKeyDown={(event) => {
+                if (event.isComposing || event.key === "Process") return;
+                if (event.key === "Escape") closeTerminalFind(true);
+              }}
+            >
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+                <Input
+                  ref={(element) => {
+                    findInputRef = element;
+                  }}
+                  value={findQuery()}
+                  onChange={({ value }) => changeTerminalFindQuery(value)}
+                  onSubmit={() => {
+                    if (ignoreFindSubmitFromShiftEnter) {
+                      ignoreFindSubmitFromShiftEnter = false;
+                      return;
+                    }
+                    stepTerminalFind(true);
+                  }}
+                  onFocus={() => findInputFocused.set(true)}
+                  onBlur={() => findInputFocused.set(false)}
+                  placeholder="Find in terminal"
+                  accessibilityLabel="Find in terminal"
+                  autoFocus
+                  selectTextOnFocus
+                  maxLength={200}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  submitBehavior="submit"
+                  testID="terminal-find-input"
+                  class="h-6 flex-1 min-w-32 rounded border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                />
+                <Text
+                  testID="terminal-find-count"
+                  role="status"
+                  accessibilityLiveRegion="polite"
+                  class="min-w-10 shrink-0 text-center text-xs tabular-nums"
+                  classList={{
+                    "text-red-600 dark:text-red-400": findNoResults(),
+                    "text-muted-foreground": !findNoResults(),
+                  }}
+                >
+                  {findCountLabel()}
+                </Text>
+                <UiIconButton
+                  icon="chevronUp"
+                  size="xs"
+                  accessibilityLabel="Previous match"
+                  disabled={findResult().matches.length === 0}
+                  onPress={() => stepTerminalFind(false)}
+                  testID="terminal-find-previous"
+                />
+                <UiIconButton
+                  icon="chevronDown"
+                  size="xs"
+                  accessibilityLabel="Next match"
+                  disabled={findResult().matches.length === 0}
+                  onPress={() => stepTerminalFind(true)}
+                  testID="terminal-find-next"
+                />
+                <UiIconButton
+                  icon="x"
+                  size="xs"
+                  accessibilityLabel="Close find"
+                  onPress={() => closeTerminalFind(true)}
+                  testID="terminal-find-close"
+                />
+              </View>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Text
+                  testID="terminal-find-snapshot"
+                  class="min-w-0 flex-1 text-[11px] text-muted-foreground"
+                >
+                  {`${target().terminalLabel} · ${findSnapshotLabel()}`}
+                </Text>
+                <UiButton
+                  size="xs"
+                  variant="ghost"
+                  label={findCapturing() ? "Refreshing…" : "Refresh snapshot"}
+                  accessibilityLabel="Refresh terminal output snapshot"
+                  busy={findCapturing()}
+                  disabled={findCapturing()}
+                  onPress={refreshTerminalFind}
+                  testID="terminal-find-refresh"
+                />
+              </View>
+              <If when={findError()}>
+                {(message) => (
+                  <Text
+                    testID="terminal-find-error"
+                    class="text-xs text-red-700 dark:text-red-300"
+                  >
+                    {message()}
+                  </Text>
+                )}
+              </If>
+              <If when={findContextLines().length > 0}>
+                <View
+                  testID="terminal-find-context"
+                  class="gap-0.5 rounded border border-border/60 bg-background p-1"
+                >
+                  <Each
+                    of={findContextLines()}
+                    key={(line) => `${line.lineIndex}`}
+                  >
+                    {(line) => (
+                      <View
+                        testID={`terminal-find-context-line-${line().lineNumber}`}
+                        class="flex-row items-start gap-1.5 rounded px-1"
+                        classList={{ "bg-amber-500/15": line().active }}
+                      >
+                        <Text
+                          class="w-7 shrink-0 text-right font-mono text-[10px] leading-4 text-muted-foreground/70"
+                        >
+                          {String(line().lineNumber)}
+                        </Text>
+                        <Text
+                          class="flex-1 min-w-0 font-mono text-[11px] leading-4 select-text"
+                          classList={{
+                            "text-foreground": line().active,
+                            "text-muted-foreground": !line().active,
+                          }}
+                        >
+                          {line().before}
+                          <Text
+                            class="rounded-sm"
+                            classList={{ "bg-amber-500/30 text-foreground": line().matched !== "" }}
+                          >
+                            {line().matched}
+                          </Text>
+                          {line().after}
+                        </Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+              <If when={findNoResults()}>
+                <Text
+                  testID="terminal-find-no-results"
+                  class="text-[11px] text-muted-foreground"
+                >
+                  No matches in this snapshot.
+                </Text>
+              </If>
+            </View>
+          )}
+        </If>
         <If when={!canOperate()}>
           <Text testID="terminal-access" class="text-xs text-muted-foreground">
             {canRead() ? "Read-only · Observing terminal output" : "Terminal access unavailable"}
