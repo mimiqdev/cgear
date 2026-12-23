@@ -23,6 +23,7 @@ interface Dataset {
   readonly windowMatches?: FileSearchMatch[];
   readonly longPathMatches?: FileSearchMatch[];
   readonly stickyMatches?: FileSearchMatch[];
+  readonly syntaxMatches?: FileSearchMatch[];
   readonly ignoredFiles: IgnoredFileEntry[];
   readonly ignoredTruncated: boolean;
 }
@@ -138,6 +139,46 @@ function buildStickyMatches(): FileSearchMatch[] {
 
 const STICKY_MATCHES = buildStickyMatches();
 
+const SYNTAX_TS_LINE = 'const syntax = "syntax 😀 syntax"; // syntax';
+const SYNTAX_FN_LINE = "function syntax(count: number) { return count + 42; }";
+const SYNTAX_LONG_LINE = `const syntax = "${"x".repeat(520)}";`;
+const SYNTAX_UNKNOWN_LINE = "const syntax = 42; // syntax";
+
+const SYNTAX_MATCHES: FileSearchMatch[] = [
+  {
+    path: "src/highlight.ts",
+    line: 1,
+    preview: SYNTAX_TS_LINE,
+    matchRanges: [
+      { start: 6, end: 12 },
+      { start: 16, end: 22 },
+      { start: 26, end: 32 },
+      { start: 38, end: 44 },
+    ],
+  },
+  {
+    path: "src/highlight.ts",
+    line: 2,
+    preview: SYNTAX_FN_LINE,
+    matchRanges: [{ start: 9, end: 15 }],
+  },
+  {
+    path: "src/long.ts",
+    line: 1,
+    preview: SYNTAX_LONG_LINE,
+    matchRanges: [{ start: 6, end: 12 }],
+  },
+  {
+    path: "assets/blob.unknown",
+    line: 1,
+    preview: SYNTAX_UNKNOWN_LINE,
+    matchRanges: [
+      { start: 6, end: 12 },
+      { start: 22, end: 28 },
+    ],
+  },
+];
+
 const LONG_SEARCH_PATH =
   "packages/workspace-browser/src/features/deeply/nested/component/ExtremelyLongFileNameThatShouldRemainReadableInNarrowPanels.tsx";
 
@@ -195,12 +236,16 @@ function seedDatasets(): Map<string, Dataset> {
       "alpha.ts": numberedFile(15, "alpha line"),
       "beta.ts": numberedFile(15, "beta line"),
       "gamma.ts": numberedFile(15, "gamma line"),
+      "src/highlight.ts": `${SYNTAX_TS_LINE}\n${SYNTAX_FN_LINE}\n`,
+      "src/long.ts": SYNTAX_LONG_LINE,
+      "assets/blob.unknown": SYNTAX_UNKNOWN_LINE,
     },
     needleMatches: [NEEDLE_APP, NEEDLE_README],
     groupMatches: GROUP_MATCHES,
     windowMatches: WINDOW_MATCHES,
     longPathMatches: LONG_PATH_MATCHES,
     stickyMatches: STICKY_MATCHES,
+    syntaxMatches: SYNTAX_MATCHES,
     ignoredFiles: [
       { path: "dist/bundle.js", byteLength: 1536 },
       { path: ".env.local", byteLength: 20 },
@@ -419,6 +464,9 @@ export function FilesTabFixture() {
     }
     if (query === "sticky") {
       return { matches: dataset.stickyMatches ?? [], truncated: false };
+    }
+    if (query === "syntax") {
+      return { matches: dataset.syntaxMatches ?? [], truncated: false };
     }
     if (query === "truncated") {
       return {

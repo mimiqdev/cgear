@@ -614,6 +614,7 @@ test("pins content group headers while scrolling and keeps them interactive", as
     await app.submit("id:files-search-input");
     await app.waitFor("id:files-search-group-alpha.ts");
     await app.waitFor("id:files-search-result-gamma.ts:15");
+    expect(app.spanStyle("id:files-search-token-0-21")?.color).toBeTruthy();
 
     const scroll = app.layout("id:files-scroll")!;
     const alphaBefore = app.layout("id:files-search-group-alpha.ts")!;
@@ -794,6 +795,7 @@ test("bounds content matches to the visible window and loads more while keeping 
     await app.submit("id:files-search-input");
     await app.waitFor("id:files-search-group-window.ts");
     await app.waitFor("id:files-search-result-window.ts:100");
+    expect(app.spanStyle("id:files-search-token-0-12")?.color).toBeTruthy();
 
     expect(app.texts().some((text) => text.includes("155 matches in 2 files"))).toBe(true);
     expect(app.accessibility("id:files-search-group-window.ts")?.label).toContain(
@@ -956,6 +958,106 @@ test("aligns grouped matches in a shared dynamic line number gutter with accessi
       app.accessibility(`id:files-search-result-${LONG_SEARCH_PATH}:123456`)
         ?.description,
     ).toBe("long needle sixth line");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("highlights syntax tokens inside UTF-16 match ranges and degrades on long or unsupported lines", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "syntax");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-src/highlight.ts");
+    await app.waitFor("id:files-search-result-src/highlight.ts:1");
+    await app.waitFor("id:files-search-result-src/long.ts:1");
+    await app.waitFor("id:files-search-result-assets/blob.unknown:1");
+
+    const keywordColor = app.spanStyle("id:files-search-token-0-0")?.color;
+    const stringColor = app.spanStyle("id:files-search-token-0-16")?.color;
+    const commentColor = app.spanStyle("id:files-search-token-0-38")?.color;
+    expect(keywordColor).toBeTruthy();
+    expect(stringColor).toBeTruthy();
+    expect(commentColor).toBeTruthy();
+    expect(new Set([keywordColor, stringColor, commentColor]).size).toBe(3);
+
+    // All four UTF-16 match ranges stay highlighted while syntax tokens color
+    // the string and comment slices they cut across.
+    for (const part of [1, 3, 5, 7]) {
+      expect(
+        app.spanStyle(`id:files-search-highlight-0-${part}`)?.backgroundColor,
+      ).toBeTruthy();
+    }
+    expect(app.spanStyle("id:files-search-token-1-0")?.color).toBeTruthy();
+    expect(app.spanStyle("id:files-search-token-1-9")?.color).toBeTruthy();
+    expect(app.spanStyle("id:files-search-token-1-48")?.color).toBeTruthy();
+    expect(
+      app.accessibility("id:files-search-result-src/highlight.ts:1")?.description,
+    ).toBe('const syntax = "syntax 😀 syntax"; // syntax');
+    expect(
+      app.accessibility("id:files-search-result-src/highlight.ts:2")?.description,
+    ).toBe("function syntax(count: number) { return count + 42; }");
+
+    // Folding hides syntax-colored rows without losing group totals.
+    await app.press("id:files-search-group-src/highlight.ts");
+    await app.waitFor("id:files-search-result-src/highlight.ts:1", { state: "gone" });
+    await app.waitFor("id:files-search-result-src/highlight.ts:2", { state: "gone" });
+    expect(app.accessibility("id:files-search-group-src/highlight.ts")?.label).toContain(
+      "Expand src/highlight.ts, 2 matches",
+    );
+    expect(app.texts().some((text) => text.includes("4 matches in 3 files"))).toBe(true);
+
+    // A long preview (>500 UTF-16 units) keeps match highlighting but drops
+    // syntax token spans; an unsupported extension also stays plain.
+    expect(app.spanStyle("id:files-search-highlight-2-1")?.backgroundColor).toBeTruthy();
+    expect(app.shows("id:files-search-token-2-6")).toBe(false);
+    expect(app.spanStyle("id:files-search-highlight-3-1")?.backgroundColor).toBeTruthy();
+    expect(app.spanStyle("id:files-search-highlight-3-3")?.backgroundColor).toBeTruthy();
+    expect(app.shows("id:files-search-token-3-6")).toBe(false);
+    expect(
+      app.accessibility("id:files-search-result-assets/blob.unknown:1")?.description,
+    ).toBe("const syntax = 42; // syntax");
+
+    await app.press("id:files-search-group-src/highlight.ts");
+    await app.waitFor("id:files-search-result-src/highlight.ts:1");
+    expect(app.spanStyle("id:files-search-token-0-0")?.color).toBe(keywordColor);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keeps syntax-colored search rows contained in narrow panels", async () => {
+  const app = await openFilesFixture(undefined, 250);
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "syntax");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-src/highlight.ts");
+    await app.waitFor("id:files-search-result-src/highlight.ts:1");
+
+    const scroll = app.layout("id:files-scroll")!;
+    const group = app.layout("id:files-search-group-src/highlight.ts")!;
+    const row = app.layout("id:files-search-result-src/highlight.ts:1")!;
+    const preview = app.layout("id:files-search-preview-0")!;
+    expect(group.x).toBeGreaterThanOrEqual(scroll.x - 0.5);
+    expect(group.x + group.width).toBeLessThanOrEqual(
+      scroll.x + scroll.width + 0.5,
+    );
+    expect(row.x + row.width).toBeLessThanOrEqual(
+      scroll.x + scroll.width + 0.5,
+    );
+    expect(preview.x + preview.width).toBeLessThanOrEqual(
+      row.x + row.width + 0.5,
+    );
+    expect(app.spanStyle("id:files-search-token-0-0")?.color).toBeTruthy();
+    expect(app.spanStyle("id:files-search-token-0-16")?.color).toBeTruthy();
+    expect(
+      app.spanStyle("id:files-search-highlight-0-1")?.backgroundColor,
+    ).toBeTruthy();
+    expect(
+      app.viewStyle("id:files-search-group-src/highlight.ts")?.backgroundColor,
+    ).toBeTruthy();
   } finally {
     app.dispose();
   }
