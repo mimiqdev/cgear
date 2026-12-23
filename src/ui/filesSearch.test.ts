@@ -3,6 +3,7 @@ import { describe, expect, test } from "nsh/test";
 import {
   buildFilesSearchRequest,
   buildSearchPreviewSegments,
+  contentMatchCountsByPath,
   contentSearchFileCount,
   countTextLines,
   ENTRY_SEARCH_LIMIT,
@@ -10,10 +11,15 @@ import {
   groupContentMatches,
   IGNORED_FILES_LIMIT,
   moveSearchHighlight,
+  nextVisibleMatchWindow,
   normalizeSearchQuery,
   resolveLineSelection,
   resolveSearchHighlightIndex,
+  SEARCH_LOAD_MORE_THRESHOLD,
+  shouldLoadMoreContentMatches,
   splitSearchPath,
+  visibleMatchWindowForSelection,
+  VISIBLE_MATCH_WINDOW,
 } from "./filesSearch";
 
 describe("filesSearch request keys and options", () => {
@@ -171,6 +177,57 @@ describe("grouped content matches", () => {
       name: "index.ts",
       directory: "src/deep",
     });
+  });
+
+  test("counts full-result matches by file independently of the visible window", () => {
+    const counts = contentMatchCountsByPath([
+      { path: "a.ts" },
+      { path: "b.ts" },
+      { path: "a.ts" },
+    ]);
+    expect(counts.get("a.ts")).toBe(2);
+    expect(counts.get("b.ts")).toBe(1);
+    expect(counts.get("missing.ts")).toBeUndefined();
+    expect(contentMatchCountsByPath([]).size).toBe(0);
+  });
+
+  test("windows content results in 100-match segments and grows for selection", () => {
+    expect(VISIBLE_MATCH_WINDOW).toBe(100);
+    expect(SEARCH_LOAD_MORE_THRESHOLD).toBe(80);
+    expect(nextVisibleMatchWindow(100)).toBe(200);
+    expect(nextVisibleMatchWindow(200)).toBe(300);
+    expect(visibleMatchWindowForSelection(100, 0)).toBe(100);
+    expect(visibleMatchWindowForSelection(100, 99)).toBe(100);
+    expect(visibleMatchWindowForSelection(100, 100)).toBe(200);
+    expect(visibleMatchWindowForSelection(200, 250)).toBe(350);
+  });
+
+  test("loads more content matches only near the scroll end with remaining results", () => {
+    const base = {
+      offsetY: 3020,
+      viewportHeight: 700,
+      contentHeight: 3800,
+      visibleCount: 100,
+      totalCount: 155,
+    };
+    expect(shouldLoadMoreContentMatches(base)).toBe(true);
+    expect(shouldLoadMoreContentMatches({ ...base, offsetY: 2000 })).toBe(false);
+    expect(shouldLoadMoreContentMatches({ ...base, offsetY: 2900 })).toBe(false);
+    expect(shouldLoadMoreContentMatches({ ...base, offsetY: 3050 })).toBe(true);
+    expect(
+      shouldLoadMoreContentMatches({ ...base, visibleCount: 155, totalCount: 155 }),
+    ).toBe(false);
+    expect(shouldLoadMoreContentMatches({ ...base, viewportHeight: 0 })).toBe(false);
+    expect(shouldLoadMoreContentMatches({ ...base, contentHeight: 0 })).toBe(false);
+    expect(
+      shouldLoadMoreContentMatches({ ...base, offsetY: Number.NaN }),
+    ).toBe(false);
+    expect(
+      shouldLoadMoreContentMatches({ ...base, offsetY: 0, contentHeight: 721, threshold: 20 }),
+    ).toBe(false);
+    expect(
+      shouldLoadMoreContentMatches({ ...base, offsetY: 0, contentHeight: 720, threshold: 20 }),
+    ).toBe(true);
   });
 });
 

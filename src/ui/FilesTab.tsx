@@ -8,6 +8,7 @@ import {
   Text,
   View,
   type InputRef,
+  type ScrollEvent,
   type ViewRef,
 } from "nsh";
 import { Button, Input } from "nsh/base";
@@ -23,6 +24,7 @@ import type { ClientRegistry } from "../runtime";
 import {
   buildFilesSearchRequest,
   buildSearchPreviewSegments,
+  contentMatchCountsByPath,
   contentSearchFileCount,
   countTextLines,
   ENTRY_SEARCH_LIMIT,
@@ -30,8 +32,12 @@ import {
   groupContentMatches,
   IGNORED_FILES_LIMIT,
   moveSearchHighlight,
+  nextVisibleMatchWindow,
   normalizeSearchQuery,
   resolveSearchHighlightIndex,
+  shouldLoadMoreContentMatches,
+  visibleMatchWindowForSelection,
+  VISIBLE_MATCH_WINDOW,
   type FilesSearchMode,
   type FilesSearchOutcome,
   type FilesSearchRequest,
@@ -276,6 +282,7 @@ export function FilesTab(props: FilesTabProps) {
   const searchRegex = signal(false);
   const searchOutcome = signal<FilesSearchOutcome | null>(null);
   const searchHighlight = signal<number | null>(null);
+  const visibleMatchCount = signal(VISIBLE_MATCH_WINDOW);
   const collapsedSearchGroups = signal<Record<string, boolean>>({});
   const searching = signal(false);
   const searchError = signal<string | null>(null);
@@ -316,6 +323,18 @@ export function FilesTab(props: FilesTabProps) {
   const contentOutcome = computed(() => {
     const outcome = searchOutcome();
     return outcome?.kind === "content" ? outcome : null;
+  });
+  const contentMatchCounts = computed(() => {
+    const outcome = contentOutcome();
+    return outcome === null
+      ? new Map<string, number>()
+      : contentMatchCountsByPath(outcome.matches);
+  });
+  const visibleContentMatchGroups = computed(() => {
+    const outcome = contentOutcome();
+    return outcome === null
+      ? []
+      : groupContentMatches(outcome.matches.slice(0, visibleMatchCount()));
   });
   const regexWarning = computed(() => {
     const result = searchOutcome();
@@ -739,10 +758,34 @@ export function FilesTab(props: FilesTabProps) {
     abortSearchRequest();
     searchOutcome.set(null);
     searchHighlight.set(null);
+    visibleMatchCount.set(VISIBLE_MATCH_WINDOW);
     collapsedSearchGroups.set({});
     pendingResultReveal = null;
     searchError.set(null);
     searching.set(false);
+  };
+
+  const showMoreContentMatches = () => {
+    const outcome = contentOutcome();
+    if (outcome === null || visibleMatchCount() >= outcome.matches.length) return;
+    visibleMatchCount.set(nextVisibleMatchWindow(visibleMatchCount()));
+  };
+
+  const handleFilesScroll = (event: ScrollEvent) => {
+    const outcome = contentOutcome();
+    if (outcome === null || !hasCurrentSearchOutcome()) return;
+    if (
+      !shouldLoadMoreContentMatches({
+        offsetY: event.offset.y,
+        viewportHeight: event.size.height,
+        contentHeight: event.contentSize.height,
+        visibleCount: visibleMatchCount(),
+        totalCount: outcome.matches.length,
+      })
+    ) {
+      return;
+    }
+    showMoreContentMatches();
   };
 
   const toggleSearchGroup = (path: string) => {
@@ -777,6 +820,7 @@ export function FilesTab(props: FilesTabProps) {
     if (!sameRequest) {
       searchOutcome.set(null);
       searchHighlight.set(null);
+      visibleMatchCount.set(VISIBLE_MATCH_WINDOW);
       collapsedSearchGroups.set({});
       pendingResultReveal = null;
     }
@@ -831,6 +875,7 @@ export function FilesTab(props: FilesTabProps) {
           matches: result.matches,
           truncated: result.truncated,
         };
+        visibleMatchCount.set(VISIBLE_MATCH_WINDOW);
         searchOutcome.set(outcome);
         searchHighlight.set(outcome.matches.length > 0 ? 0 : null);
       } else {
@@ -1233,6 +1278,9 @@ export function FilesTab(props: FilesTabProps) {
     const outcome = searchOutcome();
     const key = outcome === null ? null : searchOutcomeRowKey(outcome, next);
     if (outcome?.kind === "content") {
+      visibleMatchCount.set(
+        visibleMatchWindowForSelection(visibleMatchCount(), next),
+      );
       const target = outcome.matches[next];
       if (target !== undefined) expandSearchGroup(target.path);
     }
@@ -1575,6 +1623,7 @@ export function FilesTab(props: FilesTabProps) {
     searchRegex.set(false);
     searchOutcome.set(null);
     searchHighlight.set(null);
+    visibleMatchCount.set(VISIBLE_MATCH_WINDOW);
     collapsedSearchGroups.set({});
     pendingResultReveal = null;
     searching.set(false);
@@ -1958,7 +2007,13 @@ export function FilesTab(props: FilesTabProps) {
         </View>
       </View>
 
-      <Scroll class="flex-1 min-h-0" contentClass="gap-0.5 p-1.5">
+      <Scroll
+        class="flex-1 min-h-0"
+        contentClass="gap-0.5 p-1.5"
+        onScroll={handleFilesScroll}
+        scrollEventThrottle={80}
+        testID="files-scroll"
+      >
         <UiErrorBanner message={rootError()} />
 
         <If when={draftReferences().length > 0}>
@@ -2128,22 +2183,21 @@ export function FilesTab(props: FilesTabProps) {
 
             <If when={contentOutcome()}>
               {(outcome) => {
-                const groups = computed(() =>
-                  groupContentMatches(outcome().matches),
-                );
                 return (
                   <View
                     class="gap-0.5"
                     onKeyDown={(event) => handleSearchResultKeyDown(event)}
                   >
                     <Each
-                      of={groups()}
+                      of={visibleContentMatchGroups()}
                       key={(group) => `content-group:${group.path}`}
                     >
                       {(group) => {
                         const collapsed = () =>
                           collapsedSearchGroups()[group().path] === true;
-                        const matchCount = () => group().matches.length;
+                        const matchCount = () =>
+                          contentMatchCounts().get(group().path) ??
+                          group().matches.length;
                         return (
                           <View class="gap-0.5">
                             <Button
@@ -2300,6 +2354,24 @@ export function FilesTab(props: FilesTabProps) {
                         );
                       }}
                     </Each>
+                    <If when={outcome().matches.length > visibleMatchCount()}>
+                      <Button
+                        onPress={showMoreContentMatches}
+                        accessibilityLabel={`Show more matches, ${Math.min(
+                          visibleMatchCount(),
+                          outcome().matches.length,
+                        )} of ${outcome().matches.length} shown`}
+                        testID="files-search-load-more"
+                        class="h-7 w-full flex-row items-center justify-center rounded-md border border-border/60 bg-muted/20 px-2 transition hover:bg-accent/60 active:opacity-80"
+                      >
+                        <Text class="text-xs text-muted-foreground">
+                          {`Show more matches (${Math.min(
+                            visibleMatchCount(),
+                            outcome().matches.length,
+                          )} of ${outcome().matches.length})`}
+                        </Text>
+                      </Button>
+                    </If>
                   </View>
                 );
               }}

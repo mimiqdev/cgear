@@ -20,6 +20,7 @@ interface Dataset {
   readonly files: Record<string, string>;
   readonly needleMatches: FileSearchMatch[];
   readonly groupMatches?: FileSearchMatch[];
+  readonly windowMatches?: FileSearchMatch[];
   readonly ignoredFiles: IgnoredFileEntry[];
   readonly ignoredTruncated: boolean;
 }
@@ -87,6 +88,36 @@ const GROUP_MATCHES: FileSearchMatch[] = [
   },
 ];
 
+function buildWindowMatches(): FileSearchMatch[] {
+  const matches: FileSearchMatch[] = [];
+  for (let line = 1; line <= 135; line += 1) {
+    matches.push({
+      path: "window.ts",
+      line,
+      preview: `window line ${line}`,
+      matchRanges: [{ start: 0, end: 6 }],
+    });
+  }
+  for (let line = 1; line <= 20; line += 1) {
+    matches.push({
+      path: "later.ts",
+      line,
+      preview: `window later ${line}`,
+      matchRanges: [{ start: 0, end: 6 }],
+    });
+  }
+  return matches;
+}
+
+function numberedFile(lineCount: number, prefix: string): string {
+  return (
+    Array.from({ length: lineCount }, (_, index) => `${prefix} ${index + 1}`).join("\n") +
+    "\n"
+  );
+}
+
+const WINDOW_MATCHES = buildWindowMatches();
+
 const NEEDLE_T2: FileSearchMatch = {
   path: "thread2.ts",
   line: 2,
@@ -115,9 +146,12 @@ function seedDatasets(): Map<string, Dataset> {
       "src/util.ts": "export const util = true;\n",
       "dist/bundle.js": "console.log('ignored');\n",
       ".env.local": "SECRET=1\n",
+      "window.ts": numberedFile(135, "line"),
+      "later.ts": numberedFile(20, "later line"),
     },
     needleMatches: [NEEDLE_APP, NEEDLE_README],
     groupMatches: GROUP_MATCHES,
+    windowMatches: WINDOW_MATCHES,
     ignoredFiles: [
       { path: "dist/bundle.js", byteLength: 1536 },
       { path: ".env.local", byteLength: 20 },
@@ -309,6 +343,9 @@ export function FilesTabFixture() {
     }
     if (query === "groups") {
       return { matches: dataset.groupMatches ?? [], truncated: false };
+    }
+    if (query === "window") {
+      return { matches: dataset.windowMatches ?? [], truncated: false };
     }
     if (query === "truncated") {
       return {
