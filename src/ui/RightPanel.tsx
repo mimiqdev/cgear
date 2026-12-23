@@ -1306,7 +1306,9 @@ export function RightPanel(props: RightPanelProps) {
               onPreviewOpened={props.onPreviewOpened} />
           </If>
           <If when={activeSurface().kind === "terminal"}>
-            <TerminalTab registry={props.registry} requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened} />
+            <TerminalTab registry={props.registry}
+              onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
+              requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened} />
           </If>
           <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />

@@ -67,6 +67,8 @@ After a shell exits, choose **Restart** and confirm **Restart shell** to start a
 
 Terminal reconnects resume from the last received UTF-8 byte while the session is retained. If the cursor expires, a snapshot replaces prior output with up to 256 KiB of history.
 
+In **Terminal → Find**, use the link buttons under a matching snapshot line to open a web address or jump to a file such as `./src/main.rs:42`. Paths start at the workspace root even after a shell directory change. Refresh the snapshot to include newer output.
+
 In **Terminal**, choose **Add to chat** to freeze the active pane’s output. Review the line range before adding it to your draft. Only the excerpt goes into the draft. This does not submit a message.
 
 Use **Ctrl+Shift+T** (Mac **Cmd+Shift+T**) to reopen a closed inspector tab in its original thread. Terminal tabs stay out of this shortcut. If your browser reserves it, change “Reopen closed tab” in Settings.

@@ -79,3 +79,7 @@
 2. **外链宿主能力**：当前 `nsh.json` 未声明 `openUrl` capability，且本批禁止改配置/依赖，因此 `http(s)` 外链沿用现有 `globalThis.open(..., "_blank", "noopener,noreferrer")` Web 路径；原生宿主没有 `globalThis.open` 时只显示错误提示，不会调用系统浏览器。建议后续由协调者评估在 `nsh.json` 添加受控 `openUrl` capability（仍仅允许 `http/https`）或在宿主层提供安全外链回调，再复测原生桌面/移动宿主；不改变当前 Direct-IP/配对与现有外链行为。
 3. **文件路径边界与集成**：`TerminalTab` 仅新增可选 `onOpenFile(path, line?)`；协调者尚未把 `RightPanel`/`Workspace` 的 `onOpenFile` 传入，所以当前实际产品页面默认不显示文件链接按钮（夹具和直接传入回调的调用方可见）。文件链接只做客户端安全形状/相对路径校验，不检查文件是否存在、不校验符号链接/真实路径，也不解析相对终端 `cwd`（只接受工作区相对路径）；这些留给 `RightPanel`/`FilesTab` 的既有权限和读取错误处理。未支持裸无行号文件名、unquoted 空格路径、绝对路径、`~`、`file://`、软换行拼接和 OSC 8 显式 URI；不提供“在终端原地点击”或选中文本右键菜单。
 4. **验证边界**：仅运行上述定向 NSH 无头测试、类型检查、结构检查与空白检查；未运行完整 `nsh test`、Web 打包、Chromium 隔离驱动、Rust `cargo test` 或真实 PTY/多设备集成；未实际验证像素级链接按钮外观、真实浏览器弹窗拦截、原生宿主 `globalThis.open`、物理 IME/触屏和屏幕阅读器朗读。`terminalLinks.ts` 只做纯逻辑和无头 UI 验证，未调用任何系统命令或访问真实文件/数据库。
+
+## 2026-12-24 主线集成
+
+RightPanel 已传入打开文件回调，点击后复用 FilesTab 的工作区读取和行定位。隔离 Chromium 驱动通过 154 项，其中 terminal-find-source 验证重启后的真实 PTY 打印 ./a72.txt:2，点击 Find 中的按钮后编辑器选区起点落在第二行。NSH 全量 687 项通过。未验证外部浏览器弹窗与原生宿主。

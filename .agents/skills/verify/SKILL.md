@@ -102,6 +102,8 @@ Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same brows
 
 ### Concurrent approval
 
+The `terminal-find-source` check prints a relative path from a restarted shell, follows the Find result and verifies the editor selection at line 2.
+
 The `task-folder-branch` check enters an invalid name, corrects it, then compares the returned workspace binding with Git’s symbolic HEAD in the selected checkout.
 
 The isolated server uses a temporary copy of `fixture-gh.cjs` through `CGEAR_GH_BIN`. The approval driver attaches an invalid-domain remote to its temporary checkout, verifies PR comment pagination, a WebSocket CI update while the second page stays open, reviews, independent thread and reply cursors, outdated line suppression and commits, then changes branches outside the UI and checks that the dialog closes. The title menu test intercepts the PR creation POST, checks the confirmed source and base, and returns a simulated conflict. Cancel both default branch push prompts and check that no write is posted. Extend a review range with Shift+Down after cancelling a comment in each diff layout. A temporary pre-commit hook holds the commit open for two seconds to verify progress, elapsed time and push-only retry. It also verifies status updates over WebSocket without further HTTP reads, comparing a conflicted draft and cancelling reload, scrolling past the first 100 file matches, dragging selected inspector tabs as a group and resizing two live terminal panes before resetting their heights. These checks do not require a hosted repository or a GitHub account.

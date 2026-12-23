@@ -1085,7 +1085,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           await observer.getByTestId(exit).waitFor({ state: "detached" });
           await client.getByTestId(exit).waitFor({ state: "detached" });
           await client.getByTestId("terminal-surface-" + ids[index]).click();
-          await client.keyboard.type("printf '%s%s\n' A73_ restarted; exit 6");
+          await client.keyboard.type("printf '%s%s\\n' A73_ 'restarted ./a72.txt:2'; exit 6");
           await client.keyboard.press("Enter");
           await observer.getByTestId(exit).filter({ hasText: "Process exited (code 6)." }).waitFor();
           await observer.getByTestId("terminal-context-open").click();
@@ -1093,6 +1093,21 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           record("terminal-restart", (await surfaces.count()) === 2, "same pane and observer follow a new shell through exit");
         } finally {
           await observer.close();
+        }
+        const linkTarget = path.join(projectDir, "a72.txt");
+        fs.writeFileSync(linkTarget, "first line\nsecond line A72\n", { flag: "wx" });
+        try {
+          await client.getByTestId("terminal-find-open").click();
+          await find.fill("A73_restarted");
+          await client.locator('[data-testid^="terminal-find-link-"]').filter({hasText: "a72.txt"}).last().click();
+          await client.waitForFunction(() => {
+            const editor = document.querySelector('[data-testid="files-editor"] textarea');
+            return editor?.value.slice(editor.selectionStart).startsWith("second line A72");
+          }, null, {timeout: 4000});
+          record("terminal-find-source", true, "Find opens the workspace file at the line printed by the restarted PTY");
+          await client.getByTestId("inspector-tab-terminal").click();
+        } finally {
+          fs.unlinkSync(linkTarget);
         }
         const openScripts = client.getByTestId("header-project-scripts");
         const verifyScript = client.getByTestId("project-script-cgear:verify");
