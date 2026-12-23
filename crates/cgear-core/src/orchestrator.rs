@@ -728,8 +728,17 @@ impl Orchestrator {
         };
 
         let (target_thread_id, repo_root) = target;
+        let base_ref = match command {
+            OrchestrationCommand::ThreadCreate { worktree_base_ref: Some(name), .. } => {
+                if name.trim() != name || !(name.starts_with("refs/heads/") || name.starts_with("refs/remotes/")) {
+                    return Err((target_thread_id.to_string(), "expected a qualified local or remote branch".to_owned()));
+                }
+                Some(name.as_str())
+            }
+            _ => None,
+        };
         match backend
-            .prepare_worktree(&repo_root, &target_thread_id, None)
+            .prepare_worktree(&repo_root, &target_thread_id, base_ref)
             .await
         {
             Ok(binding) => Ok(Some(binding)),
@@ -4808,6 +4817,7 @@ fn build_command(
             created_by,
             creation_source,
             initial_text,
+            worktree_base_ref,
             workspace_mode,
             link_origin,
         } => {
@@ -4829,6 +4839,14 @@ fn build_command(
             }
 
             let effective_mode = narrow_runtime_mode(max_mode, runtime_mode);
+            if worktree_base_ref.is_some() && prepared_workspace.is_none() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: "worktreeBaseRef requires an isolated worktree".to_owned(),
+                });
+            }
             let workspace = prepared_workspace.or_else(|| {
                 workspace_mode.map(|mode| WorkspaceBinding {
                     mode,

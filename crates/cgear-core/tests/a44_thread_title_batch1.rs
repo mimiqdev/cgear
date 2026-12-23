@@ -97,6 +97,7 @@ async fn create_thread(
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: initial_text.map(ToOwned::to_owned),
+            worktree_base_ref: None,
             workspace_mode: None,
             link_origin: None,
         })

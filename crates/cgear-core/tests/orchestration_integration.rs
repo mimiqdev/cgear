@@ -360,6 +360,7 @@ async fn end_to_end_turn_streams_snapshots_deltas_and_mcp_env() {
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: None,
             link_origin: None,
         })
@@ -507,6 +508,7 @@ async fn idempotent_command_and_single_approval_consumption() {
         created_by: Actor::User,
         creation_source: CreationSource::Client,
         initial_text: None,
+        worktree_base_ref: None,
         workspace_mode: None,
         link_origin: None,
     })
@@ -643,6 +645,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
         created_by: Actor::User,
         creation_source: CreationSource::Client,
         initial_text: None,
+        worktree_base_ref: None,
         workspace_mode: None,
         link_origin: None,
     })
@@ -831,6 +834,7 @@ async fn thread_update_pin_fork_and_run_attachments() {
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: None,
             link_origin: None,
         })

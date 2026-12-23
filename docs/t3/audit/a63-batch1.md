@@ -95,3 +95,12 @@
 5. **验证边界**：
    - 未运行全 workspace/server 测试、未连接真实 provider/forge/远端、未跑浏览器/原生宿主实测（本批只改 `cgear-workspace` 的 `worktree.rs` 与专属测试）。
    - 未改动 `docs/t3/audit/delivery-matrix.md`/`review-workspace.md`/`ROADMAP.md` 状态，由协调者按集成结果更新。
+
+## 2026-12-24 项目基准选择
+
+对照 T3 Code `739704f1` 的 `apps/web/src/components/WorktreeBaseBranchPicker.tsx` 和 `apps/server/src/orchestration-v2/ThreadLaunchService.ts`。侧栏项目旁的 New worktree thread 打开基准选择器。搜索与分页只读取已有引用，不执行 fetch。确认后才创建工作树。
+
+- `GET /api/projects/{project_id}/vcs/branches` 要求 orchestration:read，使用登记项目的根路径，沿用线程分支查询参数和响应。项目尚无任何线程时也可用。
+- `threadCreate.worktreeBaseRef` 仅用于 worktree 模式。省略取 HEAD，指定时传完整 refs/heads 或 refs/remotes 路径，用 check-ref-format 和 show-ref 精确解析。取创建时的提交，不锁定搜索时的提交。
+- 全工作区离线串行测试 363 通过，1 个真实 CLI 探针忽略。peer_handoff_integration 覆盖临时 Git 仓库、本地分支与标签同名、首线程、拒绝共享模式与非法或消失引用，核对新旧检出 HEAD。NSH 类型检查和全套 504 项通过，含取消零派发与分页后选择同名远程引用。
+- Web 打包后在隔离 Chromium 中验证按项目翻页、筛选远程分支及 Escape 取消。浏览器未实际提交创建。尚未实现自定义目录、新分支名、已有检出切换、PR 准备及生命周期回收。

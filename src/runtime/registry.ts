@@ -129,6 +129,7 @@ import {
   fetchTerminals as fetchTerminalsHttp,
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
+  fetchProjectBranches,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
   fetchVcsStatus as fetchVcsStatusHttp,
@@ -1924,6 +1925,22 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       path,
+    );
+  }
+
+  async listProjectBranches(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    signal?: AbortSignal,
+    options?: VcsBranchesOptions,
+  ): Promise<GitBranchesSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectBranches(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+      signal,
+      options,
     );
   }
 

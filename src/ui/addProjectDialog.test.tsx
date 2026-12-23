@@ -171,6 +171,17 @@ function makeNetwork(recorded: RecordedCommand[], options?: FixtureNetworkOption
       handleScratch("alpha", req),
     "POST http://127.0.0.1:7372/api/projects/scratch": (req: { body?: string }) =>
       handleScratch("beta", req),
+    "GET http://127.0.0.1:7371/api/projects/proj-a1/vcs/branches*": (req: { url: string }) => {
+      const more = req.url.includes("cursor=1");
+      return {
+        status: 200,
+        body: {
+          isRepo: true, current: "main", hasPrimaryRemote: true, totalCount: 2,
+          branches: [{ name: "origin/topic", current: false, isDefault: false, isRemote: more }],
+          hasMore: !more, nextCursor: more ? undefined : 1,
+        },
+      };
+    },
     "GET http://127.0.0.1:7371/api/fs/browse*": (req: { url: string }) =>
       handleBrowse("alpha", req),
     "GET http://127.0.0.1:7372/api/fs/browse*": (req: { url: string }) =>
@@ -444,7 +455,18 @@ test("restores keyboard focus on Escape and routes new threads to exact (env, pr
       await app.keyboard.press("Tab");
     }
     await app.keyboard.press("Enter");
+    await app.waitFor("id:worktree-base-more");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:worktree-base-dialog", { state: "gone" });
+    expect(recorded.length).toBe(1);
+    await app.press("id:new-worktree-thread-proj-a1");
+    await app.waitFor("id:worktree-base-more");
+    await app.press("id:worktree-base-more");
+    await app.waitFor("id:worktree-base-refs/remotes/origin/topic");
+    await app.press("id:worktree-base-refs/remotes/origin/topic");
+    await app.press("id:worktree-base-create");
     await app.waitUntil(() => recorded.length === 2, { timeout: 2000 });
+    expect(recorded[1]!.command.worktreeBaseRef).toBe("refs/remotes/origin/topic");
     expect(recorded[1]!.env).toBe("alpha");
     expect(recorded[1]!.command.projectId).toBe("proj-a1");
     expect(recorded[1]!.command.workspaceMode).toBe("worktree");

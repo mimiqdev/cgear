@@ -205,6 +205,7 @@ async fn phase3_ergonomics_http_routes() {
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: None,
             link_origin: None,
         })
@@ -341,6 +342,7 @@ async fn phase3_ergonomics_http_routes() {
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: None,
             link_origin: None,
         })

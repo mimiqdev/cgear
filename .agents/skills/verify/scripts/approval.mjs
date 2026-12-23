@@ -422,6 +422,17 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       git("worktree", "add", linked, "page-52");
       git("update-ref", "refs/remotes/origin/page-00", "HEAD");
       git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/page-00");
+      await client.getByTestId("project-" + projectId).hover();
+      await client.getByTestId("new-worktree-thread-" + projectId).click();
+      await client.getByTestId("worktree-base-more").click();
+      await client.getByTestId("worktree-base-refs/heads/page-52").waitFor();
+      await client.getByTestId("worktree-base-search").locator("input, textarea").fill("remote-only");
+      await client.getByTestId("worktree-base-refs/heads/page-52").waitFor({ state: "detached" });
+      await client.getByTestId("worktree-base-refs/remotes/origin/remote-only").click();
+      await client.keyboard.press("Escape");
+      await client.getByTestId("worktree-base-dialog").waitFor({ state: "detached" });
+      record("worktree-base", gitRead("branch", "--show-current") === "main" &&
+        gitRead("worktree", "list").split("\n").length === 2, "paged project refs, remote search and cancellation");
       const trigger = client.getByTestId("branch-toolbar-trigger");
       await trigger.click();
       await client.getByTestId("branch-load-more").click();

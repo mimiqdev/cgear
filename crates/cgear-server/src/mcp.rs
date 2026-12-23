@@ -1201,6 +1201,7 @@ impl OrchestratorMcpService {
             created_by: Actor::Agent,
             creation_source: CreationSource::Mcp,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: isolation,
             link_origin: Some(link_origin),
         };

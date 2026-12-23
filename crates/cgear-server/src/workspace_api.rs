@@ -553,6 +553,23 @@ pub(crate) async fn get_vcs_branches(
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    list_branches_for_root(root, query).await
+}
+
+pub(crate) async fn get_project_branches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<BranchesQuery>,
+) -> ApiResult<GitBranchesSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    list_branches_for_root(project.workspace_root, query).await
+}
+
+async fn list_branches_for_root(root: String, query: BranchesQuery) -> ApiResult<GitBranchesSnapshot> {
     let ref_kind = match query.ref_kind {
         Some(kind) => kind,
         None if query.include_remotes == Some(true) => GitRefKind::All,

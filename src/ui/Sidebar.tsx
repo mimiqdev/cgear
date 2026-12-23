@@ -1,3 +1,4 @@
+import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, ContextMenuEvent, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
@@ -772,17 +773,34 @@ export function Sidebar(props: SidebarProps) {
     }
   };
 
+  const worktreeTargets = signal<WorktreeTarget[]>([]);
+  const worktreeContext = () => JSON.stringify([
+    props.registry.activeEnvironmentId(), props.registry.activeProjectId(), props.registry.activeThreadId(),
+  ]);
+  effect(() => {
+    const target = worktreeTargets()[0];
+    if (target && target.context !== worktreeContext()) worktreeTargets.set([]);
+  });
+  cleanup(() => worktreeTargets.set([]));
   const createThread = async (
     environmentId: EnvironmentId,
     projectId: ProjectId,
     mode: WorkspaceMode,
+    selection?: { target: WorktreeTarget; ref?: string },
   ) => {
+    if (mode === "worktree" && !selection) {
+      worktreeTargets.set([{ environmentId, projectId, context: worktreeContext() }]);
+      return;
+    }
+    if (selection && (worktreeTargets()[0] !== selection.target || selection.target.context !== worktreeContext())) return;
     const store = props.registry.getStore(environmentId);
     if (store === null) {
+      if (selection) throw new Error("Server disconnected.");
       sidebarError.set("Pair and connect a server before creating a thread.");
       return;
     }
     if (!store.projects().some((p) => p.id === projectId)) {
+      if (selection) throw new Error("Project no longer exists.");
       sidebarError.set("Selected project no longer exists on this server.");
       return;
     }
@@ -803,10 +821,14 @@ export function Sidebar(props: SidebarProps) {
         createdBy: "user",
         creationSource: "client",
         workspaceMode: mode,
+        worktreeBaseRef: selection?.ref,
       });
+      if (selection && (worktreeTargets()[0] !== selection.target || selection.target.context !== worktreeContext())) return;
+      if (selection) worktreeTargets.set([]);
       clearIncompatibleScope(environmentId, projectId);
       props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
     } catch (error) {
+      if (selection) throw error;
       sidebarError.set(describeError(error));
     }
   };
@@ -2726,6 +2748,16 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </View>
 
+      <Each of={worktreeTargets()} key={(target) => JSON.stringify([target.environmentId, target.projectId])}>
+        {(target) => (
+          <WorktreeBaseDialog
+            registry={props.registry}
+            target={target()}
+            onClose={() => worktreeTargets.set([])}
+            onCreate={(ref) => createThread(target().environmentId, target().projectId, "worktree", { target: target(), ref })}
+          />
+        )}
+      </Each>
       <AddProjectDialog
         registry={props.registry}
         environmentId={addProjectEnvId()}

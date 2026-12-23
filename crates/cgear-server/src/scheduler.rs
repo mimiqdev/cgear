@@ -281,6 +281,7 @@ async fn ensure_target_thread(
             created_by: Actor::Agent,
             creation_source: CreationSource::Server,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode,
             link_origin: None,
         })

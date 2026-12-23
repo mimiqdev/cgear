@@ -258,6 +258,14 @@ fn resolve_base_commit(
             "invalid base ref: {requested}"
         )));
     }
+    if requested.starts_with("refs/") {
+        // Resolve the exact ref, without revision operators or Git's DWIM fallbacks.
+        if !git_succeeds(repo, &["check-ref-format", requested]) {
+            return Err(WorkspaceBackendError::CommandFailed("invalid base ref".into()));
+        }
+        return run_git_stdout(repo, &["show-ref", "--verify", "--hash", requested])
+            .map_err(|err| WorkspaceBackendError::CommandFailed(format!("failed to resolve base ref: {err}")));
+    }
     let revision = qualify_base_revision(repo, requested);
     let spec = format!("{revision}^{{commit}}");
     run_git_stdout(repo, &["rev-parse", "--verify", &spec]).map_err(|error| {

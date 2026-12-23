@@ -365,6 +365,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: Some("hello worktree".to_owned()),
+            worktree_base_ref: None,
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
         })
@@ -470,6 +471,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         created_by: Actor::User,
         creation_source: CreationSource::Client,
         initial_text: None,
+        worktree_base_ref: None,
         workspace_mode: None,
         link_origin: None,
     })
@@ -666,6 +668,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
         created_by: Actor::User,
         creation_source: CreationSource::Client,
         initial_text: None,
+        worktree_base_ref: None,
         workspace_mode: None,
         link_origin: None,
     })
@@ -763,6 +766,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 created_by: Actor::User,
                 creation_source: CreationSource::Mcp,
                 initial_text: Some("start".to_owned()),
+                worktree_base_ref: None,
                 workspace_mode: None,
                 // Attempt to spoof None origin; fencing must overwrite it.
                 link_origin: None,
@@ -879,6 +883,7 @@ async fn thread_handoff_state_machine_and_handback() {
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
         })

@@ -233,6 +233,7 @@ async fn setup_project_and_thread(
             interaction_mode: InteractionMode::Default,
             workspace_mode: None,
             initial_text: None,
+            worktree_base_ref: None,
             link_origin: None,
         })
         .await

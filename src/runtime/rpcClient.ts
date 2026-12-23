@@ -962,6 +962,26 @@ export async function fetchVcsBranches(
   signal?: AbortSignal,
   options?: VcsBranchesOptions,
 ): Promise<GitBranchesSnapshot> {
+  return fetchBranchesAt(threadApiUrl(baseUrl, threadId, "/vcs/branches"), token, signal, options);
+}
+
+export async function fetchProjectBranches(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  signal?: AbortSignal,
+  options?: VcsBranchesOptions,
+): Promise<GitBranchesSnapshot> {
+  const url = joinUrl(baseUrl, `/api/projects/${encodeURIComponent(projectId)}/vcs/branches`);
+  return fetchBranchesAt(url, token, signal, options);
+}
+
+async function fetchBranchesAt(
+  url: string,
+  token: string,
+  signal?: AbortSignal,
+  options?: VcsBranchesOptions,
+): Promise<GitBranchesSnapshot> {
   const query = encodeQuery([
     ["refKind", options?.refKind],
     [
@@ -989,7 +1009,7 @@ export async function fetchVcsBranches(
     ],
   ]);
   const payload = await requestJson<unknown>(
-    threadApiUrl(baseUrl, threadId, "/vcs/branches") + query,
+    url + query,
     getInit(token, signal),
   );
   return expectRecord<GitBranchesSnapshot>(payload, "VCS branches");

@@ -232,6 +232,7 @@ async fn create_worktree_thread(
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
         })
@@ -1415,6 +1416,63 @@ async fn phase3_peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
     let _ = (ThreadHandoffMode::WithWorkspace, ThreadHandoffStatus::Adopted);
     if srv_a.env_id.is_empty() || srv_b.env_id.is_empty() {
         bail!("environment ids missing");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worktree_project_base_before_first_thread() -> Result<()> {
+    let tmp = TempDir::new("worktree-base");
+    let repo = tmp.path().join("repo");
+    let base = init_git_repo(&repo);
+    run_git(&repo, &["branch", "release/base"]);
+    run_git(&repo, &["commit", "--allow-empty", "-m", "advance main"]);
+    run_git(&repo, &["tag", "release/base"]);
+    let head = run_git(&repo, &["rev-parse", "HEAD"]);
+    let srv = spawn_test_server(&tmp.path().join("server"), "Worktree").await?;
+    let client = PeerHttpClient::default();
+    let id = create_project(&client, &srv, &repo, "Demo").await?;
+    let refs: Value = client
+        .get(&format!(
+            "{}/api/projects/{id}/vcs/branches?query=release&limit=1",
+            srv.base_url
+        ))
+        .bearer_auth(&srv.admin_token)
+        .send()
+        .await?
+        .json()?;
+    assert_eq!(refs["branches"][0]["name"], "release/base", "{refs}");
+    for (mode, name, accepted) in [
+        ("shared", "refs/heads/main", false),
+        ("worktree", "refs/heads/main~1", false),
+        ("worktree", "refs/heads/missing", false),
+        ("worktree", "refs/heads/release/base", true),
+    ] {
+        let tid = ThreadId::generate();
+        let receipt: Value = client.post(&format!("{}/api/rpc/dispatch", srv.base_url))
+            .bearer_auth(&srv.admin_token)
+            .json(&json!({
+                "type": "threadCreate", "commandId": CommandId::generate(), "threadId": tid,
+                "projectId": id, "title": "Base", "workspaceMode": mode, "worktreeBaseRef": name,
+                "modelSelection": {"instanceId":"pi", "model":"inherit", "options":[]},
+                "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
+            }))
+            .send().await?.json()?;
+        if !accepted {
+            assert_eq!(receipt["status"], "rejected", "{receipt}");
+            assert_eq!(run_git(&repo, &["worktree", "list"]).lines().count(), 1);
+            continue;
+        }
+        assert_eq!(receipt["status"], "accepted", "{receipt}");
+        let detail: Value = client
+            .get(&format!("{}/api/threads/{tid}", srv.base_url))
+            .bearer_auth(&srv.admin_token)
+            .send()
+            .await?
+            .json()?;
+        let root = Path::new(detail["thread"]["workspace"]["rootPath"].as_str().unwrap());
+        assert_eq!(run_git(root, &["rev-parse", "HEAD"]), base);
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), head);
     }
     Ok(())
 }

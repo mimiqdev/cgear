@@ -1061,6 +1061,7 @@ export type OrchestrationCommand =
       createdBy: Actor;
       creationSource: CreationSource;
       initialText?: string;
+      worktreeBaseRef?: string;
       workspaceMode?: WorkspaceMode;
       linkOrigin?: LinkOrigin;
     }

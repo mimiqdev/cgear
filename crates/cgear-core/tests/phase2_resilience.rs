@@ -229,6 +229,7 @@ async fn setup_project_and_thread(
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: None,
             link_origin: None,
         })
@@ -1272,6 +1273,7 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
         created_by: Actor::User,
         creation_source: CreationSource::Client,
         initial_text: None,
+        worktree_base_ref: None,
         workspace_mode: None,
         link_origin: None,
     })
@@ -1434,6 +1436,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         created_by: Actor::User,
         creation_source: CreationSource::Client,
         initial_text: None,
+        worktree_base_ref: None,
         workspace_mode: None,
         link_origin: None,
     })
@@ -1517,6 +1520,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         created_by: Actor::User,
         creation_source: CreationSource::Client,
         initial_text: None,
+        worktree_base_ref: None,
         workspace_mode: None,
         link_origin: None,
     })

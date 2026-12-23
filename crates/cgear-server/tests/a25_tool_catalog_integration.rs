@@ -236,6 +236,7 @@ impl Harness {
                 created_by: Actor::User,
                 creation_source: CreationSource::Client,
                 initial_text: None,
+                worktree_base_ref: None,
                 workspace_mode: Some(WorkspaceMode::Shared),
                 link_origin: None,
             })

@@ -618,6 +618,8 @@ pub enum OrchestrationCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_mode: Option<WorkspaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link_origin: Option<LinkOrigin>,

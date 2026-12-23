@@ -294,6 +294,7 @@ async fn create_thread(
             runtime_mode,
             interaction_mode: InteractionMode::Default,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: None,
             created_by: Actor::User,
             creation_source: CreationSource::Client,

@@ -71,6 +71,7 @@ async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str)
             created_by: Actor::User,
             creation_source: CreationSource::Client,
             initial_text: None,
+            worktree_base_ref: None,
             workspace_mode: None,
             link_origin: None,
         })
