@@ -30,6 +30,8 @@ import {
   reviewWriteStatus,
   saveReviewSessionAnnotation,
   saveReviewSessionDraft,
+  serializeReviewEnvironmentState,
+  subscribeReviewSessionAnnotations,
   type PersistedReviewEnvironmentState,
   type ReviewSessionDraft,
 } from "./reviewSession";
@@ -110,6 +112,101 @@ function draft(
 async function resetSession(): Promise<void> {
   await Storage.clear();
   resetReviewSessionStore();
+}
+
+
+interface FakeReviewStorage {
+  readonly data: Map<string, string>;
+  listenerCount(): number;
+  setItemCalls(): number;
+  removeItemCalls(): number;
+  resetCalls(): void;
+  remoteSet(key: string, value: string): void;
+  remoteRemove(key: string): void;
+  emitOnly(key: string | null, value: string | null): void;
+  restore(): void;
+}
+
+function installFakeReviewStorage(): FakeReviewStorage {
+  const originalGetItem = Storage.getItem;
+  const originalSetItem = Storage.setItem;
+  const originalRemoveItem = Storage.removeItem;
+  const originalClear = Storage.clear;
+  const originalKeys = Storage.keys;
+  const originalOn = Storage.on;
+  const data = new Map<string, string>();
+  const listeners = new Set<
+    (change: { key?: string | null; value?: string | null }) => void
+  >();
+  let setItemCalls = 0;
+  let removeItemCalls = 0;
+  Storage.getItem = async (key) => data.get(key) ?? null;
+  Storage.setItem = async (key, value) => {
+    setItemCalls += 1;
+    data.set(key, value);
+  };
+  Storage.removeItem = async (key) => {
+    removeItemCalls += 1;
+    data.delete(key);
+  };
+  Storage.clear = async () => {
+    data.clear();
+  };
+  Storage.keys = async () => [...data.keys()];
+  Storage.on = ((
+    _event: "change",
+    listener: (change: { key?: string | null; value?: string | null }) => void,
+  ) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }) as typeof Storage.on;
+  const emit = (key: string | null, value: string | null) => {
+    for (const listener of [...listeners]) listener({ key, value });
+  };
+  return {
+    data,
+    listenerCount: () => listeners.size,
+    setItemCalls: () => setItemCalls,
+    removeItemCalls: () => removeItemCalls,
+    resetCalls: () => {
+      setItemCalls = 0;
+      removeItemCalls = 0;
+    },
+    remoteSet: (key, value) => {
+      data.set(key, value);
+      emit(key, value);
+    },
+    remoteRemove: (key) => {
+      data.delete(key);
+      emit(key, null);
+    },
+    emitOnly: (key, value) => emit(key, value),
+    restore: () => {
+      resetReviewSessionStore();
+      Storage.getItem = originalGetItem;
+      Storage.setItem = originalSetItem;
+      Storage.removeItem = originalRemoveItem;
+      Storage.clear = originalClear;
+      Storage.keys = originalKeys;
+      Storage.on = originalOn;
+    },
+  };
+}
+
+function persistedReviewJson(
+  environmentId: string,
+  threadId: string,
+  annotations: readonly ReviewAnnotation[],
+  drafts: readonly ReviewSessionDraft[] = [],
+): string {
+  return serializeReviewEnvironmentState({
+    version: 1,
+    threads: {
+      [JSON.stringify([environmentId, threadId])]: { annotations, drafts },
+    },
+  })!;
 }
 
 describe("reviewSession store", () => {
@@ -829,4 +926,188 @@ test("an explicit local edit wins for its draft and forgetting clears unseen ent
   await forgetReviewEnvironment("env-a");
   expect(await Storage.getItem(key)).toBeNull();
   await resetSession();
+});
+
+test("merges remote annotation events and propagates deletions without writing back", async () => {
+  await resetSession();
+  const fake = installFakeReviewStorage();
+  try {
+    await hydrateReviewSession("env-a");
+    const local = annotation("local", "Local note");
+    await saveReviewSessionAnnotation(local);
+    const otherThread = annotation(
+      "other-thread",
+      "Other thread note",
+      context({ threadId: "t-2", key: "ctx-thread-two" }),
+    );
+    await saveReviewSessionAnnotation(otherThread);
+    const remote = annotation("remote", "Remote note");
+    const key = reviewSessionStorageKey("env-a");
+    const notified: number[] = [];
+    const unsubscribeLive = subscribeReviewSessionAnnotations("env-a", () => {
+      notified.push(1);
+    });
+    expect(fake.listenerCount()).toBe(1);
+
+    const threadOne = JSON.stringify(["env-a", "t-1"]);
+    const threadTwo = JSON.stringify(["env-a", "t-2"]);
+    const remoteState = (annotations: readonly ReviewAnnotation[]) =>
+      serializeReviewEnvironmentState({
+        version: 1,
+        threads: {
+          [threadOne]: { annotations, drafts: [] },
+          [threadTwo]: { annotations: [otherThread], drafts: [] },
+        },
+      })!;
+    fake.resetCalls();
+    fake.remoteSet(key, remoteState([local, remote]));
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
+    ).toEqual(["local", "remote"]);
+    expect(fake.setItemCalls()).toBe(0);
+    expect(fake.removeItemCalls()).toBe(0);
+    expect(reviewWriteStatus("env-a")).toBe("idle");
+    expect(notified).toHaveLength(1);
+    expect(
+      listReviewSessionAnnotations("env-a", "t-2").map((entry) => entry.id),
+    ).toEqual(["other-thread"]);
+
+    fake.resetCalls();
+    fake.remoteSet(key, remoteState([local]));
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
+    ).toEqual(["local"]);
+    expect(fake.setItemCalls()).toBe(0);
+    expect(notified).toHaveLength(2);
+
+    await hydrateReviewSession("env-b");
+    await saveReviewSessionAnnotation(
+      annotation("env-b-note", "B", context({ environmentId: "env-b" })),
+    );
+    fake.resetCalls();
+    fake.remoteRemove(key);
+    expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
+    expect(
+      listReviewSessionAnnotations("env-b", "t-1").map((entry) => entry.id),
+    ).toEqual(["env-b-note"]);
+    expect(fake.setItemCalls()).toBe(0);
+    unsubscribeLive();
+  } finally {
+    fake.restore();
+  }
+});
+
+test("preserves uncommitted edits and blocks late events from resurrecting deleted annotations", async () => {
+  await resetSession();
+  const fake = installFakeReviewStorage();
+  try {
+    await hydrateReviewSession("env-a");
+    const key = reviewSessionStorageKey("env-a");
+    const threadKey = JSON.stringify(["env-a", "t-1"]);
+    await saveReviewSessionDraft(draft("typing"));
+    const pending = annotation("pending", "Pending local");
+    const pendingSave = saveReviewSessionAnnotation(pending);
+    const remote = annotation("remote", "Remote note");
+    const remoteRaw = persistedReviewJson("env-a", "t-1", [remote], [
+      draft("remote typing"),
+    ]);
+    fake.remoteSet(key, remoteRaw);
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1")
+        .map((entry) => entry.id)
+        .sort(),
+    ).toEqual(["pending", "remote"]);
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      })?.text,
+    ).toBe("typing");
+    await pendingSave;
+    const persisted = parseReviewEnvironmentState(
+      "env-a",
+      fake.data.get(key) ?? null,
+    );
+    expect(
+      persisted.threads[threadKey]?.annotations
+        .map((entry) => entry.id)
+        .sort(),
+    ).toEqual(["pending", "remote"]);
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      })?.text,
+    ).toBe("typing");
+    expect(
+      persisted.threads[threadKey]?.drafts.find(
+        (entry) =>
+          entry.contextKey === "ctx-a" && entry.repositoryScopeKey === null,
+      )?.text,
+    ).toBe("typing");
+
+    await removeReviewSessionAnnotations("env-a", "t-1", ["remote", "pending"]);
+    fake.resetCalls();
+    fake.emitOnly(key, remoteRaw);
+    expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
+    expect(fake.setItemCalls()).toBe(0);
+    expect(fake.removeItemCalls()).toBe(0);
+
+    const after = annotation("after", "After delete");
+    await saveReviewSessionAnnotation(after);
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
+    ).toEqual(["after"]);
+    const reloaded = parseReviewEnvironmentState(
+      "env-a",
+      fake.data.get(key) ?? null,
+    );
+    expect(
+      reloaded.threads[threadKey]?.annotations.map((entry) => entry.id),
+    ).toEqual(["after"]);
+  } finally {
+    fake.restore();
+  }
+});
+
+test("late remote events cannot resurrect annotations deleted by another page", async () => {
+  await resetSession();
+  const fake = installFakeReviewStorage();
+  try {
+    await hydrateReviewSession("env-a");
+    const first = annotation("first", "First");
+    const second = annotation("second", "Second");
+    await saveReviewSessionAnnotation(first);
+    await saveReviewSessionAnnotation(second);
+    const key = reviewSessionStorageKey("env-a");
+    const threadKey = JSON.stringify(["env-a", "t-1"]);
+    const oldRaw = fake.data.get(key)!;
+    fake.remoteSet(key, persistedReviewJson("env-a", "t-1", [second]));
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
+    ).toEqual(["second"]);
+
+    fake.resetCalls();
+    fake.emitOnly(key, oldRaw);
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
+    ).toEqual(["second"]);
+    expect(fake.setItemCalls()).toBe(0);
+    expect(fake.removeItemCalls()).toBe(0);
+
+    await saveReviewSessionAnnotation(annotation("third", "Third"));
+    const reloaded = parseReviewEnvironmentState(
+      "env-a",
+      fake.data.get(key) ?? null,
+    );
+    expect(
+      reloaded.threads[threadKey]?.annotations.map((entry) => entry.id),
+    ).toEqual(["second", "third"]);
+  } finally {
+    fake.restore();
+  }
 });

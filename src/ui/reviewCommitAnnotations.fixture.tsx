@@ -9,7 +9,60 @@ import type {
 } from "../contracts";
 import { ClientRegistry } from "../runtime";
 import { ChangesTab } from "./ChangesTab";
+import { reviewSessionStorageKey } from "./reviewSession";
 import { RightPanel } from "./RightPanel";
+
+interface StoredReviewAnnotation {
+  id: string;
+  comment: string;
+  [key: string]: unknown;
+}
+
+interface StoredReviewThread {
+  annotations: StoredReviewAnnotation[];
+  drafts: unknown[];
+}
+
+interface StoredReviewEnvironment {
+  version: number;
+  threads: Record<string, StoredReviewThread>;
+}
+
+type ReviewStorageListener = (change: {
+  key?: string | null;
+  value?: string | null;
+}) => void;
+
+// Capture reviewSession's storage listener so tests can simulate another page
+// writing the shared environment key, without a second live engine.
+const storageChangeListeners = new Set<ReviewStorageListener>();
+const reviewStorageWrites = signal(0);
+const nativeStorageSetItem = Storage.setItem.bind(Storage);
+const nativeStorageRemoveItem = Storage.removeItem.bind(Storage);
+Storage.on = ((_event: "change", listener: ReviewStorageListener) => {
+  storageChangeListeners.add(listener);
+  return () => {
+    storageChangeListeners.delete(listener);
+  };
+}) as typeof Storage.on;
+Storage.setItem = async (key: string, value: string) => {
+  if (key.startsWith("cgear.review.session.")) {
+    reviewStorageWrites.update((count) => count + 1);
+  }
+  return nativeStorageSetItem(key, value);
+};
+Storage.removeItem = async (key: string) => {
+  if (key.startsWith("cgear.review.session.")) {
+    reviewStorageWrites.update((count) => count + 1);
+  }
+  return nativeStorageRemoveItem(key);
+};
+
+function emitReviewStorageChange(key: string, value: string): void {
+  for (const listener of [...storageChangeListeners]) {
+    listener({ key, value });
+  }
+}
 
 const THREAD_IDS = ["t-review", "t-other"] as const;
 
@@ -123,6 +176,7 @@ function ReviewCommitAnnotationsFixture() {
   const workFileContent = signal(
     "const first = 1;\nconst changed = 2;\nconst third = 3;\nconst fourth = 4;\n",
   );
+  const lastRemoteChange = signal<{ key: string; value: string } | null>(null);
 
   let holdNextDiff = false;
   let holdNextRead = false;
@@ -133,6 +187,91 @@ function ReviewCommitAnnotationsFixture() {
     revision();
     return `${ready() ? "ready" : "idle"}:${registry.activeThreadId() ?? "none"}:diffCalls=${diffCalls()}:hold=${heldCount()}:last=${lastDiffRequest()}:env=${registry.activeEnvironmentId() ?? "none"}`;
   });
+
+  const readStoredReview = async (
+    environmentId: string,
+  ): Promise<{ key: string; state: StoredReviewEnvironment }> => {
+    const key = reviewSessionStorageKey(environmentId);
+    const raw = await Storage.getItem(key);
+    if (raw === null) {
+      return { key, state: { version: 1, threads: {} } };
+    }
+    try {
+      const parsed = JSON.parse(raw) as StoredReviewEnvironment;
+      if (parsed.threads !== undefined && typeof parsed.threads === "object") {
+        return { key, state: parsed };
+      }
+    } catch {
+      // Fall through to an empty valid state for the synthetic remote write.
+    }
+    return { key, state: { version: 1, threads: {} } };
+  };
+
+  const writeRemoteReviewState = async (
+    key: string,
+    state: StoredReviewEnvironment,
+  ): Promise<void> => {
+    const raw = JSON.stringify(state);
+    await nativeStorageSetItem(key, raw);
+    lastRemoteChange.set({ key, value: raw });
+    emitReviewStorageChange(key, raw);
+  };
+
+  const simulateRemoteAdd = async () => {
+    const envId = savedEnvA();
+    if (envId === null) return;
+    const { key, state } = await readStoredReview(envId);
+    const threadKey = JSON.stringify([envId, "t-review"]);
+    const thread = state.threads[threadKey] ?? { annotations: [], drafts: [] };
+    const template =
+      thread.annotations.find((entry) => entry.id !== "remote-note") ??
+      thread.annotations[0];
+    if (template === undefined) return;
+    const remote: StoredReviewAnnotation = {
+      ...template,
+      id: "remote-note",
+      comment: "Remote note",
+    };
+    const annotations = thread.annotations.some(
+      (entry) => entry.id === remote.id,
+    )
+      ? thread.annotations.map((entry) =>
+          entry.id === remote.id ? remote : entry,
+        )
+      : [...thread.annotations, remote];
+    await writeRemoteReviewState(key, {
+      ...state,
+      threads: {
+        ...state.threads,
+        [threadKey]: { annotations, drafts: thread.drafts ?? [] },
+      },
+    });
+  };
+
+  const simulateRemoteDeleteFirst = async () => {
+    const envId = savedEnvA();
+    if (envId === null) return;
+    const { key, state } = await readStoredReview(envId);
+    const threadKey = JSON.stringify([envId, "t-review"]);
+    const thread = state.threads[threadKey];
+    if (thread === undefined || thread.annotations.length === 0) return;
+    await writeRemoteReviewState(key, {
+      ...state,
+      threads: {
+        ...state.threads,
+        [threadKey]: {
+          annotations: thread.annotations.slice(1),
+          drafts: thread.drafts ?? [],
+        },
+      },
+    });
+  };
+
+  const simulateStaleRemoteEvent = () => {
+    const stale = lastRemoteChange();
+    if (stale === null) return;
+    emitReviewStorageChange(stale.key, stale.value);
+  };
 
   const stopSupervisor = async (environmentId: string) => {
     const internalConnections = (
@@ -419,6 +558,18 @@ function ReviewCommitAnnotationsFixture() {
         >
           <Text class="text-xs">Restore File</Text>
         </Button>
+        <Button testID="fix-remote-add" onPress={() => void simulateRemoteAdd()}>
+          <Text class="text-xs">Remote Add</Text>
+        </Button>
+        <Button
+          testID="fix-remote-delete"
+          onPress={() => void simulateRemoteDeleteFirst()}
+        >
+          <Text class="text-xs">Remote Delete</Text>
+        </Button>
+        <Button testID="fix-remote-stale" onPress={() => simulateStaleRemoteEvent()}>
+          <Text class="text-xs">Stale Event</Text>
+        </Button>
         <Button
           testID="fix-hold-diff"
           onPress={() => {
@@ -449,6 +600,9 @@ function ReviewCommitAnnotationsFixture() {
       </Text>
       <Text testID="fix-read-calls" class="text-xs font-mono text-muted-foreground">
         {`${readCalls().join(",")}:held=${heldReads()}`}
+      </Text>
+      <Text testID="fix-review-writes" class="text-xs font-mono text-muted-foreground">
+        {`reviewWrites:${reviewStorageWrites()}`}
       </Text>
 
       <View class="flex-1 min-h-0 border border-border rounded-md">

@@ -519,6 +519,13 @@ function activeText(app: Awaited<ReturnType<typeof open>>): string {
   return app.texts().find((text) => text.includes("diffCalls=")) ?? "";
 }
 
+function reviewStorageWriteCount(app: Awaited<ReturnType<typeof open>>): number {
+  const text =
+    app.texts().find((entry) => entry.startsWith("reviewWrites:")) ??
+    "reviewWrites:0";
+  return Number(text.slice("reviewWrites:".length));
+}
+
 test("commit review annotates real paths, switches commits, restores focus, and sends scoped context", async () => {
   const net = makeNetwork();
   const app = await setupApp(net.routes);
@@ -1774,5 +1781,83 @@ test("corrupt persisted review storage recovers per environment without losing o
     });
   } finally {
     reopened.dispose();
+  }
+});
+
+test("live storage events merge and delete annotations without overwriting an open draft or writing back", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Local note",
+    );
+    await openDraft(
+      app,
+      "Add review comment on added line 2 in packages/web/app.ts:2",
+      "Unsaved draft",
+    );
+    await app.waitUntil(() => {
+      const raw = app.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      return raw.includes("Local note") && raw.includes("Unsaved draft");
+    });
+    await app.wait(80);
+    const writesBeforeRemote = reviewStorageWriteCount(app);
+
+    await app.press("id:fix-remote-add");
+    await app.waitFor("text:Remote note");
+    expect(app.texts().some((text) => text.includes("Local note"))).toBe(true);
+    expect(app.value("id:vcs-review-comment-input")).toBe("Unsaved draft");
+    expect(reviewStorageWriteCount(app)).toBe(writesBeforeRemote);
+
+    await app.press("id:fix-remote-delete");
+    await app.waitUntil(() =>
+      !app.texts().some((text) => text.includes("Local note")),
+    );
+    await app.waitFor("text:Remote note");
+    expect(app.value("id:vcs-review-comment-input")).toBe("Unsaved draft");
+    expect(app.texts()).toContain("packages/web/app.ts:2");
+    expect(reviewStorageWriteCount(app)).toBe(writesBeforeRemote);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a late storage event cannot resurrect a deleted annotation or rewrite storage", async () => {
+  const net = makeNetwork();
+  const app = await setupApp(net.routes);
+  try {
+    await selectScope(app, "Commit");
+    await app.waitFor("text:+const addedA = 2;");
+    await addComment(
+      app,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Local note",
+    );
+    await app.press("id:fix-remote-add");
+    await app.waitFor("text:Remote note");
+    await app.waitFor("id:vcs-review-annotation-delete-remote-note");
+    await app.press("id:vcs-review-annotation-delete-remote-note");
+    await app.waitFor("text:Remote note", { state: "gone" });
+    await app.waitUntil(() => {
+      const raw = app.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      return !raw.includes("Remote note");
+    });
+    await app.wait(80);
+    const writesAfterDelete = reviewStorageWriteCount(app);
+
+    await app.press("id:fix-remote-stale");
+    await app.wait(80);
+    expect(app.texts().some((text) => text.includes("Remote note"))).toBe(false);
+    expect(app.texts().some((text) => text.includes("Local note"))).toBe(true);
+    expect(reviewStorageWriteCount(app)).toBe(writesAfterDelete);
+    const raw = app.storage()[reviewSessionStorageKey("env-review")] ?? "";
+    expect(raw.includes("Remote note")).toBe(false);
+    expect(raw.includes("Local note")).toBe(true);
+  } finally {
+    app.dispose();
   }
 });
