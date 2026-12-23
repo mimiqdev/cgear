@@ -337,3 +337,23 @@ test("truncated previews cannot be saved and the next complete file is editable"
     app.dispose();
   }
 });
+
+test("each overwrite checks the last displayed disk revision", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.type("id:files-editor", "local edits");
+    await app.press("id:files-save");
+    await app.waitUntil(() => app.texts().includes("external version 1"));
+    await app.press("id:files-conflict-overwrite");
+    await app.waitUntil(() => app.texts().includes("external version 2"));
+    expect(app.texts().includes("save|revision-1")).toBe(true);
+    await app.press("id:files-conflict-overwrite");
+    await app.waitUntil(() => app.texts().includes("Saved README.md"));
+    expect(app.texts().includes("save|revision-2")).toBe(true);
+    expect(app.shows("id:files-conflict")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

@@ -327,7 +327,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
         })
     {
         let disk_content = existing.as_ref().and_then(|snapshot| {
-            if snapshot.truncated {
+            if snapshot.truncated || snapshot.binary {
                 None
             } else {
                 Some(snapshot.content.clone())
@@ -413,7 +413,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
             .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists)
         {
             let file = read_file(&canonical_root, &req.path)?;
-            let disk_content = if file.truncated {
+            let disk_content = if file.truncated || file.binary {
                 None
             } else {
                 Some(file.content)

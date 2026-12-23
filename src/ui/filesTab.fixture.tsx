@@ -226,6 +226,18 @@ export function FilesTabFixture() {
     return fileContent(path, content);
   };
 
+  let revision = 0;
+  registry.writeFile = async (_env, _tid, req) => {
+    record(`save|${req.expectedSha256 ?? "unconditional"}`);
+    revision += 1;
+    return {
+      path: req.path,
+      sha256: `revision-${revision}`,
+      conflict: revision < 3,
+      diskContent: `external version ${revision}`,
+    };
+  };
+
   registry.searchFiles = async (
     envId,
     threadId,

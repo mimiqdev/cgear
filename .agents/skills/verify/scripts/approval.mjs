@@ -177,6 +177,27 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         const editor = client.getByTestId("files-editor").locator("textarea");
         record("file-preview-readonly", await editor.evaluate(el => el.readOnly && el.value.startsWith("前端🔎 PreviewTarget")),
           "search opens a read-only truncated preview");
+        const editable = path.join(searchDir, "review.txt");
+        fs.writeFileSync(editable, "OriginalTarget");
+        const queryInput = client.getByTestId("files-search-input").locator("input, textarea");
+        await queryInput.fill("OriginalTarget");
+        await queryInput.press("Enter");
+        await client.getByTestId("files-search-result-" + path.relative(projectDir, editable) + ":1").click();
+        await client.getByTestId("files-preview-truncated").waitFor({ state: "detached" });
+        await editor.fill("local draft");
+        fs.writeFileSync(editable, "external edit one");
+        await client.getByTestId("files-save").click();
+        const conflict = client.getByTestId("files-conflict");
+        await conflict.getByText("external edit one", { exact: true }).waitFor();
+        fs.writeFileSync(editable, "external edit two");
+        await client.getByTestId("files-conflict-overwrite").click();
+        await conflict.getByText("external edit two", { exact: true }).waitFor();
+        const preserved = fs.readFileSync(editable, "utf8") === "external edit two" &&
+          await editor.inputValue() === "local draft";
+        await client.getByTestId("files-conflict-overwrite").click();
+        await conflict.waitFor({ state: "detached" });
+        record("file-review-conflict", preserved && fs.readFileSync(editable, "utf8") === "local draft",
+          "a second external change requires another confirmation and retains the draft");
         await changes.click();
         await branch.waitFor();
       } finally {

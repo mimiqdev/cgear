@@ -257,3 +257,16 @@ fn read_and_write_keep_workspace_path_isolation() {
     }
     assert_eq!(fs::read(&outside).unwrap(), b"secret\n");
 }
+
+#[test]
+fn binary_conflict_does_not_offer_empty_text_as_reviewed_content() {
+    let dir = TestDir::new("binary-conflict");
+    let path = dir.path().join("changed.txt");
+    fs::write(&path, b"\0binary").unwrap();
+    let mut request = write("changed.txt", "edited");
+    request.expected_sha256 = Some(sha256_hex(b"original"));
+    let result = write_file(dir.path(), request).unwrap();
+    assert!(result.conflict);
+    assert!(result.disk_content.is_none());
+    assert_eq!(fs::read(path).unwrap(), b"\0binary");
+}

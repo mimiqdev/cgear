@@ -848,7 +848,7 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
-  const save = async (force = false) => {
+  const save = async (confirmConflict = false) => {
     const env = environmentId();
     const tid = threadId();
     const file = openedFile();
@@ -863,8 +863,12 @@ export function FilesTab(props: FilesTabProps) {
     saveError.set(null);
     saveStatus.set(null);
     try {
-      const request: FileWriteRequest = { path: file.path, content };
-      if (!force && file.sha256 !== "") request.expectedSha256 = file.sha256;
+      // Confirmation only covers the disk snapshot shown in this editor.
+      const reviewed = conflict();
+      if (confirmConflict && (reviewed?.path !== file.path || reviewed.diskContent == null)) return;
+      const expectedSha256 = confirmConflict ? reviewed?.sha256 : file.sha256;
+      if (!expectedSha256) throw new Error("Reload the file before saving. Disk revision missing.");
+      const request: FileWriteRequest = { path: file.path, content, expectedSha256 };
       const result = await props.registry.writeFile(env, tid, request);
       if (
         mineSave !== saveGeneration ||
@@ -879,7 +883,7 @@ export function FilesTab(props: FilesTabProps) {
       }
       conflict.set(null);
       openedFile.set({ ...file, content, sha256: result.sha256 });
-      saveStatus.set(`Saved ${result.path}`);
+      saveStatus.set(editorValue() === content ? `Saved ${result.path}` : "Newer edits are still unsaved.");
     } catch (writeError) {
       if (
         mineSave !== saveGeneration ||
@@ -1851,7 +1855,7 @@ export function FilesTab(props: FilesTabProps) {
                     size="xs"
                     variant="danger"
                     label="Overwrite disk"
-                    disabled={saving()}
+                    disabled={saving() || openConflictContent() === null}
                     onPress={() => void save(true)}
                     testID="files-conflict-overwrite"
                   />

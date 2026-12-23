@@ -1,6 +1,7 @@
 # Workspace Git, Branches, Discard & Files
 
 The approval driver opens Files from the inspector plus menu, searches for PreviewTarget after Chinese text and an emoji, and checks the original byte count, preview limit and read-only editor.
+The same check modifies a small file twice on disk while editing. The first overwrite must show the new conflict and keep the draft. The second confirmation saves the reviewed draft.
 
 ## Sub-features
 - Git status, staged/unstaged/untracked diffs, stage/unstage, commit, and two-step per-file discard.
