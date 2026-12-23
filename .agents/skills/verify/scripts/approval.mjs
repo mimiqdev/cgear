@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
-export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, record }) {
+export async function checkApproval({ projectDir, baseUrl, observerCode, codes, evidenceDir, record }) {
   const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE || "playwright-core");
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   const pages = [];
@@ -324,6 +324,38 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
           withContext.includes("A29_pane1") && !withContext.includes("A29_pane0"),
           "only the active PTY excerpt is appended to the existing composer draft");
         await draft.fill("");
+        const observer = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        try {
+          const frames = [];
+          observer.setDefaultTimeout(10000);
+          await observer.route("**/*", route =>
+            route.request().url().startsWith(baseUrl + "/") ? route.continue() : route.abort());
+          observer.on("websocket", socket => socket.on("framesent", ({ payload }) => {
+            const frame = JSON.parse(payload.toString());
+            if (frame.type.startsWith("terminal")) frames.push(frame.type);
+          }));
+          await observer.goto(baseUrl);
+          await observer.getByPlaceholder("127.0.0.1").fill("127.0.0.1");
+          await observer.getByPlaceholder("7319").fill(new URL(baseUrl).port);
+          await observer.locator("input[type=password]").fill(observerCode);
+          await observer.getByText("Pair and connect", { exact: true }).click();
+          await observer.getByTestId("thread-" + threadId).click();
+          if (!await observer.getByTestId("right-panel-add-surface").isVisible()) {
+            await observer.getByTestId("toggle-inspector").click();
+          }
+          await observer.getByTestId("right-panel-add-surface").click();
+          await observer.getByTestId("right-panel-add-terminal").click();
+          await observer.getByTestId("terminal-access").filter({ hasText: "Read-only" }).waitFor();
+          await observer.getByText(/Process exited \(code [34]\)/).first().waitFor();
+          await observer.getByTestId("terminal-context-open").click();
+          await observer.getByTestId("terminal-context-preview").filter({ hasText: /A29_pane[01]/ }).waitFor();
+          record("terminal-observe", await observer.getByTestId("terminal-new").isDisabled() &&
+            await observer.getByTestId("terminal-close-active").isDisabled() &&
+            frames.includes("terminalObserve") && frames.every(type => ["terminalObserve", "terminalDetach"].includes(type)),
+            "read-only pairing replays PTY output without attach, resize or input");
+        } finally {
+          await observer.close();
+        }
         const openScripts = client.getByTestId("header-project-scripts");
         const verifyScript = client.getByTestId("project-script-cgear:verify");
         await openScripts.click();

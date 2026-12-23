@@ -27,6 +27,8 @@ pub enum AuthScope {
     AccessWrite,
     #[serde(rename = "preview:operate")]
     PreviewOperate,
+    #[serde(rename = "terminal:read")]
+    TerminalRead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +151,17 @@ pub enum WsClientFrame {
     },
     #[serde(rename_all = "camelCase")]
     TerminalAttach {
+        thread_id: ThreadId,
+        terminal_id: TerminalId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_generation: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after_sequence: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_history_bytes: Option<u32>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TerminalObserve {
         thread_id: ThreadId,
         terminal_id: TerminalId,
         #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-24 [A73 只读观察](a73-replay.md) 已验证 terminal:read、权限收窄、真实 PTY 续传及隔离 Chromium 第三客户端。清屏、按需重启和完整屏幕恢复待补。
+
 2026-12-24 [A29](a29-terminal.md) 终端快照行范围可追加到草稿，双 PTY 隔离通过。原生选区与结构化引用待补。
 
 2026-12-24 [A75](a75-tabs.md) 右栏已支持可配置的跨线程重开，终端不进入全局关闭栈。

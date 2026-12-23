@@ -293,6 +293,8 @@ export function TerminalTabFixture() {
         <Button testID="fix-env-b" onPress={selectEnvB}>
           <Text class="text-xs">Env B</Text>
         </Button>
+        <Button testID="fix-observe" onPress={() => currentStore()?.sessionScopes.set(["terminal:read"])}>Observe</Button>
+        <Button testID="fix-no-pty" onPress={() => currentStore()?.sessionScopes.set(["orchestration:read"])}>No access</Button>
         <Button testID="fix-fail-save" onPress={() => {
           const original = registry.setDraft.bind(registry);
           registry.setDraft = async (env, tid, text) => {

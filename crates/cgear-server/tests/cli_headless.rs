@@ -256,6 +256,7 @@ fn cli_help_and_argument_errors_exit_2() {
         &["doctor", "--bogus-flag"][..],
         &["invite", "--max-permission", "root-everything"][..],
         &["invite", "--ttl-secs", "0"][..],
+        &["invite", "--read-only-with-terminals", "--max-permission", "full-access"][..],
         &["invite", "--ttl-secs", "2592001"][..],
         &["revoke"][..],
     ] {

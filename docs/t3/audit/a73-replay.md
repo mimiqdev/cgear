@@ -14,3 +14,14 @@
 
 - `cargo test --offline -p cgear-workspace --lib pty -- --test-threads=1` 3 项、`cargo test --offline -p cgear-server --test peer_handoff_integration -- --test-threads=1` 2 项及 `nsh check && nsh test` 451 项通过。覆盖 CSI、OSC、字符串控制、替换后增量及更小历史预算。
 - 尚未实现 Ghostty 的非 ASCII C1 字节重解释、CSI 内嵌控制重放和完整屏幕还原。未改变终端读写权限。
+
+## 2026-12-24 独立观察
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 packages/contracts/src/terminal.ts、apps/server/src/auth/RpcAuthorization.ts、apps/server/src/ws.ts、apps/web/src/components/ThreadTerminalDrawer.tsx。C-Gear 保留 orchestration:operate 作为现有 PTY 操作权限。独立 terminal:read 可列出终端并通过 terminalObserve 观察既有进程。两者共用代次、字节游标、截断预算和退出帧，观察不创建进程也不改变大小。单独的 orchestration:read 不再能列出终端。
+
+- CLI `cgear invite --read-only-with-terminals` 只发放 orchestration:read 与 terminal:read。可读取整个配对环境的线程、文件及各终端输出，不限当前线程。不能与 --max-permission 同用。终端读权限不会授予写入、调整大小、附加控制、创建与关闭。
+- NSH 按票据权限重选订阅帧。失去终端读权限时清空缓存，移除快照和窗格。切为观察时保留输出，禁用操作。首次隔离 Chromium 测试发现没有 access:read 的会话自动请求 peer-links，收到 403 后丢失正常会话。现仅在持有该权限时自动加载该列表。
+- 临时 SQLite、真实 shell 和 WS 验证观察者读取退出与续传、线程归属及 HTTP/WS 操作拒绝。无头测试覆盖重配降权、窗格撤权和输入隔离。隔离 release + Web 的 drive.mjs --approval 共 88 项通过，第三个浏览器客户端通过 CLI 观察邀请码配对，读到独立 PTY 输出，确认无 terminalAttach、terminalInput 或 terminalResize。
+- 后续仍需清屏、按需重启和完整屏幕恢复。未将操作权限按 T3 单独拆分成 terminal:operate。
+
+本批全工作区 Rust 测试通过 358 项，忽略 1 项真实 CLI 探针，无编译警告。NSH 类型检查通过，全量 496 项通过。重配追加阻断输入和调整尺寸断言后，rePair 专项 7 项通过。

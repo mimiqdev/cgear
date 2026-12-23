@@ -1,5 +1,7 @@
 # T3 Code 移植设计审查
 
+2026-12-24 [A73 只读观察](audit/a73-replay.md) 已验证 terminal:read、权限收窄、真实 PTY 续传及隔离 Chromium 第三客户端。清屏、按需重启和完整屏幕恢复待补。
+
 2026-12-24 [A18 会话权限](audit/a18-session-scopes.md) 随配对和连接票据返回。客户端按环境在内存中维护授权，服务端逐次验证。运行模式上限与管理权限分别判断。
 
 2026-12-24 [A24](audit/a24-batch1.md) 在当前 schema.sql 增加 delegated_completion_delivery，任务删除时级联清理。启动时建表，doctor 检查表是否存在。适配器接受结果后，任务投递事件与出箱成功同事务提交。

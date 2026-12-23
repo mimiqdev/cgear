@@ -646,6 +646,47 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         .json()?;
     assert!(terms.as_array().unwrap().iter().any(|t| t["id"] == term_id));
 
+    let observer_invite = {
+        let mut db = srv.state.orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut db,
+            Some("terminal-observer".into()),
+            vec![cgear_contracts::AuthScope::TerminalRead],
+            RuntimeMode::ApprovalRequired,
+            600,
+        )?
+    };
+    let paired: Value = client
+        .post(&format!("{}/api/pairing/exchange", srv.base_url))
+        .json(&json!({"code": observer_invite.code, "deviceLabel": "observer"}))
+        .send().await?.error_for_status()?.json()?;
+    let observer_token = paired["accessToken"].as_str().unwrap();
+    let terminals_url = format!("{}/api/threads/{thread_id}/terminals", srv.base_url);
+    assert_eq!(client.get(&terminals_url).bearer_auth(observer_token).send().await?.status(), 200);
+    assert_eq!(client.post(&terminals_url).bearer_auth(observer_token)
+        .json(&json!({"cols":80, "rows":24})).send().await?.status(), 403);
+    assert_eq!(client.delete(&format!("{terminals_url}/{term_id}"))
+        .bearer_auth(observer_token).send().await?.status(), 403);
+    let mut observer = connect_ws(&srv.ws_url, observer_token).await?;
+    for (frame, code) in [
+        (json!({"type":"terminalAttach","threadId":thread_id,"terminalId":term_id}), "forbidden"),
+        (json!({"type":"terminalResize","terminalId":term_id,"cols":90,"rows":30}), "forbidden"),
+        (json!({"type":"terminalInput","terminalId":term_id,"data":"ignored"}), "forbidden"),
+        (json!({"type":"terminalObserve","threadId":"other","terminalId":term_id}), "terminal_not_found"),
+    ] {
+        observer.send(WsMessage::Text(frame.to_string().into())).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let Some(Ok(WsMessage::Text(raw))) = observer.next().await else { panic!("observer closed") };
+                if let WsServerFrame::Error { error, .. } = serde_json::from_str(&raw).unwrap() {
+                    assert_eq!(error.code, code);
+                    break;
+                }
+            }
+        }).await?;
+    }
+    drop(observer);
+
     let mut ws = connect_ws(&srv.ws_url, &srv.admin_token).await?;
     ws.send(WsMessage::Text(
         serde_json::to_string(&WsClientFrame::TerminalAttach {
@@ -723,8 +764,8 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     })?.into())).await?;
     let mut cursor = collected.len() as u64;
     for fresh in [false, true] {
-        let mut reader = connect_ws(&srv.ws_url, &srv.admin_token).await?;
-        reader.send(WsMessage::Text(serde_json::to_string(&WsClientFrame::TerminalAttach {
+        let mut reader = connect_ws(&srv.ws_url, observer_token).await?;
+        reader.send(WsMessage::Text(serde_json::to_string(&WsClientFrame::TerminalObserve {
             thread_id: tid.clone(),
             terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
             session_generation: Some(if fresh { "another".into() } else { term_id.clone() }),

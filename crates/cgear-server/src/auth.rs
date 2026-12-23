@@ -174,6 +174,7 @@ pub fn auth_scope_to_str(scope: AuthScope) -> &'static str {
         AuthScope::ProvidersManage => "providers:manage",
         AuthScope::AccessRead => "access:read",
         AuthScope::AccessWrite => "access:write",
+        AuthScope::TerminalRead => "terminal:read",
         AuthScope::PreviewOperate => "preview:operate",
     }
 }
@@ -186,6 +187,7 @@ pub fn default_scopes() -> Vec<AuthScope> {
         AuthScope::AccessRead,
         AuthScope::AccessWrite,
         AuthScope::PreviewOperate,
+        AuthScope::TerminalRead,
     ]
 }
 
@@ -202,11 +204,12 @@ pub struct AuthenticatedSession {
 impl AuthenticatedSession {
     pub fn has_scope(&self, scope: AuthScope) -> bool {
         self.scopes.contains(&scope)
+            || (scope == AuthScope::TerminalRead && self.scopes.contains(&AuthScope::OrchestrationOperate))
     }
 }
 
 pub fn require_scope(session: &AuthenticatedSession, scope: AuthScope) -> Result<(), AuthError> {
-    if session.scopes.contains(&scope) {
+    if session.has_scope(scope) {
         Ok(())
     } else {
         Err(AuthError::Forbidden)

@@ -375,7 +375,7 @@ test("supervisor reattaches terminals and peer subscriptions after reconnect", a
   globalThis.fetch = async (input: string | URL | Request) => {
     const url = String(input);
     if (url.endsWith("/api/ws-ticket")) {
-      return new Response(JSON.stringify({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${connections.length + 1}` }), {
+      return new Response(JSON.stringify({ scopes: ["orchestration:read", "orchestration:operate"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${connections.length + 1}` }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });

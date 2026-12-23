@@ -757,6 +757,7 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                 close_inactive(&mut socket, req_id, &err).await;
                                 break 'connection;
                             }
+                            let observing = matches!(&frame, WsClientFrame::TerminalObserve { .. });
                             match frame {
                                 WsClientFrame::Ping { ts } => {
                                     queue_frame(&out_tx, &WsServerFrame::Pong { ts });
@@ -878,8 +879,14 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                         }
                                     }
                                 }
-                                WsClientFrame::TerminalAttach { thread_id, terminal_id, session_generation, after_sequence, max_history_bytes } => {
-                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
+                                WsClientFrame::TerminalAttach { thread_id, terminal_id, session_generation, after_sequence, max_history_bytes }
+                                | WsClientFrame::TerminalObserve { thread_id, terminal_id, session_generation, after_sequence, max_history_bytes } => {
+                                    let required = if observing {
+                                        AuthScope::TerminalRead
+                                    } else {
+                                        AuthScope::OrchestrationOperate
+                                    };
+                                    if let Err(err) = require_scope(&session, required) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
                                     } else {
                                         let belongs = state

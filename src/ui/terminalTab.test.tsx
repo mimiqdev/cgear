@@ -552,3 +552,28 @@ test("a failed save after draft publication does not offer a duplicate insertion
     app.dispose();
   }
 });
+
+test("observer sees output, cannot create, close, split or resize and loses the snapshot when revoked", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-surface-term-1");
+    await app.press("id:fix-observe");
+    await app.waitFor("id:terminal-access");
+    for (const id of ["terminal-close-active", "terminal-new", "terminal-split-horizontal", "terminal-split-vertical"]) {
+      expect(app.enabled("id:" + id)).toBe(false);
+    }
+    const log = app.texts("id:fix-log")[0];
+    await app.press("id:fix-output-basic");
+    await app.waitUntil(() => app.texts().some(text => text.includes("hello red green")));
+    await app.press("id:terminal-context-open");
+    await app.waitFor("id:terminal-context-preview");
+    expect(app.texts("id:fix-log")[0]).toBe(log);
+    await app.press("id:fix-no-pty");
+    await app.waitFor("id:terminal-context-preview", { state: "gone" });
+    expect(app.shows("id:terminal-surface-term-1")).toBe(false);
+    expect(app.enabled("id:terminal-refresh")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

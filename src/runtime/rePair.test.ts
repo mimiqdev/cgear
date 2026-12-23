@@ -404,7 +404,7 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
     if (url.endsWith("/api/ws-ticket")) {
       const fresh = url.startsWith("https://");
       return json({
-        scopes: fresh ? ["orchestration:read"] : ["orchestration:read", "access:write"],
+        scopes: fresh ? ["orchestration:read", "terminal:read"] : ["orchestration:read", "access:write", "orchestration:operate"],
         expiresAt: "2027-01-01T00:00:00Z",
         ticket: fresh ? "ticket-new" : "ticket-old",
       });
@@ -528,13 +528,18 @@ test("re-pairing active environment deduplicates, updates endpoint/auth, preserv
     expect(newWs.ticket).toBe("ticket-new");
     await waitFor(() =>
       newWs.conn.frames().some((f) => f.type === "subscribePeerThread") &&
-      newWs.conn.frames().some((f) => f.type === "terminalAttach"),
+      newWs.conn.frames().some((f) => f.type === "terminalObserve"),
     );
+    await registry.resizeTerminal("env-a", "term-1", 90, 32);
+    const refused = await registry.sendTerminalInput("env-a", "term-1", "test").then(() => false, () => true);
+    expect(refused).toBe(true);
     const newFrames = newWs.conn.frames();
+    expect(newFrames.some(frame => ["terminalAttach", "terminalInput", "terminalResize"].includes(String(frame.type)))).toBe(false);
+    expect(requestsToNew.some(request => request.url.endsWith("/api/peer-links"))).toBe(false);
     expect(newFrames).toContainEqual({ type: "subscribeShell", afterSeq: 7 });
     expect(newFrames).toContainEqual({ type: "subscribeThread", threadId: "t-a" });
     expect(newFrames).toContainEqual({ type: "subscribeThread", threadId: "t-side" });
-    expect(newFrames).toContainEqual({ type: "terminalAttach", threadId: "t-a", terminalId: "term-1", maxHistoryBytes: 262144 });
+    expect(newFrames).toContainEqual({ type: "terminalObserve", threadId: "t-a", terminalId: "term-1", maxHistoryBytes: 262144 });
     expect(newFrames).toContainEqual({
       type: "subscribePeerThread",
       linkId: "link-1",

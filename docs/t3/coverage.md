@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+2026-12-24 [A73 只读观察](audit/a73-replay.md) 已验证 terminal:read、权限收窄、真实 PTY 续传及隔离 Chromium 第三客户端。清屏、按需重启和完整屏幕恢复待补。
+
 2026-12-24 [A29](audit/a29-terminal.md) 使用 NSH 0.11.0 TerminalRef.text() 冻结快照，手选行号并确认追加到草稿已通过双 PTY 验证。原生选区 DELAY 仍有效。
 
 2026-12-24 [A75](audit/a75-tabs.md) 加入跨线程重开快捷键，无头验证折叠检查器重开与历史上限。

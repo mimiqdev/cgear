@@ -516,6 +516,16 @@ export class EnvironmentSupervisor {
     return removed.length;
   }
 
+  private async subscribeTerminal(socket: RpcWebSocket, threadId: ThreadId, terminalId: TerminalId): Promise<void> {
+    const scopes = this.store.sessionScopes();
+    const cursor = this.store.terminalReplayOptions(terminalId);
+    if (scopes.includes("orchestration:operate")) {
+      await socket.terminalAttach(threadId, terminalId, cursor);
+    } else if (scopes.includes("terminal:read")) {
+      await socket.terminalObserve(threadId, terminalId, cursor);
+    }
+  }
+
   /**
    * Attaches a terminal stream. The attachment is remembered and re-sent after
    * every reconnect so the terminal keeps streaming across transport drops.
@@ -525,7 +535,7 @@ export class EnvironmentSupervisor {
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     try {
-      await socket.terminalAttach(threadId, terminalId, this.store.terminalReplayOptions(terminalId));
+      await this.subscribeTerminal(socket, threadId, terminalId);
     } catch (error) {
       if (!this.stopped) this.store.lastError.set(messageOf(error));
     }
@@ -544,6 +554,7 @@ export class EnvironmentSupervisor {
 
   async terminalInput(terminalId: TerminalId, data: string): Promise<void> {
     const socket = this.socket;
+    if (!this.store.sessionScopes().includes("orchestration:operate")) throw new Error("Terminal is read-only.");
     if (socket === null || !socket.isOpen) throw new Error("Terminal disconnected. Reconnect before sending input.");
     try {
       await socket.terminalInput(terminalId, data);
@@ -554,6 +565,7 @@ export class EnvironmentSupervisor {
   }
 
   async terminalResize(terminalId: TerminalId, cols: number, rows: number): Promise<void> {
+    if (!this.store.sessionScopes().includes("orchestration:operate")) return;
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     try {
@@ -725,6 +737,10 @@ export class EnvironmentSupervisor {
       // Publish only after checking the attempt generation. A replaced session
       // can finish its ticket request after a new pairing has taken ownership.
       this.store.sessionScopes.set(scopes);
+      if (!scopes.includes("access:read") && this.store.peerLinks().length) this.store.setPeerLinks([]);
+      if (!scopes.includes("orchestration:operate") && !scopes.includes("terminal:read")) {
+        this.store.clearTerminalBuffer();
+      }
       let socket: RpcWebSocket | null = null;
       let socketGeneration = this.connectGeneration;
       let socketScope: SocketScope | null = null;
@@ -901,7 +917,7 @@ export class EnvironmentSupervisor {
     await this.resubscribeStreams(socket, socketGeneration);
     for (const [terminalId, terminalThreadId] of this.activeTerminals) {
       if (!this.isSocketCurrent(socket, socketGeneration)) return;
-      await socket.terminalAttach(terminalThreadId, terminalId, this.store.terminalReplayOptions(terminalId));
+      await this.subscribeTerminal(socket, terminalThreadId, terminalId);
     }
   }
 
@@ -1242,6 +1258,7 @@ export class EnvironmentSupervisor {
   }
 
   private async refreshPeerLinks(generation: number): Promise<void> {
+    if (!this.store.sessionScopes().includes("access:read")) return;
     if (
       this.stopped ||
       this.authFailed ||
@@ -1306,6 +1323,7 @@ export class EnvironmentSupervisor {
     if (this.stopped || this.authFailed) return;
     this.authFailed = true;
     this.store.sessionScopes.set([]);
+    this.store.clearTerminalBuffer();
     this.running = false;
     this.loopGeneration += 1;
     this.attemptGeneration += 1;

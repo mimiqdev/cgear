@@ -422,7 +422,7 @@ test("supervisor isolates peer relay errors from host auth state and prunes only
   globalThis.fetch = async (input) => {
     const url = typeof input === "string" ? input : input.toString();
     if (url.endsWith("/api/environment")) return json(makeDescriptor("env-a", "Host A"));
-    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-a" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read", "access:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-a" });
     if (url.endsWith("/api/providers")) return json([]);
     if (url.endsWith("/api/peer-links")) {
       peerLinksFetchCount += 1;
@@ -611,7 +611,7 @@ test("stale peer-links refresh cannot resurrect a revoked link", async () => {
     const url = typeof input === "string" ? input : input.toString();
     const method = (init?.method ?? "GET").toUpperCase();
     if (url.endsWith("/api/environment")) return json(makeDescriptor("env-a", "Host A"));
-    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-a" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read", "access:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-a" });
     if (url.endsWith("/api/providers")) return json([]);
     if (url.endsWith("/api/peer-links") && method === "GET") {
       peerLinksCall += 1;
@@ -724,7 +724,7 @@ test("remote thread route resolution and approval responses always target the ex
     const headers = new Headers(init?.headers);
     if (url.startsWith("http://127.0.0.1:9301")) {
       if (url.endsWith("/api/environment")) return json(makeDescriptor("env-a", "Host A"));
-      if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-a" });
+      if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read", "access:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-a" });
       if (url.endsWith("/api/providers")) return json([]);
       if (url.endsWith("/api/peer-links")) {
         return json([makeLink("link-ab", "env-b", "Host B"), makeLink("link-ac", "env-c", "Host C")]);
@@ -737,7 +737,7 @@ test("remote thread route resolution and approval responses always target the ex
     }
     if (url.startsWith("http://127.0.0.1:9302")) {
       if (url.endsWith("/api/environment")) return json(makeDescriptor(envBDescriptorId, "Host B", envBProtocol));
-      if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-b" });
+      if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read", "access:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-b" });
       if (url.endsWith("/api/providers")) return json([]);
       if (url.endsWith("/api/peer-links")) return json([]);
       if (url.endsWith("/api/rpc/dispatch")) {

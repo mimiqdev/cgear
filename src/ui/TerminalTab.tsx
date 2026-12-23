@@ -206,6 +206,8 @@ export function TerminalTab(props: TerminalTabProps) {
   const threadId = computed(() => props.registry.activeThreadId());
   const store = computed(() => props.registry.activeStore());
 
+  const canOperate = computed(() => props.registry.hasSessionScope(environmentId(), "orchestration:operate"));
+  const canRead = computed(() => canOperate() || props.registry.hasSessionScope(environmentId(), "terminal:read"));
   const terminals = signal<TerminalSessionInfo[]>([]);
   const layout = signal<TerminalLayoutState>(createEmptyTerminalLayout());
   const layoutReady = signal(false);
@@ -357,10 +359,10 @@ export function TerminalTab(props: TerminalTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const key = env !== null && tid !== null ? terminalThreadKey(env, tid) : "";
+    const key = canRead() && env !== null && tid !== null ? terminalThreadKey(env, tid) : "";
     const requested = props.requestedTerminalId;
     if (key === currentContextKey) {
-      if (requested && env && tid) void loadTerminals(env, tid, contextEpoch);
+      if (canRead() && requested && env && tid) void loadTerminals(env, tid, contextEpoch);
       return;
     }
     currentContextKey = key;
@@ -384,7 +386,7 @@ export function TerminalTab(props: TerminalTabProps) {
       env !== null && tid !== null
         ? readTerminalLayout(storage, env, tid)
         : createEmptyTerminalLayout();
-    if (env !== null && tid !== null) {
+    if (canRead() && env !== null && tid !== null) {
       void loadTerminals(env, tid, contextEpoch);
     }
   });
@@ -651,7 +653,7 @@ export function TerminalTab(props: TerminalTabProps) {
   const refreshTerminals = () => {
     const env = environmentId();
     const tid = threadId();
-    if (env !== null && tid !== null) {
+    if (canRead() && env !== null && tid !== null) {
       void loadTerminals(env, tid, contextEpoch);
     }
   };
@@ -678,6 +680,7 @@ export function TerminalTab(props: TerminalTabProps) {
     mode: "new" | "split",
     direction: TerminalSplitDirection = "horizontal",
   ) => {
+    if (!canOperate()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || creating()) return;
@@ -721,6 +724,7 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const closeTerminal = async (terminalId: TerminalId) => {
+    if (!canOperate()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || closingId() !== null) return;
@@ -743,6 +747,7 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const requestCloseTerminal = async (terminalId: TerminalId) => {
+    if (!canOperate()) return;
     const env = environmentId();
     const tid = threadId();
     if (
@@ -786,6 +791,7 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const handleInput = (terminalId: TerminalId, data: string) => {
+    if (!canOperate()) return;
     const env = environmentId();
     if (env === null) return;
     const epoch = contextEpoch;
@@ -798,6 +804,7 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const handleResize = (terminalId: TerminalId, cols: number, rows: number) => {
+    if (!canOperate()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -845,7 +852,7 @@ export function TerminalTab(props: TerminalTabProps) {
             size="xs"
             variant="secondary"
             label={loading() ? "Refreshing…" : "Refresh"}
-            disabled={loading()}
+            disabled={!canRead() || loading()}
             onPress={refreshTerminals}
             testID="terminal-refresh"
           />
@@ -867,7 +874,7 @@ export function TerminalTab(props: TerminalTabProps) {
             label="Split right"
             accessibilityLabel={splitHorizontalLabel()}
             disabled={
-              !canSplit() || creating() || closingId() !== null || confirmingCloseId() !== null
+              !canOperate() || !canSplit() || creating() || closingId() !== null || confirmingCloseId() !== null
             }
             onPress={() => void createTerminalInLayout("split", "horizontal")}
             testID="terminal-split-horizontal"
@@ -878,7 +885,7 @@ export function TerminalTab(props: TerminalTabProps) {
             label="Split down"
             accessibilityLabel={splitVerticalLabel()}
             disabled={
-              !canSplit() || creating() || closingId() !== null || confirmingCloseId() !== null
+              !canOperate() || !canSplit() || creating() || closingId() !== null || confirmingCloseId() !== null
             }
             onPress={() => void createTerminalInLayout("split", "vertical")}
             testID="terminal-split-vertical"
@@ -888,7 +895,7 @@ export function TerminalTab(props: TerminalTabProps) {
             variant="primary"
             label={creating() ? "Creating…" : "New terminal"}
             busy={creating()}
-            disabled={creating()}
+            disabled={!canOperate() || creating()}
             onPress={() => void createTerminalInLayout("new")}
             testID="terminal-new"
           />
@@ -898,7 +905,7 @@ export function TerminalTab(props: TerminalTabProps) {
             label={closingId() !== null ? "Closing…" : "Close"}
             accessibilityLabel="Close active terminal"
             disabled={
-              activeTerminal() === null ||
+              !canOperate() || activeTerminal() === null ||
               closingId() !== null ||
               confirmingCloseId() !== null
             }
@@ -909,6 +916,11 @@ export function TerminalTab(props: TerminalTabProps) {
             testID="terminal-close-active"
           />
         </View>
+        <If when={!canOperate()}>
+          <Text testID="terminal-access" class="text-xs text-muted-foreground">
+            {canRead() ? "Read-only · Observing terminal output" : "Terminal access unavailable"}
+          </Text>
+        </If>
         <If when={contextStatus()}>
           {(status) => (
             <Text
@@ -1060,6 +1072,8 @@ export function TerminalTab(props: TerminalTabProps) {
             >
               {loading()
                 ? "Loading terminals…"
+                : !canRead() ? "Ask the host for permission to view terminals."
+                : !canOperate() ? "No terminals to observe."
                 : "No terminals yet. Create one to start an interactive shell."}
             </Text>
           </View>
@@ -1091,7 +1105,7 @@ export function TerminalTab(props: TerminalTabProps) {
                           terminalId={id()}
                           label={labelFor(id())}
                           active={layout().activeTerminalId === id()}
-                          running={entry().running}
+                          running={canOperate() && entry().running}
                           first={first()}
                           splitDirection={splitDirection()}
                           store={store() as EnvironmentStore}
@@ -1198,7 +1212,7 @@ export function TerminalTab(props: TerminalTabProps) {
                                   accessibilityLabel={`Close ${label()}`}
                                   busy={closingId() === terminalId()}
                                   disabled={
-                                    closingId() !== null || confirmingCloseId() !== null
+                                    !canOperate() || closingId() !== null || confirmingCloseId() !== null
                                   }
                                   onPress={() => void requestCloseTerminal(terminalId())}
                                   testID={`terminal-close-${terminalId()}`}

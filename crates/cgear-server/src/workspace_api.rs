@@ -1233,7 +1233,7 @@ pub(crate) async fn get_terminals(
     headers: HeaderMap,
     Path(thread_id): Path<String>,
 ) -> ApiResult<Vec<TerminalSessionInfo>> {
-    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    authenticate_with_scope(&state, &headers, AuthScope::TerminalRead)?;
     let tid = ThreadId::new(thread_id);
     ensure_thread_exists(&state, &tid)?;
     Ok(Json(state.pty_manager.list_sessions(&tid)))

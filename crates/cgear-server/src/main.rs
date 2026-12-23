@@ -94,6 +94,9 @@ struct ServeArgs {
 
 #[derive(Debug, Args)]
 struct InviteArgs {
+    /// Allow workspace reads and terminal observation only. Applies to all threads in this environment.
+    #[arg(long, conflicts_with = "max_permission")]
+    read_only_with_terminals: bool,
     #[arg(long)]
     label: Option<String>,
     /// Invite lifetime in seconds, from 1 second through 30 days.
@@ -361,11 +364,20 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
 fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
     let db_path = data_dir.join("cgear.db");
     let mut db = Database::open(&db_path)?;
+    let (scopes, mode) = if args.read_only_with_terminals {
+        use cgear_contracts::AuthScope;
+        (
+            vec![AuthScope::OrchestrationRead, AuthScope::TerminalRead],
+            RuntimeMode::ApprovalRequired,
+        )
+    } else {
+        (default_scopes(), args.max_permission)
+    };
     let invite = create_invite(
         &mut db,
         args.label,
-        default_scopes(),
-        args.max_permission,
+        scopes,
+        mode,
         args.ttl_secs,
     )?;
     if args.json {

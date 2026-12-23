@@ -1857,6 +1857,10 @@ export class RpcWebSocket {
     await this.send({ type: "terminalAttach", threadId, terminalId, ...cursor });
   }
 
+  async terminalObserve(threadId: ThreadId, terminalId: TerminalId, cursor: TerminalReplayOptions = {}): Promise<void> {
+    await this.send({ type: "terminalObserve", threadId, terminalId, ...cursor });
+  }
+
   async terminalInput(terminalId: TerminalId, data: string): Promise<void> {
     await this.send({ type: "terminalInput", terminalId, data });
   }

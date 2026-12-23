@@ -174,7 +174,9 @@ try {
   const invite = mintInvite();
   if (process.argv.includes("--approval")) {
     const { checkApproval } = await import("./approval.mjs");
-    await checkApproval({ projectDir, baseUrl, codes: [invite.code, mintInvite().code], evidenceDir, record });
+    const observer = JSON.parse(execFileSync(serverBin,
+      ["--data-dir", dataDir, "invite", "--read-only-with-terminals", "--json"], { encoding: "utf8" }));
+    await checkApproval({ projectDir, baseUrl, observerCode: observer.code, codes: [invite.code, mintInvite().code], evidenceDir, record });
     const responses = fs.readFileSync(promptLog, "utf8").split("\n").filter(line => line.startsWith("answer:"));
     record("approval-provider-once", responses.length === 1 && responses[0] === "answer:shared-check",
       "provider responses=" + responses.length);

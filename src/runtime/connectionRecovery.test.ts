@@ -492,7 +492,7 @@ test("healthy wakeup probe resubscribes streams with committed cursors without d
     if (url.endsWith("/api/environment")) {
       return json(makeDescriptor("env-wake", "Wake Host", "10.0.0.3:8080"));
     }
-    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-wake" });
+    if (url.endsWith("/api/ws-ticket")) return json({ scopes: ["orchestration:read", "orchestration:operate"], expiresAt: "2027-01-01T00:00:00Z", ticket: "ticket-wake" });
     if (url.endsWith("/api/providers") || url.endsWith("/api/peer-links")) return json([]);
     return new Response("not found", { status: 404 });
   };
@@ -643,7 +643,7 @@ test("dead half-open socket probe timeout reconnects immediately, restores main+
       return json(makeDescriptor("env-dead", "Dead Socket Host", "10.0.0.4:8080"));
     }
     if (url.endsWith("/api/ws-ticket")) {
-      return json({ scopes: ["orchestration:read"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${connections.length + 1}` });
+      return json({ scopes: ["orchestration:read", "orchestration:operate"], expiresAt: "2027-01-01T00:00:00Z", ticket: `ticket-${connections.length + 1}` });
     }
     if (url.endsWith("/api/providers")) {
       providerCalls += 1;

@@ -1389,6 +1389,7 @@ export const AUTH_SCOPES = [
   "access:read",
   "access:write",
   "preview:operate",
+  "terminal:read",
 ] as const;
 export type AuthScope = typeof AUTH_SCOPES[number];
 
@@ -1558,7 +1559,7 @@ export type WsClientFrame =
       itemId: TurnItemId;
     }
   | { type: "dispatchCommand"; requestId: string; command: OrchestrationCommand }
-  | ({ type: "terminalAttach"; threadId: ThreadId; terminalId: TerminalId } & TerminalReplayOptions)
+  | ({ type: "terminalAttach" | "terminalObserve"; threadId: ThreadId; terminalId: TerminalId } & TerminalReplayOptions)
   | { type: "terminalInput"; terminalId: TerminalId; data: string }
   | { type: "terminalResize"; terminalId: TerminalId; cols: number; rows: number }
   | { type: "terminalDetach"; terminalId: TerminalId }
