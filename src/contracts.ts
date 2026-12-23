@@ -247,6 +247,7 @@ export interface GitOperationResult {
 export type GitStackedAction = "commit" | "commit_push" | "commit_push_pr";
 
 export interface GitStackedActionRequest {
+  actionId?: string;
   action: GitStackedAction;
   expectedBranch?: string;
   resume?: { step: "push" | "pull_request"; commit: string };
@@ -1599,6 +1600,7 @@ export type WsClientFrame =
   | { type: "ping"; ts: number };
 
 export type WsServerFrame =
+  | { type: "gitActionProgress"; threadId: ThreadId; actionId: string; phase: string }
   | { type: "vcsStatus"; threadId: ThreadId; subscriptionId: string; snapshot: VcsStatusSnapshot | null }
   | { type: "pullRequestStatus"; threadId: ThreadId; subscriptionId: string; snapshot: ThreadPullRequestSnapshot }
   | { type: "shellEvent"; message: ShellStreamMessage }

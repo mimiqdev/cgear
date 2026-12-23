@@ -991,6 +991,9 @@ export class EnvironmentSupervisor {
       onVcsStatus: frame => {
         if (isCurrent()) this.store.vcsStatusStreams.apply(frame);
       },
+      onGitActionProgress: frame => {
+        if (isCurrent()) this.store.applyGitProgress(frame);
+      },
       onPullRequestStatus: frame => {
         if (isCurrent()) this.store.pullRequestStreams.apply(frame);
       },

@@ -54,6 +54,7 @@ pub struct AppState {
     pub worktrees_root: PathBuf,
     pub attachment_store: Arc<AttachmentStore>,
     pub pr_watcher: PrWatcher,
+    pub(crate) git_progress: tokio::sync::broadcast::Sender<(SessionId, ThreadId, String, String)>,
     vcs_streams: crate::vcs_stream::Streams,
     pub web_dir: Option<PathBuf>,
     pub http_client: crate::peer_http::PeerHttpClient,
@@ -112,6 +113,7 @@ impl AppState {
             worktrees_root,
             attachment_store,
             pr_watcher: PrWatcher::new(),
+            git_progress: tokio::sync::broadcast::channel(128).0,
             vcs_streams: Default::default(),
             web_dir: None,
             http_client: build_http_client(),
@@ -669,6 +671,7 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let mut shell_task: Option<JoinHandle<()>> = None;
     let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
+    let mut progress = state.git_progress.subscribe();
     let mut vcs_tasks = HashMap::<(bool, ThreadId), (String, JoinHandle<()>)>::new();
     let mut command_output_tasks: HashMap<(ThreadId, TurnItemId), JoinHandle<()>> = HashMap::new();
     let mut terminal_tasks: HashMap<TerminalId, JoinHandle<()>> = HashMap::new();
@@ -1013,6 +1016,14 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                             }
                         }
                     }
+                }
+            }
+            // Progress is advisory. Lost phases must never replay a Git mutation.
+            Ok((owner, thread_id, action_id, phase)) = progress.recv() => {
+                if owner == session.session_id {
+                    queue_frame(&out_tx, &WsServerFrame::GitActionProgress {
+                        thread_id, action_id, phase,
+                    });
                 }
             }
             maybe_out = out_rx.recv() => {

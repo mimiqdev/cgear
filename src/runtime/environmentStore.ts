@@ -103,6 +103,21 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
  * selection can never overwrite the newly selected thread.
  */
 export class EnvironmentStore {
+  private readonly gitActions = new Map<string, { threadId: ThreadId; report: (phase: string) => void }>();
+
+  watchGitAction(threadId: ThreadId, id: string, report: (phase: string) => void) {
+    const target = { threadId, report };
+    this.gitActions.set(id, target);
+    return () => {
+      if (this.gitActions.get(id) === target) this.gitActions.delete(id);
+    };
+  }
+
+  applyGitProgress(frame: Extract<WsServerFrame, { type: "gitActionProgress" }>) {
+    const target = this.gitActions.get(frame.actionId);
+    if (target && target.threadId === frame.threadId) target.report(frame.phase);
+  }
+
   readonly vcsStatusStreams = new VcsStatusStreams();
   readonly pullRequestStreams = new PullRequestStreams();
   readonly commandOutputs = new CommandOutputStreams();
@@ -908,6 +923,7 @@ export class EnvironmentStore {
 
   /** Clears all cached server data (used when an environment is forgotten). */
   reset(): void {
+    this.gitActions.clear();
     this.vcsStatusStreams.reset();
     this.pullRequestStreams.reset();
     this.commandOutputs.reset();

@@ -126,3 +126,22 @@ fn checkout_by_post_commit_hook_blocks_push() {
     assert_eq!(res.steps.last().unwrap().step, "push");
     assert_eq!(res.commit.unwrap(), r.git(&["rev-parse", "main"]));
 }
+
+#[test]
+fn progress_follows_execution_and_retry_skips_mutations() {
+    let repo = Repo::new();
+    let run = |input| {
+        let mut phases = Vec::new();
+        let request = serde_json::from_value(input).unwrap();
+        let result = stacked::run_with_progress(&repo.0, request, |phase| phases.push(phase));
+        (result, phases)
+    };
+    let (failed, phases) = run(json!({"action":"commit_push","message":"initial","stageAll":true}));
+    assert_eq!(phases, ["prepare", "stage", "commit", "push"]);
+    assert!(!failed.ok);
+    let (_, retry) = run(json!({"action":"commit_push","expectedBranch":"main",
+        "resume":{"step":"push","commit":failed.commit.unwrap()}}));
+    assert_eq!(retry, ["prepare", "push"]);
+    let (_, invalid) = run(json!({"action":"commit","message":" "}));
+    assert_eq!(invalid, ["prepare"]);
+}

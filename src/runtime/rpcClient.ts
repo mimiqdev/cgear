@@ -1810,6 +1810,7 @@ export function normalizeTransportError(error: unknown): RpcWebSocketError {
 export interface RpcWebSocketHandlers {
   onShellMessage?: (message: ShellStreamMessage) => void;
   onVcsStatus?: (frame: Extract<WsServerFrame, { type: "vcsStatus" }>) => void;
+  onGitActionProgress?: (frame: Extract<WsServerFrame, { type: "gitActionProgress" }>) => void;
   onPullRequestStatus?: (frame: Extract<WsServerFrame, { type: "pullRequestStatus" }>) => void;
   onCommandOutput?: (frame: Extract<WsServerFrame, { type: "commandOutput" }>) => void;
   onThreadMessage?: (threadId: ThreadId, message: ThreadStreamMessage) => void;
@@ -2052,6 +2053,9 @@ export class RpcWebSocket {
         break;
       case "vcsStatus":
         this.handlers.onVcsStatus?.(frame);
+        break;
+      case "gitActionProgress":
+        this.handlers.onGitActionProgress?.(frame);
         break;
       case "pullRequestStatus":
         this.handlers.onPullRequestStatus?.(frame);

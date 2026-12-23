@@ -1898,15 +1898,23 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     request: GitStackedActionRequest,
+    onProgress?: (phase: string) => void,
   ): Promise<GitStackedActionResult> {
     const connection = this.requireConnection(environmentId);
-    const result = await gitStackedActionHttp(
-      buildHttpBaseUrl(targetOf(connection.saved)),
-      connection.saved.token,
-      threadId,
-      request,
-    );
-    if (result.pullRequest !== undefined) {
+    const actionId = crypto.randomUUID();
+    const stop = onProgress && connection.store.watchGitAction(threadId, actionId, onProgress);
+    let result: GitStackedActionResult;
+    try {
+      result = await gitStackedActionHttp(
+        buildHttpBaseUrl(targetOf(connection.saved)),
+        connection.saved.token,
+        threadId,
+        onProgress ? { ...request, actionId } : request,
+      );
+    } finally {
+      stop?.();
+    }
+    if (result.pullRequest !== undefined && this.connections.get(environmentId) === connection) {
       await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
     }
     return result;

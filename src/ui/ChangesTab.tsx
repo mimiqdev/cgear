@@ -664,6 +664,15 @@ export function ChangesTab(props: ChangesTabProps) {
 
   const commitMessage = signal("");
   const commitBusy = signal(false);
+  const gitProgress = signal("");
+  const elapsedSeconds = signal(0);
+  effect(() => {
+    if (!commitBusy()) return;
+    const started = Date.now();
+    elapsedSeconds.set(0);
+    const timer = setInterval(() => elapsedSeconds.set(Math.floor((Date.now() - started) / 1000)), 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const stackedAction = signal<GitStackedAction>("commit");
   const stageAll = signal(false);
   const prTitle = signal("");
@@ -2698,6 +2707,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const mine = ++stackedGeneration;
     const active = () => mounted && mine === stackedGeneration &&
       env === environmentId() && tid === threadId();
+    gitProgress.set("Working…");
     commitBusy.set(true);
     actionError.set(null);
     if (!retry) {
@@ -2705,8 +2715,18 @@ export function ChangesTab(props: ChangesTabProps) {
       retryAction.set(null);
     }
     try {
-      const result = await props.registry.gitStackedAction(env, tid, request);
+      const result = await props.registry.gitStackedAction(env, tid, request, phase => {
+        if (!active()) return;
+        switch (phase) {
+          case "prepare": gitProgress.set("Checking branch…"); break;
+          case "stage": gitProgress.set("Staging changes…"); break;
+          case "commit": gitProgress.set("Committing…"); break;
+          case "push": gitProgress.set("Pushing…"); break;
+          case "pull_request": gitProgress.set("Checking or creating PR…"); break;
+        }
+      });
       if (!active()) return;
+      gitProgress.set("Refreshing…");
       stackedResult.set(result);
       const failed = result.steps.find(step => !step.ok)?.step;
       if (result.ok) retryAction.set(null);
@@ -4313,6 +4333,12 @@ export function ChangesTab(props: ChangesTabProps) {
                   testID="vcs-commit-submit"
                 />
               </View>
+              <If when={commitBusy()}>
+                <View class="flex-row items-center gap-2" testID="vcs-stacked-progress">
+                  <Text class="text-xs text-muted-foreground" role="status">{gitProgress()}</Text>
+                  <Text class="text-xs text-muted-foreground">{`${elapsedSeconds()}s`}</Text>
+                </View>
+              </If>
               <If when={stackedResult() !== null}>
                 <View
                   class="gap-1 rounded-md border px-2 py-1.5"

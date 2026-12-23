@@ -302,6 +302,8 @@ pub enum GitResumeStep {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStackedActionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
     pub action: GitStackedAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_branch: Option<String>,

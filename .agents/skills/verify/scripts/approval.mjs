@@ -18,6 +18,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const outputSubscriptions = [];
     const vcsFrames = [];
     const prFrames = [];
+    const progressFrames = [];
     const creations = [];
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -53,6 +54,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         });
         server.onMessage(message => {
           const frame = JSON.parse(message.toString());
+          if (frame.type === "gitActionProgress") progressFrames.push({ frame, page });
           if (page === pages[0] && frame.type === "pullRequestStatus") prFrames.push(frame);
           if (page === pages[0] && frame.type === "vcsStatus") vcsFrames.push(frame);
           if (frame.type === "commandResult" && approvalRequests.has(frame.requestId)) {
@@ -140,11 +142,20 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await actionSelect.click();
       await client.getByText("Commit & Push", { exact: true }).last().click();
       await client.getByTestId("vcs-commit-input").locator("input,textarea").fill("Commit once");
+      // Hold a real commit open so the in-flight label can be inspected before HTTP completes.
+      const hooks = path.join(projectDir, ".git", "verify-hooks");
+      fs.mkdirSync(hooks);
+      fs.writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\nsleep 2\n", {mode: 0o755});
+      git("config", "core.hooksPath", hooks);
       const submitted = client.waitForRequest(req => req.url().endsWith("/vcs/stacked-action"));
       await client.getByTestId("vcs-commit-submit").click();
       const firstRequest = (await submitted).postDataJSON();
+      const progress = client.getByTestId("vcs-stacked-progress");
+      await progress.filter({hasText: "Committing…"}).waitFor();
+      await progress.filter({hasText: "1s"}).waitFor();
       const retry = client.getByTestId("vcs-stacked-retry");
       await retry.waitFor();
+      git("config", "--unset", "core.hooksPath");
       const committed = gitRead("rev-parse", "HEAD");
       fs.appendFileSync(readme, "next change\n");
       git("add", "README.md");
@@ -153,6 +164,11 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await retry.click();
       const retryBody = (await retried).postDataJSON();
       await retry.waitFor({ state: "detached" });
+      const phases = id => progressFrames.filter(x => x.frame.actionId === id).map(x => x.frame.phase).join("/");
+      record("stacked-progress", firstRequest.actionId !== retryBody.actionId &&
+        phases(firstRequest.actionId) === "prepare/commit/push" && phases(retryBody.actionId) === "prepare/push" &&
+        progressFrames.every(x => x.page === client && x.frame.threadId === threadId) && await progress.count() === 0,
+        "commit progress and elapsed time, session isolation, push-only retry and cleanup");
       record("stacked-retry", firstRequest.expectedBranch === "external-change" &&
         retryBody.resume?.step === "push" && retryBody.resume?.commit === committed &&
         gitRead("rev-parse", "origin/external-change") === committed && gitRead("rev-parse", "HEAD") === committed &&

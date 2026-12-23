@@ -454,11 +454,23 @@ pub(crate) async fn post_vcs_stacked_action(
     Path(thread_id): Path<String>,
     payload: Result<Json<GitStackedActionRequest>, JsonRejection>,
 ) -> ApiResult<GitStackedActionResult> {
-    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let tid = ThreadId::new(thread_id);
+    let root = resolve_thread_workspace_root(&state, &tid)?;
     let root_for_invalidate = root.clone();
-    let result = tokio::task::spawn_blocking(move || cgear_workspace::stacked::run(std::path::Path::new(&root), req))
+    let action_id = req.action_id.clone();
+    if action_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128) {
+        return Err(ApiError::bad_request("Invalid action ID"));
+    }
+    let progress = state.git_progress.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        cgear_workspace::stacked::run_with_progress(std::path::Path::new(&root), req, |phase| {
+            if let Some(id) = &action_id {
+                let _ = progress.send((session.session_id.clone(), tid.clone(), id.clone(), phase.into()));
+            }
+        })
+    })
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
 

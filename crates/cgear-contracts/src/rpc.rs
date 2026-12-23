@@ -248,6 +248,12 @@ pub enum WsServerFrame {
         snapshot: Option<Box<VcsStatusSnapshot>>,
     },
     #[serde(rename_all = "camelCase")]
+    GitActionProgress {
+        thread_id: ThreadId,
+        action_id: String,
+        phase: String,
+    },
+    #[serde(rename_all = "camelCase")]
     PullRequestStatus {
         thread_id: ThreadId,
         subscription_id: String,

@@ -35,6 +35,15 @@ fn success(result: &mut GitStackedActionResult, step: &str, summary: String) {
 }
 
 pub fn run(root: &Path, req: GitStackedActionRequest) -> GitStackedActionResult {
+    run_with_progress(root, req, |_| {})
+}
+
+pub fn run_with_progress(
+    root: &Path,
+    req: GitStackedActionRequest,
+    mut report: impl FnMut(&'static str),
+) -> GitStackedActionResult {
+    report("prepare");
     let branch = vcs::current_branch(root);
     let mut result = GitStackedActionResult {
         branch: branch.clone(),
@@ -71,10 +80,12 @@ pub fn run(root: &Path, req: GitStackedActionRequest) -> GitStackedActionResult 
             ensure!(!req.message.trim().is_empty(), "Enter a commit message.");
             if req.stage_all {
                 phase = "stage";
+                report(phase);
                 vcs::git_stage_all(root)?;
                 success(&mut result, phase, "Staged all changes.".into());
             }
             phase = "commit";
+            report(phase);
             guard(root, expected, None)?;
             let committed = vcs::git_commit(root, &req.message)?;
             success(
@@ -92,6 +103,7 @@ pub fn run(root: &Path, req: GitStackedActionRequest) -> GitStackedActionResult 
             Some(GitResumeStep::PullRequest)
         ) {
             phase = "push";
+            report(phase);
             guard(root, expected, result.commit.as_deref())?;
             let mut pushed = vcs::git_push(root, false)?;
             if !pushed.ok && pushed.error_kind == Some(GitActionErrorKind::NoUpstream) {
@@ -115,6 +127,7 @@ pub fn run(root: &Path, req: GitStackedActionRequest) -> GitStackedActionResult 
             return Ok(());
         }
         phase = "pull_request";
+        report(phase);
         guard(root, expected, result.commit.as_deref())?;
         if req.resume.is_some() {
             let snapshot = forge::get_branch_pull_request(root, expected);

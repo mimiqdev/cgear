@@ -525,3 +525,24 @@ test("misrouted frames, synchronized-only hydration, peer isolation, and multi-e
   envA.reconcileThreadShell(makeThread("t1", { title: "After Reset" }));
   expect(envA.threads().map((t) => t.id)).toEqual(["t1"]);
 });
+
+test("Git progress is isolated by action, thread and environment and clears on completion", () => {
+  const store = new EnvironmentStore("a");
+  const other = new EnvironmentStore("b");
+  const phases: string[] = [];
+  const watch = () => store.watchGitAction("t", "id", phase => phases.push(phase));
+  const stop = watch();
+  const frame = { type: "gitActionProgress" as const, threadId: "t", actionId: "id", phase: "commit" };
+  other.applyGitProgress(frame);
+  store.applyGitProgress({ ...frame, threadId: "other" });
+  store.applyGitProgress({ ...frame, actionId: "other" });
+  store.applyGitProgress(frame);
+  stop();
+  store.applyGitProgress(frame);
+  watch();
+  stop();
+  store.applyGitProgress({ ...frame, phase: "push" });
+  store.reset();
+  store.applyGitProgress(frame);
+  expect(phases).toEqual(["commit", "push"]);
+});
