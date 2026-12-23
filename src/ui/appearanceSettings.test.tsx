@@ -46,6 +46,7 @@ function makeNetwork() {
         defaultRuntimeMode: "approval-required",
         defaultWorkspaceMode: "shared",
         autoTitleEnabled: true,
+        automaticGitFetchInterval: 30_000,
         piBin: null,
         codexBin: null,
         agyBin: null,

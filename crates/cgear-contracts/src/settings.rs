@@ -16,6 +16,10 @@ fn default_shared_workspace_mode() -> WorkspaceMode {
     WorkspaceMode::Shared
 }
 
+fn default_git_fetch_interval() -> u64 {
+    30_000
+}
+
 fn default_auto_title_enabled() -> bool {
     true
 }
@@ -29,6 +33,9 @@ pub struct ServerSettings {
     pub default_workspace_mode: WorkspaceMode,
     #[serde(default = "default_auto_title_enabled")]
     pub auto_title_enabled: bool,
+    /// Milliseconds between active Git status fetches. Zero disables background fetch.
+    #[serde(default = "default_git_fetch_interval")]
+    pub automatic_git_fetch_interval: u64,
     #[serde(default)]
     pub pi_bin: Option<String>,
     #[serde(default)]
@@ -51,6 +58,7 @@ impl Default for ServerSettings {
             default_runtime_mode: RuntimeMode::FullAccess,
             default_workspace_mode: WorkspaceMode::Shared,
             auto_title_enabled: true,
+            automatic_git_fetch_interval: default_git_fetch_interval(),
             pi_bin: None,
             codex_bin: None,
             agy_bin: None,

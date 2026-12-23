@@ -1518,6 +1518,7 @@ export interface ServerSettings {
   defaultRuntimeMode: RuntimeMode;
   defaultWorkspaceMode: WorkspaceMode;
   autoTitleEnabled: boolean;
+  automaticGitFetchInterval: number;
   piBin: string | null;
   codexBin: string | null;
   agyBin: string | null;

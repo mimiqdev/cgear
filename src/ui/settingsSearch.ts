@@ -28,6 +28,7 @@ export type SettingsTargetId =
   | "theme"
   | "default-runtime-mode"
   | "default-workspace-mode"
+  | "git-fetch-interval"
   | "auto-title"
   | "auto-compact-threshold"
   | "auto-compact-idle"
@@ -118,6 +119,17 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     serverField: "defaultWorkspaceMode",
     requiresEnvironment: true,
     terms: ["shared", "worktree", "git", "branch", "checkout", "isolation", "server default"],
+  },
+  {
+    id: "git-fetch-interval",
+    title: "Git fetch interval",
+    description: "Refresh remote branch status in the background",
+    section: "general",
+    targetId: "git-fetch-interval",
+    scope: "environment",
+    serverField: "automaticGitFetchInterval",
+    requiresEnvironment: true,
+    terms: ["git", "fetch", "remote", "background", "polling", "seconds"],
   },
   {
     id: "auto-title",

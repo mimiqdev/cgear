@@ -28,6 +28,8 @@ mod git_progress;
 pub mod pty;
 pub mod stacked;
 pub mod vcs;
+#[cfg(target_os = "linux")]
+pub mod vcs_watch;
 pub mod worktree;
 
 pub use checkpoint::{

@@ -65,7 +65,7 @@ impl WorkspaceGates {
     }
 }
 
-struct WorkspaceWrite(tokio::sync::OwnedRwLockReadGuard<()>);
+pub(crate) struct WorkspaceWrite(tokio::sync::OwnedRwLockReadGuard<()>);
 
 impl WorkspaceWrite {
     fn spawn<T: Send + 'static>(
@@ -79,7 +79,7 @@ impl WorkspaceWrite {
     }
 }
 
-fn writable_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+pub(crate) fn writable_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
     let permit = state
         .workspace_gates
         .gate(id)

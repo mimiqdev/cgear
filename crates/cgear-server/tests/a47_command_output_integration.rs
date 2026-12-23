@@ -1080,3 +1080,116 @@ async fn vcs_status_readers_share_local_changes_and_reconnect_with_fresh_snapsho
     srv.shutdown().await;
     Ok(())
 }
+#[tokio::test]
+async fn vcs_remote_fetch_requires_operator_and_preserves_checkout_and_fetch_head() -> Result<()> {
+    use cgear_core::SettingsStore;
+    use std::process::Command;
+    let srv = TestServer::start().await?;
+    let (_, reader) = srv.exchange_token(vec![AuthScope::OrchestrationRead], "reader")?;
+    let (_, operator) = srv.exchange_token(
+        vec![
+            AuthScope::OrchestrationRead,
+            AuthScope::OrchestrationOperate,
+        ],
+        "operator",
+    )?;
+    let (_, thread_id) = srv.create_project_and_thread("remote-watch").await?;
+    let root = srv._temp.path().join("remote-watch");
+    let upstream = srv._temp.path().join("upstream");
+    std::fs::create_dir(&upstream)?;
+    let git = |dir: &Path, args: &[&str]| -> Result<String> {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    git(&upstream, &["init", "-b", "main"])?;
+    git(&upstream, &["commit", "--allow-empty", "-m", "initial"])?;
+    git(&root, &["init", "-b", "main"])?;
+    git(
+        &root,
+        &["remote", "add", "team", upstream.to_str().unwrap()],
+    )?;
+    git(&root, &["fetch", "team"])?;
+    git(&root, &["checkout", "-B", "main", "--track", "team/main"])?;
+    let old = git(&root, &["rev-parse", "HEAD"])?;
+    let fetch_head = std::fs::read(root.join(".git/FETCH_HEAD"))?;
+    std::fs::write(root.join("local.txt"), "staged")?;
+    git(&root, &["add", "local.txt"])?;
+    git(&upstream, &["commit", "--allow-empty", "-m", "remote only"])?;
+    git(&upstream, &["tag", "remote-tag"])?;
+    let new = git(&upstream, &["rev-parse", "HEAD"])?;
+    let settings = |interval: u64| -> Result<()> {
+        let db = srv.orchestrator.db().lock().unwrap();
+        let mut value = SettingsStore::get_server_settings(db.connection())?;
+        value.automatic_git_fetch_interval = interval;
+        SettingsStore::save_server_settings(db.connection(), &value)
+    };
+    let subscribe = |id: &str| WsClientFrame::SubscribeVcsStatus {
+        thread_id: thread_id.clone(),
+        subscription_id: id.into(),
+    };
+    let mut a = srv.connect_ws(&reader).await?;
+    let timeout = Duration::from_secs(6);
+    send_frame(&mut a, &subscribe("reader")).await?;
+    assert_eq!(
+        recv_raw_json(&mut a, timeout).await?["snapshot"]["status"]["behind"],
+        0
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1300), a.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(git(&root, &["rev-parse", "team/main"])?, old);
+    settings(0)?;
+    let mut b = srv.connect_ws(&operator).await?;
+    send_frame(&mut b, &subscribe("operator")).await?;
+    assert_eq!(
+        recv_raw_json(&mut b, timeout).await?["snapshot"]["status"]["behind"],
+        0
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1300), b.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(git(&root, &["rev-parse", "team/main"])?, old);
+    settings(1000)?;
+    for receiver in [&mut a, &mut b] {
+        let change = recv_raw_json(receiver, timeout).await?;
+        assert_eq!(change["snapshot"]["status"]["behind"], 1, "{change}");
+    }
+    assert_eq!(git(&root, &["rev-parse", "team/main"])?, new);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"])?, old);
+    assert_eq!(git(&root, &["status", "--porcelain"])?, "A  local.txt");
+    assert_eq!(git(&root, &["tag"])?, "");
+    assert_eq!(std::fs::read(root.join(".git/FETCH_HEAD"))?, fetch_head);
+    send_frame(
+        &mut b,
+        &WsClientFrame::UnsubscribeVcsStatus {
+            thread_id,
+            subscription_id: "operator".into(),
+        },
+    )
+    .await?;
+    git(
+        &upstream,
+        &["commit", "--allow-empty", "-m", "after unsubscribe"],
+    )?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), a.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(git(&root, &["rev-parse", "team/main"])?, new);
+    Ok(())
+}

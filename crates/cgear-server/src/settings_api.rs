@@ -268,6 +268,9 @@ pub(crate) async fn put_settings(
     }
     let mut next: ServerSettings = serde_json::from_value(merged)
         .map_err(|err| ApiError::bad_request(format!("Invalid settings: {err}")))?;
+    if (1..1000).contains(&next.automatic_git_fetch_interval) {
+        return Err(ApiError::bad_request("Git fetch interval must be zero or at least one second."));
+    }
     provider_config::sanitize_server_settings_paths(&mut next).map_err(ApiError::bad_request)?;
     if provider_config::provider_settings_changed(&current, &next) {
         require_scope(&session, AuthScope::ProvidersManage).map_err(ApiError::from_auth)?;

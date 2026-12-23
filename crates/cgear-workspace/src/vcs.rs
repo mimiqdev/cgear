@@ -2497,3 +2497,38 @@ pub fn apply_handoff_bundle(
 pub fn file_sha256(content: &str) -> String {
     sha256_hex(content.as_bytes())
 }
+
+/// Resolve the checked-out branch's configured remote even if its tracking ref is missing.
+/// Never infer a remote from a branch name, URL, or a detached HEAD.
+pub fn status_fetch_command(root: &Path) -> Option<((PathBuf, String), Command)> {
+    let head = run_git_stdout(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    let head = head.trim();
+    if !head.starts_with("refs/heads/") {
+        return None;
+    }
+    let info = run_git_stdout(root, &["for-each-ref", "--format=%(refname)%09%(upstream:remotename)", head]).ok()?;
+    let remote = info.lines().find_map(|row| {
+        let (name, remote) = row.split_once('\t')?;
+        (name == head).then_some(remote)
+    })?;
+    if remote.is_empty() || remote == "." || !list_remote_names(root).iter().any(|name| name == remote) {
+        return None;
+    }
+    let common = run_git_stdout(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+    let common = fs::canonicalize(common.trim_end_matches(['\r', '\n'])).ok()?;
+    // Only background-update configured tracking refs. Skip mirror and custom
+    // destinations that could update local branches, tags, or checkpoint refs.
+    let specs = run_git_stdout(root, &["config", "--get-all", &format!("remote.{remote}.fetch")]).ok()?;
+    let prefix = format!("refs/remotes/{remote}/");
+    if specs.trim().is_empty() || specs.lines().any(|spec| {
+        !spec.starts_with('^') && !spec.split_once(':').is_some_and(|(_, dst)| dst.starts_with(&prefix))
+    }) {
+        return None;
+    }
+    let mut cmd = git_base_command(root);
+    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "credential.interactive=false",
+              "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-prune",
+              "--no-recurse-submodules", "--no-auto-maintenance", "--", remote])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Some(((common, remote.to_owned()), cmd))
+}

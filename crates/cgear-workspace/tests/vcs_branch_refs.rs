@@ -835,3 +835,62 @@ fn status_distinguishes_upstream_divergence_from_default_branch_commits() {
     assert!(!detached.has_upstream && !detached.is_default_ref);
     assert_eq!(detached.ahead_of_default_count, 0);
 }
+
+#[test]
+fn status_fetch_uses_the_common_repository_and_tracking_remote_only() {
+    use cgear_workspace::vcs::status_fetch_command;
+    let temp = TestDir::new("poll-target");
+    let root = temp.join("repo");
+    init_repo(&root);
+    assert!(status_fetch_command(&root).is_none());
+    commit_empty_at(&root, "2026-01-01T00:00:00Z", "initial");
+    git(&root, &["remote", "add", "team/one", "../other"]);
+    assert!(status_fetch_command(&root).is_none());
+    git(&root, &["config", "branch.main.remote", "."]);
+    git(&root, &["config", "branch.main.merge", "refs/heads/other"]);
+    assert!(status_fetch_command(&root).is_none());
+    git(&root, &["config", "branch.main.remote", "team/one"]);
+    let (key, _) = status_fetch_command(&root).unwrap();
+    assert_eq!(key.1, "team/one");
+    let worktree = temp.join("linked");
+    git(&root, &["worktree", "add", "-b", "feature", worktree.to_str().unwrap()]);
+    git(&root, &["config", "branch.feature.remote", "team/one"]);
+    git(&root, &["config", "branch.feature.merge", "refs/heads/feature"]);
+    assert_eq!(status_fetch_command(&worktree).unwrap().0, key);
+    git(&worktree, &["checkout", "--detach"]);
+    assert!(status_fetch_command(&worktree).is_none());
+    git(&root, &["config", "--add", "remote.team/one.fetch", "+refs/*:refs/*"]);
+    assert!(status_fetch_command(&root).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn head_watch_tracks_linked_checkout_replacements_index_and_common_reftable() {
+    use cgear_workspace::vcs_watch::HeadWatch;
+    use tokio::time::{Duration, timeout};
+    let temp = TestDir::new("watch");
+    let root = temp.join("main");
+    let linked = temp.join("linked");
+    init_repo(&root);
+    git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+    git(&root, &["worktree", "add", "-qb", "topic", linked.to_str().unwrap()]);
+    let tables = root.join(".git/reftable");
+    fs::create_dir(&tables).unwrap();
+    let watch = HeadWatch::open(&linked).await.unwrap();
+    let wait = || timeout(Duration::from_secs(2), watch.changed());
+    git(&root, &["switch", "-qc", "other"]);
+    assert!(timeout(Duration::from_millis(60),watch.changed()).await.is_err());
+    for name in ["one","two"] {
+        git(&linked, &["switch", "-qc", name]);
+        wait().await.unwrap().unwrap();
+    }
+    let index = HeadWatch::open(&linked).await.unwrap();
+    fs::write(linked.join("new"), "content").unwrap();
+    git(&linked, &["add", "new"]);
+    timeout(Duration::from_secs(2), index.changed()).await.unwrap().unwrap();
+    let table = HeadWatch::open(&linked).await.unwrap();
+    fs::write(tables.join("tables.list"), "table").unwrap();
+    timeout(Duration::from_secs(2), table.changed()).await.unwrap().unwrap();
+    fs::remove_dir_all(&tables).unwrap();
+    assert!(timeout(Duration::from_secs(2), table.changed()).await.unwrap().is_err());
+}

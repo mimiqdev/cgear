@@ -119,6 +119,7 @@ function makeNetwork(
         defaultRuntimeMode: "approval-required",
         defaultWorkspaceMode: "shared",
         autoTitleEnabled: true,
+        automaticGitFetchInterval: 30_000,
         piBin: null,
         codexBin: null,
         agyBin: null,
@@ -323,6 +324,49 @@ test("blocks late default-model reset error from leaking across environment swit
     await app.wait(60);
     expect(app.texts().some((t) => t.includes("delayed alpha reset failure"))).toBe(false);
     expect(app.shows("id:settings-saved-pill")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("Git fetch interval uses seconds in the form and milliseconds on the wire", async () => {
+  const writes: number[] = [];
+  const app = await open("./settingsSearch.fixture.tsx", {
+    platform: "linux", width: 1180, height: 760,
+    network: {
+      ...makeNetwork([]),
+      "PUT http://127.0.0.1:7481/api/settings": (req: { body?: string }) => {
+        const body = JSON.parse(req.body ?? "{}") as { automaticGitFetchInterval: number };
+        writes.push(body.automaticGitFetchInterval);
+        if (writes.length === 4) return { status: 403, body: { message: "Denied" } };
+        return { status: 200, body };
+      },
+    },
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.press("id:fixture-open-general");
+    await app.waitFor("id:settings-search-input");
+    await app.type("id:settings-search-input", "git fetch");
+    await app.press("id:settings-search-result-git-fetch-interval");
+    const input = "id:settings-fetch-seconds";
+    await app.waitUntil(() => app.value(input) === "30");
+    await app.press("id:settings-fetch-decrease");
+    await app.waitUntil(() => writes.length === 1);
+    expect(app.value(input)).toBe("25");
+    await app.clear(input);
+    await app.type(input, "0");
+    await app.keyboard.press("Enter");
+    await app.waitUntil(() => writes.length === 2);
+    await app.press("id:settings-fetch-increase");
+    await app.waitUntil(() => writes.length === 3);
+    await app.clear(input);
+    await app.type(input, "invalid");
+    await app.keyboard.press("Enter");
+    await app.waitUntil(() => app.value(input) === "5");
+    await app.press("id:settings-fetch-increase");
+    await app.waitUntil(() => writes.length === 4 && app.value(input) === "5");
+    expect(writes).toEqual([25000, 0, 5000, 10000]);
   } finally {
     app.dispose();
   }

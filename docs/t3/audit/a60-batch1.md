@@ -125,3 +125,14 @@ nsh test src/ui/checkpointRollback.test.tsx
 参考 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/vcs/GitVcsDriverCore.ts` 中 commitPathspecs。C-Gear 使用相对工作区的字面路径暂存、取消暂存和丢弃，避免通配符、字符类或 Git 特殊路径语法误选邻近文件。丢弃前分别检查索引和 HEAD，已暂存删除可从 HEAD 恢复。恢复命令失败直接报错，避免误删工作文件。
 
 隔离临时仓库 workspace_integration 21 项、服务端 peer_handoff_integration 5 项通过。特殊文件名操作未在浏览器实测。
+
+## 2026-12-24 订阅期间刷新上游与 Linux 目录监视
+
+本节更新上述未执行 fetch 的历史结论。核对 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/vcs/VcsStatusBroadcaster.ts` 第 996–1122、1424–1476 行、`GitVcsDriverCore.ts` 第 2782–2820、3546–3577 行、`packages/contracts/src/settings.ts` 与 `apps/web/src/components/settings/BackgroundActivitySettings.tsx`。
+
+- 环境设置 `automaticGitFetchInterval` 使用毫秒，默认 30000，0 关闭，正数至少 1000。General 页按秒编辑，支持搜索和 5 秒步进。更改在后续调度检查生效。
+- 仅有效且有操作权限的订阅可在可写线程启动抓取。首次可立即执行，按公共 Git 目录与远端共享调度，空闲和失败分别退避至 5 和 15 分钟，以配置值为下限。超时 5 分钟，退订取消所属任务。普通 HTTP 读取和仅有只读订阅者的工作区不会发起抓取。
+- 当前分支无跟踪远端、分离 HEAD、本仓跟踪、目标超出该远端跟踪命名空间的 refspec 均跳过。抓取禁用交互、钩子、标签自动跟随、递归子模块、prune、自动维护和 FETCH_HEAD 写入。
+- Linux 通过 rustix inotify 监视各检出目录的 HEAD、index、HEAD.lock 移除和本地及公共 reftable 的 tables.list。按目录监听以跨越原子替换，事件后等待 60 毫秒合并刷新。目录失效时释放监视器并限频重建。各平台都保留共享轮询，用于普通文件编辑和事件遗漏。
+- 远端刷新批次的全量回归通过 Rust 427 项、NSH 644 项、类型检查和隔离打包 Chromium `drive.mjs --approval` 137 项，含关闭抓取和恢复 30 秒的持久化。加入 Linux 监视后重跑 `vcs_branch_refs` 12 项和 `a47_command_output_integration` 的两个 `vcs_` 用例，均通过。临时仓库中上游提交改变两个订阅者看到的落后数，HEAD、暂存文件及 FETCH_HEAD 不变。结构和审计脚本通过。
+- 未覆盖公网 SSH、真实 reftable 仓库或非 Linux 原生监视。reftable 用例模拟元数据写入。未移植 T3 私有对象暂存目录、电池策略、独立分支订阅和 refsRevision。抓取对象使用本地 Git 对象库。

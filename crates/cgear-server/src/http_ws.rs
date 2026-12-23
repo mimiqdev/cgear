@@ -857,7 +857,8 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                                 let handle = if remote {
                                                     state.pr_watcher.stream(&state, root, thread_id, subscription_id.clone(), out_tx.clone())
                                                 } else {
-                                                    state.vcs_streams.start(&state, root, thread_id, subscription_id.clone(), out_tx.clone())
+                                                    state.vcs_streams.start(&state, root, thread_id, subscription_id.clone(), out_tx.clone(),
+                                                        session.has_scope(AuthScope::OrchestrationOperate).then(|| session.session_id.clone()))
                                                 };
                                                 vcs_tasks.insert(key, (subscription_id, handle));
                                             }

@@ -1649,6 +1649,21 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     await page.waitForFunction(() => document.activeElement?.closest('[data-testid="settings-custom-instructions"]'));
     record("palette-settings-focus", await page.getByTestId("settings-custom-instructions").isVisible(),
       "palette focuses the requested settings editor");
+    await settingsSearch.fill("git fetch");
+    await page.getByTestId("settings-search-result-git-fetch-interval").click();
+    const fetchSeconds = page.locator('input[data-testid="settings-fetch-seconds"], [data-testid="settings-fetch-seconds"] input');
+    const secondsBefore = await fetchSeconds.inputValue();
+    const saveInterval = async seconds => {
+      const saved = page.waitForResponse(res => res.url().endsWith("/api/settings") && res.request().method() === "PUT");
+      await fetchSeconds.fill(seconds);
+      await fetchSeconds.press("Enter");
+      const result = await saved;
+      return result.ok() && (await result.json()).automaticGitFetchInterval === Number(seconds) * 1000;
+    };
+    const off = await saveInterval("0");
+    const restored = await saveInterval("30");
+    record("git-fetch-interval", secondsBefore === "30" && off && restored,
+      "server stores off and 30 seconds in milliseconds");
     await settingsSearch.fill("notifications");
     await page.getByTestId("settings-search-result-notifications").click();
     const alerts = page.getByTestId("notification-in-app-toggle");

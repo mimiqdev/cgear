@@ -22,11 +22,16 @@ use crate::{
     workspace_api::resolve_thread_workspace_root,
 };
 
+mod remote;
+
 type Local = (GitStatusSnapshot, GitBranchesSnapshot);
 type Feed = watch::Receiver<Option<Arc<Local>>>;
 
 #[derive(Clone, Default)]
-pub(crate) struct Streams(Arc<Mutex<HashMap<String, Weak<Feed>>>>);
+pub(crate) struct Streams {
+    local: Arc<Mutex<HashMap<String, Weak<Feed>>>>,
+    remote: remote::Polls,
+}
 
 fn read_local(root: &str) -> Option<Local> {
     let status = vcs::git_status(root).ok()?;
@@ -37,7 +42,7 @@ fn read_local(root: &str) -> Option<Local> {
 
 impl Streams {
     fn feed(&self, root: String) -> (Arc<Feed>, Feed) {
-        let mut feeds = self.0.lock().expect("VCS feeds mutex poisoned");
+        let mut feeds = self.local.lock().expect("VCS feeds mutex poisoned");
         if let Some(feed) = feeds.get(&root).and_then(Weak::upgrade) {
             // A returning viewer may have just mutated the checkout. Wait for
             // the next read instead of replaying the previous viewer's snapshot.
@@ -50,7 +55,16 @@ impl Streams {
         let feed = Arc::new(rx.clone());
         feeds.insert(root.clone(), Arc::downgrade(&feed));
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            let mut watch = None;
+            #[cfg(target_os = "linux")]
+            let mut retry_at = tokio::time::Instant::now();
             loop {
+                #[cfg(target_os = "linux")]
+                if watch.is_none() && tokio::time::Instant::now() >= retry_at {
+                    watch = cgear_workspace::vcs_watch::HeadWatch::open(Path::new(&root)).await;
+                    retry_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                }
                 let path = root.clone();
                 let result = tokio::select! {
                     _ = tx.closed() => break,
@@ -61,9 +75,22 @@ impl Streams {
                 if tx.send(result.map(Arc::new)).is_err() {
                     break;
                 }
+                let refresh = async {
+                    #[cfg(target_os = "linux")]
+                    if let Some(active) = &watch {
+                        if active.changed().await.is_err() {
+                            watch = None;
+                        }
+                        // Coalesce a checkout's index and HEAD updates.
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        return;
+                    }
+                    std::future::pending::<()>().await
+                };
                 tokio::select! {
                     _ = tx.closed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    _ = refresh => {}
                 }
             }
         });
@@ -77,13 +104,21 @@ impl Streams {
         thread_id: ThreadId,
         subscription_id: String,
         out: mpsc::UnboundedSender<Message>,
+        operator: Option<cgear_contracts::SessionId>,
     ) -> JoinHandle<()> {
         let state = state.clone();
         let (feed, mut rx) = self.feed(root.clone());
+        let polls = self.remote.clone();
         tokio::spawn(async move {
             let mut previous = None;
             let mut ready = false;
-            while rx.changed().await.is_ok() {
+            let remote = polls.watch_checkout(&state, &root, &thread_id, operator, rx.clone());
+            tokio::pin!(remote);
+            loop {
+                tokio::select! {
+                    changed = rx.changed() => if changed.is_err() { break; },
+                    _ = &mut remote => break,
+                }
                 let local = rx.borrow_and_update().clone();
                 let bound = resolve_thread_workspace_root(&state, &thread_id)
                     .is_ok_and(|path| path == root);

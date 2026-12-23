@@ -310,6 +310,7 @@ const DEFAULT_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
   defaultWorkspaceMode: "shared",
   autoTitleEnabled: true,
+  automaticGitFetchInterval: 30_000,
   piBin: null,
   codexBin: null,
   agyBin: null,
@@ -753,6 +754,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   const defaultRuntimeMode = signal<RuntimeMode>(DEFAULT_SETTINGS.defaultRuntimeMode);
   const defaultWorkspaceMode = signal<WorkspaceMode>(DEFAULT_SETTINGS.defaultWorkspaceMode);
+  const fetchMs = signal(DEFAULT_SETTINGS.automaticGitFetchInterval);
+  const fetchDraft = signal("30");
   const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
   const autoCompactThresholdTokens = signal<number | null>(
     DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
@@ -861,6 +864,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     defaultRuntimeMode.set(loaded.defaultRuntimeMode);
     defaultWorkspaceMode.set(loaded.defaultWorkspaceMode);
     autoTitleEnabled.set(loaded.autoTitleEnabled);
+    fetchMs.set(loaded.automaticGitFetchInterval);
+    fetchDraft.set(String(loaded.automaticGitFetchInterval / 1000));
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
     autoCompactIdleMinutes.set(loaded.autoCompactIdleMinutes ?? null);
     customInstructions.set(loaded.customInstructions ?? "");
@@ -1324,28 +1329,49 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const saveGeneralDefaults = () => {
     const envId = activeEnvironmentId();
     if (envId === null) return;
+    const gen = loadGeneration;
     const seq = ++generalSaveSeq;
+    const sameEnvironment = () => gen === loadGeneration && envId === activeEnvironmentId();
     generalError.set(null);
     generalSuccess.set(null);
     clearSavedPill();
     enqueueSettingsWrite(async () => {
-      if (seq !== generalSaveSeq) return;
+      if (seq !== generalSaveSeq || !sameEnvironment()) return;
       try {
         const payload: ServerSettings = {
           ...settingsBase(),
           defaultRuntimeMode: defaultRuntimeMode(),
           defaultWorkspaceMode: defaultWorkspaceMode(),
           autoTitleEnabled: autoTitleEnabled(),
+          automaticGitFetchInterval: fetchMs(),
           autoCompactThresholdTokens: autoCompactThresholdTokens(),
           autoCompactIdleMinutes: autoCompactIdleMinutes(),
         };
         const saved = await props.registry.saveServerSettings(envId, payload);
+        if (!sameEnvironment()) return;
         settingsBase.set(saved);
         if (seq === generalSaveSeq) flashSavedPill();
       } catch (error) {
-        if (seq === generalSaveSeq) generalError.set(describeError(error));
+        if (seq === generalSaveSeq && sameEnvironment()) {
+          const savedMs = settingsBase().automaticGitFetchInterval;
+          if (fetchDraft() === String(fetchMs() / 1000)) fetchDraft.set(String(savedMs / 1000));
+          fetchMs.set(savedMs);
+          generalError.set(describeError(error));
+        }
       }
     });
+  };
+
+  const commitFetchInterval = (step = 0) => {
+    if (settingsLoading() || activeEnvironmentId() !== lastLoadKey) return;
+    const raw = fetchDraft().trim();
+    const value = /^\d+$/.test(raw) ? Number(raw) : fetchMs() / 1000;
+    const seconds = Math.max(0, value + step);
+    const ms = Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : fetchMs();
+    fetchDraft.set(String(ms / 1000));
+    if (ms === fetchMs()) return;
+    fetchMs.set(ms);
+    saveGeneralDefaults();
   };
 
   const saveCustomInstructions = () => {
@@ -2279,6 +2305,43 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             accessibilityLabel="Auto title enabled"
                             testID="settings-auto-title"
                           />
+                        }
+                      />
+                      <SettingsRow
+                        targetId="git-fetch-interval"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "git-fetch-interval"}
+                        onTargetRef={registerTargetRef}
+                        title="Git fetch interval"
+                        description="Refresh remote branches while Changes is open. Set to 0 to disable background fetch."
+                        control={
+                          <View class="flex-row items-center gap-1">
+                            <Button
+                              testID="settings-fetch-decrease"
+                              accessibilityLabel="Decrease Git fetch interval"
+                              class="h-7 w-7 items-center justify-center rounded-md border border-input"
+                              onPress={() => commitFetchInterval(-5)}
+                            ><Text class="text-foreground">−</Text></Button>
+                            <Input
+                              ref={(el) => registerControlRef("git-fetch-interval", el)}
+                              class="h-7 w-16 rounded-md border border-input bg-background px-2 text-xs text-foreground focus:border-ring"
+                              testID="settings-fetch-seconds"
+                              accessibilityLabel="Git fetch interval in seconds"
+                              value={fetchDraft()}
+                              onChange={({ value }) => fetchDraft.set(value)}
+                              onSubmit={() => commitFetchInterval()}
+                              onBlur={() => commitFetchInterval()}
+                              submitBehavior="submit"
+                            />
+                            <Button
+                              testID="settings-fetch-increase"
+                              accessibilityLabel="Increase Git fetch interval"
+                              class="h-7 w-7 items-center justify-center rounded-md border border-input"
+                              onPress={() => commitFetchInterval(5)}
+                            ><Text class="text-foreground">+</Text></Button>
+                            <Text class="text-xs text-muted-foreground">seconds</Text>
+                          </View>
                         }
                       />
                       <SettingsRow
