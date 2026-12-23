@@ -101,3 +101,7 @@ Menu: { setApplicationMenu() {}, popup: () => Promise.resolve() }
 2. 仅验证 `nsh test` 的 Linux/Web 平台配置与 NSH 0.11.0 运行时；未在 macOS/Windows/Linux 原生窗口实机验证菜单外观与原生宿主焦点行为（由 `Menu.popup` 改为应用内跨平台菜单后视觉统一）。
 3. 跨环境重复原始 `threadId` 的 `thread-${threadId}` testID 共享问题为既有设计，本次未改动既有 testID 约定；内部菜单动作以 `environmentId + threadId` 隔离并在集成测试中以不同 ID 覆盖。
 4. 按任务要求未修改 `verify` 脚本与共享文档，未接触线上服务、数据库，未重启服务。
+
+## 2026-12-24 主线验收
+
+隔离 Chromium `drive.mjs --approval` 117 项通过。worktree-base 通过项目右键菜单打开新建工作树，sidebar-context 验证单行和批量右键菜单可见且 Escape 保留双行选择。未验证原生平台与物理触屏。

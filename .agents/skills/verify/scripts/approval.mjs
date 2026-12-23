@@ -665,7 +665,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       git("update-ref", "refs/remotes/origin/page-00", "HEAD");
       git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/page-00");
       await client.getByTestId("project-" + projectId).hover();
-      await client.getByTestId("new-worktree-thread-" + projectId).click();
+      await client.getByTestId("project-" + projectId).click({button: "right"});
+      await client.getByTestId("sidebar-menu-project-new-worktree").click();
       await client.getByTestId("worktree-base-more").click();
       await client.getByTestId("worktree-base-refs/heads/page-52").waitFor();
       await client.getByTestId("worktree-base-search").locator("input, textarea").fill("remote-only");
@@ -1271,9 +1272,18 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const firstRow = page.getByTestId("thread-" + created.threadId);
     const secondRow = page.getByTestId("thread-" + seeded.threadId);
     const pairSelected = page.getByTestId("sidebar-bulk-count").filter({ hasText: "2 selected" });
+    await firstRow.click({button: "right"});
+    await page.getByTestId("sidebar-menu-thread-select").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("sidebar-menu-thread-select").waitFor({state:"detached"});
     await firstRow.click();
     await secondRow.click({ modifiers: ["ControlOrMeta"] });
     await pairSelected.waitFor();
+    await firstRow.click({button: "right"});
+    await page.getByTestId("sidebar-menu-bulk-delete").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByTestId("sidebar-menu-bulk-delete").waitFor({state:"detached"});
+    record("sidebar-context", await pairSelected.isVisible(), "right click opens thread and selection menus and Escape preserves the selection");
     const beforeDelete = threadDeletes;
     await page.getByTestId("sidebar-bulk-delete").click();
     await page.getByTestId("delete-threads-cancel").click();

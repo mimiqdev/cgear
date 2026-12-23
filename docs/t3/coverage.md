@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+2026-12-24 [A01/A02 侧栏菜单](audit/a02-context-menu.md) 改用 nsh/base ContextMenu。隔离 Chromium 验证项目右键打开工作树对话框、单行和选区菜单、Escape 后保留选择。物理触屏与原生宿主待验。
+
 2026-12-24 [B44 项目目录扫描](audit/b44-folders.md) 已通过隔离 HTTP 和 Chromium 验证。设置页按已登记项目读取内部仓库和工作区文件中的目录，不改变访问范围。多仓任务目录创建、绑定和清理待补。
 
 2026-12-24 [A72 终端查找](audit/a72-find.md) 可在活动窗格的冻结快照中查找、循环定位和手动刷新。隔离 Chromium 已验证真实 PTY 输出、窗格隔离和 Escape 关闭。 DELAY 原生滚动和高亮。对照 T3 Code 739704f1 的 ThreadTerminalDrawer.tsx 与 terminal-ghostty/src/surface.ts，NSH 0.11.0 的 TerminalRef.text() 只能读取当前文本，新增输出不改变已捕获结果。建议开放命中范围、变更通知和 reveal 接口，再测实时更新、定位高亮、只读不写入和换代清理。
