@@ -11,12 +11,12 @@
 
 ## Phase 1 — Git / PR / Diff 闭环
 
-- [ ] **A60 Git 基本操作**：补齐 `git init`、`git pull`、`git push`（含上游跟踪设置）接口与 UI 入口。
-- [ ] **A61 Git 组合操作**：支持 `Commit` / `Commit + Push` / `Commit + Push + Create PR` 连续动作、分阶段结果反馈，以及钩子失败/远程拒绝错误分类。
-- [ ] **A62 分支选择**：支持列出本地 + 远程引用（`refs/heads` + `refs/remotes`）、按来源筛选、搜索过滤与强制刷新。
-- [ ] **A64 检查点对比**：支持读取指定轮次区间与整条线程的 Checkpoint Diff，并在 Diff 面板按轮次切换查看差异。
-- [ ] **A65 本地代码审阅**：支持分支提交列表、按合并基点（Branch vs Base）或单次提交比较、忽略空白（`-w`）及并排视图（Split Diff）。
-- [ ] **A68 线程 PR 与 CI**：将后端已有的 PR 创建、CI 日志查看、CI 重跑能力完整接入前端 UI（PR 详情/操作抽屉或弹窗）。
+- [x] **A60 Git 基本操作** (`240941b`)：补齐 `git init`、`git pull`、`git push`（含上游跟踪设置）接口与 UI 入口。
+- [x] **A61 Git 组合操作** (`240941b`)：支持 `Commit` / `Commit + Push` / `Commit + Push + Create PR` 连续动作、分阶段结果反馈，以及钩子失败/远程拒绝错误分类。
+- [x] **A62 分支选择** (`240941b`)：支持列出本地 + 远程引用（`refs/heads` + `refs/remotes`）、按来源筛选、搜索过滤与强制刷新。
+- [x] **A64 检查点对比** (`240941b`)：支持读取指定轮次区间与整条线程的 Checkpoint Diff，并在 Diff 面板按轮次切换查看差异。
+- [x] **A65 本地代码审阅** (`240941b`)：支持分支提交列表、按合并基点（Branch vs Base）或单次提交比较、忽略空白（`-w`）及并排视图（Split Diff）。
+- [x] **A68 线程 PR 与 CI** (`240941b`)：将后端已有的 PR 创建、CI 日志查看、CI 重跑能力完整接入前端 UI（PR 详情/操作抽屉或弹窗）。
 
 ---
 
