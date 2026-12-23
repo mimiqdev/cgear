@@ -197,6 +197,21 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       await page.getByText("nested-check", {exact:true}).filter({ visible: true }).first().click();
       await rootRow.waitFor({state:"detached"});
       record("checkpoint-filter", await nestedRow.isVisible(), "only the selected nested patch remains");
+      const rangeResponse = page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname.endsWith("/" + threadId + "/checkpoints/diff") &&
+          url.searchParams.get("fromTurnCount") === "0" && url.searchParams.get("toTurnCount") === "1";
+      });
+      await page.getByTestId("checkpoint-mode-turn-range").click();
+      const range = await (await rangeResponse).json();
+      await nestedRow.waitFor();
+      record("checkpoint-range", range.toTurnCount === 1 && range.repositories?.length === 2 &&
+        await rootRow.count() === 0, "range 0 to 1 preserves repository selection");
+      const endpoint = "threads/" + threadId + "/checkpoints/diff?";
+      const empty = await request(endpoint + "fromTurnCount=1&toTurnCount=1");
+      const beyond = await fetch(baseUrl + "/api/" + endpoint + "fromTurnCount=0&toTurnCount=2", {headers});
+      record("checkpoint-bounds", empty.diff === "" && empty.repositories === undefined && beyond.status === 400,
+        "equal range returns no patch and a future endpoint is rejected");
       await toggle.click();
       if (wasOpen) await toggle.click();
     }

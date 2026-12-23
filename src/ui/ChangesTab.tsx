@@ -1002,20 +1002,29 @@ export function ChangesTab(props: ChangesTabProps) {
       title: `${entry.gitRef} (${formatClock(entry.createdAt)})`,
     })),
   );
-  const checkpointTurnItems = computed(() => {
-    const count = capturedCheckpoints().length;
-    const items: Array<{ value: string; title: string }> = [
-      { value: "0", title: "Turn 0 (base)" },
-    ];
-    for (let i = 1; i <= count; i += 1) {
-      const cp = capturedCheckpoints()[i - 1];
-      items.push({
-        value: String(i),
-        title: cp !== undefined ? `Turn ${i} (${formatClock(cp.createdAt)})` : `Turn ${i}`,
-      });
-    }
-    return items;
+  // The server indexes checkpoints by terminal run ordinal. Missing captures
+  // leave holes and must never renumber a later run.
+  const checkpointTurns = computed(() => {
+    const detail = store()?.activeThreadDetail();
+    if (!detail || detail.thread.id !== threadId()) return [];
+    const byRun = new Map(capturedCheckpoints().map((cp) => [cp.runId, cp] as const));
+    return detail.runs.flatMap((run) => {
+      const cp = byRun.get(run.id);
+      if (!cp || run.ordinal <= 0 || run.status === "queued" || run.status === "running") return [];
+      return [{ ordinal: run.ordinal, createdAt: cp.createdAt }];
+    }).sort((a, b) => a.ordinal - b.ordinal);
   });
+  const lastCheckpointTurn = computed(() => {
+    const turns = checkpointTurns();
+    return turns[turns.length - 1]?.ordinal ?? 0;
+  });
+  const checkpointTurnItems = computed(() => [
+    { value: "0", title: "Turn 0 (base)" },
+    ...checkpointTurns().map(({ ordinal, createdAt }) => ({
+      value: String(ordinal),
+      title: `Turn ${ordinal} (${formatClock(createdAt)})`,
+    })),
+  ]);
   const checkpointCompareItems = computed(() => {
     const target = selectedCheckpointRef();
     return [
@@ -1052,7 +1061,7 @@ export function ChangesTab(props: ChangesTabProps) {
     const mode = checkpointMode();
     if (mode === "full_thread") {
       const td = checkpointTurnDiff();
-      const total = capturedCheckpoints().length;
+      const total = lastCheckpointTurn();
       const to = td !== null ? td.toTurnCount : total;
       return `Full thread (turns 0 → ${to})`;
     }
@@ -1364,14 +1373,14 @@ export function ChangesTab(props: ChangesTabProps) {
     if (checkpointCompareRef() === nextRef) {
       checkpointCompareRef.set(WORKING_TREE_COMPARE_VALUE);
     }
-    const count = available.length;
+    const count = lastCheckpointTurn();
     if (checkpointToTurn() === 0 || checkpointToTurn() > count) {
       checkpointToTurn.set(count);
     }
     if (checkpointFromTurn() > checkpointToTurn()) {
       checkpointFromTurn.set(0);
     }
-    if (count === 0) {
+    if (available.length === 0) {
       diff.set(null);
       checkpointTurnDiff.set(null);
       checkpointRepositoryKey.set(null);
@@ -1415,7 +1424,7 @@ export function ChangesTab(props: ChangesTabProps) {
       return;
     }
     if (next === "turn_range") {
-      const count = available.length;
+      const count = lastCheckpointTurn();
       const to = checkpointToTurn() === 0 || checkpointToTurn() > count ? count : checkpointToTurn();
       const from = checkpointFromTurn() > to ? 0 : checkpointFromTurn();
       checkpointFromTurn.set(from);
@@ -1668,8 +1677,8 @@ export function ChangesTab(props: ChangesTabProps) {
           selectedCheckpointRef.set(nextRef);
           if (mode === "background") clearSelectedDiff();
         }
-        if (checkpointToTurn() === 0 || checkpointToTurn() > captured.length) {
-          checkpointToTurn.set(captured.length);
+        if (checkpointToTurn() > lastCheckpointTurn()) {
+          checkpointToTurn.set(lastCheckpointTurn());
         }
         if (checkpointFromTurn() > checkpointToTurn()) {
           checkpointFromTurn.set(0);
@@ -2701,7 +2710,7 @@ export function ChangesTab(props: ChangesTabProps) {
               <Text class="text-xs text-muted-foreground" testID="checkpoint-full-thread-summary">
                 {capturedCheckpoints().length === 0
                   ? "No captured checkpoints yet."
-                  : `Showing full thread changes across ${capturedCheckpoints().length} turn${capturedCheckpoints().length === 1 ? "" : "s"}.`}
+                  : `Showing full thread changes through turn ${checkpointTurnDiff()?.toTurnCount ?? lastCheckpointTurn()}.`}
               </Text>
             </If>
             <If when={checkpointMode() === "turn_range"}>
@@ -2714,7 +2723,7 @@ export function ChangesTab(props: ChangesTabProps) {
                     onChange={({ value }) => {
                       if (value !== null) selectCheckpointFromTurn(value);
                     }}
-                    disabled={capturedCheckpoints().length === 0}
+                    disabled={checkpointTurns().length === 0}
                     accessibilityLabel="From turn ordinal"
                     trigger={
                       <SelectTrigger
@@ -2737,7 +2746,7 @@ export function ChangesTab(props: ChangesTabProps) {
                     onChange={({ value }) => {
                       if (value !== null) selectCheckpointToTurn(value);
                     }}
-                    disabled={capturedCheckpoints().length === 0}
+                    disabled={checkpointTurns().length === 0}
                     accessibilityLabel="To turn ordinal"
                     trigger={
                       <SelectTrigger

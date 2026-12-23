@@ -60,7 +60,6 @@ pub fn baseline_checkpoint_ref(thread_id: &ThreadId) -> String {
 }
 
 const NESTED_REPO_SKIP_NAMES: &[&str] = &[".git", "node_modules", "target", ".nsh"];
-const NESTED_REPO_MAX_DEPTH: usize = 6;
 
 /// Discover nested Git repositories inside `root_path` (excluding `root_path` itself).
 /// Returns `(canonical_repo_path, posix_relative_path)` sorted by `relative_path`.
@@ -69,11 +68,8 @@ pub fn discover_nested_git_repositories(root_path: impl AsRef<Path>) -> Vec<(Pat
         return Vec::new();
     };
     let mut found = Vec::new();
-    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root, String::new(), 0)];
-    while let Some((dir, rel, depth)) = stack.pop() {
-        if depth >= NESTED_REPO_MAX_DEPTH {
-            continue;
-        }
+    let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
+    while let Some((dir, rel)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -98,7 +94,7 @@ pub fn discover_nested_git_repositories(root_path: impl AsRef<Path>) -> Vec<(Pat
                 let canonical = fs::canonicalize(&path).unwrap_or(path);
                 found.push((canonical, child_rel));
             } else {
-                stack.push((path, child_rel, depth + 1));
+                stack.push((path, child_rel));
             }
         }
     }
@@ -483,21 +479,81 @@ pub fn diff_checkpoint_refs_with_excludes(
     }
 }
 
+fn checkpoint_ref_exists(repo_root: &Path, git_ref: &str) -> bool {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    let spec = format!("{trimmed}^{{tree}}");
+    git_succeeds(repo_root, &["rev-parse", "--verify", "--quiet", &spec])
+}
+
+/// Resolve which checkpoint the repository should diff from.
+///
+/// Returns `None` when the repository was not tracked in the requested range (it has no
+/// checkpoint at `to_ref` and no evidence of earlier checkpoints), so a repository added after
+/// the range does not fail older diffs. A repository missing a checkpoint it should have returns
+/// an explicit error instead of being silently dropped.
 fn resolve_repo_from_ref(
     repo_root: &Path,
+    repo_label: &str,
     thread_id: &ThreadId,
     explicit_from_ref: Option<&str>,
+    to_ref: &str,
     first_ref: &str,
-) -> Result<String> {
-    if let Some(explicit) = explicit_from_ref {
-        return Ok(explicit.to_owned());
+    require_to_ref: bool,
+) -> Result<Option<String>> {
+    let to = to_ref.trim();
+    if to.is_empty() || to.starts_with('-') {
+        bail!("invalid to checkpoint ref: {to_ref}");
     }
+    let explicit = explicit_from_ref.map(str::trim);
+    if let Some(from) = explicit
+        && (from.is_empty() || from.starts_with('-'))
+    {
+        bail!("invalid from checkpoint ref: {}", from);
+    }
+
     let baseline = baseline_checkpoint_ref(thread_id);
-    let baseline_tree = format!("{baseline}^{{tree}}");
-    if git_succeeds(repo_root, &["rev-parse", "--verify", "--quiet", &baseline_tree]) {
-        return Ok(baseline);
+    let baseline_exists = checkpoint_ref_exists(repo_root, &baseline);
+    let explicit_exists = explicit.is_some_and(|from| checkpoint_ref_exists(repo_root, from));
+    let first_exists = checkpoint_ref_exists(repo_root, first_ref);
+    let to_exists = checkpoint_ref_exists(repo_root, to);
+
+    if !to_exists {
+        if require_to_ref || baseline_exists || explicit_exists || first_exists {
+            bail!(
+                "checkpoint diff unavailable for repository {repo_label}: checkpoint ref {to} does not exist"
+            );
+        }
+        return Ok(None);
     }
-    checkpoint_base_ref(repo_root, first_ref)
+
+    let from = if let Some(from) = explicit {
+        if explicit_exists {
+            from.to_owned()
+        } else if baseline_exists {
+            bail!(
+                "checkpoint diff unavailable for repository {repo_label}: checkpoint ref {from} does not exist"
+            );
+        } else {
+            // The repository did not exist at the range start: everything in it was added in
+            // this range.
+            EMPTY_TREE_SHA.to_owned()
+        }
+    } else if baseline_exists {
+        baseline
+    } else if first_exists {
+        checkpoint_base_ref(repo_root, first_ref.trim()).map_err(|err| {
+            anyhow::anyhow!("failed to resolve baseline for repository {repo_label}: {err}")
+        })?
+    } else {
+        // No baseline or earlier checkpoint exists in this repository: it was created during
+        // the thread, so diff its whole snapshot against the empty tree.
+        EMPTY_TREE_SHA.to_owned()
+    };
+
+    Ok(Some(from))
 }
 
 /// Diff a thread's workspace across the root Git repository (when present) and any nested Git
@@ -519,7 +575,30 @@ pub fn diff_thread_repositories(
     if root_is_git.is_none() && nested.is_empty() {
         bail!("{} is not a Git repository", root_path.as_ref().display());
     }
-    let exclude_paths: Vec<String> = nested.iter().map(|(_, rel)| rel.clone()).collect();
+
+    let mut nested_ranges = Vec::new();
+    for (nested_root, rel_path) in nested {
+        let label = format!("{rel_path} ({})", nested_root.display());
+        let resolved = resolve_repo_from_ref(
+            &nested_root,
+            &label,
+            thread_id,
+            explicit_from_ref,
+            to_ref,
+            first_ref,
+            false,
+        )
+        .map_err(|err| {
+            anyhow::anyhow!("failed to resolve checkpoint range for repository {label}: {err}")
+        })?;
+        if let Some(from_ref) = resolved {
+            nested_ranges.push((nested_root, rel_path, from_ref));
+        }
+    }
+    let exclude_paths: Vec<String> = nested_ranges
+        .iter()
+        .map(|(_, rel_path, _)| rel_path.clone())
+        .collect();
 
     let mut repositories = Vec::new();
     let mut combined = String::new();
@@ -527,14 +606,28 @@ pub fn diff_thread_repositories(
     let mut truncated = false;
 
     if let Some(root) = root_is_git {
-        let root_from = resolve_repo_from_ref(&root, thread_id, explicit_from_ref, first_ref)?;
+        let label = format!("{} (workspace root)", root.display());
+        let root_from = resolve_repo_from_ref(
+            &root,
+            &label,
+            thread_id,
+            explicit_from_ref,
+            to_ref,
+            first_ref,
+            true,
+        )
+        .map_err(|err| {
+            anyhow::anyhow!("failed to resolve checkpoint range for repository {label}: {err}")
+        })?
+        .expect("workspace root always resolves when to ref is required");
         let (root_diff, root_truncated) = diff_checkpoint_refs_with_excludes(
             &root,
             &root_from,
             Some(to_ref),
             ignore_whitespace,
             &exclude_paths,
-        )?;
+        )
+        .map_err(|err| anyhow::anyhow!("failed to diff repository {label}: {err}"))?;
         truncated = root_truncated;
 
         let root_name = root
@@ -544,7 +637,7 @@ pub fn diff_thread_repositories(
             .unwrap_or("workspace")
             .to_owned();
 
-        if !root_diff.is_empty() || nested.is_empty() {
+        if !root_diff.is_empty() || nested_ranges.is_empty() {
             remaining_bytes = remaining_bytes.saturating_sub(root_diff.len());
             combined.push_str(&root_diff);
             repositories.push(ThreadTurnRepositoryDiff {
@@ -556,25 +649,16 @@ pub fn diff_thread_repositories(
         }
     }
 
-    let to_tree_spec = format!("{to_ref}^{{tree}}");
-    for (nested_root, rel_path) in nested {
-        if !git_succeeds(&nested_root, &["rev-parse", "--verify", "--quiet", &to_tree_spec]) {
-            continue;
-        }
-        let Ok(nested_from) =
-            resolve_repo_from_ref(&nested_root, thread_id, explicit_from_ref, first_ref)
-        else {
-            continue;
-        };
-        let Ok((mut nested_diff, nested_truncated)) = diff_checkpoint_refs_with_excludes(
+    for (nested_root, rel_path, nested_from) in nested_ranges {
+        let label = format!("{rel_path} ({})", nested_root.display());
+        let (mut nested_diff, nested_truncated) = diff_checkpoint_refs_with_excludes(
             &nested_root,
             &nested_from,
             Some(to_ref),
             ignore_whitespace,
             &[],
-        ) else {
-            continue;
-        };
+        )
+        .map_err(|err| anyhow::anyhow!("failed to diff repository {label}: {err}"))?;
         if nested_diff.is_empty() {
             continue;
         }

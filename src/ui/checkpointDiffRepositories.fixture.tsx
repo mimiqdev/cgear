@@ -65,7 +65,13 @@ function makeThread(id: string): ThreadShell {
 function makeDetail(thread: ThreadShell): ThreadDetail {
   return {
     thread,
-    runs: [],
+    runs: (thread.id === "t-multi" ? ["m1", "m2"] : [thread.id.slice(2, 3) + "1"]).map((suffix, i) => ({
+      id: "run-" + suffix, threadId: thread.id, ordinal: i === 0 ? 1 : 3,
+      status: "completed" as const, providerInstanceId: thread.providerInstanceId,
+      modelSelection: thread.modelSelection, runtimeMode: thread.runtimeMode,
+      interactionMode: thread.interactionMode, createdBy: thread.createdBy, creationSource: thread.creationSource,
+      requestedAt: thread.createdAt, startedAt: thread.createdAt, completedAt: thread.updatedAt, error: null,
+    })),
     items: [],
     pendingRequests: [],
     delegatedTasks: [],
@@ -135,7 +141,7 @@ function responseFor(
     return {
       threadId,
       fromTurnCount: 0,
-      toTurnCount: 2,
+      toTurnCount: 3,
       diff: `${API_DIFF}\n${WEB_DIFF}`,
       truncated: false,
       repositories: multiRepositories(),
@@ -153,11 +159,11 @@ function responseFor(
       ],
     };
   }
-  if (from === 0 && to === 2) {
+  if (from === 0 && to === 3) {
     return {
       threadId,
       fromTurnCount: 0,
-      toTurnCount: 2,
+      toTurnCount: 3,
       diff: RANGE_ONLY_DIFF,
       truncated: false,
       repositories: [

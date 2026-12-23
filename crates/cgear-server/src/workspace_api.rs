@@ -1,5 +1,6 @@
 //! Phase 2 workspace HTTP adapters: VCS/diff, checkpoints, scoped filesystem, and PTY sessions.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -19,9 +20,9 @@ use cgear_contracts::{
     GitStackedAction, GitStackedActionRequest, GitStackedActionResult, GitStackedStepResult,
     GitStatusSnapshot, IgnoredFilesResult, OrchestrationCommand, ProjectId,
     ProjectScriptsSnapshot,
-    PullRequestCreateRequest, PullRequestInfo, RunId, TerminalCreateRequest, TerminalId,
+    PullRequestCreateRequest, PullRequestInfo, RunId, RunRecord, TerminalCreateRequest, TerminalId,
     TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot, ThreadSearchResult, ThreadTurnDiff,
-    ThreadTurnRepositoryDiff, VcsDiffSnapshot,
+    VcsDiffSnapshot,
 };
 use cgear_core::{CheckpointEngine, ProjectionStore};
 use cgear_workspace::{checkpoint, filesystem, forge, vcs};
@@ -371,7 +372,7 @@ pub(crate) async fn get_vcs_diff(
     let path = query.path;
     let target_ref = query.target_ref;
     let base_ref = query.base_ref;
-    let ignore_whitespace = query.ignore_whitespace.unwrap_or(false);
+    let ignore_whitespace = query.ignore_whitespace.unwrap_or(true);
     let snapshot = tokio::task::spawn_blocking(move || {
         vcs::git_diff_scoped(
             root,
@@ -851,6 +852,66 @@ pub(crate) async fn get_checkpoints(
     Ok(Json(checkpoints))
 }
 
+fn checkpoint_ref_unavailable(
+    thread_id: &ThreadId,
+    turn_count: usize,
+    checkpoint: &str,
+) -> ApiError {
+    ApiError::bad_request(format!(
+        "Checkpoint unavailable for thread {thread_id} turn {turn_count}: Checkpoint ref is unavailable for turn {turn_count} ({checkpoint})."
+    ))
+}
+
+fn checkpoint_is_missing_workspace(checkpoint: &CheckpointRecord) -> bool {
+    checkpoint.status == CheckpointStatus::Failed
+        && checkpoint
+            .error
+            .as_deref()
+            .is_some_and(|error| error.to_lowercase().contains("is not a git repository"))
+}
+
+/// Map each settled turn's checkpoint by its run ordinal instead of by list position, so a
+/// missing or failed checkpoint cannot shift later turns onto the wrong checkpoint.
+fn checkpoint_turn_slots<'a>(
+    checkpoints: &'a [CheckpointRecord],
+    runs: &[RunRecord],
+) -> BTreeMap<usize, &'a CheckpointRecord> {
+    let ordinals: HashMap<&str, usize> = runs
+        .iter()
+        .filter(|run| run.status.is_terminal())
+        .map(|run| (run.id.as_str(), run.ordinal as usize))
+        .collect();
+    let mut slots = BTreeMap::new();
+    for checkpoint in checkpoints {
+        if let Some(ordinal) = ordinals.get(checkpoint.run_id.as_str())
+            && *ordinal > 0
+        {
+            slots.insert(*ordinal, checkpoint);
+        }
+    }
+    slots
+}
+
+fn map_checkpoint_diff_error(err: anyhow::Error) -> ApiError {
+    let message = err.to_string();
+    let lower = message.to_lowercase();
+    if lower.contains("checkpoint diff unavailable")
+        || lower.contains("checkpoint ref")
+        || lower.contains("invalid from checkpoint ref")
+        || lower.contains("invalid to checkpoint ref")
+        || lower.contains("not a git repository")
+    {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "checkpoint_diff_error",
+            message,
+            false,
+        )
+    } else {
+        map_workspace_err("checkpoint_diff_error", err)
+    }
+}
+
 pub(crate) async fn get_checkpoint_turn_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -860,67 +921,129 @@ pub(crate) async fn get_checkpoint_turn_diff(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
     let root = resolve_thread_workspace_root(&state, &tid)?;
-    let captured: Vec<CheckpointRecord> = {
+    let (checkpoints, runs) = {
         let db = state
             .orchestrator
             .db()
             .lock()
             .expect("database mutex poisoned");
-        ProjectionStore::list_checkpoints(db.connection(), &tid)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-            .into_iter()
-            .filter(|cp| cp.status == CheckpointStatus::Captured)
-            .collect()
+        let conn = db.connection();
+        let checkpoints = ProjectionStore::list_checkpoints(conn, &tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let runs = ProjectionStore::list_runs(conn, &tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        (checkpoints, runs)
     };
+    let turn_checkpoints = checkpoint_turn_slots(&checkpoints, &runs);
+    let max_turn_count = turn_checkpoints.keys().next_back().copied().unwrap_or(0);
 
-    let total_turns = captured.len();
     let full_thread = query.full_thread.unwrap_or(false);
     let from_turn_count = if full_thread {
         0
     } else {
         query.from_turn_count.unwrap_or(0)
     };
-    let to_turn_count = query.to_turn_count.unwrap_or(total_turns);
+    let to_turn_count = query.to_turn_count.unwrap_or(max_turn_count);
     if from_turn_count > to_turn_count {
         return Err(ApiError::bad_request(
             "fromTurnCount must be less than or equal to toTurnCount",
         ));
     }
-
-    let ignore_whitespace = query.ignore_whitespace.unwrap_or(false);
-    let repo_name = std::path::Path::new(&root)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("workspace")
-        .to_owned();
-
-    if captured.is_empty() || from_turn_count == to_turn_count {
-        let repositories = Some(vec![ThreadTurnRepositoryDiff {
-            name: repo_name,
-            repository_path: root,
-            relative_path: ".".to_owned(),
-            diff: String::new(),
-        }]);
+    if from_turn_count == to_turn_count {
         return Ok(Json(ThreadTurnDiff {
             thread_id: tid,
             from_turn_count,
             to_turn_count,
             diff: String::new(),
             truncated: false,
-            repositories,
+            repositories: None,
         }));
     }
+    if to_turn_count > max_turn_count {
+        return Err(ApiError::bad_request(format!(
+            "Checkpoint unavailable for thread {tid} turn {to_turn_count}: Turn diff range exceeds current turn count: requested {to_turn_count}, current {max_turn_count}."
+        )));
+    }
 
-    let to_idx = to_turn_count.saturating_sub(1).min(total_turns - 1);
-    let to_ref = captured[to_idx].git_ref.clone();
-    let first_ref = captured[0].git_ref.clone();
-    let explicit_from_ref = if from_turn_count == 0 {
-        None
-    } else {
-        let from_idx = (from_turn_count - 1).min(total_turns - 1);
-        Some(captured[from_idx].git_ref.clone())
+    let Some(to_checkpoint) = turn_checkpoints.get(&to_turn_count).copied() else {
+        return Err(checkpoint_ref_unavailable(&tid, to_turn_count, "to"));
     };
+    match to_checkpoint.status {
+        CheckpointStatus::Captured => {}
+        CheckpointStatus::Failed if checkpoint_is_missing_workspace(to_checkpoint) => {
+            return Ok(Json(ThreadTurnDiff {
+                thread_id: tid,
+                from_turn_count,
+                to_turn_count,
+                diff: String::new(),
+                truncated: false,
+                repositories: None,
+            }));
+        }
+        CheckpointStatus::Failed => {
+            let detail = to_checkpoint
+                .error
+                .as_deref()
+                .unwrap_or("unknown error");
+            return Err(ApiError::bad_request(format!(
+                "Checkpoint unavailable for thread {tid} turn {to_turn_count}: checkpoint failed: {detail}"
+            )));
+        }
+        CheckpointStatus::Pending => {
+            return Err(ApiError::bad_request(format!(
+                "Checkpoint unavailable for thread {tid} turn {to_turn_count}: checkpoint is still pending"
+            )));
+        }
+    }
+    let to_ref = to_checkpoint.git_ref.trim().to_owned();
+    if to_ref.is_empty() {
+        return Err(checkpoint_ref_unavailable(&tid, to_turn_count, "to"));
+    }
+
+    let (explicit_from_ref, first_ref) = if from_turn_count == 0 {
+        let first_captured = turn_checkpoints
+            .values()
+            .find(|checkpoint| {
+                checkpoint.status == CheckpointStatus::Captured
+                    && !checkpoint.git_ref.trim().is_empty()
+            })
+            .map(|checkpoint| checkpoint.git_ref.trim().to_owned())
+            .unwrap_or_else(|| to_ref.clone());
+        (None, first_captured)
+    } else {
+        let Some(from_checkpoint) = turn_checkpoints.get(&from_turn_count).copied() else {
+            return Err(checkpoint_ref_unavailable(&tid, from_turn_count, "from"));
+        };
+        match from_checkpoint.status {
+            CheckpointStatus::Captured => {}
+            CheckpointStatus::Failed if checkpoint_is_missing_workspace(from_checkpoint) => {
+                return Err(ApiError::bad_request(format!(
+                    "Checkpoint unavailable for thread {tid} turn {from_turn_count}: checkpoint is missing (from)."
+                )));
+            }
+            CheckpointStatus::Failed => {
+                let detail = from_checkpoint
+                    .error
+                    .as_deref()
+                    .unwrap_or("unknown error");
+                return Err(ApiError::bad_request(format!(
+                    "Checkpoint unavailable for thread {tid} turn {from_turn_count}: checkpoint failed: {detail}"
+                )));
+            }
+            CheckpointStatus::Pending => {
+                return Err(ApiError::bad_request(format!(
+                    "Checkpoint unavailable for thread {tid} turn {from_turn_count}: checkpoint is still pending"
+                )));
+            }
+        }
+        let from_ref = from_checkpoint.git_ref.trim().to_owned();
+        if from_ref.is_empty() {
+            return Err(checkpoint_ref_unavailable(&tid, from_turn_count, "from"));
+        }
+        (Some(from_ref), to_ref.clone())
+    };
+
+    let ignore_whitespace = query.ignore_whitespace.unwrap_or(true);
     let root_for_call = root.clone();
     let tid_for_call = tid.clone();
     let (diff, truncated, repositories) = tokio::task::spawn_blocking(move || {
@@ -935,7 +1058,7 @@ pub(crate) async fn get_checkpoint_turn_diff(
     })
     .await
     .map_err(|err| ApiError::internal(err.to_string()))?
-    .map_err(|err| map_workspace_err("checkpoint_diff_error", err))?;
+    .map_err(map_checkpoint_diff_error)?;
 
     Ok(Json(ThreadTurnDiff {
         thread_id: tid,

@@ -278,6 +278,7 @@ test("thread switches and newer requests discard stale checkpoint diffs and rese
     await app.waitUntil(() =>
       app.texts().some((text) => text.includes("held=1")),
     );
+    expect(app.texts().some((text) => text.includes("last=t-multi:0->3"))).toBe(true);
     await app.press("id:checkpoint-mode-full-thread");
     await app.waitUntil(
       () => app.texts().includes("+api change") && app.texts().includes("+web change"),
