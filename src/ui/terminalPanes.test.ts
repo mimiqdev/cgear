@@ -4,27 +4,38 @@ import type { TerminalId } from "../contracts";
 import {
   EMPTY_TERMINAL_OUTPUT_CURSOR,
   MAX_TERMINALS_PER_GROUP,
+  TERMINAL_LAYOUTS_STORAGE_KEY,
+  TERMINAL_PANE_KEYBOARD_STEP,
+  TERMINAL_PANE_MIN_FRACTION,
+  TERMINAL_PANE_MIN_SIZE,
+  TERMINAL_PANE_RESIZE_SCALE,
   activateGroupInLayout,
   activateTerminalInLayout,
   addTerminalAsNewGroup,
   addTerminalToActiveGroup,
   adjacentVisibleTerminalId,
+  adjustTerminalPaneFractions,
   canSplitActiveGroup,
   cycleTerminalInLayout,
   createEmptyTerminalLayout,
+  hasCustomTerminalPaneFractions,
   normalizeTerminalLayout,
   planTerminalOutputSync,
   readTerminalLayout,
   reconcileTerminalLayout,
   removeTerminalFromLayout,
   sanitizeTerminalLayout,
-  TERMINAL_LAYOUTS_STORAGE_KEY,
   terminalGroupLabel,
   terminalIdsInCycleOrder,
   terminalLabel,
+  terminalPaneFractions,
+  terminalPaneFractionsFromSizes,
   terminalPaneKeyAction,
+  terminalPaneResizeKeyAction,
+  terminalPaneSizes,
   terminalSidebarNavigation,
   terminalThreadKey,
+  updateTerminalGroupPaneFractions,
   visibleTerminalIds,
   writeTerminalLayout,
   type TerminalStorageLike,
@@ -248,6 +259,167 @@ describe("terminal layout persistence", () => {
     expect(normalizeTerminalLayout(createEmptyTerminalLayout())).toEqual(
       createEmptyTerminalLayout(),
     );
+  });
+});
+
+describe("terminal pane resizing", () => {
+  test("stores, sanitizes, reverts, and remaps custom pane proportions across layout changes", () => {
+    const storage = memoryStorage();
+    let state = addTerminalAsNewGroup(createEmptyTerminalLayout(), "term-1");
+    state = addTerminalToActiveGroup(state, "term-2", "horizontal");
+    expect(TERMINAL_PANE_RESIZE_SCALE).toBe(1000);
+    expect(TERMINAL_PANE_MIN_SIZE).toBe(100);
+    expect(TERMINAL_PANE_MIN_FRACTION).toBe(0.1);
+
+    const initialGroup = state.terminalGroups[0]!;
+    expect(hasCustomTerminalPaneFractions(initialGroup)).toBe(false);
+    expect(terminalPaneFractions(initialGroup)).toEqual([0.5, 0.5]);
+    expect(terminalPaneSizes(initialGroup)).toEqual([500, 500]);
+
+    state = updateTerminalGroupPaneFractions(state, "group-term-1", [0.7, 0.3]);
+    expect(state.terminalGroups[0]?.paneFractions).toEqual([0.7, 0.3]);
+    expect(hasCustomTerminalPaneFractions(state.terminalGroups[0]!)).toBe(true);
+    expect(terminalPaneSizes(state.terminalGroups[0]!)).toEqual([700, 300]);
+    expect(terminalPaneFractionsFromSizes([700, 300])).toEqual([0.7, 0.3]);
+    expect(terminalPaneFractionsFromSizes([300, 300])).toBeUndefined();
+    expect(terminalPaneFractionsFromSizes([-1, 300])).toBeUndefined();
+    expect(terminalPaneFractionsFromSizes([300])).toBeUndefined();
+
+    // Equal fractions are normalized back to the default shape.
+    const equal = updateTerminalGroupPaneFractions(state, "group-term-1", [0.5, 0.5]);
+    expect(equal.terminalGroups[0]?.paneFractions).toBeUndefined();
+    expect(hasCustomTerminalPaneFractions(equal.terminalGroups[0]!)).toBe(false);
+
+    writeTerminalLayout(storage, "env-a", "thread-a", state);
+    expect(readTerminalLayout(storage, "env-a", "thread-a")).toEqual(state);
+
+    // Splitting a resized group preserves existing proportions and gives the new pane 1/3.
+    const withThird = addTerminalToActiveGroup(state, "term-3", "horizontal");
+    expect(withThird.terminalGroups[0]?.terminalIds).toEqual([
+      id("term-1"),
+      id("term-2"),
+      id("term-3"),
+    ]);
+    const fractions3 = withThird.terminalGroups[0]?.paneFractions;
+    expect(fractions3).toHaveLength(3);
+    const sum3 = fractions3!.reduce((sum, value) => sum + value, 0);
+    expect(sum3).toBeCloseTo(1, 5);
+    expect(fractions3![0]! / fractions3![1]!).toBeCloseTo(0.7 / 0.3, 3);
+    expect(fractions3![2]!).toBeCloseTo(1 / 3, 5);
+
+    const expectedRatio = fractions3![0]! / (fractions3![0]! + fractions3![2]!);
+    const withoutMiddle = removeTerminalFromLayout(withThird, "term-2");
+    const fractions2 = withoutMiddle.terminalGroups[0]?.paneFractions;
+    expect(fractions2).toHaveLength(2);
+    expect(fractions2![0]!).toBeCloseTo(expectedRatio, 4);
+    expect(fractions2!.reduce((sum, value) => sum + value, 0)).toBeCloseTo(1, 5);
+
+    const reconciled = reconcileTerminalLayout(withThird, ["term-1", "term-3"]);
+    const reconciledFractions = reconciled.terminalGroups[0]?.paneFractions;
+    expect(reconciledFractions).toHaveLength(2);
+    expect(reconciledFractions![0]!).toBeCloseTo(expectedRatio, 4);
+
+    const single = removeTerminalFromLayout(withoutMiddle, "term-3");
+    expect(single.terminalGroups[0]?.paneFractions).toBeUndefined();
+    expect(hasCustomTerminalPaneFractions(single.terminalGroups[0]!)).toBe(false);
+
+    // Corrupt ratios clamp to the usable floor or fall back to equal panes.
+    const clamped = sanitizeTerminalLayout({
+      terminalIds: ["term-1", "term-2"],
+      terminalGroups: [{ id: "g", terminalIds: ["term-1", "term-2"], paneFractions: [0.01, 0.99] }],
+      activeTerminalId: "term-1",
+      activeTerminalGroupId: "g",
+    });
+    expect(clamped.terminalGroups[0]?.paneFractions).toEqual([0.1, 0.9]);
+    const invalid = sanitizeTerminalLayout({
+      terminalIds: ["term-1", "term-2"],
+      terminalGroups: [{ id: "g", terminalIds: ["term-1", "term-2"], paneFractions: [0, 1] }],
+      activeTerminalId: "term-1",
+      activeTerminalGroupId: "g",
+    });
+    expect(invalid.terminalGroups[0]?.paneFractions).toBeUndefined();
+    const wrongLength = sanitizeTerminalLayout({
+      terminalIds: ["term-1", "term-2"],
+      terminalGroups: [{ id: "g", terminalIds: ["term-1", "term-2"], paneFractions: [0.7] }],
+      activeTerminalId: "term-1",
+      activeTerminalGroupId: "g",
+    });
+    expect(wrongLength.terminalGroups[0]?.paneFractions).toBeUndefined();
+    const nonNumber = sanitizeTerminalLayout({
+      terminalIds: ["term-1", "term-2"],
+      terminalGroups: [{ id: "g", terminalIds: ["term-1", "term-2"], paneFractions: [0.7, "0.3"] }],
+      activeTerminalId: "term-1",
+      activeTerminalGroupId: "g",
+    });
+    expect(nonNumber.terminalGroups[0]?.paneFractions).toBeUndefined();
+  });
+
+  test("adjusts active pane proportions by keyboard steps and protects IME/modifier events", () => {
+    const group = { terminalIds: [id("term-1"), id("term-2")] };
+    const grown = adjustTerminalPaneFractions(group, id("term-1"), "grow");
+    expect(grown).not.toBeNull();
+    expect(grown![0]).toBeCloseTo(0.5 + TERMINAL_PANE_KEYBOARD_STEP, 6);
+    expect(grown![1]).toBeCloseTo(0.5 - TERMINAL_PANE_KEYBOARD_STEP, 6);
+    const shrunk = adjustTerminalPaneFractions(group, id("term-1"), "shrink");
+    expect(shrunk![0]).toBeCloseTo(0.5 - TERMINAL_PANE_KEYBOARD_STEP, 6);
+    expect(shrunk![1]).toBeCloseTo(0.5 + TERMINAL_PANE_KEYBOARD_STEP, 6);
+
+    const lastPane = adjustTerminalPaneFractions(group, id("term-2"), "grow");
+    expect(lastPane![1]).toBeCloseTo(0.55, 6);
+    expect(lastPane![0]).toBeCloseTo(0.45, 6);
+
+    const atMin = { terminalIds: [id("term-1"), id("term-2")], paneFractions: [0.9, 0.1] };
+    expect(adjustTerminalPaneFractions(atMin, id("term-1"), "grow")).toBeNull();
+    expect(adjustTerminalPaneFractions(atMin, id("term-2"), "shrink")).toBeNull();
+    expect(adjustTerminalPaneFractions(atMin, id("missing"), "grow")).toBeNull();
+    expect(adjustTerminalPaneFractions(group, id("term-1"), "grow", 0)).toBeNull();
+    expect(adjustTerminalPaneFractions(group, id("term-1"), "grow", Number.NaN)).toBeNull();
+    expect(adjustTerminalPaneFractions(
+      { terminalIds: [id("term-1")] },
+      id("term-1"),
+      "grow",
+    )).toBeNull();
+
+    const third = {
+      terminalIds: [id("term-1"), id("term-2"), id("term-3")],
+      paneFractions: [0.1, 0.5, 0.4],
+    };
+    const middleGrow = adjustTerminalPaneFractions(third, id("term-2"), "grow");
+    expect(middleGrow![1]).toBeCloseTo(0.55, 6);
+    expect(middleGrow![2]).toBeCloseTo(0.35, 6);
+    const blocked = { ...third, paneFractions: [0.1, 0.8, 0.1] };
+    expect(adjustTerminalPaneFractions(blocked, id("term-2"), "grow")).toBeNull();
+
+    const plain = (key: string) => ({
+      key,
+      isComposing: false,
+      repeat: false,
+      defaultPrevented: false,
+      modifiers: { control: false, alt: false, shift: true, platform: false, altGraph: false },
+    });
+    expect(terminalPaneResizeKeyAction(plain("ArrowRight"), "horizontal")).toBe("grow");
+    expect(terminalPaneResizeKeyAction(plain("ArrowLeft"), "horizontal")).toBe("shrink");
+    expect(terminalPaneResizeKeyAction(plain("ArrowDown"), "vertical")).toBe("grow");
+    expect(terminalPaneResizeKeyAction(plain("ArrowUp"), "vertical")).toBe("shrink");
+    expect(terminalPaneResizeKeyAction(plain("ArrowDown"), "horizontal")).toBeNull();
+    expect(terminalPaneResizeKeyAction(plain("ArrowRight"), "vertical")).toBeNull();
+    expect(terminalPaneResizeKeyAction(plain("a"), "horizontal")).toBeNull();
+    for (const unsafe of [
+      { ...plain("ArrowRight"), isComposing: true },
+      { ...plain("ArrowRight"), repeat: true },
+      { ...plain("ArrowRight"), defaultPrevented: true },
+      { ...plain("ArrowRight"), modifiers: { ...plain("ArrowRight").modifiers, shift: false } },
+      { ...plain("ArrowRight"), modifiers: { ...plain("ArrowRight").modifiers, control: true } },
+      { ...plain("ArrowRight"), modifiers: { ...plain("ArrowRight").modifiers, alt: true } },
+      { ...plain("ArrowRight"), modifiers: { ...plain("ArrowRight").modifiers, platform: true } },
+      { ...plain("ArrowRight"), modifiers: { ...plain("ArrowRight").modifiers, altGraph: true } },
+      { ...plain("Dead") },
+      { ...plain("Process") },
+      { ...plain("Unidentified") },
+      { ...plain("") },
+    ]) {
+      expect(terminalPaneResizeKeyAction(unsafe, "horizontal")).toBeNull();
+    }
   });
 });
 

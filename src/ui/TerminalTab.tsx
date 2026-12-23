@@ -13,7 +13,15 @@ import {
   type KeyEvent,
   type ViewRef,
 } from "nsh";
-import { AlertDialog, Button, Input, Terminal, type TerminalRef } from "nsh/base";
+import {
+  AlertDialog,
+  Button,
+  Input,
+  ResizablePanel,
+  ResizablePanelGroup,
+  Terminal,
+  type TerminalRef,
+} from "nsh/base";
 
 import type {
   EnvironmentId,
@@ -27,14 +35,18 @@ import { UiErrorBanner, UiButton } from "./primitives";
 import {
   EMPTY_TERMINAL_OUTPUT_CURSOR,
   MAX_TERMINALS_PER_GROUP,
+  TERMINAL_PANE_MIN_SIZE,
+  TERMINAL_PANE_RESIZE_SCALE,
   activateGroupInLayout,
   activateTerminalInLayout,
   addTerminalAsNewGroup,
   adjacentVisibleTerminalId,
   addTerminalToActiveGroup,
+  adjustTerminalPaneFractions,
   canSplitActiveGroup,
   createEmptyTerminalLayout,
   cycleTerminalInLayout,
+  hasCustomTerminalPaneFractions,
   normalizeTerminalLayout,
   planTerminalOutputSync,
   readTerminalLayout,
@@ -44,14 +56,21 @@ import {
   terminalGroupLabel,
   terminalLabel,
   terminalLayoutsEqual,
+  terminalPaneFractions,
+  terminalPaneFractionsFromSizes,
   terminalPaneKeyAction,
+  terminalPaneResizeKeyAction,
+  terminalPaneSizes,
   terminalSidebarNavigation,
   terminalThreadKey,
+  updateTerminalGroupPaneFractions,
   visibleTerminalIds,
   writeTerminalLayout,
+  type TerminalGroup,
   type TerminalLayoutState,
   type TerminalOutputCursor,
   type TerminalPaneKeyAction,
+  type TerminalPaneResizeAction,
   type TerminalSidebarNavigation,
   type TerminalSplitDirection,
   type TerminalStorageLike,
@@ -104,12 +123,12 @@ function TerminalPane(props: {
   label: string;
   active: boolean;
   running: boolean;
-  first: boolean;
   splitDirection: TerminalSplitDirection;
   store: EnvironmentStore;
   onActivate: () => void;
   onData: (data: string) => void;
   onResize: (cols: number, rows: number) => void;
+  onResizePane: (terminalId: TerminalId, action: TerminalPaneResizeAction) => void;
   onRegisterApi: (terminalId: TerminalId, api: TerminalRef) => () => void;
   onRegisterPane: (terminalId: TerminalId, pane: ViewRef) => () => void;
   onNavigatePane: (terminalId: TerminalId, target: TerminalSidebarNavigation) => void;
@@ -158,6 +177,11 @@ function TerminalPane(props: {
 
   const onPaneKeyDown = (event: KeyEvent) => {
     if (!chromeFocused()) return;
+    const resizeAction = terminalPaneResizeKeyAction(event, props.splitDirection);
+    if (resizeAction !== null) {
+      props.onResizePane(props.terminalId, resizeAction);
+      return;
+    }
     const action: TerminalPaneKeyAction | null = terminalPaneKeyAction(
       event,
       props.splitDirection,
@@ -193,10 +217,7 @@ function TerminalPane(props: {
       focusable
       class="flex-1 min-w-0 min-h-0 flex-col overflow-hidden bg-background focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       classList={{
-        "border-primary/70": props.active,
-        "border-border/70": !props.active,
-        "border-l": !props.first && props.splitDirection !== "vertical",
-        "border-t": !props.first && props.splitDirection === "vertical",
+        "ring-1 ring-inset ring-primary/50": props.active,
       }}
       onPressDown={() => props.onActivate()}
       onFocusIn={() => props.onActivate()}
@@ -277,6 +298,15 @@ export function TerminalTab(props: TerminalTabProps) {
   const contextAppending = signal(false);
   const contextError = signal<string | null>(null);
   const contextStatus = signal<string | null>(null);
+  const declaredPaneState = signal<{
+    readonly key: string;
+    readonly fractions: number[];
+    readonly scale: number;
+  }>({
+    key: "",
+    fractions: [],
+    scale: TERMINAL_PANE_RESIZE_SCALE,
+  });
 
   const lostTerminals = signal(0);
   let wasConnected = false;
@@ -648,6 +678,53 @@ export function TerminalTab(props: TerminalTabProps) {
       ? "Split terminal vertically"
       : `Split terminal vertically (max ${MAX_TERMINALS_PER_GROUP} per group)`,
   );
+
+  const paneLayoutKey = (group: TerminalGroup | null): string => {
+    if (group === null) return "";
+    return `${currentContextKey ?? ""}|${group.id}|${group.terminalIds.join("\u0000")}|${group.splitDirection === "vertical" ? "vertical" : "horizontal"}`;
+  };
+  const togglePaneScale = (scale: number): number =>
+    scale === TERMINAL_PANE_RESIZE_SCALE
+      ? TERMINAL_PANE_RESIZE_SCALE + 1
+      : TERMINAL_PANE_RESIZE_SCALE;
+  const activeGroupHasCustomSizes = computed(() => {
+    const group = activeGroup();
+    return group !== null && hasCustomTerminalPaneFractions(group);
+  });
+  const groupPaneSizes = computed(() => {
+    const group = activeGroup();
+    if (group === null) return [];
+    const declared = declaredPaneState();
+    const fractions = declared.fractions.length === group.terminalIds.length
+      ? declared.fractions
+      : terminalPaneFractions(group);
+    return terminalPaneSizes(
+      { terminalIds: group.terminalIds, paneFractions: fractions },
+      declared.scale,
+    );
+  });
+  effect(() => {
+    const group = activeGroup();
+    const key = paneLayoutKey(group);
+    const current = untracked(declaredPaneState);
+    if (group === null) {
+      if (current.key !== "") {
+        untracked(() => declaredPaneState.set({
+          key: "",
+          fractions: [],
+          scale: TERMINAL_PANE_RESIZE_SCALE,
+        }));
+      }
+      return;
+    }
+    if (current.key === key) return;
+    const fractions = terminalPaneFractions(group);
+    untracked(() => declaredPaneState.set({
+      key,
+      fractions,
+      scale: TERMINAL_PANE_RESIZE_SCALE,
+    }));
+  });
 
   const labelFor = (terminalId: TerminalId): string => {
     const index = layout().terminalIds.indexOf(terminalId);
@@ -1262,6 +1339,70 @@ export function TerminalTab(props: TerminalTabProps) {
       });
   };
 
+  const handlePaneGroupResize = (groupId: string, sizes: readonly number[]) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (env === null || tid === null) return;
+    const state = layout();
+    const group = state.terminalGroups.find((entry) => entry.id === groupId);
+    if (group === undefined || sizes.length !== group.terminalIds.length) return;
+    const fractions = terminalPaneFractionsFromSizes(sizes);
+    const next = updateTerminalGroupPaneFractions(state, groupId, fractions);
+    if (!terminalLayoutsEqual(state, next)) {
+      commitLayout(env, tid, contextEpoch, next);
+    }
+  };
+
+  const resetActivePaneSizes = () => {
+    const env = environmentId();
+    const tid = threadId();
+    const group = activeGroup();
+    if (env === null || tid === null || group === null || group.terminalIds.length < 2) {
+      return;
+    }
+    const next = updateTerminalGroupPaneFractions(layout(), group.id, undefined);
+    const current = untracked(declaredPaneState);
+    declaredPaneState.set({
+      key: paneLayoutKey(group),
+      fractions: terminalPaneFractions({ terminalIds: group.terminalIds }),
+      scale: togglePaneScale(current.scale),
+    });
+    commitLayout(env, tid, contextEpoch, next);
+  };
+
+  const resizePaneByKeyboard = (
+    terminalId: TerminalId,
+    action: TerminalPaneResizeAction,
+  ) => {
+    const env = environmentId();
+    const tid = threadId();
+    const group = activeGroup();
+    if (env === null || tid === null || group === null) return;
+    if (!group.terminalIds.includes(terminalId)) return;
+    const fractions = adjustTerminalPaneFractions(group, terminalId, action);
+    if (fractions === null) return;
+    const state = layout();
+    const next = updateTerminalGroupPaneFractions(state, group.id, fractions);
+    if (terminalLayoutsEqual(state, next)) return;
+    const nextGroup = next.terminalGroups.find((entry) => entry.id === group.id) ?? null;
+    const nextFractions = nextGroup === null
+      ? terminalPaneFractions(group)
+      : terminalPaneFractions(nextGroup);
+    const current = untracked(declaredPaneState);
+    const sameFractions =
+      current.fractions.length === nextFractions.length &&
+      current.fractions.every(
+        (fraction, index) =>
+          Math.abs(fraction - (nextFractions[index] ?? Number.NaN)) <= 1e-6,
+      );
+    declaredPaneState.set({
+      key: paneLayoutKey(nextGroup),
+      fractions: nextFractions,
+      scale: sameFractions ? togglePaneScale(current.scale) : current.scale,
+    });
+    commitLayout(env, tid, contextEpoch, next);
+  };
+
   return (
     <View class="h-full min-h-0 flex-col">
       <View class="shrink-0 gap-2 border-b border-border p-2">
@@ -1403,6 +1544,16 @@ export function TerminalTab(props: TerminalTabProps) {
             onPress={() => cycleTerminalFocus("next")}
             testID="terminal-next"
           />
+          <If when={activeGroupHasCustomSizes()}>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="Reset sizes"
+              accessibilityLabel="Reset terminal pane sizes"
+              onPress={resetActivePaneSizes}
+              testID="terminal-reset-pane-sizes"
+            />
+          </If>
         </View>
         <If when={!canOperate()}>
           <Text testID="terminal-access" class="text-xs text-muted-foreground">
@@ -1706,12 +1857,16 @@ export function TerminalTab(props: TerminalTabProps) {
               </View>
             </If>
 
-            <View
-              testID="terminal-pane-grid"
+            <ResizablePanelGroup
+              axis={splitDirection()}
               class="flex-1 min-w-0 min-h-0"
-              classList={{
-                "flex-col": splitDirection() === "vertical",
-                "flex-row": splitDirection() !== "vertical",
+              testID="terminal-pane-grid"
+              handleClass="bg-border group-hover:bg-ring group-active:bg-primary group-focus-visible:bg-ring"
+              handleThumbClass="h-5 w-[3px] rounded-full bg-muted-foreground opacity-0 transition group-hover:opacity-40 group-active:opacity-80"
+              handleAccessibilityLabel="Resize terminal panes"
+              onResize={({ sizes }) => {
+                const group = activeGroup();
+                if (group !== null) handlePaneGroupResize(group.id, sizes);
               }}
             >
               <Each
@@ -1722,32 +1877,38 @@ export function TerminalTab(props: TerminalTabProps) {
                   const terminal = computed(
                     () => terminals().find((entry) => entry.id === id()) ?? null,
                   );
-                  const first = computed(() => visibleIds().indexOf(id()) === 0);
+                  const paneIndex = computed(() => visibleIds().indexOf(id()));
                   return (
                     <If when={terminal()}>
                       {(entry) => (
-                        <TerminalPane
-                          terminalId={id()}
-                          label={labelFor(id())}
-                          active={layout().activeTerminalId === id()}
-                          running={canOperate() && !terminalExited(id())}
-                          first={first()}
-                          splitDirection={splitDirection()}
-                          store={store() as EnvironmentStore}
-                          onActivate={() => activateTerminal(id(), "none")}
-                          onData={(data) => handleInput(id(), data)}
-                          onResize={(cols, rows) => handleResize(id(), cols, rows)}
-                          onRegisterApi={registerTerminalApi}
-                          onRegisterPane={registerPane}
-                          onNavigatePane={navigatePane}
-                          onEnterPane={enterPane}
-                        />
+                        <ResizablePanel
+                          size={groupPaneSizes()[paneIndex()] ?? null}
+                          minSize={TERMINAL_PANE_MIN_SIZE}
+                          class="min-w-0 min-h-0"
+                        >
+                          <TerminalPane
+                            terminalId={id()}
+                            label={labelFor(id())}
+                            active={layout().activeTerminalId === id()}
+                            running={canOperate() && !terminalExited(id())}
+                            splitDirection={splitDirection()}
+                            store={store() as EnvironmentStore}
+                            onActivate={() => activateTerminal(id(), "none")}
+                            onData={(data) => handleInput(id(), data)}
+                            onResize={(cols, rows) => handleResize(id(), cols, rows)}
+                            onResizePane={resizePaneByKeyboard}
+                            onRegisterApi={registerTerminalApi}
+                            onRegisterPane={registerPane}
+                            onNavigatePane={navigatePane}
+                            onEnterPane={enterPane}
+                          />
+                        </ResizablePanel>
                       )}
                     </If>
                   );
                 }}
               </Each>
-            </View>
+            </ResizablePanelGroup>
           </View>
         </If>
       </View>

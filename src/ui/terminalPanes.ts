@@ -2,6 +2,11 @@ import type { TerminalId } from "../contracts";
 
 export const MAX_TERMINALS_PER_GROUP = 4;
 export const TERMINAL_LAYOUTS_STORAGE_KEY = "cgear.ui.terminalLayouts";
+export const TERMINAL_PANE_RESIZE_SCALE = 1000;
+export const TERMINAL_PANE_MIN_SIZE = 100;
+export const TERMINAL_PANE_MIN_FRACTION =
+  TERMINAL_PANE_MIN_SIZE / TERMINAL_PANE_RESIZE_SCALE;
+export const TERMINAL_PANE_KEYBOARD_STEP = 0.05;
 
 export type TerminalSplitDirection = "horizontal" | "vertical";
 
@@ -9,6 +14,7 @@ export interface TerminalGroup {
   id: string;
   terminalIds: TerminalId[];
   splitDirection?: TerminalSplitDirection;
+  paneFractions?: number[];
 }
 
 export interface TerminalLayoutState {
@@ -109,12 +115,109 @@ function assignUniqueGroupId(baseId: string, usedGroupIds: Set<string>): string 
   return candidate;
 }
 
-function copyTerminalGroups(groups: readonly TerminalGroup[]): TerminalGroup[] {
-  return groups.map((group) => ({
+function normalizePaneFractions(
+  fractions: readonly number[] | undefined,
+  count: number,
+): number[] | undefined {
+  if (
+    fractions === undefined ||
+    count < 2 ||
+    fractions.length !== count ||
+    !fractions.every(
+      (value) => typeof value === "number" && Number.isFinite(value) && value > 0,
+    )
+  ) {
+    return undefined;
+  }
+  const total = fractions.reduce((sum, value) => sum + value, 0);
+  if (!(total > 0)) return undefined;
+  const raw = fractions.map((value) => value / total);
+  const min = TERMINAL_PANE_MIN_FRACTION;
+  const values = raw.slice();
+  const fixed = new Array<boolean>(count).fill(false);
+  for (let pass = 0; pass < count; pass += 1) {
+    const fixedCount = fixed.filter(Boolean).length;
+    const remaining = 1 - fixedCount * min;
+    let freeWeight = 0;
+    for (let index = 0; index < count; index += 1) {
+      if (!fixed[index]) freeWeight += raw[index]!;
+    }
+    if (!(freeWeight > 0) || remaining <= 0) return undefined;
+    let changed = false;
+    for (let index = 0; index < count; index += 1) {
+      if (fixed[index]) {
+        values[index] = min;
+        continue;
+      }
+      values[index] = (remaining * raw[index]!) / freeWeight;
+      if (values[index]! < min - 1e-9) {
+        values[index] = min;
+        fixed[index] = true;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  const sum = values.reduce((totalValue, value) => totalValue + value, 0);
+  if (!(sum > 0)) return undefined;
+  let normalized = values.map((value) => value / sum);
+  const rounded = normalized.map(
+    (value) => Math.round(value * 1_000_000) / 1_000_000,
+  );
+  const roundedSum = rounded.reduce((totalValue, value) => totalValue + value, 0);
+  let maxIndex = 0;
+  for (let index = 1; index < count; index += 1) {
+    if (rounded[index]! > rounded[maxIndex]!) maxIndex = index;
+  }
+  rounded[maxIndex] = Math.round(
+    (rounded[maxIndex]! + (1 - roundedSum)) * 1_000_000,
+  ) / 1_000_000;
+  normalized = rounded;
+  const equal = 1 / count;
+  if (normalized.every((value) => Math.abs(value - equal) <= 0.005)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function paneFractionsEqual(
+  left: readonly number[] | undefined,
+  right: readonly number[] | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  if (left.length !== right.length) return false;
+  return left.every(
+    (value, index) => Math.abs(value - (right[index] ?? Number.NaN)) <= 1e-6,
+  );
+}
+
+function groupClipboard(group: TerminalGroup): TerminalGroup {
+  return {
     id: group.id,
     terminalIds: [...group.terminalIds],
-    ...(group.splitDirection === "vertical" ? { splitDirection: "vertical" as const } : {}),
-  }));
+    ...(group.splitDirection === "vertical"
+      ? { splitDirection: "vertical" as const }
+      : {}),
+    ...(group.paneFractions !== undefined
+      ? { paneFractions: [...group.paneFractions] }
+      : {}),
+  };
+}
+
+function copyTerminalGroups(groups: readonly TerminalGroup[]): TerminalGroup[] {
+  return groups.map(groupClipboard);
+}
+
+function filteredGroupFractions(
+  group: TerminalGroup,
+  keptIndices: readonly number[],
+): number[] | undefined {
+  if (group.paneFractions === undefined) return undefined;
+  const fractions = keptIndices.map((index) => group.paneFractions?.[index]);
+  if (!fractions.every((value): value is number => typeof value === "number")) {
+    return undefined;
+  }
+  return normalizePaneFractions(fractions, fractions.length);
 }
 
 function findGroupIndexByTerminalId(
@@ -135,23 +238,46 @@ export function normalizedTerminalGroups(
   const usedGroupIds = new Set<string>();
 
   for (const group of groups) {
-    const groupTerminalIds = normalizeTerminalIds(group.terminalIds).filter((terminalId) => {
-      if (!validTerminalIdSet.has(terminalId)) return false;
-      if (assignedTerminalIds.has(terminalId)) return false;
-      return true;
-    });
-    if (groupTerminalIds.length === 0) continue;
-    for (const terminalId of groupTerminalIds) {
+    const rawTerminalIds = Array.isArray(group.terminalIds) ? group.terminalIds : [];
+    const rawFractions =
+      Array.isArray(group.paneFractions) &&
+      group.paneFractions.length === rawTerminalIds.length
+        ? group.paneFractions
+        : undefined;
+    const seenInGroup = new Set<string>();
+    const keptTerminalIds: TerminalId[] = [];
+    const keptIndices: number[] = [];
+    for (let index = 0; index < rawTerminalIds.length; index += 1) {
+      const rawId = rawTerminalIds[index];
+      if (typeof rawId !== "string") continue;
+      const terminalId = rawId.trim();
+      if (terminalId.length === 0 || seenInGroup.has(terminalId)) continue;
+      seenInGroup.add(terminalId);
+      if (!validTerminalIdSet.has(terminalId)) continue;
+      if (assignedTerminalIds.has(terminalId)) continue;
+      keptTerminalIds.push(terminalId as TerminalId);
+      keptIndices.push(index);
+    }
+    if (keptTerminalIds.length === 0) continue;
+    for (const terminalId of keptTerminalIds) {
       assignedTerminalIds.add(terminalId);
     }
     const baseGroupId =
       group.id.trim().length > 0
         ? group.id.trim()
-        : fallbackGroupId(groupTerminalIds[0] ?? terminalIds[0] ?? "");
+        : fallbackGroupId(keptTerminalIds[0] ?? terminalIds[0] ?? "");
+    const paneFractions =
+      rawFractions === undefined
+        ? undefined
+        : filteredGroupFractions(
+            { ...group, paneFractions: rawFractions },
+            keptIndices,
+          );
     nextGroups.push({
       id: assignUniqueGroupId(baseGroupId, usedGroupIds),
-      terminalIds: groupTerminalIds,
+      terminalIds: keptTerminalIds,
       ...(group.splitDirection === "vertical" ? { splitDirection: "vertical" as const } : {}),
+      ...(paneFractions !== undefined ? { paneFractions } : {}),
     });
   }
 
@@ -182,6 +308,7 @@ export function terminalLayoutsEqual(
       return (
         group.id === other.id &&
         (group.splitDirection === "vertical") === (other.splitDirection === "vertical") &&
+        paneFractionsEqual(group.paneFractions, other.paneFractions) &&
         group.terminalIds.length === other.terminalIds.length &&
         group.terminalIds.every((id, terminalIndex) => id === other.terminalIds[terminalIndex])
       );
@@ -236,11 +363,29 @@ function addTerminalInMode(
   const terminalGroups = copyTerminalGroups(normalized.terminalGroups);
   const existingGroupIndex = findGroupIndexByTerminalId(terminalGroups, terminalIdValue);
   if (existingGroupIndex >= 0) {
-    terminalGroups[existingGroupIndex]!.terminalIds = terminalGroups[
-      existingGroupIndex
-    ]!.terminalIds.filter((entry) => entry !== terminalIdValue);
-    if (terminalGroups[existingGroupIndex]!.terminalIds.length === 0) {
+    const existingGroup = terminalGroups[existingGroupIndex]!;
+    const removedIndex = existingGroup.terminalIds.indexOf(terminalIdValue);
+    const remainingIds = existingGroup.terminalIds.filter(
+      (entry) => entry !== terminalIdValue,
+    );
+    if (remainingIds.length === 0) {
       terminalGroups.splice(existingGroupIndex, 1);
+    } else {
+      existingGroup.terminalIds = remainingIds;
+      if (existingGroup.paneFractions !== undefined) {
+        const remainingFractions = existingGroup.paneFractions.filter(
+          (_, index) => index !== removedIndex,
+        );
+        const normalizedRemaining = normalizePaneFractions(
+          remainingFractions,
+          remainingIds.length,
+        );
+        if (normalizedRemaining === undefined) {
+          delete existingGroup.paneFractions;
+        } else {
+          existingGroup.paneFractions = normalizedRemaining;
+        }
+      }
     }
   }
 
@@ -286,10 +431,23 @@ function addTerminalInMode(
 
   if (!destinationTerminalIdSet.has(terminalIdValue)) {
     const anchorIndex = destinationGroup.terminalIds.indexOf(normalized.activeTerminalId);
-    if (anchorIndex >= 0) {
-      destinationGroup.terminalIds.splice(anchorIndex + 1, 0, terminalIdValue);
-    } else {
-      destinationGroup.terminalIds.push(terminalIdValue);
+    const insertIndex = anchorIndex >= 0
+      ? anchorIndex + 1
+      : destinationGroup.terminalIds.length;
+    const previousFractions = destinationGroup.paneFractions;
+    destinationGroup.terminalIds.splice(insertIndex, 0, terminalIdValue);
+    if (previousFractions !== undefined) {
+      const nextCount = destinationGroup.terminalIds.length;
+      const newShare = 1 / nextCount;
+      const scale = 1 - newShare;
+      const nextFractions = previousFractions.map((fraction) => fraction * scale);
+      nextFractions.splice(insertIndex, 0, newShare);
+      const normalizedNext = normalizePaneFractions(nextFractions, nextCount);
+      if (normalizedNext === undefined) {
+        delete destinationGroup.paneFractions;
+      } else {
+        destinationGroup.paneFractions = normalizedNext;
+      }
     }
   }
   if (splitDirection === "vertical") {
@@ -405,10 +563,25 @@ export function removeTerminalFromLayout(
 
   const terminalGroups: TerminalGroup[] = [];
   for (const group of normalized.terminalGroups) {
+    const removedIndex = group.terminalIds.indexOf(terminalId);
     const terminalIds = group.terminalIds.filter((id) => id !== terminalId);
-    if (terminalIds.length > 0) {
-      terminalGroups.push({ ...group, terminalIds });
+    if (terminalIds.length === 0) continue;
+    const nextGroup = groupClipboard({ ...group, terminalIds });
+    if (removedIndex >= 0 && nextGroup.paneFractions !== undefined) {
+      const remainingFractions = nextGroup.paneFractions.filter(
+        (_, index) => index !== removedIndex,
+      );
+      const normalizedFractions = normalizePaneFractions(
+        remainingFractions,
+        terminalIds.length,
+      );
+      if (normalizedFractions === undefined) {
+        delete nextGroup.paneFractions;
+      } else {
+        nextGroup.paneFractions = normalizedFractions;
+      }
     }
+    terminalGroups.push(nextGroup);
   }
 
   const nextActiveTerminalGroupId =
@@ -443,18 +616,24 @@ export function reconcileTerminalLayout(
   const usedGroupIds = new Set<string>();
   const groupedTerminalIds = new Set<string>();
   for (const group of normalized.terminalGroups) {
-    const terminalIds = group.terminalIds.filter((terminalId) => {
+    const keptIndices: number[] = [];
+    const terminalIds = group.terminalIds.filter((terminalId, index) => {
       if (!serverIdSet.has(terminalId)) return false;
       if (!keptTerminalIds.includes(terminalId)) return false;
       if (groupedTerminalIds.has(terminalId)) return false;
       groupedTerminalIds.add(terminalId);
+      keptIndices.push(index);
       return true;
     });
     if (terminalIds.length === 0) continue;
+    const paneFractions = group.paneFractions === undefined
+      ? undefined
+      : filteredGroupFractions(group, keptIndices);
     groups.push({
       id: assignUniqueGroupId(group.id.trim() || fallbackGroupId(terminalIds[0]!), usedGroupIds),
       terminalIds,
       ...(group.splitDirection === "vertical" ? { splitDirection: "vertical" as const } : {}),
+      ...(paneFractions !== undefined ? { paneFractions } : {}),
     });
   }
   for (const terminalId of serverIds) {
@@ -492,6 +671,108 @@ export function reconcileTerminalLayout(
     activeTerminalId,
     activeTerminalGroupId: activeGroupIdFromState ?? activeGroupIdFromTerminal ?? groups[0]?.id ?? "",
   });
+}
+
+export function terminalPaneFractions(
+  group: Pick<TerminalGroup, "terminalIds" | "paneFractions">,
+): number[] {
+  const count = group.terminalIds.length;
+  if (count === 0) return [];
+  const custom = normalizePaneFractions(group.paneFractions, count);
+  if (custom !== undefined) return custom;
+  return Array.from({ length: count }, () => 1 / count);
+}
+
+export function terminalPaneSizes(
+  group: Pick<TerminalGroup, "terminalIds" | "paneFractions">,
+  scale: number = TERMINAL_PANE_RESIZE_SCALE,
+): number[] {
+  return terminalPaneFractions(group).map((fraction) => fraction * scale);
+}
+
+export function hasCustomTerminalPaneFractions(
+  group: Pick<TerminalGroup, "terminalIds" | "paneFractions">,
+): boolean {
+  return (
+    group.terminalIds.length >= 2 &&
+    normalizePaneFractions(group.paneFractions, group.terminalIds.length) !== undefined
+  );
+}
+
+export function terminalPaneFractionsFromSizes(
+  sizes: readonly number[],
+): number[] | undefined {
+  return normalizePaneFractions(sizes, sizes.length);
+}
+
+export function updateTerminalGroupPaneFractions(
+  state: TerminalLayoutState,
+  groupId: string,
+  fractions: readonly number[] | undefined,
+): TerminalLayoutState {
+  const normalized = normalizeTerminalLayout(state);
+  const groupIndex = normalized.terminalGroups.findIndex((group) => group.id === groupId);
+  if (groupIndex < 0) return normalized;
+  const group = normalized.terminalGroups[groupIndex]!;
+  const nextFractions = fractions === undefined
+    ? undefined
+    : normalizePaneFractions(fractions, group.terminalIds.length);
+  if (paneFractionsEqual(group.paneFractions, nextFractions)) return normalized;
+  const terminalGroups = normalized.terminalGroups.map((entry, index) => {
+    if (index !== groupIndex) return groupClipboard(entry);
+    const next = groupClipboard(entry);
+    if (nextFractions === undefined) {
+      delete next.paneFractions;
+    } else {
+      next.paneFractions = [...nextFractions];
+    }
+    return next;
+  });
+  return normalizeTerminalLayout({ ...normalized, terminalGroups });
+}
+
+export type TerminalPaneResizeAction = "grow" | "shrink";
+
+export function adjustTerminalPaneFractions(
+  group: Pick<TerminalGroup, "terminalIds" | "paneFractions">,
+  terminalId: TerminalId,
+  action: TerminalPaneResizeAction,
+  step: number = TERMINAL_PANE_KEYBOARD_STEP,
+): number[] | null {
+  const count = group.terminalIds.length;
+  if (count < 2 || !Number.isFinite(step) || step <= 0) return null;
+  const index = group.terminalIds.indexOf(terminalId);
+  if (index < 0) return null;
+  const fractions = terminalPaneFractions(group);
+  const min = TERMINAL_PANE_MIN_FRACTION;
+  const max = 1 - min * (count - 1);
+  const preferred = index < count - 1 ? index + 1 : index - 1;
+  const alternate = index > 0 && index < count - 1 ? index - 1 : -1;
+  const candidates = [preferred, alternate].filter((candidate) => candidate >= 0);
+  for (const targetIndex of candidates) {
+    const next = fractions.slice();
+    if (action === "grow") {
+      const available = Math.min(
+        max - next[index]!,
+        next[targetIndex]! - min,
+      );
+      if (available <= 1e-9) continue;
+      const move = Math.min(step, available);
+      next[index] = next[index]! + move;
+      next[targetIndex] = next[targetIndex]! - move;
+    } else {
+      const available = Math.min(
+        next[index]! - min,
+        max - next[targetIndex]!,
+      );
+      if (available <= 1e-9) continue;
+      const move = Math.min(step, available);
+      next[index] = next[index]! - move;
+      next[targetIndex] = next[targetIndex]! + move;
+    }
+    return next;
+  }
+  return null;
 }
 
 export function visibleTerminalIds(state: TerminalLayoutState): TerminalId[] {
@@ -642,6 +923,46 @@ export function terminalPaneKeyAction(
   return null;
 }
 
+export function terminalPaneResizeKeyAction(
+  event: TerminalKeyEventLike,
+  splitDirection: TerminalSplitDirection,
+): TerminalPaneResizeAction | null {
+  if (
+    event.isComposing === true ||
+    event.repeat === true ||
+    event.defaultPrevented === true
+  ) {
+    return null;
+  }
+  const modifiers = event.modifiers;
+  if (
+    modifiers?.shift !== true ||
+    modifiers?.control === true ||
+    modifiers?.alt === true ||
+    modifiers?.platform === true ||
+    modifiers?.altGraph === true
+  ) {
+    return null;
+  }
+  const key = event.key ?? "";
+  if (
+    key === "" ||
+    key === "Process" ||
+    key === "Dead" ||
+    key === "Unidentified"
+  ) {
+    return null;
+  }
+  if (splitDirection === "vertical") {
+    if (key === "ArrowDown") return "grow";
+    if (key === "ArrowUp") return "shrink";
+  } else {
+    if (key === "ArrowRight") return "grow";
+    if (key === "ArrowLeft") return "shrink";
+  }
+  return null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -662,7 +983,18 @@ export function sanitizeTerminalLayout(raw: unknown): TerminalLayoutState {
           : [];
         const splitDirection =
           entry.splitDirection === "vertical" ? ("vertical" as const) : undefined;
-        return [{ id, terminalIds, ...(splitDirection ? { splitDirection } : {}) }];
+        const paneFractions = Array.isArray(entry.paneFractions) &&
+            entry.paneFractions.every(
+              (value): value is number => typeof value === "number",
+            )
+          ? [...entry.paneFractions]
+          : undefined;
+        return [{
+          id,
+          terminalIds,
+          ...(splitDirection ? { splitDirection } : {}),
+          ...(paneFractions !== undefined ? { paneFractions } : {}),
+        }];
       })
     : [];
   return normalizeTerminalLayout({
