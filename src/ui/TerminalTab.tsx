@@ -102,6 +102,16 @@ import {
 } from "./terminalMobileKeys";
 import { terminalPaletteForScheme } from "./terminalTheme";
 import {
+  DEFAULT_TERMINAL_FONT_SIZE,
+  MAX_TERMINAL_FONT_SIZE,
+  MIN_TERMINAL_FONT_SIZE,
+  normalizeTerminalFontSize,
+  readTerminalFontSize,
+  stepTerminalFontSize,
+  terminalLineHeightForFontSize,
+  writeTerminalFontSize,
+} from "./terminalFont";
+import {
   TERMINAL_CONTEXT_TEXT_MAX_CHARS,
   appendTerminalContextToDraft,
   formatTerminalContextLabel,
@@ -161,6 +171,8 @@ function TerminalPane(props: {
   label: string;
   active: boolean;
   running: boolean;
+  fontSize: number;
+  lineHeight: number;
   splitDirection: TerminalSplitDirection;
   store: EnvironmentStore;
   onActivate: () => void;
@@ -283,8 +295,8 @@ function TerminalPane(props: {
           }}
           testID={`terminal-surface-${props.terminalId}`}
           accessibilityLabel={props.label}
-          fontSize={13}
-          lineHeight={18}
+          fontSize={props.fontSize}
+          lineHeight={props.lineHeight}
           readOnly={readOnly()}
           palette={palette()}
           class="flex-1 min-h-0 min-w-0"
@@ -349,6 +361,24 @@ export function TerminalTab(props: TerminalTabProps) {
   const findBarFocused = signal(false);
   const pendingMobileModifier = signal<TerminalPendingModifier | null>(null);
   const mobilePasting = signal(false);
+  const terminalFontSize = signal(readTerminalFontSize(storage));
+  const terminalLineHeight = computed(() =>
+    terminalLineHeightForFontSize(terminalFontSize()),
+  );
+  const canDecreaseTerminalFont = computed(
+    () => terminalFontSize() > MIN_TERMINAL_FONT_SIZE,
+  );
+  const canIncreaseTerminalFont = computed(
+    () => terminalFontSize() < MAX_TERMINAL_FONT_SIZE,
+  );
+  const terminalFontDecreaseLabel = computed(
+    () =>
+      `Decrease terminal font size to ${stepTerminalFontSize(terminalFontSize(), -1)} px`,
+  );
+  const terminalFontIncreaseLabel = computed(
+    () =>
+      `Increase terminal font size to ${stepTerminalFontSize(terminalFontSize(), 1)} px`,
+  );
   const declaredPaneState = signal<{
     readonly key: string;
     readonly fractions: number[];
@@ -484,6 +514,19 @@ export function TerminalTab(props: TerminalTabProps) {
   const resetMobileKeyIntent = () => {
     if (pendingMobileModifier() !== null) pendingMobileModifier.set(null);
     cancelPendingMobilePaste();
+  };
+  const applyTerminalFontSize = (next: number) => {
+    const normalized = normalizeTerminalFontSize(next);
+    if (normalized === terminalFontSize()) return;
+    resetMobileKeyIntent();
+    terminalFontSize.set(normalized);
+    writeTerminalFontSize(storage, normalized);
+  };
+  const adjustTerminalFontSize = (direction: -1 | 1) => {
+    applyTerminalFontSize(stepTerminalFontSize(terminalFontSize(), direction));
+  };
+  const resetTerminalFontSize = () => {
+    applyTerminalFontSize(DEFAULT_TERMINAL_FONT_SIZE);
   };
   const resetTerminalFind = (clearError = true) => {
     findToken += 1;
@@ -2564,6 +2607,8 @@ export function TerminalTab(props: TerminalTabProps) {
                             label={labelFor(id())}
                             active={layout().activeTerminalId === id()}
                             running={canOperate() && !terminalExited(id())}
+                            fontSize={terminalFontSize()}
+                            lineHeight={terminalLineHeight()}
                             splitDirection={splitDirection()}
                             store={store() as EnvironmentStore}
                             onActivate={() => activateTerminal(id(), "none")}
@@ -2585,6 +2630,56 @@ export function TerminalTab(props: TerminalTabProps) {
           </View>
         </If>
       </View>
+
+      <If when={layout().terminalIds.length > 0}>
+        <View
+          testID="terminal-font-controls"
+          role="toolbar"
+          accessibilityLabel="Terminal text size"
+          class="shrink-0 border-t border-border/60 bg-background px-2 py-1"
+        >
+          <View class="flex-row flex-wrap items-center justify-end gap-1">
+            <Text class="mr-1 text-[11px] font-medium text-muted-foreground">
+              Text size
+            </Text>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="A-"
+              accessibilityLabel={terminalFontDecreaseLabel()}
+              disabled={!canDecreaseTerminalFont()}
+              onPress={() => adjustTerminalFontSize(-1)}
+              testID="terminal-font-decrease"
+            />
+            <Text
+              testID="terminal-font-size"
+              role="status"
+              accessibilityLiveRegion="polite"
+              class="min-w-10 text-center text-xs tabular-nums text-foreground"
+            >
+              {`${terminalFontSize()} px`}
+            </Text>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="A+"
+              accessibilityLabel={terminalFontIncreaseLabel()}
+              disabled={!canIncreaseTerminalFont()}
+              onPress={() => adjustTerminalFontSize(1)}
+              testID="terminal-font-increase"
+            />
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="Reset"
+              accessibilityLabel={`Reset terminal font size to default (${DEFAULT_TERMINAL_FONT_SIZE} px)`}
+              disabled={terminalFontSize() === DEFAULT_TERMINAL_FONT_SIZE}
+              onPress={resetTerminalFontSize}
+              testID="terminal-font-reset"
+            />
+          </View>
+        </View>
+      </If>
 
       <If when={mobileKeyBarVisible()}>
         <View
