@@ -85,6 +85,8 @@ pub struct ProviderSessionRecord {
     pub status: String,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
+    pub model_selection: Option<ModelSelection>,
+    pub cwd: Option<String>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
     pub closed_at: Option<IsoDateTime>,
@@ -930,26 +932,43 @@ impl ProjectionStore {
             out
         };
 
+        let parsed_rows: Vec<(String, TurnItem, usize)> = raw_rows
+            .iter()
+            .map(|(id, json)| -> Result<(String, TurnItem, usize)> {
+                let item: TurnItem = serde_json::from_str(json)?;
+                let item_bytes = serde_json::to_string(&item)?.len();
+                Ok((id.clone(), item, item_bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Match T3 `selectOlderTimelinePage` (threadHistoryPaging.ts:925-955):
+        // first check whether the candidate window contains a user turn before deciding
+        // between `max_turn_items` (500/1000) and `max_items` (75/150).
+        let candidate_has_user_turn = parsed_rows
+            .iter()
+            .take(policy.max_turn_items)
+            .any(|(_, item, _)| matches!(item, TurnItem::UserMessage { .. }));
+        let effective_max_items = if candidate_has_user_turn {
+            policy.max_turn_items
+        } else {
+            policy.max_items
+        };
+
         let mut selected: Vec<(String, TurnItem)> = Vec::new();
         let mut encoded_bytes: usize = 0;
         let mut user_turn_count: usize = 0;
 
-        for (id, json) in &raw_rows {
-            let item: TurnItem = serde_json::from_str(json)?;
-            let item_bytes = serde_json::to_string(&item)?.len();
-
+        for (id, item, item_bytes) in parsed_rows {
             if !selected.is_empty() {
                 if encoded_bytes.saturating_add(item_bytes) > policy.max_encoded_bytes {
                     break;
                 }
-                if user_turn_count > 0 {
-                    if (policy.max_user_turns > 0 && user_turn_count >= policy.max_user_turns)
-                        || selected.len() >= policy.max_turn_items
-                    {
-                        break;
-                    }
-                } else if (policy.trim_unmatched_turn && selected.len() >= policy.max_items)
-                    || selected.len() >= policy.max_turn_items
+                if selected.len() >= effective_max_items {
+                    break;
+                }
+                if candidate_has_user_turn
+                    && policy.max_user_turns > 0
+                    && user_turn_count >= policy.max_user_turns
                 {
                     break;
                 }
@@ -959,13 +978,129 @@ impl ProjectionStore {
                 user_turn_count = user_turn_count.saturating_add(1);
             }
             encoded_bytes = encoded_bytes.saturating_add(item_bytes);
-            selected.push((id.clone(), item));
+            selected.push((id, item));
+        }
+
+        // Inside a single turn longer than the cold-open window (e.g. byte budget hit before
+        // reaching the opening UserMessage), trim to `max_items` to match T3 cold-open selection.
+        if user_turn_count == 0
+            && policy.trim_unmatched_turn
+            && selected.len() > policy.max_items
+        {
+            selected.truncate(policy.max_items);
         }
 
         let has_earlier_items = raw_rows.len() > selected.len();
         selected.reverse();
 
         let earliest_loaded_item_id = selected.first().map(|(id, _)| TurnItemId::new(id.clone()));
+        let items = selected.into_iter().map(|(_, item)| item).collect();
+
+        Ok(ThreadItemsPage {
+            items,
+            has_earlier_items,
+            total_item_count,
+            earliest_loaded_item_id,
+            encoded_bytes,
+            user_turn_count,
+        })
+    }
+
+    /// Jump-load items strictly before `before_item_id` (or from latest when `None`) back through
+    /// and including `until_item_id`, bounded by T3's `THREAD_HISTORY_JUMP_PAGE_POLICY`
+    /// (`maxItems: 4_000`, `maxEncodedBytes: 8 MiB`).
+    pub fn list_turn_items_until_item(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        before_item_id: Option<&str>,
+        until_item_id: &str,
+    ) -> Result<ThreadItemsPage> {
+        const JUMP_MAX_ITEMS: usize = 4_000;
+        const JUMP_MAX_ENCODED_BYTES: usize = 8 * 1_048_576;
+
+        let total_item_count = Self::count_turn_items(conn, thread_id)? as usize;
+        let upper_ordinal: Option<i64> = match before_item_id {
+            Some(cursor_id) => conn
+                .query_row(
+                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
+                    params![thread_id.as_str(), cursor_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => None,
+        };
+        if before_item_id.is_some() && upper_ordinal.is_none() {
+            return Ok(ThreadItemsPage {
+                items: Vec::new(),
+                has_earlier_items: false,
+                total_item_count,
+                earliest_loaded_item_id: None,
+                encoded_bytes: 0,
+                user_turn_count: 0,
+            });
+        }
+
+        let fetch_limit = (JUMP_MAX_ITEMS + 1) as i64;
+        let raw_rows: Vec<(String, String)> = if let Some(ord) = upper_ordinal {
+            let mut stmt = conn.prepare(
+                "SELECT id, payload_json FROM turn_items
+                 WHERE thread_id = ?1 AND ordinal < ?2
+                 ORDER BY ordinal DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str(), ord, fetch_limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, payload_json FROM turn_items
+                 WHERE thread_id = ?1
+                 ORDER BY ordinal DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str(), fetch_limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let mut selected: Vec<(String, TurnItem)> = Vec::new();
+        let mut encoded_bytes: usize = 0;
+        let mut user_turn_count: usize = 0;
+        let mut found_target = false;
+
+        for (id, json) in &raw_rows {
+            let item: TurnItem = serde_json::from_str(json)?;
+            let item_bytes = serde_json::to_string(&item)?.len();
+            if !selected.is_empty()
+                && (selected.len() >= JUMP_MAX_ITEMS
+                    || encoded_bytes.saturating_add(item_bytes) > JUMP_MAX_ENCODED_BYTES)
+            {
+                break;
+            }
+            if matches!(item, TurnItem::UserMessage { .. }) {
+                user_turn_count = user_turn_count.saturating_add(1);
+            }
+            encoded_bytes = encoded_bytes.saturating_add(item_bytes);
+            let is_target = id == until_item_id;
+            selected.push((id.clone(), item));
+            if is_target {
+                found_target = true;
+                break;
+            }
+        }
+
+        let has_earlier_items = raw_rows.len() > selected.len();
+        selected.reverse();
+        let earliest_loaded_item_id = selected.first().map(|(id, _)| TurnItemId::new(id.clone()));
+        let _ = found_target;
         let items = selected.into_iter().map(|(_, item)| item).collect();
 
         Ok(ThreadItemsPage {
@@ -1622,16 +1757,24 @@ impl ProjectionStore {
         let driver = enum_to_str(&session.driver)?;
         let runtime_mode = enum_to_str(&session.runtime_mode)?;
         let interaction_mode = enum_to_str(&session.interaction_mode)?;
+        let model_selection_json = session
+            .model_selection
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         tx.execute(
             "INSERT INTO provider_sessions (
                 session_id, thread_id, provider_instance_id, driver, native_thread_id,
-                status, runtime_mode, interaction_mode, created_at, updated_at, closed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                status, runtime_mode, interaction_mode, model_selection_json, cwd,
+                created_at, updated_at, closed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(session_id) DO UPDATE SET
                 native_thread_id = excluded.native_thread_id,
                 status = excluded.status,
                 runtime_mode = excluded.runtime_mode,
                 interaction_mode = excluded.interaction_mode,
+                model_selection_json = COALESCE(excluded.model_selection_json, provider_sessions.model_selection_json),
+                cwd = COALESCE(excluded.cwd, provider_sessions.cwd),
                 updated_at = excluded.updated_at,
                 closed_at = excluded.closed_at",
             params![
@@ -1643,9 +1786,30 @@ impl ProjectionStore {
                 session.status,
                 runtime_mode,
                 interaction_mode,
+                model_selection_json,
+                session.cwd,
                 session.created_at.as_str(),
                 session.updated_at.as_str(),
                 session.closed_at.as_ref().map(IsoDateTime::as_str),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_provider_session_model(
+        tx: &Transaction<'_>,
+        session_id: &SessionId,
+        model_selection: &ModelSelection,
+    ) -> Result<()> {
+        let model_selection_json = serde_json::to_string(model_selection)?;
+        tx.execute(
+            "UPDATE provider_sessions
+             SET model_selection_json = ?2, updated_at = ?3
+             WHERE session_id = ?1",
+            params![
+                session_id.as_str(),
+                model_selection_json,
+                IsoDateTime::now().as_str(),
             ],
         )?;
         Ok(())
@@ -1657,7 +1821,8 @@ impl ProjectionStore {
     ) -> Result<Option<ProviderSessionRecord>> {
         conn.query_row(
             "SELECT session_id, thread_id, provider_instance_id, driver, native_thread_id,
-                    status, runtime_mode, interaction_mode, created_at, updated_at, closed_at
+                    status, runtime_mode, interaction_mode, model_selection_json, cwd,
+                    created_at, updated_at, closed_at
              FROM provider_sessions
              WHERE thread_id = ?1 AND status IN ('starting', 'ready', 'running', 'waiting')
              ORDER BY updated_at DESC LIMIT 1",
@@ -1674,7 +1839,8 @@ impl ProjectionStore {
     ) -> Result<Option<ProviderSessionRecord>> {
         conn.query_row(
             "SELECT session_id, thread_id, provider_instance_id, driver, native_thread_id,
-                    status, runtime_mode, interaction_mode, created_at, updated_at, closed_at
+                    status, runtime_mode, interaction_mode, model_selection_json, cwd,
+                    created_at, updated_at, closed_at
              FROM provider_sessions
              WHERE thread_id = ?1
              ORDER BY updated_at DESC, rowid DESC LIMIT 1",
@@ -2211,7 +2377,14 @@ fn map_provider_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provide
         enum_from_str(&row.get::<_, String>(6)?).map_err(from_sql_err)?;
     let interaction_mode: InteractionMode =
         enum_from_str(&row.get::<_, String>(7)?).map_err(from_sql_err)?;
-    let closed_at: Option<String> = row.get(10)?;
+    let model_selection_json: Option<String> = row.get(8)?;
+    let model_selection: Option<ModelSelection> = model_selection_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|err| from_sql_err(err.into()))?;
+    let cwd: Option<String> = row.get(9)?;
+    let closed_at: Option<String> = row.get(12)?;
     Ok(ProviderSessionRecord {
         session_id: SessionId::new(row.get::<_, String>(0)?),
         thread_id: ThreadId::new(row.get::<_, String>(1)?),
@@ -2221,8 +2394,10 @@ fn map_provider_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provide
         status: row.get(5)?,
         runtime_mode,
         interaction_mode,
-        created_at: IsoDateTime::new(row.get::<_, String>(8)?),
-        updated_at: IsoDateTime::new(row.get::<_, String>(9)?),
+        model_selection,
+        cwd,
+        created_at: IsoDateTime::new(row.get::<_, String>(10)?),
+        updated_at: IsoDateTime::new(row.get::<_, String>(11)?),
         closed_at: closed_at.map(IsoDateTime::new),
     })
 }

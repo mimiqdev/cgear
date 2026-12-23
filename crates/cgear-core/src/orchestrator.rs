@@ -257,6 +257,25 @@ impl Orchestrator {
         )?))
     }
 
+    pub fn get_thread_items_until(
+        &self,
+        thread_id: &ThreadId,
+        before_item_id: Option<&str>,
+        until_item_id: &str,
+    ) -> Result<Option<ThreadItemsPage>> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        let conn = db.connection();
+        if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(ProjectionStore::list_turn_items_until_item(
+            conn,
+            thread_id,
+            before_item_id,
+            until_item_id,
+        )?))
+    }
+
     pub fn search_threads(
         &self,
         query: &str,
@@ -3614,6 +3633,7 @@ fn build_command(
             let fork_items = ProjectionStore::list_turn_items(tx, &fork_thread_id)?;
             let sliced_items: Vec<TurnItem> = if source_item_id.is_some() || source_run_id.is_some()
             {
+                let mut target_run_filter: Option<(HashMap<RunId, u64>, u64)> = None;
                 let mut cutoff_idx: Option<usize> = None;
                 if let Some(ref run_id) = source_run_id {
                     let fork_runs = ProjectionStore::list_runs(tx, &fork_thread_id)?;
@@ -3627,14 +3647,17 @@ fn build_command(
                             ),
                         });
                     };
-                    let run_ordinals: HashMap<&RunId, u64> =
-                        fork_runs.iter().map(|r| (&r.id, r.ordinal)).collect();
+                    let run_ordinals: HashMap<RunId, u64> = fork_runs
+                        .iter()
+                        .map(|r| (r.id.clone(), r.ordinal))
+                        .collect();
                     let target_ordinal = target_run.ordinal;
                     cutoff_idx = fork_items.iter().rposition(|item| {
                         turn_item_run_id(item)
                             .and_then(|rid| run_ordinals.get(rid).copied())
                             .is_some_and(|ord| ord <= target_ordinal)
                     });
+                    target_run_filter = Some((run_ordinals, target_ordinal));
                 }
                 if let Some(ref item_id) = source_item_id {
                     let Some(item_idx) = fork_items.iter().position(|item| turn_item_id(item) == item_id) else {
@@ -3663,7 +3686,22 @@ fn build_command(
                     cutoff_idx = Some(item_idx);
                 }
                 match cutoff_idx {
-                    Some(idx) => fork_items.into_iter().take(idx + 1).collect(),
+                    Some(idx) => {
+                        let prefix = fork_items.into_iter().take(idx + 1);
+                        if let Some((run_ordinals, target_ordinal)) = target_run_filter {
+                            // Exclude items from higher-ordinal runs that executed out of order
+                            // (e.g. via RunReorderQueued / RunStartQueued) before `source_run_id`.
+                            prefix
+                                .filter(|item| {
+                                    turn_item_run_id(item)
+                                        .and_then(|rid| run_ordinals.get(rid).copied())
+                                        .is_none_or(|ord| ord <= target_ordinal)
+                                })
+                                .collect()
+                        } else {
+                            prefix.collect()
+                        }
+                    }
                     None => Vec::new(),
                 }
             } else {

@@ -531,6 +531,7 @@ function putJsonInit(token: string, body: unknown): RequestInit {
 
 export interface ThreadItemsPageOptions {
   beforeItemId?: string;
+  untilItemId?: string;
   limit?: number;
   maxUserTurns?: number;
   maxBytes?: number;
@@ -545,6 +546,7 @@ export async function fetchThreadItemsPage(
 ): Promise<ThreadItemsPage> {
   const query = encodeQuery([
     ["beforeItemId", options?.beforeItemId],
+    ["untilItemId", options?.untilItemId],
     ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
     [
       "maxUserTurns",

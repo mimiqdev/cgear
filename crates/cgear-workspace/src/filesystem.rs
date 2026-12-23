@@ -500,7 +500,7 @@ enum RegexNode {
     Repeat {
         node: Box<RegexNode>,
         min: usize,
-        max_unbounded: bool,
+        max: Option<usize>,
     },
 }
 
@@ -689,28 +689,103 @@ impl<'a> RegexParser<'a> {
         Ok(RegexNode::Char(CharMatcher::Class { negated, atoms }))
     }
 
+    fn parse_counted_quantifier(&mut self) -> Result<Option<(usize, Option<usize>)>> {
+        if self.peek() != Some('{') {
+            return Ok(None);
+        }
+        let saved = self.pos;
+        self.pos += 1;
+        let min_start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == min_start {
+            // Not a counted quantifier (e.g. `{foo}`), treat `{` as literal.
+            self.pos = saved;
+            return Ok(None);
+        }
+        let min_str: String = self.chars[min_start..self.pos].iter().collect();
+        let min: usize = min_str
+            .parse()
+            .map_err(|_| self.err("quantifier bound overflow"))?;
+
+        let max = match self.peek() {
+            Some('}') => {
+                self.pos += 1;
+                Some(min)
+            }
+            Some(',') => {
+                self.pos += 1;
+                if self.peek() == Some('}') {
+                    self.pos += 1;
+                    None
+                } else {
+                    let max_start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    if self.pos == max_start || self.peek() != Some('}') {
+                        self.pos = saved;
+                        return Ok(None);
+                    }
+                    let max_str: String = self.chars[max_start..self.pos].iter().collect();
+                    let max_val: usize = max_str
+                        .parse()
+                        .map_err(|_| self.err("quantifier bound overflow"))?;
+                    self.pos += 1;
+                    if max_val < min {
+                        return Err(self.err("quantifier range out of order"));
+                    }
+                    Some(max_val)
+                }
+            }
+            _ => {
+                self.pos = saved;
+                return Ok(None);
+            }
+        };
+
+        const MAX_QUANTIFIER_BOUND: usize = 256;
+        if min > MAX_QUANTIFIER_BOUND || max.is_some_and(|m| m > MAX_QUANTIFIER_BOUND) {
+            return Err(self.err("quantifier bound too large"));
+        }
+        Ok(Some((min, max)))
+    }
+
     fn parse_quantifier(&mut self, atom: RegexNode) -> Result<RegexNode> {
         let Some(q) = self.peek() else {
             return Ok(atom);
         };
-        let (min, max_unbounded) = match q {
-            '*' => (0, true),
-            '+' => (1, true),
-            '?' => (0, false),
+        let (min, max) = match q {
+            '*' => {
+                self.pos += 1;
+                (0, None)
+            }
+            '+' => {
+                self.pos += 1;
+                (1, None)
+            }
+            '?' => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            '{' => match self.parse_counted_quantifier()? {
+                Some(bounds) => bounds,
+                None => return Ok(atom),
+            },
             _ => return Ok(atom),
         };
         if matches!(atom, RegexNode::Assert(_) | RegexNode::Empty) {
             return Err(self.err("nothing to repeat"));
         }
-        self.pos += 1;
-        // Consume optional lazy modifier (`*?`, `+?`, `??`); NFA reachability is equivalent for boolean match.
+        // Consume optional lazy modifier (`*?`, `+?`, `??`, `{m,n}?`); NFA reachability is equivalent for boolean match.
         if self.peek() == Some('?') {
             self.pos += 1;
         }
         Ok(RegexNode::Repeat {
             node: Box::new(atom),
             min,
-            max_unbounded,
+            max,
         })
     }
 }
@@ -728,7 +803,7 @@ impl Regex {
         let mut states = Vec::new();
         let match_state = states.len();
         states.push(NfaState::Match);
-        let start = compile_node(&mut states, &ast, match_state);
+        let start = compile_node(&mut states, &ast, match_state)?;
         Ok(Self {
             states,
             start,
@@ -845,57 +920,70 @@ impl Regex {
     }
 }
 
-fn compile_node(states: &mut Vec<NfaState>, node: &RegexNode, next: usize) -> usize {
+const MAX_NFA_STATES: usize = 16_384;
+
+fn compile_node(states: &mut Vec<NfaState>, node: &RegexNode, next: usize) -> Result<usize> {
+    if states.len() > MAX_NFA_STATES {
+        bail!("regex too complex (exceeded state limit)");
+    }
     match node {
-        RegexNode::Empty => next,
+        RegexNode::Empty => Ok(next),
         RegexNode::Char(matcher) => {
             let id = states.len();
             states.push(NfaState::Char(matcher.clone(), next));
-            id
+            Ok(id)
         }
         RegexNode::Assert(assertion) => {
             let id = states.len();
             states.push(NfaState::Assert(*assertion, next));
-            id
+            Ok(id)
         }
         RegexNode::Seq(items) => {
             let mut cursor = next;
             for item in items.iter().rev() {
-                cursor = compile_node(states, item, cursor);
+                cursor = compile_node(states, item, cursor)?;
             }
-            cursor
+            Ok(cursor)
         }
         RegexNode::Alt(branches) => {
-            let mut cursor = compile_node(states, &branches[branches.len() - 1], next);
+            let mut cursor = compile_node(states, &branches[branches.len() - 1], next)?;
             for branch in branches[..branches.len() - 1].iter().rev() {
-                let branch_start = compile_node(states, branch, next);
+                let branch_start = compile_node(states, branch, next)?;
                 let split_id = states.len();
                 states.push(NfaState::Split(branch_start, cursor));
                 cursor = split_id;
             }
-            cursor
+            Ok(cursor)
         }
         RegexNode::Repeat {
             node: inner,
             min,
-            max_unbounded,
+            max,
         } => {
-            if *max_unbounded {
-                let split_id = states.len();
-                states.push(NfaState::Split(0, next));
-                let inner_start = compile_node(states, inner, split_id);
-                states[split_id] = NfaState::Split(inner_start, next);
-                if *min == 0 {
+            let mut cursor = match *max {
+                None => {
+                    let split_id = states.len();
+                    states.push(NfaState::Split(0, next));
+                    let inner_start = compile_node(states, inner, split_id)?;
+                    states[split_id] = NfaState::Split(inner_start, next);
                     split_id
-                } else {
-                    compile_node(states, inner, split_id)
                 }
-            } else {
-                let inner_start = compile_node(states, inner, next);
-                let split_id = states.len();
-                states.push(NfaState::Split(inner_start, next));
-                split_id
+                Some(max_val) => {
+                    let optional_count = max_val.saturating_sub(*min);
+                    let mut opt_cursor = next;
+                    for _ in 0..optional_count {
+                        let inner_start = compile_node(states, inner, opt_cursor)?;
+                        let split_id = states.len();
+                        states.push(NfaState::Split(inner_start, next));
+                        opt_cursor = split_id;
+                    }
+                    opt_cursor
+                }
+            };
+            for _ in 0..*min {
+                cursor = compile_node(states, inner, cursor)?;
             }
+            Ok(cursor)
         }
     }
 }

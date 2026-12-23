@@ -10,8 +10,9 @@ use cgear_contracts::{
 };
 use cgear_workspace::{
     GitWorktreeBackend, LayerFsStubBackend, PtyEvent, PtyManager, apply_handoff_bundle,
-    branch_name_for_thread, browse_directory, capture_checkpoint, check_rollback_safety,
-    checkpoint_base_ref, classify_git_error, diff_checkpoint_refs, discover_project_scripts,
+    branch_name_for_thread, browse_directory, capture_baseline_checkpoint, capture_checkpoint,
+    check_rollback_safety, checkpoint_base_ref, classify_git_error, diff_checkpoint_refs,
+    diff_thread_repositories, discover_project_scripts,
     export_handoff_bundle, git_checkout_branch, git_commit, git_diff_scoped, git_discard_file,
     git_file_diff, git_init, git_list_branch_commits, git_list_branches,
     git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_file,
@@ -1340,7 +1341,17 @@ fn search_files_advanced_supports_regex_and_rejects_invalid_patterns() {
     assert!(evil_hits.is_empty());
 
     // Invalid regex patterns return errors
-    for bad in ["(unclosed", "unmatched)", "[abc", "[z-a]", "*leading", r"trailing\", "a**"] {
+    for bad in [
+        "(unclosed",
+        "unmatched)",
+        "[abc",
+        "[z-a]",
+        "*leading",
+        r"trailing\",
+        "a**",
+        "a{4,2}",
+        "a{300}",
+    ] {
         let err = search_files_advanced(root, bad, 20, true, false, true)
             .expect_err(&format!("expected error for pattern `{bad}`"));
         assert!(
@@ -1348,4 +1359,88 @@ fn search_files_advanced_supports_regex_and_rejects_invalid_patterns() {
             "unexpected error for `{bad}`: {err}"
         );
     }
+}
+
+#[test]
+fn regex_counted_quantifiers_match_and_validate_bounds() {
+    let dir = TestDir::new("regex-counted");
+    let root = dir.path();
+    fs::write(
+        root.join("quant.txt"),
+        "a\naa\naaa\naaaa\naaaaa\n2026-12-23\nabab\nababab\n",
+    )
+    .unwrap();
+
+    // ^a{2,4}$ matches lines 2, 3, 4 only (not 1 or 5)
+    let range_hits = search_files_advanced(root, r"^a{2,4}$", 20, true, false, true).unwrap();
+    let range_lines: Vec<u32> = range_hits.iter().map(|h| h.line).collect();
+    assert_eq!(range_lines, vec![2, 3, 4]);
+
+    // ^a{3}$ matches line 3 only
+    let exact_hits = search_files_advanced(root, r"^a{3}$", 20, true, false, true).unwrap();
+    assert_eq!(exact_hits.len(), 1);
+    assert_eq!(exact_hits[0].line, 3);
+
+    // ^a{4,}$ matches lines 4 and 5
+    let open_hits = search_files_advanced(root, r"^a{4,}$", 20, true, false, true).unwrap();
+    let open_lines: Vec<u32> = open_hits.iter().map(|h| h.line).collect();
+    assert_eq!(open_lines, vec![4, 5]);
+
+    // [0-9]{4}-[0-9]{2}-[0-9]{2} matches line 6
+    let date_hits = search_files_advanced(root, r"[0-9]{4}-[0-9]{2}-[0-9]{2}", 20, true, false, true)
+        .unwrap();
+    assert_eq!(date_hits.len(), 1);
+    assert_eq!(date_hits[0].line, 6);
+
+    // ^(ab){3}$ matches line 8 only
+    let grp_hits = search_files_advanced(root, r"^(ab){3}$", 20, true, false, true).unwrap();
+    assert_eq!(grp_hits.len(), 1);
+    assert_eq!(grp_hits[0].line, 8);
+}
+
+#[test]
+fn checkpoint_baseline_excludes_preexisting_dirty_changes_and_aggregates_nested_repos() {
+    let dir = TestDir::new("cp-baseline-multirepo");
+    let root = dir.join("workspace");
+    init_repo(&root);
+    write_and_commit(&root, &[("root.txt", "clean\n")], "initial root");
+
+    // Create a nested git repository inside `packages/sub`.
+    let nested = root.join("packages/sub");
+    init_repo(&nested);
+    write_and_commit(&nested, &[("sub.txt", "sub clean\n")], "initial sub");
+
+    // Pre-existing uncommitted edits in both root and nested repos BEFORE thread starts.
+    fs::write(root.join("root.txt"), "preexisting dirty root\n").unwrap();
+    fs::write(nested.join("sub.txt"), "preexisting dirty sub\n").unwrap();
+
+    let tid = ThreadId::new("thread_baseline_multi");
+    let r1 = RunId::new("run_1");
+
+    // Capture baseline before thread's first turn.
+    capture_baseline_checkpoint(&root, &tid).expect("capture baseline");
+
+    // Now the turn makes its own edits in both root and nested repos.
+    fs::write(root.join("turn_root.txt"), "authored by turn in root\n").unwrap();
+    fs::write(nested.join("turn_sub.txt"), "authored by turn in nested\n").unwrap();
+    let (cp_ref, _) = capture_checkpoint(&root, &tid, &r1).expect("capture turn checkpoint");
+
+    // Diff from baseline (explicit_from_ref = None) to cp_ref:
+    // 1. Pre-existing dirty changes MUST NOT appear.
+    // 2. Both root and nested repo authored changes MUST appear in `repositories` and `diff`.
+    let (combined, truncated, repos) =
+        diff_thread_repositories(&root, &tid, None, &cp_ref, &cp_ref, false)
+            .expect("diff_thread_repositories");
+    assert!(!truncated);
+    assert!(
+        !combined.contains("preexisting dirty"),
+        "baseline diff leaked preexisting uncommitted edits:\n{combined}"
+    );
+    assert!(combined.contains("authored by turn in root"));
+    assert!(combined.contains("authored by turn in nested"));
+    assert_eq!(repos.len(), 2, "expected root + nested repo diffs: {repos:?}");
+    assert_eq!(repos[0].relative_path, ".");
+    assert!(repos[0].diff.contains("authored by turn in root"));
+    assert_eq!(repos[1].relative_path, "packages/sub");
+    assert!(repos[1].diff.contains("authored by turn in nested"));
 }

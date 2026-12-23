@@ -1964,3 +1964,281 @@ async fn maybe_idle_compact_honors_idle_window_and_pending_requests() {
     // Second call must NOT double-compact.
     assert_eq!(orch.maybe_idle_compact().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn provider_session_persists_model_selection_and_cwd_for_a50() {
+    let orch = make_orchestrator();
+    let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let session_id = cgear_contracts::SessionId::generate();
+    let now = IsoDateTime::now();
+    let mut initial_model = model_selection("mock", "m1");
+    initial_model
+        .options
+        .push(cgear_contracts::ProviderOptionSelection {
+            id: "effort".to_owned(),
+            value: cgear_contracts::ProviderOptionValue::String("low".to_owned()),
+        });
+
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::upsert_provider_session(
+                tx,
+                &cgear_core::ProviderSessionRecord {
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    provider_instance_id: ProviderInstanceId::new("mock"),
+                    driver: ProviderDriverKind::Pi,
+                    native_thread_id: Some("native_1".to_owned()),
+                    status: "ready".to_owned(),
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    model_selection: Some(initial_model.clone()),
+                    cwd: Some("/tmp/repo-a".to_owned()),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    closed_at: None,
+                },
+            )
+        })
+        .unwrap();
+    }
+
+    let loaded = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_latest_provider_session(db.connection(), &thread_id)
+            .unwrap()
+            .expect("session stored")
+    };
+    assert_eq!(loaded.model_selection.as_ref(), Some(&initial_model));
+    assert_eq!(loaded.cwd.as_deref(), Some("/tmp/repo-a"));
+
+    // Updating model in session persists new options cleanly.
+    let mut updated_model = model_selection("mock", "m1");
+    updated_model
+        .options
+        .push(cgear_contracts::ProviderOptionSelection {
+            id: "effort".to_owned(),
+            value: cgear_contracts::ProviderOptionValue::String("high".to_owned()),
+        });
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::update_provider_session_model(tx, &session_id, &updated_model)
+        })
+        .unwrap();
+    }
+    let reloaded = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_latest_provider_session(db.connection(), &thread_id)
+            .unwrap()
+            .expect("session reloaded")
+    };
+    assert_eq!(reloaded.model_selection.as_ref(), Some(&updated_model));
+    assert_eq!(reloaded.cwd.as_deref(), Some("/tmp/repo-a"));
+}
+
+#[tokio::test]
+async fn fork_merge_source_run_excludes_out_of_order_higher_ordinal_runs() {
+    let orch = make_orchestrator();
+    let (_project_id, parent_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let fork_id = ThreadId::generate();
+    let r = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: fork_id.clone(),
+            up_to_run_id: None,
+            title: Some("Out-of-order Fork".to_owned()),
+            workspace_mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.status, CommandReceiptStatus::Accepted);
+
+    let run1 = RunId::generate();
+    let run2 = RunId::generate();
+    let now = IsoDateTime::now();
+    // Simulate run2 (ordinal 2) executing BEFORE run1 (ordinal 1) due to queue reordering!
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            for (rid, ord) in [(&run1, 1u64), (&run2, 2u64)] {
+                ProjectionStore::upsert_run(
+                    tx,
+                    &cgear_contracts::RunRecord {
+                        id: rid.clone(),
+                        thread_id: fork_id.clone(),
+                        ordinal: ord,
+                        status: RunStatus::Completed,
+                        provider_instance_id: ProviderInstanceId::new("mock"),
+                        model_selection: model_selection("mock", "m1"),
+                        runtime_mode: RuntimeMode::FullAccess,
+                        interaction_mode: InteractionMode::Default,
+                        created_by: Actor::User,
+                        creation_source: CreationSource::Client,
+                        parent_run_id: None,
+                        delegated_task_id: None,
+                        requested_at: now.clone(),
+                        started_at: Some(now.clone()),
+                        completed_at: Some(now.clone()),
+                        error: None,
+                        attachments: Vec::new(),
+                        usage: None,
+                        queue_order: None,
+                    },
+                )?;
+            }
+            // run2's answer was inserted earlier in timeline order than run1's answer.
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::AssistantMessage {
+                    id: TurnItemId::new("asst_run2"),
+                    thread_id: fork_id.clone(),
+                    run_id: Some(run2.clone()),
+                    text: "HIGHER ORDINAL RUN2 LEAK".to_owned(),
+                    streaming: false,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+            )?;
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::AssistantMessage {
+                    id: TurnItemId::new("asst_run1"),
+                    thread_id: fork_id.clone(),
+                    run_id: Some(run1.clone()),
+                    text: "TARGET RUN1 ANSWER".to_owned(),
+                    streaming: false,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let merge = orch
+        .dispatch(OrchestrationCommand::ThreadMergeFork {
+            command_id: CommandId::generate(),
+            fork_thread_id: fork_id.clone(),
+            target_thread_id: Some(parent_id.clone()),
+            summary: None,
+            source_run_id: Some(run1.clone()),
+            source_item_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(merge.status, CommandReceiptStatus::Accepted);
+
+    let parent_detail = orch.get_thread_detail(&parent_id).unwrap().unwrap();
+    let note_text = parent_detail
+        .items
+        .iter()
+        .find_map(|i| match i {
+            TurnItem::SystemNote { message, .. } if message.contains("Merged fork") => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("merge note");
+    assert!(note_text.contains("TARGET RUN1 ANSWER"));
+    assert!(
+        !note_text.contains("HIGHER ORDINAL RUN2 LEAK"),
+        "merge note leaked out-of-order higher-ordinal run: {note_text}"
+    );
+}
+
+#[tokio::test]
+async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_item() {
+    let orch = make_orchestrator();
+    let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let now = IsoDateTime::now();
+
+    // Insert 1 opening UserMessage followed by 100 SystemNote items (> max_items=75, < max_turn_items=500).
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::upsert_turn_item(
+                tx,
+                &TurnItem::UserMessage {
+                    id: TurnItemId::new("u_opening"),
+                    thread_id: thread_id.clone(),
+                    run_id: None,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    sender_thread_id: None,
+                    text: "opening prompt of long turn".to_owned(),
+                    attachments: Vec::new(),
+                    created_at: now.clone(),
+                },
+            )?;
+            for i in 0..100 {
+                ProjectionStore::upsert_turn_item(
+                    tx,
+                    &TurnItem::SystemNote {
+                        id: TurnItemId::new(format!("work_{i:03}")),
+                        thread_id: thread_id.clone(),
+                        run_id: None,
+                        message: format!("step {i}"),
+                        level: cgear_contracts::SystemNoteLevel::Info,
+                        created_at: now.clone(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // A46: Cold open MUST retain the opening UserMessage (101 items total) instead of chopping at 75.
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.items.len(), 101);
+    assert!(!detail.has_earlier_items);
+    assert!(matches!(
+        &detail.items[0],
+        TurnItem::UserMessage { id, .. } if id.as_str() == "u_opening"
+    ));
+
+    // B01: Jump-loading across >500 items reaches an early item in a single page.
+    let (_p2, deep_thread) = setup_project_and_thread(&orch, "mock", "m1").await;
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            for i in 0..600 {
+                ProjectionStore::upsert_turn_item(
+                    tx,
+                    &TurnItem::SystemNote {
+                        id: TurnItemId::new(format!("deep_{i:04}")),
+                        thread_id: deep_thread.clone(),
+                        run_id: None,
+                        message: format!("deep note {i}"),
+                        level: cgear_contracts::SystemNoteLevel::Info,
+                        created_at: now.clone(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    let deep_detail = orch.get_thread_detail(&deep_thread).unwrap().unwrap();
+    assert!(deep_detail.has_earlier_items);
+    let cursor = deep_detail
+        .earliest_loaded_item_id
+        .as_ref()
+        .map(|id| id.as_str());
+    let jumped = orch
+        .get_thread_items_until(&deep_thread, cursor, "deep_0005")
+        .unwrap()
+        .unwrap();
+    assert!(
+        jumped
+            .items
+            .iter()
+            .any(|it| matches!(it, TurnItem::SystemNote { id, .. } if id.as_str() == "deep_0005")),
+        "expected deep_0005 in jump page"
+    );
+    assert!(jumped.has_earlier_items, "items 0..4 still remain earlier");
+}

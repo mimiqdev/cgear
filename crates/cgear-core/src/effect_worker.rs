@@ -517,8 +517,20 @@ impl ProviderSessionManager {
                     let session_id = existing.session_id.clone();
                     let adapter = Arc::clone(&existing.adapter);
                     if let Some(existing_mut) = map.get_mut(thread_id) {
-                        existing_mut.model_selection = requested_model_selection;
+                        existing_mut.model_selection = requested_model_selection.clone();
                     }
+                    let mut db = self
+                        .orchestrator
+                        .db()
+                        .lock()
+                        .expect("database mutex poisoned");
+                    let _ = db.transaction(|tx| -> Result<()> {
+                        ProjectionStore::update_provider_session_model(
+                            tx,
+                            &session_id,
+                            &requested_model_selection,
+                        )
+                    });
                     return Ok((session_id, adapter));
                 }
                 ProviderSessionTransition::RestartAndResume => {
@@ -572,6 +584,8 @@ impl ProviderSessionManager {
                         status: "ready".to_owned(),
                         runtime_mode,
                         interaction_mode,
+                        model_selection: Some(requested_model_selection.clone()),
+                        cwd: requested_cwd.clone(),
                         created_at: now.clone(),
                         updated_at: now.clone(),
                         closed_at: None,
@@ -1311,9 +1325,12 @@ async fn execute_effect(
                         session.driver,
                         session.provider_instance_id.as_str(),
                     ),
-                    model_selection: &run.model_selection,
+                    model_selection: session
+                        .model_selection
+                        .as_ref()
+                        .unwrap_or(&thread.model_selection),
                     runtime_mode: session.runtime_mode,
-                    cwd: policy.cwd.as_deref(),
+                    cwd: session.cwd.as_deref(),
                 }
             });
             let transition = decide_session_transition(&ProviderSessionTransitionInput {
@@ -1398,6 +1415,14 @@ async fn execute_effect(
                 is_child_thread,
                 custom_instructions.as_deref(),
             ));
+
+            if let Some(ref root_path) = policy.cwd
+                && let Some(engine) = registry
+                    .checkpoint_engine()
+                    .or_else(|| orchestrator.checkpoint_engine())
+            {
+                let _ = engine.capture_baseline(root_path, thread_id).await;
+            }
 
             let open_input = ProviderOpenSessionInput {
                 session_id: SessionId::generate(),

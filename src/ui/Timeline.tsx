@@ -418,8 +418,7 @@ export function Timeline(props: TimelineProps) {
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   let requestedScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let lastRequestedKey: string | null = null;
-  let requestedLoadAttempts = 0;
-  const MAX_REQUESTED_ITEM_LOAD_PAGES = 5;
+  let lastJumpCursorId: string | null = null;
 
   const clearHighlightTimer = () => {
     if (highlightTimer !== null) {
@@ -799,7 +798,7 @@ export function Timeline(props: TimelineProps) {
       clearRequestedScrollTimer();
       itemRefs.clear();
       lastRequestedKey = null;
-      requestedLoadAttempts = 0;
+      lastJumpCursorId = null;
     }
   });
 
@@ -816,7 +815,7 @@ export function Timeline(props: TimelineProps) {
     stickToBottom.set(distanceFromBottom <= 32);
   };
 
-  const loadEarlier = async () => {
+  const loadEarlier = async (untilItemId?: string) => {
     if (loadingEarlier()) return;
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
@@ -825,7 +824,7 @@ export function Timeline(props: TimelineProps) {
     stickToBottom.set(false);
     loadingEarlier.set(true);
     try {
-      await props.registry.loadEarlierThreadItems(environmentId, threadId);
+      await props.registry.loadEarlierThreadItems(environmentId, threadId, undefined, untilItemId);
     } catch (error) {
       if (
         props.registry.activeEnvironmentId() === environmentId &&
@@ -852,7 +851,7 @@ export function Timeline(props: TimelineProps) {
 
     if (reqId === null) {
       lastRequestedKey = null;
-      requestedLoadAttempts = 0;
+      lastJumpCursorId = null;
       return;
     }
     if (threadId === null || currentDetail === null || currentDetail.thread.id !== threadId) {
@@ -862,7 +861,7 @@ export function Timeline(props: TimelineProps) {
     const requestKey = `${threadId}:${reqId}`;
     if (requestKey !== lastRequestedKey) {
       lastRequestedKey = requestKey;
-      requestedLoadAttempts = 0;
+      lastJumpCursorId = null;
     }
 
     const matched = list.find((entry) => entry.id === reqId);
@@ -896,13 +895,14 @@ export function Timeline(props: TimelineProps) {
     }
 
     if (isLoading) return;
+    const currentCursor = currentDetail.earliestLoadedItemId ?? list[0]?.id ?? "";
     if (
       currentDetail.hasEarlierItems === true &&
-      requestedLoadAttempts < MAX_REQUESTED_ITEM_LOAD_PAGES &&
-      !(requestedLoadAttempts > 0 && loadEarlierError() !== null)
+      loadEarlierError() === null &&
+      currentCursor !== lastJumpCursorId
     ) {
-      requestedLoadAttempts += 1;
-      void loadEarlier();
+      lastJumpCursorId = currentCursor;
+      void loadEarlier(reqId);
       return;
     }
     props.onClearRequestedItem?.();

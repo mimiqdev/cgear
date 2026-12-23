@@ -1860,6 +1860,7 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     limit?: number,
+    untilItemId?: string,
   ): Promise<ThreadItemsPage | null> {
     const connection = this.requireConnection(environmentId);
     const detail = connection.store.getThreadDetail(threadId);
@@ -1867,8 +1868,9 @@ export class ClientRegistry {
       return null;
     }
     const beforeItemId = detail.earliestLoadedItemId ?? detail.items[0]?.id;
-    const options: { beforeItemId?: string; limit?: number } = {};
+    const options: { beforeItemId?: string; untilItemId?: string; limit?: number } = {};
     if (beforeItemId !== undefined) options.beforeItemId = beforeItemId;
+    if (untilItemId !== undefined) options.untilItemId = untilItemId;
     if (limit !== undefined) options.limit = limit;
     const page = await fetchThreadItemsPageHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),

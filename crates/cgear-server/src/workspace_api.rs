@@ -41,6 +41,19 @@ impl WorkspaceCheckpointEngine {
 
 #[async_trait]
 impl CheckpointEngine for WorkspaceCheckpointEngine {
+    async fn capture_baseline(
+        &self,
+        root_path: &str,
+        thread_id: &ThreadId,
+    ) -> Result<Option<(String, String)>> {
+        let root = root_path.to_owned();
+        let tid = thread_id.clone();
+        let captured =
+            tokio::task::spawn_blocking(move || checkpoint::capture_baseline_checkpoint(root, &tid))
+                .await??;
+        Ok(Some(captured))
+    }
+
     async fn capture(
         &self,
         root_path: &str,
@@ -906,15 +919,14 @@ pub(crate) async fn get_checkpoint_turn_diff(
         Some(captured[from_idx].git_ref.clone())
     };
     let root_for_call = root.clone();
-    let (diff, truncated) = tokio::task::spawn_blocking(move || -> Result<(String, bool)> {
-        let from_ref = match explicit_from_ref {
-            Some(r) => r,
-            None => checkpoint::checkpoint_base_ref(&root_for_call, &first_ref)?,
-        };
-        checkpoint::diff_checkpoint_refs(
+    let tid_for_call = tid.clone();
+    let (diff, truncated, repositories) = tokio::task::spawn_blocking(move || {
+        checkpoint::diff_thread_repositories(
             &root_for_call,
-            &from_ref,
-            Some(&to_ref),
+            &tid_for_call,
+            explicit_from_ref.as_deref(),
+            &to_ref,
+            &first_ref,
             ignore_whitespace,
         )
     })
@@ -922,20 +934,13 @@ pub(crate) async fn get_checkpoint_turn_diff(
     .map_err(|err| ApiError::internal(err.to_string()))?
     .map_err(|err| map_workspace_err("checkpoint_diff_error", err))?;
 
-    let repositories = Some(vec![ThreadTurnRepositoryDiff {
-        name: repo_name,
-        repository_path: root,
-        relative_path: ".".to_owned(),
-        diff: diff.clone(),
-    }]);
-
     Ok(Json(ThreadTurnDiff {
         thread_id: tid,
         from_turn_count,
         to_turn_count,
         diff,
         truncated,
-        repositories,
+        repositories: Some(repositories),
     }))
 }
 

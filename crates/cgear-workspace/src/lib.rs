@@ -25,8 +25,10 @@ pub mod vcs;
 pub mod worktree;
 
 pub use checkpoint::{
-    CHECKPOINT_DIFF_TRUNCATED_MARKER, EMPTY_TREE_SHA, capture_checkpoint, check_rollback_safety,
-    checkpoint_base_ref, checkpoint_ref, diff_checkpoint_refs, rollback_to_checkpoint,
+    CHECKPOINT_DIFF_TRUNCATED_MARKER, EMPTY_TREE_SHA, baseline_checkpoint_ref,
+    capture_baseline_checkpoint, capture_checkpoint, check_rollback_safety, checkpoint_base_ref,
+    checkpoint_ref, diff_checkpoint_refs, diff_thread_repositories,
+    discover_nested_git_repositories, rollback_to_checkpoint,
 };
 pub use filesystem::{
     browse_directory, discover_project_scripts, list_entries, read_file, resolve_safe_path,

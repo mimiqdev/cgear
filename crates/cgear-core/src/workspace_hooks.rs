@@ -6,6 +6,15 @@ use cgear_contracts::{CheckpointRollbackSafety, RunId, ThreadId};
 /// `cgear-core` so turn-end capture and rollback stay independent of Git details.
 #[async_trait]
 pub trait CheckpointEngine: Send + Sync {
+    /// Idempotently captures the pre-thread baseline working tree before the thread's first turn.
+    async fn capture_baseline(
+        &self,
+        _root_path: &str,
+        _thread_id: &ThreadId,
+    ) -> Result<Option<(String, String)>> {
+        Ok(None)
+    }
+
     /// Captures the workspace state at the end of `run_id` and returns `(git_ref, tree_sha)`.
     async fn capture(
         &self,

@@ -82,6 +82,8 @@ impl Database {
         )?;
         Self::ensure_column(&conn, "scheduled_tasks", "runtime_mode", "TEXT")?;
         Self::ensure_column(&conn, "scheduled_tasks", "workspace_mode", "TEXT")?;
+        Self::ensure_column(&conn, "provider_sessions", "model_selection_json", "TEXT")?;
+        Self::ensure_column(&conn, "provider_sessions", "cwd", "TEXT")?;
         Ok(Self { conn })
     }
 

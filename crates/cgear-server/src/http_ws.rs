@@ -393,6 +393,8 @@ async fn get_thread_detail(
 struct ThreadItemsQuery {
     #[serde(rename = "beforeItemId")]
     before_item_id: Option<String>,
+    #[serde(rename = "untilItemId")]
+    until_item_id: Option<String>,
     limit: Option<usize>,
     #[serde(rename = "maxUserTurns")]
     max_user_turns: Option<usize>,
@@ -408,28 +410,41 @@ async fn get_thread_items(
 ) -> ApiResult<ThreadItemsPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let tid = ThreadId::new(thread_id);
-    let mut policy = cgear_core::OLDER_THREAD_HISTORY_POLICY;
-    if let Some(max_user_turns) = query.max_user_turns {
-        policy.max_user_turns = max_user_turns.clamp(1, 200);
-    }
-    if let Some(max_bytes) = query.max_bytes {
-        policy.max_encoded_bytes = max_bytes.clamp(1_024, 16 * 1_048_576);
-    }
-    if let Some(limit) = query.limit {
-        let clamped = limit.clamp(1, 1_000);
-        policy.max_items = clamped;
-        policy.max_turn_items = clamped;
-    }
     let before = query
         .before_item_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let page = state
-        .orchestrator
-        .get_thread_items_page_with_policy(&tid, before, policy)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+    let until = query
+        .until_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let page = if let Some(until_id) = until {
+        state
+            .orchestrator
+            .get_thread_items_until(&tid, before, until_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?
+    } else {
+        let mut policy = cgear_core::OLDER_THREAD_HISTORY_POLICY;
+        if let Some(max_user_turns) = query.max_user_turns {
+            policy.max_user_turns = max_user_turns.clamp(1, 200);
+        }
+        if let Some(max_bytes) = query.max_bytes {
+            policy.max_encoded_bytes = max_bytes.clamp(1_024, 16 * 1_048_576);
+        }
+        if let Some(limit) = query.limit {
+            let clamped = limit.clamp(1, 1_000);
+            policy.max_items = clamped;
+            policy.max_turn_items = clamped;
+        }
+        state
+            .orchestrator
+            .get_thread_items_page_with_policy(&tid, before, policy)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?
+    };
     Ok(Json(page))
 }
 

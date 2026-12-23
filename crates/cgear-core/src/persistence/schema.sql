@@ -250,6 +250,8 @@ CREATE TABLE IF NOT EXISTS provider_sessions (
     status TEXT NOT NULL CHECK (status IN ('starting', 'ready', 'running', 'waiting', 'stopped', 'error')),
     runtime_mode TEXT NOT NULL CHECK (runtime_mode IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
     interaction_mode TEXT NOT NULL CHECK (interaction_mode IN ('default', 'plan')),
+    model_selection_json TEXT,
+    cwd TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     closed_at TEXT
