@@ -403,7 +403,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await target.filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
         record("review-draft-" + mode, await draft.inputValue() === "Keep range " + mode,
           "the unsent comment follows the same three lines after insertion");
-        if (mode === "unified") {
+        const withReviewPage = async check => {
           const reopened = await client.context().newPage();
           try {
             reopened.setDefaultTimeout(6500);
@@ -415,21 +415,38 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
             if (!await tab.isVisible()) await reopened.getByTestId("toggle-inspector").click();
             await tab.click();
             await reopened.getByTestId("vcs-file-unstaged-README.md").click();
+            await check(reopened);
+          } finally {
+            await reopened.close();
+            await client.bringToFront();
+          }
+        };
+        if (mode === "unified") {
+          await withReviewPage(async reopened => {
             const input = reopened.getByTestId("vcs-review-comment-input").locator("input, textarea");
             await reopened.getByTestId("vcs-review-composer-target")
               .filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
             record("review-storage", await input.inputValue() === "Keep range unified",
               "fresh page restores the unsent comment and relocated range");
-          } finally {
-            await reopened.close();
-            await client.bringToFront();
-          }
+            await reopened.getByTestId("vcs-review-comment-submit").click();
+            await reopened.getByTestId("vcs-review-annotations").filter({hasText: "Keep range unified"}).waitFor();
+          });
         }
         await draft.fill("");
         await client.getByTestId("vcs-review-comment-quote").click();
         const notes = client.getByTestId("vcs-review-annotations");
         await notes.filter({hasText: "+" + start + " to +" + (start + 2)}).waitFor();
         record("review-range-" + mode, Number.isFinite(start), "Shift-click quotes three added lines");
+        if (mode === "unified") {
+          await withReviewPage(async reopened => {
+            const saved = reopened.getByTestId("vcs-review-annotations");
+            await saved.filter({hasText: "Keep range unified"}).waitFor();
+            record("review-pages", await saved.locator('[data-testid^="vcs-review-annotation-delete-"]').count() === 2,
+              "the original page's quote and the second page's comment survive together");
+            await reopened.getByTestId("vcs-clear-review").click();
+            await saved.waitFor({state: "detached"});
+          });
+        }
         await client.getByTestId("vcs-clear-review").click();
         await list.getByText(/Review sample 5996$/).first().click();
         await client.getByTestId("vcs-review-comment-cancel").click();

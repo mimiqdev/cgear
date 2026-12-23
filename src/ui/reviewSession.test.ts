@@ -780,3 +780,48 @@ test("forgetting a paired environment clears its review state in memory and stor
   resetReviewSessionStore();
   await Storage.clear();
 });
+
+test("stale pages preserve other drafts and do not resurrect deleted comments", async () => {
+  await resetSession();
+  const key = reviewSessionStorageKey("env-a");
+  const thread = JSON.stringify(["env-a", "t-1"]);
+  await saveReviewSessionAnnotation(annotation("old", "remove me"));
+  await saveReviewSessionDraft(draft("base"));
+  // A second page deletes the old note and writes to the same thread.
+  await Storage.setItem(key, JSON.stringify({
+    ...emptyReviewEnvironmentState(),
+    threads: { [thread]: {
+      annotations: [annotation("foreign", "new")],
+      drafts: [draft("changed elsewhere")],
+    } },
+  }));
+  await saveReviewSessionAnnotation(annotation("mine", "local"));
+  await saveReviewSessionDraft(draft("other scope", { contextKey: "ctx-b" }));
+  await removeReviewSessionAnnotations("env-a", "t-1", ["mine"]);
+  resetReviewSessionStore();
+  await hydrateReviewSession("env-a");
+  expect(listReviewSessionAnnotations("env-a", "t-1").map(a => a.id)).toEqual(["foreign"]);
+  expect(loadReviewSessionDraft(draft(""))?.text).toBe("changed elsewhere");
+  expect(loadReviewSessionDraft(draft("", { contextKey: "ctx-b" }))?.text).toBe("other scope");
+  await resetSession();
+});
+
+test("an explicit local edit wins for its draft and forgetting clears unseen entries", async () => {
+  await resetSession();
+  const key = reviewSessionStorageKey("env-a");
+  await saveReviewSessionDraft(draft("base"));
+  await Storage.setItem(key, JSON.stringify({
+    ...emptyReviewEnvironmentState(),
+    threads: { [JSON.stringify(["env-a", "t-1"])]: {
+      annotations: [annotation("foreign", "new")],
+      drafts: [draft("foreign")],
+    } },
+  }));
+  await saveReviewSessionDraft(draft("last edit"));
+  const thread = Object.values(parseReviewEnvironmentState("env-a", await Storage.getItem(key)).threads)[0]!;
+  expect(thread.drafts.map(d => d.text)).toEqual(["last edit"]);
+  expect(thread.annotations.map(a => a.id)).toEqual(["foreign"]);
+  await forgetReviewEnvironment("env-a");
+  expect(await Storage.getItem(key)).toBeNull();
+  await resetSession();
+});

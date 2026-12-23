@@ -504,6 +504,8 @@ let threadRecencyCounter = 0;
 
 interface EnvironmentPersistence {
   readonly environmentId: string;
+  baseline: PersistedReviewEnvironmentState;
+  clearPending: boolean;
   hydrated: boolean;
   hydrating: Promise<void> | null;
   generation: number;
@@ -522,6 +524,8 @@ function getEnvironmentPersistence(environmentId: string): EnvironmentPersistenc
   if (state === undefined) {
     state = {
       environmentId,
+      baseline: emptyReviewEnvironmentState(),
+      clearPending: false,
       hydrated: false,
       hydrating: null,
       generation: 0,
@@ -603,8 +607,79 @@ function buildEnvironmentState(
   return { version: REVIEW_SESSION_STORAGE_VERSION, threads };
 }
 
-function serializeEnvironmentState(environmentId: string): string | null {
-  return serializeReviewEnvironmentState(buildEnvironmentState(environmentId));
+// Apply only edits made by this page. Replaying an entire stale thread would
+// resurrect comments removed elsewhere or erase a sibling draft.
+function mergeReviewEntries<T>(
+  stored: readonly T[], baseline: readonly T[], local: readonly T[], keyOf: (value: T) => string,
+): T[] | null {
+  const index = (items: readonly T[]) => new Map(items.map(item => [keyOf(item), item] as const));
+  const before = index(baseline);
+  const current = index(local);
+  const merged = index(stored);
+  let changed = false;
+  for (const key of new Set([...before.keys(), ...current.keys()])) {
+    const value = current.get(key);
+    if (JSON.stringify(before.get(key)) === JSON.stringify(value)) continue;
+    changed = true;
+    merged.delete(key);
+    if (value !== undefined) merged.set(key, value);
+  }
+  return changed ? [...merged.values()] : null;
+}
+
+function applyPageChanges(
+  stored: PersistedReviewEnvironmentState,
+  baseline: PersistedReviewEnvironmentState,
+  local: PersistedReviewEnvironmentState,
+): PersistedReviewEnvironmentState {
+  const threads = { ...stored.threads };
+  for (const key of new Set([...Object.keys(baseline.threads), ...Object.keys(local.threads)])) {
+    const old = baseline.threads[key];
+    const next = local.threads[key];
+    const disk = threads[key];
+    const annotations = mergeReviewEntries(
+      disk?.annotations ?? [], old?.annotations ?? [], next?.annotations ?? [], item => item.id,
+    );
+    const drafts = mergeReviewEntries<ReviewSessionDraft>(
+      disk?.drafts ?? [], old?.drafts ?? [], next?.drafts ?? [], draftStoreKey,
+    );
+    if (annotations === null && drafts === null) continue;
+    delete threads[key];
+    threads[key] = {
+      annotations: annotations ?? disk?.annotations ?? [],
+      drafts: drafts ?? disk?.drafts ?? [],
+    };
+  }
+  return { version: REVIEW_SESSION_STORAGE_VERSION, threads };
+}
+
+async function writeReviewChanges(state: EnvironmentPersistence): Promise<void> {
+  const { environmentId, generation, clearPending } = state;
+  const key = reviewSessionStorageKey(environmentId);
+  const local = pruneReviewEnvironmentState(buildEnvironmentState(environmentId));
+  const current = () => environmentPersistences.get(environmentId) === state &&
+    generation === state.generation;
+  const write = async () => {
+    if (!current()) return;
+    const merged = clearPending ? local : applyPageChanges(
+      parseReviewEnvironmentState(environmentId, await Storage.getItem(key)),
+      state.baseline, local,
+    );
+    if (!current()) return;
+    const payload = serializeReviewEnvironmentState(merged);
+    if (payload === null) await Storage.removeItem(key);
+    else await Storage.setItem(key, payload);
+    if (current()) {
+      // Foreign edits must not become local deletions on the next keystroke.
+      state.baseline = local;
+      state.clearPending = false;
+    }
+  };
+  const locks = (globalThis as {
+    navigator?: { locks?: { request(name: string, fn: () => Promise<void>): Promise<void> } };
+  }).navigator?.locks;
+  if (locks?.request) await locks.request(key, write);
+  else await write();
 }
 
 function applyEnvironmentState(
@@ -707,6 +782,7 @@ function hydrateEnvironment(state: EnvironmentPersistence): Promise<void> {
       persisted = emptyReviewEnvironmentState();
     }
     const threads: Record<string, PersistedReviewThreadState> = {};
+    state.baseline = persisted;
     for (const [threadKey, thread] of Object.entries(persisted.threads)) {
       const annotations = thread.annotations.filter(
         (entry) =>
@@ -752,16 +828,8 @@ function persistEnvironment(environmentId: string): Promise<void> {
           state.persistedRevision !== state.revision
         ) {
           const targetRevision = state.revision;
-          const payload = serializeEnvironmentState(environmentId);
           try {
-            if (payload === null) {
-              await Storage.removeItem(reviewSessionStorageKey(environmentId));
-            } else {
-              await Storage.setItem(
-                reviewSessionStorageKey(environmentId),
-                payload,
-              );
-            }
+            await writeReviewChanges(state);
           } catch {
             // Storage can be unavailable, blocked or full; memory state stays intact.
           }
@@ -927,6 +995,7 @@ export function forgetReviewEnvironment(environmentId: string): Promise<void> {
   clearEnvironmentMemory(environmentId);
   const state = getEnvironmentPersistence(environmentId);
   state.generation += 1;
+  state.clearPending = true;
   state.hydrated = true;
   state.hydrating = null;
   state.removedAnnotations.clear();
