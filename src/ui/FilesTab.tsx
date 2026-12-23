@@ -23,7 +23,6 @@ import { onEnvironmentForgotten } from "../runtime/storage";
 import type { ClientRegistry } from "../runtime";
 import {
   buildFilesSearchRequest,
-  buildSearchPreviewSegments,
   contentLineNumberColumnWidth,
   contentMatchCountsByPath,
   contentSearchFileCount,
@@ -44,6 +43,10 @@ import {
   type FilesSearchOutcome,
   type FilesSearchRequest,
 } from "./filesSearch";
+import {
+  buildSearchLineHighlight,
+  syntaxTokenClass,
+} from "./filesHighlight";
 import {
   clampFileSelection,
   emptyFilesContextState,
@@ -2428,10 +2431,11 @@ export function FilesTab(props: FilesTabProps) {
                                   const highlighted = () =>
                                     hasCurrentSearchOutcome() &&
                                     resolvedSearchHighlight() === resultIndex();
-                                  const segments = computed(() =>
-                                    buildSearchPreviewSegments(
+                                  const highlightLine = computed(() =>
+                                    buildSearchLineHighlight(
                                       match().preview,
                                       match().matchRanges,
+                                      match().path,
                                     ),
                                   );
                                   return (
@@ -2498,23 +2502,46 @@ export function FilesTab(props: FilesTabProps) {
                                         style={{ writingDirection: "ltr" }}
                                       >
                                         <Each
-                                          of={segments()}
+                                          of={highlightLine().segments}
                                           key={(segment, partIndex) =>
                                             `${segment.start}:${segment.end}:${partIndex}`
                                           }
                                         >
-                                          {(segment, partIndex) =>
-                                            segment().highlighted ? (
-                                              <Text
-                                                testID={`files-search-highlight-${resultIndex()}-${partIndex()}`}
-                                                class="rounded-xs bg-primary/20 text-foreground"
-                                              >
+                                          {(segment, partIndex) => (
+                                            <Text
+                                              testID={
+                                                segment().highlighted
+                                                  ? `files-search-highlight-${resultIndex()}-${partIndex()}`
+                                                  : undefined
+                                              }
+                                              class={
+                                                segment().highlighted
+                                                  ? "rounded-xs bg-primary/20"
+                                                  : ""
+                                              }
+                                            >
+                                              <If when={highlightLine().syntaxEnabled}>
+                                                <Each
+                                                  of={segment().runs}
+                                                  key={(run, runIndex) =>
+                                                    `${run.start}:${run.end}:${run.kind}:${runIndex}`
+                                                  }
+                                                >
+                                                  {(run) => (
+                                                    <Text
+                                                      testID={`files-search-token-${resultIndex()}-${run().start}`}
+                                                      class={syntaxTokenClass(run().kind)}
+                                                    >
+                                                      {run().text}
+                                                    </Text>
+                                                  )}
+                                                </Each>
+                                              </If>
+                                              <If when={!highlightLine().syntaxEnabled}>
                                                 {segment().text}
-                                              </Text>
-                                            ) : (
-                                              <Text>{segment().text}</Text>
-                                            )
-                                          }
+                                              </If>
+                                            </Text>
+                                          )}
                                         </Each>
                                       </Text>
                                     </Button>
