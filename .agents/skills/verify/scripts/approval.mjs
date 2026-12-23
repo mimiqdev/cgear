@@ -337,6 +337,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.keyboard.press("ControlOrMeta+Shift+t");
         await peersTab.waitFor();
         record("panel-reopen", await filesTab.isVisible(), "reopen the last closed inspector tab via the workspace shortcut");
+        await client.getByTestId("right-panel-add-surface").click();
+        await client.getByTestId("right-panel-add-subagents").click();
         const previewOrigin = new URL(baseUrl).port === "43111" ? "http://127.0.0.1:43112" : "http://127.0.0.1:43111";
         const previewRequests = [];
         await client.route(previewOrigin + "/**", route => {
@@ -345,6 +347,24 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         });
         await client.getByTestId("right-panel-add-surface").click();
         await client.getByTestId("right-panel-add-preview").click();
+        const strip = client.getByTestId("right-panel-tab-strip");
+        const previewTab = client.getByTestId("inspector-tab-preview");
+        await client.getByTestId("right-panel-tab-scroll-left").waitFor();
+        await previewTab.scrollIntoViewIfNeeded();
+        const stripBox = await strip.boundingBox();
+        const handle = await previewTab.boundingBox();
+        const oldX = (await filesTab.boundingBox()).x;
+        const y = handle.y + handle.height / 2;
+        await client.mouse.move(handle.x + 10, y);
+        await client.mouse.down();
+        await client.mouse.move(stripBox.x + 12, y, { steps: 20 });
+        try {
+          await client.waitForFunction(x => document.querySelector('[data-testid="inspector-tab-files"]')
+            .getBoundingClientRect().x > x + 20, oldX, { timeout: 2000 });
+          record("panel-tab-auto-scroll", true, "holding Preview at the left edge reveals earlier tabs");
+        } finally {
+          await client.mouse.up();
+        }
         const address = client.getByTestId("preview-address").locator("input").or(client.locator("input[data-testid=preview-address]"));
         await address.fill("localhost:" + new URL(previewOrigin).port + "/first");
         await client.getByTestId("preview-go").click();

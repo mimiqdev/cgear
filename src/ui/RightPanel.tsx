@@ -174,6 +174,7 @@ export function RightPanel(props: RightPanelProps) {
     draggedId: string;
     wasSelected: boolean;
   } | null>(null);
+  const stripWidth = signal(0);
   const scrollMetrics = signal({
     offsetX: 0,
     contentWidth: 0,
@@ -526,7 +527,9 @@ export function RightPanel(props: RightPanelProps) {
   };
 
   const hasOverflow = computed(
-    () => scrollMetrics().contentWidth - scrollMetrics().viewportWidth > 1,
+    // Arrows occupy part of the scroll viewport. Measure against the whole
+    // strip so they disappear as soon as the tabs fit without them.
+    () => stripWidth() > 0 && scrollMetrics().contentWidth - stripWidth() > 1,
   );
   const canScrollLeft = computed(
     () => hasOverflow() && scrollMetrics().offsetX > 1,
@@ -735,7 +738,10 @@ export function RightPanel(props: RightPanelProps) {
       }}
     >
       <View class="h-[52px] shrink-0 border-b border-border/60 bg-background px-2 flex-row items-center justify-between gap-1">
-        <View class="flex-1 min-w-0 flex-row items-center gap-1">
+        <View
+          class="flex-1 min-w-0 flex-row items-center gap-1"
+          onLayout={(event) => stripWidth.set(event.bounds.size.width)}
+        >
           <Scroll
             ref={(el) => {
               tabScrollRef = el;

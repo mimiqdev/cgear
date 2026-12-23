@@ -142,3 +142,10 @@ fixture 使用真实 `ClientRegistry`、内存存储与假网络/空文件终端
 ## 2026-12-24 成组拖动实测
 
 复核同一上游提交的 `apps/web/src/components/RightPanelTabs.tsx` 中 Shift 选择和拖动结束逻辑。隔离 Chromium 的 `panel-tab-drag` 从 Changes、Files、Peers 三个标签开始。以 Peers 为活动项，Shift 点击 Files，鼠标按下 Files 并分 20 步移到 Changes 后松开。实际顺序为 Files、Peers、Changes。随后右键批量关闭选中两项、全部重开以及中键关闭和快捷键重开均通过。未覆盖溢出边缘滚动和触屏长按。
+
+## 2026-12-24 标签栏溢出与拖动滚动
+
+复核 T3 Code `739704f1` 的 `RightPanelTabs.tsx:1344,1684`，使用包含箭头的整条标签栏宽度判断是否溢出。原逻辑只量取箭头之间的宽度，三个标签从 320px 放宽至 360px 后仍显示箭头。新增回归先复现失败，修正后 NSH 类型检查、右栏 12 项和布局 10 项通过。
+
+隔离 Chromium 的 `panel-tab-auto-scroll` 在溢出的标签栏里按住 Preview 拖到左边缘，在松开前测量 Files 的屏幕位置，验证向右移动超过 20px。无头测试覆盖右边缘。未验触屏长按。
+本次隔离 Web 验证 101 项通过，证据目录 `2026-12-23T18-36-33-092Z-2b536ae0-6505-4033-ad2e-df2e07f8cb4e`。

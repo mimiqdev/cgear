@@ -458,3 +458,21 @@ test("overflow arrows, wheel translation, active reveal, keyboard reorder, and d
     app.dispose();
   }
 });
+
+test("overflow controls release their own width when tabs fit again", async () => {
+  const app = await open("./rightPanelTabs.fixture.tsx", {
+    platform: "linux", width: 900, height: 600, network: makeNetwork(),
+  });
+  try {
+    await start(app);
+    await openTab(app, "files");
+    await openTab(app, "peers");
+    await app.press("id:a75-panel-320");
+    await app.waitFor("id:right-panel-tab-scroll-right");
+    await app.press("id:a75-panel-fit");
+    await app.waitUntil(() => !app.shows("id:right-panel-tab-scroll-right"), { timeout: 500 });
+    expect(app.shows("id:right-panel-tab-scroll-left")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
