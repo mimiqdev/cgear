@@ -1310,12 +1310,27 @@ export async function clearTerminalHistory(
   token: string,
   threadId: ThreadId,
   terminalId: TerminalId,
+  sessionGeneration: string,
 ): Promise<OkResponse> {
   const payload = await requestJson<unknown>(
-    threadApiUrl(baseUrl, threadId, `/terminals/${encodeURIComponent(terminalId)}/clear`),
+    threadApiUrl(baseUrl, threadId, `/terminals/${encodeURIComponent(terminalId)}/clear?sessionGeneration=${encodeURIComponent(sessionGeneration)}`),
     { method: "POST", headers: authGetHeaders(token) },
   );
   return expectOk(payload, "terminal clear");
+}
+
+export async function restartTerminal(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  terminalId: TerminalId,
+  sessionGeneration: string,
+): Promise<TerminalSessionInfo> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/terminals/${encodeURIComponent(terminalId)}/restart?sessionGeneration=${encodeURIComponent(sessionGeneration)}`),
+    { method: "POST", headers: authGetHeaders(token) },
+  );
+  return expectRecord<TerminalSessionInfo>(payload, "terminal restart");
 }
 
 export async function deleteTerminal(
@@ -1323,9 +1338,10 @@ export async function deleteTerminal(
   token: string,
   threadId: ThreadId,
   terminalId: TerminalId,
+  sessionGeneration: string,
 ): Promise<OkResponse> {
   const payload = await requestJson<unknown>(
-    threadApiUrl(baseUrl, threadId, `/terminals/${encodeURIComponent(terminalId)}`),
+    threadApiUrl(baseUrl, threadId, `/terminals/${encodeURIComponent(terminalId)}?sessionGeneration=${encodeURIComponent(sessionGeneration)}`),
     { method: "DELETE", headers: authGetHeaders(token) },
   );
   return expectOk(payload, "terminal delete");
@@ -1874,12 +1890,12 @@ export class RpcWebSocket {
     await this.send({ type: "terminalObserve", threadId, terminalId, ...cursor });
   }
 
-  async terminalInput(terminalId: TerminalId, data: string): Promise<void> {
-    await this.send({ type: "terminalInput", terminalId, data });
+  async terminalInput(terminalId: TerminalId, sessionGeneration: string, data: string): Promise<void> {
+    await this.send({ type: "terminalInput", terminalId, sessionGeneration, data });
   }
 
-  async terminalResize(terminalId: TerminalId, cols: number, rows: number): Promise<void> {
-    await this.send({ type: "terminalResize", terminalId, cols, rows });
+  async terminalResize(terminalId: TerminalId, sessionGeneration: string, cols: number, rows: number): Promise<void> {
+    await this.send({ type: "terminalResize", terminalId, sessionGeneration, cols, rows });
   }
 
   async terminalDetach(terminalId: TerminalId): Promise<void> {

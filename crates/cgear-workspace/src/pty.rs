@@ -24,7 +24,7 @@ const PTY_BROADCAST_CAPACITY: usize = 1024;
 /// Event streamed to attached terminal clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
-    Cleared,
+    Replaced,
     Output { data: String, sequence: u64 },
     Exit(Option<i32>),
 }
@@ -338,10 +338,39 @@ impl PtyManager {
         cwd: impl AsRef<Path>,
         req: TerminalCreateRequest,
     ) -> Result<TerminalSessionInfo> {
-        let cwd_path = std::fs::canonicalize(cwd.as_ref()).with_context(|| {
+        let id = TerminalId::generate();
+        let session = Self::spawn_session(thread_id, cwd.as_ref(), req, id.clone(), id.to_string())?;
+        let info = session.info();
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id, session);
+        Ok(info)
+    }
+
+    /// Only an explicit request for the observed, exited generation can start a shell.
+    pub fn restart_exited(&self, id: &TerminalId, generation: &str, cwd: &Path) -> Result<TerminalSessionInfo> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let old = sessions.get(id).cloned().ok_or_else(|| anyhow!("terminal not found"))?;
+        let state = lock_state(&old.state);
+        if state.running || state.generation != generation {
+            bail!("terminal is running or the observed session has changed");
+        }
+        let req = TerminalCreateRequest {
+            cols: state.cols, rows: state.rows, shell: Some(old.shell.clone()),
+        };
+        let next = Self::spawn_session(&old.thread_id, cwd, req, id.clone(), TerminalId::generate().to_string())?;
+        let info = next.info();
+        sessions.insert(id.clone(), next);
+        let _ = old.tx.send(PtyEvent::Replaced);
+        Ok(info)
+    }
+
+    fn spawn_session(
+        thread_id: &ThreadId, cwd: &Path, req: TerminalCreateRequest,
+        id: TerminalId, generation: String,
+    ) -> Result<Arc<PtySession>> {
+        let cwd_path = std::fs::canonicalize(cwd).with_context(|| {
             format!(
                 "terminal working directory does not exist: {}",
-                cwd.as_ref().display()
+                cwd.display()
             )
         })?;
         if !cwd_path.is_dir() {
@@ -453,7 +482,6 @@ impl PtyManager {
         }
         let master_file = unsafe { File::from_raw_fd(master_fd) };
 
-        let id = TerminalId::generate();
         let created_at = IsoDateTime::now();
         let (tx, _) = broadcast::channel(PTY_BROADCAST_CAPACITY);
         let session = Arc::new(PtySession {
@@ -465,7 +493,7 @@ impl PtyManager {
             child_pid: pid,
             master: Mutex::new(master_file),
             state: Mutex::new(SessionState {
-                generation: id.to_string(),
+                generation,
                 running: true,
                 exit_code: None,
                 cols,
@@ -489,12 +517,7 @@ impl PtyManager {
             return Err(anyhow!("failed to spawn pty reader thread: {error}"));
         }
 
-        let info = session.info();
-        self.sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id, session);
-        Ok(info)
+        Ok(session)
     }
 
     /// Return a snapshot of buffered output plus a live broadcast receiver for `terminal_id`.
@@ -506,7 +529,9 @@ impl PtyManager {
         cursor: Option<(&str, u64)>,
         max_history_bytes: usize,
     ) -> Result<(PtySnapshot, broadcast::Receiver<PtyEvent>)> {
-        let session = self.get_session(terminal_id)?;
+        // Serialize subscription with replacement so we cannot miss its notification.
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = sessions.get(terminal_id).ok_or_else(|| anyhow!("terminal not found"))?;
         let state = lock_state(&session.state);
         let after = cursor.and_then(|(generation, sequence)| {
             (generation == state.generation).then_some(sequence)
@@ -516,19 +541,23 @@ impl PtyManager {
     }
 
     /// Drop retained output without writing to the shell or changing its dimensions.
-    pub fn clear_history(&self, terminal_id: &TerminalId) -> Result<()> {
+    pub fn clear_history(&self, terminal_id: &TerminalId, generation: &str) -> Result<()> {
         let session = self.get_session(terminal_id)?;
         let mut state = lock_state(&session.state);
+        if state.generation != generation { bail!("terminal session changed"); }
         state.clear_history();
         // A subscriber reattaches under this same lock. Even if it misses the
         // event due to lag, the old generation cannot resume into the new ring.
-        let _ = session.tx.send(PtyEvent::Cleared);
+        let _ = session.tx.send(PtyEvent::Replaced);
         Ok(())
     }
 
     /// Send input bytes to the session's PTY master.
-    pub fn write_input(&self, terminal_id: &TerminalId, data: &str) -> Result<()> {
+    pub fn write_input(&self, terminal_id: &TerminalId, generation: &str, data: &str) -> Result<()> {
         let session = self.get_session(terminal_id)?;
+        if lock_state(&session.state).generation != generation {
+            bail!("terminal session changed");
+        }
         let mut master = session
             .master
             .lock()
@@ -541,10 +570,13 @@ impl PtyManager {
     }
 
     /// Resize the session's terminal window.
-    pub fn resize(&self, terminal_id: &TerminalId, cols: u16, rows: u16) -> Result<()> {
+    pub fn resize(&self, terminal_id: &TerminalId, generation: &str, cols: u16, rows: u16) -> Result<()> {
         let cols = if cols == 0 { 80 } else { cols };
         let rows = if rows == 0 { 24 } else { rows };
         let session = self.get_session(terminal_id)?;
+        if lock_state(&session.state).generation != generation {
+            bail!("terminal session changed");
+        }
         let winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -592,12 +624,16 @@ impl PtyManager {
     }
 
     /// Terminate the session's child process group and remove the session. Idempotent.
-    pub fn close_session(&self, terminal_id: &TerminalId) -> Result<()> {
-        let removed = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(terminal_id);
+    pub fn close_session(&self, terminal_id: &TerminalId, generation: &str) -> Result<()> {
+        let removed = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = sessions.get(terminal_id)
+                && lock_state(&session.state).generation != generation
+            {
+                bail!("terminal session changed");
+            }
+            sessions.remove(terminal_id)
+        };
         let Some(session) = removed else {
             return Ok(());
         };

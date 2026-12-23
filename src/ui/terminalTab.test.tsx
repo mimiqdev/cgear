@@ -600,3 +600,23 @@ test("a new history generation discards the frozen excerpt and accepts fresh out
     app.dispose();
   }
 });
+
+test("reconnect reconciles missing sessions without silently starting another process", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-surface-term-1");
+    await app.press("id:fix-disconnect");
+    expect(app.shows("id:terminal-surface-term-1")).toBe(true);
+    await app.press("id:fix-server-restart");
+    await app.waitFor("id:terminal-history-lost");
+    await app.waitFor("id:terminal-empty");
+    expect(app.shows("id:terminal-surface-term-1")).toBe(false);
+    expect(app.texts("id:fix-log")[0]!.split("create|").length).toBe(2);
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-surface-term-2");
+    expect(app.shows("id:terminal-history-lost")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

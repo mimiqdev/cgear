@@ -650,8 +650,8 @@ async fn revocation_closes_live_ws_promptly_and_blocks_all_frames_and_tickets() 
     for frame in [
         json!({ "type": "ping", "ts": 123 }),
         json!({ "type": "subscribeShell" }),
-        json!({ "type": "terminalInput", "terminalId": "term_1", "data": "echo pwned\n" }),
-        json!({ "type": "terminalResize", "terminalId": "term_1", "cols": 80, "rows": 24 }),
+        json!({ "type": "terminalInput", "sessionGeneration": "term_1", "terminalId": "term_1", "data": "echo pwned\n" }),
+        json!({ "type": "terminalResize", "sessionGeneration": "term_1", "terminalId": "term_1", "cols": 80, "rows": 24 }),
         json!({
             "type": "dispatchCommand",
             "requestId": "req_revoked",

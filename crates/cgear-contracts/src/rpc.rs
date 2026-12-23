@@ -173,11 +173,13 @@ pub enum WsClientFrame {
     },
     #[serde(rename_all = "camelCase")]
     TerminalInput {
+        session_generation: String,
         terminal_id: TerminalId,
         data: String,
     },
     #[serde(rename_all = "camelCase")]
     TerminalResize {
+        session_generation: String,
         terminal_id: TerminalId,
         cols: u16,
         rows: u16,

@@ -312,8 +312,8 @@ test("RpcWebSocket sends terminal and peer frames and dispatches their events", 
   });
 
   await socket.terminalAttach("t1", "term-1");
-  await socket.terminalInput("term-1", "ls\n");
-  await socket.terminalResize("term-1", 120, 40);
+  await socket.terminalInput("term-1", "gen", "ls\n");
+  await socket.terminalResize("term-1", "gen", 120, 40);
   await socket.terminalDetach("term-1");
   await socket.subscribePeerThread("link-1", "rt-1", 7);
   await socket.subscribePeerThread("link-1", "rt-2");
@@ -321,8 +321,8 @@ test("RpcWebSocket sends terminal and peer frames and dispatches their events", 
 
   const sent = conn.frames();
   expect(sent[0]).toEqual({ type: "terminalAttach", threadId: "t1", terminalId: "term-1" });
-  expect(sent[1]).toEqual({ type: "terminalInput", terminalId: "term-1", data: "ls\n" });
-  expect(sent[2]).toEqual({ type: "terminalResize", terminalId: "term-1", cols: 120, rows: 40 });
+  expect(sent[1]).toEqual({ type: "terminalInput", terminalId: "term-1", sessionGeneration: "gen", data: "ls\n" });
+  expect(sent[2]).toEqual({ type: "terminalResize", terminalId: "term-1", sessionGeneration: "gen", cols: 120, rows: 40 });
   expect(sent[3]).toEqual({ type: "terminalDetach", terminalId: "term-1" });
   expect(sent[4]).toEqual({
     type: "subscribePeerThread",

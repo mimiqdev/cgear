@@ -204,6 +204,11 @@ export function CommandPaletteFixture() {
       code: "gamma",
       deviceLabel: "Gamma",
     });
+    // This fixture drives connectivity explicitly and has no WS endpoint.
+    // A background reconnect must not overwrite the seeded search state.
+    for (const id of ["env-alpha", "env-beta", "env-gamma"]) {
+      await registry.getConnection(id)?.supervisor.stop({ preserveStoreState: true });
+    }
     const storeA = registry.getStore("env-alpha")!;
     storeA.connectionState.set("connected");
     storeA.projects.set([

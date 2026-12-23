@@ -1560,8 +1560,8 @@ export type WsClientFrame =
     }
   | { type: "dispatchCommand"; requestId: string; command: OrchestrationCommand }
   | ({ type: "terminalAttach" | "terminalObserve"; threadId: ThreadId; terminalId: TerminalId } & TerminalReplayOptions)
-  | { type: "terminalInput"; terminalId: TerminalId; data: string }
-  | { type: "terminalResize"; terminalId: TerminalId; cols: number; rows: number }
+  | { type: "terminalInput"; terminalId: TerminalId; sessionGeneration: string; data: string }
+  | { type: "terminalResize"; terminalId: TerminalId; sessionGeneration: string; cols: number; rows: number }
   | { type: "terminalDetach"; terminalId: TerminalId }
   | {
       type: "subscribePeerThread";

@@ -33,3 +33,12 @@
 - `POST /api/threads/{thread_id}/terminals/{terminal_id}/clear` 校验 operate 和归属。终端 ID 只用作初始代次。清除时在同一把锁内保留未完控制序列状态、换代、归零并通知所有订阅者。退出后仍可观察，旧代次游标必须接收替换快照。
 - NSH 二次确认后等 WS 更新。其他设备清除也撤下未插入的 A29 快照。已插入草稿、外部副本和 shell 历史不受影响。
 - 工作区单元与集成 27 项、服务端 peer_handoff_integration 2 项、NSH 全量 497 项和隔离 Chromium approval 89 项通过。首次以已退出的内容区切换窗格未可靠命中，复测用标签选择并断言请求终端 ID，观察端旧引用消失、重新读取为空、退出码保留。未验证物理触屏。
+
+## 2026-12-24 已退出终端按需重启
+
+对照 T3 `739704f1` 的 `apps/server/src/terminal/Manager.ts` 4267–4309 和 `apps/web/src/components/chat/useChatTerminalActions.ts` 211–297。恢复连接只观察或附加。用户明确确认后才能重新启动已退出的 shell。
+
+- 同一线程终端的 POST `restart`、POST `clear`、DELETE 均要求查询参数 `sessionGeneration`。WS 输入和尺寸帧也要求该字段。首次启动使用终端 ID 作代次，支持项目脚本创建后立即写入。前端与服务端须同步部署。
+- 启动时重新解析线程工作区，沿用 shell 与尺寸，保留窗格 ID，更换代次。并发重启只有一个请求成功，原订阅者收到新快照。断线重连重查会话列表，确认缺失后撤下失效窗格并提示重新创建。
+- `cargo test --offline --workspace -- --test-threads=1` 359 项通过，真实 Codex 探针 1 项忽略，零警告。首轮只读 DELETE 测试缺代次参数，更新请求后确认仍返回 403。NSH 类型检查和全量 498 项通过，包含模拟服务重启。命令面板夹具原先会被真实后台重连覆盖，已停止模拟环境的连接管理后复测。
+- 隔离 release 与 Web 打包后 Chromium approval 90 项通过，包含观察端跟随原窗格重启并收到新退出码、项目脚本正常写入。曾在 release 构建完成前启动旧服务导致重启超时，最终以配套构建重验。未做真实服务重启复原，历史仍只保留在内存，缺完整屏幕还原。

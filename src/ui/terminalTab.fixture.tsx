@@ -293,6 +293,11 @@ export function TerminalTabFixture() {
         <Button testID="fix-env-b" onPress={selectEnvB}>
           <Text class="text-xs">Env B</Text>
         </Button>
+        <Button testID="fix-disconnect" onPress={() => currentStore()?.connectionState.set("reconnecting")}>Disconnect</Button>
+        <Button testID="fix-server-restart" onPress={() => {
+          sessionsByKey.clear();
+          currentStore()?.connectionState.set("connected");
+        }}>Reconnect</Button>
         <Button testID="fix-clear" onPress={() => currentStore()?.applyTerminalOutput({
           type: "terminalOutput", terminalId: "term-1", sessionGeneration: "cleared",
           sequence: 0, replace: true, data: "",

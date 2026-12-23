@@ -893,7 +893,7 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
 
     const deleted = await registry.deleteTerminal("env-1", "t1", "term-1");
     expect(deleted.ok).toBe(true);
-    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/terminals/term-1");
+    expect(lastRequest()?.url).toBe("http://127.0.0.1:8080/api/threads/t1/terminals/term-1?sessionGeneration=term-1");
     expect(lastRequest()?.method).toBe("DELETE");
 
     const links = await registry.refreshPeerLinks("env-1");

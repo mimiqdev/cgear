@@ -8,6 +8,7 @@ import {
   signal,
   Text,
   token,
+  untracked,
   View,
 } from "nsh";
 import { AlertDialog, Button, Input, Terminal, type TerminalRef } from "nsh/base";
@@ -103,6 +104,12 @@ function TerminalPane(props: {
     () => props.store.terminalBuffers()[props.terminalId] ?? null,
   );
   const exited = computed(() => buffer()?.exited === true);
+  const generation = computed(() => buffer()?.sessionGeneration);
+  effect(() => {
+    if (generation() && lastSentCols && lastSentRows && props.running) {
+      untracked(() => props.onResize(lastSentCols, lastSentRows));
+    }
+  });
   const exitLabel = computed(() => {
     const code = buffer()?.exitCode;
     return code !== null && code !== undefined
@@ -226,6 +233,8 @@ export function TerminalTab(props: TerminalTabProps) {
   const contextError = signal<string | null>(null);
   const contextStatus = signal<string | null>(null);
 
+  const lostTerminals = signal(0);
+  let wasConnected = false;
   let currentContextKey: string | null = null;
   let contextEpoch = 0;
   let listGeneration = 0;
@@ -326,8 +335,14 @@ export function TerminalTab(props: TerminalTabProps) {
       ) {
         return;
       }
-      terminals.set(list);
       const base = layoutReady() ? layout() : persistedLayoutForContext;
+      const remaining = new Set(list.map(entry => entry.id));
+      const missing = base.terminalIds.filter(id => !remaining.has(id));
+      if (missing.length > 0) {
+        lostTerminals.set(missing.length);
+        for (const id of missing) store()?.clearTerminalBuffer(id);
+      }
+      terminals.set(list);
       const requested = props.requestedTerminalId;
       let reconciled = reconcileTerminalLayout(base, list.map((entry) => entry.id));
       if (requested && reconciled.terminalIds.includes(requested)) {
@@ -364,11 +379,15 @@ export function TerminalTab(props: TerminalTabProps) {
     const tid = threadId();
     const key = canRead() && env !== null && tid !== null ? terminalThreadKey(env, tid) : "";
     const requested = props.requestedTerminalId;
+    const connected = store()?.connectionState() === "connected";
+    const reconnected = connected && !wasConnected;
+    wasConnected = connected;
     if (key === currentContextKey) {
-      if (canRead() && requested && env && tid) void loadTerminals(env, tid, contextEpoch);
+      if (canRead() && (requested || reconnected) && env && tid) void loadTerminals(env, tid, contextEpoch);
       return;
     }
     currentContextKey = key;
+    lostTerminals.set(0);
     contextEpoch += 1;
     listGeneration += 1;
     listController?.abort();
@@ -706,6 +725,9 @@ export function TerminalTab(props: TerminalTabProps) {
         void props.registry.deleteTerminal(env, tid, created.id).catch(() => undefined);
         return;
       }
+      listController?.abort();
+      loading.set(false);
+      lostTerminals.set(0);
       terminals.update((list) => [
         ...list.filter((entry) => entry.id !== created.id),
         created,
@@ -742,6 +764,8 @@ export function TerminalTab(props: TerminalTabProps) {
     try {
       await props.registry.deleteTerminal(env, tid, terminalId);
       if (!isCurrentContext(env, tid, epoch)) return;
+      listController?.abort();
+      loading.set(false);
       store()?.clearTerminalBuffer(terminalId);
       terminals.update((list) => list.filter((entry) => entry.id !== terminalId));
       commitLayout(env, tid, epoch, removeTerminalFromLayout(layout(), terminalId));
@@ -754,28 +778,43 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   };
 
-  const requestClearHistory = async () => {
+  const terminalExited = (id: TerminalId) =>
+    store()?.terminalBuffers()[id]?.exited ?? !(terminals().find(t => t.id === id)?.running);
+  const activeExited = computed(() => {
+    const active = activeTerminal();
+    return active !== null && terminalExited(active.id);
+  });
+  const requestHistoryAction = async (action: "clear" | "restart") => {
     const env = environmentId();
     const tid = threadId();
     const id = activeTerminal()?.id;
     if (!env || !tid || !id || !canOperate() || closingId() || confirmingActionId()) return;
     const epoch = contextEpoch;
     const generation = generationOf(id);
+    const restart = action === "restart";
+    if (!generation || (restart && !terminalExited(id))) return;
     confirmingActionId.set(id);
     try {
       const result = await AlertDialog.show({
-        title: `Clear history for ${labelFor(id)}?`,
-        description: "This clears terminal output for all viewers. The process will keep running if active.",
+        title: restart ? `Restart ${labelFor(id)}?` : `Clear history for ${labelFor(id)}?`,
+        description: restart
+          ? "Start a fresh shell in the thread workspace. All viewers will lose the previous terminal output."
+          : "This clears terminal output for all viewers. The process will keep running if active.",
         actions: [
           { id: "cancel", label: "Cancel", role: "cancel" },
-          { id: "clear", label: "Clear history", role: "destructive" },
+          { id: action, label: restart ? "Restart shell" : "Clear history", role: "destructive" },
         ],
       });
-      if (result.action !== "clear" || !isCurrentContext(env, tid, epoch) ||
+      if (result.action !== action || !isCurrentContext(env, tid, epoch) ||
           !canOperate() || activeTerminal()?.id !== id || generationOf(id) !== generation) return;
       actionError.set(null);
       // The server sends an authoritative replacement to every attached viewer.
-      await props.registry.clearTerminalHistory(env, tid, id);
+      if (restart) {
+        if (!terminalExited(id)) return;
+        await props.registry.restartTerminal(env, tid, id, generation);
+      } else {
+        await props.registry.clearTerminalHistory(env, tid, id, generation);
+      }
     } catch (err) {
       if (isCurrentContext(env, tid, epoch) && activeTerminal()?.id === id) {
         actionError.set(describeError(err));
@@ -799,11 +838,11 @@ export function TerminalTab(props: TerminalTabProps) {
     }
     const epoch = contextEpoch;
     const info = terminals().find((entry) => entry.id === terminalId) ?? null;
-    const exited = store()?.terminalBuffers()[terminalId]?.exited === true;
-    if (info === null || !info.running || exited) {
+    if (info === null || terminalExited(terminalId)) {
       await closeTerminal(terminalId);
       return;
     }
+    const generation = generationOf(terminalId);
     confirmingActionId.set(terminalId);
     const label = labelFor(terminalId);
     try {
@@ -817,6 +856,7 @@ export function TerminalTab(props: TerminalTabProps) {
       });
       if (
         result.action === "close" &&
+        generationOf(terminalId) === generation &&
         isCurrentContext(env, tid, epoch) &&
         closingId() === null
       ) {
@@ -825,7 +865,7 @@ export function TerminalTab(props: TerminalTabProps) {
     } catch {
       // A dialog that cannot be shown leaves the terminal open.
     } finally {
-      if (confirmingActionId() === terminalId) confirmingActionId.set(null);
+      if (isCurrentContext(env, tid, epoch) && confirmingActionId() === terminalId) confirmingActionId.set(null);
     }
   };
 
@@ -900,10 +940,20 @@ export function TerminalTab(props: TerminalTabProps) {
             variant="secondary"
             label="Clear"
             accessibilityLabel="Clear terminal history for all viewers"
-            disabled={!canOperate() || !activeTerminal() || closingId() !== null || confirmingActionId() !== null}
-            onPress={() => void requestClearHistory()}
+            disabled={!canOperate() || !generationOf(layout().activeTerminalId) || closingId() !== null || confirmingActionId() !== null}
+            onPress={() => void requestHistoryAction("clear")}
             testID="terminal-clear"
           />
+          <If when={activeExited()}>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="Restart"
+              disabled={!canOperate() || !generationOf(layout().activeTerminalId) || closingId() !== null || confirmingActionId() !== null}
+              onPress={() => void requestHistoryAction("restart")}
+              testID="terminal-restart"
+            />
+          </If>
           <UiButton
             size="xs"
             variant="secondary"
@@ -1111,6 +1161,14 @@ export function TerminalTab(props: TerminalTabProps) {
       <View class="flex-1 min-h-0 gap-2 p-2">
         <UiErrorBanner message={error()} />
         <UiErrorBanner message={actionError()} />
+        <If when={lostTerminals() > 0}>
+          <View role="status" class="flex-row items-center gap-1">
+            <Text testID="terminal-history-lost" class="flex-1 text-xs text-muted-foreground">
+              {`${lostTerminals()} terminal ${lostTerminals() === 1 ? "session is" : "sessions are"} no longer available. A server restart or closure can remove history.${canOperate() ? " Use New terminal to start a fresh shell." : ""}`}
+            </Text>
+            <UiButton size="xs" variant="ghost" label="Dismiss" onPress={() => lostTerminals.set(0)} />
+          </View>
+        </If>
 
         <If when={layout().terminalIds.length === 0}>
           <View class="flex-1 items-center justify-center rounded-md border border-dashed border-border p-4">
@@ -1153,7 +1211,7 @@ export function TerminalTab(props: TerminalTabProps) {
                           terminalId={id()}
                           label={labelFor(id())}
                           active={layout().activeTerminalId === id()}
-                          running={canOperate() && entry().running}
+                          running={canOperate() && !terminalExited(id())}
                           first={first()}
                           splitDirection={splitDirection()}
                           store={store() as EnvironmentStore}
@@ -1214,12 +1272,8 @@ export function TerminalTab(props: TerminalTabProps) {
                                 terminals().find((entry) => entry.id === terminalId()) ??
                                 null,
                             );
-                            const exited = computed(
-                              () =>
-                                store()?.terminalBuffers()[terminalId()]?.exited === true,
-                            );
                             const running = computed(
-                              () => info()?.running === true && !exited(),
+                              () => !terminalExited(terminalId()),
                             );
                             const active = computed(
                               () => layout().activeTerminalId === terminalId(),

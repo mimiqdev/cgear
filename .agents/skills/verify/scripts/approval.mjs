@@ -358,7 +358,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           const index = excerpt.includes("A29_pane0") ? 0 : 1;
           await client.getByTestId("terminal-select-" + ids[index]).click();
           await client.getByTestId("terminal-clear").click();
-          const cleared = client.waitForResponse(response => response.url().endsWith("/terminals/" + ids[index] + "/clear"));
+          const cleared = client.waitForResponse(response => new URL(response.url()).pathname.endsWith("/terminals/" + ids[index] + "/clear"));
           await client.getByText("Clear history", { exact: true }).click();
           if (!(await cleared).ok()) throw new Error("Terminal history clear failed");
           await observer.getByTestId("terminal-context-panel").waitFor({ state: "detached" });
@@ -366,6 +366,21 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           await observer.getByText("The active terminal has no output to add.", { exact: true }).waitFor();
           record("terminal-clear", await observer.getByTestId("terminal-exited-" + ids[index]).isVisible(),
             "clear invalidates the observer excerpt and retained history while preserving exit status");
+          if (!await observer.getByTestId("terminal-restart").isDisabled()) throw new Error("Observer could restart");
+          await client.getByTestId("terminal-restart").click();
+          const restarted = client.waitForResponse(response => new URL(response.url()).pathname.endsWith("/terminals/" + ids[index] + "/restart"));
+          await client.getByText("Restart shell", { exact: true }).click();
+          if (!(await restarted).ok()) throw new Error("Restart request failed with " + (await restarted).status());
+          const exit = "terminal-exited-" + ids[index];
+          await observer.getByTestId(exit).waitFor({ state: "detached" });
+          await client.getByTestId(exit).waitFor({ state: "detached" });
+          await client.getByTestId("terminal-surface-" + ids[index]).click();
+          await client.keyboard.type("printf '%s%s\n' A73_ restarted; exit 6");
+          await client.keyboard.press("Enter");
+          await observer.getByTestId(exit).filter({ hasText: "Process exited (code 6)." }).waitFor();
+          await observer.getByTestId("terminal-context-open").click();
+          await observer.getByTestId("terminal-context-preview").filter({ hasText: "A73_restarted" }).waitFor();
+          record("terminal-restart", (await surfaces.count()) === 2, "same pane and observer follow a new shell through exit");
         } finally {
           await observer.close();
         }

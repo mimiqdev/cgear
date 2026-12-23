@@ -557,7 +557,10 @@ export class EnvironmentSupervisor {
     if (!this.store.sessionScopes().includes("orchestration:operate")) throw new Error("Terminal is read-only.");
     if (socket === null || !socket.isOpen) throw new Error("Terminal disconnected. Reconnect before sending input.");
     try {
-      await socket.terminalInput(terminalId, data);
+      // Project scripts write immediately after creation, before the first snapshot.
+      // The server assigns the terminal ID only to the initial generation.
+      const generation = this.store.getTerminalBuffer(terminalId)?.sessionGeneration ?? terminalId;
+      await socket.terminalInput(terminalId, generation, data);
     } catch (error) {
       if (!this.stopped) this.store.lastError.set(messageOf(error));
       throw error;
@@ -569,7 +572,9 @@ export class EnvironmentSupervisor {
     const socket = this.socket;
     if (socket === null || !socket.isOpen) return;
     try {
-      await socket.terminalResize(terminalId, cols, rows);
+      const generation = this.store.getTerminalBuffer(terminalId)?.sessionGeneration;
+      if (!generation) return;
+      await socket.terminalResize(terminalId, generation, cols, rows);
     } catch (error) {
       if (!this.stopped) this.store.lastError.set(messageOf(error));
     }

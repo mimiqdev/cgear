@@ -721,7 +721,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
 
     let (_initial_snapshot, mut receiver) = manager.attach(&info.id, None, usize::MAX).expect("attach");
     manager
-        .write_input(&info.id, "printf 'PTY_RESULT:%s\\n' \"$((6*7))\"\n")
+        .write_input(&info.id, info.id.as_str(), "printf 'PTY_RESULT:%s\\n' \"$((6*7))\"\n")
         .expect("write input");
 
     let mut live_output = String::new();
@@ -733,7 +733,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
         }
         match tokio::time::timeout(remaining, receiver.recv()).await {
             Ok(Ok(PtyEvent::Output { data: text, .. })) => live_output.push_str(&text),
-            Ok(Ok(PtyEvent::Exit(_) | PtyEvent::Cleared)) => continue,
+            Ok(Ok(PtyEvent::Exit(_) | PtyEvent::Replaced)) => continue,
             Ok(Err(_)) => panic!("PTY broadcast closed before expected output"),
             Err(_) => panic!("timed out waiting for PTY output; got {live_output:?}"),
         }
@@ -748,7 +748,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
         "reattached snapshot did not contain buffered output: {snapshot:?}"
     );
     drop(receiver2);
-    manager.clear_history(&info.id).expect("clear retained output");
+    manager.clear_history(&info.id, &snapshot.generation).expect("clear retained output");
     let (cleared, _) = manager.attach(&info.id, Some((&snapshot.generation, 0)), usize::MAX).unwrap();
     assert!(cleared.running && cleared.replace && cleared.data.is_empty());
     assert_ne!(cleared.generation, snapshot.generation);
@@ -756,16 +756,19 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
     let (same, _) = manager.attach(&info.id, Some((&cleared.generation, 0)), usize::MAX).unwrap();
     assert!(!same.replace);
 
-    manager.resize(&info.id, 100, 40).expect("resize");
+    assert!(manager.write_input(&info.id, &snapshot.generation, "stale").is_err());
+    assert!(manager.resize(&info.id, &snapshot.generation, 10, 10).is_err());
+    manager.resize(&info.id, &cleared.generation, 100, 40).expect("resize");
     let sessions = manager.list_sessions(&thread_id);
     assert_eq!(sessions[0].cols, 100);
     assert_eq!(sessions[0].rows, 40);
 
-    manager.close_session(&info.id).expect("close session");
+    assert!(manager.close_session(&info.id, &snapshot.generation).is_err());
+    manager.close_session(&info.id, &cleared.generation).expect("close session");
     assert!(manager.list_sessions(&thread_id).is_empty());
     assert!(manager.attach(&info.id, None, usize::MAX).is_err());
     // Closing again is idempotent.
-    manager.close_session(&info.id).expect("close again");
+    manager.close_session(&info.id, &cleared.generation).expect("close again");
 }
 
 #[test]

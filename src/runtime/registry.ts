@@ -106,6 +106,7 @@ import {
   deleteMcpServer as deleteMcpServerHttp,
   deleteScheduledTask as deleteScheduledTaskHttp,
   clearTerminalHistory as clearTerminalHistoryHttp,
+  restartTerminal as restartTerminalHttp,
   deleteTerminal as deleteTerminalHttp,
   discardVcsFile as discardVcsFileHttp,
   ensureScratchProject as ensureScratchProjectHttp,
@@ -2228,6 +2229,7 @@ export class ClientRegistry {
     environmentId: EnvironmentId,
     threadId: ThreadId,
     terminalId: TerminalId,
+    sessionGeneration: string,
   ): Promise<OkResponse> {
     const connection = this.requireConnection(environmentId);
     return clearTerminalHistoryHttp(
@@ -2235,6 +2237,23 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       terminalId,
+      sessionGeneration,
+    );
+  }
+
+  async restartTerminal(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    terminalId: TerminalId,
+    sessionGeneration: string,
+  ): Promise<TerminalSessionInfo> {
+    const connection = this.requireConnection(environmentId);
+    return restartTerminalHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      terminalId,
+      sessionGeneration,
     );
   }
 
@@ -2249,6 +2268,7 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       terminalId,
+      this.getStore(environmentId)?.getTerminalBuffer(terminalId)?.sessionGeneration ?? terminalId,
     );
     await connection.supervisor.terminalDetach(terminalId);
     return result;

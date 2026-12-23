@@ -665,13 +665,13 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     assert_eq!(client.get(&terminals_url).bearer_auth(observer_token).send().await?.status(), 200);
     assert_eq!(client.post(&terminals_url).bearer_auth(observer_token)
         .json(&json!({"cols":80, "rows":24})).send().await?.status(), 403);
-    assert_eq!(client.delete(&format!("{terminals_url}/{term_id}"))
+    assert_eq!(client.delete(&format!("{terminals_url}/{term_id}?sessionGeneration={term_id}"))
         .bearer_auth(observer_token).send().await?.status(), 403);
     let mut observer = connect_ws(&srv.ws_url, observer_token).await?;
     for (frame, code) in [
         (json!({"type":"terminalAttach","threadId":thread_id,"terminalId":term_id}), "forbidden"),
-        (json!({"type":"terminalResize","terminalId":term_id,"cols":90,"rows":30}), "forbidden"),
-        (json!({"type":"terminalInput","terminalId":term_id,"data":"ignored"}), "forbidden"),
+        (json!({"type":"terminalResize","sessionGeneration":term_id,"terminalId":term_id,"cols":90,"rows":30}), "forbidden"),
+        (json!({"type":"terminalInput","sessionGeneration":term_id,"terminalId":term_id,"data":"ignored"}), "forbidden"),
         (json!({"type":"terminalObserve","threadId":"other","terminalId":term_id}), "terminal_not_found"),
     ] {
         observer.send(WsMessage::Text(frame.to_string().into())).await?;
@@ -701,6 +701,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     .await?;
     ws.send(WsMessage::Text(
         serde_json::to_string(&WsClientFrame::TerminalResize {
+            session_generation: term_id.clone(),
             terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
             cols: 100,
             rows: 30,
@@ -710,6 +711,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     .await?;
     ws.send(WsMessage::Text(
         serde_json::to_string(&WsClientFrame::TerminalInput {
+            session_generation: term_id.clone(),
             terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
             data: "printf 'CGEAR_PTY_MARKER_%s\\n' OK\n".to_owned(),
         })?
@@ -759,6 +761,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     // Complete the shell after detaching. A new socket must receive only
     // missing bytes, then the stored exit status, even if the process exited.
     ws.send(WsMessage::Text(serde_json::to_string(&WsClientFrame::TerminalInput {
+        session_generation: term_id.clone(),
         terminal_id: cgear_contracts::TerminalId::new(term_id.clone()),
         data: "printf 'RESULT:%s\\n' 73; exit 7\n".into(),
     })?.into())).await?;
@@ -803,11 +806,12 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
 
     // An exited session is still observable. Clearing it must replace output
     // for live observers and invalidate even a stale cursor at byte zero.
-    let clear_url = format!("{terminals_url}/{term_id}/clear");
+    let clear_url = format!("{terminals_url}/{term_id}/clear?sessionGeneration={term_id}");
     assert_eq!(client.post(&clear_url).bearer_auth(observer_token).send().await?.status(), 403);
     assert_eq!(client.post(&clear_url.replace(&thread_id, "other"))
         .bearer_auth(&srv.admin_token).send().await?.status(), 404);
     let mut watcher = connect_ws(&srv.ws_url, observer_token).await?;
+    let mut cleared_generation = String::new();
     let observe = json!({"type":"terminalObserve","threadId":thread_id,"terminalId":term_id,
         "sessionGeneration":term_id,"afterSequence":0});
     watcher.send(WsMessage::Text(observe.to_string().into())).await?;
@@ -830,6 +834,7 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                             assert!(replace && data.is_empty());
                             assert_eq!(sequence, 0);
                             assert_ne!(session_generation, term_id);
+                            cleared_generation = session_generation;
                         }
                         seen = true;
                     }
@@ -844,9 +849,33 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         }
     }).await?;
 
+    let restart_url = format!("{terminals_url}/{term_id}/restart?sessionGeneration={cleared_generation}");
+    assert_eq!(client.post(&restart_url).bearer_auth(observer_token).send().await?.status(), 403);
+    let restart = || client.post(&restart_url).bearer_auth(&srv.admin_token).send();
+    let (first, second) = tokio::join!(restart(), restart());
+    let (first, second) = (first?, second?);
+    assert_ne!(first.is_success(), second.is_success());
+    let success = if first.is_success() { first } else { second };
+    let info: Value = success.json()?;
+    assert_eq!(info["id"], term_id);
+    assert_eq!(info["running"], true);
+    let generation = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(Ok(WsMessage::Text(raw))) = watcher.next().await else { panic!("observer closed") };
+            if let WsServerFrame::TerminalOutput { session_generation, replace, data, .. } =
+                serde_json::from_str::<WsServerFrame>(&raw).unwrap() {
+                assert!(replace && !data.contains("RESULT:73"));
+                assert_ne!(session_generation, cleared_generation);
+                break session_generation;
+            }
+        }
+    }).await?;
+    assert!(!client.post(&restart_url.replace(&cleared_generation, &generation))
+        .bearer_auth(&srv.admin_token).send().await?.is_success());
+
     let del_res: Value = client
         .delete(&format!(
-            "{}/api/threads/{thread_id}/terminals/{term_id}",
+            "{}/api/threads/{thread_id}/terminals/{term_id}?sessionGeneration={generation}",
             srv.base_url
         ))
         .bearer_auth(&srv.admin_token)

@@ -1256,14 +1256,38 @@ fn owned_terminal_id(state: &AppState, thread_id: String, terminal_id: String) -
     Ok(term_id)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TerminalGeneration {
+    session_generation: String,
+}
+
+pub(crate) async fn post_terminal_restart(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((thread_id, terminal_id)): Path<(String, String)>,
+    Query(expected): Query<TerminalGeneration>,
+) -> ApiResult<TerminalSessionInfo> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id.clone()))?;
+    let id = owned_terminal_id(&state, thread_id, terminal_id)?;
+    let pty = state.pty_manager.clone();
+    let info = tokio::task::spawn_blocking(move || {
+        pty.restart_exited(&id, &expected.session_generation, &PathBuf::from(root))
+    }).await.map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("terminal_error", err))?;
+    Ok(Json(info))
+}
+
 pub(crate) async fn post_terminal_clear(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((thread_id, terminal_id)): Path<(String, String)>,
+    Query(expected): Query<TerminalGeneration>,
 ) -> ApiResult<Value> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let term_id = owned_terminal_id(&state, thread_id, terminal_id)?;
-    state.pty_manager.clear_history(&term_id)
+    state.pty_manager.clear_history(&term_id, &expected.session_generation)
         .map_err(|err| map_workspace_err("terminal_error", err))?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1272,11 +1296,12 @@ pub(crate) async fn delete_terminal(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((thread_id, terminal_id)): Path<(String, String)>,
+    Query(expected): Query<TerminalGeneration>,
 ) -> ApiResult<Value> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let term_id = owned_terminal_id(&state, thread_id, terminal_id)?;
     let pty = state.pty_manager.clone();
-    tokio::task::spawn_blocking(move || pty.close_session(&term_id))
+    tokio::task::spawn_blocking(move || pty.close_session(&term_id, &expected.session_generation))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("terminal_error", err))?;

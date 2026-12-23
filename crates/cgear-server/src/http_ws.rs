@@ -916,17 +916,17 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                         }
                                     }
                                 }
-                                WsClientFrame::TerminalInput { terminal_id, data } => {
+                                WsClientFrame::TerminalInput { terminal_id, session_generation, data } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
-                                    } else if let Err(err) = state.pty_manager.write_input(&terminal_id, &data) {
+                                    } else if let Err(err) = state.pty_manager.write_input(&terminal_id, &session_generation, &data) {
                                         queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
                                     }
                                 }
-                                WsClientFrame::TerminalResize { terminal_id, cols, rows } => {
+                                WsClientFrame::TerminalResize { terminal_id, session_generation, cols, rows } => {
                                     if let Err(err) = require_scope(&session, AuthScope::OrchestrationOperate) {
                                         queue_error(&out_tx, None, err.code(), err.to_string(), false);
-                                    } else if let Err(err) = state.pty_manager.resize(&terminal_id, cols, rows) {
+                                    } else if let Err(err) = state.pty_manager.resize(&terminal_id, &session_generation, cols, rows) {
                                         queue_error(&out_tx, None, "terminal_error", err.to_string(), false);
                                     }
                                 }
@@ -1257,6 +1257,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/threads/{thread_id}/terminals/{terminal_id}/clear",
             post(workspace_api::post_terminal_clear),
         )
+        .route(
+            "/api/threads/{thread_id}/terminals/{terminal_id}/restart",
+            post(workspace_api::post_terminal_restart),
+        )
         // Phase 3 peer links & handoff routes
         .route("/api/peer-links", get(peer::get_peer_links))
         .route("/api/peer-links/pair", post(peer::post_peer_link_pair))
@@ -1434,7 +1438,7 @@ async fn forward_terminal(
                 Ok(PtyEvent::Exit(code)) => {
                     if !exit(code) { return; }
                 }
-                Ok(PtyEvent::Cleared) => break,
+                Ok(PtyEvent::Replaced) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
