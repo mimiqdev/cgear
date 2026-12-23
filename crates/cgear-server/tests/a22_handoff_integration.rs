@@ -628,14 +628,15 @@ async fn handoff_start_narrows_exported_runtime_mode_to_link_and_caller_ceiling(
                             "retryable": false
                         })));
                     }
-                    *store.lock().expect("store lock") = Some(body.clone());
+                    let first = store.lock().expect("store lock").replace(body.clone()).is_none();
                     let now = IsoDateTime::now();
                     (axum::http::StatusCode::OK, Json(json!({
                         "id": body["handoffId"],
                         "threadId": body["thread"]["id"],
                         "mode": "conversation-only",
                         "status": "adopted",
-                        "sourceEnvironmentId": "env_a",
+                        "sourceEnvironmentId": body["thread"]["handoff"]["sourceEnvironmentId"],
+                        "targetProjectId": if first { json!("wrong") } else { body["targetProjectId"].clone() },
                         "targetEnvironmentId": "env_stub",
                         "createdAt": now.as_str(),
                         "updatedAt": now.as_str(),
@@ -695,7 +696,7 @@ async fn handoff_start_narrows_exported_runtime_mode_to_link_and_caller_ceiling(
 
     // Then verify an even stricter caller ceiling (approval-required) wins over the link ceiling.
     let caller_token = issue_token(&srv_a, "narrow-caller", RuntimeMode::ApprovalRequired)?;
-    let resp = client
+    let send = || client
         .post(&format!(
             "{}/api/threads/thr_full/handoff/start",
             srv_a.base_url
@@ -706,7 +707,16 @@ async fn handoff_start_narrows_exported_runtime_mode_to_link_and_caller_ceiling(
             "targetProjectId": "proj_stub",
             "mode": "conversation-only"
         }))
-        .send()
+        .send();
+    // A successful HTTP response with a different destination is not an acknowledgement.
+    let wrong = send().await?;
+    assert_eq!(wrong.status(), 502);
+    assert_eq!(wrong.json::<Value>()?["code"], "handoff_transfer_failed");
+    let pending = srv_a.state.orchestrator.get_thread_shell(&ThreadId::new("thr_full"))?
+        .unwrap().handoff.unwrap();
+    assert_eq!(pending.status, ThreadHandoffStatus::Released);
+    assert!(pending.error.is_some());
+    let resp = send()
         .await?
         .error_for_status()?;
     assert_eq!(resp.json::<Value>()?["status"], "released");

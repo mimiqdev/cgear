@@ -1864,7 +1864,7 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
     std::fs::write(invalid_target.join("marker.txt"), "keep target marker\n")?;
 
     let srv_a = spawn_test_server(&tmp.path().join("host-a"), "Host-A").await?;
-    let srv_b = spawn_test_server(&tmp.path().join("host-b"), "Host-B").await?;
+    let mut srv_b = spawn_test_server(&tmp.path().join("host-b"), "Host-B").await?;
     let client = PeerHttpClient::default();
     let project_a = create_project(&client, &srv_a, &repo_a, "App-A").await?;
     let project_b = create_project(&client, &srv_b, &repo_b, "App-B").await?;
@@ -2020,7 +2020,86 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
     );
     assert_eq!(run_git(&wt_a, &["rev-parse", "HEAD"]), unpushed_sha);
 
-    // Retry the same unlocked source thread against a valid target.
+    let source = format!("{}/api/threads/{thread_id}", srv_a.base_url);
+    let attempt = |mode: &str| {
+        client.post(&start_url).bearer_auth(&srv_a.admin_token)
+            .json(&json!({"linkId": link_id, "targetProjectId": project_b, "mode": mode}))
+            .send()
+    };
+    let terminals = format!("{source}/terminals");
+    let term: Value = client.post(&terminals).bearer_auth(&srv_a.admin_token)
+        .json(&json!({"cols":80,"rows":24,"shell":"/bin/sh"}))
+        .send().await?.error_for_status()?.json()?;
+    let busy = attempt("with-workspace").await?;
+    assert_eq!(busy.status(), 409);
+    assert_eq!(busy.json::<Value>()?["code"], "terminal_busy");
+    client.delete(&format!("{terminals}/{0}?sessionGeneration={0}", term["id"].as_str().unwrap()))
+        .bearer_auth(&srv_a.admin_token).send().await?.error_for_status()?;
+
+    // Lose the connection, then receive a rejection. Neither proves the first delivery failed.
+    let addr = srv_b.base_url.trim_start_matches("http://");
+    srv_b.task.abort();
+    let _ = (&mut srv_b.task).await;
+    let mut pending_id = Value::Null;
+    for offline in [true, false] {
+        if !offline {
+            let listener = TcpListener::bind(addr).await?;
+            srv_b.task = tokio::spawn(async move {
+                let reject = axum::Router::new().fallback(|| async { axum::http::StatusCode::FORBIDDEN });
+                let _ = axum::serve(listener, reject).await;
+            });
+        }
+        let interrupted = attempt("with-workspace").await?;
+        assert_eq!(interrupted.status(), 502);
+        let body: Value = interrupted.json()?;
+        assert_eq!(body["code"], "handoff_transfer_failed");
+        assert_eq!(body["retryable"], true);
+        let detail: Value = client.get(&source).bearer_auth(&srv_a.admin_token)
+            .send().await?.error_for_status()?.json()?;
+        let record = &detail["thread"]["handoff"];
+        assert_eq!(record["status"], "released");
+        assert!(record["error"].is_string());
+        if offline {
+            pending_id = record["id"].clone();
+        } else {
+            assert_eq!(record["id"], pending_id);
+            srv_b.task.abort();
+            let _ = (&mut srv_b.task).await;
+        }
+        assert_eq!(attempt("conversation-only").await?.status(), 409);
+        for (route, payload) in [
+            ("files/write", json!({"path":"scratch.txt","content":"blocked"})),
+            ("vcs/stage", json!({"path":"scratch.txt"})),
+            ("terminals", json!({"cols":80,"rows":24,"shell":"/bin/sh"})),
+        ] {
+            let res = client.post(&format!("{source}/{route}")).bearer_auth(&srv_a.admin_token)
+                .json(&payload).send().await?;
+            assert_eq!(res.status(), 409, "{route}");
+            assert_eq!(res.json::<Value>()?["code"], "handoff_locked");
+        }
+        assert_eq!(std::fs::read_to_string(wt_a.join("scratch.txt"))?, "untracked from A\n");
+        assert!(run_git(&wt_a, &["diff", "--cached", "--name-only"]).is_empty());
+    }
+    // Import on B but drop the successful acknowledgement before A receives it.
+    let listener = TcpListener::bind(addr).await?;
+    let router = cgear_server::build_router(srv_b.state.clone()).layer(
+        axum::middleware::map_response(|reply: axum::response::Response| async move {
+            assert!(reply.status().is_success());
+            axum::http::StatusCode::BAD_GATEWAY
+        }),
+    );
+    srv_b.task = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+    let lost = attempt("with-workspace").await?;
+    assert_eq!(lost.status(), 502);
+    assert_eq!(lost.json::<Value>()?["code"], "handoff_transfer_failed");
+    let adopted_root = std::fs::read_dir(&b_worktrees)?.next().unwrap()?.path();
+    std::fs::write(adopted_root.join("after-import.txt"), "keep B changes")?;
+    srv_b.task.abort();
+    let _ = (&mut srv_b.task).await;
+    let listener = TcpListener::bind(addr).await?;
+    let state = srv_b.state.clone();
+    srv_b.task = tokio::spawn(async move { let _ = start_server(listener, state).await; });
+
     let started = client
         .post(&start_url)
         .bearer_auth(&srv_a.admin_token)
@@ -2036,6 +2115,13 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
     assert_eq!(started["status"], "released");
     let handoff_id = started["id"].as_str().unwrap().to_owned();
     assert_ne!(handoff_id, failed_handoff_id);
+    assert_eq!(pending_id, handoff_id);
+    assert_eq!(std::fs::read_to_string(adopted_root.join("after-import.txt"))?, "keep B changes");
+    assert!(started["error"].is_null());
+    let locked = client.post(&format!("{source}/files/write")).bearer_auth(&srv_a.admin_token)
+        .json(&json!({"path":"scratch.txt","content":"blocked"})).send().await?;
+    assert_eq!(locked.status(), 409);
+    assert_eq!(locked.json::<Value>()?["code"], "handoff_locked");
 
     let b_detail: Value = client
         .get(&format!("{}/api/threads/{thread_id}", srv_b.base_url))

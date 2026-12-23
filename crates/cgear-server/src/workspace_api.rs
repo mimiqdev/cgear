@@ -31,6 +31,110 @@ use serde_json::{Value, json};
 
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
 
+/// Writes share a permit, while a handoff requires exclusive access until delivery settles.
+/// Owned permits travel into blocking jobs so dropping an HTTP request cannot release them early.
+#[derive(Default, Clone)]
+pub(crate) struct WorkspaceGates(
+    std::sync::Arc<std::sync::Mutex<HashMap<ThreadId, std::sync::Weak<tokio::sync::RwLock<()>>>>>,
+);
+
+impl WorkspaceGates {
+    fn gate(&self, id: &ThreadId) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+        let mut gates = self.0.lock().expect("workspace gates poisoned");
+        if let Some(gate) = gates.get(id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = std::sync::Arc::new(tokio::sync::RwLock::new(()));
+        gates.insert(id.clone(), std::sync::Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(crate) fn handoff(
+        &self,
+        id: &ThreadId,
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, ApiError> {
+        self.gate(id).try_write_owned().map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "workspace_busy",
+                "A workspace update or handoff is in progress.",
+                true,
+            )
+        })
+    }
+}
+
+struct WorkspaceWrite(tokio::sync::OwnedRwLockReadGuard<()>);
+
+impl WorkspaceWrite {
+    fn spawn<T: Send + 'static>(
+        self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        tokio::task::spawn_blocking(move || {
+            let _permit = self.0;
+            job()
+        })
+    }
+}
+
+fn writable_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+    let permit = state
+        .workspace_gates
+        .gate(id)
+        .try_read_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "handoff_locked",
+                "Handoff in progress.",
+                false,
+            )
+        })?;
+    let thread = state
+        .orchestrator
+        .get_thread_shell(id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Thread {id} not found.")))?;
+    if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&thread) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "handoff_locked",
+            reason,
+            false,
+        ));
+    }
+    Ok((
+        WorkspaceWrite(permit),
+        resolve_thread_workspace_root(state, id)?,
+    ))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn handoff_waits_for_detached_write_and_blocks_new_writes() {
+    let gates = WorkspaceGates::default();
+    let id = ThreadId::new("writing");
+    let write = WorkspaceWrite(gates.gate(&id).try_read_owned().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    drop(write.spawn(move || {
+        rx.recv().unwrap();
+        done
+    }));
+    assert!(gates.handoff(&id).is_err());
+    assert!(gates.handoff(&ThreadId::new("other")).is_ok());
+    tx.send(()).unwrap();
+    // The detached job's return value is dropped after its permit.
+    assert!(finished.await.is_err());
+    let transfer = gates.handoff(&id).ok().unwrap();
+    assert!(gates.gate(&id).try_read_owned().is_err());
+    assert!(gates.handoff(&id).is_err());
+    drop(transfer);
+    assert!(gates.gate(&id).try_read_owned().is_ok());
+}
+
 /// `cgear_core::CheckpointEngine` backed by `cgear_workspace::checkpoint`.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceCheckpointEngine;
@@ -398,8 +502,8 @@ pub(crate) async fn post_vcs_init(
     Path(thread_id): Path<String>,
 ) -> ApiResult<GitOperationResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let result = tokio::task::spawn_blocking(move || vcs::git_init(root))
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let result = write.spawn(move || vcs::git_init(root))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("vcs_error", err))?;
@@ -412,8 +516,8 @@ pub(crate) async fn post_vcs_pull(
     Path(thread_id): Path<String>,
 ) -> ApiResult<GitOperationResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let result = tokio::task::spawn_blocking(move || vcs::git_pull(root))
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let result = write.spawn(move || vcs::git_pull(root))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("vcs_error", err))?;
@@ -428,8 +532,8 @@ pub(crate) async fn post_vcs_push(
 ) -> ApiResult<GitOperationResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: VcsPushBody = parse_optional_json(&body)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let result = tokio::task::spawn_blocking(move || {
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let result = write.spawn(move || {
         if let Some(expected) = parsed.expected_branch {
             if forge::current_branch(&root).as_deref() != Some(expected.as_str()) {
                 return Err(ApiError::bad_request("Branch changed before push. Refresh and review the target."));
@@ -467,14 +571,14 @@ pub(crate) async fn post_vcs_stacked_action(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let (write, root) = writable_root(&state, &tid)?;
     let root_for_invalidate = root.clone();
     let action_id = req.action_id.clone();
     if action_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128) {
         return Err(ApiError::bad_request("Invalid action ID"));
     }
     let progress = state.git_progress.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = write.spawn(move || {
         cgear_workspace::stacked::run_with_progress(std::path::Path::new(&root), req, |phase, hook| {
             if let Some(id) = &action_id {
                 let frame = cgear_contracts::WsServerFrame::GitActionProgress {
@@ -501,8 +605,8 @@ pub(crate) async fn post_vcs_stage(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let snapshot = write.spawn(move || {
         vcs::git_stage_file(&root, &body.path)?;
         vcs::git_status(&root)
     })
@@ -520,8 +624,8 @@ pub(crate) async fn post_vcs_unstage(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let snapshot = write.spawn(move || {
         vcs::git_unstage_file(&root, &body.path)?;
         vcs::git_status(&root)
     })
@@ -542,8 +646,8 @@ pub(crate) async fn post_vcs_commit(
     if body.message.trim().is_empty() {
         return Err(ApiError::bad_request("Commit message must not be empty."));
     }
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let result = tokio::task::spawn_blocking(move || vcs::git_commit(root, &body.message))
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let result = write.spawn(move || vcs::git_commit(root, &body.message))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("vcs_error", err))?;
@@ -558,8 +662,8 @@ pub(crate) async fn post_vcs_discard(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let snapshot = write.spawn(move || {
         let root = PathBuf::from(root);
         vcs::git_discard_file(&root, &body.path)
     })
@@ -651,9 +755,9 @@ pub(crate) async fn post_vcs_checkout(
 ) -> ApiResult<GitStatusSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
     let create = body.create.unwrap_or(false);
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let snapshot = write.spawn(move || {
         let root = PathBuf::from(root);
         vcs::git_checkout_branch(&root, &body.branch, create)
     })
@@ -974,8 +1078,8 @@ pub(crate) async fn post_file_write(
 ) -> ApiResult<FileWriteResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let result = tokio::task::spawn_blocking(move || filesystem::write_file(root, request))
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id))?;
+    let result = write.spawn(move || filesystem::write_file(root, request))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("fs_error", err))?;
@@ -1334,9 +1438,9 @@ pub(crate) async fn post_terminal_create(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let (write, root) = writable_root(&state, &tid)?;
     let pty = state.pty_manager.clone();
-    let info = tokio::task::spawn_blocking(move || pty.create_session(&tid, PathBuf::from(root), req))
+    let info = write.spawn(move || pty.create_session(&tid, PathBuf::from(root), req))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("terminal_error", err))?;
@@ -1384,10 +1488,10 @@ pub(crate) async fn post_terminal_restart(
     Query(expected): Query<TerminalGeneration>,
 ) -> ApiResult<TerminalSessionInfo> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id.clone()))?;
+    let (write, root) = writable_root(&state, &ThreadId::new(thread_id.clone()))?;
     let id = owned_terminal_id(&state, thread_id, terminal_id)?;
     let pty = state.pty_manager.clone();
-    let info = tokio::task::spawn_blocking(move || {
+    let info = write.spawn(move || {
         pty.restart_exited(&id, &expected.session_generation, &PathBuf::from(root))
     }).await.map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("terminal_error", err))?;
@@ -1448,9 +1552,9 @@ pub(crate) async fn post_thread_pull_request(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let (write, root) = writable_root(&state, &tid)?;
     let root_for_call = root.clone();
-    let pr = tokio::task::spawn_blocking(move || forge::create_pull_request(root_for_call, &req))
+    let pr = write.spawn(move || forge::create_pull_request(root_for_call, &req))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("forge_error", err))?;
@@ -1516,10 +1620,10 @@ pub(crate) async fn post_thread_pr_ci_rerun(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: CiRerunBody = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let (write, root) = writable_root(&state, &tid)?;
     let root_for_call = root.clone();
     let failed_only = parsed.failed_only.unwrap_or(true);
-    let res = tokio::task::spawn_blocking(move || {
+    let res = write.spawn(move || {
         forge::rerun_ci(root_for_call, parsed.run_id.as_deref(), failed_only)
     })
     .await

@@ -651,8 +651,20 @@ pub async fn peer_post_handoff_receive(
             extract_error_body(status, &text)
         ).context(status_code));
     }
-    serde_json::from_str(&text)
-        .with_context(|| format!("invalid handoff record JSON from {base_url}"))
+    let receipt: cgear_contracts::ThreadHandoffRecord = serde_json::from_str(&text)
+        .with_context(|| format!("invalid handoff record JSON from {base_url}"))?;
+    let sent = payload.thread.handoff.as_ref().context("missing outgoing handoff")?;
+    anyhow::ensure!(
+        receipt.id == payload.handoff_id
+            && receipt.thread_id == payload.thread.id
+            && receipt.mode == sent.mode
+            && receipt.status == cgear_contracts::ThreadHandoffStatus::Adopted
+            && receipt.source_environment_id == sent.source_environment_id
+            && receipt.target_environment_id == sent.target_environment_id
+            && receipt.target_project_id == sent.target_project_id,
+        "peer returned a mismatched handoff receipt"
+    );
+    Ok(receipt)
 }
 
 // --- HTTP Handlers ---

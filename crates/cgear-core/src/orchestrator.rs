@@ -1012,6 +1012,7 @@ impl Orchestrator {
                         // Allow resuming an interrupted Released handoff to the exact same target
                         // using the same handoff_id (idempotent delivery on target).
                         if existing.error.is_some()
+                            && existing.mode == mode
                             && existing.target_environment_id == target_environment_id
                             && existing.target_project_id == target_project_id
                         {
@@ -1091,6 +1092,8 @@ impl Orchestrator {
                 );
             }
             record.status = ThreadHandoffStatus::Released;
+            // A lost HTTP response or host restart must leave a resumable, read-only source.
+            record.error = Some("Target confirmation pending.".into());
             record.updated_at = now.clone();
             PeerStore::save_handoff(tx, &record)?;
 
@@ -1111,6 +1114,41 @@ impl Orchestrator {
         })?;
 
         updated.context("failed to release handoff")
+    }
+
+    /// Keep the durable receipt and the thread shell in the same transaction.
+    pub async fn record_handoff_delivery(
+        &self,
+        handoff_id: &HandoffId,
+        summary: Option<HandoffWorkspaceSummary>,
+        error: Option<String>,
+    ) -> Result<ThreadHandoffRecord> {
+        let _guard = self.command_lock.lock().await;
+        let mut updated = None;
+        self.sink.write_internal_with(|tx| {
+            let mut record = PeerStore::get_handoff(tx, handoff_id)?.context("handoff missing")?;
+            let mut thread = ProjectionStore::get_thread_shell(tx, &record.thread_id)?
+                .context("source thread missing")?;
+            anyhow::ensure!(
+                record.status == ThreadHandoffStatus::Released
+                    && thread.handoff.as_ref().is_some_and(|current| current.id == record.id),
+                "handoff is no longer current"
+            );
+            if record.error.is_none() {
+                updated = Some(record);
+                return Ok(InternalWrite::default());
+            }
+            record.error = error;
+            record.summary = summary;
+            record.updated_at = IsoDateTime::now();
+            PeerStore::save_handoff(tx, &record)?;
+            thread.handoff = Some(record.clone());
+            thread.updated_at = record.updated_at.clone();
+            let event = thread_event(&record.thread_id, OrchestrationEvent::ThreadUpdated { thread });
+            updated = Some(record);
+            Ok(InternalWrite { events: vec![event], ..Default::default() })
+        })?;
+        updated.context("failed to record handoff delivery")
     }
 
     /// Cancels a handoff before it reaches `Released` and clears the lock on the source thread.
@@ -8862,7 +8900,7 @@ fn plan_checkpoint_rewind(
     }))
 }
 
-fn check_handoff_mutation_lock(thread: &ThreadShell) -> Option<String> {
+pub fn check_handoff_mutation_lock(thread: &ThreadShell) -> Option<String> {
     let handoff = thread.handoff.as_ref()?;
     match handoff.status {
         ThreadHandoffStatus::Released => Some(format!(

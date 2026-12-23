@@ -159,7 +159,18 @@ pub(crate) async fn post_handoff_start(
 ) -> ApiResult<ThreadHandoffRecord> {
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    let tid = ThreadId::new(thread_id);
+    // Keep the export and delivery alive if the initiating browser disconnects.
+    tokio::spawn(send_transfer(state, ThreadId::new(thread_id), req, session.max_runtime_mode))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+}
+
+async fn send_transfer(
+    state: AppState,
+    tid: ThreadId,
+    req: StartHandoffRequest,
+    caller_ceiling: RuntimeMode,
+) -> ApiResult<ThreadHandoffRecord> {
 
     let (link, peer_token) = {
         let db = state
@@ -170,6 +181,13 @@ pub(crate) async fn post_handoff_start(
         get_active_peer_link_with_token(&db, &req.link_id)?
     };
 
+    let _transfer = state.workspace_gates.handoff(&tid)?;
+    if state.pty_manager.list_sessions(&tid).iter().any(|s| s.running) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT, "terminal_busy",
+            "Close running terminals before handing off this thread.", true,
+        ));
+    }
     let root = if req.mode == ThreadHandoffMode::WithWorkspace {
         Some(resolve_thread_workspace_root(&state, &tid)?)
     } else {
@@ -199,6 +217,7 @@ pub(crate) async fn post_handoff_start(
             ApiError::new(status, code, msg, false)
         })?;
 
+    let retrying = offered.status == cgear_contracts::ThreadHandoffStatus::Released;
     // 2. Build portable transcript and optional workspace bundle. Cancel the Offered
     //    lock if local preparation fails so the thread stays usable.
     let prep: Result<HandoffTransferPayload, ApiError> = async {
@@ -239,10 +258,11 @@ pub(crate) async fn post_handoff_start(
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
         // Lower the exported runtime mode to the link and caller ceilings (upstream modeWithinLink).
-        let link_ceiling = narrow_runtime_mode(link.max_runtime_mode, session.max_runtime_mode);
+        let link_ceiling = narrow_runtime_mode(link.max_runtime_mode, caller_ceiling);
         thread_shell.runtime_mode = narrow_runtime_mode(thread_shell.runtime_mode, link_ceiling);
         let mut handoff_meta = offered.clone();
         handoff_meta.summary = summary;
+        handoff_meta.error = None;
         thread_shell.handoff = Some(handoff_meta);
         if workspace_bundle.is_none() {
             thread_shell.workspace = None;
@@ -262,33 +282,21 @@ pub(crate) async fn post_handoff_start(
     let transfer_payload = match prep {
         Ok(payload) => payload,
         Err(err) => {
-            let _ = state.orchestrator.cancel_handoff(&offered.id).await;
+            if !retrying {
+                let _ = state.orchestrator.cancel_handoff(&offered.id).await;
+            }
             return Err(err);
         }
     };
 
     // 3. Persist Released (read-only lock) durably BEFORE activating the target copy.
-    let mut released = state
+    let released = state
         .orchestrator
         .mark_handoff_released(&offered.id)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;
 
-    // Persist the workspace summary alongside the Released record if present.
-    if let Some(ref summary) = transfer_payload
-        .thread
-        .handoff
-        .as_ref()
-        .and_then(|h| h.summary.clone())
-    {
-        released.summary = Some(summary.clone());
-        let db = state
-            .orchestrator
-            .db()
-            .lock()
-            .expect("database mutex poisoned");
-        let _ = PeerStore::save_handoff(db.connection(), &released);
-    }
+    let summary = transfer_payload.thread.handoff.as_ref().and_then(|h| h.summary.clone());
 
     // 4. Push the payload to the target peer.
     //    - On deterministic 4xx peer rejection (e.g. missing target project), target did not
@@ -300,7 +308,7 @@ pub(crate) async fn post_handoff_start(
         &link.peer_base_url,
         &peer_token,
         &transfer_payload,
-        narrow_runtime_mode(link.max_runtime_mode, session.max_runtime_mode),
+        narrow_runtime_mode(link.max_runtime_mode, caller_ceiling),
     )
     .await
     {
@@ -308,7 +316,8 @@ pub(crate) async fn post_handoff_start(
         let is_client_rejection = err.downcast_ref::<StatusCode>().is_some_and(|status| {
             matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409 | 413 | 422)
         });
-        if is_client_rejection {
+        // A later rejection cannot disprove adoption on an earlier attempt.
+        if is_client_rejection && !retrying {
             let _ = state
                 .orchestrator
                 .fail_handoff(&released.id, err_msg.clone())
@@ -320,15 +329,10 @@ pub(crate) async fn post_handoff_start(
                 false,
             ));
         }
-        released.error = Some(err_msg.clone());
-        {
-            let db = state
-                .orchestrator
-                .db()
-                .lock()
-                .expect("database mutex poisoned");
-            let _ = PeerStore::save_handoff(db.connection(), &released);
-        }
+        state.orchestrator
+            .record_handoff_delivery(&released.id, summary, Some(err_msg.clone()))
+            .await
+            .map_err(|err| ApiError::internal(err.to_string()))?;
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "handoff_transfer_failed",
@@ -337,7 +341,11 @@ pub(crate) async fn post_handoff_start(
         ));
     }
 
-    Ok(Json(released))
+    let confirmed = state.orchestrator
+        .record_handoff_delivery(&released.id, summary, None)
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(confirmed))
 }
 
 pub(crate) fn parse_optional_mode_limit(headers: &HeaderMap) -> Result<Option<RuntimeMode>, ApiError> {
