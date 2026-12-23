@@ -145,6 +145,14 @@ impl CodexAdapterConfig {
 }
 
 /// Maps c-gear's `RuntimeMode` to Codex's native `approvalPolicy`, `sandbox`, and `sandboxPolicy`.
+fn is_missing_codex_rollout_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("no rollout found")
+        || lower.contains("thread not found")
+        || lower.contains("unknown thread")
+        || lower.contains("not found for thread")
+}
+
 fn runtime_mode_to_codex_policy(mode: RuntimeMode) -> (&'static str, &'static str, Value) {
     match mode {
         RuntimeMode::ApprovalRequired | RuntimeMode::AutoAcceptEdits | RuntimeMode::Auto => (
@@ -541,13 +549,33 @@ impl ProviderAdapter for CodexProviderAdapter {
         }
 
         let thread_result = if let Some(existing_id) = input.native_thread_id.as_deref() {
-            thread_params.insert("threadId".to_owned(), json!(existing_id));
-            conn.request_with_timeout(
-                "thread/resume",
-                Value::Object(thread_params),
-                self.config.request_timeout,
-            )
-            .await
+            let mut resume_params = thread_params.clone();
+            resume_params.insert("threadId".to_owned(), json!(existing_id));
+            match conn
+                .request_with_timeout(
+                    "thread/resume",
+                    Value::Object(resume_params),
+                    self.config.request_timeout,
+                )
+                .await
+            {
+                Ok(resp) => Ok(resp),
+                Err(err) if is_missing_codex_rollout_error(&err.to_string()) => {
+                    tracing::warn!(
+                        thread_id = %input.thread_id,
+                        stale_native_thread_id = existing_id,
+                        error = %err,
+                        "Codex thread/resume rollout missing; falling back to thread/start"
+                    );
+                    conn.request_with_timeout(
+                        "thread/start",
+                        Value::Object(thread_params),
+                        self.config.request_timeout,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
         } else {
             conn.request_with_timeout(
                 "thread/start",
