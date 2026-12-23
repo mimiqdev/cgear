@@ -24,7 +24,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const creations = [];
     let primarySocket;
     for (const code of codes) {
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
       pages.push(page);
       page.setDefaultTimeout(10000);
       await page.route("**/*", route =>
@@ -403,6 +403,28 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await target.filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
         record("review-draft-" + mode, await draft.inputValue() === "Keep range " + mode,
           "the unsent comment follows the same three lines after insertion");
+        if (mode === "unified") {
+          const reopened = await client.context().newPage();
+          try {
+            reopened.setDefaultTimeout(6500);
+            await reopened.route("**/*", route =>
+              route.request().url().startsWith(baseUrl + "/") ? route.continue() : route.abort());
+            await reopened.goto(baseUrl);
+            await reopened.getByTestId("thread-" + threadId).click();
+            const tab = reopened.getByTestId("inspector-tab-changes");
+            if (!await tab.isVisible()) await reopened.getByTestId("toggle-inspector").click();
+            await tab.click();
+            await reopened.getByTestId("vcs-file-unstaged-README.md").click();
+            const input = reopened.getByTestId("vcs-review-comment-input").locator("input, textarea");
+            await reopened.getByTestId("vcs-review-composer-target")
+              .filter({hasText: "README.md:" + start + "-" + (start + 2)}).waitFor();
+            record("review-storage", await input.inputValue() === "Keep range unified",
+              "fresh page restores the unsent comment and relocated range");
+          } finally {
+            await reopened.close();
+            await client.bringToFront();
+          }
+        }
         await draft.fill("");
         await client.getByTestId("vcs-review-comment-quote").click();
         const notes = client.getByTestId("vcs-review-annotations");
@@ -780,7 +802,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           withContext.includes("A29_pane1") && !withContext.includes("A29_pane0"),
           "only the active PTY excerpt is appended to the existing composer draft");
         await draft.fill("");
-        const observer = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        const observer = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
         try {
           const frames = [];
           observer.setDefaultTimeout(10000);

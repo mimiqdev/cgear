@@ -90,7 +90,7 @@
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | [扫描](b44-folders.md)与[创建、失败恢复和检查点联测](b44-worktree.md)通过 | A63 | 生命周期回收、增删仓库和布局命令审批 |
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围和多仓预检已测](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | [单文件](a66-batch1.md)与 [Web 部分已测](a66-ui-batch1.md) | A64 | [文件清单、分组翻页与单文件回退](a66-metadata.md) 已测，固定提交范围已支持补丁指纹缓存，未跟踪文件增量补齐待补 |
-| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，跨重载持久化待补 |
+| [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | [范围批注与恢复](a65-recovery.md)、[工作区回跳已测](a65-open.md) | A66 | 提交与基点对比、[键盘扩选](a65-keyboard.md)与重定位，[本机恢复](a65-storage.md)，多标签页并发合并待补 |
 | [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | [部分已测](a61-branch-retry.md) | A60、A67 | 默认分支推送确认、分支校验、分步恢复和实时阶段及提交钩子输出已测，特性分支可从默认分支确认框创建，[逐文件选择](a61-files-ui.md)与 [PR 来源](a61-files.md)已测，真实推送至本地裸仓库，托管接口使用模拟 CLI |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离与活动分页 Web 已测](a68-branch.md) | A61 | PR 活动、GitHub 讨论串与回复读取已测，CI 状态推送与独立创建前确认已测，产物待补 |

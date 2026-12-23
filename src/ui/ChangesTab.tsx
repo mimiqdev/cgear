@@ -83,6 +83,7 @@ import {
   type ReviewSourceSnapshot,
 } from "./reviewDiff";
 import {
+  hydrateReviewSession,
   listReviewSessionAnnotations,
   loadReviewSessionDraft,
   removeReviewSessionAnnotations,
@@ -773,6 +774,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const detectedBaseRef = signal<string | null>(null);
 
   const annotations = signal<ReviewAnnotation[]>([]);
+  const reviewHydratedKey = signal<string | null>(null);
   const commentTarget = signal<ReviewCommentTarget | null>(null);
   const commentDraft = signal("");
   const composerAutoFocus = signal(true);
@@ -801,6 +803,7 @@ export function ChangesTab(props: ChangesTabProps) {
   let activeCommitsController: AbortController | null = null;
   let branchBaseRefsGeneration = 0;
   let reviewGeneration = 0;
+  let reviewHydrationGeneration = 0;
   let sourceOpenGeneration = 0;
   let activeSourceOpenController: AbortController | null = null;
   let rollbackGeneration = 0;
@@ -2390,6 +2393,7 @@ export function ChangesTab(props: ChangesTabProps) {
     commitsGeneration += 1;
     branchBaseRefsGeneration += 1;
     reviewGeneration += 1;
+    reviewHydrationGeneration += 1;
     rollbackGeneration += 1;
     rollbackInFlight = false;
     lineRefs.clear();
@@ -2454,11 +2458,28 @@ export function ChangesTab(props: ChangesTabProps) {
     detectedBaseRef.set(null);
     diffError.set(null);
     diffLoading.set(false);
+    reviewHydratedKey.set(null);
     annotations.set(
       env !== null && tid !== null
         ? listReviewSessionAnnotations(env, tid)
         : [],
     );
+    const hydrationGeneration = reviewHydrationGeneration;
+    if (env !== null && tid !== null) {
+      const markHydrated = () => {
+        if (
+          !mounted ||
+          hydrationGeneration !== reviewHydrationGeneration ||
+          environmentId() !== env ||
+          threadId() !== tid
+        ) {
+          return;
+        }
+        annotations.set(listReviewSessionAnnotations(env, tid));
+        reviewHydratedKey.set(JSON.stringify([env, tid]));
+      };
+      void hydrateReviewSession(env).then(markHydrated, markHydrated);
+    }
     commentTarget.set(null);
     commentDraft.set("");
     detachedDraft.set(null);
@@ -2492,6 +2513,7 @@ export function ChangesTab(props: ChangesTabProps) {
     branchBaseRefsGeneration += 1;
     reviewGeneration += 1;
     rollbackGeneration += 1;
+    reviewHydrationGeneration += 1;
     lineRefs.clear();
     pendingLineFocusKey = null;
     if (activeRefresh !== null) {
@@ -2556,10 +2578,19 @@ export function ChangesTab(props: ChangesTabProps) {
     const lines = reviewDiffLines();
     const env = environmentId();
     const tid = threadId();
-    if (context === null || env === null || tid === null) return;
+    const hydratedKey = reviewHydratedKey();
+    if (
+      context === null ||
+      env === null ||
+      tid === null ||
+      hydratedKey !== JSON.stringify([env, tid])
+    ) {
+      return;
+    }
     const scopeKey = JSON.stringify([
       env,
       tid,
+      hydratedKey,
       context.key,
       context.repositoryKey,
     ]);

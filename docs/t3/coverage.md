@@ -38,7 +38,7 @@
 
 2026-12-24 [A60 Git 状态订阅](audit/a60-batch1.md) 已在隔离 Chromium 验证外部编辑、提交、切分支与关闭退订。Changes 区分上游分歧与相对默认分支的新增提交，通过 WebSocket 接收本地状态，服务端按工作区共享轮询，检查点按线程读取。断线或无快照时回到 HTTP。[逐文件操作](audit/a60-batch1.md)按字面路径执行，已暂存删除恢复通过临时仓库验证。Linux 已接入 HEAD、索引和 reftable 目录事件。具备操作权限的订阅可触发上游抓取，环境设置 Git fetch interval 默认 30 秒，设为 0 关闭。只读订阅不触发抓取。
 
-2026-12-24 [A65 批注恢复](audit/a65-recovery.md) 已验证 6,000 行统一与左右差异中的范围草稿重定位。状态只在当前页面内保留，忘记环境时清理。[A74 终端焦点](audit/a74-keyboard.md) 已验证 Prev 和 Next 在两个 PTY 间转移输入。[分隔条](audit/a74-resize.md) 支持拖动、键盘微调与重置，隔离 Chromium 的双窗格尺寸通过验证。比例仅保存在本设备。
+2026-12-24 [A65 批注恢复](audit/a65-recovery.md) 已验证 6,000 行统一与左右差异中的范围草稿重定位。[本机恢复](audit/a65-storage.md) 将批注、草稿及锚点附近的代码片段按环境保存至 NSH Storage，每个环境最多 16 个线程、262,144 个 JSON 字符。忘记环境时清理，存储不可用时仅在内存保留。多标签页并发写入尚未合并。[A74 终端焦点](audit/a74-keyboard.md) 已验证 Prev 和 Next 在两个 PTY 间转移输入。[分隔条](audit/a74-resize.md) 支持拖动、键盘微调与重置，隔离 Chromium 的双窗格尺寸通过验证。比例仅保存在本设备。
 
 DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDrawer.handleBeforeKey。终端输入聚焦后 Tab 发送制表符，方向键发送 CSI，无法用 Tab 退出。TerminalRef 只有 focus，没有 blur 或应用可声明的焦点退出键。建议框架提供可选退出键并在命中时阻止 PTY 收到该键。升级后验证焦点可移回工具栏，普通按键、IME 与 Ctrl+D 仍送到 shell。复现见 [A74 键盘记录](audit/a74-keyboard.md)。
 
@@ -77,7 +77,7 @@ DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDr
 - **DELAY A19、A29**。只读核对 0.11.0 生成的 index.d.ts 第 470 行与 base.d.ts 第 5729 行。Storage 仍无系统密钥环接口，TerminalRef.text() 仍返回全屏与滚动历史，缺少选区坐标。待宿主提供对应接口后按下方 A19 与 A29 用例复测。
 - **DELAY A38 动态预览**。0.11.0 的 WebViewHostProps 支持 javaScriptEnabled 和 allowNavigation，Web 宿主 nsh.js 第 10645 行的沙箱默认仍允许表单、弹窗和下载。尚无覆盖各宿主的禁外联及本地资源隔离验收，继续使用静态子集。
 
-2026-12-24 [A65](audit/a65-ui-batch2.md) 同文件同侧范围批注、引用和重定位通过 18 项定向检查。统一与并排视图的 Shift 点击已通过隔离 Chromium 验证，跨页面刷新持久化待补。
+2026-12-24 [A65](audit/a65-ui-batch2.md) 同文件同侧范围批注、引用和重定位通过 18 项定向检查。统一与并排视图的 Shift 点击已通过隔离 Chromium 验证，跨页面恢复见后续本机存储批次。
 
 2026-12-24 [A32](audit/a32-batch1.md) 排队输入仅在 Composer 显示，取消后隐藏，转引导只保留运行轮次中的消息。
 
