@@ -95,7 +95,7 @@ async fn worktree_backend_creates_and_removes_isolated_worktree() {
     let thread_id = ThreadId::new("thread_worktree01");
 
     let binding = backend
-        .prepare_worktree(&repo.to_string_lossy(), &thread_id, None)
+        .prepare_worktree(&repo.to_string_lossy(), &thread_id, None, None)
         .await
         .expect("prepare worktree");
     assert_eq!(binding.mode, WorkspaceMode::Worktree);
@@ -132,7 +132,7 @@ async fn worktree_backend_creates_and_removes_isolated_worktree() {
     let stub = LayerFsStubBackend::new();
     assert_eq!(stub.kind(), WorkspaceBackendKind::Layerfs);
     let error = stub
-        .prepare_worktree(&repo.to_string_lossy(), &thread_id, None)
+        .prepare_worktree(&repo.to_string_lossy(), &thread_id, None, None)
         .await
         .expect_err("LayerFS stub must reject");
     match error {

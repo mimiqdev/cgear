@@ -104,3 +104,13 @@
 - `threadCreate.worktreeBaseRef` 仅用于 worktree 模式。省略取 HEAD，指定时传完整 refs/heads 或 refs/remotes 路径，用 check-ref-format 和 show-ref 精确解析。取创建时的提交，不锁定搜索时的提交。
 - 全工作区离线串行测试 363 通过，1 个真实 CLI 探针忽略。peer_handoff_integration 覆盖临时 Git 仓库、本地分支与标签同名、首线程、拒绝共享模式与非法或消失引用，核对新旧检出 HEAD。NSH 类型检查和全套 504 项通过，含取消零派发与分页后选择同名远程引用。
 - Web 打包后在隔离 Chromium 中验证按项目翻页、筛选远程分支及 Escape 取消。浏览器未实际提交创建。尚未实现自定义目录、新分支名、已有检出切换、PR 准备及生命周期回收。
+
+## 2026-12-24 指定新分支
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/orchestration-v2/ThreadLaunchService.ts`（725、794–820、1069）、Web 的 `WorktreeBaseBranchPicker.tsx` 和 `WorktreeRepositoriesControl.tsx`。
+
+`threadCreate.worktreeBaseRef` 选择起点，`worktreeBranch` 指定新建本地分支的短名。输入框裁剪两端空白，留空省略该字段并沿用自动命名。服务端拒绝共享模式、空名、完整引用、历史展开式和 Git 非法名称。多仓预检同名分支，检出前仍由 Git 检查冲突。已有分支检出、PR 准备、自选目录与生命周期回收仍待补。
+
+隔离验收入口包括 `peer_handoff_integration` 的首线程基准选择、普通容器和 Git 根多仓创建，`task_folder` 的最后一个仓库同名冲突，以及 `drive.mjs --approval` 的 `task-folder-branch`。
+
+本次全量 Rust 测试通过 447 项，忽略 2 项。NSH 全量通过 682 项。隔离 Chromium 通过 153 项，已检查实际子仓库的 HEAD、源文件保留和刷新后回收阻塞提示。

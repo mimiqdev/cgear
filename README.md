@@ -41,6 +41,8 @@ In the Web composer, a failed image upload keeps the preview and blocks sending 
 
 The branch picker follows external checkouts even when **Changes** is closed. Its foreground subscription reads the local branch name and repository state without fetching from a remote.
 
+In **New worktree thread**, choose a starting point and optionally enter a **new** branch name. Leave it blank for an automatic name. For a task spanning several repositories, choose a name available in every selected repository. Nested repositories start from their own HEAD.
+
 For a multi-repository worktree, open **Thread details → Check cleanup blockers**. Check again after editing files or changing branches. The report uses local Git references, so it cannot confirm what is currently on the remote. It never removes files or branches.
 
 While **Changes** is subscribed, the server can fetch the current branch’s upstream using the server’s Git configuration. This requires a subscriber with operation access and a writable thread. Under **Settings → General → Git fetch interval**, set the environment-wide interval in seconds (default 30, 0 disables background fetch). The first fetch can start immediately. Idle and failing repositories refresh less often. Fetch updates tracking refs and leaves your local branch, staged files and `FETCH_HEAD` alone.

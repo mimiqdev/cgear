@@ -119,6 +119,7 @@ pub trait WorkspaceBackend: Send + Sync {
         repo_root: &str,
         thread_id: &ThreadId,
         base_ref: Option<&str>,
+        new_branch: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError>;
 
     async fn prepare_task_folder(
@@ -126,6 +127,7 @@ pub trait WorkspaceBackend: Send + Sync {
         _repo_root: &str,
         _thread_id: &ThreadId,
         _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
         _repositories: &[String],
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         Err(WorkspaceBackendError::Unsupported {

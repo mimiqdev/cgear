@@ -119,7 +119,7 @@ async fn prepare_worktree_resolves_base_refs_and_preserves_dirty_checkout() {
 
     let release_thread = ThreadId::new("thread_release1");
     let release_binding = backend
-        .prepare_worktree(&repo_arg, &release_thread, Some("release"))
+        .prepare_worktree(&repo_arg, &release_thread, Some("release"), None)
         .await
         .expect("resolve branch sharing its name with a tag");
     assert_eq!(
@@ -144,7 +144,7 @@ async fn prepare_worktree_resolves_base_refs_and_preserves_dirty_checkout() {
 
     let previous_thread = ThreadId::new("thread_previous");
     let previous_binding = backend
-        .prepare_worktree(&repo_arg, &previous_thread, Some("-"))
+        .prepare_worktree(&repo_arg, &previous_thread, Some("-"), None)
         .await
         .expect("resolve previous checkout base");
     assert_eq!(
@@ -159,7 +159,7 @@ async fn prepare_worktree_resolves_base_refs_and_preserves_dirty_checkout() {
 
     let remote_thread = ThreadId::new("thread_remote001");
     let remote_binding = backend
-        .prepare_worktree(&repo_arg, &remote_thread, Some("  origin/topic  "))
+        .prepare_worktree(&repo_arg, &remote_thread, Some("  origin/topic  "), None)
         .await
         .expect("resolve trimmed remote tracking base");
     assert_eq!(
@@ -169,7 +169,7 @@ async fn prepare_worktree_resolves_base_refs_and_preserves_dirty_checkout() {
 
     let tag_thread = ThreadId::new("thread_tag0001");
     let tag_binding = backend
-        .prepare_worktree(&repo_arg, &tag_thread, Some("v1"))
+        .prepare_worktree(&repo_arg, &tag_thread, Some("v1"), None)
         .await
         .expect("resolve annotated tag base");
     assert_eq!(
@@ -179,7 +179,7 @@ async fn prepare_worktree_resolves_base_refs_and_preserves_dirty_checkout() {
 
     let default_thread = ThreadId::new("thread_default1");
     let default_binding = backend
-        .prepare_worktree(&repo_arg, &default_thread, Some("   "))
+        .prepare_worktree(&repo_arg, &default_thread, Some("   "), None)
         .await
         .expect("whitespace base ref defaults to HEAD");
     assert_eq!(
@@ -224,7 +224,7 @@ async fn prepare_worktree_rejects_invalid_base_refs_and_untracked_subfolders() {
     for (index, bad) in ["--detach", "-M", "does-not-exist"].into_iter().enumerate() {
         let thread_id = ThreadId::new(format!("thread_badref{index}"));
         let error = backend
-            .prepare_worktree(&repo_arg, &thread_id, Some(bad))
+            .prepare_worktree(&repo_arg, &thread_id, Some(bad), None)
             .await
             .expect_err("invalid base ref must fail");
         let text = error.to_string();
@@ -251,7 +251,7 @@ async fn prepare_worktree_rejects_invalid_base_refs_and_untracked_subfolders() {
     fs::write(untracked.join("file.txt"), "local\n").unwrap();
     let untracked_thread = ThreadId::new("thread_untrack1");
     let error = backend
-        .prepare_worktree(&untracked.to_string_lossy(), &untracked_thread, None)
+        .prepare_worktree(&untracked.to_string_lossy(), &untracked_thread, None, None)
         .await
         .expect_err("untracked repository subfolder must fail");
     assert!(error.to_string().contains("not tracked"), "{error}");
@@ -270,7 +270,7 @@ async fn prepare_worktree_rejects_invalid_base_refs_and_untracked_subfolders() {
     let tracked = repo.join("packages/app");
     let tracked_thread = ThreadId::new("thread_tracked1");
     let binding = backend
-        .prepare_worktree(&tracked.to_string_lossy(), &tracked_thread, Some("HEAD"))
+        .prepare_worktree(&tracked.to_string_lossy(), &tracked_thread, Some("HEAD"), None)
         .await
         .expect("tracked subfolder prepares its repository worktree");
     assert_eq!(binding.base_commit.as_deref(), Some(base.as_str()));
@@ -294,7 +294,7 @@ async fn prepare_worktree_preserves_existing_branches_worktrees_and_directories(
 
     let other_thread = ThreadId::new("thread_other001");
     let other_binding = backend
-        .prepare_worktree(&repo_arg, &other_thread, None)
+        .prepare_worktree(&repo_arg, &other_thread, None, None)
         .await
         .expect("prepare seed worktree");
     let canonical_root = fs::canonicalize(backend.worktrees_root()).unwrap();
@@ -306,7 +306,7 @@ async fn prepare_worktree_preserves_existing_branches_worktrees_and_directories(
     let branch = branch_name_for_thread(&branch_thread);
     git(&repo, &["branch", &branch, &base]);
     let error = backend
-        .prepare_worktree(&repo_arg, &branch_thread, None)
+        .prepare_worktree(&repo_arg, &branch_thread, None, None)
         .await
         .expect_err("existing branch conflict must fail");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -336,7 +336,7 @@ async fn prepare_worktree_preserves_existing_branches_worktrees_and_directories(
     );
     fs::write(checked_path.join("dirty.txt"), "keep me\n").unwrap();
     let error = backend
-        .prepare_worktree(&repo_arg, &checked_thread, None)
+        .prepare_worktree(&repo_arg, &checked_thread, None, None)
         .await
         .expect_err("branch checked out elsewhere must fail");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -357,7 +357,7 @@ async fn prepare_worktree_preserves_existing_branches_worktrees_and_directories(
     fs::create_dir_all(&dir_target).unwrap();
     fs::write(dir_target.join("keep.txt"), "user data\n").unwrap();
     let error = backend
-        .prepare_worktree(&repo_arg, &dir_thread, None)
+        .prepare_worktree(&repo_arg, &dir_thread, None, None)
         .await
         .expect_err("existing directory must fail");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -373,7 +373,7 @@ async fn prepare_worktree_preserves_existing_branches_worktrees_and_directories(
     let missing = temp.join("missing-target");
     std::os::unix::fs::symlink(&missing, &link_target).unwrap();
     let error = backend
-        .prepare_worktree(&repo_arg, &link_thread, None)
+        .prepare_worktree(&repo_arg, &link_thread, None, None)
         .await
         .expect_err("broken symlink target must fail");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -397,7 +397,7 @@ async fn prepare_worktree_preserves_existing_branches_worktrees_and_directories(
     );
     fs::write(occupied_target.join("occupied.txt"), "occupied work\n").unwrap();
     let error = backend
-        .prepare_worktree(&repo_arg, &occupied_thread, None)
+        .prepare_worktree(&repo_arg, &occupied_thread, None, None)
         .await
         .expect_err("worktree on another branch must fail");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -440,7 +440,7 @@ async fn prepare_worktree_reuses_thread_worktree_without_overwriting_local_work(
 
     let sibling_thread = ThreadId::new("thread_sibling01");
     let sibling_binding = backend
-        .prepare_worktree(&repo_arg, &sibling_thread, None)
+        .prepare_worktree(&repo_arg, &sibling_thread, None, None)
         .await
         .expect("prepare sibling");
     let sibling_wt = PathBuf::from(&sibling_binding.root_path);
@@ -448,7 +448,7 @@ async fn prepare_worktree_reuses_thread_worktree_without_overwriting_local_work(
 
     let thread_id = ThreadId::new("thread_reuse001");
     let first = backend
-        .prepare_worktree(&repo_arg, &thread_id, None)
+        .prepare_worktree(&repo_arg, &thread_id, None, None)
         .await
         .expect("first prepare");
     let worktree = PathBuf::from(&first.root_path);
@@ -471,7 +471,7 @@ async fn prepare_worktree_reuses_thread_worktree_without_overwriting_local_work(
         first.branch
     );
     let second = backend
-        .prepare_worktree(&repo_arg, &thread_id, Some("alternate"))
+        .prepare_worktree(&repo_arg, &thread_id, Some("alternate"), None)
         .await
         .expect("repeat prepare reuses existing worktree");
     assert_eq!(second.root_path, first.root_path);
@@ -521,7 +521,7 @@ async fn failed_prepare_cleans_up_worktree_and_branch_and_retry_is_consistent() 
 
     let sibling_thread = ThreadId::new("thread_sibling01");
     let sibling_binding = backend
-        .prepare_worktree(&repo_arg, &sibling_thread, None)
+        .prepare_worktree(&repo_arg, &sibling_thread, None, None)
         .await
         .expect("prepare sibling");
     let canonical_root = fs::canonicalize(backend.worktrees_root()).unwrap();
@@ -545,7 +545,7 @@ async fn failed_prepare_cleans_up_worktree_and_branch_and_retry_is_consistent() 
     let target = worktree_path_for_thread(&canonical_root, &thread_id);
     let branch = branch_name_for_thread(&thread_id);
     let error = backend
-        .prepare_worktree(&repo_arg, &thread_id, None)
+        .prepare_worktree(&repo_arg, &thread_id, None, None)
         .await
         .expect_err("failing checkout hook must fail prepare");
     let text = error.to_string();
@@ -566,7 +566,7 @@ async fn failed_prepare_cleans_up_worktree_and_branch_and_retry_is_consistent() 
 
     fs::remove_file(&hook).unwrap();
     let retried = backend
-        .prepare_worktree(&repo_arg, &thread_id, None)
+        .prepare_worktree(&repo_arg, &thread_id, None, None)
         .await
         .expect("retry after cleanup succeeds");
     assert_eq!(retried.root_path, target.to_string_lossy());
@@ -594,11 +594,11 @@ async fn remove_worktree_requires_owned_linked_worktree_and_preserves_other_work
     let thread_a = ThreadId::new("thread_removea1");
     let thread_b = ThreadId::new("thread_removeb2");
     let binding_a = backend
-        .prepare_worktree(&repo_arg, &thread_a, None)
+        .prepare_worktree(&repo_arg, &thread_a, None, None)
         .await
         .expect("prepare A");
     let binding_b = backend
-        .prepare_worktree(&repo_arg, &thread_b, None)
+        .prepare_worktree(&repo_arg, &thread_b, None, None)
         .await
         .expect("prepare B");
     let wt_a = PathBuf::from(&binding_a.root_path);
@@ -721,7 +721,7 @@ async fn failed_checkout_preserves_new_commits_and_local_files() {
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         let tid = ThreadId::new(format!("thread_{name}"));
         let err = backend
-            .prepare_worktree(&repo.to_string_lossy(), &tid, None)
+            .prepare_worktree(&repo.to_string_lossy(), &tid, None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("preserved"), "{err}");

@@ -200,6 +200,7 @@ impl WorkspaceBackend for MockWorkspaceBackend {
         repo_root: &str,
         thread_id: &ThreadId,
         _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         self.state
             .lock()
@@ -368,6 +369,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             creation_source: CreationSource::Client,
             initial_text: Some("hello worktree".to_owned()),
             worktree_base_ref: None,
+            worktree_branch: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
@@ -475,6 +477,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         creation_source: CreationSource::Client,
         initial_text: None,
         worktree_base_ref: None,
+        worktree_branch: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
@@ -673,6 +676,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
         creation_source: CreationSource::Client,
         initial_text: None,
         worktree_base_ref: None,
+        worktree_branch: None,
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
@@ -772,6 +776,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 creation_source: CreationSource::Mcp,
                 initial_text: Some("start".to_owned()),
                 worktree_base_ref: None,
+                worktree_branch: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
                 // Attempt to spoof None origin; fencing must overwrite it.
@@ -890,6 +895,7 @@ async fn thread_handoff_state_machine_and_handback() {
             creation_source: CreationSource::Client,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_branch: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
@@ -1280,6 +1286,7 @@ async fn explicit_repositories_never_fall_back_to_a_shared_or_single_checkout() 
             creation_source: CreationSource::Client,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_branch: None,
             worktree_repositories: (0..count).map(|i| format!("packages/{i}")).collect(),
             workspace_mode: Some(mode),
             link_origin: None,

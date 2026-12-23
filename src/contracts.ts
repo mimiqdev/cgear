@@ -1172,6 +1172,7 @@ export type OrchestrationCommand =
       creationSource: CreationSource;
       initialText?: string;
       worktreeBaseRef?: string;
+      worktreeBranch?: string;
       worktreeRepositories?: string[];
       workspaceMode?: WorkspaceMode;
       linkOrigin?: LinkOrigin;

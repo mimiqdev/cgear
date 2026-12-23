@@ -763,6 +763,10 @@ impl Orchestrator {
             }
             _ => None,
         };
+        let new_branch = match command {
+            OrchestrationCommand::ThreadCreate { worktree_branch, .. } => worktree_branch.as_deref(),
+            _ => None,
+        };
         let prepared = match command {
             OrchestrationCommand::ThreadCreate { worktree_repositories, .. }
                 if !worktree_repositories.is_empty() =>
@@ -770,10 +774,10 @@ impl Orchestrator {
                 if worktree_repositories.len() > 128 {
                     return Err((target_thread_id.to_string(), "select at most 128 repositories".to_owned()));
                 }
-                backend.prepare_task_folder(&repo_root, &target_thread_id, base_ref, worktree_repositories)
+                backend.prepare_task_folder(&repo_root, &target_thread_id, base_ref, new_branch, worktree_repositories)
                     .await
             }
-            _ => backend.prepare_worktree(&repo_root, &target_thread_id, base_ref).await,
+            _ => backend.prepare_worktree(&repo_root, &target_thread_id, base_ref, new_branch).await,
         };
         match prepared {
             Ok(binding) => Ok(Some(binding)),
@@ -4987,6 +4991,7 @@ fn build_command(
             creation_source,
             initial_text,
             worktree_base_ref,
+            worktree_branch,
             worktree_repositories,
             workspace_mode,
             link_origin,
@@ -5009,12 +5014,14 @@ fn build_command(
             }
 
             let effective_mode = narrow_runtime_mode(max_mode, runtime_mode);
-            if (worktree_base_ref.is_some() || !worktree_repositories.is_empty()) && prepared_workspace.is_none() {
+            if (worktree_base_ref.is_some() || worktree_branch.is_some() || !worktree_repositories.is_empty()) && prepared_workspace.is_none() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
-                    error: if worktree_repositories.is_empty() {
+                    error: if worktree_branch.is_some() {
+                        "worktreeBranch requires an isolated worktree".to_owned()
+                    } else if worktree_repositories.is_empty() {
                         "worktreeBaseRef requires an isolated worktree".to_owned()
                     } else {
                         "worktreeRepositories requires an isolated worktree".to_owned()

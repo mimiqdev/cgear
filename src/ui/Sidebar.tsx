@@ -796,7 +796,7 @@ export function Sidebar(props: SidebarProps) {
     environmentId: EnvironmentId,
     projectId: ProjectId,
     mode: WorkspaceMode,
-    selection?: { target: WorktreeTarget; ref?: string; repositories?: string[] },
+    selection?: { target: WorktreeTarget; ref?: string; branch?: string; repositories?: string[] },
   ) => {
     if (mode === "worktree" && !selection) {
       worktreeTargets.set([{ environmentId, projectId, context: worktreeContext() }]);
@@ -832,6 +832,7 @@ export function Sidebar(props: SidebarProps) {
         creationSource: "client",
         workspaceMode: mode,
         worktreeBaseRef: selection?.ref,
+        worktreeBranch: selection?.branch,
         worktreeRepositories: selection?.repositories,
       });
       if (selection && (worktreeTargets()[0] !== selection.target || selection.target.context !== worktreeContext())) return;
@@ -2707,7 +2708,7 @@ export function Sidebar(props: SidebarProps) {
             registry={props.registry}
             target={target()}
             onClose={() => worktreeTargets.set([])}
-            onCreate={(ref, repositories) => createThread(target().environmentId, target().projectId, "worktree", { target: target(), ref, repositories })}
+            onCreate={(ref, repositories, branch) => createThread(target().environmentId, target().projectId, "worktree", { target: target(), ref, repositories, branch })}
           />
         )}
       </Each>

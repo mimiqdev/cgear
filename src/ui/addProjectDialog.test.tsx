@@ -474,9 +474,16 @@ test("restores keyboard focus on Escape and routes new threads to exact (env, pr
     await app.press("id:worktree-base-more");
     await app.waitFor("id:worktree-base-refs/remotes/origin/topic");
     await app.press("id:worktree-base-refs/remotes/origin/topic");
+    await app.type("id:worktree-new-branch", "@{-1}");
+    await app.waitFor("id:worktree-branch-error");
+    expect(recorded.length).toBe(1);
+    await app.keyboard.press("mod+a");
+    await app.type("id:worktree-new-branch", " feature/login ");
+    await app.waitFor("id:worktree-branch-error", { state: "gone" });
     await app.press("id:worktree-base-create");
     await app.waitUntil(() => recorded.length === 2, { timeout: 2000 });
     expect(recorded[1]!.command.worktreeRepositories).toEqual(["packages/web"]);
+    expect(recorded[1]!.command.worktreeBranch).toBe("feature/login");
     expect(recorded[1]!.command.worktreeBaseRef).toBe("refs/remotes/origin/topic");
     expect(recorded[1]!.env).toBe("alpha");
     expect(recorded[1]!.command.projectId).toBe("proj-a1");
@@ -537,6 +544,7 @@ test("plain projects with nine committed repositories require an explicit choice
     await app.press("id:worktree-base-create");
     await app.waitUntil(() => recorded.length === 1);
     expect(recorded[0]!.command.worktreeRepositories).toEqual(["pkg/repo8"]);
+    expect(recorded[0]!.command.worktreeBranch).toBe(undefined);
     expect(recorded[0]!.command.worktreeBaseRef).toBe(undefined);
   } finally {
     app.dispose();

@@ -131,7 +131,7 @@ async fn prepare_task_folder_isolates_plain_container_and_preserves_hierarchy() 
         "web".to_owned(),
     ];
     let binding: WorkspaceBinding = backend
-        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, &repositories)
+        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, None, &repositories)
         .await
         .expect("prepare task folder");
 
@@ -231,7 +231,7 @@ async fn prepare_task_folder_creates_git_project_root_from_base_ref_and_subrepos
         .prepare_task_folder(
             project.to_str().unwrap(),
             &thread_id,
-            Some("release"),
+            Some("release"), None,
             &["child".to_owned()],
         )
         .await
@@ -371,7 +371,7 @@ async fn prepare_task_folder_rejects_invalid_selections_without_creating_anythin
         let branch = branch_name_for_thread(&thread_id);
         let target = worktree_path_for_thread(&canonical_worktrees, &thread_id);
         let error = backend
-            .prepare_task_folder(workspace_arg, &thread_id, None, &repositories)
+            .prepare_task_folder(workspace_arg, &thread_id, None, None, &repositories)
             .await
             .expect_err(&format!("selection {repositories:?} should fail"));
         let text = error.to_string();
@@ -411,7 +411,7 @@ async fn prepare_task_folder_rejects_base_ref_for_plain_container() {
         .prepare_task_folder(
             workspace.to_str().unwrap(),
             &thread_id,
-            Some("main"),
+            Some("main"), None,
             &["repo-a".to_owned()],
         )
         .await
@@ -447,7 +447,7 @@ async fn failed_second_repository_cleans_up_and_safe_retry_succeeds() {
     let repositories = vec!["packages/app".to_owned(), "services/api".to_owned()];
 
     let error = backend
-        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, &repositories)
+        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, None, &repositories)
         .await
         .expect_err("failing second repository hook must fail");
     let text = error.to_string();
@@ -467,7 +467,7 @@ async fn failed_second_repository_cleans_up_and_safe_retry_succeeds() {
 
     fs::remove_file(hooks.join("post-checkout")).unwrap();
     let retried = backend
-        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, &repositories)
+        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, None, &repositories)
         .await
         .expect("safe retry after complete cleanup succeeds");
     assert_eq!(PathBuf::from(&retried.root_path), target);
@@ -521,7 +521,7 @@ async fn failed_subrepository_rolls_back_git_project_worktree_and_branch() {
         .prepare_task_folder(
             project.to_str().unwrap(),
             &thread_id,
-            None,
+            None, None,
             &["child".to_owned()],
         )
         .await
@@ -546,7 +546,7 @@ async fn failed_subrepository_rolls_back_git_project_worktree_and_branch() {
         .prepare_task_folder(
             project.to_str().unwrap(),
             &thread_id,
-            None,
+            None, None,
             &["child".to_owned()],
         )
         .await
@@ -583,7 +583,7 @@ async fn failed_second_repository_preserves_changes_and_rejects_unsafe_retry() {
     let repositories = vec!["repo-a".to_owned(), "repo-b".to_owned()];
 
     let error = backend
-        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, &repositories)
+        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, None, &repositories)
         .await
         .expect_err("modified failed worktree must be preserved");
     let text = error.to_string();
@@ -610,7 +610,7 @@ async fn failed_second_repository_preserves_changes_and_rejects_unsafe_retry() {
 
     fs::remove_file(hooks.join("post-checkout")).unwrap();
     let retry_error = backend
-        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, &repositories)
+        .prepare_task_folder(workspace.to_str().unwrap(), &thread_id, None, None, &repositories)
         .await
         .expect_err("unsafe retry over preserved artifacts must be refused");
     let retry_text = retry_error.to_string();
@@ -645,7 +645,7 @@ async fn prepare_task_folder_protects_existing_directories_and_branches() {
     fs::create_dir_all(&dir_target).unwrap();
     fs::write(dir_target.join("keep.txt"), "user data\n").unwrap();
     let error = backend
-        .prepare_task_folder(workspace_arg, &dir_thread, None, &repositories)
+        .prepare_task_folder(workspace_arg, &dir_thread, None, None, &repositories)
         .await
         .expect_err("existing directory must be protected");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -663,7 +663,7 @@ async fn prepare_task_folder_protects_existing_directories_and_branches() {
     let missing = temp.join("missing-target");
     std::os::unix::fs::symlink(&missing, &link_target).unwrap();
     let error = backend
-        .prepare_task_folder(workspace_arg, &link_thread, None, &repositories)
+        .prepare_task_folder(workspace_arg, &link_thread, None, None, &repositories)
         .await
         .expect_err("broken symlink target must be protected");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -676,7 +676,7 @@ async fn prepare_task_folder_protects_existing_directories_and_branches() {
     git(&repo_b, &["branch", &branch, &base_b]);
     let branch_target = worktree_path_for_thread(&canonical_worktrees, &branch_thread);
     let error = backend
-        .prepare_task_folder(workspace_arg, &branch_thread, None, &repositories)
+        .prepare_task_folder(workspace_arg, &branch_thread, None, None, &repositories)
         .await
         .expect_err("existing branch in a selected repository must be protected");
     assert!(error.to_string().contains("already exists"), "{error}");
@@ -718,7 +718,7 @@ async fn prepare_task_folder_rejects_occupied_nested_target_and_rolls_back_proje
         .prepare_task_folder(
             project.to_str().unwrap(),
             &thread_id,
-            None,
+            None, None,
             &["child".to_owned()],
         )
         .await
@@ -759,7 +759,7 @@ async fn failed_child_checkout_protects_its_parent_but_not_clean_siblings() {
         .prepare_task_folder(
             project.to_str().unwrap(),
             &id,
-            None,
+            None, None,
             &["repos/sibling".to_owned(), "repos/child".to_owned()],
         )
         .await
@@ -794,7 +794,7 @@ async fn inspect_task_folder_distinguishes_local_work_from_reachable_commits() {
         let (backend, _) = backend_with_root(&temp);
         let id = ThreadId::new("thread_inspect");
         let binding = backend
-            .prepare_task_folder(project.to_str().unwrap(), &id, None, &["packages/api".into()])
+            .prepare_task_folder(project.to_str().unwrap(), &id, None, None, &["packages/api".into()])
             .await.unwrap();
         let root = Path::new(&binding.root_path);
         let target = root.join("packages/api");
@@ -830,5 +830,33 @@ async fn inspect_task_folder_distinguishes_local_work_from_reachable_commits() {
         assert!(backend.inspect_task_folder(&project, &id, &invalid).is_err());
         fs::rename(&target, root.join("moved")).unwrap();
         assert_eq!(inspect().checkouts[0].blockers, ["Could not verify checkout"]);
+    }
+}
+
+#[tokio::test]
+async fn named_branch_conflict_in_last_repository_leaves_no_partial_checkout() {
+    let temp = TestDir::new("named-conflict");
+    let project = temp.join("project");
+    let api = project.join("api");
+    let web = project.join("web");
+    for repo in [&project, &api, &web] {
+        init_repo(repo);
+        write_and_commit(repo, &[("README", "base")], "base");
+    }
+    let branch = "feature/review";
+    git(&web, &["branch", branch]);
+    let original = git(&web, &["rev-parse", branch]);
+    let (backend, root) = backend_with_root(&temp);
+    let thread = ThreadId::new("thread_conflict");
+    let result = backend.prepare_task_folder(
+        project.to_str().unwrap(), &thread, None, Some(branch), &["api".into(), "web".into()],
+    ).await;
+    assert!(result.is_err());
+    assert!(!worktree_path_for_thread(&root, &thread).exists());
+    assert!(!branch_exists(&project, branch));
+    assert!(!branch_exists(&api, branch));
+    assert_eq!(git(&web, &["rev-parse", branch]), original);
+    for repo in [&project, &api, &web] {
+        assert_eq!(worktree_count(repo), 1);
     }
 }

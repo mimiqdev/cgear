@@ -237,6 +237,7 @@ impl Harness {
                 creation_source: CreationSource::Client,
                 initial_text: None,
                 worktree_base_ref: None,
+                worktree_branch: None,
                 worktree_repositories: Vec::new(),
                 workspace_mode: Some(WorkspaceMode::Shared),
                 link_origin: None,

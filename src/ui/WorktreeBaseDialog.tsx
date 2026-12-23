@@ -20,7 +20,7 @@ export function WorktreeBaseDialog(props: {
   registry: ClientRegistry;
   target: WorktreeTarget;
   onClose: () => void;
-  onCreate: (ref?: string, repositories?: string[]) => Promise<void>;
+  onCreate: (ref?: string, repositories?: string[], branch?: string) => Promise<void>;
 }) {
   const { environmentId, projectId } = props.target;
   const store = props.registry.getStore(environmentId);
@@ -101,7 +101,15 @@ export function WorktreeBaseDialog(props: {
   void load();
   void scan();
 
-  const unavailable = computed(() => busy() || scanning() || !!folderError() || !project() ||
+  const newBranch = signal("");
+  const invalidBranch = computed(() => {
+    const name = newBranch().trim();
+    return !!name && (name === "HEAD" || name === "@" || name.startsWith("-") ||
+      name.startsWith("refs/") || name.endsWith(".") || name.includes("..") ||
+      name.includes("@{") || /[\x00-\x20\x7f~^:?*\[\\]/.test(name) ||
+      name.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".lock")));
+  });
+  const unavailable = computed(() => invalidBranch() || busy() || scanning() || !!folderError() || !project() ||
     (plain() && choices().length > 0 ? selected().length === 0 :
       loading() || !page()?.isRepo || (!selection() && !page()?.current && !page()?.branches.length)));
   async function submit() {
@@ -109,7 +117,8 @@ export function WorktreeBaseDialog(props: {
     busy.set(true);
     error.set("");
     try {
-      await props.onCreate(plain() && selected().length ? undefined : selection(), selected().length ? selected() : undefined);
+      await props.onCreate(plain() && selected().length ? undefined : selection(),
+        selected().length ? selected() : undefined, newBranch().trim() || undefined);
     } catch (err) {
       if (!disposed) error.set(describeError(err));
     } finally {
@@ -193,6 +202,17 @@ export function WorktreeBaseDialog(props: {
               <Text class="text-xs text-muted-foreground">{!page()?.isRepo ? "Not a Git repository" : query().trim() ? "No matching branches" : "No branches found"}</Text>
             </If>
           </Scroll>
+        </If>
+        <Input testID="worktree-new-branch" accessibilityLabel="New branch name"
+          placeholder="New branch name (automatic if blank)" value={newBranch()} disabled={busy()}
+          onChange={({ value }) => {
+            newBranch.set(value);
+            if (failedPage() === null) error.set("");
+          }} />
+        <If when={invalidBranch()}>
+          <Text testID="worktree-branch-error" role="alert" class="text-xs text-destructive">
+            Enter a valid short branch name, such as feature/login.
+          </Text>
         </If>
         <If when={!!error()}><Text role="alert" class="text-xs text-destructive">{error()}</Text></If>
         <View class="flex-row justify-end items-center gap-2">

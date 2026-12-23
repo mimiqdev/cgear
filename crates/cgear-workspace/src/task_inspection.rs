@@ -9,7 +9,7 @@ use cgear_contracts::{
 };
 
 use super::{
-    GitWorktreeBackend, branch_name_for_thread, git_common_dir, inspect_linked_worktree,
+    GitWorktreeBackend, git_common_dir, inspect_linked_worktree,
     worktree_path_for_thread,
 };
 use crate::vcs::run_git_output;
@@ -22,11 +22,11 @@ impl GitWorktreeBackend {
         binding: &WorkspaceBinding,
     ) -> Result<TaskFolderInspection> {
         let root = worktree_path_for_thread(&fs::canonicalize(&self.worktrees_root)?, id);
-        let branch = branch_name_for_thread(id);
+        let branch = binding.branch.as_deref().filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Missing task branch"))?;
         ensure!(
             binding.mode == WorkspaceMode::Worktree
                 && binding.backend == WorkspaceBackendKind::GitWorktree
-                && binding.branch.as_deref() == Some(&branch)
                 && root == Path::new(&binding.root_path)
                 && fs::canonicalize(&root)? == root,
             "Task folder ownership could not be verified"
@@ -49,14 +49,14 @@ impl GitWorktreeBackend {
                 raw,
                 &project.join(path),
                 &root.join(path),
-                &branch,
+                branch,
                 &[],
             ));
         }
         if binding.base_commit.is_some() {
             report
                 .checkouts
-                .push(inspect_one(".", &project, &root, &branch, paths));
+                .push(inspect_one(".", &project, &root, branch, paths));
         } else if container_has_extras(&root, paths)? {
             report
                 .blockers

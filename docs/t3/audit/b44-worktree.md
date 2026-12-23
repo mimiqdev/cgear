@@ -54,3 +54,7 @@
 验证覆盖普通容器和 Git 根、忽略文件、未推送提交与远端跟踪引用、分支切换、目录缺失、额外文件、工作树锁、未授权读取、嵌套项目占用和真实 PTY。NSH `timelineNotifications.test.tsx` 验证按需读取、失败重试、分仓提示与重开清空。隔离 Chromium 的 `task-folder-inspection` 验证干净检出变为有改动后刷新，文件内容不变。首次运行共 151 项通过，随后补充了 Git 锁与进行中操作的检查。
 
 补充 Git 锁与状态检查后，`cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 共 202 项通过，未发现编译警告。
+
+## 2026-12-24 多仓命名
+
+[新分支名](a63-batch1.md) 同时作用于 Git 根和选中的子仓库。普通容器自身不建分支。回收前只读检查使用工作区记录的分支名，继续核对线程目录、仓库归属和工作树回链。自动命名仍是默认行为。

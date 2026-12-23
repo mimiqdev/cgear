@@ -12,7 +12,7 @@ use crate::folders::scan_project_folders;
 use crate::vcs::{git_succeeds, run_git_output, run_git_stdout};
 
 use super::{
-    GitWorktreeBackend, branch_name_for_thread, cleanup_failed_worktree, git_common_dir,
+    GitWorktreeBackend, requested_branch, cleanup_failed_worktree, git_common_dir,
     resolve_base_commit, validate_repository, worktree_path_for_thread,
 };
 
@@ -49,16 +49,19 @@ impl GitWorktreeBackend {
         repo_root: &str,
         thread_id: &ThreadId,
         base_ref: Option<&str>,
+        new_branch: Option<&str>,
         repositories: &[String],
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         let plan = plan_task_folder(repo_root, base_ref, repositories)?;
-        self.create_task_folder(plan, thread_id)
+        let branch = requested_branch(&plan.project_root, thread_id, new_branch)?;
+        self.create_task_folder(plan, thread_id, branch)
     }
 
     fn create_task_folder(
         &self,
         plan: TaskFolderPlan,
         thread_id: &ThreadId,
+        branch: String,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         fs::create_dir_all(&self.worktrees_root).map_err(|error| {
             WorkspaceBackendError::Io(format!(
@@ -75,7 +78,6 @@ impl GitWorktreeBackend {
         let target = worktree_path_for_thread(&canonical_worktrees, thread_id);
         ensure_target_absent(&target, "task folder path")?;
 
-        let branch = branch_name_for_thread(thread_id);
         let branch_ref = format!("refs/heads/{branch}");
         if plan.project_is_git {
             ensure_branch_absent(&plan.project_root, &branch, &branch_ref)?;

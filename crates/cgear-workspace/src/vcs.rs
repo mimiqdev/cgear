@@ -2068,7 +2068,7 @@ fn resolve_comparison(
     })
 }
 
-fn validate_branch_name(root: &Path, branch: &str) -> Result<(), WorkspaceBackendError> {
+pub(crate) fn validate_branch_name(root: &Path, branch: &str) -> Result<(), WorkspaceBackendError> {
     if branch.is_empty()
         || branch.trim() != branch
         || branch.starts_with('-')

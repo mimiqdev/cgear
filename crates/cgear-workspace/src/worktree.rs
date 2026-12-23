@@ -282,6 +282,22 @@ fn resolve_base_commit(
     })
 }
 
+fn requested_branch(
+    repo: &Path,
+    thread_id: &ThreadId,
+    requested: Option<&str>,
+) -> Result<String, WorkspaceBackendError> {
+    let Some(name) = requested else {
+        return Ok(branch_name_for_thread(thread_id));
+    };
+    // check-ref-format --branch expands checkout history. Only accept literal short names.
+    if name.starts_with("refs/") || name.contains("@{") || name == "@" || name == "HEAD" {
+        return Err(WorkspaceBackendError::CommandFailed("expected a new local branch name".into()));
+    }
+    crate::vcs::validate_branch_name(repo, name)?;
+    Ok(name.to_owned())
+}
+
 fn cleanup_failed_worktree(repo: &Path, target: &Path, branch: &str, base: &str) -> Option<String> {
     // A failed post-checkout hook can leave valuable work behind.
     let exists = match fs::symlink_metadata(target) {
@@ -341,9 +357,10 @@ impl WorkspaceBackend for GitWorktreeBackend {
         repo_root: &str,
         thread_id: &ThreadId,
         base_ref: Option<&str>,
+        new_branch: Option<&str>,
         repositories: &[String],
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
-        GitWorktreeBackend::prepare_task_folder(self, repo_root, thread_id, base_ref, repositories)
+        GitWorktreeBackend::prepare_task_folder(self, repo_root, thread_id, base_ref, new_branch, repositories)
             .await
     }
 
@@ -352,8 +369,10 @@ impl WorkspaceBackend for GitWorktreeBackend {
         repo_root: &str,
         thread_id: &ThreadId,
         base_ref: Option<&str>,
+        new_branch: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         let repo = validate_repository(Path::new(repo_root))?;
+        let branch = requested_branch(&repo, thread_id, new_branch)?;
         let base_commit = resolve_base_commit(&repo, base_ref)?;
 
         fs::create_dir_all(&self.worktrees_root).map_err(|error| {
@@ -370,7 +389,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
         })?;
         let target = worktree_path_for_thread(&canonical_worktrees, thread_id);
         let target_string = target.to_string_lossy().into_owned();
-        let branch = branch_name_for_thread(thread_id);
+
         let branch_ref = format!("refs/heads/{branch}");
         let repo_common = git_common_dir(&repo)?;
 
@@ -616,6 +635,7 @@ impl WorkspaceBackend for LayerFsStubBackend {
         _repo_root: &str,
         _thread_id: &ThreadId,
         _base_ref: Option<&str>,
+        _new_branch: Option<&str>,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
         Err(layerfs_unsupported("prepare_worktree"))
     }

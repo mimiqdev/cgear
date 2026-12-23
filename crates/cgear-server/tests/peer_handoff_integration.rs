@@ -233,6 +233,7 @@ async fn create_worktree_thread(
             creation_source: CreationSource::Client,
             initial_text: None,
             worktree_base_ref: None,
+            worktree_branch: None,
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
@@ -1554,11 +1555,21 @@ async fn worktree_project_base_before_first_thread() -> Result<()> {
         .await?
         .json()?;
     assert_eq!(refs["branches"][0]["name"], "release/base", "{refs}");
-    for (mode, name, accepted) in [
-        ("shared", "refs/heads/main", false),
-        ("worktree", "refs/heads/main~1", false),
-        ("worktree", "refs/heads/missing", false),
-        ("worktree", "refs/heads/release/base", true),
+    let release = Some("refs/heads/release/base");
+    for (mode, name, new_branch, accepted) in [
+        ("shared", Some("refs/heads/main"), None, false),
+        ("shared", None, Some("topic/fail"), false),
+        ("worktree", Some("refs/heads/main~1"), None, false),
+        ("worktree", Some("refs/heads/missing"), None, false),
+        ("worktree", release, Some("release/base"), false),
+        ("worktree", release, Some("-"), false),
+        ("worktree", release, Some("refs/heads/evil"), false),
+        ("worktree", release, Some("@{-1}"), false),
+        ("worktree", release, Some("bad name"), false),
+        ("worktree", release, Some("topic.lock"), false),
+        ("worktree", release, Some(""), false),
+        ("worktree", release, Some("feature/命名"), true),
+        ("worktree", release, None, true),
     ] {
         let tid = ThreadId::generate();
         let receipt: Value = client.post(&format!("{}/api/rpc/dispatch", srv.base_url))
@@ -1566,6 +1577,7 @@ async fn worktree_project_base_before_first_thread() -> Result<()> {
             .json(&json!({
                 "type": "threadCreate", "commandId": CommandId::generate(), "threadId": tid,
                 "projectId": id, "title": "Base", "workspaceMode": mode, "worktreeBaseRef": name,
+                "worktreeBranch": new_branch,
                 "modelSelection": {"instanceId":"pi", "model":"inherit", "options":[]},
                 "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
             }))
@@ -1583,6 +1595,10 @@ async fn worktree_project_base_before_first_thread() -> Result<()> {
             .await?
             .json()?;
         let root = Path::new(detail["thread"]["workspace"]["rootPath"].as_str().unwrap());
+        if let Some(branch) = new_branch {
+            assert_eq!(detail["thread"]["workspace"]["branch"], branch);
+            assert_eq!(run_git(root, &["symbolic-ref", "--short", "HEAD"]), branch);
+        }
         assert_eq!(run_git(root, &["rev-parse", "HEAD"]), base);
         assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]), head);
     }
@@ -1655,6 +1671,7 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
             let command = json!({
                 "type": "threadCreate", "commandId": CommandId::generate(), "threadId": tid,
                 "projectId": pid, "title": "Task", "workspaceMode": mode, "worktreeRepositories":paths,
+                "worktreeBranch":"review/combined",
                 "modelSelection":{"instanceId":"pi", "model":"inherit","options":[]},
                 "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
             });
@@ -1688,6 +1705,10 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
             assert_eq!(binding["repositories"], paths);
             let root = Path::new(binding["rootPath"].as_str().unwrap());
             assert!(root.starts_with(server.join("worktrees")));
+            assert_eq!(binding["branch"], "review/combined");
+            for repo in ["packages/api", "web"] {
+                assert_eq!(run_git(&root.join(repo), &["symbolic-ref", "--short", "HEAD"]), "review/combined");
+            }
             let url = format!("{}/api/threads/{tid}/task-folder/inspection", srv.base_url);
             assert_eq!(client.get(&url).send().await?.status(), 401);
             let inspect = || client.get(&url).bearer_auth(&srv.admin_token);

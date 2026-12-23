@@ -2051,11 +2051,19 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     await page.getByTestId("project-" + project.id).click({button: "right"});
     await page.getByTestId("sidebar-menu-project-new-worktree").click();
     await page.getByTestId("worktree-repository-" + path.basename(extra)).click();
+    const branchInput = page.getByTestId("worktree-new-branch").locator("input, textarea");
+    await branchInput.fill("@{-1}");
+    await page.getByTestId("worktree-branch-error").waitFor();
+    await branchInput.fill("feature/verify-worktree");
     await page.getByTestId("worktree-base-create").click();
     await page.getByTestId("worktree-base-dialog").waitFor({state: "detached"});
     const taskCreation = creations.at(-1);
     const taskDetail = await request("threads/" + taskCreation.threadId);
     const binding = taskDetail.thread.workspace;
+    record("task-folder-branch", binding.branch === "feature/verify-worktree" &&
+      execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
+        cwd: path.join(binding.rootPath, path.basename(folder)), encoding: "utf8"
+      }).trim() === binding.branch, "the selected checkout uses the requested new branch");
     record("task-folder", taskCreation.projectId === project.id && binding.repositories.length === 1 &&
       binding.repositories[0] === path.basename(folder) &&
       !fs.existsSync(path.join(binding.rootPath, path.basename(extra))) &&
