@@ -33,6 +33,19 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     fs.appendFileSync(process.env.VERIFY_PROMPTS, message.includes("ordinary restart probe") ? "ordinary\n" : "goal\n");
     console.log(JSON.stringify({ type: "agent_start" }));
     console.log(JSON.stringify({ type: "turn_start" }));
+    if (message.includes("Plan card check")) {
+      console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: {
+        type: "text_delta", contentIndex: 0, delta: "<proposed_plan>\n# Verification plan\n\n- Check delivery\n</proposed_plan>",
+      }}));
+      console.log(JSON.stringify({ type: "agent_end" }));
+    }
+    if (message.includes("Keep running")) {
+      const toolCallId = "command-probe";
+      console.log(JSON.stringify({ type: "tool_execution_start", toolCallId, toolName: "bash",
+        args: { command: "echo synthetic" } }));
+      console.log(JSON.stringify({ type: "tool_execution_update", toolCallId,
+        partialResult: { content: [{ type: "text", text: "synthetic tail" }] } }));
+    }
     if (message === "Timeline sample 18") {
       console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: {
         type: "text_delta", contentIndex: 0, delta: "```html\n<p>Preview sample</p>\n```",

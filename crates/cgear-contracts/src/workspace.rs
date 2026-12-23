@@ -463,6 +463,9 @@ pub struct FileWriteRequest {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    /// Publish only if no file exists, including an empty file.
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

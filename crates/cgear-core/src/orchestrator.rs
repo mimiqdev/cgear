@@ -3720,6 +3720,257 @@ fn make_system_note(
 }
 
 pub(crate) const COMPACTION_NOTE_PREFIX: &str = "Context compacted";
+pub(crate) const MERGE_FORK_NOTE_PREFIX: &str = "Merged fork ";
+const MERGE_FORK_DELTA_MAX_BYTES: usize = 8_000;
+const MERGE_FORK_DELTA_MAX_ITEMS: usize = 16;
+
+pub(crate) fn list_succeeded_start_turn_run_ids(
+    conn: &Connection,
+    thread_id: &ThreadId,
+) -> Result<std::collections::HashSet<RunId>> {
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(payload_json, '$.runId')
+         FROM effect_outbox
+         WHERE thread_id = ?1
+           AND effect_type = 'startTurn'
+           AND status = 'succeeded'",
+    )?;
+    let rows = stmt.query_map([thread_id.as_str()], |row| row.get::<_, Option<String>>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for row in rows {
+        if let Some(run_id) = row?
+            && !run_id.is_empty()
+        {
+            out.insert(RunId::new(run_id));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn is_note_consumed_after(
+    items_after: &[TurnItem],
+    run_map: &HashMap<&RunId, &RunRecord>,
+    succeeded_start_turn_run_ids: &std::collections::HashSet<RunId>,
+    current_run_id: Option<&RunId>,
+) -> bool {
+    items_after.iter().any(|item| {
+        if let Some(current) = current_run_id
+            && turn_item_run_id(item) == Some(current)
+        {
+            return false;
+        }
+        match item {
+            TurnItem::AssistantMessage { .. } => true,
+            TurnItem::UserMessage { run_id: None, .. } => true,
+            TurnItem::UserMessage {
+                run_id: Some(rid), ..
+            } => match run_map.get(rid) {
+                None => true,
+                Some(run) => {
+                    run.started_at.is_some()
+                        || matches!(run.status, RunStatus::Running | RunStatus::Completed)
+                        || (succeeded_start_turn_run_ids.contains(rid)
+                            && run.status != RunStatus::Cancelled)
+                }
+            },
+            _ => false,
+        }
+    })
+}
+
+pub(crate) fn format_merge_fork_note(
+    fork_title: &str,
+    fork_id: &ThreadId,
+    source_run_id: Option<&RunId>,
+    source_item_id: Option<&TurnItemId>,
+    body: &str,
+) -> String {
+    let source_point_label = match (source_run_id, source_item_id) {
+        (Some(run_id), Some(item_id)) => format!(", up to run {run_id}, item {item_id}"),
+        (Some(run_id), None) => format!(", up to run {run_id}"),
+        (None, Some(item_id)) => format!(", up to item {item_id}"),
+        (None, None) => String::new(),
+    };
+    let escaped_title = serde_json::to_string(fork_title)
+        .unwrap_or_else(|_| format!("\"{}\"", fork_title.replace(['\r', '\n'], " ")));
+    format!("{MERGE_FORK_NOTE_PREFIX}{escaped_title} ({fork_id}{source_point_label}):\n{body}")
+}
+
+pub(crate) fn parse_merge_fork_source_thread_id(message: &str) -> Option<ThreadId> {
+    let rest = message.strip_prefix(MERGE_FORK_NOTE_PREFIX)?;
+    let header = rest.lines().next()?.strip_suffix(':')?;
+    // Title is JSON-quoted; splitting from the right avoids matching quoted substrings inside title.
+    let (_, meta) = header.rsplit_once("\" (")?;
+    let inner = meta.strip_suffix(')')?;
+    let fork_id = inner.split(", ").next()?.trim();
+    if fork_id.is_empty() {
+        return None;
+    }
+    Some(ThreadId::new(fork_id.to_owned()))
+}
+
+pub(crate) fn find_pending_merge_fork_note(
+    items: &[TurnItem],
+    runs: &[RunRecord],
+    succeeded_start_turn_run_ids: &std::collections::HashSet<RunId>,
+    current_run_id: Option<&RunId>,
+) -> Option<String> {
+    let run_map: HashMap<&RunId, &RunRecord> = runs.iter().map(|r| (&r.id, r)).collect();
+    if let Some(current) = current_run_id
+        && succeeded_start_turn_run_ids.contains(current)
+        && run_map
+            .get(current)
+            .is_none_or(|r| r.status != RunStatus::Cancelled)
+    {
+        return None;
+    }
+    let (idx, message) = items.iter().enumerate().rev().find_map(|(i, item)| match item {
+        TurnItem::SystemNote { message, .. } if message.starts_with(MERGE_FORK_NOTE_PREFIX) => {
+            Some((i, message))
+        }
+        _ => None,
+    })?;
+    if is_note_consumed_after(
+        &items[idx + 1..],
+        &run_map,
+        succeeded_start_turn_run_ids,
+        current_run_id,
+    ) {
+        None
+    } else {
+        Some(message.clone())
+    }
+}
+
+fn find_pending_merge_fork_note_in_db(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    items: &[TurnItem],
+    runs: &[RunRecord],
+    current_run_id: Option<&RunId>,
+) -> Result<Option<String>> {
+    if !items.iter().any(|item| {
+        matches!(item, TurnItem::SystemNote { message, .. } if message.starts_with(MERGE_FORK_NOTE_PREFIX))
+    }) {
+        return Ok(None);
+    }
+    let succeeded_starts = list_succeeded_start_turn_run_ids(conn, thread_id)?;
+    Ok(find_pending_merge_fork_note(
+        items,
+        runs,
+        &succeeded_starts,
+        current_run_id,
+    ))
+}
+
+fn inherited_item_signature(item: &TurnItem) -> Option<(&'static str, String, String)> {
+    match item {
+        TurnItem::UserMessage {
+            text, created_at, ..
+        } => Some(("user", created_at.as_str().to_owned(), text.clone())),
+        TurnItem::AssistantMessage {
+            text, created_at, ..
+        } => Some(("assistant", created_at.as_str().to_owned(), text.clone())),
+        TurnItem::ToolCall {
+            tool_name,
+            input,
+            started_at,
+            updated_at,
+            ..
+        } => Some((
+            "tool",
+            started_at.as_ref().unwrap_or(updated_at).as_str().to_owned(),
+            format!("{tool_name}:{}", input),
+        )),
+        _ => None,
+    }
+}
+
+fn summarize_merge_fork_item(item: &TurnItem) -> Option<String> {
+    match item {
+        TurnItem::UserMessage { text, .. } if !text.trim().is_empty() => {
+            Some(format!("- User: {}", truncate_utf8_prefix(text.trim(), 1_200)))
+        }
+        TurnItem::AssistantMessage { text, .. } if !text.trim().is_empty() => Some(format!(
+            "- Assistant: {}",
+            truncate_utf8_prefix(text.trim(), 4_000)
+        )),
+        TurnItem::ToolCall {
+            tool_name, status, ..
+        } => Some(format!("- Tool: {tool_name} ({status:?})")),
+        _ => None,
+    }
+}
+
+fn build_merge_fork_delta_body(
+    sliced_items: &[TurnItem],
+    run_ordinals: &HashMap<RunId, u64>,
+    explicit_summary: Option<&str>,
+) -> String {
+    let mut from_ord = u64::MAX;
+    let mut to_ord = 0u64;
+    for item in sliced_items {
+        if let Some(ord) = turn_item_run_id(item).and_then(|rid| run_ordinals.get(rid).copied()) {
+            from_ord = from_ord.min(ord);
+            to_ord = to_ord.max(ord);
+        }
+    }
+    let coverage_line = if from_ord != u64::MAX {
+        Some(format!("Covered fork runs: {from_ord}-{to_ord}"))
+    } else {
+        None
+    };
+
+    if let Some(explicit) = explicit_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        let truncated = truncate_utf8_prefix(explicit, 16_000);
+        return match coverage_line {
+            Some(line) => format!("{line}\n{truncated}"),
+            None => truncated,
+        };
+    }
+
+    let all_lines: Vec<String> = sliced_items
+        .iter()
+        .filter_map(summarize_merge_fork_item)
+        .collect();
+    if all_lines.is_empty() {
+        return match coverage_line {
+            Some(line) => format!("{line}\nNo assistant findings recorded."),
+            None => "No assistant findings recorded.".to_owned(),
+        };
+    }
+
+    let mut selected_rev: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    for line in all_lines.iter().rev() {
+        if selected_rev.len() >= MERGE_FORK_DELTA_MAX_ITEMS {
+            break;
+        }
+        let line_bytes = line.len() + usize::from(!selected_rev.is_empty());
+        if !selected_rev.is_empty() && used_bytes + line_bytes > MERGE_FORK_DELTA_MAX_BYTES {
+            break;
+        }
+        if selected_rev.is_empty() && line.len() > MERGE_FORK_DELTA_MAX_BYTES {
+            selected_rev.push(truncate_utf8_prefix(line, MERGE_FORK_DELTA_MAX_BYTES));
+            break;
+        }
+        used_bytes += line_bytes;
+        selected_rev.push(line.clone());
+    }
+    let omitted = all_lines.len().saturating_sub(selected_rev.len());
+    selected_rev.reverse();
+
+    let mut out = Vec::new();
+    if let Some(line) = coverage_line {
+        out.push(line);
+    }
+    out.push("Fork delta:".to_owned());
+    if omitted > 0 {
+        out.push(format!("- ... ({omitted} earlier delta items omitted)"));
+    }
+    out.extend(selected_rev);
+    out.join("\n")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactionTrigger {
@@ -3778,6 +4029,13 @@ fn compaction_blocker_reason(
             thread.id
         )));
     }
+    let items = ProjectionStore::list_context_items(tx, &thread.id)?;
+    if find_pending_merge_fork_note_in_db(tx, &thread.id, &items, &runs, None)?.is_some() {
+        return Ok(Some(format!(
+            "thread {} has pending merge-back context; send a message first to apply it",
+            thread.id
+        )));
+    }
     if matches!(trigger, CompactionTrigger::Auto | CompactionTrigger::Idle) {
         if ProjectionStore::expects_delegated_wake(tx, &thread.id)? {
             return Ok(Some(format!(
@@ -3785,7 +4043,6 @@ fn compaction_blocker_reason(
                 thread.id
             )));
         }
-        let items = ProjectionStore::list_context_items(tx, &thread.id)?;
         let last_compact_idx = items.iter().rposition(|item| {
             matches!(item, TurnItem::SystemNote { message, .. } if message.starts_with(COMPACTION_NOTE_PREFIX))
         });
@@ -4874,18 +5131,47 @@ fn build_command(
                     error: err,
                 });
             }
-            let resolved_target_id = target_thread_id
-                .or_else(|| fork.lineage.parent_thread_id.clone());
-            let Some(target_id) = resolved_target_id else {
+            let Some(parent_id) = fork.lineage.parent_thread_id.clone() else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: fork_thread_id.to_string(),
                     command_type,
                     error: format!(
-                        "fork thread {fork_thread_id} has no parent thread; specify targetThreadId"
+                        "thread {fork_thread_id} is not a fork of another thread"
                     ),
                 });
             };
+            if fork.lineage.relationship_to_parent != Some(ThreadRelationship::Fork) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: fork_thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "thread {fork_thread_id} is not a fork thread"
+                    ),
+                });
+            }
+            if let Some(ref explicit_target_id) = target_thread_id {
+                if explicit_target_id == &fork_thread_id {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: fork_thread_id.to_string(),
+                        command_type,
+                        error: "cannot merge a thread into itself".to_owned(),
+                    });
+                }
+                if explicit_target_id != &parent_id {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: fork_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "thread {fork_thread_id} is not a fork of {explicit_target_id}"
+                        ),
+                    });
+                }
+            }
+            let target_id = parent_id;
             if target_id == fork_thread_id {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -4902,7 +5188,25 @@ fn build_command(
                     error: format!("target thread {target_id} not found"),
                 });
             };
+            if fork.project_id != target.project_id {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "fork thread {fork_thread_id} and target thread {target_id} belong to different projects"
+                    ),
+                });
+            }
             if let Some(err) = check_link_origin_for_thread(fencing_origin, &target) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_thread_not_archived(&target) {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: target_id.to_string(),
@@ -4918,119 +5222,232 @@ fn build_command(
                     error: err,
                 });
             }
-
-            let fork_items = ProjectionStore::list_context_items(tx, &fork_thread_id)?;
-            let sliced_items: Vec<TurnItem> = if source_item_id.is_some() || source_run_id.is_some()
+            if matches!(
+                target.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            ) || target.active_run_id.is_some()
             {
-                let mut target_run_filter: Option<(HashMap<RunId, u64>, u64)> = None;
-                let mut cutoff_idx: Option<usize> = None;
-                if let Some(ref run_id) = source_run_id {
-                    let fork_runs = ProjectionStore::list_runs(tx, &fork_thread_id)?;
-                    let Some(target_run) = fork_runs.iter().find(|r| &r.id == run_id) else {
-                        return Ok(CommandDecision::Reject {
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id: fork_thread_id.to_string(),
-                            command_type,
-                            error: format!(
-                                "source run {run_id} not found on fork thread {fork_thread_id}"
-                            ),
-                        });
-                    };
-                    let run_ordinals: HashMap<RunId, u64> = fork_runs
-                        .iter()
-                        .map(|r| (r.id.clone(), r.ordinal))
-                        .collect();
-                    let target_ordinal = target_run.ordinal;
-                    cutoff_idx = fork_items.iter().rposition(|item| {
-                        turn_item_run_id(item)
-                            .and_then(|rid| run_ordinals.get(rid).copied())
-                            .is_some_and(|ord| ord <= target_ordinal)
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "target thread {target_id} has an active turn; finish or stop it before merging back"
+                    ),
+                });
+            }
+            if target.pending_request_count > 0
+                || !ProjectionStore::list_pending_requests(tx, &target_id)?.is_empty()
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "target thread {target_id} has pending requests; resolve them before merging back"
+                    ),
+                });
+            }
+            let target_runs = ProjectionStore::list_runs(tx, &target_id)?;
+            if target_runs.iter().any(|r| r.status.is_active()) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "target thread {target_id} has active or queued runs; finish or clear its queue before merging back"
+                    ),
+                });
+            }
+            let target_items = ProjectionStore::list_context_items(tx, &target_id)?;
+            if let Some(pending_note) =
+                find_pending_merge_fork_note_in_db(tx, &target_id, &target_items, &target_runs, None)?
+                && parse_merge_fork_source_thread_id(&pending_note).as_ref() != Some(&fork_thread_id)
+            {
+                let other = parse_merge_fork_source_thread_id(&pending_note)
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "another fork".to_owned());
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: target_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "target thread {target_id} already has pending merge-back context from {other}; send a message there first"
+                    ),
+                });
+            }
+
+            let fork_runs = ProjectionStore::list_runs(tx, &fork_thread_id)?;
+            let fork_run_map: HashMap<&RunId, &RunRecord> =
+                fork_runs.iter().map(|r| (&r.id, r)).collect();
+            let run_ordinals: HashMap<RunId, u64> = fork_runs
+                .iter()
+                .map(|r| (r.id.clone(), r.ordinal))
+                .collect();
+            let fork_items = ProjectionStore::list_context_items(tx, &fork_thread_id)?;
+            let parent_sigs: std::collections::HashSet<(&'static str, String, String)> =
+                target_items
+                    .iter()
+                    .filter_map(inherited_item_signature)
+                    .collect();
+
+            let mut target_ordinal_cutoff: Option<u64> = None;
+            let mut cutoff_idx: Option<usize> = None;
+            if let Some(ref run_id) = source_run_id {
+                let Some(target_run) = fork_run_map.get(run_id).copied() else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: fork_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "source run {run_id} not found on fork thread {fork_thread_id}"
+                        ),
                     });
-                    target_run_filter = Some((run_ordinals, target_ordinal));
+                };
+                if target_run.status != RunStatus::Completed {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: fork_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "source run {run_id} is {:?}; only completed runs can be merged back",
+                            target_run.status
+                        ),
+                    });
                 }
-                if let Some(ref item_id) = source_item_id {
-                    let Some(item_idx) = fork_items.iter().position(|item| turn_item_id(item) == item_id) else {
+                let target_ordinal = target_run.ordinal;
+                cutoff_idx = fork_items.iter().rposition(|item| {
+                    turn_item_run_id(item)
+                        .and_then(|rid| run_ordinals.get(rid).copied())
+                        .is_some_and(|ord| ord <= target_ordinal)
+                });
+                target_ordinal_cutoff = Some(target_ordinal);
+            }
+            if let Some(ref item_id) = source_item_id {
+                let Some(item_idx) = fork_items
+                    .iter()
+                    .position(|item| turn_item_id(item) == item_id)
+                else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: fork_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "source item {item_id} not found on fork thread {fork_thread_id}"
+                        ),
+                    });
+                };
+                let item_run_id = turn_item_run_id(&fork_items[item_idx]);
+                if let Some(ref run_id) = source_run_id
+                    && item_run_id != Some(run_id)
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: fork_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "source item {item_id} does not belong to run {run_id}"
+                        ),
+                    });
+                }
+                if let Some(irid) = item_run_id {
+                    let Some(item_run) = fork_run_map.get(irid).copied() else {
                         return Ok(CommandDecision::Reject {
                             aggregate_kind: AggregateKind::Thread,
                             aggregate_id: fork_thread_id.to_string(),
                             command_type,
                             error: format!(
-                                "source item {item_id} not found on fork thread {fork_thread_id}"
+                                "source item {item_id} references missing run {irid}"
                             ),
                         });
                     };
-                    if let Some(ref run_id) = source_run_id
-                        && let Some(item_run_id) = turn_item_run_id(&fork_items[item_idx])
-                        && item_run_id != run_id
-                    {
+                    if item_run.status != RunStatus::Completed {
                         return Ok(CommandDecision::Reject {
                             aggregate_kind: AggregateKind::Thread,
                             aggregate_id: fork_thread_id.to_string(),
                             command_type,
                             error: format!(
-                                "source item {item_id} does not belong to run {run_id}"
+                                "source item {item_id} belongs to run {irid} ({:?}); only completed runs can be merged back",
+                                item_run.status
                             ),
                         });
                     }
-                    cutoff_idx = Some(item_idx);
-                }
-                match cutoff_idx {
-                    Some(idx) => {
-                        let prefix = fork_items.into_iter().take(idx + 1);
-                        if let Some((run_ordinals, target_ordinal)) = target_run_filter {
-                            // Exclude items from higher-ordinal runs that executed out of order
-                            // (e.g. via RunReorderQueued / RunStartQueued) before `source_run_id`.
-                            prefix
-                                .filter(|item| {
-                                    turn_item_run_id(item)
-                                        .and_then(|rid| run_ordinals.get(rid).copied())
-                                        .is_none_or(|ord| ord <= target_ordinal)
-                                })
-                                .collect()
-                        } else {
-                            prefix.collect()
-                        }
+                    if target_ordinal_cutoff.is_none() {
+                        target_ordinal_cutoff = Some(item_run.ordinal);
                     }
-                    None => Vec::new(),
                 }
-            } else {
-                fork_items
-            };
+                cutoff_idx = Some(item_idx);
+            }
+            if source_run_id.is_none()
+                && source_item_id.is_none()
+                && fork_runs.iter().any(|r| r.status.is_active())
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: fork_thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "fork thread {fork_thread_id} has active or queued runs; wait for them to finish or specify a completed sourceRunId"
+                    ),
+                });
+            }
 
-            let body = match summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(explicit) => truncate_utf8_prefix(explicit, 16_000),
-                None => {
-                    let mut assistant_messages: Vec<String> = sliced_items
-                        .into_iter()
-                        .rev()
-                        .filter_map(|item| match item {
-                            TurnItem::AssistantMessage { text, .. }
-                                if !text.trim().is_empty() =>
-                            {
-                                Some(text.trim().to_owned())
+            let is_explicit_summary = summary.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let sliced_items: Vec<TurnItem> = {
+                let candidates: Vec<TurnItem> = if source_item_id.is_some() || source_run_id.is_some()
+                {
+                    match cutoff_idx {
+                        Some(idx) => fork_items.into_iter().take(idx + 1).collect(),
+                        None => Vec::new(),
+                    }
+                } else {
+                    fork_items
+                };
+                candidates
+                    .into_iter()
+                    .filter(|item| match turn_item_run_id(item) {
+                        Some(rid) => fork_run_map.get(rid).is_some_and(|run| {
+                            run.status == RunStatus::Completed
+                                && target_ordinal_cutoff.is_none_or(|ord| run.ordinal <= ord)
+                        }),
+                        None => {
+                            if source_run_id.is_some() {
+                                false
+                            } else {
+                                inherited_item_signature(item)
+                                    .is_none_or(|sig| !parent_sigs.contains(&sig))
                             }
-                            _ => None,
-                        })
-                        .take(3)
-                        .collect();
-                    assistant_messages.reverse();
-                    if assistant_messages.is_empty() {
-                        "No assistant findings recorded.".to_owned()
-                    } else {
-                        truncate_utf8_prefix(&assistant_messages.join("\n\n---\n\n"), 8_000)
-                    }
-                }
+                        }
+                    })
+                    .collect()
             };
 
-            let source_point_label = match (source_run_id.as_ref(), source_item_id.as_ref()) {
-                (Some(run_id), Some(item_id)) => format!(", up to run {run_id}, item {item_id}"),
-                (Some(run_id), None) => format!(", up to run {run_id}"),
-                (None, Some(item_id)) => format!(", up to item {item_id}"),
-                (None, None) => String::new(),
-            };
-            let note_message = format!(
-                "Merged fork \"{}\" ({}{source_point_label}):\n{body}",
-                fork.title, fork.id
+            if source_run_id.is_none()
+                && source_item_id.is_none()
+                && !is_explicit_summary
+                && !fork_runs.is_empty()
+                && !fork_runs.iter().any(|r| r.status == RunStatus::Completed)
+                && !sliced_items
+                    .iter()
+                    .any(|item| summarize_merge_fork_item(item).is_some())
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: fork_thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "no completed run found on fork thread {fork_thread_id}"
+                    ),
+                });
+            }
+
+            let body = build_merge_fork_delta_body(&sliced_items, &run_ordinals, summary.as_deref());
+            let note_message = format_merge_fork_note(
+                &fork.title,
+                &fork.id,
+                source_run_id.as_ref(),
+                source_item_id.as_ref(),
+                &body,
             );
             let note = make_system_note(&target_id, None, note_message, &now);
             ProjectionStore::upsert_turn_item(tx, &note)?;

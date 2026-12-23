@@ -436,6 +436,7 @@ export interface FileWriteRequest {
   path: string;
   content: string;
   expectedSha256?: string;
+  createOnly?: boolean;
 }
 
 export interface FileWriteResult {
@@ -1501,11 +1502,24 @@ export interface CreateInviteResponse {
   maxRuntimeMode: RuntimeMode;
 }
 
+export type CommandOutputKind = "replace" | "append";
+
 export type WsClientFrame =
   | { type: "subscribeShell"; afterSeq?: number }
   | { type: "unsubscribeShell" }
   | { type: "subscribeThread"; threadId: ThreadId; afterSeq?: number }
   | { type: "unsubscribeThread"; threadId: ThreadId }
+  | {
+      type: "subscribeCommandOutput";
+      threadId: ThreadId;
+      itemId: TurnItemId;
+      afterSeq?: number;
+    }
+  | {
+      type: "unsubscribeCommandOutput";
+      threadId: ThreadId;
+      itemId: TurnItemId;
+    }
   | { type: "dispatchCommand"; requestId: string; command: OrchestrationCommand }
   | { type: "terminalAttach"; threadId: ThreadId; terminalId: TerminalId }
   | { type: "terminalInput"; terminalId: TerminalId; data: string }
@@ -1527,6 +1541,16 @@ export type WsClientFrame =
 export type WsServerFrame =
   | { type: "shellEvent"; message: ShellStreamMessage }
   | { type: "threadEvent"; threadId: ThreadId; message: ThreadStreamMessage }
+  | {
+      type: "commandOutput";
+      threadId: ThreadId;
+      itemId: TurnItemId;
+      seq: number;
+      kind: CommandOutputKind;
+      text: string;
+      truncated: boolean;
+      running: boolean;
+    }
   | { type: "commandResult"; requestId: string; receipt: CommandReceipt }
   | { type: "error"; requestId?: string; error: RpcError }
   | { type: "terminalOutput"; terminalId: TerminalId; data: string }

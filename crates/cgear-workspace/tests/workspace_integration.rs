@@ -180,6 +180,7 @@ fn filesystem_read_write_conflict_and_jail() {
         FileWriteRequest {
             path: "src/nested.txt".into(),
             content: "overwritten\n".into(),
+            create_only: false,
             expected_sha256: Some("deadbeef".into()),
         },
     )
@@ -197,6 +198,7 @@ fn filesystem_read_write_conflict_and_jail() {
         FileWriteRequest {
             path: "src/nested.txt".into(),
             content: "updated text\n".into(),
+            create_only: false,
             expected_sha256: Some(initial.sha256.clone()),
         },
     )
@@ -212,6 +214,7 @@ fn filesystem_read_write_conflict_and_jail() {
         FileWriteRequest {
             path: "docs/new.md".into(),
             content: "Needle in a NEW file\n".into(),
+            create_only: false,
             expected_sha256: None,
         },
     )
@@ -230,6 +233,7 @@ fn filesystem_read_write_conflict_and_jail() {
             FileWriteRequest {
                 path: "escape_link".into(),
                 content: "pwned\n".into(),
+                create_only: false,
                 expected_sha256: None,
             },
         )
@@ -241,6 +245,7 @@ fn filesystem_read_write_conflict_and_jail() {
             FileWriteRequest {
                 path: "escape_dir/pwned.txt".into(),
                 content: "pwned\n".into(),
+                create_only: false,
                 expected_sha256: None,
             },
         )
@@ -1517,4 +1522,34 @@ fn search_content_centers_long_line_preview_returns_ranges_truncated_and_ignored
         "wholly ignored directory should be excluded: {:?}",
         ignored.files
     );
+}
+
+#[test]
+fn create_only_preserves_an_empty_file_and_allows_one_concurrent_writer() {
+    let dir = TestDir::new("plan-create");
+    let request = |content: &str| FileWriteRequest {
+        path: "plan.md".into(),
+        content: content.into(),
+        expected_sha256: None,
+        create_only: true,
+    };
+    let path = dir.path().join("plan.md");
+    fs::write(&path, "").unwrap();
+    assert!(write_file(dir.path(), request("first")).unwrap().conflict);
+    assert_eq!(fs::read(&path).unwrap().len(), 0);
+    fs::remove_file(&path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let write = |text: &str| {
+        barrier.wait();
+        write_file(dir.path(), request(text)).unwrap()
+    };
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| write("first"));
+        let b = scope.spawn(|| write("second"));
+        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        assert_ne!(a.conflict, b.conflict);
+        let winner = if a.conflict { "second" } else { "first" };
+        assert_eq!(fs::read_to_string(&path).unwrap(), winner);
+        assert_eq!(a.disk_content.or(b.disk_content).as_deref(), Some(winner));
+    });
 }

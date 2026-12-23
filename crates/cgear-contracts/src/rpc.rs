@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{EnvironmentId, IsoDateTime, SessionId, ThreadId};
+use crate::ids::{EnvironmentId, IsoDateTime, SessionId, ThreadId, TurnItemId};
 use crate::orchestration::{
     CommandReceipt, OrchestrationCommand, ShellStreamMessage, ThreadStreamMessage,
 };
@@ -121,6 +121,18 @@ pub enum WsClientFrame {
     #[serde(rename_all = "camelCase")]
     UnsubscribeThread { thread_id: ThreadId },
     #[serde(rename_all = "camelCase")]
+    SubscribeCommandOutput {
+        thread_id: ThreadId,
+        item_id: TurnItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    UnsubscribeCommandOutput {
+        thread_id: ThreadId,
+        item_id: TurnItemId,
+    },
+    #[serde(rename_all = "camelCase")]
     DispatchCommand {
         request_id: String,
         command: OrchestrationCommand,
@@ -161,6 +173,13 @@ pub enum WsClientFrame {
     Ping { ts: i64 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommandOutputKind {
+    Replace,
+    Append,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WsServerFrame {
@@ -170,6 +189,16 @@ pub enum WsServerFrame {
     ThreadEvent {
         thread_id: ThreadId,
         message: ThreadStreamMessage,
+    },
+    #[serde(rename_all = "camelCase")]
+    CommandOutput {
+        thread_id: ThreadId,
+        item_id: TurnItemId,
+        seq: u64,
+        kind: CommandOutputKind,
+        text: String,
+        truncated: bool,
+        running: bool,
     },
     #[serde(rename_all = "camelCase")]
     CommandResult {

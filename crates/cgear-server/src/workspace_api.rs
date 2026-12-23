@@ -158,7 +158,9 @@ fn map_workspace_err(code: &'static str, err: anyhow::Error) -> ApiError {
         || lower.contains("invalid regex")
     {
         StatusCode::BAD_REQUEST
-    } else if lower.contains("no such file") || lower.contains("not found") {
+    } else if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        || lower.contains("no such file") || lower.contains("not found")
+    {
         StatusCode::NOT_FOUND
     } else {
         StatusCode::INTERNAL_SERVER_ERROR

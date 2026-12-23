@@ -54,11 +54,11 @@
 | [A37 时间线缩略导航](review-ui.md#L49) | 对话 | [Web 部分已测](a37-batch1.md) | A46 | 长历史定位与滚动锚点 |
 | [A38 Markdown 扩展](review-ui.md#L50) | 对话 | [Web 部分已测](a38-batch1.md) | A46 | 流式富文本与代码渲染 |
 | [A39 消息引用](review-ui.md#L51) | 对话 | [Web 部分已测](a39-batch1.md) | A27、A38 | 引用片段可追溯且可撤销 |
-| [A23 分叉合回](review-runtime.md#L23) | 运行 | 有基础 | A43 | 分叉点与指定区间合回 |
+| [A23 分叉合回](review-runtime.md#L23) | 运行 | [部分已测](a23-batch1.md) | A43 | 分叉点与指定区间合回 |
 | [A41 子代理面板](review-ui.md#L53) | 对话 | [Web 部分已测](a41-batch1.md) | A24、A36 | 子任务进度、取消、审批与回执 |
 | [A44 线程标题](review-runtime.md#L29) | 运行 | [Web 部分已测](a44-batch1.md) | A43 | 自动标题与手动覆盖 |
-| [A47 命令输出订阅](review-runtime.md#L32) | 运行 | 有基础 | A42 | 命令输出续传和终态 |
-| [B33 提议计划卡片](review-extensions.md#L16) | 对话 | 待建 | A38、A35 | 计划流式状态、复制与保存冲突 |
+| [A47 命令输出订阅](review-runtime.md#L32) | 运行 | [Web 部分已测](a47-batch1.md) | A42 | 命令输出续传和终态 |
+| [B33 提议计划卡片](review-extensions.md#L16) | 对话 | [Web 部分已测](b33-batch1.md) | A38、A35 | 计划流式状态、复制与保存冲突 |
 
 ## 3 · 15 项
 

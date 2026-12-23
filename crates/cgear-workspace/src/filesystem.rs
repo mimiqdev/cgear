@@ -236,8 +236,10 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
         .map(sha256_hex)
         .unwrap_or_else(|| sha256_hex(b""));
 
-    if let Some(expected) = req.expected_sha256.as_deref()
-        && expected.trim().to_ascii_lowercase() != current_sha256
+    if (req.create_only && existing_bytes.is_some())
+        || req.expected_sha256.as_deref().is_some_and(|expected| {
+            expected.trim().to_ascii_lowercase() != current_sha256
+        })
     {
         let disk_content = existing_bytes.as_deref().map(|bytes| {
             if is_binary_bytes(bytes) {
@@ -273,11 +275,28 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
         if let Ok(meta) = fs::metadata(&resolved) {
             let _ = fs::set_permissions(&temp_path, meta.permissions());
         }
-        fs::rename(&temp_path, &resolved)?;
+        if req.create_only {
+            // Publish the fully written inode without replacing a racing creator.
+            fs::hard_link(&temp_path, &resolved)?;
+            let _ = fs::remove_file(&temp_path);
+        } else {
+            fs::rename(&temp_path, &resolved)?;
+        }
         Ok(())
     })();
     if let Err(error) = write_result {
         let _ = fs::remove_file(&temp_path);
+        if req.create_only && error.downcast_ref::<io::Error>()
+            .is_some_and(|err| err.kind() == io::ErrorKind::AlreadyExists)
+        {
+            let file = read_file(&canonical_root, &req.path)?;
+            return Ok(FileWriteResult {
+                path: normalized_path,
+                sha256: file.sha256,
+                conflict: true,
+                disk_content: Some(file.content),
+            });
+        }
         return Err(error).with_context(|| format!("failed to write {}", req.path));
     }
 

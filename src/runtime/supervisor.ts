@@ -834,6 +834,7 @@ export class EnvironmentSupervisor {
       this.cancelWakeupProbe();
       socketScope.active = false;
       if (this.socket === socket) {
+        this.store.commandOutputs.disconnect(socket);
         this.socket = null;
         this.socketScope = null;
       }
@@ -907,6 +908,7 @@ export class EnvironmentSupervisor {
   ): Promise<void> {
     try {
       if (!this.isSocketCurrent(socket, socketGeneration)) return;
+      this.store.commandOutputs.connect(socket);
       const shellSeq = this.store.shellSeq();
       await socket.subscribeShell(shellSeq > 0 ? shellSeq : undefined);
 
@@ -953,6 +955,9 @@ export class EnvironmentSupervisor {
     return {
       onShellMessage: (message) => {
         if (isCurrent()) this.store.applyShellMessage(message);
+      },
+      onCommandOutput: frame => {
+        if (isCurrent()) this.store.commandOutputs.apply(frame);
       },
       onThreadMessage: (threadId, message) => {
         if (isCurrent()) this.store.applyThreadMessage(threadId, message);
@@ -1058,6 +1063,7 @@ export class EnvironmentSupervisor {
     this.socketScope = null;
     if (scope !== null) scope.active = false;
     const socket = this.socket;
+    if (socket) this.store.commandOutputs.disconnect(socket);
     this.socket = null;
     const resolveEnded = this.resolveActiveSocketEnd;
     this.resolveActiveSocketEnd = null;

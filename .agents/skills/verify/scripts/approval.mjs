@@ -11,6 +11,7 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     const submissions = new Map();
     let attempts = 0;
     let cancellations = 0;
+    const outputSubscriptions = [];
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       pages.push(page);
@@ -23,6 +24,9 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
         const approvalRequests = new Set();
         ws.onMessage(message => {
           const frame = JSON.parse(message.toString());
+          if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
+            outputSubscriptions.push(frame);
+          }
           if (frame.command?.type === "delegatedTaskCancel") cancellations++;
           if (frame.type !== "dispatchCommand" || frame.command.type !== "runtimeRequestRespond") {
             server.send(message);
@@ -218,6 +222,49 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     await page.getByTestId("queued-edit-undo-banner").waitFor({ state: "hidden" });
     record("queue-undo", updated === "Edited draft" && await queuedText() === "Original draft",
       "saved and restored the same queued run");
+
+    const group = page.getByTestId(/^work-group-/).last();
+    const toggle = page.getByTestId(/^tool-call-toggle-/).last();
+    if (!await toggle.isVisible()) await group.click();
+    await toggle.click();
+    const output = page.getByTestId("command-output-tail");
+    await output.filter({ hasText: "synthetic tail" }).waitFor();
+    await page.screenshot({ path: path.join(evidenceDir, "command-output.png") });
+    await toggle.click();
+    await output.waitFor({state: "hidden"});
+    for (let n = 0; n < 50 && outputSubscriptions.length < 2; n++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const [sub, unsub] = outputSubscriptions;
+    record("command-output", outputSubscriptions.length === 2 &&
+      sub.type === "subscribeCommandOutput" && unsub.type === "unsubscribeCommandOutput" &&
+      sub.threadId === queueThread && unsub.threadId === queueThread && sub.itemId === unsub.itemId,
+      "expand and collapse subscribe and release one command");
+
+    const planThread = "thr_" + crypto.randomUUID();
+    await request("rpc/dispatch", {
+      ...base, type: "threadCreate", commandId: crypto.randomUUID(), threadId: planThread,
+      projectId, title: "Plan", modelSelection: { instanceId: "pi", model: "default", options: [] },
+      runtimeMode: "approval-required", interactionMode: "plan", initialText: "Plan card check",
+    });
+    await page.getByTestId("thread-" + planThread).click();
+    const save = page.getByTestId(/^proposed-plan-.*-save$/);
+    const submit = page.getByTestId(/^proposed-plan-.*-save-submit$/);
+    const planPath = page.getByTestId(/^proposed-plan-.*-save-path-input$/).locator("input, textarea");
+    await save.click();
+    await planPath.fill("verify-plan.md");
+    await submit.click();
+    await page.getByTestId(/^proposed-plan-.*-saved-banner$/).waitFor();
+    const readPlan = () => request("threads/" + planThread + "/files/read?path=verify-plan.md");
+    const before = await readPlan();
+    await planPath.waitFor({ state: "detached" });
+    await save.click();
+    await planPath.fill("verify-plan.md");
+    await submit.click();
+    await page.getByTestId(/^proposed-plan-.*-save-conflict$/).waitFor();
+    await page.getByTestId(/^proposed-plan-.*-save-cancel$/).click();
+    record("plan-save", before.content.includes("Check delivery") && (await readPlan()).sha256 === before.sha256,
+      "created plan and cancelled overwrite with contents unchanged");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

@@ -1,0 +1,544 @@
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { Button, Dialog, Input } from "nsh/base";
+
+import type { FileContent, FileWriteRequest, FileWriteResult } from "../contracts";
+import { UiIcon, UiIconButton } from "./icons";
+import { describeError, formatBytes } from "./logic";
+import type { HtmlPreviewRequest } from "./markdownExtensions";
+import { TimelineMarkdown, type CopyTextFn } from "./MarkdownExtensions";
+import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import {
+  buildCollapsedProposedPlanPreviewMarkdown,
+  buildProposedPlanMarkdownFilename,
+  canCollapseProposedPlan,
+  isWorkspaceFileNotFoundError,
+  normalizePlanMarkdownForExport,
+  proposedPlanStatusMeta,
+  proposedPlanTitle,
+  stripDisplayedPlanMarkdown,
+  validatePlanSavePath,
+  type ProposedPlanStatus,
+} from "./proposedPlan";
+
+export interface PlanSaveConflictState {
+  readonly path: string;
+  readonly sha256: string;
+  readonly diskContent: string | null;
+  readonly sizeBytes?: number;
+  readonly binary?: boolean;
+  readonly reason: "exists" | "changed";
+}
+
+export interface ProposedPlanCardProps {
+  planMarkdown: string;
+  status?: ProposedPlanStatus;
+  streaming?: boolean;
+  closed?: boolean;
+  compact?: boolean;
+  testIdPrefix?: string;
+  workspaceRoot?: string | null;
+  citationJumpKey?: string | null;
+  onLinkPress?: (url: string) => void;
+  onOpenHtmlPreview?: (request: HtmlPreviewRequest) => void;
+  onCopyText?: CopyTextFn;
+  onQuotePlan?: (planMarkdown: string) => void;
+  onReadFile?: (path: string) => Promise<FileContent>;
+  onWriteFile?: (request: FileWriteRequest) => Promise<FileWriteResult>;
+  onSaveDialogOpenChange?: (open: boolean) => void;
+}
+
+const MAX_CONFLICT_PREVIEW_CHARS = 1_200;
+
+function formatConflictPreview(content: string | null, binary?: boolean): string {
+  if (binary === true) return "[Binary file — contents hidden]";
+  if (content === null) return "";
+  if (content.length === 0) return "[Empty file]";
+  if (content.length <= MAX_CONFLICT_PREVIEW_CHARS) return content;
+  return `${content.slice(0, MAX_CONFLICT_PREVIEW_CHARS)}\n… (truncated)`;
+}
+
+export function ProposedPlanCard(props: ProposedPlanCardProps) {
+  const expanded = signal(false);
+  const saveDialogOpen = signal(false);
+  const savePath = signal("");
+  const lastSavedPath = signal<string | null>(null);
+  const saving = signal(false);
+  const saveError = signal<string | null>(null);
+  const saveConflict = signal<PlanSaveConflictState | null>(null);
+  const copied = signal(false);
+
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyGeneration = 0;
+  let lastJumpKey: string | null = null;
+  let disposed = false;
+
+  const prefix = computed(() => props.testIdPrefix ?? "proposed-plan");
+  const effectiveStatus = computed<ProposedPlanStatus>(() => {
+    if (props.status !== undefined) return props.status;
+    return props.streaming === true || props.closed === false ? "draft" : "active";
+  });
+  const statusMeta = computed(() => proposedPlanStatusMeta(effectiveStatus()));
+  const isStreaming = computed(() => props.streaming === true);
+  const isClosed = computed(() => props.closed !== false);
+  const title = computed(() => proposedPlanTitle(props.planMarkdown) ?? "Proposed plan");
+  const canCollapse = computed(() => canCollapseProposedPlan(props.planMarkdown));
+  const isCollapsed = computed(() => canCollapse() && !expanded());
+  const displayedBody = computed(() => stripDisplayedPlanMarkdown(props.planMarkdown));
+  const collapsedPreview = computed(() =>
+    canCollapse() ? buildCollapsedProposedPlanPreviewMarkdown(props.planMarkdown) : "",
+  );
+  const exportMarkdown = computed(() => normalizePlanMarkdownForExport(props.planMarkdown));
+  const defaultFilename = computed(() => buildProposedPlanMarkdownFilename(props.planMarkdown));
+  const canSaveToWorkspace = computed(
+    () =>
+      props.onReadFile !== undefined &&
+      props.onWriteFile !== undefined &&
+      !isStreaming() &&
+      isClosed() &&
+      props.planMarkdown.trim().length > 0,
+  );
+  const saveDisabledReason = computed(() => {
+    if (props.onReadFile === undefined || props.onWriteFile === undefined) {
+      return "Workspace write API is unavailable in this view.";
+    }
+    if (isStreaming() || !isClosed()) {
+      return "Wait for the plan to finish streaming before saving.";
+    }
+    if (props.planMarkdown.trim().length === 0) {
+      return "Plan content is empty.";
+    }
+    return null;
+  });
+
+  const clearCopyTimer = () => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+  };
+
+  cleanup(() => {
+    disposed = true;
+    copyGeneration += 1;
+    clearCopyTimer();
+    if (saveDialogOpen()) {
+      props.onSaveDialogOpenChange?.(false);
+    }
+  });
+
+  // Auto-expand once per new A39 citation jump targeting this plan message;
+  // do not reopen if the user later collapses it manually.
+  effect(() => {
+    const key = props.citationJumpKey ?? null;
+    if (key !== lastJumpKey) {
+      lastJumpKey = key;
+      if (key !== null) expanded.set(true);
+    }
+  });
+
+  const setDialogOpen = (open: boolean) => {
+    if (saveDialogOpen() === open) return;
+    saveDialogOpen.set(open);
+    props.onSaveDialogOpenChange?.(open);
+  };
+
+  const copyPlan = () => {
+    clearCopyTimer();
+    copied.set(false);
+    const generation = ++copyGeneration;
+    const write = props.onCopyText?.(exportMarkdown()) ?? null;
+    if (write === null) return;
+    void write.then(
+      () => {
+        if (disposed || generation !== copyGeneration) return;
+        clearCopyTimer();
+        copied.set(true);
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
+          if (!disposed) copied.set(false);
+        }, 1600);
+      },
+      () => undefined,
+    );
+  };
+
+  const openSaveDialog = () => {
+    if (!canSaveToWorkspace()) return;
+    saveError.set(null);
+    saveConflict.set(null);
+    if (savePath().trim() === "") {
+      savePath.set(lastSavedPath() ?? defaultFilename());
+    }
+    setDialogOpen(true);
+  };
+
+  const closeSaveDialog = () => {
+    if (saving()) return;
+    saveError.set(null);
+    saveConflict.set(null);
+    setDialogOpen(false);
+  };
+
+  const handleSave = async () => {
+    const onReadFile = props.onReadFile;
+    const onWriteFile = props.onWriteFile;
+    if (saving() || onReadFile === undefined || onWriteFile === undefined || !canSaveToWorkspace()) {
+      return;
+    }
+
+    const validation = validatePlanSavePath(savePath());
+    if (!validation.valid) {
+      saveError.set(validation.error);
+      saveConflict.set(null);
+      return;
+    }
+
+    const targetPath = validation.normalizedPath;
+    const contents = exportMarkdown();
+    saving.set(true);
+    saveError.set(null);
+    saveConflict.set(null);
+
+    try {
+      // Pre-flight read catches existing files including 0-byte and binary files
+      // that would otherwise match EMPTY_FILE_SHA256.
+      let existing: FileContent | null = null;
+      try {
+        existing = await onReadFile(targetPath);
+      } catch (readErr) {
+        if (!isWorkspaceFileNotFoundError(readErr)) {
+          if (!disposed) saveError.set(describeError(readErr));
+          return;
+        }
+      }
+
+      if (disposed) return;
+
+      if (existing !== null) {
+        saveConflict.set({
+          path: existing.path,
+          sha256: existing.sha256,
+          diskContent: existing.content,
+          sizeBytes: existing.sizeBytes,
+          binary: existing.binary,
+          reason: "exists",
+        });
+        return;
+      }
+
+      // Only the explicit confirmation below may replace an existing file.
+      const result = await onWriteFile({
+        path: targetPath,
+        content: contents,
+        createOnly: true,
+      });
+      if (disposed) return;
+      if (result.conflict) {
+        saveConflict.set({
+          path: result.path,
+          sha256: result.sha256,
+          diskContent: result.diskContent ?? null,
+          reason: "changed",
+        });
+        return;
+      }
+      lastSavedPath.set(result.path);
+      setDialogOpen(false);
+    } catch (err) {
+      if (!disposed) saveError.set(describeError(err));
+    } finally {
+      if (!disposed) saving.set(false);
+    }
+  };
+
+  const confirmOverwrite = async () => {
+    const onWriteFile = props.onWriteFile;
+    const currentConflict = saveConflict();
+    if (saving() || onWriteFile === undefined || currentConflict === null || !canSaveToWorkspace()) {
+      return;
+    }
+    const contents = exportMarkdown();
+    saving.set(true);
+    saveError.set(null);
+    try {
+      // Always guard overwrite with the exact sha256 the user just confirmed.
+      const result = await onWriteFile({
+        path: currentConflict.path,
+        content: contents,
+        expectedSha256: currentConflict.sha256,
+      });
+      if (disposed) return;
+      if (result.conflict) {
+        saveConflict.set({
+          path: result.path,
+          sha256: result.sha256,
+          diskContent: result.diskContent ?? null,
+          reason: "changed",
+        });
+        return;
+      }
+      saveConflict.set(null);
+      lastSavedPath.set(result.path);
+      setDialogOpen(false);
+    } catch (err) {
+      if (!disposed) saveError.set(describeError(err));
+    } finally {
+      if (!disposed) saving.set(false);
+    }
+  };
+
+  return (
+    <View
+      testID={`${prefix()}-card`}
+      class="my-1 overflow-hidden rounded-2xl border border-border/80 bg-card/70"
+    >
+      <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-muted/25 px-3.5 py-2.5">
+        <View class="min-w-0 flex-1 flex-row items-center gap-2">
+          <UiBadge label="Plan" tone="accent" testID={`${prefix()}-badge`} />
+          <UiBadge
+            label={statusMeta().label}
+            tone={statusMeta().tone}
+            testID={`${prefix()}-status`}
+          />
+          <If when={isStreaming()}>
+            <UiBadge label="Streaming" tone="info" testID={`${prefix()}-streaming`} />
+          </If>
+          <Text
+            testID={`${prefix()}-title`}
+            class="min-w-0 flex-1 truncate text-sm font-medium text-foreground select-text"
+          >
+            {title()}
+          </Text>
+        </View>
+        <View class="shrink-0 flex-row items-center gap-1">
+          <UiIconButton
+            icon={copied() ? "check" : "copy"}
+            size="xs"
+            accessibilityLabel={copied() ? "Plan copied" : "Copy plan"}
+            onPress={copyPlan}
+            testID={`${prefix()}-copy`}
+          />
+          <If when={props.onQuotePlan !== undefined && props.planMarkdown.trim().length > 0}>
+            <UiIconButton
+              icon="quote"
+              size="xs"
+              accessibilityLabel="Quote plan"
+              onPress={() => props.onQuotePlan?.(exportMarkdown())}
+              testID={`${prefix()}-quote`}
+            />
+          </If>
+          <If when={props.onReadFile !== undefined && props.onWriteFile !== undefined}>
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label="Save"
+              accessibilityLabel={saveDisabledReason() ?? "Save plan to workspace"}
+              disabled={!canSaveToWorkspace()}
+              onPress={openSaveDialog}
+              testID={`${prefix()}-save`}
+            />
+          </If>
+        </View>
+      </View>
+
+      <View class="px-3.5 py-3">
+        <If when={props.planMarkdown.trim().length === 0}>
+          <Text
+            testID={`${prefix()}-empty`}
+            class="text-xs italic text-muted-foreground"
+          >
+            {isStreaming() ? "Drafting plan…" : "No plan content provided."}
+          </Text>
+        </If>
+        <If when={props.planMarkdown.trim().length > 0 && isCollapsed()}>
+          <View testID={`${prefix()}-collapsed-body`}>
+            <TimelineMarkdown
+              markdown={collapsedPreview()}
+              streaming={false}
+              compact={props.compact}
+              onLinkPress={props.onLinkPress ?? (() => undefined)}
+              onOpenHtmlPreview={props.onOpenHtmlPreview}
+              onCopyText={props.onCopyText}
+            />
+          </View>
+        </If>
+        <If when={props.planMarkdown.trim().length > 0 && !isCollapsed()}>
+          <View testID={`${prefix()}-body`}>
+            <TimelineMarkdown
+              markdown={displayedBody() !== "" ? displayedBody() : props.planMarkdown}
+              streaming={isStreaming()}
+              compact={props.compact}
+              onLinkPress={props.onLinkPress ?? (() => undefined)}
+              onOpenHtmlPreview={props.onOpenHtmlPreview}
+              onCopyText={props.onCopyText}
+            />
+          </View>
+        </If>
+
+        <If when={canCollapse()}>
+          <View class="mt-3 flex-row justify-center">
+            <UiButton
+              size="xs"
+              variant="secondary"
+              label={expanded() ? "Collapse plan" : "Expand plan"}
+              accessibilityLabel={expanded() ? "Collapse plan" : "Expand plan"}
+              onPress={() => expanded.update((value) => !value)}
+              testID={`${prefix()}-toggle`}
+            />
+          </View>
+        </If>
+
+        <If when={lastSavedPath() !== null}>
+          <View
+            testID={`${prefix()}-saved-banner`}
+            class="mt-2.5 flex-row items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5"
+          >
+            <UiIcon name="check" class="size-3 shrink-0 tint-emerald-600 dark:tint-emerald-400" />
+            <Text class="min-w-0 flex-1 truncate font-mono text-xs text-emerald-800 dark:text-emerald-200">
+              {`Saved to ${lastSavedPath()}`}
+            </Text>
+          </View>
+        </If>
+      </View>
+
+      <Dialog
+        open={saveDialogOpen()}
+        animation="fade"
+        role="dialog"
+        accessibilityLabel="Save plan to workspace"
+        closeOnEscape={!saving()}
+        closeOnBackdropPress={!saving()}
+        onOpenChange={({ open }) => {
+          if (!open) closeSaveDialog();
+        }}
+        backdropClass="bg-black/60"
+        testID={`${prefix()}-save-dialog`}
+        class="m-auto w-full max-w-xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
+      >
+        <View class="gap-3 p-4">
+          <View class="flex-row items-start justify-between gap-2 border-b border-border/60 pb-2.5">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">Save plan to workspace</Text>
+              <Text class="truncate font-mono text-xs text-muted-foreground">
+                {props.workspaceRoot !== null &&
+                props.workspaceRoot !== undefined &&
+                props.workspaceRoot !== ""
+                  ? `Relative to ${props.workspaceRoot}`
+                  : "Enter a path relative to the thread workspace root"}
+              </Text>
+            </View>
+            <UiIconButton
+              icon="x"
+              size="sm"
+              accessibilityLabel="Close save plan dialog"
+              disabled={saving()}
+              onPress={closeSaveDialog}
+              testID={`${prefix()}-save-close`}
+            />
+          </View>
+
+          <View class="gap-1.5">
+            <Text class="text-xs font-medium text-foreground">Workspace path</Text>
+            <Input
+              value={savePath()}
+              onChange={({ value }) => {
+                savePath.set(value);
+                if (saveError() !== null) saveError.set(null);
+                if (saveConflict() !== null) saveConflict.set(null);
+              }}
+              onSubmit={() => {
+                if (saveConflict() === null) void handleSave();
+              }}
+              placeholder={defaultFilename()}
+              autoCapitalize="none"
+              autoCorrect={false}
+              disabled={saving()}
+              submitBehavior="submit"
+              testID={`${prefix()}-save-path-input`}
+              class="h-8 rounded-md border border-border/80 bg-background px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+            />
+          </View>
+
+          <If when={saveError() !== null}>
+            <View testID={`${prefix()}-save-error`}>
+              <UiErrorBanner message={saveError()} tone="error" />
+            </View>
+          </If>
+
+          <If when={saveConflict()}>
+            {(conflict) => (
+              <View
+                testID={`${prefix()}-save-conflict`}
+                class="gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3"
+              >
+                <View class="flex-row items-center gap-2">
+                  <UiIcon name="alertCircle" class="size-3.5 shrink-0 tint-amber-700 dark:tint-amber-300" />
+                  <Text class="flex-1 text-xs font-medium text-amber-900 dark:text-amber-200">
+                    {conflict().reason === "changed"
+                      ? `File changed on disk: ${conflict().path}. Review before overwriting.`
+                      : `File already exists: ${conflict().path}. Confirm to overwrite it.`}
+                  </Text>
+                </View>
+                <Text class="font-mono text-xs text-muted-foreground">
+                  {conflict().sizeBytes !== undefined
+                    ? `Current size: ${formatBytes(conflict().sizeBytes ?? 0)} · sha256 ${conflict().sha256.slice(0, 12)}`
+                    : `sha256 ${conflict().sha256.slice(0, 12)}`}
+                </Text>
+                <If
+                  when={
+                    conflict().binary === true || conflict().diskContent !== null
+                  }
+                >
+                  <Scroll
+                    class="max-h-40 rounded-md border border-border/60 bg-background/80 p-2"
+                    style={{ height: 112 }}
+                  >
+                    <Text
+                      testID={`${prefix()}-save-conflict-preview`}
+                      class="font-mono text-xs leading-relaxed text-foreground select-text"
+                    >
+                      {formatConflictPreview(conflict().diskContent, conflict().binary)}
+                    </Text>
+                  </Scroll>
+                </If>
+              </View>
+            )}
+          </If>
+
+          <View class="flex-row items-center justify-end gap-2 border-t border-border/60 pt-2.5">
+            <Button
+              disabled={saving()}
+              onPress={closeSaveDialog}
+              testID={`${prefix()}-save-cancel`}
+              class="h-7 items-center justify-center rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium text-foreground hover:bg-accent/80 disabled:opacity-40"
+            >
+              <Text class="text-xs font-medium text-foreground">Cancel</Text>
+            </Button>
+            <If when={saveConflict() !== null}>
+              <UiButton
+                size="sm"
+                variant="danger"
+                label={saving() ? "Overwriting…" : "Overwrite file"}
+                busy={saving()}
+                disabled={saving()}
+                onPress={() => void confirmOverwrite()}
+                testID={`${prefix()}-save-overwrite`}
+              />
+            </If>
+            <If when={saveConflict() === null}>
+              <UiButton
+                size="sm"
+                variant="primary"
+                label={saving() ? "Saving…" : "Save"}
+                busy={saving()}
+                disabled={saving() || !canSaveToWorkspace()}
+                onPress={() => void handleSave()}
+                testID={`${prefix()}-save-submit`}
+              />
+            </If>
+          </View>
+        </View>
+      </Dialog>
+    </View>
+  );
+}

@@ -1,3 +1,4 @@
+import { CommandOutputStreams } from "./commandOutput";
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import type {
@@ -86,6 +87,7 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
  * selection can never overwrite the newly selected thread.
  */
 export class EnvironmentStore {
+  readonly commandOutputs = new CommandOutputStreams();
   readonly environmentId: EnvironmentId;
 
   readonly connectionState: Signal<ConnectionState> = signal<ConnectionState>("disconnected");
@@ -859,6 +861,7 @@ export class EnvironmentStore {
 
   /** Clears all cached server data (used when an environment is forgotten). */
   reset(): void {
+    this.commandOutputs.reset();
     batch(() => {
       this.connectionState.set("disconnected");
       this.lastError.set(null);

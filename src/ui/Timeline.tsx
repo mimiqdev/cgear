@@ -1,10 +1,14 @@
-import type { Accessor, ScrollEvent, ViewRef } from "nsh";
+import type { Accessor, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
 import { Button, Collapsible, Dialog, Input } from "nsh/base";
 
 import type {
   ChatAttachment,
   DelegatedTaskRecord,
+  FileContent,
+  FileWriteRequest,
+  FileWriteResult,
+  InteractionMode,
   RunId,
   RunRecord,
   ThreadId,
@@ -12,6 +16,7 @@ import type {
   TurnItem,
   TurnItemId,
 } from "../contracts";
+import type { OutputFrame } from "../runtime/commandOutput";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
@@ -41,6 +46,12 @@ import {
   type AssistantCitation,
   type AssistantCitationJumpRequest,
 } from "./assistantCitations";
+import {
+  buildPlanCitationJumpKey,
+  isPlanModeTurn,
+  splitAssistantMessagePlanSegments,
+} from "./proposedPlan";
+import { ProposedPlanCard } from "./ProposedPlanCard";
 
 export type QuotedSnippet = { text: string; author: string };
 
@@ -556,6 +567,12 @@ export function Timeline(props: TimelineProps) {
   const store = computed(() => props.registry.activeStore());
   const previewImage = signal<{ src: string; attachment: ChatAttachment } | null>(null);
   const htmlPreview = signal<HtmlPreviewRequest | null>(null);
+  const planSaveDialogOpenCount = signal(0);
+  const planSaveDialogOpen = computed(() => planSaveDialogOpenCount() > 0);
+  const activeCitationExpand = signal<{ messageId: TurnItemId; key: string } | null>(null);
+  const onPlanSaveDialogOpenChange = (open: boolean) => {
+    planSaveDialogOpenCount.update((count) => Math.max(0, count + (open ? 1 : -1)));
+  };
 
   const resolveAttachmentImageSrc = (attachment: ChatAttachment): string | null => {
     if (!attachment.mimeType.toLowerCase().startsWith("image/")) return null;
@@ -585,6 +602,31 @@ export function Timeline(props: TimelineProps) {
     if (id === null) return null;
     return store()?.threads().find((entry) => entry.id === id) ?? null;
   });
+  const workspaceRoot = computed<string | null>(() => {
+    const activeThread = thread();
+    if (activeThread === null) return null;
+    if (activeThread.workspace?.rootPath) return activeThread.workspace.rootPath;
+    return (
+      store()?.projects().find((project) => project.id === activeThread.projectId)?.workspaceRoot ??
+      null
+    );
+  });
+  const readWorkspaceFile = (path: string): Promise<FileContent> => {
+    const envId = props.registry.activeEnvironmentId();
+    const tid = targetThreadId();
+    if (envId === null || tid === null) {
+      return Promise.reject(new Error("Workspace thread is unavailable."));
+    }
+    return props.registry.readFile(envId, tid, path);
+  };
+  const writeWorkspaceFile = (request: FileWriteRequest): Promise<FileWriteResult> => {
+    const envId = props.registry.activeEnvironmentId();
+    const tid = targetThreadId();
+    if (envId === null || tid === null) {
+      return Promise.reject(new Error("Workspace thread is unavailable."));
+    }
+    return props.registry.writeFile(envId, tid, request);
+  };
   const items = computed(() => detail()?.items ?? []);
   const hasEarlierItems = computed(() => detail()?.hasEarlierItems === true);
   const remainingEarlierCount = computed<number | null>(() => {
@@ -995,7 +1037,13 @@ export function Timeline(props: TimelineProps) {
   if (props.embedded !== true) {
     cleanup(keymap.bind("mod+f", openSearch, { when: "always" }));
     effect(() => {
-      if (searchOpen() && !props.citationEditorOpen && htmlPreview() === null && previewImage() === null) {
+      if (
+        searchOpen() &&
+        !props.citationEditorOpen &&
+        htmlPreview() === null &&
+        previewImage() === null &&
+        !planSaveDialogOpen()
+      ) {
         return keymap.bind("escape", closeSearch, { when: "always" });
       }
     });
@@ -1015,7 +1063,12 @@ export function Timeline(props: TimelineProps) {
     if (event.isComposing === true || event.defaultPrevented === true) return;
     const key = (event.key ?? "").toLowerCase();
     if (key === "escape") {
-      if (props.citationEditorOpen || previewImage() !== null || htmlPreview() !== null) {
+      if (
+        props.citationEditorOpen ||
+        previewImage() !== null ||
+        htmlPreview() !== null ||
+        planSaveDialogOpen()
+      ) {
         return;
       }
       if (minimapConsumedEscape) {
@@ -1102,6 +1155,7 @@ export function Timeline(props: TimelineProps) {
       minimapConsumedEscape = false;
       previewImage.set(null);
       htmlPreview.set(null);
+      activeCitationExpand.set(null);
       if (escapePreviewTimer !== null) {
         clearTimeout(escapePreviewTimer);
         escapePreviewTimer = null;
@@ -1372,6 +1426,10 @@ export function Timeline(props: TimelineProps) {
     if (matched !== undefined) {
       stickToBottom.set(false);
       if (matched.type === "assistant_message") {
+        const jumpKey = buildPlanCitationJumpKey(req, envId, threadId, matched.id);
+        if (jumpKey !== null) {
+          activeCitationExpand.set({ messageId: matched.id, key: jumpKey });
+        }
         citationNotice.set(
           citationMatchesMessageText(matched.text, req.citation)
             ? null
@@ -1694,6 +1752,7 @@ export function Timeline(props: TimelineProps) {
                         class="gap-2"
                       >
                         <WorkGroupView
+                          registry={props.registry}
                           group={group}
                           expanded={computed(() => expandedWorkGroups()[group().key] === true)}
                           highlightedItemId={highlightedItemId}
@@ -1758,6 +1817,14 @@ export function Timeline(props: TimelineProps) {
                           item={item}
                           environmentId={computed(() => props.registry.activeEnvironmentId())}
                           threadId={targetThreadId}
+                          threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
+                          workspaceRoot={workspaceRoot}
+                          citationJumpKey={computed(() => {
+                            const active = activeCitationExpand();
+                            return active !== null && active.messageId === item().id
+                              ? active.key
+                              : null;
+                          })}
                           groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
                           groupedWithNext={computed(() => entry().groupedWithNext)}
                           isLatestAssistant={computed(() => entry().isLatestAssistant)}
@@ -1765,6 +1832,9 @@ export function Timeline(props: TimelineProps) {
                           onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                           onQuoteText={props.onQuoteText}
                           onQuoteCitation={props.onQuoteCitation}
+                          onReadFile={readWorkspaceFile}
+                          onWriteFile={writeWorkspaceFile}
+                          onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
                           resolveImageSrc={resolveAttachmentImageSrc}
                           onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
                           runsById={runsById}
@@ -1924,6 +1994,7 @@ export function Timeline(props: TimelineProps) {
 }
 
 function WorkGroupView(props: {
+  registry: ClientRegistry;
   group: Accessor<Extract<TimelineSegment, { kind: "work_group" }>>;
   expanded: Accessor<boolean>;
   highlightedItemId: Accessor<TurnItemId | null>;
@@ -1977,6 +2048,8 @@ function WorkGroupView(props: {
                   </If>
                   <If when={entry().type === "tool_call"}>
                     <ToolCallRow
+                      registry={props.registry}
+                      expanded={props.expanded}
                       item={entry as Accessor<ToolCallItem>}
                       onOpenFile={props.onOpenFile}
                     />
@@ -2026,6 +2099,9 @@ function NonWorkTimelineItem(props: {
   item: Accessor<NonWorkLogItem>;
   environmentId: Accessor<string | null>;
   threadId: Accessor<ThreadId | null>;
+  threadInteractionMode: Accessor<InteractionMode | null>;
+  workspaceRoot: Accessor<string | null>;
+  citationJumpKey: Accessor<string | null>;
   groupedWithPrevious: Accessor<boolean>;
   groupedWithNext: Accessor<boolean>;
   isLatestAssistant: Accessor<boolean>;
@@ -2033,6 +2109,9 @@ function NonWorkTimelineItem(props: {
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   onQuoteCitation: ((citation: AssistantCitation) => void) | undefined;
+  onReadFile: (path: string) => Promise<FileContent>;
+  onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
+  onPlanSaveDialogOpenChange: (open: boolean) => void;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewImage: (attachment: ChatAttachment, src: string) => void;
   runsById: Accessor<Map<RunId, RunRecord>>;
@@ -2058,12 +2137,18 @@ function NonWorkTimelineItem(props: {
           item={props.item as Accessor<AssistantMessageItem>}
           environmentId={props.environmentId}
           threadId={props.threadId}
+          threadInteractionMode={props.threadInteractionMode}
+          workspaceRoot={props.workspaceRoot}
+          citationJumpKey={props.citationJumpKey}
           isLatest={props.isLatestAssistant}
           runsById={props.runsById}
           onOpenFile={props.onOpenFile}
           onOpenHtmlPreview={props.onOpenHtmlPreview}
           onQuoteText={props.onQuoteText}
           onQuoteCitation={props.onQuoteCitation}
+          onReadFile={props.onReadFile}
+          onWriteFile={props.onWriteFile}
+          onPlanSaveDialogOpenChange={props.onPlanSaveDialogOpenChange}
           showFork={props.showFork}
           forking={props.forking}
           onFork={props.onFork}
@@ -2237,23 +2322,63 @@ function AssistantMessageRow(props: {
   item: Accessor<AssistantMessageItem>;
   environmentId: Accessor<string | null>;
   threadId: Accessor<ThreadId | null>;
+  threadInteractionMode: Accessor<InteractionMode | null>;
+  workspaceRoot: Accessor<string | null>;
+  citationJumpKey: Accessor<string | null>;
   isLatest: Accessor<boolean>;
   runsById: Accessor<Map<RunId, RunRecord>>;
   onOpenFile: ((path: string) => void) | undefined;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   onQuoteCitation: ((citation: AssistantCitation) => void) | undefined;
+  onReadFile: (path: string) => Promise<FileContent>;
+  onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
+  onPlanSaveDialogOpenChange: (open: boolean) => void;
   showFork: boolean;
   forking: boolean;
   onFork: () => void;
 }) {
   const streaming = computed(() => props.item().streaming);
+  const isPlanTurn = computed(() => {
+    const runId = props.item().runId;
+    const run = runId !== null ? props.runsById().get(runId) : undefined;
+    return isPlanModeTurn(props.item(), run, props.threadInteractionMode());
+  });
+  const planSegments = computed(() =>
+    splitAssistantMessagePlanSegments(props.item().text, {
+      isPlanMode: isPlanTurn(),
+      streaming: streaming(),
+    }),
+  );
   const sourceTestId = computed(() => {
     const envId = props.environmentId();
     const threadId = props.threadId();
     if (envId === null || threadId === null) return undefined;
     return encodeAssistantCitationSourceTestId(envId, threadId, props.item().id);
   });
+  const quotePlan =
+    props.onQuoteCitation !== undefined || props.onQuoteText !== undefined
+      ? (planMarkdown: string) => {
+          const envId = props.environmentId();
+          const threadId = props.threadId();
+          if (props.onQuoteCitation !== undefined && envId !== null && threadId !== null) {
+            const citation = createAssistantCitationFromMessage({
+              environmentId: envId,
+              threadId,
+              messageId: props.item().id,
+              messageText: planMarkdown,
+            });
+            if (citation !== null) {
+              props.onQuoteCitation(citation);
+              return;
+            }
+          }
+          props.onQuoteText?.({
+            text: planMarkdown.slice(0, 400),
+            author: "Assistant",
+          });
+        }
+      : undefined;
   const quoteResponse = () => {
     const envId = props.environmentId();
     const threadId = props.threadId();
@@ -2334,17 +2459,67 @@ function AssistantMessageRow(props: {
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
     >
-      <View class="min-w-0" testID={sourceTestId()}>
-        <TimelineMarkdown
-          markdown={props.item().text}
-          streaming={streaming()}
-          streamingCaret={
-            streaming() ? <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" /> : undefined
+      <View class="min-w-0 gap-1" testID={sourceTestId()}>
+        <Each
+          of={planSegments()}
+          key={(seg, idx) =>
+            seg.kind === "proposed_plan" ? `plan:${seg.planIndex}` : `md:${idx}`
           }
-          onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
-          onOpenHtmlPreview={props.onOpenHtmlPreview}
-          onCopyText={writeTextToBrowserClipboard}
-        />
+        >
+          {(seg, idx) => (
+            <>
+              <If when={seg().kind === "markdown"}>
+                {() => {
+                  const mdSeg = computed(
+                    () => seg() as Extract<typeof planSegments extends Accessor<Array<infer T>> ? T : never, { kind: "markdown" }>,
+                  );
+                  const isLast = computed(() => idx() === planSegments().length - 1);
+                  return (
+                    <If when={mdSeg().text.trim().length > 0 || planSegments().length === 1}>
+                      <TimelineMarkdown
+                        markdown={mdSeg().text}
+                        streaming={streaming() && isLast()}
+                        streamingCaret={
+                          streaming() && isLast() ? (
+                            <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />
+                          ) : undefined
+                        }
+                        onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+                        onOpenHtmlPreview={props.onOpenHtmlPreview}
+                        onCopyText={writeTextToBrowserClipboard}
+                      />
+                    </If>
+                  );
+                }}
+              </If>
+              <If when={seg().kind === "proposed_plan"}>
+                {() => {
+                  const planSeg = computed(
+                    () => seg() as Extract<typeof planSegments extends Accessor<Array<infer T>> ? T : never, { kind: "proposed_plan" }>,
+                  );
+                  return (
+                    <ProposedPlanCard
+                      planMarkdown={planSeg().planMarkdown}
+                      status={planSeg().status}
+                      streaming={planSeg().streaming}
+                      closed={planSeg().closed}
+                      testIdPrefix={`proposed-plan-${props.item().id}-${planSeg().planIndex}`}
+                      workspaceRoot={props.workspaceRoot()}
+                      citationJumpKey={props.citationJumpKey()}
+                      onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+                      onOpenHtmlPreview={props.onOpenHtmlPreview}
+                      onCopyText={writeTextToBrowserClipboard}
+                      onQuotePlan={quotePlan}
+                      onReadFile={props.onReadFile}
+                      onWriteFile={props.onWriteFile}
+                      onSaveDialogOpenChange={props.onPlanSaveDialogOpenChange}
+                    />
+                  );
+                }}
+              </If>
+            </>
+          )}
+        </Each>
       </View>
       <If when={!streaming()}>
         <View
@@ -2454,12 +2629,26 @@ function ReasoningRow(props: {
 }
 
 function ToolCallRow(props: {
+  registry: ClientRegistry;
+  expanded: Accessor<boolean>;
   item: Accessor<ToolCallItem>;
   onOpenFile: ((path: string) => void) | undefined;
 }) {
   const open = signal(false);
   const inputText = computed(() => formatPayload(props.item().input));
-  const outputText = computed(() => formatPayload(props.item().output));
+  let outputScroll: ScrollRef | undefined;
+  let followOutput = true;
+  const stream = signal<OutputFrame | null>(null);
+  const command = computed(() => classifyToolCall(props.item()) === "command");
+  const itemId = computed(() => props.item().id);
+  const threadId = computed(() => props.item().threadId);
+  effect(() => {
+    followOutput = true;
+    stream.set(null);
+    if (!props.expanded() || !open() || !command()) return;
+    return props.registry.activeStore()?.commandOutputs.watch(threadId(), itemId(), frame => stream.set(frame));
+  });
+  const outputText = computed(() => stream()?.text ?? formatPayload(props.item().output));
   const detectedPaths = computed(() => extractToolPaths(props.item().input));
   const commandSummary = computed(() => extractToolCommand(props.item().input));
   const icon = computed(() => toolIconName(commandSummary(), detectedPaths()));
@@ -2521,8 +2710,20 @@ function ToolCallRow(props: {
             </If>
             <If when={outputText().trim() !== ""}>
               <View class="gap-0.5" selectable>
-                <Text class="text-xs text-muted-foreground">Output</Text>
-                <Text class="text-xs font-mono leading-relaxed text-foreground">{outputText()}</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {stream()?.truncated ? "Output · earlier lines omitted" : "Output"}
+                </Text>
+                <Scroll
+                  style={{ maxHeight: 280 }}
+                  ref={node => { outputScroll = node; }}
+                  onScroll={e => { followOutput = e.contentSize.height - e.offset.y - e.size.height <= 8; }}
+                >
+                  <Text testID={stream() ? "command-output-tail" : "tool-output"}
+                    onLayout={() => {
+                      if (command() && followOutput) outputScroll?.scrollToEnd({ animated: false });
+                    }}
+                    class="text-xs font-mono leading-relaxed text-foreground">{outputText()}</Text>
+                </Scroll>
               </View>
             </If>
             <If when={!hasDetails()}>
@@ -2536,6 +2737,7 @@ function ToolCallRow(props: {
         <View
           role="button"
           accessibilityState={{ expanded: open() }}
+          testID={`tool-call-toggle-${itemId()}`}
           onPress={() => open.update((value) => !value)}
           class="min-h-6 flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
         >

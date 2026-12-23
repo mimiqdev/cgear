@@ -17,7 +17,7 @@ use cgear_contracts::{
     AuthScope, ChatAttachment, EnvironmentDescriptor, EnvironmentId, LinkOrigin,
     OrchestrationCommand, PairingExchangeRequest, PairingExchangeResponse, PeerLinkId,
     ProjectShell, ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail,
-    ThreadId, ThreadItemsPage, WsClientFrame, WsServerFrame, narrow_runtime_mode,
+    ThreadId, ThreadItemsPage, TurnItemId, WsClientFrame, WsServerFrame, narrow_runtime_mode,
 };
 use cgear_core::{
     AttachmentStore, Orchestrator, ProjectionStore, ProviderRegistry, is_valid_attachment_id,
@@ -32,6 +32,7 @@ use crate::auth::{
     AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, check_session_active,
     exchange_invite, remaining_until_expiry, require_scope, runtime_mode_from_str,
 };
+use crate::command_output;
 use crate::handoff;
 use crate::mcp::{self, McpSessionRegistry};
 use crate::settings_api;
@@ -584,14 +585,14 @@ fn encode_frame(frame: &WsServerFrame) -> Option<Message> {
         .map(|text| Message::Text(text.into()))
 }
 
-fn queue_frame(out_tx: &mpsc::UnboundedSender<Message>, frame: &WsServerFrame) -> bool {
+pub(crate) fn queue_frame(out_tx: &mpsc::UnboundedSender<Message>, frame: &WsServerFrame) -> bool {
     match encode_frame(frame) {
         Some(message) => out_tx.send(message).is_ok(),
         None => true,
     }
 }
 
-fn queue_error(
+pub(crate) fn queue_error(
     out_tx: &mpsc::UnboundedSender<Message>,
     request_id: Option<String>,
     code: impl Into<String>,
@@ -662,6 +663,7 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let mut shell_task: Option<JoinHandle<()>> = None;
     let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
+    let mut command_output_tasks: HashMap<(ThreadId, TurnItemId), JoinHandle<()>> = HashMap::new();
     let mut terminal_tasks: HashMap<TerminalId, JoinHandle<()>> = HashMap::new();
     let mut peer_thread_tasks: HashMap<(PeerLinkId, ThreadId), JoinHandle<()>> = HashMap::new();
     let mut revoke_check = tokio::time::interval(Duration::from_millis(500));
@@ -817,6 +819,39 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                 }
                                 WsClientFrame::UnsubscribeThread { thread_id } => {
                                     if let Some(handle) = thread_tasks.remove(&thread_id) {
+                                        handle.abort();
+                                    }
+                                }
+                                WsClientFrame::SubscribeCommandOutput { thread_id, item_id, after_seq } => {
+                                    if let Err(err) = require_scope(&session, AuthScope::OrchestrationRead) {
+                                        queue_error(&out_tx, None, err.code(), err.to_string(), false);
+                                    } else {
+                                        command_output_tasks.retain(|_, handle| !handle.is_finished());
+                                        let key = (thread_id.clone(), item_id.clone());
+                                        match command_output::start_command_output_subscription(
+                                            &state,
+                                            thread_id,
+                                            item_id,
+                                            after_seq,
+                                            out_tx.clone(),
+                                        ) {
+                                            Ok(handle) => {
+                                                if let Some(old) = command_output_tasks.remove(&key) {
+                                                    old.abort();
+                                                }
+                                                if !handle.is_finished() {
+                                                    command_output_tasks.insert(key, handle);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                queue_error(&out_tx, None, err.code, err.message, err.retryable);
+                                            }
+                                        }
+                                    }
+                                }
+                                WsClientFrame::UnsubscribeCommandOutput { thread_id, item_id } => {
+                                    command_output_tasks.retain(|_, handle| !handle.is_finished());
+                                    if let Some(handle) = command_output_tasks.remove(&(thread_id, item_id)) {
                                         handle.abort();
                                     }
                                 }
@@ -992,6 +1027,9 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
         handle.abort();
     }
     for (_, handle) in thread_tasks.drain() {
+        handle.abort();
+    }
+    for (_, handle) in command_output_tasks.drain() {
         handle.abort();
     }
     for (_, handle) in terminal_tasks.drain() {

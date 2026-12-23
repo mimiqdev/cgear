@@ -1,6 +1,7 @@
 //! Headless direct-IP server for c-gear.
 
 pub mod auth;
+mod command_output;
 pub mod handoff;
 pub mod http_ws;
 pub mod mcp;

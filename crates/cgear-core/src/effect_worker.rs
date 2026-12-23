@@ -436,29 +436,6 @@ fn active_session_matches_request(
         && active.cwd.as_deref() == cwd
 }
 
-fn list_succeeded_start_turn_run_ids(
-    conn: &rusqlite::Connection,
-    thread_id: &ThreadId,
-) -> Result<std::collections::HashSet<RunId>> {
-    let mut stmt = conn.prepare(
-        "SELECT json_extract(payload_json, '$.runId')
-         FROM effect_outbox
-         WHERE thread_id = ?1
-           AND effect_type = 'startTurn'
-           AND status = 'succeeded'",
-    )?;
-    let rows = stmt.query_map([thread_id.as_str()], |row| row.get::<_, Option<String>>(0))?;
-    let mut out = std::collections::HashSet::new();
-    for row in rows {
-        if let Some(run_id) = row?
-            && !run_id.is_empty()
-        {
-            out.insert(RunId::new(run_id));
-        }
-    }
-    Ok(out)
-}
-
 fn find_pending_compaction_note(
     items: &[TurnItem],
     runs: &[cgear_contracts::RunRecord],
@@ -482,28 +459,12 @@ fn find_pending_compaction_note(
         }
         _ => None,
     })?;
-    let consumed = items[idx + 1..].iter().any(|item| {
-        if turn_item_run_id(item) == Some(current_run_id) {
-            return false;
-        }
-        match item {
-            TurnItem::AssistantMessage { .. } => true,
-            TurnItem::UserMessage { run_id: None, .. } => true,
-            TurnItem::UserMessage {
-                run_id: Some(rid), ..
-            } => match run_map.get(rid) {
-                None => true,
-                Some(run) => {
-                    run.started_at.is_some()
-                        || matches!(run.status, RunStatus::Running | RunStatus::Completed)
-                        || (completed_start_turn_run_ids.contains(rid)
-                            && run.status != RunStatus::Cancelled)
-                }
-            },
-            _ => false,
-        }
-    });
-    if consumed {
+    if crate::orchestrator::is_note_consumed_after(
+        &items[idx + 1..],
+        &run_map,
+        completed_start_turn_run_ids,
+        Some(current_run_id),
+    ) {
         None
     } else {
         Some(message.clone())
@@ -1149,7 +1110,10 @@ impl ProviderSessionManager {
                         if items.iter().any(|item| matches!(item, TurnItem::SystemNote { message, .. }
                             if message.starts_with(crate::orchestrator::COMPACTION_NOTE_PREFIX))) {
                             let runs = ProjectionStore::list_runs(conn, thread_id)?;
-                            let completed_starts = list_succeeded_start_turn_run_ids(conn, thread_id)?;
+                            let completed_starts =
+                                crate::orchestrator::list_succeeded_start_turn_run_ids(
+                                    conn, thread_id,
+                                )?;
                             find_pending_compaction_note(&items, &runs, &completed_starts, ctx.run_id)
                         } else {
                             None
@@ -2352,42 +2316,76 @@ async fn execute_effect(
                     .pending_compaction_note
                     .filter(|_| acquisition.resume_native_thread_id.is_none());
 
-                let effective_prompt = if acquisition.is_provider_switch || is_fork_first_turn {
-                    let prior_items: Vec<TurnItem> = {
-                        let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        ProjectionStore::list_context_items(db.connection(), thread_id)?
-                            .into_iter()
+                let need_prior_items = acquisition.is_provider_switch || is_fork_first_turn;
+                let (digest, pending_merge_fork_note) = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    let conn = db.connection();
+                    let all_items = ProjectionStore::list_context_items(conn, thread_id)?;
+                    let digest = if need_prior_items {
+                        let prior_items: Vec<TurnItem> = all_items
+                            .iter()
                             .filter(|item| turn_item_run_id(item) != Some(run_id))
-                            .collect()
+                            .cloned()
+                            .collect();
+                        Orchestrator::format_portable_context_digest(
+                            &prior_items,
+                            PORTABLE_HANDOFF_MAX_BYTES,
+                        )
+                    } else {
+                        None
                     };
-                    let digest = Orchestrator::format_portable_context_digest(
-                        &prior_items,
-                        PORTABLE_HANDOFF_MAX_BYTES,
-                    );
-                    match (digest, pending_compaction_note) {
-                        (Some(digest), Some(compaction_note)) if acquisition.is_provider_switch => format!(
-                            "[Context handoff from previous provider session]\n{digest}\n\n[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
-                        ),
-                        (Some(digest), Some(compaction_note)) => format!(
-                            "[Forked conversation history]\n{digest}\n\n[Context summary from previous compaction]\n{compaction_note}\n\n[New request]\n{prompt}"
-                        ),
-                        (Some(digest), None) if acquisition.is_provider_switch => format!(
-                            "[Context handoff from previous provider session]\n{digest}\n\n[Current request]\n{prompt}"
-                        ),
-                        (Some(digest), None) => format!(
-                            "[Forked conversation history]\n{digest}\n\n[New request]\n{prompt}"
-                        ),
-                        (None, Some(compaction_note)) => format!(
-                            "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
-                        ),
-                        (None, None) => prompt.clone(),
-                    }
-                } else if let Some(compaction_note) = pending_compaction_note {
-                    format!(
-                        "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"
-                    )
-                } else {
+                    let pending_merge_fork_note = if all_items.iter().any(|item| {
+                        matches!(
+                            item,
+                            TurnItem::SystemNote { message, .. }
+                                if message.starts_with(crate::orchestrator::MERGE_FORK_NOTE_PREFIX)
+                        )
+                    }) {
+                        let completed_starts =
+                            crate::orchestrator::list_succeeded_start_turn_run_ids(
+                                conn, thread_id,
+                            )?;
+                        crate::orchestrator::find_pending_merge_fork_note(
+                            &all_items,
+                            &prior_runs,
+                            &completed_starts,
+                            Some(run_id),
+                        )
+                    } else {
+                        None
+                    };
+                    (digest, pending_merge_fork_note)
+                };
+
+                let mut sections: Vec<String> = Vec::new();
+                if let Some(digest) = digest {
+                    let header = if acquisition.is_provider_switch {
+                        "[Context handoff from previous provider session]"
+                    } else {
+                        "[Forked conversation history]"
+                    };
+                    sections.push(format!("{header}\n{digest}"));
+                }
+                if let Some(compaction_note) = pending_compaction_note {
+                    sections.push(format!(
+                        "[Context summary from previous compaction]\n{compaction_note}"
+                    ));
+                }
+                if let Some(merge_note) = pending_merge_fork_note {
+                    sections.push(format!(
+                        "[Context handoff from merged fork]\n{merge_note}"
+                    ));
+                }
+                let effective_prompt = if sections.is_empty() {
                     prompt.clone()
+                } else {
+                    let request_header = if is_fork_first_turn && !acquisition.is_provider_switch {
+                        "[New request]"
+                    } else {
+                        "[Current request]"
+                    };
+                    sections.push(format!("{request_header}\n{prompt}"));
+                    sections.join("\n\n")
                 };
 
                 // Re-check thread & run state after async session startup so a delete,

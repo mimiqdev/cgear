@@ -24,6 +24,8 @@ Edit a queued message and choose Undo to restore its previous text while it rema
 
 In the Web composer, a failed image upload keeps the preview and blocks sending until you retry or remove it. HTML code blocks offer a static preview. Mermaid and SVG blocks display source only. Use Open parent above a subagent’s composer to return to its parent thread.
 
+Expand a command in the work log to follow its output. The panel retains up to 64 KiB. In Plan mode, an assistant response with a proposed plan block offers Save. Existing files require confirmation. First-time saves require a filesystem that supports hard links.
+
 In a conversation with at least two prompts, hover over the timeline marks to preview a turn. Focus the rail and use Home, End or the arrow keys followed by Enter to jump. Ctrl+F (Cmd+F on macOS) searches loaded messages.
 
 Use **Choose files** in the attachment panel for documents and images up to 25 MiB each. Retry or remove failed documents before sending. Queue messages with attachments during an active turn. Steering only delivers text.

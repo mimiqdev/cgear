@@ -1,5 +1,7 @@
 # T3 Code 移植设计审查
 
+2026-12-23 [命令输出](audit/a47-batch1.md)走 subscribeCommandOutput / unsubscribeCommandOutput，按 threadId 与 itemId 隔离。commandOutput 携带 seq、kind、text、truncated、running。使用 64 KiB 尾部，截断与结束时整段替换。NSH 仅在展开时订阅。[计划保存](audit/b33-batch1.md)的首次文件写入使用 createOnly，目标已存在时返回冲突。确认覆盖使用预览版本的 expectedSha256。
+
 2026-12-23 [A54 回退](audit/a54-batch1.md)通过 provider_turn_bindings 记录派发顺序、会话和原生回合，checkpoint_recovery 记录原生调用及文件恢复之间的进度。两张表由当前 schema.sql 创建。doctor 检查两表。共享适配器接口只在 Rust 内部使用。
 
 2026-12-23 [草稿](audit/a27-batch1.md)由 JSON 数组编码环境与线程 ID。输入法组合期间保留编辑态，结束后才保存。切换上下文时重建输入控件，工作区清除待引用片段。

@@ -1731,6 +1731,7 @@ export function normalizeTransportError(error: unknown): RpcWebSocketError {
 
 export interface RpcWebSocketHandlers {
   onShellMessage?: (message: ShellStreamMessage) => void;
+  onCommandOutput?: (frame: Extract<WsServerFrame, { type: "commandOutput" }>) => void;
   onThreadMessage?: (threadId: ThreadId, message: ThreadStreamMessage) => void;
   onCommandResult?: (requestId: string, receipt: CommandReceipt) => void;
   onError?: (error: RpcError, requestId?: string) => void;
@@ -1833,6 +1834,14 @@ export class RpcWebSocket {
         ? { type: "subscribeThread", threadId, afterSeq }
         : { type: "subscribeThread", threadId };
     await this.send(frame);
+  }
+
+  async subscribeCommandOutput(threadId: ThreadId, itemId: string, afterSeq?: number): Promise<void> {
+    await this.send({ type: "subscribeCommandOutput", threadId, itemId, afterSeq });
+  }
+
+  async unsubscribeCommandOutput(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.send({ type: "unsubscribeCommandOutput", threadId, itemId });
   }
 
   async unsubscribeThread(threadId: ThreadId): Promise<void> {
@@ -1942,6 +1951,9 @@ export class RpcWebSocket {
     switch (frame.type) {
       case "shellEvent":
         this.handlers.onShellMessage?.(frame.message);
+        break;
+      case "commandOutput":
+        this.handlers.onCommandOutput?.(frame);
         break;
       case "threadEvent":
         this.handlers.onThreadMessage?.(frame.threadId, frame.message);

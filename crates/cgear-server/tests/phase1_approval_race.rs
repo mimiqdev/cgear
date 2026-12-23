@@ -888,6 +888,8 @@ impl TestHarness {
             let detail = client.get_thread_detail(thread_id).await;
             if detail["thread"]["status"].as_str() == Some("idle")
                 && detail["thread"]["pendingRequestCount"].as_u64() == Some(0)
+                // The checkpoint worker can settle between the two clients' reads.
+                && detail["checkpoints"].as_array().unwrap().iter().all(|cp| cp["status"] != "pending")
             {
                 return detail;
             }
