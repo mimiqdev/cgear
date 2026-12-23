@@ -60,6 +60,7 @@ import type {
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
+  ReviewFastForward,
   PullRequestCreateRequest,
   PullRequestInfo,
   PullRequestActivityKind,
@@ -815,6 +816,19 @@ export interface CiLogsOptions {
 export interface CiRerunOptions {
   runId?: string;
   failedOnly?: boolean;
+}
+
+export async function fastForwardReview(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ReviewFastForward,
+): Promise<void> {
+  const result = await requestJson<{ ok: boolean }>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/fast-forward"),
+    postJsonInit(token, request),
+  );
+  if (result?.ok !== true) throw new Error("Update not confirmed. Refresh the pull request.");
 }
 
 export async function createThreadPullRequest(

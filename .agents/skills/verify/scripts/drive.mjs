@@ -186,6 +186,9 @@ try {
   if (verifyClaude) {
     const { checkComposer } = await import("./composer.mjs");
     await checkComposer({ baseUrl, code: invite.code, evidenceDir, record, claudeProject: projectDir });
+  } else if (process.argv.includes("--pr-worktree")) {
+    const { checkApproval } = await import("./approval.mjs");
+    await checkApproval({ projectDir, baseUrl, codes: [invite.code], evidenceDir, record });
   } else if (process.argv.includes("--approval")) {
     const { checkApproval } = await import("./approval.mjs");
     const observer = JSON.parse(execFileSync(serverBin,

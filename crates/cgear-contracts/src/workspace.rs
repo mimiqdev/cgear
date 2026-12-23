@@ -116,6 +116,14 @@ pub struct WorktreePullRequest {
     pub head_sha: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFastForward {
+    pub branch: String,
+    pub local_sha: String,
+    pub target: WorktreePullRequest,
+}
+
 /// Abstraction over a thread's execution workspace (shared checkout, Git worktree, or LayerFS).
 #[async_trait]
 pub trait WorkspaceBackend: Send + Sync {
@@ -938,6 +946,9 @@ pub struct PullRequestInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadPullRequestSnapshot {
+    /// Current commit of a local branch explicitly linked to the returned PR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_local_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

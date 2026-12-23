@@ -977,7 +977,7 @@ pub(crate) fn review_branch_key(branch: &str) -> String {
     format!("branch.{branch}.cgear-pull-request")
 }
 
-fn review_url(root: &Path, branch: &str) -> Option<String> {
+pub(crate) fn review_url(root: &Path, branch: &str) -> Option<String> {
     run_git(root, &["config", "--local", "--get", &review_branch_key(branch)]).ok()
 }
 
@@ -1008,6 +1008,7 @@ pub fn get_branch_pull_request(
         RemoteDetection::Supported(remote) => remote,
         RemoteDetection::Unsupported { host } => {
             return ThreadPullRequestSnapshot {
+                review_local_sha: None,
                 branch,
                 forge: None,
                 repo: None,
@@ -1020,6 +1021,7 @@ pub fn get_branch_pull_request(
         }
         RemoteDetection::None => {
             return ThreadPullRequestSnapshot {
+                review_local_sha: None,
                 branch,
                 forge: None,
                 repo: None,
@@ -1032,6 +1034,7 @@ pub fn get_branch_pull_request(
 
     let Some(ref branch_name) = branch else {
         return ThreadPullRequestSnapshot {
+            review_local_sha: None,
             branch: None,
             forge: Some(remote.forge),
             repo: Some(remote.slug()),
@@ -1041,8 +1044,9 @@ pub fn get_branch_pull_request(
         };
     };
 
-    let result = if let Some(url) = review_url(root, branch_name) {
-        forge_lookup::resolve_review_branch(root, &remote, &url).map(Some)
+    let marked = review_url(root, branch_name);
+    let result = if let Some(url) = marked.as_deref() {
+        forge_lookup::resolve_review_branch(root, &remote, url).map(Some)
     } else {
         match remote.forge {
             ForgeKind::Github => fetch_github_pr(root, &remote, branch_name, None),
@@ -1052,6 +1056,12 @@ pub fn get_branch_pull_request(
 
     match result {
         Ok(pull_request) => ThreadPullRequestSnapshot {
+            review_local_sha: marked.and_then(|_| {
+                if current_branch(root).as_ref() != branch.as_ref() {
+                    return None;
+                }
+                run_git(root, &["rev-parse", "--verify", "HEAD"]).ok()
+            }),
             branch,
             forge: Some(remote.forge),
             repo: Some(remote.slug()),
@@ -1060,6 +1070,7 @@ pub fn get_branch_pull_request(
             fetched_at,
         },
         Err(err) => ThreadPullRequestSnapshot {
+            review_local_sha: None,
             branch,
             forge: Some(remote.forge),
             repo: Some(remote.slug()),

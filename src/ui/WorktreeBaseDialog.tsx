@@ -1,12 +1,10 @@
 import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
 import { Button, Dialog, Input } from "nsh/base";
-import type { EnvironmentId, GitBranchInfo, GitBranchesSnapshot, ProjectId, PullRequestInfo } from "../contracts";
+import type { EnvironmentId, GitBranchInfo, GitBranchesSnapshot, ProjectId, PullRequestInfo, WorktreePullRequest } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { mergeBranchSnapshot } from "./branchToolbar";
 import { describeError } from "./logic";
 import { UiButton } from "./primitives";
-
-export type WorktreePR = { url: string; headSha: string };
 
 export interface WorktreeTarget {
   context: string;
@@ -22,7 +20,7 @@ export function WorktreeBaseDialog(props: {
   registry: ClientRegistry;
   target: WorktreeTarget;
   onClose: () => void;
-  onCreate: (ref?: string, repositories?: string[], branch?: string, pr?: WorktreePR) => Promise<void>;
+  onCreate: (ref?: string, repositories?: string[], branch?: string, pr?: WorktreePullRequest) => Promise<void>;
 }) {
   const { environmentId, projectId } = props.target;
   const store = props.registry.getStore(environmentId);

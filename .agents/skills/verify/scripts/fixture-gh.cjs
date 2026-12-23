@@ -4,7 +4,11 @@ const [cmd, verb, target, route] = process.argv.slice(2);
 const branch = "verify-pr";
 const url = "https://github.example.invalid/test/sample/pull/31";
 const reply = value => process.stdout.write(JSON.stringify(value));
-if (cmd === "pr" && verb === "view" && (target === branch || target === "31")) {
+if (cmd === "pr" && verb === "view" && target === "32") {
+  const sha = require("node:child_process").execFileSync("git", ["rev-parse", "refs/pull/32/head"], { encoding: "utf8" }).trim();
+  reply({ number: 32, title: "Review checkout", url: url.replace("/31", "/32"), state: "OPEN",
+    isDraft: false, headRefOid: sha, headRefName: "from-fork", baseRefName: "main", statusCheckRollup: [] });
+} else if (cmd === "pr" && verb === "view" && (target === branch || target === "31")) {
   reply({ number: 31, title: "Verify activity", url, state: "OPEN", isDraft: false,
     isCrossRepository: true, headRepository: {name: "fork"}, headRepositoryOwner: {login: "reviewer"},
     headRefOid: process.argv.at(-1).split(",").includes("headRefOid")

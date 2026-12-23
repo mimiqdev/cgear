@@ -380,6 +380,35 @@ export function ChatHeader(props: ChatHeaderProps) {
     const sha = prDialogOpen() ? pullRequest()?.headSha : undefined;
     if (!sha || !seenHead()) seenHead.set(sha);
   });
+  const updatingReview = signal(false);
+  const reviewTarget = computed(() => {
+    const snapshot = prSnapshot();
+    const pr = snapshot?.pullRequest;
+    const workspace = activeThread()?.workspace;
+    const branch = snapshot?.branch;
+    const localSha = snapshot?.reviewLocalSha;
+    if (!pr?.headSha || !localSha || !branch || workspace?.mode !== "worktree" ||
+        workspace.branch !== branch || workspace.repositories?.length || unseenHead()) return null;
+    return { branch, localSha, target: { url: pr.url, headSha: pr.headSha } };
+  });
+  const updateReview = async () => {
+    const env = props.registry.activeEnvironmentId();
+    const tid = props.registry.activeThreadId();
+    const target = reviewTarget();
+    if (!env || !tid || !target || updatingReview() || prRefreshing() ||
+        activeThread()?.activeRunId || isArchived() || target.localSha === target.target.headSha) return;
+    const generation = prGeneration;
+    updatingReview.set(true);
+    prActionError.set(null);
+    try {
+      await props.registry.fastForwardReview(env, tid, target);
+    } catch (err) {
+      if (generation === prGeneration && prDialogOpen() &&
+          reviewTarget()?.target.headSha === target.target.headSha) prActionError.set(describeError(err));
+    } finally {
+      if (generation === prGeneration) updatingReview.set(false);
+    }
+  };
   const sortedChecks = computed(() => sortChecks(pullRequest()?.checks ?? []));
   const firstFailingCheck = computed(
     () => sortedChecks().find((check) => check.status === "failing") ?? null,
@@ -411,6 +440,7 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   const resetPrUiState = () => {
     prGeneration += 1;
+    updatingReview.set(false);
     seenHead.set(undefined);
     createPrBusy.set(false);
     prRefreshing.set(false);
@@ -1897,6 +1927,20 @@ export function ChatHeader(props: ChatHeaderProps) {
                     </View>
                   </View>
 
+                  <If when={reviewTarget()}>{review => (
+                    <View class="shrink-0 flex-row items-center gap-2">
+                      <Text role="status" testID="pr-review-local" class="flex-1 text-xs text-muted-foreground truncate">
+                        {review().localSha === review().target.headSha
+                          ? "Worktree at PR head"
+                          : `Worktree ${review().localSha.slice(0, 10)} → ${review().target.headSha.slice(0, 10)}`}
+                      </Text>
+                      <If when={review().localSha !== review().target.headSha}>
+                        <UiButton size="xs" variant="secondary" label="Fast-forward worktree" testID="pr-fast-forward"
+                          busy={updatingReview()} disabled={updatingReview() || prRefreshing() ||
+                            !!activeThread()?.activeRunId || isArchived()} onPress={() => void updateReview()} />
+                      </If>
+                    </View>
+                  )}</If>
                   <If when={unseenHead()}>
                     <View testID="pr-new-head" class="shrink-0 flex-row items-center gap-2">
                       <Text role="status" class="flex-1 text-xs text-muted-foreground">New commits available</Text>

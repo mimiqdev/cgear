@@ -143,6 +143,7 @@ impl PrWatcher {
         })
         .await
         .unwrap_or_else(|err| ThreadPullRequestSnapshot {
+            review_local_sha: None,
             branch: branch_override,
             forge: None,
             repo: None,
@@ -456,6 +457,7 @@ impl PrWatcherState {
         feed.tx.send_if_modified(|latest| {
             if let Some(old) = latest.as_ref() {
                 if old.branch == snapshot.branch
+                    && old.review_local_sha == snapshot.review_local_sha
                     && old.repo == snapshot.repo
                     && old.forge == snapshot.forge
                     && old.error == snapshot.error
@@ -554,6 +556,7 @@ mod feed_tests {
         let second = watcher.feed("checkout".into());
         assert!(Arc::ptr_eq(&first, &second));
         let mut snapshot = ThreadPullRequestSnapshot {
+            review_local_sha: None,
             branch: Some("main".into()),
             forge: None,
             repo: None,

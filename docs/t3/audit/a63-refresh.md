@@ -96,3 +96,23 @@ worktree::refresh_pr_checkout(path: &Path, expected_branch: &str, target_sha: &s
 3. **子模块边界**：仅按上游规则检测已填充子模块的脏/未跟踪状态，不初始化、更新或递归检出子模块内容，也不替代 `updateWorktreeSubmodules`/setup script。
 4. **并发与异常**：持有 `index.lock` 时阻止常规索引操作；若并发手工编辑或 Git 外部进程绕过锁改变文件，仍依赖 `read-tree -m -u` 的拒绝语义与失败清理，没有进程级强制互斥。未测试极端平台文件系统、真实长时 smudge/LFS 过滤器或真实远端网络失败。
 5. **验证范围**：只运行上述定向 Rust 测试、NSH 类型检查与两项既有 NSH 定向回归、仓库结构检查和 `git diff --check`；未运行全 workspace 测试、全 NSH 测试、浏览器验证或真实 PR 平台验证。
+
+## 2026-12-24 单仓审阅工作树快进接线
+
+沿用上方 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6`，复核
+`GitManager.ts` 4765–4790 与 `GitVcsDriverCore.ts` 11129–11295。
+[从 PR 新建工作树](a68-head.md)会在分支配置记录 PR URL。仅在实际检出关联分支时，
+`ThreadPullRequestSnapshot.reviewLocalSha` 才给出本地提交。订阅也会报告仅本地提交的变化。
+PR 详情刷新展示两端提交，用户点击 Fast-forward worktree 才尝试修改工作树。
+
+`POST /api/threads/{thread_id}/pull-request/fast-forward` 需 OrchestrationOperate。
+请求固定 branch、localSha 和 target（url、headSha）。服务端独占当前线程的工作区写入与交接门闩，
+只处理此线程名下、与项目同仓的单仓链接工作树。取回前后检查分支、URL、目录回链与本地提交，
+取回后再确认线程仍存在、空闲、未归档、未交接且绑定未变。拒绝脏工作树、分叉及过期请求。
+不执行强制重置，不移动项目主检出。外部进程不共享应用的写入门闩，仍有上方第 5 节的并发限制。
+
+验证使用临时仓库、模拟平台与本地 Git 传输。工作区和服务端两包 221 项通过，增加取回后线程校验后
+重测服务端 lib、forge_integration 和 peer_handoff_integration 共 22 项通过。
+NSH 类型检查、全量 689 项测试及 Web 打包通过。隔离 Chromium `drive.mjs --pr-worktree` 5 项通过，
+覆盖 #32 创建、未跟踪文件导致 409 且文件与 HEAD 不变、移除测试文件后快进及原检出保持。
+尚未连接真实 GitHub 或 Forgejo，未开放对任意已有工作树或多仓目录的更新。

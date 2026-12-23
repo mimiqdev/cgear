@@ -32,7 +32,7 @@ fn pending(state: &AppState) -> Result<Vec<(ThreadId, HandoffId)>> {
 }
 
 async fn resume(state: AppState, tid: ThreadId, id: HandoffId) -> Result<()> {
-    let Ok(_gate) = state.workspace_gates.handoff(&tid) else {
+    let Ok(_gate) = state.workspace_gates.exclusive(&tid) else {
         return Ok(());
     };
     let Some(thread) = state.orchestrator.get_thread_shell(&tid)? else {

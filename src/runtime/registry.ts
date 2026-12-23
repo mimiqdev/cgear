@@ -58,6 +58,7 @@ import type {
   ProviderInstanceId,
   ProviderModelInfo,
   ProviderModelOption,
+  ReviewFastForward,
   PullRequestCreateRequest,
   PullRequestInfo,
   PullRequestActivityKind,
@@ -144,6 +145,7 @@ import {
   fetchTaskFolderInspection,
   fetchTerminals as fetchTerminalsHttp,
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
+  fastForwardReview as fastForwardReviewHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
   fetchProjectBranches,
   fetchProjectPullRequest,
@@ -1731,6 +1733,18 @@ export class ClientRegistry {
       }));
     }
     return snapshot;
+  }
+
+  async fastForwardReview(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ReviewFastForward,
+  ): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    await fastForwardReviewHttp(buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, threadId, request);
+    if (this.connections.get(environmentId) === connection) {
+      await this.fetchThreadPullRequest(environmentId, threadId, true);
+    }
   }
 
   async createThreadPullRequest(

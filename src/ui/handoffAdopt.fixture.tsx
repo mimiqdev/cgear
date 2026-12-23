@@ -59,6 +59,7 @@ function makeThread(mode: "adopted" | "no-handoff"): ThreadShell {
       relationshipToParent: null,
       rootThreadId: mode === "adopted" ? "t-fenced" : "t-fenced-no-handoff",
     },
+    workspace: { mode: "worktree", backend: "git-worktree", branch: "review/31", rootPath: "/tmp/review" },
     status: "idle",
     activeRunId: null,
     latestRunId: null,

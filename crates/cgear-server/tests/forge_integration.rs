@@ -584,9 +584,11 @@ exit 1
 
     // Resolve the PR against a fake host, then fetch only from our local bare repository.
     let _protocol = EnvGuard::set("GIT_ALLOW_PROTOCOL", "ssh");
-    git(&["config", "core.sshCommand", "sh .git/transport"]);
+    let _transport = EnvGuard::set("CGEAR_FAKE_UPLOAD", &destination);
+    let _script = EnvGuard::set("CGEAR_FAKE_SSH", repo_dir.join(".git/transport"));
+    git(&["config", "core.sshCommand", "sh \"$CGEAR_FAKE_SSH\""]);
     git(&["config", "ssh.variant", "simple"]);
-    std::fs::write(repo_dir.join(".git/transport"), "exec git upload-pack ../destination.git\n").unwrap();
+    std::fs::write(repo_dir.join(".git/transport"), "exec git upload-pack \"$CGEAR_FAKE_UPLOAD\"\n").unwrap();
     let parent = git(&["rev-parse", "HEAD"]);
     let before = git(&["status", "--porcelain"]);
     let upstream = destination.to_str().unwrap();
@@ -656,6 +658,29 @@ exit 1
     let (status, comments) = http_json(addr, "GET", &activity, Some(&bearer), None).await;
     assert_eq!(status, 200, "{comments}");
     assert_eq!(comments["entries"][0]["text"], "Please check");
+    assert_eq!(linked["reviewLocalSha"], base);
+    let new_sha = remote_ref("feature/ship");
+    git(&["--git-dir", upstream, "update-ref", "refs/pull/101/head", &new_sha]);
+    snapshot["headRefOid"] = json!(new_sha);
+    std::fs::write(&state_file, snapshot.to_string()).unwrap();
+    let update = format!("/api/threads/{tid}/pull-request/fast-forward");
+    let body = json!({"branch":"review/101", "localSha":base,
+        "target":{"url":preview["url"], "headSha":new_sha}});
+    let mut stale = body.clone();
+    stale["target"]["headSha"] = json!(base);
+    assert_eq!(http_json(addr, "POST", &update, Some(&bearer), Some(&stale)).await.0, 409);
+    let scratch = Path::new(root).join("unsaved");
+    std::fs::write(&scratch, "keep").unwrap();
+    assert_eq!(http_json(addr, "POST", &update, Some(&bearer), Some(&body)).await.0, 409);
+    assert_eq!(std::fs::read_to_string(&scratch).unwrap(), "keep");
+    assert_eq!(git(&["-C", root, "rev-parse", "HEAD"]), base);
+    std::fs::remove_file(scratch).unwrap();
+    let (status, result) = http_json(addr, "POST", &update, Some(&bearer), Some(&body)).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(git(&["-C", root, "rev-parse", "HEAD"]), new_sha);
+    assert!(git(&["-C", root, "status", "--porcelain"]).is_empty());
+    assert_eq!(git(&["status", "--porcelain"]), before);
+    assert_eq!(http_json(addr, "POST", &update, Some(&bearer), Some(&body)).await.0, 409);
     git(&["-C", root, "switch", "-c", "another-review"]);
     let (status, _) = http_json(addr, "GET", &activity, Some(&bearer), None).await;
     assert_eq!(status, 409);

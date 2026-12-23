@@ -439,7 +439,19 @@ export interface PullRequestInfo {
   updatedAt?: string;
 }
 
+export interface WorktreePullRequest {
+  url: string;
+  headSha: string;
+}
+
+export interface ReviewFastForward {
+  branch: string;
+  localSha: string;
+  target: WorktreePullRequest;
+}
+
 export interface ThreadPullRequestSnapshot {
+  reviewLocalSha?: string;
   branch?: string;
   forge?: ForgeKind;
   repo?: string;
@@ -1177,7 +1189,7 @@ export type OrchestrationCommand =
       initialText?: string;
       worktreeBaseRef?: string;
       worktreeBranch?: string;
-      worktreePullRequest?: { url: string; headSha: string };
+      worktreePullRequest?: WorktreePullRequest;
       worktreeRepositories?: string[];
       workspaceMode?: WorkspaceMode;
       linkOrigin?: LinkOrigin;

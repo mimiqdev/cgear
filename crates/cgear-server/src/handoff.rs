@@ -183,7 +183,7 @@ async fn send_transfer(
         get_active_peer_link_with_token(&db, &req.link_id)?
     };
 
-    let _transfer = state.workspace_gates.handoff(&tid)?;
+    let _transfer = state.workspace_gates.exclusive(&tid)?;
     if state.pty_manager.list_sessions(&tid).iter().any(|s| s.running) {
         return Err(ApiError::new(
             StatusCode::CONFLICT, "terminal_busy",

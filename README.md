@@ -45,6 +45,8 @@ In **New worktree thread**, choose a starting point and optionally enter a **new
 
 To review a PR in a separate worktree, select **From pull request…** and enter its number or URL. Check the source repository and commit before creating the thread. C-Gear fetches the confirmed commit from a configured remote. If the head changes, refresh the preview and check it again. This creates a new local branch, leaves the original checkout alone and excludes nested repositories. C-Gear records the PR URL in the local Git branch configuration so that a custom review branch can still display the original PR.
 
+To bring a review branch up to date, open the PR in the thread header and refresh its details. If the local and remote commits differ, review the commit IDs and choose **Fast-forward worktree**. The update stops if you have local edits, untracked files, divergent commits or an active Git operation. The original project checkout stays on its current branch.
+
 For a multi-repository worktree, open **Thread details → Check cleanup blockers**. Check again after editing files or changing branches. The report uses local Git references, so it cannot confirm what is currently on the remote. It never removes files or branches.
 
 While **Changes** is subscribed, the server can fetch the current branch’s upstream using the server’s Git configuration. This requires a subscriber with operation access and a writable thread. Under **Settings → General → Git fetch interval**, set the environment-wide interval in seconds (default 30, 0 disables background fetch). The first fetch can start immediately. Idle and failing repositories refresh less often. Fetch updates tracking refs and leaves your local branch, staged files and `FETCH_HEAD` alone.

@@ -394,3 +394,52 @@ test("PR activity loads on demand, retries the same page and clears rows when ta
     app.dispose();
   }
 });
+
+test("PR review fast-forward pins both commits and leaves a refused checkout retryable", async () => {
+  const localSha = "a".repeat(40);
+  const headSha = "b".repeat(40);
+  const url = "https://github.com/team/app/pull/31";
+  const posts: unknown[] = [];
+  const snapshot = () => ({
+    status: 200,
+    body: {
+      branch: "review/31", reviewLocalSha: posts.length > 1 ? headSha : localSha,
+      fetchedAt: "2026-12-24T00:00:00Z",
+      pullRequest: {
+        forge: "github", repo: "team/app", number: 31, title: "PR demo", state: "open",
+        url, headSha, headBranch: "fork", baseBranch: "main", checks: [],
+        checksPassed: 0, checksFailed: 0, checksPending: 0,
+      },
+    },
+  });
+  const app = await open("./handoffAdopt.fixture.tsx", {
+    platform: "linux", width: 1200, height: 800,
+    network: {
+      ...makeNetwork({ adoptHandler: () => ({ status: 403, body: {} }) }),
+      "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request": snapshot,
+      "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request?refresh=true": snapshot,
+      "POST http://127.0.0.1:7320/api/threads/t-fenced/pull-request/fast-forward": (req: { body?: string | null }) => {
+        posts.push(parseStubBody(req.body));
+        return posts.length === 1
+          ? { status: 409, body: { code: "review_not_updated", message: "Local edits" } }
+          : { status: 200, body: { ok: true } };
+      },
+    },
+  });
+  try {
+    await app.press("id:fixture-load-full");
+    await app.waitFor("id:header-pr-link");
+    await app.press("id:header-pr-link");
+    await app.waitFor("id:pr-fast-forward");
+    expect(posts).toHaveLength(0);
+    await app.press("id:pr-fast-forward");
+    await app.waitUntil(() => app.texts().some(t => t.includes("Local edits")));
+    expect(posts[0]).toEqual({ branch: "review/31", localSha, target: { headSha, url } });
+    await app.press("id:pr-fast-forward");
+    await app.waitFor("id:pr-fast-forward", { state: "gone" });
+    expect(app.texts().includes("Worktree at PR head")).toBe(true);
+    expect(posts).toHaveLength(2);
+  } finally {
+    app.dispose();
+  }
+});

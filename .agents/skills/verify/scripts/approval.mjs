@@ -111,6 +111,49 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       runtimeMode: "approval-required", interactionMode: "default",
     });
     await Promise.all(pages.map(page => page.getByTestId("thread-" + threadId).click()));
+    if (process.argv.includes("--pr-worktree")) {
+      const client = pages[0];
+      const git = (...args) => execFileSync("git", args, { cwd: projectDir, stdio: "ignore" });
+      const gitRead = (...args) => execFileSync("git", args, { cwd: projectDir, encoding: "utf8" }).trim();
+      // Use the temporary repo's own PR ref as an offline SSH upload-pack fixture.
+      const originalHead = gitRead("rev-parse", "HEAD");
+      const reviewBase = originalHead;
+      const reviewTip = gitRead("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Reviewed update");
+      git("config", "core.sshCommand", "sh -c 'exec git upload-pack .' fixture");
+      git("config", "ssh.variant", "simple");
+      git("remote", "add", "origin", "git@github.example.invalid:test/sample.git");
+      git("update-ref", "refs/pull/32/head", reviewBase);
+      await client.getByTestId("project-" + projectId).hover();
+      await client.getByTestId("new-worktree-thread-" + projectId).click();
+      await client.getByTestId("worktree-pr-toggle").click();
+      await client.getByTestId("worktree-pr-reference").locator("input, textarea").fill("#32");
+      await client.getByTestId("worktree-pr-preview").filter({hasText: reviewBase.slice(0, 12)}).waitFor();
+      await client.getByTestId("worktree-new-branch").locator("input, textarea").fill("review/32");
+      await client.getByTestId("worktree-base-create").click();
+      await client.getByTestId("worktree-base-dialog").waitFor({state: "detached"});
+      await client.getByTestId("header-pr-link").click();
+      const atHead = client.getByTestId("pr-review-local").filter({hasText:"Worktree at PR head"});
+      await atHead.waitFor();
+      record("pr-isolated", gitRead("rev-parse", "review/32") === reviewBase &&
+        gitRead("rev-parse", "HEAD") === originalHead, "PR #32 checkout leaves original HEAD unchanged");
+      git("update-ref", "refs/pull/32/head", reviewTip);
+      await client.getByTestId("pr-refresh").click();
+      const checkout = (await request("threads/" + creations.at(-1).threadId)).thread.workspace.rootPath;
+      const dirtyFile = path.join(checkout, "local-only");
+      fs.writeFileSync(dirtyFile, "keep");
+      const refused = client.waitForResponse("**/pull-request/fast-forward");
+      await client.getByTestId("pr-fast-forward").click();
+      const rejected = await refused;
+      await client.getByText(/Cannot fast-forward/).waitFor();
+      record("pr-local-edits", rejected.status() === 409 && gitRead("rev-parse", "review/32") === reviewBase &&
+        fs.readFileSync(dirtyFile, "utf8") === "keep", "untracked changes block fast-forward without moving HEAD");
+      fs.unlinkSync(dirtyFile);
+      await client.getByTestId("pr-fast-forward").click();
+      await atHead.waitFor();
+      record("pr-fast-forward", gitRead("rev-parse", "review/32") === reviewTip &&
+        gitRead("branch", "--show-current") === "main", "only the selected local review branch fast-forwards");
+      return;
+    }
     {
       const client = pages[0];
       const changes = client.getByTestId("inspector-tab-changes");

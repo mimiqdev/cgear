@@ -349,6 +349,44 @@ fn cleanup_failed_worktree(repo: &Path, target: &Path, branch: &str, base: &str)
         .map(|error| format!("preserved branch: {error}"))
 }
 
+/// Require the exact linked checkout both before and after network I/O.
+pub fn fast_forward_review(
+    worktrees_root: &Path,
+    project_root: &Path,
+    thread: &ThreadId,
+    binding: &WorkspaceBinding,
+    request: &cgear_contracts::ReviewFastForward,
+    still_eligible: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let root = Path::new(&binding.root_path);
+    let expected = worktree_path_for_thread(&fs::canonicalize(worktrees_root)?, thread);
+    let common = git_common_dir(project_root)?;
+    let matches = || {
+        root == expected
+            && binding.mode == WorkspaceMode::Worktree
+            && binding.backend == WorkspaceBackendKind::GitWorktree
+            && binding.repositories.is_empty()
+            && binding.branch.as_ref() == Some(&request.branch)
+            && inspect_linked_worktree(root).is_some_and(|tree| {
+                tree.common_dir == common && tree.branch.as_ref() == Some(&request.branch)
+                    && tree.head_commit.as_ref() == Some(&request.local_sha)
+            })
+            && crate::forge::review_url(root, &request.branch).as_ref() == Some(&request.target.url)
+    };
+    ensure!(matches(), "Review checkout changed. Refresh before updating.");
+    let pr = crate::forge::resolve_pull_request(root, &request.target.url)?;
+    ensure!(pr.url == request.target.url && pr.head_sha.as_ref() == Some(&request.target.head_sha),
+        "Pull request changed. Refresh before updating.");
+    let sha = crate::pr_head::fetch_pr_head(root, &pr)?;
+    ensure!(matches() && still_eligible(), "Thread or checkout changed during fetch. Refresh before updating.");
+    ensure!(
+        pr_checkout::refresh_from_commit(root, &request.branch, &sha, Some(&request.local_sha))?,
+        "Cannot fast-forward. Check for local edits, divergence or an ongoing Git operation."
+    );
+    Ok(())
+}
+
 #[async_trait]
 impl WorkspaceBackend for GitWorktreeBackend {
     fn kind(&self) -> WorkspaceBackendKind {

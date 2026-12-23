@@ -1,4 +1,4 @@
-import { WorktreeBaseDialog, type WorktreeTarget, type WorktreePR } from "./WorktreeBaseDialog";
+import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
@@ -11,6 +11,7 @@ import type {
   ThreadShell,
   ThreadStatus,
   WorkspaceMode,
+  WorktreePullRequest,
 } from "../contracts";
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
 import {
@@ -796,7 +797,7 @@ export function Sidebar(props: SidebarProps) {
     environmentId: EnvironmentId,
     projectId: ProjectId,
     mode: WorkspaceMode,
-    selection?: { target: WorktreeTarget; ref?: string; branch?: string; repositories?: string[]; pr?: WorktreePR },
+    selection?: { target: WorktreeTarget; ref?: string; branch?: string; repositories?: string[]; pr?: WorktreePullRequest },
   ) => {
     if (mode === "worktree" && !selection) {
       worktreeTargets.set([{ environmentId, projectId, context: worktreeContext() }]);

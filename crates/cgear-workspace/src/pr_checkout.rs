@@ -337,6 +337,15 @@ impl Drop for IndexLock {
 }
 
 pub fn refresh_pr_checkout(path: &Path, expected_branch: &str, target_sha: &str) -> Result<bool> {
+    refresh_from_commit(path, expected_branch, target_sha, None)
+}
+
+pub(super) fn refresh_from_commit(
+    path: &Path,
+    expected_branch: &str,
+    target_sha: &str,
+    expected_head: Option<&str>,
+) -> Result<bool> {
     let target = normalize_target_sha(target_sha)?;
     let root = resolve_root(path)?;
     verify_target_commit(&root, &target)?;
@@ -352,6 +361,9 @@ pub fn refresh_pr_checkout(path: &Path, expected_branch: &str, target_sha: &str)
         None => bail!("worktree {} has no HEAD commit", root.display()),
     };
 
+    if expected_head.is_some_and(|expected| expected != head_commit) {
+        return Ok(false);
+    }
     if head_commit == target {
         let branch_commit = resolve_commit_opt(&root, &branch_ref)?;
         let head_ref_after = read_head_ref(&root)?;

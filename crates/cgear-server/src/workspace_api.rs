@@ -50,7 +50,7 @@ impl WorkspaceGates {
         gate
     }
 
-    pub(crate) fn handoff(
+    pub(crate) fn exclusive(
         &self,
         id: &ThreadId,
     ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, ApiError> {
@@ -123,14 +123,14 @@ async fn handoff_waits_for_detached_write_and_blocks_new_writes() {
         rx.recv().unwrap();
         done
     }));
-    assert!(gates.handoff(&id).is_err());
-    assert!(gates.handoff(&ThreadId::new("other")).is_ok());
+    assert!(gates.exclusive(&id).is_err());
+    assert!(gates.exclusive(&ThreadId::new("other")).is_ok());
     tx.send(()).unwrap();
     // The detached job's return value is dropped after its permit.
     assert!(finished.await.is_err());
-    let transfer = gates.handoff(&id).ok().unwrap();
+    let transfer = gates.exclusive(&id).ok().unwrap();
     assert!(gates.gate(&id).try_read_owned().is_err());
-    assert!(gates.handoff(&id).is_err());
+    assert!(gates.exclusive(&id).is_err());
     drop(transfer);
     assert!(gates.gate(&id).try_read_owned().is_ok());
 }
@@ -1638,6 +1638,49 @@ pub(crate) async fn get_thread_pull_request(
         .get_snapshot_cached(root, None, query.refresh)
         .await;
     Ok(Json(snapshot))
+}
+
+pub(crate) async fn post_review_fast_forward(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(request): Json<cgear_contracts::ReviewFastForward>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let tid = ThreadId::new(thread_id);
+    let permit = state.workspace_gates.exclusive(&tid)?;
+    let thread = state.orchestrator.get_thread_shell(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Thread not found."))?;
+    if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&thread) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "handoff_locked", reason, false));
+    }
+    if thread.active_run_id.is_some() || thread.archived_at.is_some() {
+        return Err(ApiError::bad_request("Wait for an idle, unarchived thread before updating."));
+    }
+    let binding = thread.workspace.ok_or_else(|| ApiError::bad_request("Missing review checkout."))?;
+    let project = state.orchestrator.get_project_shell(&thread.project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Project not found."))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        cgear_workspace::worktree::fast_forward_review(
+            &state.worktrees_root,
+            std::path::Path::new(&project.workspace_root),
+            &tid,
+            &binding,
+            &request,
+            || state.orchestrator.get_thread_shell(&tid).ok().flatten().is_some_and(|latest| {
+                latest.project_id == thread.project_id
+                    && latest.workspace.as_ref() == Some(&binding)
+                    && latest.active_run_id.is_none()
+                    && latest.archived_at.is_none()
+                    && cgear_core::orchestrator::check_handoff_mutation_lock(&latest).is_none()
+            }),
+        )
+    }).await.map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| ApiError::new(StatusCode::CONFLICT, "review_not_updated", err.to_string(), false))?;
+    Ok(Json(json!({"ok": true})))
 }
 
 pub(crate) async fn post_thread_pull_request(
