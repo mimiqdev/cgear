@@ -540,3 +540,126 @@ test("keeps drafts across thread switches and reloads, then discards them delibe
     app.dispose();
   }
 });
+
+test("groups content results by file with counts, collapses groups, and resets folds on new queries", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "groups");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-src/app.ts");
+    await app.waitFor("id:files-search-group-README.md");
+    await app.waitFor("id:files-search-group-src/util.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:1");
+    await app.waitFor("id:files-search-result-README.md:2");
+    await app.waitFor("id:files-search-result-src/util.ts:1");
+    await app.waitFor("id:files-search-result-src/app.ts:3");
+
+    expect(app.texts().some((text) => text.includes("4 matches in 3 files"))).toBe(true);
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.label).toContain(
+      "Collapse src/app.ts, 2 matches",
+    );
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(true);
+    expect(app.accessibility("id:files-search-group-README.md")?.label).toContain(
+      "1 match",
+    );
+    expect(app.accessibility("id:files-search-group-src/util.ts")?.label).toContain(
+      "1 match",
+    );
+    // UTF-16 match ranges inside the first grouped preview still span both emoji-separated hits.
+    expect(app.spanStyle("id:files-search-highlight-0-0").backgroundColor).toBeTruthy();
+    expect(app.spanStyle("id:files-search-highlight-0-2").backgroundColor).toBeTruthy();
+    expect(app.spanStyle("id:files-search-highlight-3-1").backgroundColor).toBeTruthy();
+
+    // Collapsing a file hides its rows but keeps its count and the overall totals.
+    await app.press("id:files-search-group-src/app.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:1", { state: "gone" });
+    await app.waitFor("id:files-search-result-src/app.ts:3", { state: "gone" });
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(false);
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.label).toContain(
+      "Expand src/app.ts, 2 matches",
+    );
+    expect(app.texts().some((text) => text.includes("4 matches in 3 files"))).toBe(true);
+    expect(app.shows("id:files-search-result-README.md:2")).toBe(true);
+
+    await app.press("id:files-search-group-src/app.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:1");
+    await app.waitFor("id:files-search-result-src/app.ts:3");
+
+    // A new query starts with every group expanded.
+    await app.press("id:files-search-group-README.md");
+    await app.waitFor("id:files-search-result-README.md:2", { state: "gone" });
+    await app.clear("id:files-search-input");
+    await app.type("id:files-search-input", "needle");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-result-README.md:2");
+    await app.waitFor("id:files-search-result-src/app.ts:2");
+    expect(app.accessibility("id:files-search-group-README.md")?.expanded).toBe(true);
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(true);
+    expect(app.texts().some((text) => text.includes("2 matches in 2 files"))).toBe(true);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("keyboard navigation expands collapsed groups, reveals the selected match, and opens its line", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-search-mode-content");
+    await app.type("id:files-search-input", "groups");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-search-group-README.md");
+    await app.waitFor("id:files-search-result-src/app.ts:1");
+
+    await app.press("id:files-search-group-src/app.ts");
+    await app.press("id:files-search-group-README.md");
+    await app.press("id:files-search-group-src/util.ts");
+    await app.waitFor("id:files-search-result-src/app.ts:1", { state: "gone" });
+    await app.waitFor("id:files-search-result-README.md:2", { state: "gone" });
+    await app.waitFor("id:files-search-result-src/util.ts:1", { state: "gone" });
+    await app.waitFor("id:files-search-result-src/app.ts:3", { state: "gone" });
+
+    // ArrowDown crosses into README.md, expands its collapsed group, selects
+    // the row, focuses it, and leaves the other collapsed groups closed.
+    await app.keyboard.press("down");
+    await app.waitFor("id:files-search-result-README.md:2");
+    expect(app.accessibility("id:files-search-result-README.md:2")?.selected).toBe(true);
+    expect(app.accessibility("id:files-search-group-README.md")?.expanded).toBe(true);
+    expect(app.shows("id:files-search-result-src/util.ts:1")).toBe(false);
+    expect(app.shows("id:files-search-result-src/app.ts:1")).toBe(false);
+
+    // The focused result row continues across the next collapsed group.
+    await app.keyboard.press("down");
+    await app.waitFor("id:files-search-result-src/util.ts:1");
+    expect(app.accessibility("id:files-search-result-src/util.ts:1")?.selected).toBe(true);
+    expect(app.accessibility("id:files-search-group-src/util.ts")?.expanded).toBe(true);
+    expect(app.shows("id:files-search-result-src/app.ts:3")).toBe(false);
+
+    // Flat result index 3 is src/app.ts line 3; expanding the app group reveals both rows.
+    await app.keyboard.press("down");
+    await app.waitFor("id:files-search-result-src/app.ts:3");
+    expect(app.accessibility("id:files-search-result-src/app.ts:3")?.selected).toBe(true);
+    expect(app.accessibility("id:files-search-group-src/app.ts")?.expanded).toBe(true);
+    expect(app.shows("id:files-search-result-src/app.ts:1")).toBe(true);
+    expect(app.shows("id:files-search-result-README.md:2")).toBe(true);
+
+    // Wrapping moves to the app group's first match and back without collapsing groups.
+    await app.keyboard.press("down");
+    await app.waitFor("id:files-search-result-src/app.ts:1");
+    expect(app.accessibility("id:files-search-result-src/app.ts:1")?.selected).toBe(true);
+    await app.keyboard.press("up");
+    expect(app.accessibility("id:files-search-result-src/app.ts:3")?.selected).toBe(true);
+
+    await app.keyboard.press("enter");
+    await app.waitUntil(
+      () =>
+        app.value("id:files-editor") ===
+        "const first = 1;\nneedle 😀 needle\nconst third = 3;\n",
+    );
+    expect(app.accessibility("id:files-editor")?.label).toContain(
+      "src/app.ts, line 3",
+    );
+  } finally {
+    app.dispose();
+  }
+});

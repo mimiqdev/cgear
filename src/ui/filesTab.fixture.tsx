@@ -19,6 +19,7 @@ interface Dataset {
   readonly dirs: Record<string, FileEntry[]>;
   readonly files: Record<string, string>;
   readonly needleMatches: FileSearchMatch[];
+  readonly groupMatches?: FileSearchMatch[];
   readonly ignoredFiles: IgnoredFileEntry[];
   readonly ignoredTruncated: boolean;
 }
@@ -56,6 +57,36 @@ const NEEDLE_README: FileSearchMatch = {
   matchRanges: [{ start: 0, end: 6 }],
 };
 
+const GROUP_MATCHES: FileSearchMatch[] = [
+  {
+    path: "src/app.ts",
+    line: 1,
+    preview: "groups 😀 groups",
+    matchRanges: [
+      { start: 0, end: 6 },
+      { start: 10, end: 16 },
+    ],
+  },
+  {
+    path: "README.md",
+    line: 2,
+    preview: "groups in docs",
+    matchRanges: [{ start: 0, end: 6 }],
+  },
+  {
+    path: "src/util.ts",
+    line: 1,
+    preview: "groups in util",
+    matchRanges: [{ start: 0, end: 6 }],
+  },
+  {
+    path: "src/app.ts",
+    line: 3,
+    preview: "last groups",
+    matchRanges: [{ start: 5, end: 11 }],
+  },
+];
+
 const NEEDLE_T2: FileSearchMatch = {
   path: "thread2.ts",
   line: 2,
@@ -86,6 +117,7 @@ function seedDatasets(): Map<string, Dataset> {
       ".env.local": "SECRET=1\n",
     },
     needleMatches: [NEEDLE_APP, NEEDLE_README],
+    groupMatches: GROUP_MATCHES,
     ignoredFiles: [
       { path: "dist/bundle.js", byteLength: 1536 },
       { path: ".env.local", byteLength: 20 },
@@ -267,6 +299,9 @@ export function FilesTabFixture() {
     const dataset = datasetFor(envId, threadId);
     if (query === "needle") {
       return { matches: dataset.needleMatches, truncated: false };
+    }
+    if (query === "groups") {
+      return { matches: dataset.groupMatches ?? [], truncated: false };
     }
     if (query === "truncated") {
       return {

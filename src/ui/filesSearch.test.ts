@@ -7,11 +7,13 @@ import {
   countTextLines,
   ENTRY_SEARCH_LIMIT,
   formatByteLength,
+  groupContentMatches,
   IGNORED_FILES_LIMIT,
   moveSearchHighlight,
   normalizeSearchQuery,
   resolveLineSelection,
   resolveSearchHighlightIndex,
+  splitSearchPath,
 } from "./filesSearch";
 
 describe("filesSearch request keys and options", () => {
@@ -108,6 +110,67 @@ describe("search preview highlighting", () => {
     expect(buildSearchPreviewSegments(long, [{ start: 0, end: 3 }])).toEqual([
       { text: long, highlighted: false, start: 0, end: 1_001 },
     ]);
+  });
+});
+
+describe("grouped content matches", () => {
+  test("groups matches by file in first-match order and keeps flat result indexes", () => {
+    const matches = [
+      { path: "src/app.ts", line: 1 },
+      { path: "README.md", line: 2 },
+      { path: "src/app.ts", line: 3 },
+      { path: "src/deep/index.ts", line: 7 },
+      { path: "README.md", line: 5 },
+    ];
+    const groups = groupContentMatches(matches);
+    expect(
+      groups.map((group) => ({
+        path: group.path,
+        name: group.name,
+        directory: group.directory,
+        resultIndexes: group.matches.map((entry) => entry.resultIndex),
+        lines: group.matches.map((entry) => entry.match.line),
+        count: group.matches.length,
+      })),
+    ).toEqual([
+      {
+        path: "src/app.ts",
+        name: "app.ts",
+        directory: "src",
+        resultIndexes: [0, 2],
+        lines: [1, 3],
+        count: 2,
+      },
+      {
+        path: "README.md",
+        name: "README.md",
+        directory: "",
+        resultIndexes: [1, 4],
+        lines: [2, 5],
+        count: 2,
+      },
+      {
+        path: "src/deep/index.ts",
+        name: "index.ts",
+        directory: "src/deep",
+        resultIndexes: [3],
+        lines: [7],
+        count: 1,
+      },
+    ]);
+    expect(contentSearchFileCount(matches)).toBe(3);
+    expect(groupContentMatches([])).toEqual([]);
+  });
+
+  test("splits root and nested paths without inventing directories", () => {
+    expect(splitSearchPath("README.md")).toEqual({
+      name: "README.md",
+      directory: "",
+    });
+    expect(splitSearchPath("src/deep/index.ts")).toEqual({
+      name: "index.ts",
+      directory: "src/deep",
+    });
   });
 });
 
