@@ -587,6 +587,7 @@ export interface ThreadItemsPageOptions {
   untilItemId?: string;
   limit?: number;
   maxUserTurns?: number;
+  maxRawTurns?: number;
   maxBytes?: number;
 }
 
@@ -605,6 +606,7 @@ export async function fetchThreadItemsPage(
       "maxUserTurns",
       options?.maxUserTurns !== undefined ? String(options.maxUserTurns) : undefined,
     ],
+    ["maxRawTurns", options?.maxRawTurns !== undefined ? String(options.maxRawTurns) : undefined],
     ["maxBytes", options?.maxBytes !== undefined ? String(options.maxBytes) : undefined],
   ]);
   const payload = await requestJson<unknown>(

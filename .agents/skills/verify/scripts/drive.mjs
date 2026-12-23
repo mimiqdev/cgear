@@ -313,4 +313,21 @@ async function checkApi(invite) {
     Boolean(resumedRun) && threadAfter.thread?.goal?.status === "active",
     `runs=${threadAfter.runs?.length ?? 0} resumedRun=${resumedRun?.id ?? "none"}`,
   );
+
+  // Pin the upper boundary to an existing ID so new events cannot shift the page.
+  const ids = threadAfter.items.map(item => item.id);
+  const itemsUrl = baseUrl + "/api/threads/" + encodeURIComponent(threadId) + "/items";
+  const seen = new Set();
+  for (let i = ids.length - 1; i > 0; i--) {
+    const query = new URLSearchParams({ limit: "1", maxRawTurns: "1", beforeItemId: ids[i] });
+    const response = await fetch(itemsUrl + "?" + query, { headers: authHeaders });
+    const page = await response.json();
+    if (!response.ok || page.items?.length !== 1 || page.items[0].id !== ids[i - 1]
+      || page.earliestLoadedItemId !== ids[i - 1] || page.hasEarlierItems !== (i > 1)) {
+      throw new Error("Unexpected history page at position " + i);
+    }
+    seen.add(page.earliestLoadedItemId);
+  }
+  record("history-after-restart", seen.size > 0 && seen.size === ids.length - 1,
+    seen.size + " distinct earlier items in order");
 }

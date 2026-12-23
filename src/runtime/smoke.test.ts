@@ -2398,10 +2398,11 @@ test("phase 2 runtime: paging prepend, queued-run commands, fork merge, and sche
     const fetchedPage = await fetchThreadItemsPage("http://127.0.0.1:8080", "tok", "t1", {
       beforeItemId: "item-1",
       limit: 50,
+      maxRawTurns: 12,
     });
     expect(fetchedPage.items[0]?.id).toBe("item-0");
     expect(requests[0]?.url).toBe(
-      "http://127.0.0.1:8080/api/threads/t1/items?beforeItemId=item-1&limit=50",
+      "http://127.0.0.1:8080/api/threads/t1/items?beforeItemId=item-1&limit=50&maxRawTurns=12",
     );
 
     await saveEnvironment({

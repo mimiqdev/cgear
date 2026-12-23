@@ -1543,6 +1543,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         max_items: 75,
         max_turn_items: 500,
         max_encoded_bytes: 5_000,
+        max_raw_turns: 150,
         trim_unmatched_turn: true,
     };
     let byte_page = orch
@@ -1559,6 +1560,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         max_items: 75,
         max_turn_items: 500,
         max_encoded_bytes: 64,
+        max_raw_turns: 150,
         trim_unmatched_turn: true,
     };
     let single_page = orch

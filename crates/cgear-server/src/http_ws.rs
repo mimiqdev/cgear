@@ -398,6 +398,8 @@ struct ThreadItemsQuery {
     limit: Option<usize>,
     #[serde(rename = "maxUserTurns")]
     max_user_turns: Option<usize>,
+    #[serde(rename = "maxRawTurns")]
+    max_raw_turns: Option<usize>,
     #[serde(rename = "maxBytes")]
     max_bytes: Option<usize>,
 }
@@ -430,6 +432,9 @@ async fn get_thread_items(
         let mut policy = cgear_core::OLDER_THREAD_HISTORY_POLICY;
         if let Some(max_user_turns) = query.max_user_turns {
             policy.max_user_turns = max_user_turns.clamp(1, 200);
+        }
+        if let Some(max_raw_turns) = query.max_raw_turns {
+            policy.max_raw_turns = max_raw_turns.clamp(1, policy.max_raw_turns);
         }
         if let Some(max_bytes) = query.max_bytes {
             policy.max_encoded_bytes = max_bytes.clamp(1_024, 16 * 1_048_576);

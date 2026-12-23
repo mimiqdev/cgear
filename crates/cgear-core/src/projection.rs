@@ -21,6 +21,7 @@ pub const DEFAULT_INITIAL_THREAD_ITEMS_LIMIT: usize = 150;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadHistoryPagePolicy {
     pub max_user_turns: usize,
+    pub max_raw_turns: usize,
     pub max_items: usize,
     pub max_turn_items: usize,
     pub max_encoded_bytes: usize,
@@ -29,6 +30,7 @@ pub struct ThreadHistoryPagePolicy {
 
 pub const INITIAL_THREAD_HISTORY_POLICY: ThreadHistoryPagePolicy = ThreadHistoryPagePolicy {
     max_user_turns: 10,
+    max_raw_turns: THREAD_HISTORY_MAX_RAW_TURNS,
     max_items: 75,
     max_turn_items: 500,
     max_encoded_bytes: 1_048_576,
@@ -37,11 +39,20 @@ pub const INITIAL_THREAD_HISTORY_POLICY: ThreadHistoryPagePolicy = ThreadHistory
 
 pub const OLDER_THREAD_HISTORY_POLICY: ThreadHistoryPagePolicy = ThreadHistoryPagePolicy {
     max_user_turns: 40,
+    max_raw_turns: OLDER_THREAD_HISTORY_MAX_RAW_TURNS,
     max_items: 150,
     max_turn_items: 1_000,
     max_encoded_bytes: 2_097_152,
     trim_unmatched_turn: false,
 };
+
+/// Upstream `THREAD_HISTORY_MAX_RAW_TURNS` (initial cold-open and default cap).
+pub const THREAD_HISTORY_MAX_RAW_TURNS: usize = 150;
+/// Upstream `OLDER_THREAD_HISTORY_PAGE_POLICY.maxRawTurns`.
+pub const OLDER_THREAD_HISTORY_MAX_RAW_TURNS: usize = 300;
+const JUMP_THREAD_HISTORY_MAX_ITEMS: usize = 4_000;
+const JUMP_THREAD_HISTORY_MAX_ENCODED_BYTES: usize = 8 * 1_048_576;
+const RUN_ID_QUERY_CHUNK_SIZE: usize = 400;
 const META_ENVIRONMENT_ID: &str = "environment_id";
 const META_ENVIRONMENT_NAME: &str = "environment_name";
 const META_PRUNED_THROUGH_SEQ: &str = "events_pruned_through_seq";
@@ -840,115 +851,61 @@ impl ProjectionStore {
         Ok(out)
     }
 
-    /// Returns a chronologically ordered page of turn items bounded by both user turns
-    /// and serialized JSON byte budget, aligned with T3 Code's `threadHistoryPaging.ts`.
+    /// Returns a chronologically ordered page of turn items bounded by both real human user turns,
+    /// raw wake/input turns, and serialized JSON byte budget, aligned with T3 Code's
+    /// `threadHistoryPaging.ts`.
     pub fn list_turn_items_with_policy(
         conn: &Connection,
         thread_id: &ThreadId,
         before_item_id: Option<&str>,
         policy: ThreadHistoryPagePolicy,
     ) -> Result<ThreadItemsPage> {
+        let max_raw_turns = policy.max_raw_turns;
         let total_item_count = Self::count_turn_items(conn, thread_id)? as usize;
         let max_rows = policy.max_turn_items.max(policy.max_items);
+        let upper_ordinal = match before_item_id {
+            Some(cursor_id) => {
+                let ord = find_turn_item_ordinal(conn, thread_id, cursor_id)?;
+                if ord.is_none() {
+                    return Ok(empty_turn_items_page(total_item_count, false));
+                }
+                ord
+            }
+            None => None,
+        };
         if max_rows == 0 {
-            let has_earlier_items = match before_item_id {
+            let has_earlier_items = match upper_ordinal {
                 None => total_item_count > 0,
-                Some(cursor_id) => {
-                    let cursor_ordinal: Option<i64> = conn
-                        .query_row(
-                            "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
-                            params![thread_id.as_str(), cursor_id],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    match cursor_ordinal {
-                        Some(ord) => {
-                            let count_before: i64 = conn.query_row(
-                                "SELECT COUNT(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
-                                params![thread_id.as_str(), ord],
-                                |row| row.get(0),
-                            )?;
-                            count_before > 0
-                        }
-                        None => false,
-                    }
+                Some(ord) => {
+                    let count_before: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM turn_items WHERE thread_id = ?1 AND ordinal < ?2",
+                        params![thread_id.as_str(), ord],
+                        |row| row.get(0),
+                    )?;
+                    count_before > 0
                 }
             };
-            return Ok(ThreadItemsPage {
-                items: Vec::new(),
-                has_earlier_items,
-                total_item_count,
-                earliest_loaded_item_id: None,
-                encoded_bytes: 0,
-                user_turn_count: 0,
-            });
+            return Ok(empty_turn_items_page(total_item_count, has_earlier_items));
         }
 
-        let fetch_limit = (max_rows.saturating_add(1)) as i64;
-        let raw_rows: Vec<(String, String)> = if let Some(cursor_id) = before_item_id {
-            let cursor_ordinal: Option<i64> = conn
-                .query_row(
-                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
-                    params![thread_id.as_str(), cursor_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(ord) = cursor_ordinal else {
-                return Ok(ThreadItemsPage {
-                    items: Vec::new(),
-                    has_earlier_items: false,
-                    total_item_count,
-                    earliest_loaded_item_id: None,
-                    encoded_bytes: 0,
-                    user_turn_count: 0,
-                });
-            };
-            let mut stmt = conn.prepare(
-                "SELECT id, payload_json FROM turn_items
-                 WHERE thread_id = ?1 AND ordinal < ?2
-                 ORDER BY ordinal DESC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![thread_id.as_str(), ord, fetch_limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, payload_json FROM turn_items
-                 WHERE thread_id = ?1
-                 ORDER BY ordinal DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![thread_id.as_str(), fetch_limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        };
+        let raw_rows = fetch_turn_item_rows_desc(
+            conn,
+            thread_id,
+            upper_ordinal,
+            max_rows.saturating_add(1),
+        )?;
+        if raw_rows.is_empty() {
+            return Ok(empty_turn_items_page(total_item_count, false));
+        }
 
-        let parsed_rows: Vec<(String, TurnItem, usize)> = raw_rows
-            .iter()
-            .map(|(id, json)| -> Result<(String, TurnItem, usize)> {
-                let item: TurnItem = serde_json::from_str(json)?;
-                let item_bytes = serde_json::to_string(&item)?.len();
-                Ok((id.clone(), item, item_bytes))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let first_input_ord = load_first_input_ordinals(conn, thread_id, &raw_rows)?;
 
-        // Match T3 `selectOlderTimelinePage` (threadHistoryPaging.ts:925-955):
-        // first check whether the candidate window contains a user turn before deciding
-        // between `max_turn_items` (500/1000) and `max_items` (75/150).
-        let candidate_has_user_turn = parsed_rows
-            .iter()
-            .take(policy.max_turn_items)
-            .any(|(_, item, _)| matches!(item, TurnItem::UserMessage { .. }));
-        let effective_max_items = if candidate_has_user_turn {
+        // Match T3 `selectOlderTimelinePage` (threadHistoryPaging.ts:922-955):
+        // check whether ANY row strictly before the page boundary is a real human user turn
+        // (`created_by == User` and opening input of its run or standalone), rather than counting
+        // steers or agent/system wake turns.
+        let has_user_turn = has_earlier_user_turn(conn, thread_id, upper_ordinal)?;
+        let effective_max_items = if has_user_turn {
             policy.max_turn_items
         } else {
             policy.max_items
@@ -957,33 +914,44 @@ impl ProjectionStore {
         let mut selected: Vec<(String, TurnItem, usize)> = Vec::new();
         let mut encoded_bytes: usize = 0;
         let mut user_turn_count: usize = 0;
+        let mut raw_turn_count: usize = 0;
 
-        for (id, item, item_bytes) in parsed_rows {
+        for row in &raw_rows {
             if !selected.is_empty() {
-                if encoded_bytes.saturating_add(item_bytes) > policy.max_encoded_bytes {
-                    break;
-                }
                 if selected.len() >= effective_max_items {
                     break;
                 }
-                if candidate_has_user_turn
-                    && policy.max_user_turns > 0
-                    && user_turn_count >= policy.max_user_turns
+                if has_user_turn
+                    && ((policy.max_user_turns > 0 && user_turn_count >= policy.max_user_turns)
+                        || (max_raw_turns > 0 && raw_turn_count >= max_raw_turns))
                 {
                     break;
                 }
             }
 
-            if matches!(item, TurnItem::UserMessage { .. }) {
+            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
+            let item_bytes = serde_json::to_string(&item)?.len();
+            if !selected.is_empty()
+                && encoded_bytes.saturating_add(item_bytes) > policy.max_encoded_bytes
+            {
+                break;
+            }
+
+            let (is_user_turn, is_raw_turn) =
+                classify_history_turn_item(&item, row.ordinal, &first_input_ord);
+            if is_user_turn {
                 user_turn_count = user_turn_count.saturating_add(1);
             }
+            if is_raw_turn {
+                raw_turn_count = raw_turn_count.saturating_add(1);
+            }
             encoded_bytes = encoded_bytes.saturating_add(item_bytes);
-            selected.push((id, item, item_bytes));
+            selected.push((row.id.clone(), item, item_bytes));
         }
 
-        // Inside a single turn longer than the cold-open window (e.g. byte budget hit before
-        // reaching the opening UserMessage), trim to `max_items` to match T3 cold-open selection
-        // and recompute `encoded_bytes` for the retained slice.
+        // Inside a single turn longer than the cold-open window (e.g. row/raw-turn/byte budget hit
+        // before reaching the opening human UserMessage), trim to `max_items` to match T3 cold-open
+        // selection and recompute `encoded_bytes` for the retained slice.
         if user_turn_count == 0
             && policy.trim_unmatched_turn
             && selected.len() > policy.max_items
@@ -1009,100 +977,90 @@ impl ProjectionStore {
     }
 
     /// Jump-load items strictly before `before_item_id` (or from latest when `None`) back through
-    /// and including `until_item_id`, bounded by T3's `THREAD_HISTORY_JUMP_PAGE_POLICY`
-    /// (`maxItems: 4_000`, `maxEncodedBytes: 8 MiB`).
+    /// and including `until_item_id`, extending back to the opening human `UserMessage` when the
+    /// target lies inside a human-started run and budget permits. Bounded by T3's
+    /// `THREAD_HISTORY_JUMP_PAGE_POLICY` (`maxItems: 4_000`, `maxEncodedBytes: 8 MiB`).
     pub fn list_turn_items_until_item(
         conn: &Connection,
         thread_id: &ThreadId,
         before_item_id: Option<&str>,
         until_item_id: &str,
     ) -> Result<ThreadItemsPage> {
-        const JUMP_MAX_ITEMS: usize = 4_000;
-        const JUMP_MAX_ENCODED_BYTES: usize = 8 * 1_048_576;
-
         let total_item_count = Self::count_turn_items(conn, thread_id)? as usize;
-        let upper_ordinal: Option<i64> = match before_item_id {
-            Some(cursor_id) => conn
-                .query_row(
-                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
-                    params![thread_id.as_str(), cursor_id],
-                    |row| row.get(0),
-                )
-                .optional()?,
+        let upper_ordinal = match before_item_id {
+            Some(cursor_id) => {
+                let ord = find_turn_item_ordinal(conn, thread_id, cursor_id)?;
+                if ord.is_none() {
+                    return Ok(empty_turn_items_page(total_item_count, false));
+                }
+                ord
+            }
             None => None,
         };
-        if before_item_id.is_some() && upper_ordinal.is_none() {
-            return Ok(ThreadItemsPage {
-                items: Vec::new(),
-                has_earlier_items: false,
-                total_item_count,
-                earliest_loaded_item_id: None,
-                encoded_bytes: 0,
-                user_turn_count: 0,
-            });
+
+        let raw_rows = fetch_turn_item_rows_desc(
+            conn,
+            thread_id,
+            upper_ordinal,
+            JUMP_THREAD_HISTORY_MAX_ITEMS.saturating_add(1),
+        )?;
+        if raw_rows.is_empty() {
+            return Ok(empty_turn_items_page(total_item_count, false));
         }
 
-        let fetch_limit = (JUMP_MAX_ITEMS + 1) as i64;
-        let raw_rows: Vec<(String, String)> = if let Some(ord) = upper_ordinal {
-            let mut stmt = conn.prepare(
-                "SELECT id, payload_json FROM turn_items
-                 WHERE thread_id = ?1 AND ordinal < ?2
-                 ORDER BY ordinal DESC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![thread_id.as_str(), ord, fetch_limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, payload_json FROM turn_items
-                 WHERE thread_id = ?1
-                 ORDER BY ordinal DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![thread_id.as_str(), fetch_limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        };
+        let first_input_ord = load_first_input_ordinals(conn, thread_id, &raw_rows)?;
 
         let mut selected: Vec<(String, TurnItem)> = Vec::new();
         let mut encoded_bytes: usize = 0;
         let mut user_turn_count: usize = 0;
-        let mut found_target = false;
+        let mut target_stop_ordinal: Option<i64> = None;
 
-        for (id, json) in &raw_rows {
-            let item: TurnItem = serde_json::from_str(json)?;
+        for row in &raw_rows {
+            if !selected.is_empty() && selected.len() >= JUMP_THREAD_HISTORY_MAX_ITEMS {
+                break;
+            }
+            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
             let item_bytes = serde_json::to_string(&item)?.len();
             if !selected.is_empty()
-                && (selected.len() >= JUMP_MAX_ITEMS
-                    || encoded_bytes.saturating_add(item_bytes) > JUMP_MAX_ENCODED_BYTES)
+                && encoded_bytes.saturating_add(item_bytes) > JUMP_THREAD_HISTORY_MAX_ENCODED_BYTES
             {
                 break;
             }
-            if matches!(item, TurnItem::UserMessage { .. }) {
+            let (is_user_turn, _) =
+                classify_history_turn_item(&item, row.ordinal, &first_input_ord);
+            if is_user_turn {
                 user_turn_count = user_turn_count.saturating_add(1);
             }
             encoded_bytes = encoded_bytes.saturating_add(item_bytes);
-            let is_target = id == until_item_id;
-            selected.push((id.clone(), item));
-            if is_target {
-                found_target = true;
-                break;
+            selected.push((row.id.clone(), item));
+
+            if let Some(stop_ord) = target_stop_ordinal {
+                if row.ordinal <= stop_ord {
+                    break;
+                }
+                continue;
+            }
+
+            if row.id == until_item_id {
+                let opening_ord = row
+                    .run_id
+                    .as_deref()
+                    .and_then(|rid| first_input_ord.get(rid).copied());
+                match opening_ord {
+                    Some(open_ord)
+                        if open_ord < row.ordinal
+                            && is_ordinal_human_user_message(conn, thread_id, open_ord)? =>
+                    {
+                        target_stop_ordinal = Some(open_ord);
+                    }
+                    _ => break,
+                }
             }
         }
 
         let has_earlier_items = raw_rows.len() > selected.len();
         selected.reverse();
         let earliest_loaded_item_id = selected.first().map(|(id, _)| TurnItemId::new(id.clone()));
-        let _ = found_target;
         let items = selected.into_iter().map(|(_, item)| item).collect();
 
         Ok(ThreadItemsPage {
@@ -1238,6 +1196,23 @@ impl ProjectionStore {
             .query_row(
                 "SELECT payload_json FROM turn_items WHERE id = ?1",
                 [item_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+    }
+
+    /// Reads a single turn item scoped to `thread_id` so callers cannot fetch items
+    /// belonging to another thread (e.g. when hydrating an item trimmed by byte budget).
+    pub fn get_turn_item_for_thread(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        item_id: &TurnItemId,
+    ) -> Result<Option<TurnItem>> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM turn_items WHERE thread_id = ?1 AND id = ?2",
+                params![thread_id.as_str(), item_id.as_str()],
                 |row| row.get(0),
             )
             .optional()?;
@@ -2512,6 +2487,209 @@ fn map_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredOutboxEffec
         completed_at: completed_at.map(IsoDateTime::new),
         last_error: row.get(13)?,
     })
+}
+
+fn empty_turn_items_page(total_item_count: usize, has_earlier_items: bool) -> ThreadItemsPage {
+    ThreadItemsPage {
+        items: Vec::new(),
+        has_earlier_items,
+        total_item_count,
+        earliest_loaded_item_id: None,
+        encoded_bytes: 0,
+        user_turn_count: 0,
+    }
+}
+
+struct RawTurnItemRow {
+    id: String,
+    run_id: Option<String>,
+    ordinal: i64,
+    payload_json: String,
+}
+
+fn find_turn_item_ordinal(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    item_id: &str,
+) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
+        params![thread_id.as_str(), item_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .context("failed to query turn item ordinal")
+}
+
+fn fetch_turn_item_rows_desc(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    upper_ordinal: Option<i64>,
+    limit: usize,
+) -> Result<Vec<RawTurnItemRow>> {
+    let fetch_limit = limit as i64;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(RawTurnItemRow {
+            id: row.get(0)?,
+            run_id: row.get(1)?,
+            ordinal: row.get(2)?,
+            payload_json: row.get(3)?,
+        })
+    };
+    let mut out = Vec::new();
+    if let Some(ord) = upper_ordinal {
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, ordinal, payload_json FROM turn_items
+             WHERE thread_id = ?1 AND ordinal < ?2
+             ORDER BY ordinal DESC LIMIT ?3",
+        )?;
+        for row in stmt.query_map(params![thread_id.as_str(), ord, fetch_limit], map_row)? {
+            out.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, ordinal, payload_json FROM turn_items
+             WHERE thread_id = ?1
+             ORDER BY ordinal DESC LIMIT ?2",
+        )?;
+        for row in stmt.query_map(params![thread_id.as_str(), fetch_limit], map_row)? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+fn load_first_input_ordinals(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    rows: &[RawTurnItemRow],
+) -> Result<std::collections::HashMap<String, i64>> {
+    let mut unique_run_ids: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.run_id.as_deref())
+        .collect();
+    unique_run_ids.sort_unstable();
+    unique_run_ids.dedup();
+
+    let mut out = std::collections::HashMap::with_capacity(unique_run_ids.len());
+    for chunk in unique_run_ids.chunks(RUN_ID_QUERY_CHUNK_SIZE) {
+        let placeholders = (0..chunk.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT run_id, MIN(ordinal)
+             FROM turn_items
+             WHERE thread_id = ?1
+               AND item_type IN ('user_message', 'system_note')
+               AND run_id IN ({placeholders})
+             GROUP BY run_id"
+        );
+        let mut param_values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        let tid = thread_id.as_str();
+        param_values.push(&tid);
+        for rid in chunk {
+            param_values.push(rid);
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let iter = stmt.query_map(rusqlite::params_from_iter(param_values), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for entry in iter {
+            let (rid, ord) = entry?;
+            out.insert(rid, ord);
+        }
+    }
+    Ok(out)
+}
+
+fn has_earlier_user_turn(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    upper_ordinal: Option<i64>,
+) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM turn_items ti
+             WHERE ti.thread_id = ?1
+               AND (?2 IS NULL OR ti.ordinal < ?2)
+               AND ti.item_type = 'user_message'
+               AND json_extract(ti.payload_json, '$.createdBy') = 'user'
+               AND (
+                 ti.run_id IS NULL
+                 OR ti.ordinal = (
+                   SELECT MIN(prev.ordinal)
+                   FROM turn_items prev
+                   WHERE prev.thread_id = ti.thread_id
+                     AND prev.run_id = ti.run_id
+                     AND prev.item_type IN ('user_message', 'system_note')
+                 )
+               )
+             LIMIT 1",
+            params![thread_id.as_str(), upper_ordinal],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn is_ordinal_human_user_message(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    ordinal: i64,
+) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM turn_items
+             WHERE thread_id = ?1
+               AND ordinal = ?2
+               AND item_type = 'user_message'
+               AND json_extract(payload_json, '$.createdBy') = 'user'
+             LIMIT 1",
+            params![thread_id.as_str(), ordinal],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Classifies a turn item as `(is_user_turn, is_raw_turn)`, mirroring T3 Code's
+/// `isThreadHistoryUserTurn` and `threadHistoryTurnStarts` using C-Gear's persisted
+/// `(run_id, ordinal, created_by)` model:
+/// - Human `UserMessage` at the start of a run (or standalone with `run_id: None`) starts both
+///   a user turn and a raw turn.
+/// - Later `UserMessage` rows sharing an already-started `run_id` are steers (neither).
+/// - Agent/System `UserMessage` at the start of a run starts a raw turn only (not a user turn).
+/// - `SystemNote` starts a raw turn only when it is the earliest input of a run; standalone
+///   or mid-run notes start neither.
+fn classify_history_turn_item(
+    item: &TurnItem,
+    ordinal: i64,
+    first_input_ord: &std::collections::HashMap<String, i64>,
+) -> (bool, bool) {
+    match item {
+        TurnItem::UserMessage {
+            run_id, created_by, ..
+        } => {
+            let is_turn_start = match run_id {
+                Some(rid) => first_input_ord.get(rid.as_str()) == Some(&ordinal),
+                None => true,
+            };
+            if !is_turn_start {
+                return (false, false);
+            }
+            (*created_by == Actor::User, true)
+        }
+        TurnItem::SystemNote { run_id, .. } => {
+            let is_wake_start = run_id
+                .as_ref()
+                .is_some_and(|rid| first_input_ord.get(rid.as_str()) == Some(&ordinal));
+            (false, is_wake_start)
+        }
+        _ => (false, false),
+    }
 }
 
 fn turn_item_meta(

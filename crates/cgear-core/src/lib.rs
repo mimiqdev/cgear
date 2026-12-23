@@ -31,9 +31,10 @@ pub use peer_store::PeerStore;
 pub use persistence::Database;
 pub use projection::{
     DEFAULT_EVENT_RETENTION, DEFAULT_INITIAL_THREAD_ITEMS_LIMIT, EnvironmentMeta,
-    INITIAL_THREAD_HISTORY_POLICY, NotificationMailboxEntry, OLDER_THREAD_HISTORY_POLICY,
-    ProjectionStore, ProviderSessionRecord, RestartRecoveryState, ShellSnapshotData, StoredEvent,
-    StoredOutboxEffect, ThreadHistoryPagePolicy,
+    INITIAL_THREAD_HISTORY_POLICY, NotificationMailboxEntry, OLDER_THREAD_HISTORY_MAX_RAW_TURNS,
+    OLDER_THREAD_HISTORY_POLICY, ProjectionStore, ProviderSessionRecord, RestartRecoveryState,
+    ShellSnapshotData, StoredEvent, StoredOutboxEffect, THREAD_HISTORY_MAX_RAW_TURNS,
+    ThreadHistoryPagePolicy,
 };
 pub use settings_store::SettingsStore;
 pub use streams::{
