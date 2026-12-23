@@ -9,15 +9,19 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, EnvironmentId, HandoffId, HandoffTransferPayload, HandoffWorkspaceSummary,
-    PeerLinkId, ProjectId, ProjectShell, ThreadHandoffMode, ThreadHandoffRecord,
-    ThreadHandoffStatus, ThreadId,
+    LinkOrigin, PeerLinkId, ProjectId, ProjectShell, RuntimeMode, ThreadHandoffMode,
+    ThreadHandoffRecord, ThreadId, narrow_runtime_mode,
 };
 use cgear_core::{PeerStore, ProjectionStore};
 use cgear_workspace::vcs;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::runtime_mode_from_str;
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
-use crate::peer::{get_active_peer_link_with_token, peer_get_projects, peer_post_handoff_receive};
+use crate::peer::{
+    HEADER_MODE_LIMIT, get_active_peer_link_with_token, peer_get_projects,
+    peer_post_handoff_receive,
+};
 use crate::workspace_api::resolve_thread_workspace_root;
 
 #[derive(Debug, Deserialize)]
@@ -100,13 +104,47 @@ pub(crate) async fn post_handoff_preview(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdoptOriginRequest {
+    link_id: PeerLinkId,
+}
+
+pub(crate) async fn post_handoff_adopt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<AdoptOriginRequest>, JsonRejection>,
+) -> ApiResult<cgear_contracts::ThreadShell> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    crate::auth::require_scope(&session, AuthScope::AccessWrite).map_err(ApiError::from_auth)?;
+    if session.max_runtime_mode != RuntimeMode::FullAccess
+        || parse_optional_mode_limit(&headers)?.is_some_and(|m| m != RuntimeMode::FullAccess)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "handoff_adopt_denied",
+            "Full access is required to adopt a linked thread.",
+            false,
+        ));
+    }
+    let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let thread = state.orchestrator
+        .adopt_link_origin(&ThreadId::new(thread_id), &req.link_id)
+        .await
+        .map_err(|err| ApiError::new(
+            StatusCode::CONFLICT, "handoff_adopt_failed", err.to_string(), false,
+        ))?;
+    Ok(Json(thread))
+}
+
 pub(crate) async fn post_handoff_start(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(thread_id): Path<String>,
     payload: Result<Json<StartHandoffRequest>, JsonRejection>,
 ) -> ApiResult<ThreadHandoffRecord> {
-    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
 
@@ -138,12 +176,14 @@ pub(crate) async fn post_handoff_start(
         .await
         .map_err(|err| {
             let msg = err.to_string();
-            let status = if msg.contains("not found") {
-                StatusCode::NOT_FOUND
+            let (status, code) = if msg.contains("not found") {
+                (StatusCode::NOT_FOUND, "handoff_offer_failed")
+            } else if msg.contains("limited link") || msg.contains("fenced") {
+                (StatusCode::FORBIDDEN, "handoff_origin_fenced")
             } else {
-                StatusCode::CONFLICT
+                (StatusCode::CONFLICT, "handoff_offer_failed")
             };
-            ApiError::new(status, "handoff_offer_failed", msg, false)
+            ApiError::new(status, code, msg, false)
         })?;
 
     // 2. Build portable transcript and optional workspace bundle. Cancel the Offered
@@ -185,6 +225,9 @@ pub(crate) async fn post_handoff_start(
             .get_thread_shell(&tid)
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+        // Lower the exported runtime mode to the link and caller ceilings (upstream modeWithinLink).
+        let link_ceiling = narrow_runtime_mode(link.max_runtime_mode, session.max_runtime_mode);
+        thread_shell.runtime_mode = narrow_runtime_mode(thread_shell.runtime_mode, link_ceiling);
         let mut handoff_meta = offered.clone();
         handoff_meta.summary = summary;
         thread_shell.handoff = Some(handoff_meta);
@@ -241,24 +284,14 @@ pub(crate) async fn post_handoff_start(
         &link.peer_base_url,
         &peer_token,
         &transfer_payload,
+        narrow_runtime_mode(link.max_runtime_mode, session.max_runtime_mode),
     )
     .await
     {
-        let err_msg = err.to_string();
-        let is_client_rejection = err_msg.contains("HTTP 400")
-            || err_msg.contains("HTTP 401")
-            || err_msg.contains("HTTP 403")
-            || err_msg.contains("HTTP 404")
-            || err_msg.contains("HTTP 409")
-            || err_msg.contains("HTTP 413")
-            || err_msg.contains("HTTP 422")
-            || err_msg.contains("status 400")
-            || err_msg.contains("status 401")
-            || err_msg.contains("status 403")
-            || err_msg.contains("status 404")
-            || err_msg.contains("status 409")
-            || err_msg.contains("status 413")
-            || err_msg.contains("status 422");
+        let err_msg = format!("{err:#}");
+        let is_client_rejection = err.downcast_ref::<StatusCode>().is_some_and(|status| {
+            matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409 | 413 | 422)
+        });
         if is_client_rejection {
             let _ = state
                 .orchestrator
@@ -291,34 +324,81 @@ pub(crate) async fn post_handoff_start(
     Ok(Json(released))
 }
 
+fn parse_optional_mode_limit(headers: &HeaderMap) -> Result<Option<RuntimeMode>, ApiError> {
+    let Some(value) = headers.get(HEADER_MODE_LIMIT) else {
+        return Ok(None);
+    };
+    let text = value
+        .to_str()
+        .map_err(|_| ApiError::bad_request(format!("Invalid UTF-8 in header {HEADER_MODE_LIMIT}.")))?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    runtime_mode_from_str(text).map(Some).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "Invalid {HEADER_MODE_LIMIT} header `{text}`; expected approval-required, auto-accept-edits, auto, or full-access."
+        ))
+    })
+}
+
+fn map_handoff_receive_error(err: anyhow::Error) -> ApiError {
+    let msg = err.to_string();
+    if msg.contains("fenced") || msg.contains("limited link") {
+        ApiError::new(StatusCode::FORBIDDEN, "handoff_origin_fenced", msg, false)
+    } else if msg.contains("targets environment") {
+        ApiError::new(StatusCode::FORBIDDEN, "handoff_target_mismatch", msg, false)
+    } else {
+        ApiError::internal(msg)
+    }
+}
+
 pub(crate) async fn post_peer_handoff_receive(
     State(state): State<AppState>,
     headers: HeaderMap,
     payload: Result<Json<HandoffTransferPayload>, JsonRejection>,
 ) -> ApiResult<ThreadHandoffRecord> {
-    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let mode_limit = parse_optional_mode_limit(&headers)?;
+    let effective_ceiling = mode_limit.map_or(session.max_runtime_mode, |limit| {
+        narrow_runtime_mode(session.max_runtime_mode, limit)
+    });
     let Json(transfer) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
 
-    // Idempotency: return existing Adopted record without re-applying git bundle.
-    let (already_adopted, existing_workspace) = {
+    // Derive LinkOrigin from the authenticated peer session instead of trusting the wire payload.
+    // Bind link_id to the server-verified session ID so one peer cannot spoof another link's origin.
+    let source_environment_id = transfer
+        .thread
+        .handoff
+        .as_ref()
+        .map(|h| h.source_environment_id.clone())
+        .filter(|env| !env.as_str().trim().is_empty())
+        .unwrap_or_else(|| EnvironmentId::new(format!("session:{}", session.session_id)));
+    let derived_origin = LinkOrigin {
+        source_environment_id,
+        link_id: PeerLinkId::new(format!("session:{}", session.session_id)),
+        fenced: effective_ceiling != RuntimeMode::FullAccess,
+    };
+
+    // Validate target environment, idempotency, and fencing rules BEFORE applying any git bundle.
+    if let Some(record) = state
+        .orchestrator
+        .validate_handoff_receive(&transfer, effective_ceiling, Some(&derived_origin))
+        .map_err(map_handoff_receive_error)?
+    {
+        return Ok(Json(record));
+    }
+
+    let existing_workspace = {
         let db = state
             .orchestrator
             .db()
             .lock()
             .expect("database mutex poisoned");
-        let conn = db.connection();
-        let existing_handoff = PeerStore::get_handoff(conn, &transfer.handoff_id)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let existing_ws = ProjectionStore::get_thread_shell(conn, &transfer.thread.id)
+        ProjectionStore::get_thread_shell(db.connection(), &transfer.thread.id)
             .map_err(|err| ApiError::internal(err.to_string()))?
-            .and_then(|thread| thread.workspace);
-        (existing_handoff, existing_ws)
+            .and_then(|thread| thread.workspace)
     };
-    if let Some(record) = already_adopted
-        && record.status == ThreadHandoffStatus::Adopted
-    {
-        return Ok(Json(record));
-    }
 
     // Always apply an incoming workspace bundle when present (including on handback
     // so commits/dirty edits made on the remote peer are never silently dropped).
@@ -358,9 +438,14 @@ pub(crate) async fn post_peer_handoff_receive(
 
     let adopted_thread = state
         .orchestrator
-        .adopt_handoff(transfer, adopted_workspace)
+        .adopt_handoff_with_authority(
+            transfer,
+            adopted_workspace,
+            effective_ceiling,
+            Some(derived_origin),
+        )
         .await
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+        .map_err(map_handoff_receive_error)?;
 
     let record = adopted_thread
         .handoff

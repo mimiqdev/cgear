@@ -7,12 +7,12 @@ use cgear_contracts::{
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
-    OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderEvent,
-    RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest, RuntimeRequestKind,
-    SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction, ThreadGoalStatus,
-    ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId, ThreadItemsPage,
-    ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell, ThreadStatus,
-    ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
+    OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectShell,
+    ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
+    RuntimeRequestKind, SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction,
+    ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId,
+    ThreadItemsPage, ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
+    ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
     WorkspaceBinding, WorkspaceMode, narrow_runtime_mode,
 };
 use rusqlite::Transaction;
@@ -699,6 +699,45 @@ impl Orchestrator {
 
     // --- ThreadHandoff state machine ---
 
+    /// Explicit local takeover. Keep provenance and runtime mode unchanged.
+    pub async fn adopt_link_origin(
+        &self,
+        thread_id: &ThreadId,
+        expected_link: &PeerLinkId,
+    ) -> Result<ThreadShell> {
+        let _guard = self.command_lock.lock().await;
+        let mut result = None;
+        self.sink.write_internal_with(|tx| {
+            let mut thread = ProjectionStore::get_thread_shell(tx, thread_id)?
+                .context("thread not found")?;
+            if let Some(reason) = check_handoff_mutation_lock(&thread) {
+                anyhow::bail!("{reason}");
+            }
+            let origin = thread.link_origin.as_mut().context("thread has no link origin")?;
+            if &origin.link_id != expected_link {
+                anyhow::bail!("thread origin changed; refresh before adopting");
+            }
+            if !origin.fenced {
+                result = Some(thread);
+                return Ok(InternalWrite::default());
+            }
+            if thread.active_run_id.is_some() || thread.pending_request_count > 0 {
+                anyhow::bail!("finish the active run and pending requests before adopting");
+            }
+            origin.fenced = false;
+            thread.updated_at = IsoDateTime::now();
+            result = Some(thread.clone());
+            Ok(InternalWrite {
+                events: vec![thread_event(
+                    thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                ..Default::default()
+            })
+        })?;
+        result.context("failed to adopt thread origin")
+    }
+
     /// Locks `thread_id` with an `Offered` handoff record so no new turns start while
     /// transferring. Rejects if the thread has an active run, pending requests, or is
     /// already locked/released in an active handoff.
@@ -719,6 +758,9 @@ impl Orchestrator {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
                 anyhow::bail!("thread {thread_id} not found");
             };
+            if thread.link_origin.as_ref().is_some_and(|o| o.fenced) {
+                anyhow::bail!("{HANDOFF_STILL_FENCED}");
+            }
             let has_active_run = thread.active_run_id.is_some()
                 || ProjectionStore::list_runs(tx, thread_id)?
                     .iter()
@@ -943,21 +985,102 @@ impl Orchestrator {
         payload: HandoffTransferPayload,
         adopted_workspace: Option<WorkspaceBinding>,
     ) -> Result<ThreadShell> {
+        self.adopt_handoff_with_authority(
+            payload,
+            adopted_workspace,
+            self.config.host_max_runtime_mode,
+            None,
+        )
+        .await
+    }
+
+    /// Pre-checks incoming handoff target binding and fenced `LinkOrigin` rules without
+    /// mutating state or applying workspace bundles.
+    pub fn validate_handoff_receive(
+        &self,
+        payload: &HandoffTransferPayload,
+        caller_max_mode: RuntimeMode,
+        caller_link_origin: Option<&LinkOrigin>,
+    ) -> Result<Option<ThreadHandoffRecord>> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        let conn = db.connection();
+        let local_env =
+            ProjectionStore::get_or_init_environment_meta(conn, &self.config.display_name)?
+                .environment_id;
+        let effective_ceiling =
+            narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
+        let (effective_origin, source_env, caller_fencing) = resolve_handoff_origin(
+            payload,
+            &local_env,
+            effective_ceiling,
+            caller_link_origin,
+        );
+
+        if let Some(existing_handoff) = PeerStore::get_handoff(conn, &payload.handoff_id)?
+            && existing_handoff.status == ThreadHandoffStatus::Adopted
+        {
+            if let Some(existing_thread) =
+                ProjectionStore::get_thread_shell(conn, &existing_handoff.thread_id)?
+                && let Some(err) = check_link_origin_for_thread(caller_fencing.as_ref(), &existing_thread)
+            {
+                anyhow::bail!("{err}");
+            }
+            return Ok(Some(existing_handoff));
+        }
+
+        check_handoff_target_env(payload, &local_env)?;
+        if let Some(existing) = ProjectionStore::get_thread_shell(conn, &payload.thread.id)? {
+            check_handoff_existing_thread(&existing, caller_fencing.as_ref(), &source_env)?;
+        }
+        let _ = effective_origin;
+        Ok(None)
+    }
+
+    /// Idempotently adopts a transferred thread while enforcing the trusted caller
+    /// permission ceiling and `LinkOrigin` fencing rules (upstream `ThreadHandoff.ts`
+    /// and `linkOriginIsFenced`).
+    pub async fn adopt_handoff_with_authority(
+        &self,
+        payload: HandoffTransferPayload,
+        adopted_workspace: Option<WorkspaceBinding>,
+        caller_max_mode: RuntimeMode,
+        caller_link_origin: Option<LinkOrigin>,
+    ) -> Result<ThreadShell> {
         let _guard = self.command_lock.lock().await;
         let now = IsoDateTime::now();
         let display_name = self.config.display_name.clone();
+        let effective_ceiling =
+            narrow_runtime_mode(self.config.host_max_runtime_mode, caller_max_mode);
         let mut result_thread: Option<ThreadShell> = None;
 
         self.sink.write_internal_with(|tx| {
+            let local_env =
+                ProjectionStore::get_or_init_environment_meta(tx, &display_name)?.environment_id;
+            let (effective_origin, source_env, caller_fencing) = resolve_handoff_origin(
+                &payload,
+                &local_env,
+                effective_ceiling,
+                caller_link_origin.as_ref(),
+            );
+            let incoming_fencing = effective_origin.as_ref().filter(|o| o.fenced);
+
             if let Some(existing_handoff) = PeerStore::get_handoff(tx, &payload.handoff_id)?
                 && existing_handoff.status == ThreadHandoffStatus::Adopted
             {
-                result_thread = ProjectionStore::get_thread_shell(tx, &existing_handoff.thread_id)?;
+                let existing_thread =
+                    ProjectionStore::get_thread_shell(tx, &existing_handoff.thread_id)?;
+                if let Some(ref thread) = existing_thread
+                    && let Some(err) =
+                        check_link_origin_for_thread(caller_fencing.as_ref(), thread)
+                {
+                    anyhow::bail!("{err}");
+                }
+                result_thread = existing_thread;
                 return Ok(InternalWrite::default());
             }
 
-            let local_env =
-                ProjectionStore::get_or_init_environment_meta(tx, &display_name)?.environment_id;
+            check_handoff_target_env(&payload, &local_env)?;
+
             let portable_items = bound_portable_items(&payload.transcript_items, MAX_PORTABLE_BYTES);
             let mode = payload
                 .thread
@@ -969,16 +1092,12 @@ impl Orchestrator {
                 } else {
                     ThreadHandoffMode::ConversationOnly
                 });
-            let source_env = payload
-                .thread
-                .handoff
-                .as_ref()
-                .map(|h| h.source_environment_id.clone())
-                .unwrap_or_else(|| local_env.clone());
             let summary = payload.thread.handoff.as_ref().and_then(|h| h.summary.clone());
 
             let mut events = Vec::new();
             if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &payload.thread.id)? {
+                check_handoff_existing_thread(&existing, caller_fencing.as_ref(), &source_env)?;
+
                 let handoff_record = ThreadHandoffRecord {
                     id: payload.handoff_id.clone(),
                     thread_id: existing.id.clone(),
@@ -1010,6 +1129,14 @@ impl Orchestrator {
                     ));
                 }
 
+                // Never widen permissions on handback, and never clear an existing fence.
+                existing.runtime_mode =
+                    narrow_runtime_mode(existing.runtime_mode, effective_ceiling);
+                if !existing.link_origin.as_ref().is_some_and(|o| o.fenced)
+                    && let Some(origin) = incoming_fencing
+                {
+                    existing.link_origin = Some(origin.clone());
+                }
                 existing.handoff = Some(handoff_record);
                 existing.active_run_id = None;
                 existing.status = ThreadStatus::Idle;
@@ -1074,7 +1201,7 @@ impl Orchestrator {
                     archived_at: None,
                     pinned_at: None,
                     workspace: adopted_workspace,
-                    link_origin: payload.thread.link_origin,
+                    link_origin: effective_origin,
                     handoff: Some(handoff_record.clone()),
                     goal: None,
                     queue_held: false,
@@ -5700,6 +5827,9 @@ fn build_command(
                     error: err,
                 });
             }
+            if thread.link_origin.as_ref().is_some_and(|o| o.fenced) {
+                anyhow::bail!("{HANDOFF_STILL_FENCED}");
+            }
             let has_active_run = thread.active_run_id.is_some()
                 || ProjectionStore::list_runs(tx, &thread_id)?
                     .iter()
@@ -5887,6 +6017,101 @@ fn preview_text(text: &str) -> String {
     } else {
         preview
     }
+}
+
+const HANDOFF_STILL_FENCED: &str =
+    "This thread arrived over a limited link. Its user here makes it a normal thread before it can move on.";
+
+fn resolve_handoff_origin(
+    payload: &HandoffTransferPayload,
+    local_env: &EnvironmentId,
+    effective_ceiling: RuntimeMode,
+    caller_link_origin: Option<&LinkOrigin>,
+) -> (Option<LinkOrigin>, EnvironmentId, Option<LinkOrigin>) {
+    let payload_origin_fenced = payload.thread.link_origin.as_ref().is_some_and(|o| o.fenced);
+    let source_env = caller_link_origin
+        .map(|o| o.source_environment_id.clone())
+        .or_else(|| {
+            payload
+                .thread
+                .handoff
+                .as_ref()
+                .map(|h| h.source_environment_id.clone())
+        })
+        .unwrap_or_else(|| local_env.clone());
+    let caller_is_fenced = effective_ceiling != RuntimeMode::FullAccess
+        || caller_link_origin.is_some_and(|o| o.fenced);
+    let effective_origin = match caller_link_origin {
+        Some(origin) => Some(LinkOrigin {
+            source_environment_id: origin.source_environment_id.clone(),
+            link_id: origin.link_id.clone(),
+            fenced: caller_is_fenced || payload_origin_fenced,
+        }),
+        None => match payload.thread.link_origin.as_ref() {
+            Some(origin) => Some(LinkOrigin {
+                source_environment_id: origin.source_environment_id.clone(),
+                link_id: origin.link_id.clone(),
+                fenced: origin.fenced || effective_ceiling != RuntimeMode::FullAccess,
+            }),
+            None if effective_ceiling != RuntimeMode::FullAccess => Some(LinkOrigin {
+                source_environment_id: source_env.clone(),
+                link_id: PeerLinkId::new(format!("handoff:{}", payload.handoff_id)),
+                fenced: true,
+            }),
+            None => None,
+        },
+    };
+    let caller_fencing = caller_is_fenced.then(|| effective_origin.clone()).flatten();
+    (effective_origin, source_env, caller_fencing)
+}
+
+fn check_handoff_target_env(payload: &HandoffTransferPayload, local_env: &EnvironmentId) -> Result<()> {
+    if let Some(ref handoff) = payload.thread.handoff
+        && matches!(
+            handoff.status,
+            ThreadHandoffStatus::Offered
+                | ThreadHandoffStatus::Transferring
+                | ThreadHandoffStatus::Released
+        )
+        && &handoff.target_environment_id != local_env
+    {
+        anyhow::bail!(
+            "handoff {} targets environment {}, not {local_env}",
+            payload.handoff_id,
+            handoff.target_environment_id
+        );
+    }
+    Ok(())
+}
+
+fn check_handoff_existing_thread(
+    existing: &ThreadShell,
+    incoming_fencing: Option<&LinkOrigin>,
+    source_env: &EnvironmentId,
+) -> Result<()> {
+    if existing.link_origin.as_ref().is_some_and(|o| o.fenced)
+        && let Some(err) = check_link_origin_for_thread(incoming_fencing, existing)
+    {
+        anyhow::bail!("{err}");
+    }
+    if let Some(origin) = incoming_fencing {
+        match existing.handoff.as_ref() {
+            Some(handoff) if handoff.status == ThreadHandoffStatus::Released => {
+                if &handoff.target_environment_id != source_env {
+                    anyhow::bail!(
+                        "fenced handback from {source_env} does not match released target {}",
+                        handoff.target_environment_id
+                    );
+                }
+            }
+            _ => {
+                if let Some(err) = check_link_origin_for_thread(Some(origin), existing) {
+                    anyhow::bail!("{err}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_link_origin_for_thread(

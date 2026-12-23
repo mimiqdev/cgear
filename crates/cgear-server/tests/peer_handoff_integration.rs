@@ -1131,6 +1131,45 @@ async fn phase3_peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
         .json()?;
     let link_id_b_to_a = link_b_to_a["id"].as_str().unwrap().to_owned();
 
+    // A limited link cannot be forwarded without local consent.
+    let base = format!("{}/api/threads/{handoff_thread_id}/handoff", srv_b.base_url);
+    let refused = client.post(&format!("{base}/start"))
+        .bearer_auth(&srv_b.admin_token)
+        .json(&json!({
+            "linkId": link_id_b_to_a,
+            "targetProjectId": project_a,
+            "mode": "conversation-only"
+        }))
+        .send().await?;
+    assert_eq!(refused.status(), 403);
+    assert_eq!(refused.json::<Value>()?["code"], "handoff_origin_fenced");
+    let origin = &b_handoff_detail["thread"]["linkOrigin"];
+    assert_eq!(origin["fenced"], true);
+    let adopt_url = format!("{base}/adopt");
+    let body = json!({"linkId": origin["linkId"]});
+    let restricted = client.post(&adopt_url)
+        .bearer_auth(&srv_b.admin_token)
+        .header("x-cgear-mode-limit", "auto-accept-edits")
+        .json(&body).send().await?;
+    assert_eq!(restricted.status(), 403);
+    let stale = client.post(&adopt_url)
+        .bearer_auth(&srv_b.admin_token)
+        .json(&json!({"linkId":"stale"})).send().await?;
+    assert_eq!(stale.status(), 409);
+    let mut previous = None;
+    for _ in 0..2 {
+        let adopted: Value = client.post(&adopt_url)
+            .bearer_auth(&srv_b.admin_token)
+            .json(&body).send().await?.error_for_status()?.json()?;
+        assert_eq!(adopted["linkOrigin"]["fenced"], false);
+        assert_eq!(adopted["linkOrigin"]["linkId"], origin["linkId"]);
+        assert_eq!(adopted["runtimeMode"], "approval-required");
+        if let Some(first) = previous {
+            assert_eq!(first, adopted);
+        }
+        previous = Some(adopted);
+    }
+
     let handback: Value = client
         .post(&format!(
             "{}/api/threads/{handoff_thread_id}/handoff/start",

@@ -70,3 +70,7 @@
 3. **协议与 schema 中的遗留字段**：`threads.active_provider_thread_id` / `ThreadShell.activeProviderThreadId` 因本轮不改协议与 schema 仍保留且不再由 `native_turn_id` 写入，后续可在协议/schema 清理批次统一移除或重构为明确的只读投影。
 4. **损坏原生线程自动重建**：上游 `ProviderTurnStartService` 在 `providerThread.status === "error"` 时对非 live 会话走 `opensFreshSession` 清空损坏的原生 ID；本轮按需求在 `status = 'error'` 时保留恢复尝试，若底层 provider 会话确已失效，仍依赖适配器内部回退逻辑或后续单独对齐坏会话恢复策略。
 5. **跨 crate 端到端与 UI/服务验证**：本轮未修改也未运行 `cgear-provider-*`、`cgear-server` 或 NSH UI；真实 CLI（`pi`/`codex`/`agy`）的恢复与重启验收需在独立测试环境补测。
+
+## 集成结果（2026-12-23）
+
+主线 `450f239` 集成 `d87234e`，保留 A56 打开会话前的文件检查。与 A22 一起复跑 Rust 全工作区 124 项通过。隔离 release 进程重启仅验证 Goal 续跑，原生句柄参数通过模拟适配器验证，真实 CLI 仍待验收。

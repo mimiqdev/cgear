@@ -315,6 +315,7 @@ pub async fn peer_post_handoff_receive(
     base_url: &str,
     token: &str,
     payload: &cgear_contracts::HandoffTransferPayload,
+    mode_limit: RuntimeMode,
 ) -> Result<cgear_contracts::ThreadHandoffRecord> {
     let url = format!(
         "{}/api/peer/handoff/receive",
@@ -324,6 +325,7 @@ pub async fn peer_post_handoff_receive(
         .post(&url)
         .timeout(HANDOFF_HTTP_TIMEOUT)
         .bearer_auth(token)
+        .header(HEADER_MODE_LIMIT, runtime_mode_to_str(mode_limit))
         .json(payload)
         .send()
         .await
@@ -331,10 +333,11 @@ pub async fn peer_post_handoff_receive(
     let status = response.status();
     let text = response.text();
     if !response.is_success() {
-        bail!(
-            "peer {base_url} rejected handoff receive: {}",
+        let status_code = StatusCode::from_u16(status)?;
+        return Err(anyhow::anyhow!(
+            "peer {base_url} rejected handoff receive (HTTP {status}): {}",
             extract_error_body(status, &text)
-        );
+        ).context(status_code));
     }
     serde_json::from_str(&text)
         .with_context(|| format!("invalid handoff record JSON from {base_url}"))

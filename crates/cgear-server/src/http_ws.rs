@@ -1146,6 +1146,10 @@ pub fn build_router(state: AppState) -> Router {
             post(handoff::post_handoff_start),
         )
         .route(
+            "/api/threads/{thread_id}/handoff/adopt",
+            post(handoff::post_handoff_adopt),
+        )
+        .route(
             "/api/threads/{thread_id}/handoff/cancel",
             post(handoff::post_handoff_cancel),
         )
