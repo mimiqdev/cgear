@@ -289,7 +289,7 @@ test("supports keyboard wrapping selection and restores focus to the trigger on 
     await app.keyboard.press("Enter");
     await app.waitFor("id:branch-search");
     await app.waitFor("id:branch-current-badge-alpha");
-    expect(app.shows("id:branch-source-badge-local-main")).toBe(true);
+    expect(app.shows("id:branch-source-badge-default-main")).toBe(true);
 
     // Current alpha is first; ArrowUp wraps to the last local ref main.
     await app.keyboard.press("ArrowUp");
@@ -496,6 +496,22 @@ test("shows checkout errors in place and supports creating a new branch", async 
     await app.press("id:branch-toolbar-trigger");
     await app.waitFor("id:branch-search");
     await app.waitFor("id:branch-current-badge-feature/new");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("linked worktree branch reports its checkout path without switching the active thread", async () => {
+  const app = await openFixture();
+  try {
+    await app.press("id:fixture-select-a1");
+    await app.waitUntil(() => lastRequestText(app).startsWith("env-a|t-a1|"));
+    await app.press("id:branch-toolbar-trigger");
+    await app.waitFor("id:branch-source-badge-worktree-feature/002");
+    await app.press("id:branch-toolbar-option-feature/002");
+    await app.waitUntil(() => app.texts().some(t => t.includes("Already checked out at /tmp/other tree")));
+    expect(app.texts().some(t => t.includes("|feature/002|checkout"))).toBe(false);
+    expect(app.shows("id:branch-search")).toBe(true);
   } finally {
     app.dispose();
   }

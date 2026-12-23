@@ -186,8 +186,10 @@ pub struct GitBranchInfo {
     pub name: String,
     #[serde(default)]
     pub current: bool,
+    pub is_default: bool,
+    pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream: Option<String>,
+    pub upstream_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
     #[serde(default)]

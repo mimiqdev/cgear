@@ -650,8 +650,8 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
   const vcsBranches: GitBranchesSnapshot = {
     current: "main",
     branches: [
-      { name: "main", current: true, upstream: "origin/main", headSha: "abc123" },
-      { name: "feature", current: false, upstream: "origin/feature" },
+      { name: "main", current: true, isDefault: false, worktreePath: null, upstreamRef: "origin/main", headSha: "abc123" },
+      { name: "feature", current: false, isDefault: false, worktreePath: null, upstreamRef: "origin/feature" },
     ],
   };
   const diff: GitFilePatch = {
@@ -977,8 +977,8 @@ test("Phase 4 VCS RPC helpers target exact routes and bodies", async () => {
   const branchesSnapshot: GitBranchesSnapshot = {
     current: "main",
     branches: [
-      { name: "main", current: true, upstream: "origin/main", headSha: "abc" },
-      { name: "feature", current: false },
+      { name: "main", current: true, isDefault: false, worktreePath: null, upstreamRef: "origin/main", headSha: "abc" },
+      { name: "feature", current: false, isDefault: false, worktreePath: null },
     ],
   };
   const originalFetch = globalThis.fetch;
@@ -2169,10 +2169,10 @@ test("phase 1 git, diff, commits, stacked action, and PR CI runtime helpers", as
       return json({
         current: "feat/demo",
         branches: [
-          { name: "feat/demo", current: true, isRemote: false },
+          { name: "feat/demo", current: true, isDefault: false, worktreePath: null, isRemote: false },
           {
             name: "origin/feat/demo",
-            current: false,
+            current: false, isDefault: false, worktreePath: null,
             isRemote: true,
             remoteName: "origin",
           },
@@ -2711,7 +2711,7 @@ test("A62 & A64: fetchVcsBranches refKind/cursor/refresh and fetchCheckpointTurn
     if (url.includes("/vcs/branches")) {
       return json({
         current: "main",
-        branches: [{ name: "origin/feat", current: false, isRemote: true, remoteName: "origin" }],
+        branches: [{ name: "origin/feat", current: false, isDefault: false, worktreePath: null, isRemote: true, remoteName: "origin" }],
         hasMore: true,
         nextCursor: 2,
         totalCount: 5,

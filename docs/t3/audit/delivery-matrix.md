@@ -85,7 +85,7 @@
 | 模块与细项 | 主责 | 状态 | 前置能力 | 可验收结果或排除依据 |
 |---|---|---|---|---|
 | [A60 Git 基本操作](review-workspace.md#L14) | 工作区 | [Web 部分已测](a60-batch1.md) | A04 | Git 状态与分支实时更新 |
-| [A62 分支选择](review-workspace.md#L16) | 工作区 | [Web 部分已测](a62-ui-batch1.md) | A60 | 本地远程分支筛选和分页 |
+| [A62 分支选择](review-workspace.md#L16) | 工作区 | [Web 部分已测](a62-ui-batch1.md) | A60 | 本地远程筛选、分页、默认分支与工作树归属已测，跨工作树切换待补 |
 | [A63 隔离工作树](review-workspace.md#L17) | 工作区 | [后端部分已测](a63-batch1.md) | A62 | 基准、分支与隔离目录选择 |
 | [B44 多仓库任务目录](review-extensions.md#L27) | 工作区 | 待建 | A63 | 多仓绑定、任务目录和清理 |
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | [范围](a64-batch1.md)与 [Web 部分已测](a64-ui-batch1.md) | B44 | 检查点按轮分仓比较与原子恢复 |

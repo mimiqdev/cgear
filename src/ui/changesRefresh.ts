@@ -41,7 +41,9 @@ export function gitBranchesFingerprint(snapshot: GitBranchesSnapshot | null): st
     snapshot.branches.map((branch) => [
       branch.name,
       branch.current,
-      branch.upstream ?? null,
+      branch.isDefault,
+      branch.worktreePath,
+      branch.upstreamRef ?? null,
       branch.headSha ?? null,
       branch.isRemote ?? false,
       branch.remoteName ?? null,

@@ -138,11 +138,7 @@ export function branchListQueryKey(refKind: GitRefKind, query: string): string {
   return JSON.stringify([refKind, query.trim()]);
 }
 
-/**
- * The server's current `refresh` flag runs `git fetch --prune`, so the toolbar
- * deliberately omits it (and `includeMatchingRemoteRefs`) and relies on the
- * list request re-reading local refs only.
- */
+/** Refresh reads local refs. Network updates belong to the separate remote refresh flow. */
 export function buildBranchListRequestOptions(input: {
   readonly refKind: GitRefKind;
   readonly query: string;
@@ -164,13 +160,13 @@ export function buildBranchListRequestOptions(input: {
 }
 
 export interface BranchRefBadge {
-  readonly kind: "current" | "local" | "remote";
+  readonly kind: "current" | "local" | "remote" | "default" | "worktree";
   readonly label: string;
   readonly tone: "accent" | "neutral" | "info";
 }
 
 export function branchRefBadge(
-  branch: Pick<GitBranchInfo, "name" | "isRemote" | "current" | "remoteName">,
+  branch: Pick<GitBranchInfo, "name" | "isRemote" | "current" | "remoteName" | "worktreePath" | "isDefault">,
   currentBranch: string | null,
 ): BranchRefBadge {
   if (isCurrentLocalBranch(branch, currentBranch)) {
@@ -184,17 +180,19 @@ export function branchRefBadge(
       tone: "info",
     };
   }
+  if (branch.worktreePath) return { kind: "worktree", label: "worktree", tone: "info" };
+  if (branch.isDefault) return { kind: "default", label: "default", tone: "neutral" };
   return { kind: "local", label: "local", tone: "neutral" };
 }
 
 export function branchRefUpstreamLabel(
-  branch: Pick<GitBranchInfo, "upstream">,
+  branch: Pick<GitBranchInfo, "upstreamRef">,
 ): string | null {
-  return normalizeBranchName(branch.upstream);
+  return normalizeBranchName(branch.upstreamRef);
 }
 
 export function branchRefAccessibilityLabel(
-  branch: Pick<GitBranchInfo, "name" | "isRemote" | "current" | "remoteName" | "upstream" | "headSha">,
+  branch: Pick<GitBranchInfo, "name" | "isRemote" | "current" | "remoteName" | "upstreamRef" | "headSha" | "isDefault" | "worktreePath">,
   currentBranch: string | null,
 ): string {
   const parts = [`Branch ${branch.name}`];
@@ -209,6 +207,8 @@ export function branchRefAccessibilityLabel(
   if (branch.isRemote === true && remoteName !== null) {
     parts.push(`remote ${remoteName}`);
   }
+  if (branch.isDefault) parts.push("default branch");
+  if (branch.worktreePath) parts.push(`checked out at ${branch.worktreePath}`);
   const upstream = branchRefUpstreamLabel(branch);
   if (upstream !== null) parts.push(`tracks ${upstream}`);
   const headSha = normalizeBranchName(branch.headSha);

@@ -185,7 +185,9 @@ export type GitRefKind = "all" | "local" | "remote";
 export interface GitBranchInfo {
   name: string;
   current: boolean;
-  upstream?: string;
+  isDefault: boolean;
+  worktreePath: string | null;
+  upstreamRef?: string;
   headSha?: string;
   isRemote?: boolean;
   remoteName?: string;

@@ -123,72 +123,72 @@ function seedDatasets(): Map<string, GitBranchInfo[]> {
   for (let index = 1; index <= 50; index += 1) {
     a1.push({
       name: `feature/${String(index).padStart(3, "0")}`,
-      current: false,
+      current: false, isDefault: false, worktreePath: index === 2 ? "/tmp/other tree" : null,
       isRemote: false,
     });
   }
   a1.push({
     name: "main",
-    current: true,
+    current: true, isDefault: false, worktreePath: null,
     isRemote: false,
-    upstream: "origin/main",
+    upstreamRef: "origin/main",
     headSha: "abc1234",
   });
   a1.push({
     name: "release/v1",
-    current: false,
+    current: false, isDefault: false, worktreePath: null,
     isRemote: false,
-    upstream: "origin/release/v1",
+    upstreamRef: "origin/release/v1",
   });
   a1.push({
     name: "origin/feature/001",
-    current: false,
+    current: false, isDefault: false, worktreePath: null,
     isRemote: true,
     remoteName: "origin",
   });
   a1.push({
     name: "origin/main",
-    current: false,
+    current: false, isDefault: false, worktreePath: null,
     isRemote: true,
     remoteName: "origin",
   });
   datasets.set("env-a:t-a1", a1);
 
   datasets.set("env-a:t-a2", [
-    { name: "alpha", current: false, isRemote: false },
+    { name: "alpha", current: false, isDefault: false, worktreePath: null, isRemote: false },
     {
       name: "feature/alpha",
-      current: false,
+      current: false, isDefault: false, worktreePath: null,
       isRemote: false,
-      upstream: "origin/feature/alpha",
+      upstreamRef: "origin/feature/alpha",
     },
     {
       name: "main",
-      current: true,
+      current: true, isDefault: true, worktreePath: null,
       isRemote: false,
-      upstream: "origin/main",
+      upstreamRef: "origin/main",
       headSha: "abc1234",
     },
     {
       name: "origin/alpha",
-      current: false,
+      current: false, isDefault: false, worktreePath: null,
       isRemote: true,
       remoteName: "origin",
     },
     {
       name: "origin/main",
-      current: false,
+      current: false, isDefault: false, worktreePath: null,
       isRemote: true,
       remoteName: "origin",
     },
   ]);
 
   datasets.set("env-b:t-a2", [
-    { name: "beta-main", current: true, isRemote: false },
-    { name: "beta-feature", current: false, isRemote: false },
+    { name: "beta-main", current: true, isDefault: false, worktreePath: null, isRemote: false },
+    { name: "beta-feature", current: false, isDefault: false, worktreePath: null, isRemote: false },
     {
       name: "origin/beta-main",
-      current: false,
+      current: false, isDefault: false, worktreePath: null,
       isRemote: true,
       remoteName: "origin",
     },
@@ -282,7 +282,7 @@ export function BranchToolbarFixture() {
     const existing = list.find((branch) => !branch.isRemote && branch.name === branchName);
     if (existing === undefined) {
       if (!create) return;
-      list.push({ name: branchName, current: false, isRemote: false });
+      list.push({ name: branchName, current: false, isDefault: false, worktreePath: null, isRemote: false });
     }
     for (const branch of list) {
       if (!branch.isRemote) branch.current = branch.name === branchName;
@@ -434,7 +434,7 @@ export function BranchToolbarFixture() {
     const list = datasets.get(`${envId}:${threadId}`);
     if (list === undefined) return;
     if (!list.some((branch) => branch.isRemote !== true && branch.name === "hotfix/new")) {
-      list.unshift({ name: "hotfix/new", current: false, isRemote: false });
+      list.unshift({ name: "hotfix/new", current: false, isDefault: false, worktreePath: null, isRemote: false });
     }
     pushAction("add-local-branch");
   };

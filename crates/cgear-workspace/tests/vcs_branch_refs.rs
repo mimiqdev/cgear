@@ -706,3 +706,33 @@ fn unicode_search_matches_localized_case_and_composed_forms() {
         assert_eq!(snapshot.total_count, expected.len());
     }
 }
+
+#[test]
+fn branch_metadata_survives_pagination_and_linked_worktree_path_separators() {
+    let dir = TestDir::new("worktree-metadata");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let head = commit_empty_at(&repo, "2026-01-01T00:00:00Z", "base");
+    git(&repo, &["remote", "add", "origin", "../remote"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/main", &head]);
+    git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+    git(&repo, &["branch", "-u", "origin/main", "main"]);
+    let other = dir.join("linked\tworktree\nsecond line ");
+    git(&repo, &["worktree", "add", "-b", "side", other.to_str().unwrap()]);
+    let page = |root: &Path, cursor| {
+        git_list_branches_paged(root, GitRefKind::Local, None, cursor, 1, false, false)
+            .unwrap().branches.remove(0)
+    };
+    let main = page(&repo, 0);
+    assert!(main.is_default && main.current);
+    assert_eq!(main.upstream_ref.as_deref(), Some("origin/main"));
+    let side = page(&repo, 1);
+    assert!(!side.is_default && !side.current);
+    assert_eq!(side.worktree_path.as_deref(), other.canonicalize().unwrap().to_str());
+    assert!(page(&other, 0).current);
+    assert_eq!(page(&other, 1).worktree_path, main.worktree_path);
+    let remote = git_list_branches_paged(&repo, GitRefKind::Remote, None, 0, 0, false, true).unwrap();
+    assert!(remote.branches[0].is_default && remote.branches[0].worktree_path.is_none());
+    git(&repo, &["worktree", "remove", other.to_str().unwrap()]);
+    assert!(page(&repo, 1).worktree_path.is_none());
+}

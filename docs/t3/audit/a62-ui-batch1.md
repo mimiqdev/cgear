@@ -112,3 +112,10 @@
 3. **真实浏览器/指针与物理输入法实测**：
    - 只运行 NSH 无头测试与假数据；未运行隔离 Chromium/Web 打包或真实触摸/鼠标 `pressOutside` 焦点行为、真实 IME 组合（`compose` 在 Linux 无头不支持，仅代码路径守卫）、真实网络延迟/断网重连与 `Popover` 退出动画下的焦点时序。
    - 未运行其他 NSH 套件与 Rust 测试；未改共享审计矩阵/路线图状态，待协调者统一更新。
+
+## 2026-12-24 分支归属补验
+
+对照 T3 `739704f1` 的 `apps/server/src/vcs/GitVcsDriverCore.ts` 9968–10012 与 `apps/web/src/components/BranchPicker.tsx` 229–240。此前记录中的 refresh 隐式 fetch 和仅 ASCII 检索已由服务端批次修正。
+
+- Rust 和 NSH 分支契约统一为 `isDefault`、`worktreePath` 和 `upstreamRef`。Git 本地引用用 NUL 分隔记录保留含换行和制表符的路径。界面按当前、关联工作树、远程、默认、本地显示徽标。选择已在别处检出的分支会提示路径并保留当前工作区。T3 的直接切换工作树仍待 A63 绑定能力。
+- 真实 Git 分支测试 7 项，工作区与服务端集成 23 项，NSH 全量 499 项，隔离 Chromium approval 91 项通过。第二页的关联工作树与第一页的默认分支同时显示，点击后原检出仍为 main。尚未覆盖 detached HEAD 操作占用和仓库级标志。

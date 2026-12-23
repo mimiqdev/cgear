@@ -859,7 +859,6 @@ pub fn git_discard_file(
 struct BranchEntry {
     info: GitBranchInfo,
     last_commit: i64,
-    is_default: bool,
 }
 
 /// Fold a ref-name query the way upstream `foldRefSearchText` does: lowercase, then turn
@@ -1076,7 +1075,7 @@ pub fn git_list_branches_paged(
 
     let args = [
         "for-each-ref",
-        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname:short)",
+        "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream:short)%09%(objectname:short)%09%(worktreepath)%00",
         "refs/heads",
         "refs/remotes",
     ];
@@ -1094,14 +1093,14 @@ pub fn git_list_branches_paged(
     let mut seen_locals = HashSet::new();
     let mut seen_remotes = HashSet::new();
 
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 4 {
-            continue;
-        }
+    // Worktree paths can contain tabs and newlines. Git adds one LF after
+    // each NUL-terminated record. Only the first five tabs are separators.
+    for record in output.stdout.split(|byte| *byte == 0) {
+        let record = record.strip_prefix(b"\n").unwrap_or(record);
+        if record.is_empty() { continue; }
+        let line = String::from_utf8_lossy(record);
+        let fields: Vec<&str> = line.splitn(6, '\t').collect();
+        if fields.len() != 6 { continue; }
         let full_ref = fields[0];
         if full_ref.is_empty() || !fields[2].trim().is_empty() {
             continue;
@@ -1126,13 +1125,14 @@ pub fn git_list_branches_paged(
                 info: GitBranchInfo {
                     name: name.to_owned(),
                     current: current.as_deref() == Some(name),
-                    upstream,
+                    upstream_ref: upstream,
+                    is_default: default_branch.as_deref() == Some(name),
+                    worktree_path: (!fields[5].is_empty()).then(|| fields[5].to_owned()),
                     head_sha,
                     is_remote: false,
                     remote_name: None,
                 },
                 last_commit,
-                is_default: default_branch.as_deref() == Some(name),
             });
             continue;
         }
@@ -1167,13 +1167,14 @@ pub fn git_list_branches_paged(
             info: GitBranchInfo {
                 name: remote_ref.to_owned(),
                 current: false,
-                upstream: None,
+                upstream_ref: None,
+                is_default,
+                worktree_path: None,
                 head_sha,
                 is_remote: true,
                 remote_name,
             },
             last_commit,
-            is_default,
         });
     }
 
@@ -1188,7 +1189,7 @@ pub fn git_list_branches_paged(
     for entry in locals {
         if entry.info.current {
             current_locals.push(entry);
-        } else if entry.is_default {
+        } else if entry.info.is_default {
             default_locals.push(entry);
         } else {
             other_locals.push(entry);
@@ -1209,7 +1210,7 @@ pub fn git_list_branches_paged(
                     continue;
                 }
             }
-            if entry.is_default {
+            if entry.info.is_default {
                 default_remotes.push(entry);
             } else {
                 other_remotes.push(entry);

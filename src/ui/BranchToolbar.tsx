@@ -527,6 +527,10 @@ export function BranchToolbar(props: BranchToolbarProps) {
       handleOpenChange(false, "select");
       return;
     }
+    if (!branch.isRemote && branch.worktreePath) {
+      actionError.set(`Already checked out at ${branch.worktreePath}. Refresh if the worktree has moved.`);
+      return;
+    }
     const actionToken = ++actionGeneration;
     busy.set(true);
     actionError.set(null);

@@ -34,7 +34,7 @@ function makeStatus(overrides: Partial<GitStatusSnapshot> = {}): GitStatusSnapsh
 function makeBranches(overrides: Partial<GitBranchesSnapshot> = {}): GitBranchesSnapshot {
   return {
     current: "main",
-    branches: [{ name: "main", current: true, upstream: "origin/main" }],
+    branches: [{ name: "main", current: true, isDefault: false, worktreePath: null, upstreamRef: "origin/main" }],
     ...overrides,
   };
 }
@@ -90,7 +90,7 @@ describe("changesRefresh", () => {
         branches,
         makeBranches({
           branches: [
-            { name: "main", current: true, upstream: "origin/feature" },
+            { name: "main", current: true, isDefault: false, worktreePath: null, upstreamRef: "origin/feature" },
           ],
         }),
       ),

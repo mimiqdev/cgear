@@ -54,13 +54,13 @@ function makeNetwork() {
     "t-a": {
       current: "main",
       branches: [
-        { name: "main", current: true },
-        { name: "feature", current: false },
+        { name: "main", current: true, isDefault: false, worktreePath: null },
+        { name: "feature", current: false, isDefault: false, worktreePath: null },
       ],
     },
     "t-b": {
       current: "other",
-      branches: [{ name: "other", current: true }],
+      branches: [{ name: "other", current: true, isDefault: false, worktreePath: null }],
     },
   };
   const checkpoints: Record<string, CheckpointRecord[]> = {
@@ -166,8 +166,8 @@ test("background polling refreshes status and branches, pauses while hidden, and
     net.branches["t-a"] = {
       current: "feature",
       branches: [
-        { name: "main", current: false },
-        { name: "feature", current: true },
+        { name: "main", current: false, isDefault: false, worktreePath: null },
+        { name: "feature", current: true, isDefault: false, worktreePath: null },
       ],
     };
     await app.clock!.runFor(CHANGES_AUTO_REFRESH_INTERVAL_MS);
@@ -191,7 +191,7 @@ test("background polling refreshes status and branches, pauses while hidden, and
     net.statuses["t-a"] = { ...net.statuses["t-a"]!, branch: "resumed" };
     net.branches["t-a"] = {
       current: "resumed",
-      branches: [{ name: "resumed", current: true }],
+      branches: [{ name: "resumed", current: true, isDefault: false, worktreePath: null }],
     };
     await app.setLifecycle("active");
     await app.waitUntil(() => app.texts().some((text) => text.includes("resumed")));
@@ -286,7 +286,7 @@ test("thread switches and late responses cannot overwrite newer state", async ()
     net.statuses["t-a"] = { ...net.statuses["t-a"]!, branch: "newer" };
     net.branches["t-a"] = {
       current: "newer",
-      branches: [{ name: "newer", current: true }],
+      branches: [{ name: "newer", current: true, isDefault: false, worktreePath: null }],
     };
     await app.press("id:vcs-refresh");
     await app.waitUntil(() => app.texts().some((text) => text.includes("newer")));

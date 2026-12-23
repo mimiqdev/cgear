@@ -139,22 +139,22 @@ function makeNetwork() {
     "t-review": {
       current: "feature",
       branches: [
-        { name: "feature", current: true },
-        { name: "main", current: false },
+        { name: "feature", current: true, isDefault: false, worktreePath: null },
+        { name: "main", current: false, isDefault: false, worktreePath: null },
       ],
     },
     "t-other": {
       current: "other",
-      branches: [{ name: "other", current: true }],
+      branches: [{ name: "other", current: true, isDefault: false, worktreePath: null }],
     },
   };
   const allBranches: GitBranchesSnapshot = {
     current: "feature",
     branches: [
-      { name: "feature", current: true },
-      { name: "main", current: false },
-      { name: "release", current: false },
-      { name: "origin/main", current: false, isRemote: true, remoteName: "origin" },
+      { name: "feature", current: true, isDefault: false, worktreePath: null },
+      { name: "main", current: false, isDefault: false, worktreePath: null },
+      { name: "release", current: false, isDefault: false, worktreePath: null },
+      { name: "origin/main", current: false, isDefault: false, worktreePath: null, isRemote: true, remoteName: "origin" },
     ],
   };
   const checkpoints: Record<string, CheckpointRecord[]> = {

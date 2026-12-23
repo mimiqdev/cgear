@@ -418,12 +418,25 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       const refs = Array.from({length: 53}, (_, i) => "create refs/heads/page-" + String(i).padStart(2, "0") + " HEAD");
       refs.push("create refs/heads/café HEAD", "create refs/remotes/origin/remote-only HEAD");
       execFileSync("git", ["update-ref", "--stdin"], {cwd: projectDir, input: refs.join("\n") + "\n"});
+      const linked = path.join(projectDir, ".git", "verify linked");
+      git("worktree", "add", linked, "page-52");
+      git("update-ref", "refs/remotes/origin/page-00", "HEAD");
+      git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/page-00");
       const trigger = client.getByTestId("branch-toolbar-trigger");
       await trigger.click();
       await client.getByTestId("branch-load-more").click();
       await client.getByTestId("branch-toolbar-option-page-52").waitFor();
       record("branch-page", await client.getByTestId(/^branch-toolbar-option-/).count() === 56,
         "all 56 local branches across two pages");
+      await client.getByTestId("branch-source-badge-default-page-00").waitFor();
+      await client.getByTestId("branch-source-badge-worktree-page-52").waitFor();
+      await client.getByTestId("branch-toolbar-option-page-52").click();
+      await client.getByText(/Already checked out at .*verify linked/).waitFor();
+      record("branch-ownership", gitRead("branch", "--show-current") === "main",
+        "default and linked checkout badges survive pagination and preserve the current workspace");
+      git("worktree", "remove", linked);
+      git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD");
+      git("update-ref", "-d", "refs/remotes/origin/page-00");
       await client.getByTestId("branch-filter-remote").click();
       await client.getByTestId("branch-source-badge-remote-origin/remote-only").waitFor();
       record("branch-remote", await client.getByTestId(/^branch-toolbar-option-/).count() === 1,

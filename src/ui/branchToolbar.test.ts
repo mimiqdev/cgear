@@ -28,7 +28,7 @@ function branch(
 ): GitBranchInfo {
   return {
     name,
-    current: false,
+    current: false, isDefault: false, worktreePath: null,
     ...overrides,
   };
 }
@@ -108,7 +108,7 @@ describe("branch toolbar ordering", () => {
     // Remote booleans never mark a remote ref as current; missing default/worktree
     // fields are not fabricated into badges or ordering tiers.
     const remoteCurrent = snapshot([
-      branch("origin/current", { isRemote: true, current: true, remoteName: "origin" }),
+      branch("origin/current", { isRemote: true, current: true, isDefault: false, worktreePath: null, remoteName: "origin" }),
       branch("main"),
       branch("feature/z"),
     ]);
@@ -251,8 +251,8 @@ describe("branch toolbar pagination", () => {
 describe("branch toolbar labels, keyboard, and focus", () => {
   test("labels source/current state and only reports provided upstream/head fields", () => {
     const main = branch("main", {
-      current: true,
-      upstream: "origin/main",
+      current: true, isDefault: false, worktreePath: null,
+      upstreamRef: "origin/main",
       headSha: "abc1234",
     });
     expect(branchRefBadge(main, "main")).toEqual({
