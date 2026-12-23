@@ -19,12 +19,12 @@ use cgear_contracts::{
     GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitRefKind,
     GitStackedActionRequest, GitStackedActionResult,
     GitStatusSnapshot, IgnoredFilesResult, OrchestrationCommand, ProjectId,
-    ProjectScriptsSnapshot,
+    ProjectScriptSettings, ProjectScriptsSnapshot, SaveProjectScriptsRequest,
     PullRequestCreateRequest, PullRequestInfo, RunId, RunRecord, TerminalCreateRequest, TerminalId,
     TerminalSessionInfo, ThreadId, ThreadPullRequestSnapshot, ThreadSearchResult, ThreadTurnDiff,
     VcsDiffSnapshot,
 };
-use cgear_core::{CheckpointEngine, ProjectionStore};
+use cgear_core::{CheckpointEngine, ProjectionStore, SettingsStore};
 use cgear_workspace::{checkpoint, filesystem, forge, vcs};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1259,13 +1259,65 @@ pub(crate) async fn get_project_scripts(
     Path(thread_id): Path<String>,
 ) -> ApiResult<ProjectScriptsSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let snapshot =
+    let tid = ThreadId::new(thread_id);
+    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let settings = {
+        let db = state.db();
+        let thread = ProjectionStore::get_thread_shell(db.connection(), &tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found("Thread not found"))?;
+        SettingsStore::get_project_scripts(db.connection(), &thread.project_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    let mut snapshot =
         tokio::task::spawn_blocking(move || filesystem::discover_project_scripts(root))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?
             .map_err(|err| map_workspace_err("fs_error", err))?;
+    snapshot.revision = settings.revision;
+    snapshot.scripts.retain(|entry| !settings.scripts.iter().any(|s| s.name == entry.name));
+    snapshot.scripts.splice(..0, settings.scripts);
     Ok(Json(snapshot))
+}
+
+pub(crate) async fn save_project_scripts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<SaveProjectScriptsRequest>, JsonRejection>,
+) -> ApiResult<ProjectScriptSettings> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    if request.scripts.len() > 100 {
+        return Err(ApiError::bad_request("At most 100 project scripts are allowed"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for script in &request.scripts {
+        let suffix = script.id.strip_prefix("settings:").unwrap_or_default();
+        if script.source != "settings" || suffix.is_empty() || script.id.len() > 100
+            || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !ids.insert(&script.id) || !names.insert(&script.name)
+            || script.name.trim().is_empty() || script.name != script.name.trim()
+            || script.name.chars().any(char::is_control) || script.name.chars().count() > 100
+            || script.command.trim().is_empty() || script.command.contains('\0')
+            || script.command.chars().count() > 16_384
+            || script.options.preview_url.as_ref().is_some_and(|url| url.len() > 2048 || url.chars().any(char::is_control))
+        {
+            return Err(ApiError::bad_request("Invalid or duplicate project script"));
+        }
+    }
+    let mut db = state.db();
+    let tx = db.connection_mut().transaction().map_err(|err| ApiError::internal(err.to_string()))?;
+    let thread = ProjectionStore::get_thread_shell(&tx, &ThreadId::new(thread_id))
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Thread not found"))?;
+    let next = SettingsStore::save_project_scripts(&tx, &thread.project_id, request)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "scripts_changed",
+            "Project scripts changed. Reload before saving.".to_owned(), false))?;
+    tx.commit().map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(next))
 }
 
 pub(crate) async fn post_terminal_create(

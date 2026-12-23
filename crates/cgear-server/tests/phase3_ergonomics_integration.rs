@@ -484,5 +484,67 @@ async fn phase3_ergonomics_http_routes() {
     assert_eq!(scripts["scripts"][0]["command"], "cargo test");
     assert_eq!(scripts["scripts"][0]["source"], "cgear");
 
+    assert_eq!(scripts["revision"], "");
+    let path = "/api/threads/t-p3-search/scripts";
+    let entry = json!({"id":"settings:test", "source":"settings", "name":"Test",
+                       "command":"echo override", "icon":"test", "runOnWorktreeCreate":false});
+    let change = json!({"expectedRevision":"", "scripts":[entry]});
+    let reader = create_invite(
+        &mut orchestrator.db().lock().unwrap(), None,
+        vec![cgear_contracts::AuthScope::OrchestrationRead], RuntimeMode::FullAccess, 300,
+    ).unwrap();
+    let (_, session) = http_request(addr, "POST", "/api/pairing/exchange", None,
+        Some(&json!({"code":reader.code, "deviceLabel":"scripts-reader"}))).await;
+    let read_token = session["accessToken"].as_str().unwrap();
+    assert_eq!(http_request(addr, "POST", path, Some(read_token), Some(&change)).await.0, 403);
+
+    for invalid in [
+        json!({"expectedRevision":"", "scripts":[entry,entry]}),
+        json!({"expectedRevision":"", "scripts":[scripts["scripts"][0]]}),
+        json!({"expectedRevision":"", "scripts":[entry], "projectId":new_project_id}),
+    ] {
+        assert_eq!(http_request(addr, "POST", path, Some(&token), Some(&invalid)).await.0, 400);
+    }
+    let (a, b) = tokio::join!(
+        http_request(addr, "POST", path, Some(&token), Some(&change)),
+        http_request(addr, "POST", path, Some(&token), Some(&change))
+    );
+    assert!(matches!((a.0, b.0), (200, 409) | (409, 200)), "{a:?} {b:?}");
+    let (status, merged) = http_request(addr, "GET", path, Some(read_token), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(merged["scripts"][0], entry);
+    assert_ne!(merged["revision"], "");
+    assert_eq!(merged["scripts"].as_array().unwrap().iter().filter(|s| s["name"] == "Test").count(), 1);
+    let (_, same_project) = http_request(addr, "GET", "/api/threads/t-p3-wt/scripts", Some(&token), None).await;
+    assert_eq!(same_project["revision"], merged["revision"]);
+    assert_eq!(same_project["scripts"][0], entry);
+    let other = cgear_core::SettingsStore::get_project_scripts(
+        orchestrator.db().lock().unwrap().connection(), &cgear_contracts::ProjectId::new(new_project_id),
+    ).unwrap();
+    assert!(other.scripts.is_empty());
+    let owner = cgear_contracts::ProjectId::new(project_id);
+    {
+        let reopened = Database::open(temp.path().join("cgear.db")).unwrap();
+        let persisted = cgear_core::SettingsStore::get_project_scripts(reopened.connection(), &owner).unwrap();
+        assert_eq!(persisted.revision, merged["revision"]);
+        assert_eq!(persisted.scripts[0].command, "echo override");
+    }
+    let clear = json!({"expectedRevision":merged["revision"], "scripts":[]});
+    assert_eq!(http_request(addr, "POST", path, Some(&token), Some(&clear)).await.0, 200);
+    let (_, restored) = http_request(addr, "GET", path, Some(&token), None).await;
+    assert_eq!(restored["scripts"], scripts["scripts"]);
+    assert_eq!(http_request(addr, "POST", path, Some(&token), Some(&change)).await.0, 409);
+
+    let deletion = orchestrator.dispatch(OrchestrationCommand::ProjectDelete {
+        command_id: CommandId::generate(),
+        project_id: owner.clone(),
+    }).await.unwrap();
+    assert_eq!(deletion.status, cgear_contracts::CommandReceiptStatus::Accepted);
+    let deleted = cgear_core::SettingsStore::get_project_scripts(
+        orchestrator.db().lock().unwrap().connection(), &owner,
+    ).unwrap();
+    assert!(deleted.revision.is_empty());
+    assert_eq!(http_request(addr, "POST", path, Some(&token), Some(&change)).await.0, 404);
+
     server_handle.abort();
 }

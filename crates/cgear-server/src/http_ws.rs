@@ -1312,7 +1312,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/threads/{thread_id}/scripts",
-            get(workspace_api::get_project_scripts),
+            get(workspace_api::get_project_scripts).post(workspace_api::save_project_scripts),
         )
         .route(
             "/api/threads/{thread_id}/terminals",

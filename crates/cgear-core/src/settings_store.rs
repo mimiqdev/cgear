@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use cgear_contracts::{
+    ProjectId, ProjectScriptSettings, SaveProjectScriptsRequest,
     IsoDateTime, McpServerConfig, McpTransport, ModelSelection, RuntimeMode,
     ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, WorkspaceMode,
 };
@@ -13,6 +14,44 @@ const SERVER_SETTINGS_KEY: &str = "server";
 pub struct SettingsStore;
 
 impl SettingsStore {
+    pub fn project_scripts_key(project_id: &ProjectId) -> String {
+        format!("project_scripts:{}", project_id.as_str())
+    }
+
+    pub fn get_project_scripts(conn: &Connection, project_id: &ProjectId) -> Result<ProjectScriptSettings> {
+        let raw: Option<String> = conn.query_row(
+            "SELECT value_json FROM server_settings WHERE key = ?1",
+            [Self::project_scripts_key(project_id)],
+            |row| row.get(0),
+        ).optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(ProjectScriptSettings { revision: String::new(), scripts: Vec::new() }),
+        }
+    }
+
+    pub fn save_project_scripts(
+        tx: &rusqlite::Transaction<'_>,
+        project_id: &ProjectId,
+        request: SaveProjectScriptsRequest,
+    ) -> Result<Option<ProjectScriptSettings>> {
+        if Self::get_project_scripts(tx, project_id)?.revision != request.expected_revision {
+            return Ok(None);
+        }
+        // Retain the revision even after the last override is removed.
+        let next = ProjectScriptSettings {
+            revision: uuid::Uuid::new_v4().to_string(),
+            scripts: request.scripts,
+        };
+        tx.execute(
+            "INSERT INTO server_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+            params![Self::project_scripts_key(project_id), serde_json::to_string(&next)?, IsoDateTime::now().as_str()],
+        )?;
+        Ok(Some(next))
+    }
+
     pub fn get_server_settings(conn: &Connection) -> Result<ServerSettings> {
         let raw: Option<String> = conn
             .query_row(

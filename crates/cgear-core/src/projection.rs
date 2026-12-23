@@ -362,6 +362,10 @@ impl ProjectionStore {
             params![crate::thread_title::TITLE_ORIGIN_KEY_PREFIX, project_id.as_str()],
         )?;
         tx.execute(
+            "DELETE FROM server_settings WHERE key = ?1",
+            [crate::SettingsStore::project_scripts_key(project_id)],
+        )?;
+        tx.execute(
             "DELETE FROM projects WHERE id = ?1",
             [project_id.as_str()],
         )?;
