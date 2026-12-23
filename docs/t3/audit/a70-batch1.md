@@ -86,3 +86,11 @@ Rust 和 NSH 的 FileContent 均已要求 truncated。预览按流式读取的�
 6. **HTTP 状态映射依赖现有字符串分类器**：未修改 `crates/cgear-server/src/workspace_api.rs`；过大写入错误通过现有 `refusing to discard` 短语归入 400，后续若重构错误分类应改为结构化错误。
 
 2026-12-24 后续[文件保存联测](a71-save.md)已将单摘要字段替换为 ifRevisions。计划新建仍使用 createOnly，确认覆盖仅提交刚刚查看的版本。以上保留原批次记录。
+
+## 2026-12-24 可选读取与计划保存联测
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/contracts/src/project.ts`、`apps/server/src/workspace/WorkspaceFileSystem.ts` 373–485 和 `apps/web/src/components/files/projectFilesQueryState.ts` 87。上游在读取可选 t3.json 时使用此选项。C-Gear 首先用于 B33 计划目标预检。
+
+- `GET /api/threads/{threadId}/files/read?path=...&allowMissing=true` 对缺失文件返回 exists=false、空内容、空摘要和零大小，已存在的空文件有真实摘要且 exists=true。工作树目录已清理时可选读取同样返回缺失，读取不创建任何条目。路径越界、目录、失效链接继续报错，仍只支持工作区内文件。
+- 计划保存不再从错误文本或 HTTP 404 推断可以写入。仅明确缺失时执行 createOnly。线程不存在时返回错误且无写请求。已有内容继续使用版本确认。
+- 隔离 Chromium drive.mjs --approval 125 项通过，plan-optional-read 核对新建前和再次保存前的响应。NSH 0.11.0 全量 586 项通过，补充线程 404 后重跑计划相关 8 项通过。随后完善已删除工作树的缺失处理，离线串行 a70_files 10 项和 peer_handoff_integration 5 项通过。工作树清理场景由 Rust 覆盖。

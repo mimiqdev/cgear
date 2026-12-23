@@ -342,6 +342,21 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         .send()
         .await?
         .json()?;
+    assert_eq!(read_resp["exists"], true);
+    let read_url = format!("{}/api/threads/{thread_id}/files/read", srv.base_url);
+    for query in ["path=missing/plan.md", "path=../other.md&allowMissing=true",
+                  "path=notes.txt/plan.md&allowMissing=true"] {
+        let rejected = client.get(&format!("{read_url}?{query}"))
+            .bearer_auth(&srv.admin_token).send().await?;
+        assert!(!rejected.is_success(), "{query}");
+    }
+    let absent: Value = client.get(&format!("{read_url}?path=missing/plan.md&allowMissing=true"))
+        .bearer_auth(&srv.admin_token).send().await?.error_for_status()?.json()?;
+    assert_eq!(absent, json!({
+        "path":"missing/plan.md", "exists":false, "content":"", "sizeBytes":0,
+        "sha256":"", "binary":false, "truncated":false
+    }));
+
     assert_eq!(read_resp["content"], "alpha line\nneedle here\n");
 
     let search_resp: Value = client

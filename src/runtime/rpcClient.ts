@@ -1169,8 +1169,9 @@ export async function readRemoteFile(
   threadId: ThreadId,
   path: string,
   signal?: AbortSignal,
+  options?: { allowMissing?: boolean },
 ): Promise<FileContent> {
-  const query = encodeQuery([["path", path]]);
+  const query = encodeQuery([["path", path], ["allowMissing", options?.allowMissing ? "true" : undefined]]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/files/read") + query,
     getInit(token, signal),

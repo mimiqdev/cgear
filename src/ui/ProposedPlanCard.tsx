@@ -11,7 +11,6 @@ import {
   buildCollapsedProposedPlanPreviewMarkdown,
   buildProposedPlanMarkdownFilename,
   canCollapseProposedPlan,
-  isWorkspaceFileNotFoundError,
   normalizePlanMarkdownForExport,
   proposedPlanStatusMeta,
   proposedPlanTitle,
@@ -200,21 +199,9 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
     saveConflict.set(null);
 
     try {
-      // Pre-flight read catches existing files including 0-byte and binary files
-      // that would otherwise match EMPTY_FILE_SHA256.
-      let existing: FileContent | null = null;
-      try {
-        existing = await onReadFile(targetPath);
-      } catch (readErr) {
-        if (!isWorkspaceFileNotFoundError(readErr)) {
-          if (!disposed) saveError.set(describeError(readErr));
-          return;
-        }
-      }
-
+      const existing = await onReadFile(targetPath);
       if (disposed) return;
-
-      if (existing !== null) {
+      if (existing.exists !== false) {
         saveConflict.set({
           path: existing.path,
           sha256: existing.sha256,

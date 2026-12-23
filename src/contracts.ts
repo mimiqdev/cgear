@@ -454,6 +454,7 @@ export interface FileEntry {
 }
 
 export interface FileContent {
+  exists: boolean;
   path: string;
   content: string;
   sha256: string;

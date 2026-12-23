@@ -291,8 +291,11 @@ pub struct FilesListQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileReadQuery {
     pub path: String,
+    #[serde(default)]
+    pub allow_missing: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -953,7 +956,7 @@ pub(crate) async fn get_file_read(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let path = query.path;
-    let content = tokio::task::spawn_blocking(move || filesystem::read_file(root, &path))
+    let content = tokio::task::spawn_blocking(move || filesystem::read_file_with_options(root, &path, query.allow_missing))
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("fs_error", err))?;

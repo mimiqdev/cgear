@@ -676,6 +676,7 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
   ];
   const fileEntry: FileEntry = { path: "a.ts", name: "a.ts", isDir: false, sizeBytes: 2 };
   const fileContent: FileContent = {
+    exists: true,
     path: "a.ts",
     content: "hi",
     sha256: "abc123",
@@ -861,6 +862,12 @@ test("registry exposes VCS, files, terminals, peers, and handoff endpoints", asy
     expect(content.content).toBe("hi");
     expect(lastRequest()?.url).toBe(
       "http://127.0.0.1:8080/api/threads/t1/files/read?path=src%2Fa.ts",
+    );
+
+    expect(content.exists).toBe(true);
+    await registry.readFile("env-1", "t1", "src/plan.md", undefined, { allowMissing: true });
+    expect(lastRequest()?.url).toBe(
+      "http://127.0.0.1:8080/api/threads/t1/files/read?path=src%2Fplan.md&allowMissing=true",
     );
 
     const written = await registry.writeFile("env-1", "t1", {

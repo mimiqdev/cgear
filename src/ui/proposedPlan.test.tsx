@@ -76,12 +76,13 @@ function makeNetwork(options?: {
       body: { code: "unauthorized", message: "no ws", retryable: false },
     }),
     "GET http://127.0.0.1:7360/api/threads/*/files/read*": (req: { url: string }) => {
+      expect(req.url).toContain("allowMissing=true");
       const idx = req.url.indexOf("path=");
       const path = idx >= 0 ? decodeURIComponent(req.url.slice(idx + 5).split("&")[0] ?? "") : "";
       if (options?.onRead) return options.onRead(path);
       return {
-        status: 404,
-        body: { code: "fs_error", message: `failed to stat ${path}: No such file`, retryable: false },
+        status: 200,
+        body: { path, exists: false, content: "", sha256: "", sizeBytes: 0, binary: false, truncated: false },
       };
     },
     "POST http://127.0.0.1:7360/api/threads/*/files/write": (req: { body?: string }) => {
@@ -187,7 +188,7 @@ test("standalone ProposedPlanCard handles streaming, collapse/expand, citation j
     await app.press("id:plan-demo-save-close");
     await app.waitUntil(() => !app.shows("id:plan-demo-save-dialog"));
 
-    // Race condition (404 on read, conflict:true on write) prompts instead of overwriting.
+    // Race condition (absent on read, conflict:true on write) prompts instead of overwriting.
     await app.press("id:b33-scenario-race");
     await app.press("id:plan-demo-save");
     await app.waitFor("id:plan-demo-save-dialog");
@@ -219,18 +220,24 @@ test("standalone ProposedPlanCard handles streaming, collapse/expand, citation j
 });
 
 test("Timeline integrates ProposedPlanCard strictly for plan-mode tags, preserves A38/A39, and guards save conflicts", async () => {
+  let missingThread = true;
   const seenWrites: Array<Record<string, unknown>> = [];
   const app = await open("./proposedPlan.fixture.tsx", {
     platform: "linux",
     width: 1120,
     height: 760,
     network: makeNetwork({
-      onRead: (path) => ({
+      onRead: (path) => missingThread ? {
+        status: 404,
+        body: { code: "thread_not_found", message: "Thread not found", retryable: false },
+      } : ({
         status: 200,
         body: {
           path,
           content: "# Existing workspace plan\n",
           sha256: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+          exists: true,
+          truncated: false,
           sizeBytes: 25,
           binary: false,
         },
@@ -278,6 +285,10 @@ test("Timeline integrates ProposedPlanCard strictly for plan-mode tags, preserve
     // Re-open Save dialog, hit conflict on existing workspace file, confirm overwrite.
     await app.press("id:proposed-plan-a-plan-0-save");
     await app.waitFor("id:proposed-plan-a-plan-0-save-dialog");
+    await app.press("id:proposed-plan-a-plan-0-save-submit");
+    await app.waitFor("id:proposed-plan-a-plan-0-save-error");
+    expect(seenWrites.length).toBe(0);
+    missingThread = false;
     await app.press("id:proposed-plan-a-plan-0-save-submit");
     await app.waitFor("id:proposed-plan-a-plan-0-save-conflict");
     expect(seenWrites.length).toBe(0);

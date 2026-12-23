@@ -289,6 +289,7 @@ function ReviewCommitAnnotationsFixture() {
     const content = path === "src/work.ts" ? workFileContent() : undefined;
     if (content === undefined) throw new Error(`file not found: ${path}`);
     return {
+      exists: true,
       path,
       content,
       sha256: `sha:${path}:${content.length}`,

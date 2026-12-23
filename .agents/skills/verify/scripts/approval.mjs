@@ -1111,6 +1111,12 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const planPath = page.getByTestId(/^proposed-plan-.*-save-path-input$/).locator("input, textarea");
     await save.click();
     await planPath.fill("verify-plan.md");
+    const planPreflight = () => page.waitForResponse(res => {
+      const url = new URL(res.url());
+      return url.pathname.endsWith("/threads/" + planThread + "/files/read") &&
+        url.searchParams.get("path") === "verify-plan.md" && url.searchParams.get("allowMissing") === "true";
+    });
+    const firstRead = planPreflight();
     await submit.click();
     await page.getByTestId(/^proposed-plan-.*-saved-banner$/).waitFor();
     const readPlan = () => request("threads/" + planThread + "/files/read?path=verify-plan.md");
@@ -1118,9 +1124,15 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     await planPath.waitFor({ state: "detached" });
     await save.click();
     await planPath.fill("verify-plan.md");
+    const secondRead = planPreflight();
     await submit.click();
     await page.getByTestId(/^proposed-plan-.*-save-conflict$/).waitFor();
     await page.getByTestId(/^proposed-plan-.*-save-cancel$/).click();
+    const absent = await (await firstRead).json();
+    const present = await (await secondRead).json();
+    record("plan-optional-read", absent.exists === false && absent.sizeBytes === 0 &&
+      present.exists === true && present.sha256 === before.sha256,
+      "optional reads distinguish a missing plan from the saved file");
     record("plan-save", before.content.includes("Check delivery") && (await readPlan()).sha256 === before.sha256,
       "created plan and cancelled overwrite with contents unchanged");
     await planPath.waitFor({ state: "detached" });

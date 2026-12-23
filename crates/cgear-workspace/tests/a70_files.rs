@@ -324,3 +324,34 @@ fn simultaneous_distinct_edits_of_one_revision_have_one_winner() {
         assert_eq!(conflict.disk_content.as_ref(), Some(&saved));
     }
 }
+
+#[test]
+fn optional_read_distinguishes_absence_empty_files_and_invalid_ancestors() {
+    use cgear_workspace::filesystem::read_file_with_options;
+    use std::os::unix::fs::symlink;
+    let temp = TestDir::new("optional");
+    let root = temp.path().join("root");
+    assert!(!read_file_with_options(&root, "plan.md", true).unwrap().exists);
+    assert!(read_file_with_options(&root, "../plan.md", true).is_err());
+    assert!(read_file(&root, "plan.md").is_err());
+    assert!(!root.exists());
+    let link = temp.path().join("broken-root");
+    symlink(&root, &link).unwrap();
+    assert!(read_file_with_options(&link, "plan.md", true).is_err());
+    fs::create_dir(&root).unwrap();
+    let optional = |path| read_file_with_options(&root, path, true);
+    let absent = optional("plans/./plan.md").unwrap();
+    assert!(!absent.exists && absent.sha256.is_empty());
+    assert_eq!(absent.path, "plans/plan.md");
+    assert!(!root.join("plans").exists());
+    assert!(read_file(&root, "plans/plan.md").is_err());
+    fs::write(root.join("empty"), "").unwrap();
+    let empty = optional("empty").unwrap();
+    assert!(empty.exists);
+    assert_eq!(empty.sha256, sha256_hex(b""));
+    symlink(temp.path(), root.join("outside")).unwrap();
+    symlink("absent", root.join("dangling")).unwrap();
+    for path in ["", ".", "../missing", "outside/not-found", "dangling", "dangling/file", "empty/file"] {
+        assert!(optional(path).is_err(), "{path}");
+    }
+}

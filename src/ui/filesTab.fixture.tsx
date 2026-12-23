@@ -32,6 +32,7 @@ function entry(path: string, isDir = false): FileEntry {
 
 function fileContent(path: string, content: string): FileContent {
   return {
+    exists: true,
     path,
     content,
     sha256: `sha:${path}:${content.length}`,

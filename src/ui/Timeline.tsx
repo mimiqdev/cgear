@@ -633,7 +633,7 @@ export function Timeline(props: TimelineProps) {
     if (envId === null || tid === null) {
       return Promise.reject(new Error("Workspace thread is unavailable."));
     }
-    return props.registry.readFile(envId, tid, path);
+    return props.registry.readFile(envId, tid, path, undefined, {allowMissing: true});
   };
   const writeWorkspaceFile = (request: FileWriteRequest): Promise<FileWriteResult> => {
     const envId = props.registry.activeEnvironmentId();

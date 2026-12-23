@@ -136,6 +136,7 @@ export function ProposedPlanFixture() {
         sha256: EMPTY_FILE_SHA256,
         sizeBytes: 0,
         binary: false,
+        exists: true,
         truncated: false,
       };
     }
@@ -146,10 +147,11 @@ export function ProposedPlanFixture() {
         sha256: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
         sizeBytes: 26,
         binary: false,
+        exists: true,
         truncated: false,
       };
     }
-    throw Object.assign(new Error(`failed to stat ${path}: No such file`), { status: 404 });
+    return { path, exists: false, content: "", sha256: "", sizeBytes: 0, binary: false, truncated: false };
   };
 
   const mockWriteFile = async (request: FileWriteRequest): Promise<FileWriteResult> => {

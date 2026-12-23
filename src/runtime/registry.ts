@@ -2131,6 +2131,7 @@ export class ClientRegistry {
     threadId: ThreadId,
     path: string,
     signal?: AbortSignal,
+    options?: { allowMissing?: boolean },
   ): Promise<FileContent> {
     const connection = this.requireConnection(environmentId);
     return readRemoteFileHttp(
@@ -2139,6 +2140,7 @@ export class ClientRegistry {
       threadId,
       path,
       signal,
+      options,
     );
   }
 

@@ -587,25 +587,6 @@ export function validatePlanSavePath(rawPath: string): PlanSavePathValidation {
   return { valid: true, normalizedPath: segments.join("/") };
 }
 
-/** Returns true only when a read failure unambiguously reports a missing file. */
-export function isWorkspaceFileNotFoundError(error: unknown): boolean {
-  if (typeof error === "object" && error !== null) {
-    const record = error as { status?: unknown; code?: unknown; message?: unknown };
-    if (record.status === 404) return true;
-    if (record.status === 400 || record.status === 401 || record.status === 403) return false;
-    if (typeof record.status === "number" && record.status >= 500) return false;
-    if (typeof record.message === "string") {
-      const lower = record.message.toLowerCase();
-      return lower.includes("no such file") || lower.includes("not found");
-    }
-  }
-  if (typeof error === "string") {
-    const lower = error.toLowerCase();
-    return lower.includes("no such file") || lower.includes("not found");
-  }
-  return false;
-}
-
 export function proposedPlanStatusMeta(status: ProposedPlanStatus): {
   readonly label: string;
   readonly tone: "neutral" | "info" | "success" | "warning" | "danger" | "accent";

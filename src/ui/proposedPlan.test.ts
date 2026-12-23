@@ -8,7 +8,6 @@ import {
   displayedPlanMarkdown,
   EMPTY_FILE_SHA256,
   isPlanModeTurn,
-  isWorkspaceFileNotFoundError,
   normalizePlanMarkdownForExport,
   planCodeFenceOpenAfterLine,
   proposedPlanStatusMeta,
@@ -220,7 +219,7 @@ test("collapse detection, preview truncation, closing fence repair, and export f
   );
 });
 
-test("validatePlanSavePath, not-found detection, status meta, and citation jump key", () => {
+test("validatePlanSavePath, status meta, and citation jump key", () => {
   expect(validatePlanSavePath("docs/plans/b33.md")).toEqual({
     valid: true,
     normalizedPath: "docs/plans/b33.md",
@@ -235,13 +234,6 @@ test("validatePlanSavePath, not-found detection, status meta, and citation jump 
   expect(validatePlanSavePath("../outside.md").valid).toBe(false);
   expect(validatePlanSavePath("plans/").valid).toBe(false);
   expect(validatePlanSavePath("a\0b.md").valid).toBe(false);
-
-  expect(isWorkspaceFileNotFoundError({ status: 404, message: "not found" })).toBe(true);
-  expect(isWorkspaceFileNotFoundError(new Error("failed to stat foo.md: No such file"))).toBe(true);
-  expect(isWorkspaceFileNotFoundError({ status: 403, message: "forbidden" })).toBe(false);
-  expect(isWorkspaceFileNotFoundError({ status: 400, message: "symlink not found" })).toBe(false);
-  expect(isWorkspaceFileNotFoundError({ status: 500, message: "not found in cache" })).toBe(false);
-  expect(isWorkspaceFileNotFoundError(new Error("network offline"))).toBe(false);
 
   expect(proposedPlanStatusMeta("draft")).toEqual({ label: "Draft", tone: "info" });
   expect(proposedPlanStatusMeta("active")).toEqual({ label: "Active", tone: "accent" });

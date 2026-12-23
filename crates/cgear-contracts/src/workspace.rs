@@ -521,6 +521,7 @@ pub struct FileEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileContent {
+    pub exists: bool,
     pub path: String,
     pub content: String,
     pub sha256: String,

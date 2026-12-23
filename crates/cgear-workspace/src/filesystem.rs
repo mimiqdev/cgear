@@ -269,27 +269,54 @@ fn inspect_existing_file(path: &Path, display_path: &str) -> Result<Option<FileS
     if !metadata.is_file() {
         bail!("not a file: {display_path}");
     }
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("failed to read {display_path}"))?;
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("failed to read {display_path}")),
+    };
     snapshot_file(&mut file, display_path, metadata.len()).map(Some)
 }
 
 /// Read a UTF-8 text file (or report binary content) with its full original size and SHA-256.
 pub fn read_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<FileContent> {
+    read_file_with_options(root_path, rel_path, false)
+}
+
+/// Report absence only for optional reads, including a removed worktree.
+pub fn read_file_with_options(
+    root_path: impl AsRef<Path>,
+    rel_path: &str,
+    allow_missing: bool,
+) -> Result<FileContent> {
     let normalized = normalize_relative_path(rel_path)?;
     if normalized.as_os_str().is_empty() {
         bail!("path must name a file: {rel_path}");
     }
-    let resolved = resolve_safe_path(root_path, rel_path)?;
-    let metadata =
-        fs::metadata(&resolved).with_context(|| format!("failed to stat {rel_path}"))?;
-    if !metadata.is_file() {
-        bail!("not a file: {rel_path}");
+    let absent = || FileContent {
+        exists: false,
+        path: path_to_slash_string(&normalized),
+        content: String::new(),
+        sha256: String::new(),
+        size_bytes: 0,
+        binary: false,
+        truncated: false,
+    };
+    // Worktree cleanup can remove the directory while its thread still exists.
+    // lstat preserves an error for a dangling workspace link.
+    if allow_missing && fs::symlink_metadata(root_path.as_ref())
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(absent());
     }
-    let mut file =
-        fs::File::open(&resolved).with_context(|| format!("failed to read {rel_path}"))?;
-    let snapshot = snapshot_file(&mut file, rel_path, metadata.len())?;
+    let resolved = resolve_safe_path(root_path, rel_path)?;
+    let snapshot = match inspect_existing_file(&resolved, rel_path)? {
+        Some(snapshot) => snapshot,
+        None if allow_missing => return Ok(absent()),
+        None => return Err(io::Error::from(io::ErrorKind::NotFound))
+            .with_context(|| format!("failed to stat {rel_path}")),
+    };
     Ok(FileContent {
+        exists: true,
         path: path_to_slash_string(&normalized),
         content: snapshot.content,
         sha256: snapshot.sha256,

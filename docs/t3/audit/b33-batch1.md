@@ -96,3 +96,5 @@
 5. **共享文档**：`docs/t3/audit/delivery-matrix.md`、`docs/t3/audit/review-extensions.md`、`docs/t3/audit/ROADMAP.md` 与 `docs/t3/coverage.md` 由协调者统一维护，本批未修改。
 
 2026-12-24 后续[文件保存联测](a71-save.md)已将单摘要字段替换为 ifRevisions。计划新建仍使用 createOnly，确认覆盖仅提交刚刚查看的版本。以上保留原批次记录。
+
+2026-12-24 [A70 可选读取](a70-batch1.md)替换预检中的错误字符串与 404 判定，明确缺失时才尝试排他新建。
