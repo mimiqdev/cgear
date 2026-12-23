@@ -152,6 +152,7 @@ async fn pull_request_http_mcp_and_watch_wakeup_flow() {
             "state": "OPEN",
             "isDraft": false,
             "headRefName": "feat/forge-e2e",
+            "headRefOid": "abc12345abc12345abc12345abc12345abc12345",
             "baseRefName": "main",
             "reviewDecision": "REVIEW_REQUIRED",
             "statusCheckRollup": [
@@ -319,6 +320,7 @@ exit 1
     assert_eq!(pr_snap["forge"], "github");
     assert_eq!(pr_snap["repo"], "acme/studio");
     assert_eq!(pr_snap["pullRequest"]["number"], 101);
+    assert_eq!(pr_snap["pullRequest"]["headSha"], "abc12345abc12345abc12345abc12345abc12345");
     assert_eq!(pr_snap["pullRequest"]["ciStatus"], "pending");
 
     let endpoint = format!(

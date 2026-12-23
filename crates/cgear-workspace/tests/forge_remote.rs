@@ -500,10 +500,10 @@ base="http://scm.example.test:3000/api/v1/repos/team/app"
 case "$method $url" in
   "GET $base/pulls?state=all&limit=50")
     cat <<'EOF'
-[{"number":12,"title":"Demo Forgejo PR","html_url":"http://scm.example.test:3000/team/app/pulls/12","state":"open","draft":false,"merged":false,"head":{"ref":"feat/forge-e2e","sha":"abc123"},"base":{"ref":"main"},"updated_at":"2026-12-23T04:00:00Z"}]
+[{"number":12,"title":"Demo Forgejo PR","html_url":"http://scm.example.test:3000/team/app/pulls/12","state":"open","draft":false,"merged":false,"head":{"ref":"feat/forge-e2e","sha":"abc12345abc12345abc12345abc12345abc12345"},"base":{"ref":"main"},"updated_at":"2026-12-23T04:00:00Z"}]
 EOF
     ;;
-  "GET $base/commits/abc123/status")
+  "GET $base/commits/abc12345abc12345abc12345abc12345abc12345/status")
     cat <<'EOF'
 {"statuses":[{"context":"ci/test","status":"success","target_url":"http://scm.example.test:3000/team/app/actions/runs/77","id":77}]}
 EOF
@@ -562,6 +562,7 @@ esac
     assert_eq!(pr.url, "http://scm.example.test:3000/team/app/pulls/12");
     assert_eq!(pr.state, PullRequestState::Open);
     assert_eq!(pr.head_branch, "feat/forge-e2e");
+    assert_eq!(pr.head_sha.as_deref(), Some("abc12345abc12345abc12345abc12345abc12345"));
     assert_eq!(pr.base_branch, "main");
     assert_eq!(pr.review_state, PullRequestReviewState::Approved);
     assert_eq!(pr.ci_status, CiCheckStatus::Passing);
@@ -651,7 +652,7 @@ esac
     );
     assert!(
         final_log.contains(
-            "GET http://scm.example.test:3000/api/v1/repos/team/app/commits/abc123/status"
+            "GET http://scm.example.test:3000/api/v1/repos/team/app/commits/abc12345abc12345abc12345abc12345abc12345/status"
         ),
         "{final_log}"
     );

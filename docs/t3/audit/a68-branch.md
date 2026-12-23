@@ -48,3 +48,15 @@
 对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/web/src/components/chat/ChatHeader.tsx`、`apps/web/src/hooks/useThreadActionMenu.ts` 和 `apps/web/src/components/GitActionsControl.tsx`。Chromium 中原桌面 Menu.popup 未显示线程动作，现用 nsh/base Menu。保留双击重命名，按 NSH 0.11.0 Web clickCount 的 1、2、3 循环只对第二击重命名。验证了双击、Escape、方向键、再次单击打开菜单。
 
 独立创建 PR 在提交时重读 Git 状态，明确提交 head，默认分支要求再次确认，拒绝来源与基点相同。验证时拦截 POST 模拟冲突，断言确认前零请求、确认后仅一次并包含 main 与 release。未向真实平台提交。NSH 552 项和隔离 Chromium 113 项通过，证据 `2026-12-23T19-02-33-170Z-0f08ff9c-2e9d-44da-a3df-4f4dc098dfcd`。
+
+## 2026-12-24 PR 头提交变化
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/source-control-github/src/server/sourceControlProvider.graphql.ts`、`packages/source-control-forgejo/src/server/forgejoPullRequests.ts` 和 `apps/web/src/components/pullRequest/PullRequestDetailPanel.tsx` 第 837–850、2181–2206 行。
+
+GitHub 读取 `headRefOid`，Forgejo 读取 `head.sha`。两个入口共用 `PullRequestInfo.headSha`。只有完整、非零的 40 或 64 位十六进制对象 ID 才写入快照，客户端展示前八位。Forgejo 只使用通过校验的值查询提交状态。缺失时不从本地 HEAD、分支名或同名跟踪分支推断。现有查看者订阅会传播仅头提交改变的快照，MCP 监视任务仍只按原有状态变化唤醒。
+
+打开中的 open PR 若出现另一已知头提交，保留已加载的提交页，暂停提交翻页并提示 Load new commits。用户主动刷新后重读活动首页。CI 单独变化不清空评论页。平台活动接口没有固定到指定提交的分页游标，在服务端轮询观察到变化之前仍可能读到变更后的活动。没有实现拉取 PR、检出 PR 或覆盖本地分支。
+
+复测使用 `forge_remote` 的模拟 Forgejo、`forge_integration` 的模拟 GitHub CLI 和隔离 Chromium 的 `pr-live-ci`、`pr-new-head`，不依赖真实托管平台账号。
+
+本批 cgear-workspace 与 cgear-server 通过 204 项，NSH 通过 687 项，隔离 Chromium 通过 155 项。实测旧提交页含 30 条，收到仅 headSha 变化的推送后不再显示下一页，主动刷新后只显示新列表。

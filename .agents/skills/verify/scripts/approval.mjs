@@ -304,6 +304,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       git("switch", "-c", "verify-pr");
       const prLink = client.getByTestId("header-pr-link");
       await prLink.click({ timeout: 5000 });
+      await client.getByTestId("pr-head-sha").filter({hasText: "1234abcd"}).waitFor({timeout: 5000});
       await client.getByTestId("pr-tab-comments").click();
       await client.getByTestId("pr-activity-1").waitFor();
       await client.getByTestId("pr-activity-more").click();
@@ -329,10 +330,21 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         "independent review and reply cursors, overlap deduplication and outdated line suppression");
       await client.getByTestId("pr-tab-commits").click();
       await client.getByTestId("pr-activity-abc1234").waitFor();
+      await client.getByTestId("pr-activity-more").waitFor({state: "attached"});
+      fs.writeFileSync(path.join(projectDir, ".git/verify-head-changed"), "ok");
+      await client.getByTestId("pr-new-head").waitFor({timeout: 35000});
+      const preserved = await client.getByTestId("pr-activity-abc1234").isVisible() &&
+        await client.getByTestId("pr-activity-more").count() === 0;
+      await client.getByTestId("pr-load-head").click();
+      await client.getByTestId("pr-activity-fedcba9").waitFor({timeout: 5000});
+      record("pr-new-head", preserved && await client.getByTestId("pr-new-head").count() === 0 &&
+        (await client.getByTestId("pr-head-sha").innerText()) === "fedcba98" &&
+        await client.getByTestId("pr-activity-abc1234").count() === 0,
+        "a head-only update preserves the current page until explicit refresh");
       git("switch", "external-change");
       await prLink.waitFor({ state: "detached", timeout: 5000 });
       await client.getByTestId("pr-tab-comments").waitFor({ state: "detached", timeout: 5000 });
-      record("pr-branch", await client.getByTestId("pr-activity-abc1234").count() === 0,
+      record("pr-branch", await client.getByTestId("pr-activity-fedcba9").count() === 0,
         "local checkout clears the PR and its open activity dialog");
       git("remote", "remove", "origin");
       git("branch", "-d", "verify-pr");

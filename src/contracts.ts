@@ -425,6 +425,7 @@ export interface PullRequestInfo {
   url: string;
   state: PullRequestState;
   headBranch: string;
+  headSha?: string;
   baseBranch: string;
   reviewState: PullRequestReviewState;
   ciStatus: CiCheckStatus;

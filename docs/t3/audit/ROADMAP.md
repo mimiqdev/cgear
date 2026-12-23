@@ -1,5 +1,7 @@
 # C-Gear Port Roadmap & Checklist
 
+2026-12-24 [A68 PR 头提交](a68-branch.md) 从 GitHub 或 Forgejo 快照读取可选 headSha。打开中的 PR 收到新提交提示后暂停提交翻页，主动刷新才替换列表。PR 工作树准备仍待补。
+
 2026-12-24 [A72 终端查找链接](a72-links.md) 通过隔离 Chromium 和真实 PTY 验证。查找结果中的工作区相对路径可打开文件并定位到行。当前以工作区根为基准，不跟随 shell 目录。
 
 2026-12-24 [A72/A73 备用屏幕](a73-replay.md) 隔离 Chromium 与真实 PTY 已验证短历史下的光标覆盖、断线重连和切回主屏。长历史裁剪后恢复、全屏程序与原生宿主仍待测。

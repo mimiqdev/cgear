@@ -371,6 +371,15 @@ export function ChatHeader(props: ChatHeaderProps) {
     return props.registry.getThreadPullRequest(envId, threadId);
   });
   const pullRequest = computed(() => prSnapshot()?.pullRequest ?? null);
+  const seenHead = signal<string | undefined>(undefined);
+  const unseenHead = computed(() => {
+    const pr = pullRequest();
+    return pr?.state === "open" && seenHead() && pr.headSha !== seenHead() ? pr.headSha : undefined;
+  });
+  effect(() => {
+    const sha = prDialogOpen() ? pullRequest()?.headSha : undefined;
+    if (!sha || !seenHead()) seenHead.set(sha);
+  });
   const sortedChecks = computed(() => sortChecks(pullRequest()?.checks ?? []));
   const firstFailingCheck = computed(
     () => sortedChecks().find((check) => check.status === "failing") ?? null,
@@ -386,8 +395,12 @@ export function ChatHeader(props: ChatHeaderProps) {
       prActionError.set(null);
     }
     try {
-      await props.registry.fetchThreadPullRequest(envId, threadId, force);
-      if (force && generation === prGeneration) activityRevision.set(activityRevision() + 1);
+      const snapshot = await props.registry.fetchThreadPullRequest(envId, threadId, force);
+      if (force && generation === prGeneration) {
+        activityRevision.set(activityRevision() + 1);
+        const head = snapshot?.pullRequest?.headSha;
+        if (prDialogOpen() && head && pullRequest()?.headSha === head) seenHead.set(head);
+      }
     } catch (err) {
       if (force && generation === prGeneration) prActionError.set(describeError(err));
       // Non-fatal on background load: workspaces without a remote or offline gh should not block chat.
@@ -398,6 +411,7 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   const resetPrUiState = () => {
     prGeneration += 1;
+    seenHead.set(undefined);
     createPrBusy.set(false);
     prRefreshing.set(false);
     ciLogsGeneration += 1;
@@ -1847,6 +1861,10 @@ export function ChatHeader(props: ChatHeaderProps) {
                         <Text class="text-xs font-mono text-muted-foreground">
                           {`${pr().headBranch} → ${pr().baseBranch}`}
                         </Text>
+                        <If when={pr().headSha}>
+                          {(sha) => <Text testID="pr-head-sha" class="text-xs font-mono text-muted-foreground"
+                            accessibilityLabel={`Pull request head ${sha()}`}>{sha().slice(0, 8)}</Text>}
+                        </If>
                       </View>
                     </View>
                     <View class="shrink-0 flex-row items-center gap-1">
@@ -1874,6 +1892,13 @@ export function ChatHeader(props: ChatHeaderProps) {
                     </View>
                   </View>
 
+                  <If when={unseenHead()}>
+                    <View testID="pr-new-head" class="shrink-0 flex-row items-center gap-2">
+                      <Text role="status" class="flex-1 text-xs text-muted-foreground">New commits available</Text>
+                      <UiButton size="xs" variant="secondary" label="Load new commits" testID="pr-load-head"
+                        disabled={prRefreshing()} onPress={() => void refreshPullRequest(true)} />
+                    </View>
+                  </If>
                   <View class="shrink-0 flex-row items-center justify-between gap-2 border-y border-border/60 py-2">
                     <Text class="min-w-0 truncate text-xs text-muted-foreground">
                       {`${pr().forge} · ${pr().repo} · ${pr().checksPassed} passed, ${pr().checksFailed} failed, ${pr().checksPending} pending`}
@@ -1957,6 +1982,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                     </If>
                     <If when={prDialogOpen() && activityKind() !== null && activityKind() !== "threads"}>
                       <PullRequestActivityList registry={props.registry} pr={pr()}
+                        waitForHead={activityKind() === "commits" && !!unseenHead()}
                         kind={activityKind() as PullRequestActivityKind} revision={activityRevision()} />
                     </If>
                   </If>

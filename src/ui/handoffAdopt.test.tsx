@@ -361,6 +361,8 @@ test("PR activity loads on demand, retries the same page and clears rows when ta
     await app.waitFor("id:header-pr-link");
     await app.press("id:header-pr-link");
     await app.waitFor("id:pr-tab-comments");
+    expect(app.shows("id:pr-head-sha")).toBe(false);
+    expect(app.shows("id:pr-new-head")).toBe(false);
     expect(requests.length).toBe(0);
     await app.press("id:pr-tab-comments");
     await app.waitFor("id:pr-activity-1");

@@ -9,6 +9,7 @@ export function PullRequestActivityList(props: {
   pr: PullRequestInfo;
   kind: PullRequestActivityKind;
   revision: number;
+  waitForHead?: boolean;
 }) {
   const rows = signal<PullRequestActivityEntry[]>([]);
   const busy = signal(false);
@@ -16,7 +17,7 @@ export function PullRequestActivityList(props: {
   const nextPage = signal<number | undefined>(undefined);
   const scope = computed(() => JSON.stringify([
     props.registry.activeEnvironmentId(), props.registry.activeThreadId(),
-    props.pr.url, props.pr.number, props.pr.headBranch, props.kind,
+    props.pr.url, props.pr.number, props.pr.headBranch, props.kind, props.revision,
   ]));
   let current = "";
   let controller: AbortController | undefined;
@@ -54,11 +55,17 @@ export function PullRequestActivityList(props: {
   }
   effect(() => {
     const key = scope();
-    void props.revision;
     if (key !== current) {
       current = key;
+      error.set(null);
       rows.set([]);
       nextPage.set(undefined);
+    }
+    // The host paginates the current head. Do not mix pages across a push.
+    if (props.waitForHead) {
+      controller?.abort();
+      busy.set(false);
+      return;
     }
     untracked(() => void load(1));
   });
@@ -83,10 +90,10 @@ export function PullRequestActivityList(props: {
       </Each>
       <If when={busy()}><Text class="text-xs text-muted-foreground">Loading…</Text></If>
       <UiErrorBanner message={error()} />
-      <If when={!busy() && !error() && rows().length === 0}>
+      <If when={!props.waitForHead && !busy() && !error() && rows().length === 0}>
         <Text class="text-xs text-muted-foreground">{`No ${props.kind} yet.`}</Text>
       </If>
-      <If when={!busy() && (error() !== null || nextPage() !== undefined)}>
+      <If when={!props.waitForHead && !busy() && (error() !== null || nextPage() !== undefined)}>
         <UiButton size="xs" label={error() ? "Retry" : "Load more"} testID="pr-activity-more"
           onPress={() => void load(error() ? retryPage : nextPage()!)} />
       </If>

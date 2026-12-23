@@ -102,6 +102,8 @@ Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same brows
 
 ### Concurrent approval
 
+The `pr-new-head` check changes only the simulated host’s head commit after loading a full commit page. Verify that pagination pauses, the original page remains readable and **Load new commits** replaces it.
+
 The `terminal-find-source` check prints a relative path from a restarted shell, follows the Find result and verifies the editor selection at line 2.
 
 The `task-folder-branch` check enters an invalid name, corrects it, then compares the returned workspace binding with Git’s symbolic HEAD in the selected checkout.

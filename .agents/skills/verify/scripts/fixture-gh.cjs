@@ -6,6 +6,9 @@ const url = "https://github.example.invalid/test/sample/pull/31";
 const reply = value => process.stdout.write(JSON.stringify(value));
 if (cmd === "pr" && verb === "view" && target === branch) {
   reply({ number: 31, title: "Verify activity", url, state: "OPEN", isDraft: false,
+    headRefOid: process.argv.at(-1).split(",").includes("headRefOid")
+      ? (require("node:fs").existsSync(".git/verify-head-changed") ? "fedcba98" : "1234abcd").repeat(5)
+      : undefined,
     headRefName: branch, baseRefName: "main", statusCheckRollup: require("node:fs").existsSync(".git/verify-ci-passed")
       ? [{ name: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: url }] : [] });
 } else if (cmd === "api" && verb === "--hostname" && target === "github.example.invalid") {
@@ -43,7 +46,13 @@ if (cmd === "pr" && verb === "view" && target === branch) {
       reply([{ id: 32, user: { login: "reviewer" }, state: "APPROVED", body: "Ready" }]);
       break;
     case "repos/test/sample/pulls/31/commits?page=1&per_page=30":
-      reply([{ sha: "abc1234", commit: { message: "First commit", author: { name: "dev" } } }]);
+      if (require("node:fs").existsSync(".git/verify-head-changed")) {
+        reply([{ sha: "fedcba9", commit: { message: "Replacement commit", author: { name: "dev" } } }]);
+      } else {
+        reply(Array.from({length: 30}, (_, i) => ({
+          sha: (0xabc1234 + i).toString(16), commit: { message: "Original " + i, author: { name: "dev" } }
+        })));
+      }
       break;
     default: process.exitCode = 1;
   }

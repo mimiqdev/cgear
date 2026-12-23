@@ -539,6 +539,15 @@ fn extract_gh_run_id_from_url(url: &str) -> Option<String> {
     }
 }
 
+// A hosting service can omit the tip. Never infer it from the local tracking ref.
+fn pr_head_sha(value: Option<&Value>) -> Option<String> {
+    let sha = value?.as_str()?.trim();
+    (matches!(sha.len(), 40 | 64)
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && sha.bytes().any(|b| b != b'0'))
+        .then(|| sha.to_ascii_lowercase())
+}
+
 /// Parses `gh pr view --json ...` output into a `PullRequestInfo`.
 pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo> {
     let number = value
@@ -653,6 +662,7 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
         url,
         state,
         head_branch,
+        head_sha: pr_head_sha(value.get("headRefOid")),
         base_branch,
         review_state,
         ci_status,
@@ -672,7 +682,7 @@ fn fetch_github_pr(root: &Path, remote: &ForgeRemote, branch: &str) -> Result<Op
             "view",
             branch,
             "--json",
-            "number,title,url,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,updatedAt",
+            "number,title,url,state,isDraft,headRefName,headRefOid,baseRefName,reviewDecision,statusCheckRollup,updatedAt",
         ],
     )?;
     if !ok {
@@ -739,7 +749,8 @@ fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullReq
 
     // Fetch commit statuses if head SHA is present.
     let mut checks = Vec::new();
-    if let Some(sha) = pr.pointer("/head/sha").and_then(Value::as_str) {
+    let head_sha = pr_head_sha(pr.pointer("/head/sha"));
+    if let Some(sha) = &head_sha {
         let status_url = format!(
             "{base}/repos/{}/{}/commits/{sha}/status",
             remote.owner, remote.repo
@@ -834,6 +845,7 @@ fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullReq
         url,
         state,
         head_branch,
+        head_sha,
         base_branch,
         review_state,
         ci_status,
@@ -1311,6 +1323,24 @@ mod tests {
     }
 
     #[test]
+    fn pr_heads_require_a_complete_nonzero_object_id() {
+        for raw in [
+            json!(null),
+            json!(""),
+            json!("abc1234"),
+            json!("0".repeat(40)),
+            json!("g".repeat(40)),
+            json!("a".repeat(41)),
+            json!(17),
+        ] {
+            assert_eq!(pr_head_sha(Some(&raw)), None);
+        }
+        for length in [40, 64] {
+            assert_eq!(pr_head_sha(Some(&json!("A".repeat(length)))), Some("a".repeat(length)));
+        }
+    }
+
+    #[test]
     fn parses_github_pr_json_with_checks_and_review() {
         let raw = json!({
             "number": 42,
@@ -1339,6 +1369,7 @@ mod tests {
         });
         let info = parse_github_pr_json("octocat/mmq", &raw).unwrap();
         assert_eq!(info.number, 42);
+        assert_eq!(info.head_sha, None);
         assert_eq!(info.state, PullRequestState::Open);
         assert_eq!(info.review_state, PullRequestReviewState::Approved);
         assert_eq!(info.ci_status, CiCheckStatus::Failing);
