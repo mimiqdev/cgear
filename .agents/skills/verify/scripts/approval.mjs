@@ -418,6 +418,31 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         git("restore", "--staged", "--worktree", "--", "review-32.txt");
       }
       await chooseReviewScope("Working Tree");
+      const freshDir = fs.mkdtempSync(path.join(projectDir, "review-new-"));
+      const reviewQueries = [];
+      const trackMetadata = req => {
+        const url = new URL(req.url());
+        if (url.pathname.endsWith("/threads/" + threadId + "/vcs/diff") &&
+            url.searchParams.get("metadataOnly") === "true") reviewQueries.push(url.searchParams);
+      };
+      client.on("request", trackMetadata);
+      try {
+        fs.writeFileSync(reviewEnd, unchanged + "tracked review marker\n");
+        fs.writeFileSync(path.join(freshDir, "fresh.txt"), "review delta unique\n");
+        await client.getByTestId("vcs-refresh").click();
+        await client.getByTestId("vcs-review-all").click();
+        await client.getByText("+tracked review marker", {exact:true}).first().waitFor({timeout:6000});
+        await client.getByTestId("vcs-review-next").click({timeout:6000});
+        await client.getByText("+review delta unique", {exact:true}).first().waitFor({timeout:6000});
+        record("review-untracked", reviewQueries[0]?.get("trackedOnly") === "true" &&
+          reviewQueries[1]?.get("completionDelta") === "true" && !!reviewQueries[1]?.get("completionToken") &&
+          !gitRead("diff", "--cached", "--name-only"),
+          "Tracked review followed by untracked changes without staging files");
+      } finally {
+        client.off("request", trackMetadata);
+        git("restore", "--", "review-32.txt");
+        fs.rmSync(freshDir, {recursive:true});
+      }
       git("switch", "external-change");
       git("branch", "-D", "verify-review-groups");
       const original = fs.readFileSync(readme);

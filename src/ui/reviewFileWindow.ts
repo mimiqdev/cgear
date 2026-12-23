@@ -117,3 +117,20 @@ export async function readReviewWindow(
     end: start + sections.length,
   };
 }
+
+// A missing/expired token yields a fresh, complete snapshot. Never append
+// that replacement to the old list or merge deltas across scope changes.
+export function completeReviewMetadata(first: VcsDiffSnapshot, response: VcsDiffSnapshot): VcsDiffSnapshot {
+  if (!first.incomplete || response.incomplete || first.scope !== response.scope ||
+      first.ignoreWhitespace !== response.ignoreWhitespace ||
+      !first.files || !response.files || !response.patchesDeferred) {
+    throw new Error("Invalid review completion. Refresh the comparison.");
+  }
+  if (!response.completionMode) return response;
+  const files = first.files.concat(response.files);
+  if ((response.completionMode === "unchanged" && response.files.length > 0) ||
+      new Set(files.map(file => file.path)).size !== files.length) {
+    throw new Error("Review file list changed. Refresh the comparison.");
+  }
+  return { ...response, files, completionMode: undefined };
+}

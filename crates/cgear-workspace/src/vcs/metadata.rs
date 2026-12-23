@@ -6,11 +6,31 @@ use std::{
     path::Path,
 };
 
+fn adjust_unborn(
+    root: &Path,
+    args: &mut [String],
+    index: Option<&super::review_index::ReviewIndex>,
+) -> Result<()> {
+    // Replace in place, before any literal pathspec.
+    if index.is_some() {
+        if let Some(flag) = args
+            .iter_mut()
+            .take_while(|a| *a != "--")
+            .find(|a| *a == "--cached")
+        {
+            *flag = super::run_git_stdout(root, &["hash-object", "-t", "tree", "--stdin"])?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read(
     root: &Path,
     mut args: Vec<String>,
     fingerprints: bool,
+    index: Option<&super::review_index::ReviewIndex>,
 ) -> Result<Vec<ReviewDiffFileStat>> {
+    adjust_unborn(root, &mut args, index)?;
     // One Git invocation keeps the change types and numstat rows on the same
     // comparison, even for a changing index. NUL separators preserve tabs and LF.
     let subcommand = args
@@ -23,7 +43,7 @@ pub(super) fn read(
     );
     args.push("--".into());
     let refs: Vec<_> = args.iter().map(String::as_str).collect();
-    let output = run_git_bounded(root, &refs, DIFF_METADATA_MAX_BYTES)?;
+    let output = super::run_git_bounded_index(root, &refs, DIFF_METADATA_MAX_BYTES, index)?;
     ensure!(
         !output.truncated,
         "Git file metadata exceeds the 16 MiB limit"
@@ -269,14 +289,23 @@ pub fn git_diff_group(root: &Path, request: &ReviewDiffGroupRequest) -> Result<R
             ["--raw", "--no-abbrev", "--full-index", "-z", "--patch"].map(String::from),
         );
     }
-    let refs: Vec<_> = args.iter().map(String::as_str).collect();
     const LIMIT: usize = 120_000;
     let overhead = if before.is_some() {
         paths.iter().map(|p| p.len() + 256).sum()
     } else {
         0
     };
-    let output = run_git_bounded(root, &refs, LIMIT + overhead)?;
+    let index = if matches!(
+        request.scope,
+        GitDiffScope::Working | GitDiffScope::Unstaged
+    ) {
+        super::review_index::ReviewIndex::prepare(root, &paths)?
+    } else {
+        None
+    };
+    adjust_unborn(root, &mut args, index.as_ref())?;
+    let refs: Vec<_> = args.iter().map(String::as_str).collect();
+    let output = super::run_git_bounded_index(root, &refs, LIMIT + overhead, index.as_ref())?;
     if !output.truncated && !output.status.success() {
         return Err(command_failure_from_parts(
             &refs,
@@ -429,8 +458,17 @@ pub fn git_review_file_contents(
         pos..pos,
         ["--relative", "--raw", "--no-abbrev", "-z"].map(String::from),
     );
+    let index = if paths.len() == 2
+        && matches!(input.scope, GitDiffScope::Working | GitDiffScope::Unstaged)
+    {
+        super::review_index::ReviewIndex::prepare(root, &paths)?
+    } else {
+        None
+    };
+    adjust_unborn(root, &mut args, index.as_ref())?;
     let refs: Vec<_> = args.iter().map(String::as_str).collect();
-    let output = run_git_bounded(root, &refs, DIFF_METADATA_MAX_BYTES)?;
+    let output =
+        super::run_git_bounded_index(root, &refs, DIFF_METADATA_MAX_BYTES, index.as_ref())?;
     ensure!(
         output.status.success() && !output.truncated,
         "Could not resolve file change"
@@ -467,7 +505,7 @@ pub fn git_review_file_contents(
         old_contents: read_review_blob(root, old)?,
         new_contents: if matches!(input.scope, GitDiffScope::Unstaged | GitDiffScope::Working)
             && change_type != Change::Deleted
-            && new.bytes().all(|b| b == b'0')
+            && (index.is_some() || new.bytes().all(|b| b == b'0'))
         {
             ensure!(
                 row.split_ascii_whitespace()

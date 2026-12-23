@@ -777,6 +777,9 @@ export async function fetchThreadPullRequest(
 }
 
 export interface VcsDiffOptions {
+  trackedOnly?: boolean;
+  completionToken?: string;
+  completionDelta?: boolean;
   metadataOnly?: boolean;
   includeFileFingerprints?: boolean;
   scope?: GitDiffScope;
@@ -872,6 +875,9 @@ export async function fetchVcsDiff(
   const query = encodeQuery([
     ["path", path !== "" || options?.scope === undefined ? path : undefined],
     ["staged", options?.scope === undefined ? (staged ? "true" : "false") : undefined],
+    ["trackedOnly", options?.trackedOnly ? "true" : undefined],
+    ["completionToken", options?.completionToken],
+    ["completionDelta", options?.completionDelta ? "true" : undefined],
     ["metadataOnly", options?.metadataOnly ? "true" : undefined],
     ["includeFileFingerprints", options?.includeFileFingerprints ? "true" : undefined],
     ["scope", options?.scope],

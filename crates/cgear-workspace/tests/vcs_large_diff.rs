@@ -1000,3 +1000,139 @@ fn workspace_expansion_does_not_follow_replaced_links() {
     };
     assert!(git_review_file_contents(&root, &input).is_err());
 }
+
+#[test]
+fn completion_reads_untracked_groups_without_touching_index_or_ignored_files() {
+    use cgear_contracts::{ReviewDiffFileInput, ReviewDiffGroupRequest};
+    use cgear_workspace::vcs::{git_diff_group, review_metadata};
+    let dir = TestDir::new("untracked-index");
+    let repo = &dir.path;
+    init_repo(repo);
+    write_and_commit(
+        repo,
+        &[("sub/base", "start\n"), (".gitignore", "*.omit\n")],
+        "initial",
+    );
+    let sub = dir.join("sub");
+    fs::write(sub.join("base"), "index\n").unwrap();
+    git(repo, &["add", "sub/base"]);
+    fs::write(sub.join("base"), "disk\n").unwrap();
+    let names = ["nested/new file", "中文\n[1]", "-danger", "bin", "empty"];
+    fs::create_dir(sub.join("nested")).unwrap();
+    for name in names {
+        fs::write(
+            sub.join(name),
+            match name {
+                "bin" => "\0bytes",
+                "empty" => "",
+                _ => "hello\nworld\n",
+            },
+        )
+        .unwrap();
+    }
+    fs::write(sub.join("x.omit"), "ignored").unwrap();
+    fs::write(repo.join("outside"), "outside").unwrap();
+    let index = dir.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    for scope in [GitDiffScope::Working, GitDiffScope::Unstaged] {
+        let first = review_metadata(&sub, scope, None, None, false, false, true).unwrap();
+        assert!(first.incomplete);
+        assert_eq!(first.files.unwrap().len(), 1);
+        let complete = git_diff_metadata(&sub, scope, None, None, false, false).unwrap();
+        let files = complete.files.unwrap();
+        assert_eq!(files.len(), 6, "{files:?}");
+        for name in names {
+            let item = files.iter().find(|item| item.path == name).unwrap();
+            assert_eq!(item.change_type, Change::New);
+            assert_eq!(item.binary, name == "bin");
+            assert_eq!(
+                item.additions,
+                if matches!(name, "bin" | "empty") {
+                    0
+                } else {
+                    2
+                }
+            );
+        }
+        let group = git_diff_group(
+            &sub,
+            &ReviewDiffGroupRequest {
+                scope,
+                include_file_fingerprints: false,
+                target_ref: None,
+                base_ref: None,
+                ignore_whitespace: false,
+                files: files
+                    .iter()
+                    .map(|f| ReviewDiffFileInput {
+                        path: f.path.clone(),
+                        previous_path: f.previous_path.clone(),
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+        assert!(
+            group
+                .patches
+                .iter()
+                .any(|p| p.path == "nested/new file" && p.patch.contains("+world")),
+            "{group:?}"
+        );
+        assert_eq!(fs::read(&index).unwrap(), before);
+    }
+}
+
+#[test]
+fn completion_handles_unborn_head_and_size_budget() {
+    let dir = TestDir::new("unborn");
+    init_repo(&dir.path);
+    fs::write(dir.join("fresh"), "first\n").unwrap();
+    let read = || git_diff_metadata(&dir.path, GitDiffScope::Working, None, None, false, false);
+    assert_eq!(read().unwrap().files.unwrap()[0].path, "fresh");
+    assert!(!dir.join(".git/index").exists());
+    fs::File::create(dir.join("huge"))
+        .unwrap()
+        .set_len(256 * 1024 * 1024)
+        .unwrap();
+    assert!(read().unwrap_err().to_string().contains("256 MiB"));
+    assert!(!dir.join(".git/index").exists());
+}
+
+#[test]
+fn review_untracked_rename_expands_both_sides_without_staging() {
+    use cgear_contracts::ReviewDiffFileContentsInput;
+    use cgear_workspace::vcs::git_review_file_contents;
+    let dir = TestDir::new("rename-untracked");
+    let root = &dir.path;
+    init_repo(root);
+    let original = "keep\n".repeat(100);
+    write_and_commit(root, &[("old file", &original)], "start");
+    fs::remove_file(dir.join("old file")).unwrap();
+    let changed = format!("{original}extra\n");
+    fs::write(dir.join("new file"), &changed).unwrap();
+    let before = fs::read(dir.join(".git/index")).unwrap();
+    for scope in [GitDiffScope::Working, GitDiffScope::Unstaged] {
+        let files = git_diff_metadata(root, scope, None, None, false, false)
+            .unwrap()
+            .files
+            .unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].change_type, Change::RenameChanged);
+        let result = git_review_file_contents(
+            root,
+            &ReviewDiffFileContentsInput {
+                scope,
+                head_ref: None,
+                base_ref: None,
+                old_path: "old file".into(),
+                new_path: "new file".into(),
+                change_type: Change::RenameChanged,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.old_contents, original);
+        assert_eq!(result.new_contents, changed);
+        assert_eq!(fs::read(dir.join(".git/index")).unwrap(), before);
+    }
+}

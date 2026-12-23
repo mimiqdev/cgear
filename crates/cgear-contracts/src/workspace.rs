@@ -508,6 +508,12 @@ pub struct ReviewDiffFileStat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VcsDiffSnapshot {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_mode: Option<ReviewCompletionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -532,6 +538,13 @@ pub struct VcsDiffSnapshot {
     pub truncated: bool,
     #[serde(default)]
     pub binary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewCompletionMode {
+    Unchanged,
+    AppendFiles,
 }
 
 // --- Checkpoint types ---

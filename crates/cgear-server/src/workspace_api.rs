@@ -276,6 +276,11 @@ fn map_workspace_err(code: &'static str, err: anyhow::Error) -> ApiError {
 #[serde(rename_all = "camelCase")]
 pub struct DiffQuery {
     #[serde(default)]
+    pub tracked_only: bool,
+    pub completion_token: Option<String>,
+    #[serde(default)]
+    pub completion_delta: bool,
+    #[serde(default)]
     pub metadata_only: bool,
     #[serde(default)]
     pub include_file_fingerprints: bool,
@@ -463,14 +468,18 @@ pub(crate) async fn get_vcs_status(
     Ok(Json(snapshot))
 }
 
+#[path = "review_previews.rs"]
+mod review_previews;
+pub(crate) use review_previews::ReviewPreviews;
+
 pub(crate) async fn get_vcs_diff(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(thread_id): Path<String>,
     Query(query): Query<DiffQuery>,
 ) -> ApiResult<VcsDiffSnapshot> {
-    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id.clone()))?;
     let scope = if let Some(explicit) = query.scope {
         explicit
     } else if query.staged == Some(true) {
@@ -484,15 +493,26 @@ pub(crate) async fn get_vcs_diff(
     if query.metadata_only && path.as_deref().is_some_and(|p| !p.is_empty()) {
         return Err(ApiError::bad_request("metadataOnly cannot be combined with path"));
     }
+    let previews = state.review_previews.clone();
+    if (query.tracked_only || query.completion_token.is_some() || query.completion_delta)
+        && (!query.metadata_only || !matches!(scope, GitDiffScope::Working | GitDiffScope::Unstaged)
+            || query.target_ref.is_some() || query.base_ref.is_some()
+            || (query.tracked_only && (query.completion_token.is_some() || query.completion_delta))) {
+        return Err(ApiError::bad_request("Invalid working review completion options"));
+    }
+    let owner = (session.session_id.clone(), thread_id);
     let target_ref = query.target_ref;
     let base_ref = query.base_ref;
     let ignore_whitespace = query.ignore_whitespace.unwrap_or(true);
     let snapshot = tokio::task::spawn_blocking(move || {
         if query.metadata_only {
-            return vcs::git_diff_metadata(
-                root, scope, target_ref.as_deref(), base_ref.as_deref(), ignore_whitespace,
-                query.include_file_fingerprints,
-            );
+            let mut result = vcs::review_metadata(
+                root.as_ref(), scope, target_ref.as_deref(), base_ref.as_deref(), ignore_whitespace,
+                query.include_file_fingerprints, query.tracked_only,
+            )?;
+            previews.complete(owner, root, &mut result, query.include_file_fingerprints,
+                query.completion_token, query.completion_delta);
+            return Ok(result);
         }
         vcs::git_diff_scoped(
             root,

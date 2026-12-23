@@ -368,6 +368,9 @@ export interface ReviewDiffFileStat extends ReviewDiffFileInput {
 }
 
 export interface VcsDiffSnapshot {
+  incomplete?: boolean;
+  completionToken?: string;
+  completionMode?: "unchanged" | "append-files";
   mergeBase?: string;
   headRef?: string;
   files?: ReviewDiffFileStat[];

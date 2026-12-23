@@ -405,7 +405,14 @@ fn run_git_bounded(
     args: &[&str],
     max_stdout_bytes: usize,
 ) -> Result<BoundedGitOutput> {
+    run_git_bounded_index(root, args, max_stdout_bytes, None)
+}
+
+fn run_git_bounded_index(root: &Path, args: &[&str], max_stdout_bytes: usize, index: Option<&review_index::ReviewIndex>) -> Result<BoundedGitOutput> {
     let mut command = git_base_command(root);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", &index.path);
+    }
     command.args(args);
     command
         .stdin(Stdio::null())
@@ -1795,12 +1802,14 @@ pub fn git_diff_scoped(
     )
 }
 
-enum ReviewMode { Patch, Metadata { fingerprints: bool } }
+enum ReviewMode { Patch, Metadata { fingerprints: bool, tracked_only: bool } }
+
+mod review_index;
 
 mod metadata;
 pub use metadata::{git_diff_group, git_review_file_contents};
 
-/// List tracked changes without generating a patch. Untracked paths remain in Git status.
+/// List changes without generating a patch, including untracked files in mutable scopes.
 pub fn git_diff_metadata(
     root: impl AsRef<Path>,
     scope: GitDiffScope,
@@ -1809,6 +1818,13 @@ pub fn git_diff_metadata(
     ignore_whitespace: bool,
     include_file_fingerprints: bool,
 ) -> Result<VcsDiffSnapshot> {
+    review_metadata(root.as_ref(), scope, target_ref, base_ref, ignore_whitespace, include_file_fingerprints, false)
+}
+
+pub fn review_metadata(
+    root: &Path, scope: GitDiffScope, target_ref: Option<&str>, base_ref: Option<&str>,
+    ignore_whitespace: bool, include_file_fingerprints: bool, tracked_only: bool,
+) -> Result<VcsDiffSnapshot> {
     review_diff(
         root.as_ref(),
         scope,
@@ -1816,7 +1832,7 @@ pub fn git_diff_metadata(
         base_ref,
         None,
         ignore_whitespace,
-        ReviewMode::Metadata { fingerprints: include_file_fingerprints },
+        ReviewMode::Metadata { fingerprints: include_file_fingerprints, tracked_only },
     )
 }
 
@@ -1843,9 +1859,13 @@ fn review_diff(
     } = resolve_comparison(root, scope, target_ref, base_ref)?;
     let pathspecs: Vec<String> = normalized_path.iter().cloned().collect();
     let args = build_review_diff_args(subcommand, ignore_whitespace, &compare_args, &pathspecs);
-    if let ReviewMode::Metadata { fingerprints } = mode {
+    if let ReviewMode::Metadata { fingerprints, tracked_only } = mode {
+        let index = if !tracked_only && matches!(scope, GitDiffScope::Working | GitDiffScope::Unstaged) {
+            review_index::ReviewIndex::prepare(root, &[])?
+        } else { None };
         let cacheable = fingerprints && head_ref.is_some();
         return Ok(VcsDiffSnapshot {
+            incomplete: tracked_only, completion_token: None, completion_mode: None,
             merge_base,
             head_ref,
             scope,
@@ -1857,7 +1877,7 @@ fn review_diff(
             patch: String::new(),
             truncated: false,
             binary: false,
-            files: Some(metadata::read(root, args, cacheable)?),
+            files: Some(metadata::read(root, args, cacheable, index.as_ref())?),
             patches_deferred: true,
         });
     }
@@ -1888,6 +1908,7 @@ fn review_diff(
     {
         let preview = untracked_preview(root, rel)?;
         return Ok(VcsDiffSnapshot {
+            incomplete: false, completion_token: None, completion_mode: None,
             merge_base,
             head_ref,
             files: None,
@@ -1906,6 +1927,7 @@ fn review_diff(
 
     let binary = patch_is_binary(&patch);
     Ok(VcsDiffSnapshot {
+            incomplete: false, completion_token: None, completion_mode: None,
         merge_base,
         head_ref,
         files: None,

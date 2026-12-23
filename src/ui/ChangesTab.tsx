@@ -23,7 +23,7 @@ import type {
 } from "../contracts";
 import { RpcHttpError, type ClientRegistry } from "../runtime";
 import { expandReviewPatch } from "./reviewContents";
-import { readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
+import { completeReviewMetadata, readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   canStartBackgroundChangesRefresh,
@@ -767,6 +767,8 @@ export function ChangesTab(props: ChangesTabProps) {
   const checkpointTurnDiff = signal<ThreadTurnDiff | null>(null);
   const checkpointRepositoryKey = signal<string | null>(null);
 
+  const allFilesKey = "review-all";
+  const completingReview = signal(false);
   const selectedKey = signal<string | null>(null);
   const patchCache = new ReviewPatchCache();
   const reviewWindow = signal<ReviewFileWindow | null>(null);
@@ -941,6 +943,7 @@ export function ChangesTab(props: ChangesTabProps) {
     if (isFileListScope(scope)) {
       const key = selectedKey();
       if (key === null) return null;
+      if (key === allFilesKey) return buildDiffRequestKey(scope, {});
       const separator = key.indexOf(":");
       const path = separator === -1 ? key : key.slice(separator + 1);
       return buildDiffRequestKey(scope, {
@@ -1015,19 +1018,19 @@ export function ChangesTab(props: ChangesTabProps) {
     const base = displayDiff();
     if (!base || base.truncated || base.binary) return null;
     const scope = diffScope();
-    if (isFileListScope(scope)) {
+    if (isFileListScope(scope) && selectedKey() !== allFilesKey) {
       const paths = reviewWorkspacePaths(base.patch);
       if (!paths || (base.path !== paths.newPath && base.path !== paths.oldPath)) return null;
       return { ...paths, scope, headRef: null, baseRef: null,
         changeType: paths.oldPath === paths.newPath ? "change" : "rename-changed" };
     }
     const w = reviewWindow();
-    if (!w || w.key !== expectedDiffKey() || !w.metadata.headRef ||
+    if (!w || w.key !== expectedDiffKey() || completingReview() ||
         !/^@@ /m.test(base.patch.split("\ndiff --git ", 1)[0] ?? "")) return null;
     const file = w.metadata.files?.[w.start];
     if (!file || file.binary || file.changeType === "new" || file.changeType === "deleted") return null;
     return {
-      scope: w.metadata.scope, headRef: w.metadata.headRef, baseRef: w.metadata.mergeBase ?? null,
+      scope: w.metadata.scope, headRef: w.metadata.headRef ?? null, baseRef: w.metadata.mergeBase ?? null,
       oldPath: file.previousPath ?? file.path, newPath: file.path, changeType: file.changeType,
     };
   });
@@ -1214,7 +1217,7 @@ export function ChangesTab(props: ChangesTabProps) {
   });
   const diffHeaderTitle = computed(() => {
     const scope = diffScope();
-    if (isFileListScope(scope)) return selectedPath() ?? "";
+    if (isFileListScope(scope)) return selectedKey() === allFilesKey ? "All changes" : selectedPath() ?? "";
     if (scope === "branch_base") {
       const base = branchBaseRef() ?? detectedBaseRef() ?? diffBaseRef();
       return base !== null ? `HEAD vs ${base}` : "Branch vs Base";
@@ -1244,6 +1247,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const diffHeaderBadge = computed(() => {
     const scope = diffScope();
     if (isFileListScope(scope)) {
+      if (selectedKey() === allFilesKey) return diffScopeLabel(scope);
       if (scope === "working") return selectedStaged() ? "Staged · Working" : "Unstaged · Working";
       return selectedStaged() ? "Staged" : "Unstaged";
     }
@@ -1512,6 +1516,7 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const abortActiveDiffRequest = () => {
+    completingReview.set(false);
     expansionController?.abort();
     expansionController = null;
     expanding.set(false);
@@ -1677,7 +1682,9 @@ export function ChangesTab(props: ChangesTabProps) {
       ...(options?.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
       ...(scope === "checkpoint" ? { checkpointSegment: "refs" as const } : {}),
     });
-    const deferred = scope === "commit" || scope === "branch_base";
+    const allFiles = isFileListScope(scope) && options?.path === undefined;
+    const trackedFirst = allFiles && scope !== "staged" && !page;
+    const deferred = allFiles || scope === "commit" || scope === "branch_base";
     const prior = untracked(() => reviewWindow());
     if (page && (prior !== page.window || page.window.key !== requestKey)) return;
     if (prior?.key !== requestKey) reviewWindow.set(null);
@@ -1702,6 +1709,7 @@ export function ChangesTab(props: ChangesTabProps) {
         {
           scope,
           metadataOnly: deferred,
+          trackedOnly: trackedFirst,
           includeFileFingerprints: deferred,
           ...(options?.targetRef !== undefined ? { targetRef: options.targetRef } : {}),
           ...(options?.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
@@ -1728,6 +1736,32 @@ export function ChangesTab(props: ChangesTabProps) {
             environmentId() !== env || threadId() !== tid || expectedDiffKey() !== requestKey) return;
         patch = result.snapshot;
         reviewWindow.set({ key: requestKey, metadata, start, end: result.end, previous: page?.previous ?? [] });
+        if (trackedFirst && metadata.incomplete) {
+          completingReview.set(true);
+          if (result.end > start) {
+            diff.set(patch);
+            diffLoadedKey.set(requestKey);
+            diffLoading.set(false);
+          }
+          const current = () => mine === diffGeneration && !controller.signal.aborted && mounted &&
+            environmentId() === env && threadId() === tid && expectedDiffKey() === requestKey;
+          const response = await props.registry.fetchVcsDiff(env, tid, "", false, controller.signal, {
+            scope, metadataOnly: true, includeFileFingerprints: true,
+            completionToken: metadata.completionToken, completionDelta: true,
+            ignoreWhitespace: metadata.ignoreWhitespace,
+          });
+          if (!current()) return;
+          const full = completeReviewMetadata(metadata, response);
+          if (response.completionMode && result.end > start) {
+            reviewWindow.set({ key: requestKey, metadata: full, start, end: result.end, previous: [] });
+            return;
+          }
+          const fullStart = priorPath ? Math.max(0, full.files?.findIndex(f => f.path === priorPath) ?? 0) : 0;
+          const replacement = await readReviewWindow(props.registry, env, tid, full, fullStart, controller.signal, patchCache);
+          if (!current()) return;
+          patch = replacement.snapshot;
+          reviewWindow.set({ key: requestKey, metadata: full, start: fullStart, end: replacement.end, previous: [] });
+        }
       }
       if (scope === "branch_base") {
         const snapshot = page?.window.metadata ?? reviewWindow()?.metadata ?? patch;
@@ -1752,7 +1786,10 @@ export function ChangesTab(props: ChangesTabProps) {
       diffError.set(sanitizeGitMessage(describeError(fetchError)));
     } finally {
       if (activeDiffController === controller) activeDiffController = null;
-      if (mine === diffGeneration) diffLoading.set(false);
+      if (mine === diffGeneration) {
+        completingReview.set(false);
+        diffLoading.set(false);
+      }
     }
   };
 
@@ -1766,11 +1803,11 @@ export function ChangesTab(props: ChangesTabProps) {
   })));
   const moveWindow = (start: number, back = false) => {
     const w = visibleWindow();
-    if (!w || diffLoading() || start < 0 || start >= windowItems().length || w.start === start) return;
+    if (!w || diffLoading() || completingReview() || start < 0 || start >= windowItems().length || w.start === start) return;
     const previous = back ? w.previous.slice(0, -1) : [...w.previous.slice(-63), w.start];
     const options = w.metadata.scope === "commit"
       ? { targetRef: w.metadata.targetRef }
-      : { baseRef: branchBaseRef() ?? undefined };
+      : w.metadata.scope === "branch_base" ? { baseRef: branchBaseRef() ?? undefined } : undefined;
     void loadScopedDiff(w.metadata.scope, options, { window: w, start, previous });
   };
 
@@ -1869,6 +1906,10 @@ export function ChangesTab(props: ChangesTabProps) {
     const scope = diffScope();
     if (isFileListScope(scope)) {
       const key = selectedKey();
+      if (key === allFilesKey) {
+        void loadScopedDiff(scope);
+        return;
+      }
       if (key === null) return;
       const row = rows().find((entry) => entry.key === key);
       if (row === undefined) {
@@ -1996,6 +2037,10 @@ export function ChangesTab(props: ChangesTabProps) {
 
     if (isFileListScope(next)) {
       const key = selectedKey();
+      if (key === allFilesKey) {
+        void loadScopedDiff(next);
+        return;
+      }
       if (key === null) {
         diff.set(null);
         diffLoadedKey.set(null);
@@ -2393,8 +2438,8 @@ export function ChangesTab(props: ChangesTabProps) {
       if (mode === "background" && isFileListScope(diffScope())) {
         const selected = selectedKey();
         if (
-          selected !== null &&
-          !vcsEntryRows(nextStatus).some((row) => row.key === selected)
+          selected === allFilesKey ? branchHeadChanged :
+          selected !== null && !vcsEntryRows(nextStatus).some((row) => row.key === selected)
         ) {
           clearSelectedDiff();
         }
@@ -4339,12 +4384,13 @@ export function ChangesTab(props: ChangesTabProps) {
 
         <If when={showingFileList()}>
           <View class="shrink-0 border-b border-border/60" testID="vcs-files-section">
+            <View class="flex-row items-center">
             <Button
               onPress={() => filesOpen.update((open) => !open)}
               accessibilityLabel={filesOpen() ? "Collapse changed files" : "Expand changed files"}
               expanded={filesOpen()}
               testID="vcs-files-toggle"
-              class="h-8 w-full flex-row items-center gap-1.5 px-2 transition hover:bg-accent/40 active:opacity-80"
+              class="h-8 flex-1 min-w-0 flex-row items-center gap-1.5 px-2 transition hover:bg-accent/40 active:opacity-80"
             >
               <UiIcon
                 name={filesOpen() ? "chevronDown" : "chevronRight"}
@@ -4359,6 +4405,13 @@ export function ChangesTab(props: ChangesTabProps) {
                 <Text class="text-xs text-muted-foreground/60">Loading…</Text>
               </If>
             </Button>
+              <UiButton label="Review all" size="xs" variant="ghost" testID="vcs-review-all"
+                disabled={diffLoading() || completingReview()}
+                onPress={() => {
+                  selectedKey.set(allFilesKey);
+                  void loadScopedDiff(diffScope());
+                }} />
+            </View>
             <If when={filesOpen()}>
               <Scroll
                 class="shrink-0"
@@ -4468,17 +4521,20 @@ export function ChangesTab(props: ChangesTabProps) {
                 {diffHeaderBadge()}
               </Text>
             </View>
+            <If when={completingReview()}>
+              <Text role="status" class="px-2 text-xs text-muted-foreground" testID="vcs-review-completing">Checking untracked files…</Text>
+            </If>
             <If when={visibleWindow() !== null}>
               <View class="shrink-0 flex-row items-center gap-1 px-2 py-1" testID="vcs-review-window">
                 <UiButton label="Prev" size="xs" variant="ghost" testID="vcs-review-prev"
-                  disabled={diffLoading() || !visibleWindow()?.start}
+                  disabled={completingReview() || diffLoading() || !visibleWindow()?.start}
                   onPress={() => moveWindow(visibleWindow()?.previous.at(-1) ?? 0, true)} />
                 <View class="flex-1 min-w-0">
                   <Select
                     items={windowItems()}
                     value={String(visibleWindow()?.start ?? 0)}
                     onChange={({ value }) => { if (value !== null) moveWindow(Number(value)); }}
-                    disabled={diffLoading()}
+                    disabled={completingReview() || diffLoading()}
                     accessibilityLabel="Choose first file in review"
                     trigger={<SelectTrigger label={`Files ${(visibleWindow()?.start ?? 0) + 1}–${visibleWindow()?.end} of ${windowItems().length}`} minWidth={90} maxWidth={260} />}
                     testID="vcs-review-file-select"
@@ -4487,7 +4543,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   />
                 </View>
                 <UiButton label="Next" size="xs" variant="ghost" testID="vcs-review-next"
-                  disabled={diffLoading() || (visibleWindow()?.end ?? 0) >= windowItems().length}
+                  disabled={completingReview() || diffLoading() || (visibleWindow()?.end ?? 0) >= windowItems().length}
                   onPress={() => moveWindow(visibleWindow()?.end ?? 0)} />
               </View>
             </If>

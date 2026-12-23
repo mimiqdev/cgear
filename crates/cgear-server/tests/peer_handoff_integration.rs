@@ -410,6 +410,30 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     assert!(metadata["files"].as_array().unwrap().iter().any(|file|
         file["path"] == "README.md" && file["changeType"] == "change" && file["additions"].as_u64().unwrap() > 0
     ));
+    let tracked_url = format!("{metadata_url}&trackedOnly=true");
+    let tracked: Value = client.get(&tracked_url).bearer_auth(&srv.admin_token).send().await?.json()?;
+    assert_eq!(tracked["incomplete"], true);
+    assert!(!tracked["files"].as_array().unwrap().iter().any(|file| file["path"] == "notes.txt"));
+    let token = tracked["completionToken"].as_str().unwrap();
+    let complete_url = format!("{metadata_url}&completionToken={token}&completionDelta=true");
+    let delta: Value = client.get(&complete_url).bearer_auth(&srv.admin_token).send().await?.json()?;
+    assert_eq!(delta["completionMode"], "append-files");
+    assert!(delta["files"].as_array().unwrap().iter().any(|file| file["path"] == "notes.txt"));
+    assert!(!delta["files"].as_array().unwrap().iter().any(|file| file["path"] == "README.md"));
+    let replay: Value = client.get(&complete_url).bearer_auth(&srv.admin_token).send().await?.json()?;
+    assert!(replay.get("completionMode").is_none());
+    assert_eq!(replay["files"], metadata["files"]);
+    let tracked: Value = client.get(&tracked_url).bearer_auth(&srv.admin_token).send().await?.json()?;
+    let token = tracked["completionToken"].as_str().unwrap();
+    std::fs::write(wt_path.join("README.md"), "hello world\nupdated line\nanother line\n")?;
+    let drifted: Value = client.get(&format!("{metadata_url}&completionToken={token}&completionDelta=true"))
+        .bearer_auth(&srv.admin_token).send().await?.json()?;
+    assert!(drifted.get("completionMode").is_none());
+    assert!(drifted["files"].as_array().unwrap().iter().any(|file| file["path"] == "README.md"));
+    std::fs::write(wt_path.join("README.md"), "hello world\nupdated line\n")?;
+    let invalid = client.get(&tracked_url.replace("scope=working", "scope=staged"))
+        .bearer_auth(&srv.admin_token).send().await?;
+    assert_eq!(invalid.status(), 400);
     let group_url = format!("{}/api/threads/{thread_id}/vcs/diff", srv.base_url);
     let mut group_body = serde_json::json!({
         "scope":"working", "ignoreWhitespace":true, "files":[{"path":"README.md","previousPath":null}]

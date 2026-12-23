@@ -1,7 +1,7 @@
 import { expect, test } from "nsh/test";
 import type { ReviewDiffGroupRequest, VcsDiffSnapshot } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { readReviewWindow, ReviewPatchCache } from "./reviewFileWindow";
+import { completeReviewMetadata, readReviewWindow, ReviewPatchCache } from "./reviewFileWindow";
 
 const patch = (path: string) => ({
   path, staged: false, binary: false, truncated: false, patch: `diff --git a/${path} b/${path}\n`,
@@ -56,4 +56,27 @@ test("cache evicts least recently used paths, rejects partial patches and bounds
   cache.put("second", { ...patch("second"), patch: "y".repeat(1024 * 1024) });
   expect(cache.get("large")).toBe(undefined);
   expect(cache.get("second")?.path).toBe("second");
+});
+
+test("completion only appends distinct files to the same incomplete comparison", () => {
+  const file = (path: string) => ({
+    path, previousPath: null, changeType: "change" as const, additions: 1, deletions: 0, binary: false,
+  });
+  const first: VcsDiffSnapshot = {
+    scope: "working", staged: false, patch: "", binary: false, truncated: false,
+    patchesDeferred: true, ignoreWhitespace: false, files: [file("tracked")], incomplete: true,
+  };
+  const full = { ...first, incomplete: false, files: [file("new")] };
+  expect(completeReviewMetadata(first, full).files).toEqual(full.files);
+  expect(completeReviewMetadata(first, { ...full, completionMode: "append-files" }).files)
+    .toEqual([file("tracked"), file("new")]);
+  expect(completeReviewMetadata(first, { ...full, completionMode: "unchanged", files: [] }).files)
+    .toEqual(first.files);
+  for (const invalid of [
+    { ...full, scope: "unstaged" as const }, { ...full, ignoreWhitespace: true },
+    { ...full, completionMode: "unchanged" as const },
+    { ...full, completionMode: "append-files" as const, files: first.files }, first,
+  ]) {
+    expect(() => completeReviewMetadata(first, invalid)).toThrow();
+  }
 });
