@@ -4,6 +4,12 @@
 // - apps/web/src/browser/BrowserDeviceToolbar.tsx
 // - apps/web/src/browser/browserViewportLayout.ts
 // - apps/web/src/browser/browserDeviceToolbarState.ts
+// - apps/web/src/browser/browserDefaults.ts
+// - apps/web/src/components/settings/IntegrationsSettings.tsx
+// - apps/web/src/clientPersistenceStorage.ts
+
+import { Storage } from "nsh";
+import { onEnvironmentForgotten } from "../runtime/storage";
 
 export const PREVIEW_VIEWPORT_MIN_DIMENSION = 240;
 export const PREVIEW_VIEWPORT_MAX_DIMENSION = 3840;
@@ -302,6 +308,186 @@ export function isValidPreviewViewportSize(width: number, height: number): boole
     width * height <= PREVIEW_VIEWPORT_MAX_AREA
   );
 }
+
+export const PREVIEW_VIEWPORT_PREFERENCE_STORAGE_PREFIX = "cgear.preview.viewport.";
+export const PREVIEW_VIEWPORT_PREFERENCE_STORAGE_VERSION = 1;
+
+export interface PreviewViewportPreference {
+  readonly viewport: PreviewViewportSetting;
+  readonly aspectRatio: number | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePreviewViewportSetting(value: unknown): PreviewViewportSetting | null {
+  if (!isRecord(value)) return null;
+  if (value._tag === "fill") return FILL_PREVIEW_VIEWPORT;
+  if (typeof value.width !== "number" || typeof value.height !== "number") return null;
+  if (!isValidPreviewViewportSize(value.width, value.height)) return null;
+  if (value._tag === "freeform") {
+    return { _tag: "freeform", width: value.width, height: value.height };
+  }
+  if (value._tag !== "preset" || typeof value.presetId !== "string") return null;
+  const preset = PREVIEW_VIEWPORT_PRESETS.find((candidate) => candidate.id === value.presetId);
+  if (!preset) return null;
+  const native =
+    value.width === preset.width && value.height === preset.height;
+  const rotated =
+    value.width === preset.height && value.height === preset.width;
+  if (!native && !rotated) return null;
+  return {
+    _tag: "preset",
+    width: value.width,
+    height: value.height,
+    presetId: preset.id,
+  };
+}
+
+function parsePreviewViewportAspectRatio(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  return undefined;
+}
+
+function normalizePreviewViewportPreference(value: unknown): PreviewViewportPreference | null {
+  if (!isRecord(value)) return null;
+  const viewport = parsePreviewViewportSetting(value.viewport);
+  if (viewport === null) return null;
+  const aspectRatio = parsePreviewViewportAspectRatio(value.aspectRatio);
+  if (aspectRatio === undefined) return null;
+  return {
+    viewport,
+    aspectRatio: viewport._tag === "fill" ? null : aspectRatio,
+  };
+}
+
+export function previewViewportPreferenceEnvironmentPrefix(environmentId: string): string {
+  return `${PREVIEW_VIEWPORT_PREFERENCE_STORAGE_PREFIX}[${JSON.stringify(environmentId)},`;
+}
+
+export function previewViewportPreferenceStorageKey(
+  environmentId: string,
+  threadId: string,
+): string {
+  return `${previewViewportPreferenceEnvironmentPrefix(environmentId)}${JSON.stringify(threadId)}]`;
+}
+
+export function parsePreviewViewportPreference(
+  raw: string | null,
+): PreviewViewportPreference | null {
+  if (typeof raw !== "string" || raw === "") return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.version !== PREVIEW_VIEWPORT_PREFERENCE_STORAGE_VERSION
+  ) {
+    return null;
+  }
+  return normalizePreviewViewportPreference(parsed);
+}
+
+export function serializePreviewViewportPreference(
+  preference: PreviewViewportPreference,
+): string | null {
+  const normalized = normalizePreviewViewportPreference(preference);
+  if (normalized === null || normalized.viewport._tag === "fill") return null;
+  return JSON.stringify({
+    version: PREVIEW_VIEWPORT_PREFERENCE_STORAGE_VERSION,
+    viewport: normalized.viewport,
+    aspectRatio: normalized.aspectRatio,
+  });
+}
+
+const preferenceWriteChains = new Map<string, Promise<void>>();
+const environmentEpochs = new Map<string, number>();
+
+function environmentEpoch(environmentId: string): number {
+  return environmentEpochs.get(environmentId) ?? 0;
+}
+
+function enqueuePreferenceMutation(
+  environmentId: string,
+  operation: () => Promise<void>,
+): Promise<void> {
+  const previous = preferenceWriteChains.get(environmentId) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(async () => {
+    try {
+      await operation();
+    } catch {
+      // Storage can be unavailable, blocked or full; the UI keeps its in-memory state.
+    }
+  });
+  const tail = run.then(() => undefined, () => undefined);
+  preferenceWriteChains.set(environmentId, tail);
+  void tail.then(() => {
+    if (preferenceWriteChains.get(environmentId) === tail) {
+      preferenceWriteChains.delete(environmentId);
+    }
+  });
+  return run;
+}
+
+export async function loadPreviewViewportPreference(
+  environmentId: string,
+  threadId: string,
+): Promise<PreviewViewportPreference | null> {
+  if (environmentId === "" || threadId === "") return null;
+  const pending = preferenceWriteChains.get(environmentId);
+  if (pending !== undefined) await pending;
+  let raw: string | null = null;
+  try {
+    raw = await Storage.getItem(
+      previewViewportPreferenceStorageKey(environmentId, threadId),
+    );
+  } catch {
+    return null;
+  }
+  return parsePreviewViewportPreference(raw);
+}
+
+export function savePreviewViewportPreference(
+  environmentId: string,
+  threadId: string,
+  preference: PreviewViewportPreference,
+): Promise<void> {
+  if (environmentId === "" || threadId === "") return Promise.resolve();
+  const normalized = normalizePreviewViewportPreference(preference);
+  if (normalized === null) return Promise.resolve();
+  const key = previewViewportPreferenceStorageKey(environmentId, threadId);
+  const serialized = serializePreviewViewportPreference(normalized);
+  const epoch = environmentEpoch(environmentId);
+  return enqueuePreferenceMutation(environmentId, async () => {
+    if (environmentEpoch(environmentId) !== epoch) return;
+    if (serialized === null) {
+      await Storage.removeItem(key);
+    } else {
+      await Storage.setItem(key, serialized);
+    }
+  });
+}
+
+export function forgetPreviewViewportEnvironment(environmentId: string): Promise<void> {
+  if (environmentId === "") return Promise.resolve();
+  environmentEpochs.set(environmentId, environmentEpoch(environmentId) + 1);
+  const prefix = previewViewportPreferenceEnvironmentPrefix(environmentId);
+  return enqueuePreferenceMutation(environmentId, async () => {
+    const keys = await Storage.keys();
+    for (const key of keys) {
+      if (key.startsWith(prefix)) await Storage.removeItem(key);
+    }
+  });
+}
+
+onEnvironmentForgotten((environmentId) => {
+  void forgetPreviewViewportEnvironment(environmentId);
+});
 
 export interface PreviewViewportDraftResolution {
   readonly valid: boolean;

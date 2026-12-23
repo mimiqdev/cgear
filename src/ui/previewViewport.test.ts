@@ -1,14 +1,21 @@
+import { Storage } from "nsh";
 import { expect, test } from "nsh/test";
+import { removeEnvironment } from "../runtime/storage";
 import {
   FILL_PREVIEW_VIEWPORT,
   PREVIEW_TOOLBAR_DIMENSIONS_LABEL_BREAKPOINT,
   PREVIEW_TOOLBAR_STACK_BREAKPOINT,
   PREVIEW_VIEWPORT_MAX_AREA,
   PREVIEW_VIEWPORT_PRESETS,
+  forgetPreviewViewportEnvironment,
   isStackedPreviewToolbar,
   isValidPreviewViewportSize,
+  loadPreviewViewportPreference,
   lockedPreviewViewportAspectRatio,
   parsePreviewViewportDimension,
+  parsePreviewViewportPreference,
+  previewViewportPreferenceEnvironmentPrefix,
+  previewViewportPreferenceStorageKey,
   previewViewportSelectedValue,
   previewViewportSettingKey,
   previewViewportTriggerLabel,
@@ -20,8 +27,11 @@ import {
   resizePreviewViewportByKey,
   resizePreviewViewportFromRail,
   rotatePreviewViewport,
+  savePreviewViewportPreference,
+  serializePreviewViewportPreference,
   showPreviewToolbarDimensionsLabel,
   type PreviewViewportPresetId,
+  type PreviewViewportPreference,
 } from "./previewViewport";
 
 test("matches the upstream device preset catalog, order and details", () => {
@@ -446,4 +456,260 @@ test("fits fixed viewports inside the panel without upscaling, reserving rails a
     false,
   );
   expect(showPreviewToolbarDimensionsLabel(null)).toBe(false);
+});
+
+
+test("parses and serializes scoped preview viewport preferences with strict validation", () => {
+  const rotatedPreset: PreviewViewportPreference = {
+    viewport: {
+      _tag: "preset",
+      width: 844,
+      height: 390,
+      presetId: "iphone-12-pro",
+    },
+    aspectRatio: 844 / 390,
+  };
+  const serialized = serializePreviewViewportPreference(rotatedPreset);
+  expect(serialized).not.toBeNull();
+  expect(JSON.parse(serialized!)).toEqual({
+    version: 1,
+    viewport: rotatedPreset.viewport,
+    aspectRatio: rotatedPreset.aspectRatio,
+  });
+  expect(parsePreviewViewportPreference(serialized)).toEqual(rotatedPreset);
+
+  const freeform: PreviewViewportPreference = {
+    viewport: { _tag: "freeform", width: 1280, height: 720 },
+    aspectRatio: null,
+  };
+  expect(parsePreviewViewportPreference(serializePreviewViewportPreference(freeform))).toEqual(
+    freeform,
+  );
+  expect(
+    serializePreviewViewportPreference({
+      viewport: FILL_PREVIEW_VIEWPORT,
+      aspectRatio: null,
+    }),
+  ).toBeNull();
+  expect(
+    serializePreviewViewportPreference({
+      viewport: FILL_PREVIEW_VIEWPORT,
+      aspectRatio: 2,
+    }),
+  ).toBeNull();
+
+  const key = previewViewportPreferenceStorageKey("env:a", "thread.1");
+  expect(key).not.toBe(previewViewportPreferenceStorageKey("env:b", "thread.1"));
+  expect(key).not.toBe(previewViewportPreferenceStorageKey("env:a", "thread.2"));
+  expect(key.startsWith(previewViewportPreferenceEnvironmentPrefix("env:a"))).toBe(true);
+  expect(key.startsWith(previewViewportPreferenceEnvironmentPrefix("env:ab"))).toBe(false);
+
+  for (const raw of [
+    null,
+    "",
+    "{bad json",
+    JSON.stringify({ version: 2, viewport: FILL_PREVIEW_VIEWPORT, aspectRatio: null }),
+    JSON.stringify({ version: 1, viewport: "fill", aspectRatio: null }),
+    JSON.stringify({ version: 1, viewport: { _tag: "fill" } }),
+    JSON.stringify({
+      version: 1,
+      viewport: { _tag: "freeform", width: 239, height: 720 },
+      aspectRatio: null,
+    }),
+    JSON.stringify({
+      version: 1,
+      viewport: { _tag: "freeform", width: 3840, height: 3840 },
+      aspectRatio: null,
+    }),
+    JSON.stringify({
+      version: 1,
+      viewport: { _tag: "preset", width: 800, height: 600, presetId: "iphone-12-pro" },
+      aspectRatio: null,
+    }),
+    JSON.stringify({
+      version: 1,
+      viewport: { _tag: "preset", width: 390, height: 844, presetId: "unknown" },
+      aspectRatio: null,
+    }),
+    JSON.stringify({
+      version: 1,
+      viewport: { _tag: "freeform", width: 800, height: 600 },
+      aspectRatio: 0,
+    }),
+    JSON.stringify({
+      version: 1,
+      viewport: { _tag: "freeform", width: 800, height: 600 },
+      aspectRatio: "wide",
+    }),
+    '{"version":1,"viewport":{"_tag":"freeform","width":800,"height":600},"aspectRatio":1e999}',
+  ]) {
+    expect(parsePreviewViewportPreference(raw)).toBeNull();
+  }
+  expect(
+    parsePreviewViewportPreference(
+      JSON.stringify({ version: 1, viewport: FILL_PREVIEW_VIEWPORT, aspectRatio: 2 }),
+    ),
+  ).toEqual({ viewport: FILL_PREVIEW_VIEWPORT, aspectRatio: null });
+  expect(
+    serializePreviewViewportPreference({
+      viewport: { _tag: "freeform", width: 100, height: 100 },
+      aspectRatio: null,
+    }),
+  ).toBeNull();
+});
+
+test("persists viewport preferences per environment and thread and forgets an environment", async () => {
+  const envA = "env-pref-a";
+  const envB = "env-pref-b";
+  const prefA1: PreviewViewportPreference = {
+    viewport: {
+      _tag: "preset",
+      width: 844,
+      height: 390,
+      presetId: "iphone-12-pro",
+    },
+    aspectRatio: 844 / 390,
+  };
+  const prefA2: PreviewViewportPreference = {
+    viewport: { _tag: "freeform", width: 1024, height: 768 },
+    aspectRatio: null,
+  };
+  const prefB1: PreviewViewportPreference = {
+    viewport: { _tag: "freeform", width: 1440, height: 900 },
+    aspectRatio: 1440 / 900,
+  };
+  await Storage.clear();
+  try {
+    await savePreviewViewportPreference(envA, "t-1", prefA1);
+    await savePreviewViewportPreference(envA, "t-2", prefA2);
+    await savePreviewViewportPreference(envB, "t-1", prefB1);
+    expect(await loadPreviewViewportPreference(envA, "t-1")).toEqual(prefA1);
+    expect(await loadPreviewViewportPreference(envA, "t-2")).toEqual(prefA2);
+    expect(await loadPreviewViewportPreference(envB, "t-1")).toEqual(prefB1);
+    expect(await loadPreviewViewportPreference(envA, "t-3")).toBeNull();
+
+    await removeEnvironment(envA);
+    expect(await loadPreviewViewportPreference(envA, "t-1")).toBeNull();
+    expect(await loadPreviewViewportPreference(envA, "t-2")).toBeNull();
+    expect(
+      await Storage.getItem(previewViewportPreferenceStorageKey(envA, "t-1")),
+    ).toBeNull();
+    expect(
+      await Storage.getItem(previewViewportPreferenceStorageKey(envA, "t-2")),
+    ).toBeNull();
+    expect(await loadPreviewViewportPreference(envB, "t-1")).toEqual(prefB1);
+    expect(
+      await Storage.getItem(previewViewportPreferenceStorageKey(envB, "t-1")),
+    ).not.toBeNull();
+
+    await savePreviewViewportPreference(envB, "t-1", {
+      viewport: FILL_PREVIEW_VIEWPORT,
+      aspectRatio: null,
+    });
+    expect(
+      await Storage.getItem(previewViewportPreferenceStorageKey(envB, "t-1")),
+    ).toBeNull();
+    await forgetPreviewViewportEnvironment(envB);
+  } finally {
+    await Storage.clear();
+  }
+});
+
+test("degrades safely when preference storage is unavailable", async () => {
+  const originalGetItem = Storage.getItem;
+  const originalSetItem = Storage.setItem;
+  const originalRemoveItem = Storage.removeItem;
+  const originalKeys = Storage.keys;
+  const preference: PreviewViewportPreference = {
+    viewport: { _tag: "freeform", width: 800, height: 600 },
+    aspectRatio: null,
+  };
+  Storage.getItem = async () => {
+    throw new Error("storage read blocked");
+  };
+  Storage.setItem = async () => {
+    throw new Error("storage full");
+  };
+  Storage.removeItem = async () => {
+    throw new Error("storage remove blocked");
+  };
+  Storage.keys = async () => {
+    throw new Error("storage keys blocked");
+  };
+  try {
+    expect(await loadPreviewViewportPreference("env-fail", "t-1")).toBeNull();
+    await savePreviewViewportPreference("env-fail", "t-1", preference);
+    await savePreviewViewportPreference("env-fail", "t-1", {
+      viewport: FILL_PREVIEW_VIEWPORT,
+      aspectRatio: null,
+    });
+    await forgetPreviewViewportEnvironment("env-fail");
+  } finally {
+    Storage.getItem = originalGetItem;
+    Storage.setItem = originalSetItem;
+    Storage.removeItem = originalRemoveItem;
+    Storage.keys = originalKeys;
+  }
+});
+
+test("serializes delayed viewport writes and prevents forgotten environments from being recreated", async () => {
+  const environmentId = "env-pref-late";
+  const otherEnvironmentId = "env-pref-other";
+  const targetKey = previewViewportPreferenceStorageKey(environmentId, "t-1");
+  const first: PreviewViewportPreference = {
+    viewport: { _tag: "freeform", width: 800, height: 600 },
+    aspectRatio: null,
+  };
+  const second: PreviewViewportPreference = {
+    viewport: { _tag: "freeform", width: 1024, height: 768 },
+    aspectRatio: 1024 / 768,
+  };
+  const other: PreviewViewportPreference = {
+    viewport: { _tag: "preset", width: 390, height: 844, presetId: "iphone-12-pro" },
+    aspectRatio: null,
+  };
+  await Storage.clear();
+  try {
+    await savePreviewViewportPreference(environmentId, "t-1", first);
+    await savePreviewViewportPreference(otherEnvironmentId, "t-1", other);
+
+    const originalSetItem = Storage.setItem;
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    let enteredWrite!: () => void;
+    const writeEntered = new Promise<void>((resolve) => {
+      enteredWrite = resolve;
+    });
+    Storage.setItem = async (key, value) => {
+      if (key === targetKey) {
+        enteredWrite();
+        await writeGate;
+      }
+      return originalSetItem(key, value);
+    };
+    try {
+      const pendingSave = savePreviewViewportPreference(environmentId, "t-1", second);
+      await writeEntered;
+      const forgotten = forgetPreviewViewportEnvironment(environmentId);
+      releaseWrite();
+      await Promise.all([pendingSave, forgotten]);
+      expect(await Storage.getItem(targetKey)).toBeNull();
+      expect(await loadPreviewViewportPreference(environmentId, "t-1")).toBeNull();
+      expect(await loadPreviewViewportPreference(otherEnvironmentId, "t-1")).toEqual(other);
+
+      const skippedSave = savePreviewViewportPreference(environmentId, "t-2", second);
+      const forgottenAgain = forgetPreviewViewportEnvironment(environmentId);
+      await Promise.all([skippedSave, forgottenAgain]);
+      expect(
+        await Storage.getItem(previewViewportPreferenceStorageKey(environmentId, "t-2")),
+      ).toBeNull();
+      expect(await loadPreviewViewportPreference(otherEnvironmentId, "t-1")).toEqual(other);
+    } finally {
+      Storage.setItem = originalSetItem;
+    }
+  } finally {
+    await Storage.clear();
+  }
 });
