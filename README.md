@@ -30,6 +30,8 @@ Use Add project to browse a folder, select an existing project by its environmen
 
 Ctrl-click a thread (Cmd-click on macOS) to select it together with the open thread. Shift-click to select a range of visible rows. On touchscreens, choose Select threads in the sidebar menu and use Range. Batch actions run one thread at a time. Cancel stops remaining actions and keeps completed changes. Delete requires confirmation.
 
+Use the clock on a thread row or Snooze in the selection toolbar to hide threads until a preset or custom time. Open Snoozed to restore them early. These reminders stay on this device. A pending approval or new failure brings a thread back when the sidebar observes it. Forgetting a server clears its reminders.
+
 In Settings, search for “theme”. Select an Auto, Light or Dark tile to preview it. Apply saves the choice on this device. Revert discards the preview, and Undo restores the previous saved choice. The Theme dropdown saves immediately.
 
 Search Settings for “keyboard shortcuts” to record shortcuts for the palette, settings, sidebar and history navigation. Escape cancels recording. Use Outside inputs to protect editing, and reset either conflicting shortcut to restore its default.

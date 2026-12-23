@@ -1,3 +1,4 @@
+import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, ContextMenuEvent, PressEvent } from "nsh";
 import { computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Menu } from "nsh/desktop";
@@ -23,6 +24,7 @@ import {
   buildSameTitleProjectMap,
   type AddProjectEntryMode,
 } from "./AddProjectDialog";
+import { CustomSnoozeDialog, type SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import { CGearMark, UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
@@ -82,6 +84,23 @@ import {
   type SidebarVisibleThreadEntry,
   type ThreadSelectionState,
 } from "./sidebarSelection";
+import {
+  applySnoozeToEntries,
+  buildEffectiveSnoozedKeySet,
+  canSnoozeLocal,
+  computeSidebarFilterCounts,
+  computeSnoozeTickDelayMs,
+  EMPTY_PERSISTED_SNOOZE_STATE,
+  loadSnoozeState,
+  nshSnoozeStorage,
+  pruneExpiredSnoozeEntries,
+  removeSnoozeKeys,
+  saveSnoozeState,
+  snoozeWakeLabel,
+  type AsyncStorageLike,
+  type PersistedSnoozeState,
+  type ThreadSnoozeRecord,
+} from "./sidebarSnooze";
 
 export interface SidebarProps {
   registry: ClientRegistry;
@@ -93,6 +112,8 @@ export interface SidebarProps {
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
   organizationStorage?: WebStorageLike;
+  snoozeStorage?: AsyncStorageLike;
+  nowProvider?: () => number;
 }
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
@@ -128,6 +149,7 @@ const FILTER_OPTIONS: readonly { id: SidebarThreadFilter; label: string; shortLa
   { id: "all", label: "All threads", shortLabel: "All" },
   { id: "running", label: "Running", shortLabel: "Running" },
   { id: "pinned", label: "Pinned", shortLabel: "Pinned" },
+  { id: "snoozed", label: "Snoozed (this device)", shortLabel: "Snoozed" },
   { id: "archived", label: "Archived", shortLabel: "Archived" },
 ];
 
@@ -304,8 +326,22 @@ export function Sidebar(props: SidebarProps) {
   let lastAddProjectTrigger: ViewRef | null = null;
   let headerAddProjectRef: ViewRef | null = null;
   let scopeTriggerRef: ViewRef | null = null;
+  let snoozedShelfHeaderRef: ViewRef | null = null;
+  let bulkSnoozeButtonRef: ViewRef | null = null;
+  let snoozeTriggerRef: ViewRef | null = null;
+  let snoozeTriggerThreadKey: string | null = null;
   const deleteProjectTarget = signal<{ environmentId: EnvironmentId; project: ProjectShell; threadCount: number } | null>(null);
   const deleteThreadsTarget = signal<SidebarVisibleThreadEntry[] | null>(null);
+  const currentNowMs = () => (props.nowProvider ? props.nowProvider() : Date.now());
+  const snoozeStorageAdapter = () => props.snoozeStorage ?? nshSnoozeStorage;
+  const snoozeState = signal<PersistedSnoozeState>(EMPTY_PERSISTED_SNOOZE_STATE);
+  const snoozeNowMs = signal(currentNowMs());
+  const wokeByKey = signal<Record<string, string>>({});
+  const snoozeDialogTarget = signal<{
+    initialView: SnoozeDialogInitialView;
+    entries: SidebarVisibleThreadEntry[];
+    currentSnoozedUntil: string | null;
+  } | null>(null);
   const selectionState = signal<ThreadSelectionState>(EMPTY_THREAD_SELECTION);
   const selectionMode = signal(false);
   const rangeMode = signal(false);
@@ -337,6 +373,9 @@ export function Sidebar(props: SidebarProps) {
     }
     return map;
   });
+  const effectiveSnoozedKeys = computed(() =>
+    buildEffectiveSnoozedKeySet(threadsByEnv(), snoozeState().entries, snoozeNowMs()),
+  );
   const allProjectEntries = computed<SidebarProjectEntry[]>(() => {
     const list: SidebarProjectEntry[] = [];
     for (const entry of entries()) {
@@ -417,6 +456,7 @@ export function Sidebar(props: SidebarProps) {
           q,
           filter,
           group.displayName,
+          effectiveSnoozedKeys(),
         ).length > 0
       );
     });
@@ -527,6 +567,73 @@ export function Sidebar(props: SidebarProps) {
     return () => {
       active = false;
     };
+  });
+
+  effect(() => {
+    let active = true;
+    const nowMs = currentNowMs();
+    snoozeNowMs.set(nowMs);
+    void loadSnoozeState(snoozeStorageAdapter(), nowMs)
+      .then((loaded) => {
+        if (!active) return;
+        snoozeState.set(loaded.state);
+        if (loaded.expiredEntries.length > 0) {
+          const nextWoke = { ...wokeByKey() };
+          for (const rec of loaded.expiredEntries) {
+            nextWoke[threadIdentityKey(rec.environmentId, rec.threadId)] = rec.snoozedUntil;
+          }
+          wokeByKey.set(nextWoke);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  });
+
+  effect(() => onEnvironmentForgotten((environmentId) => {
+    const current = snoozeState();
+    const keys = Object.keys(current.entries).filter(key => current.entries[key]?.environmentId === environmentId);
+    if (keys.length) snoozeState.set({ ...current, entries: removeSnoozeKeys(current.entries, keys).entries });
+    const woke = { ...wokeByKey() };
+    for (const key of Object.keys(woke)) {
+      if (JSON.parse(key)[0] === environmentId) delete woke[key];
+    }
+    wokeByKey.set(woke);
+    if (snoozeDialogTarget()?.entries.some(item => item.environmentId === environmentId)) {
+      snoozeDialogTarget.set(null);
+    }
+  }));
+
+  effect(() => {
+    const activeEntries = snoozeState().entries;
+    const nowMs = snoozeNowMs();
+    const delay = computeSnoozeTickDelayMs(activeEntries, nowMs);
+    if (delay === null) return;
+    const timer = setTimeout(() => {
+      snoozeNowMs.set(currentNowMs());
+    }, delay);
+    return () => clearTimeout(timer);
+  });
+
+  effect(() => {
+    const current = snoozeState();
+    const nowMs = snoozeNowMs();
+    const pruned = pruneExpiredSnoozeEntries(current.entries, nowMs, threadsByEnv());
+    if (!pruned.changed) return;
+    const nextState: PersistedSnoozeState = {
+      entries: pruned.entries,
+      shelfExpanded: current.shelfExpanded,
+    };
+    snoozeState.set(nextState);
+    void saveSnoozeState(nextState, snoozeStorageAdapter());
+    if (pruned.expiredEntries.length > 0) {
+      const nextWoke = { ...wokeByKey() };
+      for (const rec of pruned.expiredEntries) {
+        nextWoke[threadIdentityKey(rec.environmentId, rec.threadId)] = rec.snoozedUntil;
+      }
+      wokeByKey.set(nextWoke);
+    }
   });
 
   effect(() => {
@@ -804,8 +911,83 @@ export function Sidebar(props: SidebarProps) {
     return entries().filter((entry) => entry.environmentId === scoped.environmentId);
   });
 
-  const orderedVisibleThreads = computed<SidebarVisibleThreadEntry[]>(() =>
-    buildOrderedVisibleThreadEntries({
+  const scopedThreadsForCounts = computed(() => {
+    const scoped = effectiveScopedProject();
+    const items: Array<{ environmentId: EnvironmentId; thread: ThreadShell }> = [];
+    for (const entry of entries()) {
+      if (scoped !== null && entry.environmentId !== scoped.environmentId) continue;
+      for (const thread of entry.store.threads()) {
+        if (scoped !== null && thread.projectId !== scoped.project.id) continue;
+        items.push({ environmentId: entry.environmentId, thread });
+      }
+    }
+    return items;
+  });
+
+  const filterCounts = computed(() =>
+    computeSidebarFilterCounts(
+      scopedThreadsForCounts(),
+      snoozeState().entries,
+      snoozeNowMs(),
+    ),
+  );
+
+  const snoozedShelfEntries = computed<SidebarVisibleThreadEntry[]>(() => {
+    const scoped = effectiveScopedProject();
+    const snoozedKeys = effectiveSnoozedKeys();
+    if (snoozedKeys.size === 0) return [];
+    const rawQuery = searchQuery().trim().toLowerCase();
+    const stateEntries = snoozeState().entries;
+    const list: SidebarVisibleThreadEntry[] = [];
+    for (const entry of entries()) {
+      if (scoped !== null && entry.environmentId !== scoped.environmentId) continue;
+      const projectTitles = new Map<ProjectId, string>();
+      for (const project of entry.store.projects()) {
+        projectTitles.set(project.id, project.title);
+      }
+      for (const thread of entry.store.threads()) {
+        if (scoped !== null && thread.projectId !== scoped.project.id) continue;
+        if (thread.archivedAt !== null) continue;
+        if (thread.lineage.relationshipToParent === "subagent") continue;
+        const key = threadIdentityKey(entry.environmentId, thread.id);
+        if (!snoozedKeys.has(key)) continue;
+        if (rawQuery !== "") {
+          const projectTitle = projectTitles.get(thread.projectId) ?? "";
+          const matched =
+            thread.title.toLowerCase().includes(rawQuery) ||
+            (thread.latestMessagePreview ?? "").toLowerCase().includes(rawQuery) ||
+            (thread.workspace?.branch ?? "").toLowerCase().includes(rawQuery) ||
+            projectTitle.toLowerCase().includes(rawQuery);
+          if (!matched) continue;
+        }
+        list.push({
+          key,
+          domId: safeDomToken(key),
+          environmentId: entry.environmentId,
+          environmentName: entry.saved.displayName,
+          projectId: thread.projectId,
+          scopeKey: projectIdentityKey(entry.environmentId, thread.projectId),
+          thread,
+        });
+      }
+    }
+    list.sort((a, b) => {
+      const aWake = Date.parse(stateEntries[a.key]?.snoozedUntil ?? "");
+      const bWake = Date.parse(stateEntries[b.key]?.snoozedUntil ?? "");
+      const aValid = Number.isFinite(aWake) ? aWake : Number.POSITIVE_INFINITY;
+      const bValid = Number.isFinite(bWake) ? bWake : Number.POSITIVE_INFINITY;
+      if (aValid !== bValid) return aValid - bValid;
+      return a.thread.title.localeCompare(b.thread.title);
+    });
+    return list;
+  });
+
+  const showSnoozedShelf = computed(
+    () => threadFilter() === "all" && snoozedShelfEntries().length > 0,
+  );
+
+  const orderedVisibleThreads = computed<SidebarVisibleThreadEntry[]>(() => {
+    const base = buildOrderedVisibleThreadEntries({
       environments: entries().map((entry) => ({
         environmentId: entry.environmentId,
         environmentName: entry.saved.displayName,
@@ -825,8 +1007,13 @@ export function Sidebar(props: SidebarProps) {
       collapsedProjects: collapsedProjects(),
       activeEnvironmentId: props.registry.activeEnvironmentId(),
       groupedProjects: groupedProjects(),
-    }),
-  );
+      snoozedKeys: effectiveSnoozedKeys(),
+    });
+    if (showSnoozedShelf() && snoozeState().shelfExpanded) {
+      return [...base, ...snoozedShelfEntries()];
+    }
+    return base;
+  });
   const orderedVisibleKeys = computed<string[]>(() =>
     orderedVisibleThreads().map((item) => item.key),
   );
@@ -838,7 +1025,9 @@ export function Sidebar(props: SidebarProps) {
   const selectedVisibleTargets = computed<SidebarVisibleThreadEntry[]>(() =>
     resolveVisibleBulkTargets(selectionState().selectedKeys, orderedVisibleThreads()).targets,
   );
-  const bulkSummary = computed(() => summarizeBulkSelection(selectedVisibleTargets()));
+  const bulkSummary = computed(() =>
+    summarizeBulkSelection(selectedVisibleTargets(), effectiveSnoozedKeys()),
+  );
   const selectedCount = computed(() => selectedVisibleTargets().length);
   const hasSelectionAnchor = computed(() => {
     const anchor = selectionState().anchorKey;
@@ -956,6 +1145,11 @@ export function Sidebar(props: SidebarProps) {
 
     if (selectionState().selectedKeys.size > 0) {
       clearSelection(true);
+    }
+    if (wokeByKey()[entry.key] !== undefined) {
+      const nextWoke = { ...wokeByKey() };
+      delete nextWoke[entry.key];
+      wokeByKey.set(nextWoke);
     }
     props.registry.selectEnvironmentProjectThread(
       entry.environmentId,
@@ -1224,6 +1418,181 @@ export function Sidebar(props: SidebarProps) {
     deleteThreadsTarget.set(targets);
   };
 
+  const toggleSnoozedShelf = () => {
+    rowMoveGuard.recordUserInput();
+    const current = snoozeState();
+    const next: PersistedSnoozeState = {
+      entries: current.entries,
+      shelfExpanded: !current.shelfExpanded,
+    };
+    snoozeState.set(next);
+    void saveSnoozeState(next, snoozeStorageAdapter());
+  };
+
+  const openSnoozeDialog = (
+    targetEntries: SidebarVisibleThreadEntry[],
+    initialView: SnoozeDialogInitialView,
+    triggerRef?: ViewRef | null,
+  ) => {
+    rowMoveGuard.recordUserInput();
+    const eligible = targetEntries.filter((entry) => canSnoozeLocal(entry.thread));
+    if (eligible.length === 0) {
+      bulkFeedback.set({
+        tone: "warning",
+        message: "Selected threads cannot be snoozed while archived or awaiting approval.",
+      });
+      return;
+    }
+    snoozeTriggerRef = triggerRef ?? null;
+    snoozeTriggerThreadKey = eligible.length === 1 ? eligible[0]!.key : null;
+    const currentRecord =
+      eligible.length === 1 ? snoozeState().entries[eligible[0]!.key] : undefined;
+    const currentSnoozedUntil =
+      currentRecord !== undefined && effectiveSnoozedKeys().has(eligible[0]!.key)
+        ? currentRecord.snoozedUntil
+        : null;
+    snoozeDialogTarget.set({
+      initialView,
+      entries: eligible,
+      currentSnoozedUntil,
+    });
+  };
+
+  const applyLocalSnooze = (
+    targetEntries: readonly SidebarVisibleThreadEntry[],
+    snoozedUntil: string,
+  ) => {
+    rowMoveGuard.recordUserInput();
+    const nowMs = currentNowMs();
+    snoozeNowMs.set(nowMs);
+    const eligible = targetEntries.filter((entry) => canSnoozeLocal(entry.thread));
+    if (eligible.length === 0) return;
+    const current = snoozeState();
+    const nextEntries = applySnoozeToEntries(
+      current.entries,
+      eligible.map((entry) => ({
+        environmentId: entry.environmentId,
+        threadId: entry.thread.id,
+      })),
+      snoozedUntil,
+      new Date(nowMs).toISOString(),
+    );
+    const nextState: PersistedSnoozeState = {
+      entries: nextEntries,
+      shelfExpanded: current.shelfExpanded,
+    };
+    snoozeState.set(nextState);
+    void saveSnoozeState(nextState, snoozeStorageAdapter()).then((ok) => {
+      if (!ok) {
+        bulkFeedback.set({
+          tone: "warning",
+          message: "Snoozed in memory only — failed to write local storage on this device.",
+        });
+      }
+    });
+    const woke = wokeByKey();
+    let wokeChanged = false;
+    const nextWoke = { ...woke };
+    for (const entry of eligible) {
+      if (nextWoke[entry.key] !== undefined) {
+        delete nextWoke[entry.key];
+        wokeChanged = true;
+      }
+    }
+    if (wokeChanged) wokeByKey.set(nextWoke);
+    const label = snoozeWakeLabel(snoozedUntil, nowMs);
+    const count = eligible.length;
+    const leavesVisibleView =
+      threadFilter() !== "snoozed" && !snoozeState().shelfExpanded;
+    let deselectedCount = 0;
+    if (leavesVisibleView) {
+      const currentSel = selectionState();
+      const targetKeys = eligible.map((entry) => entry.key);
+      const nextSel = removeFromSelection(currentSel, targetKeys);
+      deselectedCount = currentSel.selectedKeys.size - nextSel.selectedKeys.size;
+      if (deselectedCount > 0 || nextSel.anchorKey !== currentSel.anchorKey) {
+        selectionState.set(nextSel);
+        if (nextSel.anchorKey === null) rangeMode.set(false);
+        if (nextSel.selectedKeys.size === 0 && !selectionMode()) {
+          rangeMode.set(false);
+        }
+      }
+    }
+    const selNote =
+      deselectedCount > 0
+        ? ` Removed ${deselectedCount} from selection.`
+        : "";
+    bulkFeedback.set({
+      tone: "info",
+      message:
+        count === 1
+          ? `Snoozed “${eligible[0]!.thread.title}” on this device (${label === "∞" ? "until unsnoozed" : label}).${selNote}`
+          : `Snoozed ${count} threads on this device (${label === "∞" ? "until unsnoozed" : label}).${selNote}`,
+    });
+  };
+
+  const unsnoozeLocalKeys = (keys: readonly string[]) => {
+    rowMoveGuard.recordUserInput();
+    const current = snoozeState();
+    const { entries: nextEntries, removedCount } = removeSnoozeKeys(current.entries, keys);
+    if (removedCount === 0) return;
+    const nextState: PersistedSnoozeState = {
+      entries: nextEntries,
+      shelfExpanded: current.shelfExpanded,
+    };
+    snoozeState.set(nextState);
+    void saveSnoozeState(nextState, snoozeStorageAdapter());
+    let deselectedCount = 0;
+    if (threadFilter() === "snoozed") {
+      const currentSel = selectionState();
+      const nextSel = removeFromSelection(currentSel, keys);
+      deselectedCount = currentSel.selectedKeys.size - nextSel.selectedKeys.size;
+      if (deselectedCount > 0 || nextSel.anchorKey !== currentSel.anchorKey) {
+        selectionState.set(nextSel);
+        if (nextSel.anchorKey === null) rangeMode.set(false);
+      }
+    }
+    const selNote =
+      deselectedCount > 0
+        ? ` Removed ${deselectedCount} from selection.`
+        : "";
+    bulkFeedback.set({
+      tone: "info",
+      message:
+        removedCount === 1
+          ? `Restored 1 thread from local snooze.${selNote}`
+          : `Restored ${removedCount} threads from local snooze.${selNote}`,
+    });
+  };
+
+  const restoreFocusAfterSnoozeDialog = (didMutate: boolean) => {
+    const triggerRef = snoozeTriggerRef;
+    const threadKey = snoozeTriggerThreadKey;
+    snoozeTriggerRef = null;
+    snoozeTriggerThreadKey = null;
+    setTimeout(() => {
+      if (!didMutate) {
+        (triggerRef ?? scopeTriggerRef)?.focus();
+        return;
+      }
+      if (threadKey !== null) {
+        const isSnoozed = effectiveSnoozedKeys().has(threadKey);
+        if (isSnoozed && !snoozeState().shelfExpanded && threadFilter() !== "snoozed") {
+          (snoozedShelfHeaderRef ?? scopeTriggerRef)?.focus();
+          return;
+        }
+        if (!isSnoozed && threadFilter() === "snoozed") {
+          (scopeTriggerRef)?.focus();
+          return;
+        }
+      } else if (showSnoozedShelf() && !snoozeState().shelfExpanded) {
+        (snoozedShelfHeaderRef ?? scopeTriggerRef)?.focus();
+        return;
+      }
+      (triggerRef ?? snoozedShelfHeaderRef ?? scopeTriggerRef)?.focus();
+    }, 0);
+  };
+
   const openBulkMenu = (event?: ContextMenuEvent) => {
     rowMoveGuard.recordUserInput();
     const { targets } = resolveVisibleBulkTargets(
@@ -1231,7 +1600,7 @@ export function Sidebar(props: SidebarProps) {
       orderedVisibleThreads(),
     );
     if (targets.length === 0) return;
-    const summary = summarizeBulkSelection(targets);
+    const summary = summarizeBulkSelection(targets, effectiveSnoozedKeys());
     const visibleTotal = orderedVisibleKeys().length;
     const items: Array<
       | { label: string; disabled?: boolean; onSelect: () => void }
@@ -1249,6 +1618,25 @@ export function Sidebar(props: SidebarProps) {
         label: `Unpin (${summary.pinnedCount})`,
         disabled: bulkProgress() !== null,
         onSelect: () => void executeBulkAction("unpin"),
+      });
+    }
+    if (summary.snoozableCount > 0) {
+      items.push({
+        label: `Snooze (this device) (${summary.snoozableCount})…`,
+        disabled: bulkProgress() !== null,
+        onSelect: () => openSnoozeDialog(targets, "presets", bulkSnoozeButtonRef),
+      });
+    }
+    if (summary.snoozedCount > 0) {
+      items.push({
+        label: `Unsnooze (this device) (${summary.snoozedCount})`,
+        disabled: bulkProgress() !== null,
+        onSelect: () =>
+          unsnoozeLocalKeys(
+            targets
+              .filter((item) => effectiveSnoozedKeys().has(item.key))
+              .map((item) => item.key),
+          ),
       });
     }
     items.push({
@@ -1310,11 +1698,23 @@ export function Sidebar(props: SidebarProps) {
     onOpenBulkMenu: openBulkMenu,
   };
 
+  const snoozeContext: SidebarSnoozeContext = {
+    nowMs: snoozeNowMs,
+    recordForKey: (key) => snoozeState().entries[key],
+    isKeySnoozed: (key) => effectiveSnoozedKeys().has(key),
+    snoozedKeys: effectiveSnoozedKeys,
+    wokeAtForKey: (key) => wokeByKey()[key] ?? null,
+    onOpenSnooze: (entry, initialView, triggerRef) =>
+      openSnoozeDialog([entry], initialView, triggerRef),
+    onUnsnooze: (key) => unsnoozeLocalKeys([key]),
+  };
+
   const handleSidebarEscape = (): boolean => {
     if (
       scopeMenuOpen() ||
       deleteProjectTarget() !== null ||
       deleteThreadsTarget() !== null ||
+      snoozeDialogTarget() !== null ||
       addProjectEnvId() !== null
     ) {
       return false;
@@ -1341,6 +1741,7 @@ export function Sidebar(props: SidebarProps) {
       !scopeMenuOpen() &&
       deleteProjectTarget() === null &&
       deleteThreadsTarget() === null &&
+      snoozeDialogTarget() === null &&
       addProjectEnvId() === null &&
       (rangeMode() ||
         bulkProgress() !== null ||
@@ -1641,14 +2042,14 @@ export function Sidebar(props: SidebarProps) {
                 <Each of={FILTER_OPTIONS} key={(option) => option.id}>
                   {(option) => (
                     <Button
-                      accessibilityLabel={`Filter threads: ${option().label}`}
+                      accessibilityLabel={`Filter threads: ${option().label} (${filterCounts()[option().id]})`}
                       onPress={() => {
                         rowMoveGuard.recordUserInput();
                         threadFilter.set(option().id);
                       }}
                       accessibilityState={{ selected: threadFilter() === option().id }}
                       testID={`sidebar-scope-filter-${option().id}`}
-                      class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
+                      class="h-6 flex-row items-center gap-1 rounded-md border px-2 transition active:opacity-80"
                       classList={{
                         "border-border bg-accent text-accent-foreground":
                           threadFilter() === option().id,
@@ -1657,6 +2058,12 @@ export function Sidebar(props: SidebarProps) {
                       }}
                     >
                       <Text class="text-xs font-medium">{option().shortLabel}</Text>
+                      <Text
+                        testID={`sidebar-scope-filter-count-${option().id}`}
+                        class="text-[10px] tabular-nums opacity-75"
+                      >
+                        {String(filterCounts()[option().id])}
+                      </Text>
                     </Button>
                   )}
                 </Each>
@@ -1971,6 +2378,37 @@ export function Sidebar(props: SidebarProps) {
                   testID="sidebar-bulk-unpin"
                 />
               </If>
+              <If when={bulkSummary().snoozableCount > 0}>
+                <Button
+                  ref={(el) => {
+                    bulkSnoozeButtonRef = el;
+                  }}
+                  accessibilityLabel={`Snooze ${bulkSummary().snoozableCount} selected threads on this device only`}
+                  onPress={() =>
+                    openSnoozeDialog(selectedVisibleTargets(), "presets", bulkSnoozeButtonRef)
+                  }
+                  testID="sidebar-bulk-snooze"
+                  class="h-6 flex-row items-center justify-center rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 hover:text-accent-foreground active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <Text class="truncate">{`Snooze (${bulkSummary().snoozableCount})`}</Text>
+                </Button>
+              </If>
+              <If when={bulkSummary().snoozedCount > 0}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label={`Unsnooze (${bulkSummary().snoozedCount})`}
+                  accessibilityLabel={`Unsnooze ${bulkSummary().snoozedCount} selected threads on this device`}
+                  onPress={() =>
+                    unsnoozeLocalKeys(
+                      selectedVisibleTargets()
+                        .filter((item) => effectiveSnoozedKeys().has(item.key))
+                        .map((item) => item.key),
+                    )
+                  }
+                  testID="sidebar-bulk-unsnooze"
+                />
+              </If>
               <UiButton
                 size="xs"
                 variant="secondary"
@@ -2084,6 +2522,7 @@ export function Sidebar(props: SidebarProps) {
                 onMoveProject={moveProjectRows}
                 onSetProjectGroupingOverride={setProjectGroupingOverride}
                 selection={selectionContext}
+                snooze={snoozeContext}
               />
             )}
           </Each>
@@ -2141,11 +2580,139 @@ export function Sidebar(props: SidebarProps) {
                     }
                     onSetGroupingOverride={setProjectGroupingOverride}
                     selection={selectionContext}
+                    snooze={snoozeContext}
                   />
                 )}
               </Each>
             </View>
           </If>
+        </If>
+
+        <If when={showSnoozedShelf()}>
+          <View class="mt-2 gap-1 border-t border-sidebar-border/70 pt-2" testID="sidebar-snoozed-section">
+            <Button
+              ref={(el) => {
+                snoozedShelfHeaderRef = el;
+              }}
+              onPress={toggleSnoozedShelf}
+              accessibilityLabel={
+                snoozeState().shelfExpanded
+                  ? `Collapse snoozed threads on this device (${snoozedShelfEntries().length})`
+                  : `Expand snoozed threads on this device (${snoozedShelfEntries().length})`
+              }
+              testID="sidebar-snoozed-header"
+              class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <UiIcon name="clock" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Text class="flex-1 min-w-0 truncate text-xs font-medium text-muted-foreground">
+                Snoozed · Local
+              </Text>
+              <Text
+                testID="sidebar-snoozed-count"
+                class="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground"
+              >
+                {String(snoozedShelfEntries().length)}
+              </Text>
+              <UiIcon
+                name={snoozeState().shelfExpanded ? "chevronDown" : "chevronRight"}
+                class="size-3 shrink-0 tint-muted-foreground"
+              />
+            </Button>
+            <If when={snoozeState().shelfExpanded}>
+              <View class="gap-0.5" testID="sidebar-snoozed-list">
+                <Each of={snoozedShelfEntries()} key={(item) => item.key}>
+                  {(item) => {
+                    let editRef: ViewRef | null = null;
+                    const wakeText = computed(() => {
+                      const rec = snoozeState().entries[item().key];
+                      return rec !== undefined
+                        ? snoozeWakeLabel(rec.snoozedUntil, snoozeNowMs())
+                        : "";
+                    });
+                    const selected = computed(() =>
+                      selectionState().selectedKeys.has(item().key),
+                    );
+                    const inSelection = computed(() => selectionMode());
+                    return (
+                      <View
+                        testID={`snoozed-row-${item().domId}`}
+                        class="h-9 flex-row items-center gap-1.5 rounded-lg pl-2 pr-1.5 transition hover:bg-sidebar-accent/60"
+                        classList={{
+                          "bg-primary/12 ring-1 ring-inset ring-primary/50": selected(),
+                        }}
+                      >
+                        <If when={inSelection()}>
+                          <Button
+                            testID={`thread-select-${item().domId}`}
+                            accessibilityLabel={
+                              selected()
+                                ? `Deselect snoozed thread ${item().thread.title}`
+                                : `Select snoozed thread ${item().thread.title}`
+                            }
+                            accessibilityState={{ checked: selected() }}
+                            onPress={() => handleThreadToggleSelect(item())}
+                            class="size-6 shrink-0 items-center justify-center rounded-md active:opacity-80"
+                          >
+                            <View
+                              class="size-4 items-center justify-center rounded border"
+                              classList={{
+                                "border-primary bg-primary": selected(),
+                                "border-muted-foreground/50 bg-background/60": !selected(),
+                              }}
+                            >
+                              <If when={selected()}>
+                                <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
+                              </If>
+                            </View>
+                          </Button>
+                        </If>
+                        <View
+                          role="button"
+                          onPress={(event) => handleThreadPress(item(), event)}
+                          accessibilityLabel={`Open snoozed thread ${item().thread.title}`}
+                          testID={`snoozed-open-${item().domId}`}
+                          class="flex-1 min-w-0 h-8 justify-center rounded-md focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <Text class="truncate text-xs text-muted-foreground">
+                            {item().thread.title}
+                          </Text>
+                          <If when={entries().length > 1}>
+                            <Text class="truncate text-[10px] text-muted-foreground/70">
+                              {item().environmentName}
+                            </Text>
+                          </If>
+                        </View>
+                        <Text
+                          testID={`snoozed-wake-${item().domId}`}
+                          class="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground"
+                        >
+                          {wakeText()}
+                        </Text>
+                        <Button
+                          ref={(el) => {
+                            editRef = el;
+                          }}
+                          accessibilityLabel={`Change snooze time for ${item().thread.title}`}
+                          onPress={() => openSnoozeDialog([item()], "custom", editRef)}
+                          testID={`snooze-edit-${item().domId}`}
+                          class="size-6 items-center justify-center rounded-md bg-transparent transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        >
+                          <UiIcon name="clock" class="size-3 shrink-0 tint-muted-foreground" />
+                        </Button>
+                        <UiIconButton
+                          icon="rotateCcw"
+                          size="xs"
+                          accessibilityLabel={`Unsnooze ${item().thread.title} on this device`}
+                          onPress={() => unsnoozeLocalKeys([item().key])}
+                          testID={`unsnooze-thread-${item().domId}`}
+                        />
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </If>
+          </View>
         </If>
       </Scroll>
 
@@ -2230,8 +2797,55 @@ export function Sidebar(props: SidebarProps) {
           );
         }}
       />
+      <CustomSnoozeDialog
+        open={snoozeDialogTarget() !== null}
+        initialView={snoozeDialogTarget()?.initialView ?? "presets"}
+        targetCount={snoozeDialogTarget()?.entries.length ?? 0}
+        targetLabel={
+          snoozeDialogTarget() === null
+            ? ""
+            : snoozeDialogTarget()!.entries.length === 1
+              ? `${snoozeDialogTarget()!.entries[0]!.thread.title} · ${snoozeDialogTarget()!.entries[0]!.environmentName}`
+              : `${snoozeDialogTarget()!.entries.length} selected threads`
+        }
+        currentSnoozedUntil={snoozeDialogTarget()?.currentSnoozedUntil ?? null}
+        nowMs={snoozeNowMs()}
+        onClose={() => snoozeDialogTarget.set(null)}
+        onSelectSnooze={(snoozedUntil) => {
+          const target = snoozeDialogTarget();
+          if (target !== null) {
+            applyLocalSnooze(target.entries, snoozedUntil);
+          }
+        }}
+        onUnsnooze={
+          snoozeDialogTarget()?.currentSnoozedUntil !== null &&
+          snoozeDialogTarget()?.entries.length === 1
+            ? () => {
+                const target = snoozeDialogTarget();
+                if (target !== null && target.entries.length === 1) {
+                  unsnoozeLocalKeys([target.entries[0]!.key]);
+                }
+              }
+            : undefined
+        }
+        onRestoreFocus={restoreFocusAfterSnoozeDialog}
+      />
     </View>
   );
+}
+
+interface SidebarSnoozeContext {
+  readonly nowMs: Accessor<number>;
+  readonly recordForKey: (key: string) => ThreadSnoozeRecord | undefined;
+  readonly isKeySnoozed: (key: string) => boolean;
+  readonly snoozedKeys: Accessor<ReadonlySet<string>>;
+  readonly wokeAtForKey: (key: string) => string | null;
+  readonly onOpenSnooze: (
+    entry: SidebarVisibleThreadEntry,
+    initialView: SnoozeDialogInitialView,
+    triggerRef?: ViewRef | null,
+  ) => void;
+  readonly onUnsnooze: (key: string) => void;
 }
 
 interface SidebarSelectionContext {
@@ -2284,6 +2898,7 @@ interface EnvironmentSectionProps {
     selection: SidebarProjectGroupingMode | "inherit",
   ) => void;
   selection: SidebarSelectionContext;
+  snooze: SidebarSnoozeContext;
 }
 
 function EnvironmentSection(props: EnvironmentSectionProps) {
@@ -2326,6 +2941,10 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 props.searchQuery(),
                 props.threadFilter(),
                 project.title,
+                (thread) =>
+                  props.snooze.snoozedKeys().has(
+                    threadIdentityKey(props.environmentId, thread.id),
+                  ),
               ).length > 0,
           );
         })();
@@ -2481,6 +3100,7 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                   )
                 }
                 selection={props.selection}
+                snooze={props.snooze}
               />
             )}
           </Each>
@@ -2509,6 +3129,7 @@ interface ProjectSectionProps {
   onMove: (direction: "up" | "down") => void;
   onSetGroupingOverride: (selection: SidebarProjectGroupingMode | "inherit") => void;
   selection: SidebarSelectionContext;
+  snooze: SidebarSnoozeContext;
 }
 
 function ProjectSection(props: ProjectSectionProps) {
@@ -2531,6 +3152,10 @@ function ProjectSection(props: ProjectSectionProps) {
       props.searchQuery(),
       props.threadFilter(),
       props.project().title,
+      (thread) =>
+        props.snooze.snoozedKeys().has(
+          threadIdentityKey(props.environmentId, thread.id),
+        ),
     ),
   );
   const runningSubagentsByParent = computed(() => {
@@ -2554,6 +3179,7 @@ function ProjectSection(props: ProjectSectionProps) {
     if (!hasTopLevelThreads) return "No threads yet.";
     if (props.threadFilter() === "running") return "No running threads.";
     if (props.threadFilter() === "pinned") return "No pinned threads.";
+    if (props.threadFilter() === "snoozed") return "No snoozed threads on this device.";
     if (props.threadFilter() === "archived") return "No archived threads.";
     return "No threads yet.";
   });
@@ -2763,6 +3389,7 @@ function ProjectSection(props: ProjectSectionProps) {
                   row={row}
                   runningSubagentCount={runningSubagentsByParent().get(row().thread.id) ?? 0}
                   selection={props.selection}
+                  snooze={props.snooze}
                 />
               );
             }}
@@ -2802,6 +3429,7 @@ interface GroupedProjectSectionProps {
     selection: SidebarProjectGroupingMode | "inherit",
   ) => void;
   selection: SidebarSelectionContext;
+  snooze: SidebarSnoozeContext;
 }
 
 function GroupedProjectSection(props: GroupedProjectSectionProps) {
@@ -2813,6 +3441,7 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
       props.searchQuery(),
       props.threadFilter(),
       props.group().displayName,
+      props.snooze.snoozedKeys(),
     ),
   );
   const runningSubagentsByThreadKey = computed(() => {
@@ -2849,6 +3478,7 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
   const emptyText = computed(() => {
     if (props.threadFilter() === "running") return "No running threads.";
     if (props.threadFilter() === "pinned") return "No pinned threads.";
+    if (props.threadFilter() === "snoozed") return "No snoozed threads on this device.";
     if (props.threadFilter() === "archived") return "No archived threads.";
     return "No threads yet.";
   });
@@ -3149,6 +3779,7 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
                   runningSubagentsByThreadKey().get(row().threadKey) ?? 0
                 }
                 selection={props.selection}
+                snooze={props.snooze}
               />
             )}
           </Each>
@@ -3167,12 +3798,14 @@ interface ThreadRowProps {
   row: Accessor<ThreadTreeRow>;
   runningSubagentCount: number;
   selection: SidebarSelectionContext;
+  snooze: SidebarSnoozeContext;
 }
 
 function ThreadRow(props: ThreadRowProps) {
   const busy = signal(false);
   const hovered = signal(false);
   const rowError = signal<string | null>(null);
+  let snoozeButtonRef: ViewRef | null = null;
   const thread = computed(() => props.row().thread);
   const depth = computed(() => props.row().depth);
   const threadKey = computed(() => threadIdentityKey(props.environmentId, thread().id));
@@ -3190,6 +3823,15 @@ function ThreadRow(props: ThreadRowProps) {
   const selected = computed(() => props.selection.selectionState().selectedKeys.has(threadKey()));
   const isAnchor = computed(() => props.selection.selectionState().anchorKey === threadKey());
   const rowBusy = computed(() => busy() || props.selection.bulkBusy());
+  const isSnoozed = computed(() => props.snooze.isKeySnoozed(threadKey()));
+  const snoozeRecord = computed(() => props.snooze.recordForKey(threadKey()));
+  const snoozeLabel = computed(() => {
+    const rec = snoozeRecord();
+    if (!isSnoozed() || rec === undefined) return null;
+    return snoozeWakeLabel(rec.snoozedUntil, props.snooze.nowMs());
+  });
+  const canSnooze = computed(() => canSnoozeLocal(thread()));
+  const wokeAt = computed(() => props.snooze.wokeAtForKey(threadKey()));
   const active = computed(
     () =>
       props.registry.activeEnvironmentId() === props.environmentId &&
@@ -3282,16 +3924,45 @@ function ThreadRow(props: ThreadRowProps) {
       props.selection.onOpenBulkMenu(event);
       return;
     }
-    const items = [
+    const items: Array<
+      | { label: string; onSelect: () => void }
+      | { type: "separator" }
+    > = [
       {
         label: "Select",
         onSelect: () => props.selection.onEnterSelectionMode(threadKey()),
       },
-      { type: "separator" as const },
+      { type: "separator" },
       {
         label: pinned() ? "Unpin" : "Pin",
         onSelect: () => void togglePin(),
       },
+      ...(isSnoozed()
+        ? [
+            {
+              label: "Unsnooze (this device)",
+              onSelect: () => props.snooze.onUnsnooze(threadKey()),
+            },
+            {
+              label: "Change snooze… (this device)",
+              onSelect: () =>
+                props.snooze.onOpenSnooze(selectionEntry(), "custom", snoozeButtonRef),
+            },
+          ]
+        : canSnooze()
+          ? [
+              {
+                label: "Snooze (this device)…",
+                onSelect: () =>
+                  props.snooze.onOpenSnooze(selectionEntry(), "presets", snoozeButtonRef),
+              },
+              {
+                label: "Custom snooze… (this device)",
+                onSelect: () =>
+                  props.snooze.onOpenSnooze(selectionEntry(), "custom", snoozeButtonRef),
+              },
+            ]
+          : []),
       {
         label: "Fork",
         onSelect: () => void forkThread(),
@@ -3402,6 +4073,29 @@ function ThreadRow(props: ThreadRowProps) {
                   <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
                 </View>
               </If>
+              <If when={snoozeLabel() !== null}>
+                <View
+                  testID={`thread-snoozed-${thread().id}`}
+                  accessibilityLabel="Snoozed on this device"
+                  class="shrink-0 flex-row items-center gap-0.5 rounded-sm bg-muted/80 px-1 py-0.5"
+                >
+                  <UiIcon name="clock" class="size-2.5 shrink-0 tint-muted-foreground" />
+                  <Text class="text-[10px] font-medium tabular-nums text-muted-foreground">
+                    {snoozeLabel()!}
+                  </Text>
+                </View>
+              </If>
+              <If when={snoozeLabel() === null && wokeAt() !== null}>
+                <View
+                  testID={`thread-woke-${thread().id}`}
+                  accessibilityLabel="Woke from local snooze"
+                  class="shrink-0 rounded-sm bg-amber-500/15 px-1 py-0.5"
+                >
+                  <Text class="text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                    Woke
+                  </Text>
+                </View>
+              </If>
               <If when={pullRequest()}>
                 {(pr) => (
                   <View
@@ -3501,27 +4195,74 @@ function ThreadRow(props: ThreadRowProps) {
               }}
               style={{ pointerEvents: hovered() ? "auto" : "none" }}
             >
-              <UiIconButton
-                icon="pin"
-                size="xs"
-                active={pinned()}
-                accessibilityLabel={
-                  pinned()
-                    ? `Unpin thread ${thread().title}`
-                    : `Pin thread ${thread().title}`
-                }
-                disabled={rowBusy()}
-                onPress={() => void togglePin()}
-                testID={`pin-thread-${thread().id}`}
-              />
-              <UiIconButton
-                icon="gitFork"
-                size="xs"
-                accessibilityLabel={`Fork thread ${thread().title}`}
-                disabled={rowBusy()}
-                onPress={() => void forkThread()}
-                testID={`fork-thread-${thread().id}`}
-              />
+              <If when={isSnoozed()}>
+                <UiIconButton
+                  icon="rotateCcw"
+                  size="xs"
+                  accessibilityLabel={`Unsnooze thread ${thread().title} on this device`}
+                  disabled={rowBusy()}
+                  onPress={() => props.snooze.onUnsnooze(threadKey())}
+                  testID={`unsnooze-thread-${thread().id}`}
+                />
+              </If>
+              <If when={canSnooze()}>
+                <Button
+                  ref={(el) => {
+                    snoozeButtonRef = el;
+                  }}
+                  accessibilityLabel={
+                    isSnoozed()
+                      ? `Change snooze time for ${thread().title} (this device)`
+                      : `Snooze thread ${thread().title} on this device`
+                  }
+                  disabled={rowBusy()}
+                  onPress={() =>
+                    props.snooze.onOpenSnooze(
+                      selectionEntry(),
+                      isSnoozed() ? "custom" : "presets",
+                      snoozeButtonRef,
+                    )
+                  }
+                  testID={`snooze-thread-${thread().id}`}
+                  class="size-6 items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-35"
+                  classList={{
+                    "bg-accent": isSnoozed(),
+                    "bg-transparent hover:bg-accent/80": !isSnoozed(),
+                  }}
+                >
+                  <UiIcon
+                    name="clock"
+                    class={
+                      isSnoozed()
+                        ? "size-3 shrink-0 tint-foreground"
+                        : "size-3 shrink-0 tint-muted-foreground"
+                    }
+                  />
+                </Button>
+              </If>
+              <If when={!isSnoozed()}>
+                <UiIconButton
+                  icon="pin"
+                  size="xs"
+                  active={pinned()}
+                  accessibilityLabel={
+                    pinned()
+                      ? `Unpin thread ${thread().title}`
+                      : `Pin thread ${thread().title}`
+                  }
+                  disabled={rowBusy()}
+                  onPress={() => void togglePin()}
+                  testID={`pin-thread-${thread().id}`}
+                />
+                <UiIconButton
+                  icon="gitFork"
+                  size="xs"
+                  accessibilityLabel={`Fork thread ${thread().title}`}
+                  disabled={rowBusy()}
+                  onPress={() => void forkThread()}
+                  testID={`fork-thread-${thread().id}`}
+                />
+              </If>
               <UiIconButton
                 icon="archive"
                 size="xs"

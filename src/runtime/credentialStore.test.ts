@@ -466,7 +466,18 @@ test("separated storage never writes tokens to Storage and updates profile/crede
   expect((await loadEnvironmentProfiles()).length).toBe(1);
   expect((await loadLastSelection()).environmentId).toBe("env-a");
 
+  const localSnooze = (environmentId: string) => ({
+    environmentId, threadId: "same", snoozedAt: "2026-01-01T00:00:00Z", snoozedUntil: "2099-01-01T00:00:00Z",
+  });
+  const other = { [JSON.stringify(["env-b", "same"])]: localSnooze("env-b") };
+  await Storage.setItem("cgear.ui.sidebar.snooze", JSON.stringify({
+    shelfExpanded: true,
+    entries: { ...other, [JSON.stringify(["env-a", "same"])]: localSnooze("env-a") },
+  }));
   await removeEnvironmentWithCredential("env-a", credentialStore);
+  expect(JSON.parse((await Storage.getItem("cgear.ui.sidebar.snooze"))!)).toEqual({
+    shelfExpanded: true, entries: other,
+  });
   expect(await inner.get("env-a")).toBeNull();
   expect((await loadEnvironmentProfiles()).length).toBe(0);
   expect((await loadLastSelection()).environmentId).toBeNull();

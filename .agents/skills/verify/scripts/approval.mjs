@@ -484,6 +484,35 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
       (await request("threads/" + seeded.threadId)).thread.pinnedAt != null,
       "Shift selects both rows and both pins persist on the isolated server");
 
+    await firstRow.hover();
+    const snooze = page.getByTestId("snooze-thread-" + created.threadId);
+    await snooze.click();
+    await page.getByTestId("snooze-open-custom").click();
+    await page.getByTestId("snooze-mode-duration").click();
+    const amount = page.getByTestId("snooze-amount-input").locator("input");
+    await amount.fill("0");
+    await page.getByTestId("snooze-confirm").click();
+    await page.getByTestId("snooze-error").waitFor();
+    await page.waitForFunction(() => document.activeElement?.closest('[data-testid="snooze-amount-input"]'));
+    await page.getByTestId("snooze-cancel").click();
+    await page.waitForFunction(id => document.activeElement?.closest("[data-testid]")?.dataset.testid === id,
+      "snooze-thread-" + created.threadId);
+    record("snooze-validation", await firstRow.isVisible(), "zero duration focuses the field and cancel returns focus");
+    await firstRow.hover();
+    await snooze.click();
+    await page.getByTestId("snooze-preset-after-60").click();
+    await firstRow.waitFor({ state: "detached" });
+    await page.getByTestId("sidebar-snoozed-header").click();
+    const restore = page.locator('[data-testid^="unsnooze-thread-"]');
+    await restore.waitFor();
+    await page.reload();
+    await restore.waitFor();
+    record("snooze-reload", await firstRow.count() === 0 && await secondRow.isVisible(),
+      "only the snoozed thread moves to the local shelf after reload");
+    await restore.click();
+    await firstRow.waitFor();
+    await page.getByTestId("sidebar-snoozed-header").waitFor({ state: "detached" });
+    record("snooze-restore", await firstRow.isVisible(), "unsnooze restores the pinned thread");
     await page.emulateMedia({ colorScheme: "light" });
     await page.getByTestId("open-settings").click();
     await settingsSearch.fill("theme");

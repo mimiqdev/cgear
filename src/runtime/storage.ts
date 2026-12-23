@@ -568,9 +568,34 @@ async function commitProfileAndCredentialUnlocked(
   return combineEnvironmentRecord(profile, credential);
 }
 
+export const SIDEBAR_SNOOZE_STORAGE_KEY = "cgear.ui.sidebar.snooze";
+
+const forgetListeners = new Set<(environmentId: EnvironmentId) => void>();
+
+export function onEnvironmentForgotten(listener: (environmentId: EnvironmentId) => void) {
+  forgetListeners.add(listener);
+  return () => { forgetListeners.delete(listener); };
+}
+
+export function writeSnoozePreferences(value: string): Promise<void> {
+  return enqueueMutation(() => Storage.setItem(SIDEBAR_SNOOZE_STORAGE_KEY, value));
+}
+
 async function cleanupEnvironmentLocalStateUnlocked(
   environmentId: EnvironmentId,
 ): Promise<void> {
+  for (const listener of forgetListeners) listener(environmentId);
+  const snoozes = await readStorageJson(SIDEBAR_SNOOZE_STORAGE_KEY);
+  if (isRecord(snoozes) && isRecord(snoozes.entries)) {
+    let changed = false;
+    for (const [key, record] of Object.entries(snoozes.entries)) {
+      if (isRecord(record) && record.environmentId === environmentId) {
+        delete snoozes.entries[key];
+        changed = true;
+      }
+    }
+    if (changed) await Storage.setItem(SIDEBAR_SNOOZE_STORAGE_KEY, JSON.stringify(snoozes));
+  }
   await clearDraftsForEnvironmentUnlocked(environmentId);
   await clearEnvironmentStorageUnlocked(environmentId);
   const selection = parseLastSelection(await readStorageJson(LAST_SELECTION_KEY));

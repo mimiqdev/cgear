@@ -22,7 +22,7 @@ export type SidebarProjectGroupingMode = "repository" | "repository_path" | "sep
 
 export type SidebarProjectSortOrder = "updated_at" | "created_at" | "manual";
 
-export type SidebarThreadFilter = "all" | "running" | "pinned" | "archived";
+export type SidebarThreadFilter = "all" | "running" | "pinned" | "snoozed" | "archived";
 
 export const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string> = {
   repository: "Group by repository",
@@ -717,14 +717,17 @@ export function isPinnedThread(thread: ThreadShell): boolean {
 export function matchesThreadFilter(
   thread: ThreadShell,
   filter: SidebarThreadFilter,
+  isSnoozed = false,
 ): boolean {
   switch (filter) {
     case "all":
-      return thread.archivedAt === null;
+      return thread.archivedAt === null && !isSnoozed;
     case "running":
-      return thread.archivedAt === null && thread.status === "running";
+      return thread.archivedAt === null && !isSnoozed && thread.status === "running";
     case "pinned":
-      return thread.archivedAt === null && isPinnedThread(thread);
+      return thread.archivedAt === null && !isSnoozed && isPinnedThread(thread);
+    case "snoozed":
+      return thread.archivedAt === null && isSnoozed;
     case "archived":
       return thread.archivedAt !== null;
   }
@@ -748,11 +751,12 @@ export function buildSidebarThreadRows(
   query: string,
   filter: SidebarThreadFilter,
   projectTitle: string,
+  isThreadSnoozed?: (thread: ThreadShell) => boolean,
 ): ThreadTreeRow[] {
   const visible = threads.filter(
     (thread) =>
       thread.lineage.relationshipToParent !== "subagent" &&
-      matchesThreadFilter(thread, filter),
+      matchesThreadFilter(thread, filter, isThreadSnoozed?.(thread) ?? false),
   );
   const nodeById = new Map<string, SidebarThreadTreeNode>();
   for (const thread of visible) {
@@ -819,6 +823,7 @@ export function buildGroupedThreadRows(
   query: string,
   filter: SidebarThreadFilter,
   groupTitle: string,
+  snoozedKeys?: ReadonlySet<string>,
 ): SidebarGroupedThreadRow[] {
   const memberRows: Array<{
     readonly environmentId: EnvironmentId;
@@ -831,7 +836,15 @@ export function buildGroupedThreadRows(
     const memberThreads = (threadsByEnv.get(member.environmentId) ?? []).filter(
       (thread) => thread.projectId === member.project.id,
     );
-    const flat = buildSidebarThreadRows(memberThreads, query, filter, groupTitle);
+    const flat = buildSidebarThreadRows(
+      memberThreads,
+      query,
+      filter,
+      groupTitle,
+      snoozedKeys !== undefined
+        ? (thread) => snoozedKeys.has(threadIdentityKey(member.environmentId, thread.id))
+        : undefined,
+    );
     let currentBlock: SidebarGroupedThreadRow[] | null = null;
     let currentRoot: ThreadTreeRow | null = null;
     for (const row of flat) {

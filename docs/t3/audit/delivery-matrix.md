@@ -69,7 +69,7 @@
 | [A05 项目资料](review-ui.md#L24) | 工作台 | [Web 部分已测](a05-batch1.md) | A04 | 项目资料编辑持久化 |
 | [A01 侧栏组织](review-ui.md#L20) | 工作台 | [Web 部分已测](a01-batch1.md) | A04 | 分组、排序与行布局 |
 | [A02 多选操作](review-ui.md#L21) | 工作台 | [Web 部分已测](a02-batch1.md) | A01 | 多选范围与批量操作 |
-| [A03 线程筛选/稍后](review-ui.md#L22) | 工作台 | 有基础 | A01 | 筛选、稍后提醒与到期恢复 |
+| [A03 线程筛选/稍后](review-ui.md#L22) | 工作台 | [Web 部分已测](a03-batch1.md) | A01 | 筛选、稍后提醒与到期恢复 |
 | [A06 导航](review-ui.md#L25) | 工作台 | [Web 部分已测](a06-batch1.md) | A09、A01 | 历史导航恢复线程与焦点 |
 | [B01 服务端全文检索](review-ui.md#L59) | 运行 | [Web 部分已测](b01-batch1.md) | A46 | 全局和线程内搜索、流式定位 |
 | [A10 分层设置](review-ui.md#L29) | 工作台 | [Web 部分已测](a10-batch1.md) | A04 | 环境与项目设置继承 |

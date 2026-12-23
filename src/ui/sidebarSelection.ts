@@ -66,6 +66,8 @@ export interface BulkActionSummary {
   readonly pinnedCount: number;
   readonly archivableCount: number;
   readonly restorableCount: number;
+  readonly snoozedCount: number;
+  readonly snoozableCount: number;
   readonly forkableCount: number;
   readonly deletableCount: number;
   readonly environmentCount: number;
@@ -358,11 +360,14 @@ export function filterTargetsForBulkAction(
 
 export function summarizeBulkSelection(
   targets: readonly SidebarVisibleThreadEntry[],
+  snoozedKeys?: ReadonlySet<string>,
 ): BulkActionSummary {
   let unpinnedCount = 0;
   let pinnedCount = 0;
   let archivableCount = 0;
   let restorableCount = 0;
+  let snoozedCount = 0;
+  let snoozableCount = 0;
   const envs = new Set<EnvironmentId>();
   const rawIds = new Set<ThreadId>();
   let hasDuplicateRawIds = false;
@@ -372,6 +377,14 @@ export function summarizeBulkSelection(
     else unpinnedCount += 1;
     if (entry.thread.archivedAt === null) archivableCount += 1;
     else restorableCount += 1;
+    if (snoozedKeys?.has(entry.key) === true) snoozedCount += 1;
+    if (
+      entry.thread.archivedAt === null &&
+      entry.thread.lineage.relationshipToParent !== "subagent" &&
+      entry.thread.status !== "waiting_approval"
+    ) {
+      snoozableCount += 1;
+    }
     envs.add(entry.environmentId);
     if (rawIds.has(entry.thread.id)) hasDuplicateRawIds = true;
     else rawIds.add(entry.thread.id);
@@ -383,6 +396,8 @@ export function summarizeBulkSelection(
     pinnedCount,
     archivableCount,
     restorableCount,
+    snoozedCount,
+    snoozableCount,
     forkableCount: targets.length,
     deletableCount: targets.length,
     environmentCount: envs.size,
@@ -702,6 +717,7 @@ export interface BuildOrderedVisibleThreadEntriesInput {
   readonly collapsedProjects: Readonly<Record<string, boolean>>;
   readonly activeEnvironmentId: EnvironmentId | null;
   readonly groupedProjects?: readonly SidebarProjectGroup[];
+  readonly snoozedKeys?: ReadonlySet<string>;
 }
 
 /**
@@ -721,6 +737,7 @@ export function buildOrderedVisibleThreadEntries(
     scopedProject,
     collapsedProjects,
     activeEnvironmentId,
+    snoozedKeys,
   } = input;
   const trimmedQuery = searchQuery.trim();
   const searching = trimmedQuery !== "";
@@ -732,6 +749,10 @@ export function buildOrderedVisibleThreadEntries(
         continue;
       }
       const envThreads = threadsByEnv.get(env.environmentId) ?? [];
+      const isSnoozedInEnv =
+        snoozedKeys !== undefined
+          ? (thread: ThreadShell) => snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id))
+          : undefined;
       const baseProjects =
         scopedProject !== null
           ? env.projects.filter((project) => project.id === scopedProject.projectId)
@@ -745,6 +766,7 @@ export function buildOrderedVisibleThreadEntries(
                 searchQuery,
                 threadFilter,
                 project.title,
+                isSnoozedInEnv,
               ).length > 0,
           );
       const wrapped = filteredProjects.map((project) =>
@@ -772,6 +794,7 @@ export function buildOrderedVisibleThreadEntries(
           searchQuery,
           threadFilter,
           project.title,
+          isSnoozedInEnv,
         );
         const scopeKey = projectIdentityKey(env.environmentId, project.id);
         for (const row of rows) {
@@ -832,6 +855,7 @@ export function buildOrderedVisibleThreadEntries(
       searchQuery,
       threadFilter,
       group.displayName,
+      snoozedKeys,
     );
     if (searching && rows.length === 0) continue;
     for (const row of rows) {
