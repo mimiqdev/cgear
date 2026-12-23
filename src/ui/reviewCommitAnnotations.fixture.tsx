@@ -134,22 +134,7 @@ function ReviewCommitAnnotationsFixture() {
     return `${ready() ? "ready" : "idle"}:${registry.activeThreadId() ?? "none"}:diffCalls=${diffCalls()}:hold=${heldCount()}:last=${lastDiffRequest()}:env=${registry.activeEnvironmentId() ?? "none"}`;
   });
 
-  const setup = async () => {
-    await Storage.clear();
-    const saved = await registry.pairAndConnect({
-      host: "127.0.0.1",
-      port: 7621,
-      useTls: false,
-      code: "pair-review",
-      deviceLabel: "Review Fixture",
-    });
-    const savedSecond = await registry.pairAndConnect({
-      host: "127.0.0.1",
-      port: 7622,
-      useTls: false,
-      code: "pair-review-b",
-      deviceLabel: "Review Fixture B",
-    });
+  const stopSupervisor = async (environmentId: string) => {
     const internalConnections = (
       registry as unknown as {
         connections?: Map<
@@ -159,11 +144,14 @@ function ReviewCommitAnnotationsFixture() {
       }
     ).connections;
     await internalConnections
-      ?.get(saved.environmentId)
+      ?.get(environmentId)
       ?.supervisor.stop({ preserveStoreState: true });
-    await internalConnections
-      ?.get(savedSecond.environmentId)
-      ?.supervisor.stop({ preserveStoreState: true });
+  };
+
+  const seedStores = (
+    environmentA: string,
+    environmentB: string,
+  ) => {
     const project: ProjectShell = {
       id: "proj-review",
       title: "Review Project",
@@ -174,7 +162,7 @@ function ReviewCommitAnnotationsFixture() {
       archivedAt: null,
     };
     const threads = THREAD_IDS.map((threadId) => makeThread(threadId));
-    for (const environmentId of [saved.environmentId, savedSecond.environmentId]) {
+    for (const environmentId of [environmentA, environmentB]) {
       const store = registry.getStore(environmentId)!;
       store.connectionState.set("connected");
       store.applyShellMessage({
@@ -191,11 +179,48 @@ function ReviewCommitAnnotationsFixture() {
         });
       }
     }
-    savedEnvA.set(saved.environmentId);
-    savedEnvB.set(savedSecond.environmentId);
-    registry.selectEnvironmentProjectThread(saved.environmentId, "proj-review", "t-review");
+    savedEnvA.set(environmentA);
+    savedEnvB.set(environmentB);
+    registry.selectEnvironmentProjectThread(environmentA, "proj-review", "t-review");
     ready.set(true);
     revision.update((value) => value + 1);
+  };
+
+  const setup = async () => {
+    await Storage.clear();
+    const saved = await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 7621,
+      useTls: false,
+      code: "pair-review",
+      deviceLabel: "Review Fixture",
+    });
+    const savedSecond = await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 7622,
+      useTls: false,
+      code: "pair-review-b",
+      deviceLabel: "Review Fixture B",
+    });
+    await stopSupervisor(saved.environmentId);
+    await stopSupervisor(savedSecond.environmentId);
+    seedStores(saved.environmentId, savedSecond.environmentId);
+  };
+
+  const setupReopen = async () => {
+    await registry.init();
+    const environments = registry.environments().map((entry) => entry.environmentId);
+    const environmentA =
+      environments.find((entry) => entry === "env-review") ??
+      environments[0];
+    const environmentB =
+      environments.find((entry) => entry === "env-review-b") ??
+      environments.find((entry) => entry !== environmentA) ??
+      environmentA;
+    if (environmentA === undefined) return;
+    await stopSupervisor(environmentA);
+    await stopSupervisor(environmentB);
+    seedStores(environmentA, environmentB);
   };
 
   const originalFetchVcsDiff = registry.fetchVcsDiff.bind(registry);
@@ -327,6 +352,9 @@ function ReviewCommitAnnotationsFixture() {
       <View class="flex-row flex-wrap items-center gap-1">
         <Button testID="fix-setup" onPress={() => void setup()}>
           <Text class="text-xs">Setup</Text>
+        </Button>
+        <Button testID="fix-setup-reopen" onPress={() => void setupReopen()}>
+          <Text class="text-xs">Reopen</Text>
         </Button>
         <Button testID="fix-env-a" onPress={() => selectEnvironment(savedEnvA())}>
           <Text class="text-xs">Env A</Text>

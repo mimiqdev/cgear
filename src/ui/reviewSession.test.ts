@@ -1,21 +1,35 @@
+import { Storage } from "nsh";
 import { describe, expect, test } from "nsh/test";
 
 import {
   createReviewAnnotation,
   parseReviewPatchSections,
+  resolveReviewAnnotations,
   type ReviewAnnotation,
   type ReviewAnnotationContext,
 } from "./reviewDiff";
 import {
+  emptyReviewEnvironmentState,
   forgetReviewEnvironment,
+  hydrateReviewSession,
   listReviewSessionAnnotations,
   loadReviewSessionDraft,
+  MAX_REVIEW_ANNOTATIONS_PER_THREAD,
+  MAX_REVIEW_COMMENT_CHARS,
+  MAX_REVIEW_DRAFTS_PER_THREAD,
+  MAX_REVIEW_DRAFT_TEXT_CHARS,
+  MAX_REVIEW_ENVIRONMENT_JSON_CHARS,
+  MAX_REVIEW_THREADS_PER_ENVIRONMENT,
+  parseReviewEnvironmentState,
+  pruneReviewEnvironmentState,
   removeReviewSessionAnnotations,
   removeReviewSessionDraft,
   resetReviewSessionStore,
   reviewDiffSourceKey,
+  reviewSessionStorageKey,
   saveReviewSessionAnnotation,
   saveReviewSessionDraft,
+  type PersistedReviewEnvironmentState,
   type ReviewSessionDraft,
 } from "./reviewSession";
 
@@ -92,9 +106,14 @@ function draft(
   };
 }
 
+async function resetSession(): Promise<void> {
+  await Storage.clear();
+  resetReviewSessionStore();
+}
+
 describe("reviewSession store", () => {
-  test("keeps confirmed annotations isolated by environment, thread, context, and repository", () => {
-    resetReviewSessionStore();
+  test("keeps confirmed annotations isolated by environment, thread, context, and repository", async () => {
+    await resetSession();
     const root = annotation("root", "Root note", context(), "/work/root");
     const web = annotation("web", "Web note", context(), "/work/web");
     const otherThread = annotation(
@@ -113,7 +132,7 @@ describe("reviewSession store", () => {
       context({ key: "ctx-commit-b", targetRef: "b".repeat(40) }),
     );
     for (const entry of [root, web, otherThread, otherEnv, otherContext]) {
-      saveReviewSessionAnnotation(entry);
+      await saveReviewSessionAnnotation(entry);
     }
 
     const envAThread1 = listReviewSessionAnnotations("env-a", "t-1");
@@ -133,7 +152,7 @@ describe("reviewSession store", () => {
     ]);
 
     // Replacing the same id updates only that record and preserves order/count.
-    saveReviewSessionAnnotation({ ...root, comment: "Updated root note" });
+    await saveReviewSessionAnnotation({ ...root, comment: "Updated root note" });
     expect(
       listReviewSessionAnnotations("env-a", "t-1").find((entry) => entry.id === "root")
         ?.comment,
@@ -141,7 +160,7 @@ describe("reviewSession store", () => {
     expect(listReviewSessionAnnotations("env-a", "t-1")).toHaveLength(3);
 
     // Removed ids never affect another thread or environment.
-    removeReviewSessionAnnotations("env-a", "t-1", ["root", "ctx-commit-b"]);
+    await removeReviewSessionAnnotations("env-a", "t-1", ["root", "ctx-commit-b"]);
     expect(listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id)).toEqual([
       "web",
     ]);
@@ -153,8 +172,8 @@ describe("reviewSession store", () => {
     ]);
   });
 
-  test("persists draft text and quoted-line anchor per environment, thread, context, and repository scope", () => {
-    resetReviewSessionStore();
+  test("persists draft text and quoted-line anchor per environment, thread, context, and repository scope", async () => {
+    await resetSession();
     const first = draft("First draft");
     const webScope = draft("Web scope draft", {
       repositoryScopeKey: "/work/web",
@@ -163,7 +182,7 @@ describe("reviewSession store", () => {
     const otherEnv = draft("Env two draft", { environmentId: "env-b" });
     const otherContext = draft("Commit two draft", { contextKey: "ctx-b" });
     for (const entry of [first, webScope, otherThread, otherEnv, otherContext]) {
-      saveReviewSessionDraft(entry);
+      await saveReviewSessionDraft(entry);
     }
 
     expect(
@@ -209,7 +228,7 @@ describe("reviewSession store", () => {
 
     // Editing updates only the matching scope and keeps its original anchor.
     const updated = { ...first, text: "First draft edited" };
-    saveReviewSessionDraft(updated);
+    await saveReviewSessionDraft(updated);
     expect(
       loadReviewSessionDraft({
         environmentId: "env-a",
@@ -231,7 +250,7 @@ describe("reviewSession store", () => {
     ).toBe("Web scope draft");
 
     // Mismatched anchor/context records are rejected rather than leaking.
-    saveReviewSessionDraft({
+    await saveReviewSessionDraft({
       ...first,
       contextKey: "ctx-other",
     });
@@ -244,7 +263,7 @@ describe("reviewSession store", () => {
       }),
     ).toBeNull();
 
-    removeReviewSessionDraft({
+    await removeReviewSessionDraft({
       environmentId: "env-a",
       threadId: "t-1",
       contextKey: "ctx-a",
@@ -305,18 +324,459 @@ describe("reviewSession store", () => {
     expect(keys.size).toBe(variants.length);
     expect(reviewDiffSourceKey(base)).toBe(original);
   });
+
+  test("reloads persisted annotations and drafts from isolated per-environment storage", async () => {
+    await resetSession();
+    const rootNote = annotation(
+      "root-note",
+      "Root note",
+      context(),
+      "/work/root",
+    );
+    const threadTwoNote = annotation(
+      "thread-two-note",
+      "Thread two note",
+      context({ threadId: "t-2", key: "ctx-thread-two" }),
+    );
+    const envBNote = annotation(
+      "env-b-note",
+      "Env B note",
+      context({ environmentId: "env-b", key: "ctx-env-b" }),
+    );
+    const draftA = draft("Env A draft");
+    const draftWebScope = draft("Web scope draft", {
+      repositoryScopeKey: "/work/web",
+    });
+    const draftB = draft("Env B draft", { environmentId: "env-b" });
+    await saveReviewSessionAnnotation(rootNote);
+    await saveReviewSessionAnnotation(threadTwoNote);
+    await saveReviewSessionAnnotation(envBNote);
+    await saveReviewSessionDraft(draftA);
+    await saveReviewSessionDraft(draftWebScope);
+    await saveReviewSessionDraft(draftB);
+    expect(await Storage.getItem(reviewSessionStorageKey("env-a"))).not.toBeNull();
+    expect(await Storage.getItem(reviewSessionStorageKey("env-b"))).not.toBeNull();
+
+    // Fresh in-memory instance: env-a hydrates only its own records.
+    resetReviewSessionStore();
+    await hydrateReviewSession("env-a");
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
+    ).toEqual(["root-note"]);
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1")[0]?.repositoryKey,
+    ).toBe("/work/root");
+    expect(
+      listReviewSessionAnnotations("env-a", "t-2").map((entry) => entry.id),
+    ).toEqual(["thread-two-note"]);
+    expect(listReviewSessionAnnotations("env-b", "t-1")).toEqual([]);
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      })?.text,
+    ).toBe("Env A draft");
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: "/work/web",
+      })?.text,
+    ).toBe("Web scope draft");
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-b",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      }),
+    ).toBeNull();
+
+    // Returned records are defensive copies.
+    const listed = listReviewSessionAnnotations("env-a", "t-1");
+    Object.assign(listed[0]!, { comment: "mutated outside" });
+    expect(listReviewSessionAnnotations("env-a", "t-1")[0]?.comment).toBe("Root note");
+
+    await hydrateReviewSession("env-b");
+    expect(
+      listReviewSessionAnnotations("env-b", "t-1").map((entry) => entry.id),
+    ).toEqual(["env-b-note"]);
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-b",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      })?.text,
+    ).toBe("Env B draft");
+
+    // Deletions are durable across another reload and stay scoped.
+    await removeReviewSessionAnnotations("env-a", "t-1", ["root-note"]);
+    await removeReviewSessionDraft({
+      environmentId: "env-a",
+      threadId: "t-1",
+      contextKey: "ctx-a",
+      repositoryScopeKey: null,
+    });
+    resetReviewSessionStore();
+    await hydrateReviewSession("env-a");
+    expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
+    expect(
+      listReviewSessionAnnotations("env-a", "t-2").map((entry) => entry.id),
+    ).toEqual(["thread-two-note"]);
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      }),
+    ).toBeNull();
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: "/work/web",
+      })?.text,
+    ).toBe("Web scope draft");
+    expect(listReviewSessionAnnotations("env-b", "t-1")).toEqual([]);
+    await hydrateReviewSession("env-b");
+    expect(
+      listReviewSessionAnnotations("env-b", "t-1").map((entry) => entry.id),
+    ).toEqual(["env-b-note"]);
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-b",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      })?.text,
+    ).toBe("Env B draft");
+  });
+
+  test("rejects corrupt records, stale identities, and invalid sizes without crashing", async () => {
+    await resetSession();
+    const valid = annotation("valid", "Valid note");
+    const validDraft = draft("Valid draft");
+    const threadA = JSON.stringify(["env-a", "t-1"]);
+    const raw = JSON.stringify({
+      version: 1,
+      threads: {
+        [JSON.stringify(["env-b", "t-1"])]: {
+          annotations: [valid],
+          drafts: [],
+        },
+        [JSON.stringify(["env-a", "t-2"])]: {
+          annotations: [
+            {
+              ...valid,
+              id: "wrong-context-env",
+              contextKey: valid.contextKey,
+              context: { ...valid.context, environmentId: "env-b" },
+            },
+          ],
+          drafts: [],
+        },
+        [threadA]: {
+          annotations: [
+            valid,
+            { id: "broken" },
+            {
+              ...valid,
+              id: "mismatched-anchor",
+              lineNumber: 99,
+            },
+            {
+              ...valid,
+              id: "wrong-scope",
+              context: { ...valid.context, scope: "unknown" },
+            },
+          ],
+          drafts: [
+            validDraft,
+            { ...validDraft, contextKey: "ctx-other" },
+            {
+              ...validDraft,
+              text: "x".repeat(MAX_REVIEW_DRAFT_TEXT_CHARS + 1),
+            },
+          ],
+        },
+        [JSON.stringify(["env-a", "t-3"])]: {
+          annotations: "not-an-array",
+          drafts: [],
+        },
+      },
+    });
+    const parsed = parseReviewEnvironmentState("env-a", raw);
+    expect(Object.keys(parsed.threads)).toEqual([threadA]);
+    expect(
+      parsed.threads[threadA]?.annotations.map((entry) => entry.id),
+    ).toEqual(["valid"]);
+    expect(parsed.threads[threadA]?.drafts.map((entry) => entry.text)).toEqual([
+      "Valid draft",
+    ]);
+
+    expect(parseReviewEnvironmentState("env-a", "{bad json")).toEqual(
+      emptyReviewEnvironmentState(),
+    );
+    expect(
+      parseReviewEnvironmentState(
+        "env-a",
+        JSON.stringify({
+          version: 2,
+          threads: { [threadA]: { annotations: [valid], drafts: [] } },
+        }),
+      ),
+    ).toEqual(emptyReviewEnvironmentState());
+    expect(
+      parseReviewEnvironmentState(
+        "env-a",
+        JSON.stringify({ version: 1, threads: "nope" }),
+      ),
+    ).toEqual(emptyReviewEnvironmentState());
+
+    await Storage.setItem(reviewSessionStorageKey("env-a"), "{bad json");
+    resetReviewSessionStore();
+    await hydrateReviewSession("env-a");
+    expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-a",
+        repositoryScopeKey: null,
+      }),
+    ).toBeNull();
+
+    // Storage unavailability never throws or loses in-memory behavior.
+    const originalGetItem = Storage.getItem;
+    const originalSetItem = Storage.setItem;
+    const originalRemoveItem = Storage.removeItem;
+    Storage.getItem = async () => {
+      throw new Error("storage blocked");
+    };
+    Storage.setItem = async () => {
+      throw new Error("quota exceeded");
+    };
+    Storage.removeItem = async () => {
+      throw new Error("storage blocked");
+    };
+    try {
+      resetReviewSessionStore();
+      await hydrateReviewSession("env-a");
+      await saveReviewSessionAnnotation({
+        ...valid,
+        id: "offline-note",
+        comment: "Kept in memory",
+      });
+      expect(
+        listReviewSessionAnnotations("env-a", "t-1").map((entry) => entry.id),
+      ).toEqual(["offline-note"]);
+      await removeReviewSessionAnnotations("env-a", "t-1", ["offline-note"]);
+      expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
+      await forgetReviewEnvironment("env-a");
+    } finally {
+      Storage.getItem = originalGetItem;
+      Storage.setItem = originalSetItem;
+      Storage.removeItem = originalRemoveItem;
+    }
+    await Storage.clear();
+  });
+
+  test("bounds annotation count, draft count, record size, thread count, and total capacity", async () => {
+    await resetSession();
+    for (let index = 0; index < MAX_REVIEW_ANNOTATIONS_PER_THREAD + 4; index += 1) {
+      await saveReviewSessionAnnotation(
+        annotation(`note-${index}`, `Comment ${index}`),
+      );
+    }
+    resetReviewSessionStore();
+    await hydrateReviewSession("env-a");
+    const annotations = listReviewSessionAnnotations("env-a", "t-1");
+    expect(annotations).toHaveLength(MAX_REVIEW_ANNOTATIONS_PER_THREAD);
+    expect(annotations[0]?.id).toBe("note-4");
+    expect(annotations[annotations.length - 1]?.id).toBe(
+      `note-${MAX_REVIEW_ANNOTATIONS_PER_THREAD + 3}`,
+    );
+
+    for (let index = 0; index < MAX_REVIEW_DRAFTS_PER_THREAD + 3; index += 1) {
+      await saveReviewSessionDraft(
+        draft(`Draft ${index}`, { contextKey: `ctx-${index}` }),
+      );
+    }
+    resetReviewSessionStore();
+    await hydrateReviewSession("env-a");
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-0",
+        repositoryScopeKey: null,
+      }),
+    ).toBeNull();
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: `ctx-${MAX_REVIEW_DRAFTS_PER_THREAD + 2}`,
+        repositoryScopeKey: null,
+      })?.text,
+    ).toBe(`Draft ${MAX_REVIEW_DRAFTS_PER_THREAD + 2}`);
+    const persisted = parseReviewEnvironmentState(
+      "env-a",
+      await Storage.getItem(reviewSessionStorageKey("env-a")),
+    );
+    const threadState = persisted.threads[JSON.stringify(["env-a", "t-1"])]!;
+    expect(threadState.drafts.length).toBeLessThanOrEqual(
+      MAX_REVIEW_DRAFTS_PER_THREAD,
+    );
+
+    // Oversized records are refused rather than persisted unbounded.
+    const before = listReviewSessionAnnotations("env-a", "t-1").length;
+    await saveReviewSessionAnnotation(
+      annotation(
+        "oversized-note",
+        "x".repeat(MAX_REVIEW_COMMENT_CHARS + 1),
+      ),
+    );
+    expect(listReviewSessionAnnotations("env-a", "t-1")).toHaveLength(before);
+    expect(
+      listReviewSessionAnnotations("env-a", "t-1").some(
+        (entry) => entry.id === "oversized-note",
+      ),
+    ).toBe(false);
+    await saveReviewSessionDraft({
+      ...draft("small", { contextKey: "ctx-oversized" }),
+      text: "x".repeat(MAX_REVIEW_DRAFT_TEXT_CHARS + 1),
+    });
+    expect(
+      loadReviewSessionDraft({
+        environmentId: "env-a",
+        threadId: "t-1",
+        contextKey: "ctx-oversized",
+        repositoryScopeKey: null,
+      }),
+    ).toBeNull();
+
+    // Pure pruning bounds threads and total serialized size.
+    const baseAnnotation = annotation("seed", "");
+    const threads: Record<string, { annotations: ReviewAnnotation[]; drafts: never[] }> =
+      {};
+    for (let index = 0; index < MAX_REVIEW_THREADS_PER_ENVIRONMENT + 5; index += 1) {
+      const threadId = `t-${index}`;
+      threads[JSON.stringify(["env-a", threadId])] = {
+        annotations: [
+          {
+            ...baseAnnotation,
+            id: `big-${index}`,
+            comment: "x".repeat(MAX_REVIEW_COMMENT_CHARS),
+            context: {
+              ...baseAnnotation.context,
+              threadId,
+            },
+          },
+        ],
+        drafts: [],
+      };
+    }
+    const pruned: PersistedReviewEnvironmentState = pruneReviewEnvironmentState({
+      version: 1,
+      threads,
+    });
+    expect(Object.keys(pruned.threads).length).toBeLessThanOrEqual(
+      MAX_REVIEW_THREADS_PER_ENVIRONMENT,
+    );
+    expect(JSON.stringify(pruned).length).toBeLessThanOrEqual(
+      MAX_REVIEW_ENVIRONMENT_JSON_CHARS,
+    );
+  });
+
+  test("expired persisted annotations relocalize safely or stay unresolved on reload", async () => {
+    await resetSession();
+    const originalLines = parseReviewPatchSections([{ patch: PATCH }]);
+    const line = originalLines.find(
+      (entry) => entry.annotatable && entry.lineNumber === 1,
+    )!;
+    const created = createReviewAnnotation({
+      id: "persisted-note",
+      context: context(),
+      line,
+      comment: "Follow the quoted line",
+    })!;
+    await saveReviewSessionAnnotation(created);
+    resetReviewSessionStore();
+    await hydrateReviewSession("env-a");
+    const restored = listReviewSessionAnnotations("env-a", "t-1")[0]!;
+
+    const movedPatch = `diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -0,0 +1,3 @@
++inserted first
++first line
++second line
+`;
+    const movedLines = parseReviewPatchSections([{ patch: movedPatch }]);
+    const moved = resolveReviewAnnotations([restored], movedLines)[0]!;
+    expect(moved.status).toBe("moved");
+    expect(moved.lineNumber).toBe(2);
+    expect(moved.statusLabel).toBe("Moved to L2");
+
+    const missingLines = parseReviewPatchSections([
+      {
+        patch: `diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -0,0 +1,2 @@
++inserted first
++unrelated
+`,
+      },
+    ]);
+    const missing = resolveReviewAnnotations([restored], missingLines)[0]!;
+    expect(missing.status).toBe("unresolved");
+    expect(missing.line).toBeNull();
+    expect(missing.statusLabel).toBe("Line not found in current diff");
+
+    // A persisted annotation is never accepted for a different thread identity.
+    expect(
+      parseReviewEnvironmentState(
+        "env-b",
+        await Storage.getItem(reviewSessionStorageKey("env-a")),
+      ).threads,
+    ).toEqual({});
+  });
 });
 
-test("forgetting a paired environment clears its review state even with the inspector closed", () => {
-  resetReviewSessionStore();
+test("forgetting a paired environment clears its review state in memory and storage", async () => {
+  await resetSession();
   for (const environmentId of ["env-a", "env-b"]) {
-    saveReviewSessionAnnotation(annotation("same", "note", context({ environmentId })));
-    saveReviewSessionDraft(draft("editing", { environmentId }));
+    await saveReviewSessionAnnotation(
+      annotation("same", "note", context({ environmentId })),
+    );
+    await saveReviewSessionDraft(draft("editing", { environmentId }));
   }
-  forgetReviewEnvironment("env-a");
+  expect(await Storage.getItem(reviewSessionStorageKey("env-a"))).not.toBeNull();
+  expect(await Storage.getItem(reviewSessionStorageKey("env-b"))).not.toBeNull();
+  await forgetReviewEnvironment("env-a");
   expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
   expect(loadReviewSessionDraft(draft("editing"))).toBe(null);
+  expect(await Storage.getItem(reviewSessionStorageKey("env-a"))).toBeNull();
   expect(listReviewSessionAnnotations("env-b", "t-1")).toHaveLength(1);
-  expect(loadReviewSessionDraft(draft("editing", { environmentId: "env-b" }))?.text).toBe("editing");
+  expect(
+    loadReviewSessionDraft(draft("editing", { environmentId: "env-b" }))?.text,
+  ).toBe("editing");
+  expect(await Storage.getItem(reviewSessionStorageKey("env-b"))).not.toBeNull();
+
   resetReviewSessionStore();
+  await hydrateReviewSession("env-a");
+  expect(listReviewSessionAnnotations("env-a", "t-1")).toEqual([]);
+  await hydrateReviewSession("env-b");
+  expect(listReviewSessionAnnotations("env-b", "t-1")).toHaveLength(1);
+  resetReviewSessionStore();
+  await Storage.clear();
 });

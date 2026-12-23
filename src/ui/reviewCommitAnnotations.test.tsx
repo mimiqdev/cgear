@@ -6,6 +6,7 @@ import type {
   GitCommitSummary,
   GitStatusSnapshot,
 } from "../contracts";
+import { reviewSessionStorageKey } from "./reviewSession";
 
 const BASE = "http://127.0.0.1:7621";
 const BASE_B = "http://127.0.0.1:7622";
@@ -419,6 +420,29 @@ async function setupApp(
   await app.waitFor("id:fix-setup");
   await app.press("id:fix-setup");
   await app.waitUntil(() => app.texts().some((text) => text.includes("ready:t-review")));
+  await app.waitFor("id:vcs-scope-select");
+  return app;
+}
+
+async function setupReopenApp(
+  routes: Record<
+    string,
+    (request: { body?: string | null }) => { status: number; body: unknown }
+  >,
+  storage: Record<string, string>,
+) {
+  const app = await open("./reviewCommitAnnotations.fixture.tsx", {
+    platform: "linux",
+    width: 980,
+    height: 820,
+    network: routes,
+    storage,
+  });
+  await app.waitFor("id:fix-setup-reopen");
+  await app.press("id:fix-setup-reopen");
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.includes("ready:t-review")),
+  );
   await app.waitFor("id:vcs-scope-select");
   return app;
 }
@@ -1410,5 +1434,308 @@ test("RightPanel opens FilesTab at the working-tree line and restores drafts aft
     expect(openedFilesText(app)).toBe("opened:src/work.ts@4");
   } finally {
     app.dispose();
+  }
+});
+
+test("reload restores confirmed annotations and unsent drafts with environment and thread isolation", async () => {
+  const net = makeNetwork();
+  const initial = await setupApp(net.routes);
+  let savedStorage: Record<string, string>;
+  try {
+    await selectScope(initial, "Commit");
+    await initial.waitFor("text:+const addedA = 2;");
+    await addComment(
+      initial,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Reloaded commit note",
+    );
+    await openDraft(
+      initial,
+      "Add review comment on added line 2 in packages/web/app.ts:2",
+      "Reloaded draft text",
+    );
+
+    await initial.press("id:fix-thread-b");
+    await initial.waitUntil(() =>
+      initial.texts().some((text) => text.includes("ready:t-other")),
+    );
+    await selectScope(initial, "Commit");
+    await initial.waitFor("text:+const addedA = 2;");
+    await addComment(
+      initial,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Thread B persisted note",
+    );
+
+    await initial.press("id:fix-thread-a");
+    await initial.waitUntil(() =>
+      initial.texts().some((text) => text.includes("ready:t-review")),
+    );
+    await selectEnvironment(initial, "env-review-b");
+    await selectScope(initial, "Commit");
+    await initial.waitFor("text:+const addedA = 2;");
+    await addComment(
+      initial,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Env B persisted note",
+    );
+    await openDraft(
+      initial,
+      "Add review comment on added line 2 in packages/web/app.ts:2",
+      "Env B draft text",
+    );
+
+    await initial.waitUntil(() => {
+      const rawA = initial.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      const rawB =
+        initial.storage()[reviewSessionStorageKey("env-review-b")] ?? "";
+      return (
+        rawA.includes("Reloaded commit note") &&
+        rawA.includes("Reloaded draft text") &&
+        rawA.includes("Thread B persisted note") &&
+        rawB.includes("Env B persisted note") &&
+        rawB.includes("Env B draft text")
+      );
+    });
+    savedStorage = { ...initial.storage() };
+  } finally {
+    initial.dispose();
+  }
+
+  const reopened = await setupReopenApp(net.routes, savedStorage);
+  try {
+    // Environment A / thread A restores its confirmed note and open draft.
+    await selectScope(reopened, "Commit");
+    await reopened.waitFor("text:+const addedA = 2;");
+    await reopened.waitFor("id:vcs-review-annotations");
+    expect(reopened.texts().some((text) => text.includes("Reloaded commit note"))).toBe(
+      true,
+    );
+    expect(
+      reopened.texts().some((text) => text.includes("Thread B persisted note")),
+    ).toBe(false);
+    expect(
+      reopened.texts().some((text) => text.includes("Env B persisted note")),
+    ).toBe(false);
+    await reopened.waitFor("id:vcs-review-comment-input");
+    expect(reopened.value("id:vcs-review-comment-input")).toBe("Reloaded draft text");
+    expect(reopened.texts()).toContain("packages/web/app.ts:2");
+
+    // Sending includes only the active confirmed note, never the open draft or other scopes.
+    await reopened.press("id:vcs-send-review");
+    await reopened.waitUntil(() => net.sent.length === 1);
+    expect(net.sent[0]!.threadId).toBe("t-review");
+    expect(net.sent[0]!.text).toContain("Reloaded commit note");
+    expect(net.sent[0]!.text).not.toContain("Reloaded draft text");
+    expect(net.sent[0]!.text).not.toContain("Thread B persisted note");
+    expect(net.sent[0]!.text).not.toContain("Env B persisted note");
+    await reopened.waitFor("id:vcs-review-annotations", { state: "gone" });
+    await reopened.waitUntil(() => {
+      const rawA = reopened.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      return !rawA.includes("Reloaded commit note");
+    });
+
+    // Cancelling the draft removes its persisted entry too.
+    await reopened.press("id:vcs-review-comment-cancel");
+    await reopened.waitFor("id:vcs-review-comment-input", { state: "gone" });
+    await reopened.waitUntil(() => {
+      const rawA = reopened.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      return !rawA.includes("Reloaded draft text");
+    });
+
+    // Thread B restores only its own note and no thread A draft.
+    await reopened.press("id:fix-thread-b");
+    await reopened.waitUntil(() =>
+      reopened.texts().some((text) => text.includes("ready:t-other")),
+    );
+    await selectScope(reopened, "Commit");
+    await reopened.waitFor("text:+const addedA = 2;");
+    await reopened.waitFor("id:vcs-review-annotations");
+    expect(
+      reopened.texts().some((text) => text.includes("Thread B persisted note")),
+    ).toBe(true);
+    expect(reopened.texts().some((text) => text.includes("Reloaded commit note"))).toBe(
+      false,
+    );
+    expect(reopened.shows("id:vcs-review-comment-input")).toBe(false);
+
+    // Environment B keeps its own note and draft, isolated from environment A.
+    await selectEnvironment(reopened, "env-review-b");
+    await selectScope(reopened, "Commit");
+    await reopened.waitFor("text:+const addedA = 2;");
+    await reopened.waitFor("id:vcs-review-annotations");
+    expect(reopened.texts().some((text) => text.includes("Env B persisted note"))).toBe(
+      true,
+    );
+    expect(
+      reopened.texts().some((text) => text.includes("Thread B persisted note")),
+    ).toBe(false);
+    await reopened.waitFor("id:vcs-review-comment-input");
+    expect(reopened.value("id:vcs-review-comment-input")).toBe("Env B draft text");
+  } finally {
+    reopened.dispose();
+  }
+});
+
+test("reload re-anchors moved review lines and keeps stale annotations and drafts unsent", async () => {
+  const net = makeNetwork();
+  const initial = await setupApp(net.routes);
+  let savedStorage: Record<string, string>;
+  try {
+    await selectScope(initial, "Branch vs Base");
+    await initial.waitFor("id:vcs-base-ref-select");
+    await initial.press("id:vcs-base-ref-select");
+    await initial.waitFor("text:release");
+    await initial.press("text:release");
+    await initial.waitFor("text:+const newFeature = 2;");
+    await addComment(
+      initial,
+      "Add review comment on added line 2 in src/feature.ts:2",
+      "Moved after reload",
+    );
+    await openDraft(
+      initial,
+      "Add review comment on added line 3 in src/feature.ts:3",
+      "Relocated draft",
+    );
+    await initial.waitUntil(() => {
+      const raw = initial.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      return raw.includes("Moved after reload") && raw.includes("Relocated draft");
+    });
+    savedStorage = { ...initial.storage() };
+  } finally {
+    initial.dispose();
+  }
+
+  const movedNet = makeNetwork();
+  movedNet.net.branchReleasePatch = BRANCH_RELEASE_MOVED_PATCH;
+  const reopened = await setupReopenApp(movedNet.routes, savedStorage);
+  try {
+    await selectScope(reopened, "Branch vs Base");
+    await reopened.waitFor("id:vcs-base-ref-select");
+    await reopened.press("id:vcs-base-ref-select");
+    await reopened.waitFor("text:release");
+    await reopened.press("text:release");
+    await reopened.waitFor("text:+const newFeature = 2;");
+    await reopened.waitFor("text:Moved to L3");
+    expect(reopened.texts().some((text) => text.includes("Moved after reload"))).toBe(
+      true,
+    );
+    await reopened.waitFor("id:vcs-review-comment-input");
+    expect(reopened.value("id:vcs-review-comment-input")).toBe("Relocated draft");
+    await reopened.waitFor("text:src/feature.ts:4");
+  } finally {
+    reopened.dispose();
+  }
+
+  const missingNet = makeNetwork();
+  missingNet.net.branchReleasePatch = BRANCH_RELEASE_MISSING_PATCH;
+  const stale = await setupReopenApp(missingNet.routes, savedStorage);
+  try {
+    await selectScope(stale, "Branch vs Base");
+    await stale.waitFor("id:vcs-base-ref-select");
+    await stale.press("id:vcs-base-ref-select");
+    await stale.waitFor("text:release");
+    await stale.press("text:release");
+    await stale.waitFor("text:+const replacedFeature = 9;");
+    await stale.waitFor("text:Line not found in current diff");
+    expect(stale.texts().some((text) => text.includes("Moved after reload"))).toBe(
+      true,
+    );
+    expect(stale.texts()).toContain("src/feature.ts:2");
+    await stale.waitFor("id:vcs-review-draft-kept");
+    expect(stale.shows("id:vcs-review-comment-input")).toBe(false);
+    expect(stale.texts()).toContain(
+      "Draft kept — src/feature.ts:3 is not in the current diff.",
+    );
+    expect(stale.texts().some((text) => text.includes("Relocated draft"))).toBe(true);
+    expect(missingNet.sent.length).toBe(0);
+
+    await stale.press("id:vcs-send-review");
+    await stale.waitUntil(() => missingNet.sent.length === 1);
+    expect(missingNet.sent[0]!.text).toContain("Moved after reload");
+    expect(missingNet.sent[0]!.text).toContain("Line not found in current diff");
+    expect(missingNet.sent[0]!.text).not.toContain("Relocated draft");
+  } finally {
+    stale.dispose();
+  }
+});
+
+test("corrupt persisted review storage recovers per environment without losing other environments", async () => {
+  const net = makeNetwork();
+  const initial = await setupApp(net.routes);
+  let savedStorage: Record<string, string>;
+  try {
+    await selectScope(initial, "Commit");
+    await initial.waitFor("text:+const addedA = 2;");
+    await addComment(
+      initial,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Env A note before corruption",
+    );
+    await selectEnvironment(initial, "env-review-b");
+    await selectScope(initial, "Commit");
+    await initial.waitFor("text:+const addedA = 2;");
+    await addComment(
+      initial,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Env B survived corruption",
+    );
+    await initial.waitUntil(() => {
+      const rawA = initial.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      const rawB =
+        initial.storage()[reviewSessionStorageKey("env-review-b")] ?? "";
+      return (
+        rawA.includes("Env A note before corruption") &&
+        rawB.includes("Env B survived corruption")
+      );
+    });
+    savedStorage = { ...initial.storage() };
+  } finally {
+    initial.dispose();
+  }
+
+  savedStorage[reviewSessionStorageKey("env-review")] = "{bad-json";
+  const reopened = await setupReopenApp(net.routes, savedStorage);
+  try {
+    await selectScope(reopened, "Commit");
+    await reopened.waitFor("text:+const addedA = 2;");
+    expect(reopened.shows("id:vcs-review-annotations")).toBe(false);
+    expect(reopened.shows("id:vcs-review-comment-input")).toBe(false);
+    expect(
+      reopened.texts().some((text) => text.includes("Env A note before corruption")),
+    ).toBe(false);
+
+    await selectEnvironment(reopened, "env-review-b");
+    await selectScope(reopened, "Commit");
+    await reopened.waitFor("text:+const addedA = 2;");
+    await reopened.waitFor("id:vcs-review-annotations");
+    expect(
+      reopened.texts().some((text) => text.includes("Env B survived corruption")),
+    ).toBe(true);
+    expect(
+      reopened.texts().some((text) => text.includes("Env A note before corruption")),
+    ).toBe(false);
+
+    await selectEnvironment(reopened, "env-review");
+    await selectScope(reopened, "Commit");
+    await reopened.waitFor("text:+const addedA = 2;");
+    await addComment(
+      reopened,
+      "Add review comment on added line 2 in src/alpha.ts:2",
+      "Recovered after corrupt",
+    );
+    await reopened.waitUntil(() => {
+      const raw = reopened.storage()[reviewSessionStorageKey("env-review")] ?? "";
+      if (!raw.includes("Recovered after corrupt")) return false;
+      try {
+        JSON.parse(raw);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  } finally {
+    reopened.dispose();
   }
 });
