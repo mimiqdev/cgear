@@ -78,6 +78,21 @@ impl IsoDateTime {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Seconds elapsed since this timestamp, or `None` when the value is not a valid
+    /// RFC 3339 timestamp.
+    pub fn age_secs(&self) -> Option<i64> {
+        let parsed = chrono::DateTime::parse_from_rfc3339(&self.0).ok()?;
+        let elapsed = chrono::Utc::now()
+            .signed_duration_since(parsed.with_timezone(&chrono::Utc));
+        Some(elapsed.num_seconds())
+    }
+
+    /// Whether this timestamp is no older than `max_age_secs`. Invalid timestamps are
+    /// treated as stale.
+    pub fn is_within_age_secs(&self, max_age_secs: i64) -> bool {
+        self.age_secs().is_some_and(|age| age <= max_age_secs)
+    }
 }
 
 impl fmt::Display for IsoDateTime {

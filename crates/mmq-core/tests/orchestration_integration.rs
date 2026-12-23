@@ -752,27 +752,49 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
     .await
     .unwrap();
 
-    let summary = ProviderRuntimeRecoveryService::recover_on_startup(&orch).unwrap();
+    let summary = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .unwrap();
     assert_eq!(summary.interrupted_runs, 1);
+    assert_eq!(summary.continued_threads, 1);
     assert!(summary.settled_effects >= 1);
 
     let detail = orch.get_thread_detail(&parent_thread_id).unwrap().unwrap();
     let stuck_run = detail.runs.iter().find(|r| r.id == stuck_run_id).unwrap();
     assert_eq!(stuck_run.status, RunStatus::Interrupted);
-    assert_eq!(detail.thread.status, ThreadStatus::Interrupted);
+    assert_eq!(
+        stuck_run.error.as_deref(),
+        Some("interrupted by server restart")
+    );
+    assert_eq!(detail.thread.status, ThreadStatus::Running);
+    let continuation_run_id = detail.thread.active_run_id.clone().unwrap();
+    let continuation_run = detail
+        .runs
+        .iter()
+        .find(|r| r.id == continuation_run_id)
+        .unwrap();
+    assert_eq!(continuation_run.created_by, Actor::Agent);
+    assert_eq!(continuation_run.creation_source, CreationSource::Server);
+    assert!(detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage { text, .. }
+            if text.contains("Note: mmq-server restarted")
+    )));
 
-    // Confirm outbox has zero pending/running rows after recovery.
-    let unsettled: i64 = {
+    // Old unsettled effects were settled; only the continuation's StartTurn remains queued.
+    let (unsettled, unsettled_type, unsettled_thread): (i64, String, String) = {
         let db = orch.db().lock().unwrap();
         db.connection()
             .query_row(
-                "SELECT COUNT(*) FROM effect_outbox WHERE status IN ('pending', 'running')",
+                "SELECT COUNT(*), MIN(effect_type), MIN(thread_id) FROM effect_outbox WHERE status IN ('pending', 'running')",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap()
     };
-    assert_eq!(unsettled, 0);
+    assert_eq!(unsettled, 1);
+    assert_eq!(unsettled_type, "startTurn");
+    assert_eq!(unsettled_thread, parent_thread_id.as_str());
 
     // Verify get_or_init_environment_meta works idempotently.
     let meta1 = orch.get_or_init_environment_meta().unwrap();

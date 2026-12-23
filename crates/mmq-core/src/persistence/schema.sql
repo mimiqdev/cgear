@@ -57,6 +57,18 @@ CREATE INDEX IF NOT EXISTS idx_threads_project_updated
 CREATE INDEX IF NOT EXISTS idx_threads_parent
     ON threads(parent_thread_id);
 
+CREATE TABLE IF NOT EXISTS restart_recovery_state (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    interrupted_run_id TEXT,
+    interrupted_at TEXT NOT NULL,
+    continuation_count INTEGER NOT NULL DEFAULT 0,
+    last_continuation_run_id TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_restart_recovery_state_interrupted
+    ON restart_recovery_state(interrupted_at);
+
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

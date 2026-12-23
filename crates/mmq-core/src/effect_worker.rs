@@ -5,12 +5,13 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use mmq_contracts::{
-    Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CreationSource, EffectLane,
-    IsoDateTime, OrchestrationCommand, OrchestrationEvent, OutboxEffect, ProviderAdapter,
-    ProviderEvent, ProviderInstanceDescriptor, ProviderInstanceId, ProviderInterruptTurnInput,
-    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
-    ProviderStartTurnInput, ProviderStatus, ProviderSteerTurnInput, ProviderTurnMessage,
-    RequestStatus, RunId, RunStatus, SessionId, ThreadId, ThreadStatus, WorkspaceBackend,
+    Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CommandReceiptStatus, CreationSource,
+    DelegatedTaskId, DelegatedTaskWorkState, EffectLane, IsoDateTime, OrchestrationCommand,
+    OrchestrationEvent, OutboxEffect, ProviderAdapter, ProviderEvent, ProviderInstanceDescriptor,
+    ProviderInstanceId, ProviderInterruptTurnInput, ProviderOpenSessionInput,
+    ProviderRespondRequestInput, ProviderRuntimePolicy, ProviderStartTurnInput, ProviderStatus,
+    ProviderSteerTurnInput, ProviderTurnMessage, RequestStatus, RunId, RunStatus, SessionId,
+    ThreadGoalStatus, ThreadHandoffStatus, ThreadId, ThreadStatus, WorkspaceBackend,
 };
 use rusqlite::params;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -397,181 +398,294 @@ pub struct RecoverySummary {
     pub interrupted_tasks: usize,
     pub settled_effects: usize,
     pub stopped_sessions: usize,
+    pub continued_threads: usize,
 }
 
-/// Startup recovery service: marks runs, tasks, requests, sessions, and unsettled
-/// outbox rows left over from a prior process as interrupted without auto-replaying them.
+pub const MAX_RESTART_RESENDS: u32 = 3;
+pub const MAX_RESTART_RESUME_AGE_SECS: i64 = 300;
+const MAX_AUTO_RESUME_GOAL_ITERATIONS: u32 = 20;
+const RESTART_INTERRUPTED_REASON: &str = "interrupted by server restart";
+const RESTART_CONTINUATION_TEXT: &str = "Note: mmq-server restarted. Review current workspace/git state and continue the interrupted work.";
+
+#[derive(Debug, Clone, Copy)]
+enum RecoveryTrigger {
+    Shutdown,
+    Startup,
+}
+
+struct RestartContinuationCandidate {
+    thread_id: ThreadId,
+    goal_objective: Option<String>,
+    delegated_task_id: Option<DelegatedTaskId>,
+}
+
+fn build_restart_continuation_text(goal_objective: Option<&str>) -> String {
+    match goal_objective {
+        Some(objective) => format!(
+            "{RESTART_CONTINUATION_TEXT}\n\nActive goal: {objective}\n\nContinue working toward the active goal and emit <!-- GOAL_COMPLETE --> once every deliverable is verified."
+        ),
+        None => RESTART_CONTINUATION_TEXT.to_owned(),
+    }
+}
+
+/// Startup/shutdown recovery service: marks runs, tasks, requests, sessions, and unsettled
+/// outbox rows left over from a prior process as interrupted. Only startup recovery
+/// enqueues automatic continuation turns for recently interrupted active threads.
 pub struct ProviderRuntimeRecoveryService;
 
 impl ProviderRuntimeRecoveryService {
-    pub fn recover_on_startup(orchestrator: &Orchestrator) -> Result<RecoverySummary> {
-        let now = IsoDateTime::now();
-        let reason = "interrupted by server restart".to_owned();
-        let mut summary = RecoverySummary::default();
-
-        orchestrator.event_sink().write_internal_with(|tx| {
-            let mut events = Vec::new();
-
-            // 1. Mark any queued/running runs as interrupted.
-            let active_runs = ProjectionStore::list_active_runs(tx)?;
-            for mut run in active_runs {
-                run.status = RunStatus::Interrupted;
-                run.completed_at = Some(now.clone());
-                run.error = Some(reason.clone());
-                events.push(PendingEvent {
-                    aggregate_kind: AggregateKind::Thread,
-                    stream_id: run.thread_id.to_string(),
-                    event: OrchestrationEvent::RunUpdated { run },
-                });
-                summary.interrupted_runs += 1;
-            }
-
-            // 2. Mark threads that were running/waiting_approval or holding active_run_id.
-            let threads = ProjectionStore::list_threads(tx, true)?;
-            for mut thread in threads {
-                let pending_reqs = ProjectionStore::list_pending_requests(tx, &thread.id)?;
-                for mut req in pending_reqs {
-                    req.status = RequestStatus::Cancelled;
-                    req.resolved_at = Some(now.clone());
-                    events.push(PendingEvent {
-                        aggregate_kind: AggregateKind::Thread,
-                        stream_id: thread.id.to_string(),
-                        event: OrchestrationEvent::RuntimeRequestUpdated { request: req },
-                    });
-                    summary.cancelled_requests += 1;
-                }
-
-                let tasks = ProjectionStore::list_delegated_tasks(tx, &thread.id)?;
-                for mut task in tasks {
-                    if task.status.is_active() {
-                        task.status = RunStatus::Interrupted;
-                        task.work_state = mmq_contracts::DelegatedTaskWorkState::Failed;
-                        task.summary = Some(reason.clone());
-                        task.has_pending_approval = false;
-                        task.has_pending_question = false;
-                        task.updated_at = now.clone();
-                        task.completed_at = Some(now.clone());
-                        events.push(PendingEvent {
-                            aggregate_kind: AggregateKind::Thread,
-                            stream_id: task.parent_thread_id.to_string(),
-                            event: OrchestrationEvent::DelegatedTaskUpdated { task },
-                        });
-                        summary.interrupted_tasks += 1;
-                    }
-                }
-
-                if thread.active_run_id.is_some()
-                    || matches!(
-                        thread.status,
-                        ThreadStatus::Running | ThreadStatus::WaitingApproval
-                    )
-                    || thread.pending_request_count > 0
-                {
-                    thread.active_run_id = None;
-                    thread.pending_request_count = 0;
-                    thread.status = ThreadStatus::Interrupted;
-                    thread.last_error = Some(reason.clone());
-                    thread.updated_at = now.clone();
-                    events.push(PendingEvent {
-                        aggregate_kind: AggregateKind::Thread,
-                        stream_id: thread.id.to_string(),
-                        event: OrchestrationEvent::ThreadUpdated { thread },
-                    });
-                    summary.interrupted_threads += 1;
-                }
-            }
-
-            // 3. Settle unsettled outbox rows as failed (schema CHECK allows pending/running/succeeded/failed).
-            let affected_effects = tx.execute(
-                "UPDATE effect_outbox
-                 SET status = 'failed', completed_at = ?1, updated_at = ?1, last_error = ?2
-                 WHERE status IN ('pending', 'running')",
-                params![now.as_str(), reason],
-            )?;
-            summary.settled_effects = affected_effects;
-
-            // 4. Mark any non-closed provider sessions as stopped.
-            let affected_sessions = tx.execute(
-                "UPDATE provider_sessions
-                 SET status = 'stopped', closed_at = ?1, updated_at = ?1
-                 WHERE status IN ('starting', 'ready', 'running', 'waiting')",
-                params![now.as_str()],
-            )?;
-            summary.stopped_sessions = affected_sessions;
-
-            Ok(InternalWrite {
-                events,
-                ..Default::default()
-            })
-        })?;
-
+    /// Startup recovery: reconciles interrupted runtime state and enqueues automatic
+    /// restart continuations for eligible active threads (parent, `/goal`, and delegated children).
+    pub async fn recover_on_startup(orchestrator: &Orchestrator) -> Result<RecoverySummary> {
+        let mut summary = reconcile_interrupted_state(orchestrator, RecoveryTrigger::Startup)?;
+        summary.continued_threads = continue_interrupted_threads_on_startup(orchestrator).await?;
         Ok(summary)
     }
 
-    /// Automatically enqueues a continuation turn for non-archived threads that had an
-    /// active `/goal` before a server restart. Call ONLY during startup (never shutdown).
-    pub async fn resume_active_goals_on_startup(orchestrator: &Orchestrator) -> Result<usize> {
-        const MAX_AUTO_RESUME_ITERATIONS: u32 = 20;
+    /// Graceful shutdown reconciliation. Records interruption context for the next boot,
+    /// but NEVER enqueues continuation messages.
+    pub fn recover_on_shutdown(orchestrator: &Orchestrator) -> Result<RecoverySummary> {
+        reconcile_interrupted_state(orchestrator, RecoveryTrigger::Shutdown)
+    }
+}
 
-        let candidates: Vec<(ThreadId, String)> = {
-            let db = orchestrator.db().lock().expect("database mutex poisoned");
-            ProjectionStore::list_threads(db.connection(), false)?
-                .into_iter()
-                .filter_map(|thread| {
-                    let goal = thread.goal?;
-                    if goal.status != mmq_contracts::ThreadGoalStatus::Active
-                        || goal.iterations >= MAX_AUTO_RESUME_ITERATIONS
-                        || thread.active_run_id.is_some()
-                    {
-                        return None;
-                    }
-                    if let Some(ref handoff) = thread.handoff
-                        && matches!(
-                            handoff.status,
-                            mmq_contracts::ThreadHandoffStatus::Offered
-                                | mmq_contracts::ThreadHandoffStatus::Transferring
-                                | mmq_contracts::ThreadHandoffStatus::Released
-                        )
-                    {
-                        return None;
-                    }
-                    Some((thread.id, goal.objective))
-                })
-                .collect()
-        };
+fn reconcile_interrupted_state(
+    orchestrator: &Orchestrator,
+    trigger: RecoveryTrigger,
+) -> Result<RecoverySummary> {
+    tracing::debug!(?trigger, "reconciling interrupted provider runtime state");
+    let now = IsoDateTime::now();
+    let reason = RESTART_INTERRUPTED_REASON.to_owned();
+    let mut summary = RecoverySummary::default();
+    let mut interrupted_run_by_thread: HashMap<ThreadId, RunId> = HashMap::new();
 
-        let mut resumed = 0usize;
-        for (thread_id, objective) in candidates {
-            let text = format!(
-                "mmq-server was restarted. Inspect the current workspace/git state and continue working toward the active goal:\n\n{objective}\n\nEmit <!-- GOAL_COMPLETE --> once every deliverable is verified."
-            );
-            let receipt = orchestrator
-                .dispatch(mmq_contracts::OrchestrationCommand::RunSendMessage {
-                    command_id: mmq_contracts::CommandId::generate(),
-                    thread_id: thread_id.clone(),
-                    run_id: RunId::generate(),
-                    text,
-                    created_by: mmq_contracts::Actor::Agent,
-                    creation_source: mmq_contracts::CreationSource::Server,
-                    sender_thread_id: None,
-                    queue_if_running: false,
-                    model_selection: None,
-                    attachments: Vec::new(),
-                })
-                .await?;
-            if receipt.status == mmq_contracts::CommandReceiptStatus::Accepted {
-                resumed += 1;
-            } else {
-                warn!(
-                    thread_id = %thread_id,
-                    error = receipt.error.as_deref().unwrap_or("rejected"),
-                    "skipped auto-resume for active /goal thread"
-                );
+    orchestrator.event_sink().write_internal_with(|tx| {
+        let mut events = Vec::new();
+
+        // 1. Mark any queued/running runs as interrupted and record restart context.
+        let active_runs = ProjectionStore::list_active_runs(tx)?;
+        for mut run in active_runs {
+            run.status = RunStatus::Interrupted;
+            run.completed_at = Some(now.clone());
+            run.error = Some(reason.clone());
+            ProjectionStore::record_restart_interruption(
+                tx,
+                &run.thread_id,
+                Some(&run.id),
+                &now,
+            )?;
+            interrupted_run_by_thread.insert(run.thread_id.clone(), run.id.clone());
+            events.push(PendingEvent {
+                aggregate_kind: AggregateKind::Thread,
+                stream_id: run.thread_id.to_string(),
+                event: OrchestrationEvent::RunUpdated { run },
+            });
+            summary.interrupted_runs += 1;
+        }
+
+        // 2. Mark threads that were running/waiting_approval or holding active_run_id.
+        let threads = ProjectionStore::list_threads(tx, true)?;
+        for mut thread in threads {
+            let pending_reqs = ProjectionStore::list_pending_requests(tx, &thread.id)?;
+            for mut req in pending_reqs {
+                req.status = RequestStatus::Cancelled;
+                req.resolved_at = Some(now.clone());
+                events.push(PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: thread.id.to_string(),
+                    event: OrchestrationEvent::RuntimeRequestUpdated { request: req },
+                });
+                summary.cancelled_requests += 1;
+            }
+
+            let tasks = ProjectionStore::list_delegated_tasks(tx, &thread.id)?;
+            for mut task in tasks {
+                if task.status.is_active() {
+                    task.status = RunStatus::Interrupted;
+                    task.work_state = DelegatedTaskWorkState::Failed;
+                    task.summary = Some(reason.clone());
+                    task.has_pending_approval = false;
+                    task.has_pending_question = false;
+                    task.updated_at = now.clone();
+                    task.completed_at = Some(now.clone());
+                    events.push(PendingEvent {
+                        aggregate_kind: AggregateKind::Thread,
+                        stream_id: task.parent_thread_id.to_string(),
+                        event: OrchestrationEvent::DelegatedTaskUpdated { task },
+                    });
+                    summary.interrupted_tasks += 1;
+                }
+            }
+
+            if thread.active_run_id.is_some()
+                || matches!(
+                    thread.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                )
+                || thread.pending_request_count > 0
+            {
+                if !interrupted_run_by_thread.contains_key(&thread.id) {
+                    let interrupted_run_id = thread
+                        .active_run_id
+                        .clone()
+                        .or_else(|| thread.latest_run_id.clone());
+                    ProjectionStore::record_restart_interruption(
+                        tx,
+                        &thread.id,
+                        interrupted_run_id.as_ref(),
+                        &now,
+                    )?;
+                }
+                thread.active_run_id = None;
+                thread.pending_request_count = 0;
+                thread.status = ThreadStatus::Interrupted;
+                thread.last_error = Some(reason.clone());
+                thread.updated_at = now.clone();
+                events.push(PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: thread.id.to_string(),
+                    event: OrchestrationEvent::ThreadUpdated { thread },
+                });
+                summary.interrupted_threads += 1;
             }
         }
 
-        Ok(resumed)
+        // 3. Settle unsettled outbox rows as failed (schema CHECK allows pending/running/succeeded/failed).
+        let affected_effects = tx.execute(
+            "UPDATE effect_outbox
+             SET status = 'failed', completed_at = ?1, updated_at = ?1, last_error = ?2
+             WHERE status IN ('pending', 'running')",
+            params![now.as_str(), reason],
+        )?;
+        summary.settled_effects = affected_effects;
+
+        // 4. Mark any non-closed provider sessions as stopped.
+        let affected_sessions = tx.execute(
+            "UPDATE provider_sessions
+             SET status = 'stopped', closed_at = ?1, updated_at = ?1
+             WHERE status IN ('starting', 'ready', 'running', 'waiting')",
+            params![now.as_str()],
+        )?;
+        summary.stopped_sessions = affected_sessions;
+
+        Ok(InternalWrite {
+            events,
+            ..Default::default()
+        })
+    })?;
+
+    Ok(summary)
+}
+
+async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) -> Result<usize> {
+    let candidates: Vec<RestartContinuationCandidate> = {
+        let db = orchestrator.db().lock().expect("database mutex poisoned");
+        let conn = db.connection();
+        let states = ProjectionStore::list_restart_recovery_states(conn)?;
+        let mut candidates = Vec::new();
+        for state in states {
+            if state.continuation_count >= MAX_RESTART_RESENDS {
+                continue;
+            }
+            if !state
+                .interrupted_at
+                .is_within_age_secs(MAX_RESTART_RESUME_AGE_SECS)
+            {
+                continue;
+            }
+            let Some(thread) = ProjectionStore::get_thread_shell(conn, &state.thread_id)? else {
+                continue;
+            };
+            if thread.archived_at.is_some() {
+                continue;
+            }
+            if let Some(handoff) = thread.handoff.as_ref()
+                && matches!(
+                    handoff.status,
+                    ThreadHandoffStatus::Offered
+                        | ThreadHandoffStatus::Transferring
+                        | ThreadHandoffStatus::Released
+                )
+            {
+                continue;
+            }
+            if thread.status != ThreadStatus::Interrupted
+                || thread.last_error.as_deref() != Some(RESTART_INTERRUPTED_REASON)
+                || thread.active_run_id.is_some()
+            {
+                continue;
+            }
+            if let Some(goal) = thread.goal.as_ref()
+                && (goal.status != ThreadGoalStatus::Active
+                    || goal.iterations >= MAX_AUTO_RESUME_GOAL_ITERATIONS)
+            {
+                continue;
+            }
+            let delegated_task_id = match ProjectionStore::find_delegated_task_by_child_thread(
+                conn,
+                &thread.id,
+            )? {
+                Some(task) => {
+                    if matches!(task.status, RunStatus::Cancelled | RunStatus::Completed)
+                        || matches!(
+                            task.work_state,
+                            DelegatedTaskWorkState::Cancelled
+                                | DelegatedTaskWorkState::Completed
+                                | DelegatedTaskWorkState::ResultAvailable
+                        )
+                    {
+                        continue;
+                    }
+                    Some(task.task_id)
+                }
+                None => None,
+            };
+            candidates.push(RestartContinuationCandidate {
+                thread_id: thread.id,
+                goal_objective: thread
+                    .goal
+                    .as_ref()
+                    .filter(|goal| goal.status == ThreadGoalStatus::Active)
+                    .map(|goal| goal.objective.clone()),
+                delegated_task_id,
+            });
+        }
+        candidates
+    };
+
+    let mut continued = 0usize;
+    for candidate in candidates {
+        let text = build_restart_continuation_text(candidate.goal_objective.as_deref());
+        let run_id = RunId::generate();
+        match orchestrator
+            .enqueue_restart_continuation(
+                candidate.thread_id.clone(),
+                run_id,
+                text,
+                candidate.delegated_task_id.clone(),
+            )
+            .await
+        {
+            Ok(receipt) if receipt.status == CommandReceiptStatus::Accepted => {
+                continued += 1;
+            }
+            Ok(receipt) => {
+                warn!(
+                    thread_id = %candidate.thread_id,
+                    error = receipt.error.as_deref().unwrap_or("rejected"),
+                    "skipped automatic restart continuation"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    thread_id = %candidate.thread_id,
+                    error = %err,
+                    "failed to enqueue automatic restart continuation"
+                );
+            }
+        }
     }
+    Ok(continued)
 }
 
 /// Lane-separated outbox executor.
@@ -973,11 +1087,14 @@ async fn execute_effect(
                 let conn = db.connection();
                 let parent = ProjectionStore::get_thread_shell(conn, parent_thread_id)?;
                 let task = ProjectionStore::get_delegated_task(conn, task_id)?;
+                // Only skip wakeup if the parent already consumed a completed result via
+                // `task_status` (`Completed`) or explicitly cancelled the task (`Cancelled`).
+                // Never skip `Failed`: `TurnFailed` sets `work_state = Failed` immediately
+                // before the parent has been woken to handle the failure!
                 let delivered = task.as_ref().is_some_and(|t| {
                     matches!(
                         t.work_state,
                         mmq_contracts::DelegatedTaskWorkState::Completed
-                            | mmq_contracts::DelegatedTaskWorkState::Failed
                             | mmq_contracts::DelegatedTaskWorkState::Cancelled
                     )
                 });

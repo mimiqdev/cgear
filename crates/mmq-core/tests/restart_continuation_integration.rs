@@ -1,0 +1,740 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mmq_contracts::{
+    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskWorkState,
+    EnvironmentId, InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand,
+    ProjectId, ProviderAdapter, ProviderAdapterError, ProviderApprovalCapabilities,
+    ProviderCapabilities, ProviderDriverKind, ProviderEvent, ProviderInstanceId,
+    ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+    ProviderRespondRequestInput, ProviderSessionCapabilities, ProviderStartTurnInput,
+    ProviderSteerTurnInput, ProviderStreamingCapabilities, ProviderToolCapabilities,
+    ProviderTurnCapabilities, RunId, RunStatus, RuntimeMode, RuntimePolicyEnforcement,
+    SessionId, ThreadGoalAction, ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffStatus,
+    ThreadId, ThreadStatus, TurnItem, TurnItemId,
+};
+use mmq_core::{
+    CreateDelegatedTaskInput, Database, EffectWorker, MAX_RESTART_RESENDS, Orchestrator,
+    OrchestratorConfig, ProviderRegistry, ProviderRuntimeRecoveryService,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+fn make_orchestrator() -> Orchestrator {
+    let db = Database::open_in_memory().expect("open in-memory db");
+    Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "restart-continuation-test".to_owned(),
+            ..Default::default()
+        },
+    )
+}
+
+fn model_selection() -> ModelSelection {
+    ModelSelection {
+        instance_id: ProviderInstanceId::new("mock"),
+        model: "mock-model".to_owned(),
+        options: Vec::new(),
+    }
+}
+
+async fn create_project(orch: &Orchestrator) -> ProjectId {
+    let project_id = ProjectId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Restart Project".to_owned(),
+            workspace_root: "/tmp/restart-workspace".to_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .expect("dispatch project create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    project_id
+}
+
+async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str) -> ThreadId {
+    let thread_id = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id: project_id.clone(),
+            title: title.to_owned(),
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            workspace_mode: None,
+            link_origin: None,
+        })
+        .await
+        .expect("dispatch thread create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    thread_id
+}
+
+async fn send_message(
+    orch: &Orchestrator,
+    thread_id: &ThreadId,
+    run_id: RunId,
+    text: &str,
+) -> CommandReceiptStatus {
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id,
+            text: text.to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("dispatch run send message");
+    receipt.status
+}
+
+async fn settle_run(
+    orch: &Orchestrator,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+    text: Option<&str>,
+) {
+    if let Some(text) = text {
+        orch.ingest_provider_event(ProviderEvent::TextDelta {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            item_id: TurnItemId::generate(),
+            delta: text.to_owned(),
+        })
+        .await
+        .expect("ingest text delta");
+    }
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        native_turn_id: None,
+        summary: None,
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("ingest turn settled");
+}
+
+async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < timeout {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("condition not met within {timeout:?}");
+}
+
+#[derive(Clone)]
+struct TestProviderAdapter {
+    instance_id: ProviderInstanceId,
+    auto_settle: bool,
+    senders: Arc<Mutex<HashMap<SessionId, UnboundedSender<ProviderEvent>>>>,
+}
+
+impl TestProviderAdapter {
+    fn new(instance_id: &str, auto_settle: bool) -> Self {
+        Self {
+            instance_id: ProviderInstanceId::new(instance_id),
+            auto_settle,
+            senders: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+fn test_capabilities() -> ProviderCapabilities {
+    ProviderCapabilities {
+        sessions: ProviderSessionCapabilities {
+            supports_model_switch_in_session: true,
+            supports_runtime_mode_switch_in_session: true,
+            can_resume_after_restart: false,
+        },
+        turns: ProviderTurnCapabilities {
+            supports_interrupt: true,
+            supports_active_steering: true,
+            supports_queued_messages: true,
+            emits_turn_started: true,
+            emits_turn_completed: true,
+        },
+        streaming: ProviderStreamingCapabilities {
+            streams_assistant_text: true,
+            streams_reasoning: true,
+            streams_tool_output: false,
+        },
+        tools: ProviderToolCapabilities {
+            emits_tool_started: true,
+            emits_tool_completed: true,
+            supports_mcp_tools: true,
+        },
+        approvals: ProviderApprovalCapabilities {
+            supports_command_approval: true,
+            supports_file_change_approval: true,
+            supports_structured_questions: true,
+        },
+        runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for TestProviderAdapter {
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.instance_id
+    }
+
+    fn driver(&self) -> ProviderDriverKind {
+        ProviderDriverKind::Pi
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        test_capabilities()
+    }
+
+    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+        Ok(vec![])
+    }
+
+    async fn open_session(
+        &self,
+        input: ProviderOpenSessionInput,
+        events: UnboundedSender<ProviderEvent>,
+    ) -> Result<String, ProviderAdapterError> {
+        self.senders
+            .lock()
+            .unwrap()
+            .insert(input.session_id.clone(), events);
+        Ok(format!("native_{}", input.thread_id))
+    }
+
+    async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        let tx = self
+            .senders
+            .lock()
+            .unwrap()
+            .get(&input.session_id)
+            .cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(ProviderEvent::TurnStarted {
+                thread_id: input.thread_id.clone(),
+                run_id: input.run_id.clone(),
+                native_turn_id: Some(format!("turn_{}", input.run_id)),
+                started_at: IsoDateTime::now(),
+            });
+            if self.auto_settle {
+                let _ = tx.send(ProviderEvent::TextDelta {
+                    thread_id: input.thread_id.clone(),
+                    run_id: input.run_id.clone(),
+                    item_id: TurnItemId::generate(),
+                    delta: "continued".to_owned(),
+                });
+                let _ = tx.send(ProviderEvent::TurnSettled {
+                    thread_id: input.thread_id,
+                    run_id: input.run_id,
+                    native_turn_id: None,
+                    summary: Some("continued".to_owned()),
+                    usage: None,
+                    completed_at: IsoDateTime::now(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn interrupt_turn(
+        &self,
+        _input: ProviderInterruptTurnInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn respond_to_request(
+        &self,
+        _input: ProviderRespondRequestInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+        self.senders.lock().unwrap().remove(session_id);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn active_thread_restart_continuation_respects_resume_age_window() {
+    // 1. Interrupted within the 5-minute window: auto-continues on startup.
+    let recent = make_orchestrator();
+    let project_id = create_project(&recent).await;
+    let recent_thread = create_thread(&recent, &project_id, "Recent").await;
+    let recent_run = RunId::generate();
+    assert_eq!(
+        send_message(&recent, &recent_thread, recent_run.clone(), "work in progress").await,
+        CommandReceiptStatus::Accepted
+    );
+
+    let summary = ProviderRuntimeRecoveryService::recover_on_startup(&recent)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(summary.interrupted_runs, 1);
+    assert_eq!(summary.continued_threads, 1);
+
+    let detail = recent.get_thread_detail(&recent_thread).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 2);
+    assert_eq!(detail.runs[0].id, recent_run);
+    assert_eq!(detail.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(
+        detail.runs[0].error.as_deref(),
+        Some("interrupted by server restart")
+    );
+    assert_eq!(detail.runs[1].created_by, Actor::Agent);
+    assert_eq!(detail.runs[1].creation_source, CreationSource::Server);
+    assert_eq!(
+        detail.thread.active_run_id.as_ref(),
+        Some(&detail.runs[1].id)
+    );
+    assert_eq!(detail.thread.status, ThreadStatus::Running);
+    assert!(detail.thread.goal.is_none());
+    assert!(detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage {
+            created_by: Actor::Agent,
+            creation_source: CreationSource::Server,
+            text,
+            ..
+        } if text
+            == "Note: mmq-server restarted. Review current workspace/git state and continue the interrupted work."
+    )));
+
+    // 2. Interrupted longer than 5 minutes ago: treated as a normal shutdown, not continued.
+    let stale = make_orchestrator();
+    let stale_project = create_project(&stale).await;
+    let stale_thread = create_thread(&stale, &stale_project, "Stale").await;
+    let stale_run = RunId::generate();
+    assert_eq!(
+        send_message(&stale, &stale_thread, stale_run.clone(), "old work").await,
+        CommandReceiptStatus::Accepted
+    );
+
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&stale)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 1);
+    assert_eq!(shutdown.continued_threads, 0);
+    let after_shutdown = stale.get_thread_detail(&stale_thread).unwrap().unwrap();
+    assert_eq!(after_shutdown.runs.len(), 1);
+    assert_eq!(after_shutdown.thread.status, ThreadStatus::Interrupted);
+    assert!(after_shutdown.thread.active_run_id.is_none());
+
+    {
+        let db = stale.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE restart_recovery_state SET interrupted_at = ?1 WHERE thread_id = ?2",
+                rusqlite::params!["2000-01-01T00:00:00.000Z", stale_thread.as_str()],
+            )
+            .unwrap();
+    }
+
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&stale)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 0);
+    let after_startup = stale.get_thread_detail(&stale_thread).unwrap().unwrap();
+    assert_eq!(after_startup.runs.len(), 1);
+    assert_eq!(after_startup.thread.status, ThreadStatus::Interrupted);
+    assert!(after_startup.thread.active_run_id.is_none());
+}
+
+#[tokio::test]
+async fn restart_continuation_stops_after_max_consecutive_resends() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+    let thread_id = create_thread(&orch, &project_id, "Loop guard").await;
+    assert_eq!(
+        send_message(&orch, &thread_id, RunId::generate(), "keep restarting").await,
+        CommandReceiptStatus::Accepted
+    );
+
+    for attempt in 1..=MAX_RESTART_RESENDS {
+        let summary = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+            .await
+            .expect("recover_on_startup");
+        assert_eq!(
+            summary.continued_threads, 1,
+            "continuation {attempt} should be enqueued"
+        );
+        let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+        assert_eq!(detail.runs.len(), 1 + attempt as usize);
+        assert_eq!(detail.thread.status, ThreadStatus::Running);
+        assert_eq!(
+            detail.thread.active_run_id.as_ref(),
+            Some(&detail.runs.last().unwrap().id)
+        );
+    }
+
+    let summary = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(
+        summary.continued_threads, 0,
+        "continuation cap should stop further automatic resends"
+    );
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 1 + MAX_RESTART_RESENDS as usize);
+    assert_eq!(detail.thread.status, ThreadStatus::Interrupted);
+    assert!(detail.thread.active_run_id.is_none());
+    let continuation_count: i64 = {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT continuation_count FROM restart_recovery_state WHERE thread_id = ?1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(continuation_count, MAX_RESTART_RESENDS as i64);
+}
+
+#[tokio::test]
+async fn delegated_child_restart_continuation_restores_task_and_wakes_parent() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+    let parent_thread_id = create_thread(&orch, &project_id, "Parent").await;
+    let parent_run_id = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &parent_thread_id, parent_run_id.clone(), "Plan work").await,
+        CommandReceiptStatus::Accepted
+    );
+    settle_run(&orch, &parent_thread_id, &parent_run_id, Some("Plan ready")).await;
+
+    let (task, receipt) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: parent_thread_id.clone(),
+            parent_run_id,
+            title: "Child job".to_owned(),
+            task: "Do the work".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    let child_thread_id = task.child_thread_id.clone();
+    let child_before = orch
+        .get_thread_detail(&child_thread_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_before.thread.status, ThreadStatus::Running);
+    assert_eq!(child_before.runs.len(), 1);
+    assert_eq!(task.status, RunStatus::Queued);
+    assert_eq!(task.work_state, DelegatedTaskWorkState::Working);
+
+    // Graceful shutdown interrupts the running child but never enqueues a continuation.
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 1);
+    assert_eq!(shutdown.continued_threads, 0);
+    let child_after_shutdown = orch
+        .get_thread_detail(&child_thread_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_after_shutdown.runs.len(), 1);
+    assert_eq!(child_after_shutdown.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(child_after_shutdown.thread.status, ThreadStatus::Interrupted);
+    let task_after_shutdown = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(task_after_shutdown.status, RunStatus::Interrupted);
+    assert_eq!(task_after_shutdown.work_state, DelegatedTaskWorkState::Failed);
+
+    // Startup auto-continues the child, preserves delegated_task_id, and restores task state.
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 1);
+    let child_after_startup = orch
+        .get_thread_detail(&child_thread_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_after_startup.runs.len(), 2);
+    let continued_run = &child_after_startup.runs[1];
+    assert_eq!(continued_run.status, RunStatus::Queued);
+    assert_eq!(continued_run.created_by, Actor::Agent);
+    assert_eq!(continued_run.creation_source, CreationSource::Server);
+    assert_eq!(
+        continued_run.delegated_task_id.as_ref(),
+        Some(&task.task_id)
+    );
+    assert_eq!(
+        child_after_startup.thread.active_run_id.as_ref(),
+        Some(&continued_run.id)
+    );
+    assert_eq!(child_after_startup.thread.status, ThreadStatus::Running);
+    let task_after_startup = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(task_after_startup.status, RunStatus::Running);
+    assert_eq!(task_after_startup.work_state, DelegatedTaskWorkState::Working);
+    assert_eq!(
+        task_after_startup.child_run_id.as_ref(),
+        Some(&continued_run.id)
+    );
+    assert!(task_after_startup.completed_at.is_none());
+
+    // Start the worker: child continuation finishes, notifies, and wakes the parent via mailbox.
+    let adapter = Arc::new(TestProviderAdapter::new("mock", true));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter, "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    wait_until(Duration::from_secs(5), || {
+        let task = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+        let parent_runs = orch
+            .get_thread_detail(&parent_thread_id)
+            .unwrap()
+            .unwrap()
+            .runs;
+        task.status == RunStatus::Completed
+            && task.work_state == DelegatedTaskWorkState::ResultAvailable
+            && parent_runs.len() >= 2
+            && parent_runs[1].status == RunStatus::Completed
+    })
+    .await;
+
+    let delivered_notifications: i64 = {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT COUNT(*) FROM notification_mailbox
+                 WHERE thread_id = ?1 AND source_kind = 'delegated_task'
+                   AND source_id = ?2 AND status = 'delivered'",
+                rusqlite::params![parent_thread_id.as_str(), task.task_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(delivered_notifications, 1);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn ineligible_threads_are_not_continued_and_shutdown_never_enqueues() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+
+    // 1. Paused /goal thread with an active run.
+    let paused_goal_thread = create_thread(&orch, &project_id, "Paused Goal").await;
+    assert_eq!(
+        send_message(
+            &orch,
+            &paused_goal_thread,
+            RunId::generate(),
+            "/goal Paused objective",
+        )
+        .await,
+        CommandReceiptStatus::Accepted
+    );
+    let pause = orch
+        .dispatch(OrchestrationCommand::ThreadGoalUpdate {
+            command_id: CommandId::generate(),
+            thread_id: paused_goal_thread.clone(),
+            action: ThreadGoalAction::Pause,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pause.status, CommandReceiptStatus::Accepted);
+
+    // 2. Completed regular thread (idle, last run completed).
+    let completed_thread = create_thread(&orch, &project_id, "Completed").await;
+    let completed_run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &completed_thread, completed_run.clone(), "finish").await,
+        CommandReceiptStatus::Accepted
+    );
+    settle_run(&orch, &completed_thread, &completed_run, Some("done")).await;
+
+    // 3. Thread with a completed /goal that still has an interrupted follow-up run.
+    let completed_goal_thread = create_thread(&orch, &project_id, "Completed Goal").await;
+    let goal_run = RunId::generate();
+    assert_eq!(
+        send_message(
+            &orch,
+            &completed_goal_thread,
+            goal_run.clone(),
+            "/goal Ship it",
+        )
+        .await,
+        CommandReceiptStatus::Accepted
+    );
+    settle_run(
+        &orch,
+        &completed_goal_thread,
+        &goal_run,
+        Some("All done <!-- GOAL_COMPLETE -->"),
+    )
+    .await;
+    assert_eq!(
+        send_message(
+            &orch,
+            &completed_goal_thread,
+            RunId::generate(),
+            "follow-up after completion",
+        )
+        .await,
+        CommandReceiptStatus::Accepted
+    );
+
+    // 4. Archived thread with an active run.
+    let archived_thread = create_thread(&orch, &project_id, "Archived").await;
+    assert_eq!(
+        send_message(
+            &orch,
+            &archived_thread,
+            RunId::generate(),
+            "archived work",
+        )
+        .await,
+        CommandReceiptStatus::Accepted
+    );
+    let archive = orch
+        .dispatch(OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: archived_thread.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(archive.status, CommandReceiptStatus::Accepted);
+
+    // 5. Thread that becomes handoff-locked after shutdown reconciliation.
+    let handoff_thread = create_thread(&orch, &project_id, "Handoff Locked").await;
+    assert_eq!(
+        send_message(
+            &orch,
+            &handoff_thread,
+            RunId::generate(),
+            "handoff work",
+        )
+        .await,
+        CommandReceiptStatus::Accepted
+    );
+
+    // Shutdown reconciliation records interruption context for all active runs but enqueues nothing.
+    let shutdown = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown.interrupted_runs, 4);
+    assert_eq!(shutdown.continued_threads, 0);
+
+    let offered = orch
+        .offer_handoff(
+            &handoff_thread,
+            ThreadHandoffMode::ConversationOnly,
+            EnvironmentId::generate(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offered.status, ThreadHandoffStatus::Offered);
+
+    let run_counts_before_startup: Vec<usize> = [
+        &paused_goal_thread,
+        &completed_thread,
+        &completed_goal_thread,
+        &archived_thread,
+        &handoff_thread,
+    ]
+    .iter()
+    .map(|thread_id| {
+        orch.get_thread_detail(thread_id)
+            .unwrap()
+            .unwrap()
+            .runs
+            .len()
+    })
+    .collect();
+    assert_eq!(run_counts_before_startup, vec![1, 1, 2, 1, 1]);
+
+    let startup = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup.continued_threads, 0);
+
+    for (thread_id, expected_runs) in [
+        (&paused_goal_thread, 1),
+        (&completed_thread, 1),
+        (&completed_goal_thread, 2),
+        (&archived_thread, 1),
+        (&handoff_thread, 1),
+    ] {
+        let detail = orch.get_thread_detail(thread_id).unwrap().unwrap();
+        assert_eq!(detail.runs.len(), expected_runs);
+        assert!(!detail.items.iter().any(|item| matches!(
+            item,
+            TurnItem::UserMessage { text, .. }
+                if text.contains("Note: mmq-server restarted")
+        )));
+    }
+    assert_eq!(
+        orch.get_thread_shell(&paused_goal_thread)
+            .unwrap()
+            .unwrap()
+            .status,
+        ThreadStatus::Interrupted
+    );
+    assert_eq!(
+        orch.get_thread_shell(&completed_thread)
+            .unwrap()
+            .unwrap()
+            .status,
+        ThreadStatus::Idle
+    );
+    assert_eq!(
+        orch.get_thread_shell(&completed_goal_thread)
+            .unwrap()
+            .unwrap()
+            .goal
+            .unwrap()
+            .status,
+        ThreadGoalStatus::Completed
+    );
+    assert_eq!(
+        orch.get_thread_shell(&archived_thread)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some(),
+        true
+    );
+    assert_eq!(
+        orch.get_thread_shell(&handoff_thread)
+            .unwrap()
+            .unwrap()
+            .handoff
+            .unwrap()
+            .status,
+        ThreadHandoffStatus::Offered
+    );
+}

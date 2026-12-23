@@ -542,35 +542,37 @@ async fn active_goal_threads_auto_resume_after_restart_recovery() {
     )
     .await;
 
-    // Simulate restart: recover_on_startup interrupts the in-flight active_run.
+    // Simulate restart: recover_on_startup interrupts the in-flight active_run and
+    // automatically enqueues a continuation for the active /goal thread.
     let recovery = mmq_core::ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
         .expect("recover_on_startup");
     assert!(recovery.interrupted_runs >= 1);
-    let shell_after_recovery = orch.get_thread_shell(&active_thread).unwrap().unwrap();
     assert_eq!(
-        shell_after_recovery.status,
-        mmq_contracts::ThreadStatus::Interrupted
+        recovery.continued_threads, 1,
+        "only the active /goal thread should auto-continue"
     );
-    assert!(shell_after_recovery.active_run_id.is_none());
 
     let paused_runs_before = orch.get_thread_detail(&paused_thread).unwrap().unwrap().runs.len();
     let done_runs_before = orch.get_thread_detail(&done_thread).unwrap().unwrap().runs.len();
 
-    // Resume active goals on startup.
-    let resumed = mmq_core::ProviderRuntimeRecoveryService::resume_active_goals_on_startup(&orch)
-        .await
-        .expect("resume_active_goals_on_startup");
-    assert_eq!(resumed, 1, "only the active /goal thread should auto-resume");
-
     let active_detail = orch.get_thread_detail(&active_thread).unwrap().unwrap();
     assert!(active_detail.thread.active_run_id.is_some());
+    assert_eq!(active_detail.thread.status, mmq_contracts::ThreadStatus::Running);
     assert_eq!(active_detail.runs.len(), 2);
+    assert_eq!(active_detail.runs[0].status, mmq_contracts::RunStatus::Interrupted);
+    assert_eq!(
+        active_detail.runs[0].error.as_deref(),
+        Some("interrupted by server restart")
+    );
     assert_eq!(active_detail.runs[1].created_by, Actor::Agent);
     assert_eq!(active_detail.runs[1].creation_source, CreationSource::Server);
     assert!(active_detail.items.iter().any(|item| matches!(
         item,
         TurnItem::UserMessage { text, .. }
-            if text.contains("restarted") && text.contains("Finish the migration")
+            if text.contains("Note: mmq-server restarted")
+                && text.contains("Finish the migration")
+                && text.contains("<!-- GOAL_COMPLETE -->")
     )));
 
     // Paused & completed threads remain untouched.

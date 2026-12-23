@@ -1065,6 +1065,195 @@ impl Orchestrator {
         Ok((bounded, summary))
     }
 
+    /// Enqueues an automatic restart continuation run while preserving any delegated task
+    /// association. Only called by `ProviderRuntimeRecoveryService::recover_on_startup`.
+    pub async fn enqueue_restart_continuation(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        text: String,
+        delegated_task_id: Option<DelegatedTaskId>,
+    ) -> Result<CommandReceipt> {
+        let _guard = self.command_lock.lock().await;
+        let max_mode = self.config.host_max_runtime_mode;
+        let command_id = CommandId::generate();
+        let commit_command_id = command_id.clone();
+        let outcome = self.sink.commit_command_with(&command_id, move |tx| {
+            let now = IsoDateTime::now();
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type: "runRestartContinue".to_owned(),
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if thread.archived_at.is_some() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type: "runRestartContinue".to_owned(),
+                    error: format!("thread {thread_id} is archived"),
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type: "runRestartContinue".to_owned(),
+                    error: err,
+                });
+            }
+            let has_active = thread.active_run_id.is_some()
+                && matches!(
+                    thread.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                );
+            if has_active {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type: "runRestartContinue".to_owned(),
+                    error: format!("thread {thread_id} already has an active run"),
+                });
+            }
+            let delegated_task = if let Some(task_id) = delegated_task_id.as_ref() {
+                let Some(task) = ProjectionStore::get_delegated_task(tx, task_id)? else {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: "runRestartContinue".to_owned(),
+                        error: format!("delegated task {task_id} not found"),
+                    });
+                };
+                if task.child_thread_id != thread_id {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: "runRestartContinue".to_owned(),
+                        error: format!(
+                            "delegated task {task_id} does not belong to thread {thread_id}"
+                        ),
+                    });
+                }
+                if matches!(task.status, RunStatus::Cancelled | RunStatus::Completed)
+                    || matches!(
+                        task.work_state,
+                        DelegatedTaskWorkState::Cancelled
+                            | DelegatedTaskWorkState::Completed
+                            | DelegatedTaskWorkState::ResultAvailable
+                    )
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: "runRestartContinue".to_owned(),
+                        error: format!("delegated task {task_id} is already settled"),
+                    });
+                }
+                Some(task)
+            } else {
+                None
+            };
+
+            let effective_selection = thread.model_selection.clone();
+            let mut ceiling = max_mode;
+            if let Some(ref parent_id) = thread.lineage.parent_thread_id
+                && let Some(parent) = ProjectionStore::get_thread_shell(tx, parent_id)?
+            {
+                ceiling = narrow_runtime_mode(ceiling, parent.runtime_mode);
+            }
+            let effective_mode = narrow_runtime_mode(ceiling, thread.runtime_mode);
+            let ordinal = ProjectionStore::next_run_ordinal(tx, &thread_id)?;
+            let run = RunRecord {
+                id: run_id.clone(),
+                thread_id: thread_id.clone(),
+                ordinal,
+                status: RunStatus::Queued,
+                provider_instance_id: effective_selection.instance_id.clone(),
+                model_selection: effective_selection.clone(),
+                runtime_mode: effective_mode,
+                interaction_mode: thread.interaction_mode,
+                created_by: Actor::Agent,
+                creation_source: CreationSource::Server,
+                parent_run_id: None,
+                delegated_task_id: delegated_task_id.clone(),
+                requested_at: now.clone(),
+                started_at: None,
+                completed_at: None,
+                error: None,
+                attachments: Vec::new(),
+                usage: None,
+            };
+            let user_item = TurnItem::UserMessage {
+                id: TurnItemId::generate(),
+                thread_id: thread_id.clone(),
+                run_id: Some(run_id.clone()),
+                created_by: Actor::Agent,
+                creation_source: CreationSource::Server,
+                sender_thread_id: None,
+                text: text.clone(),
+                attachments: Vec::new(),
+                created_at: now.clone(),
+            };
+            let mut events = vec![
+                thread_event(&thread_id, OrchestrationEvent::RunUpdated { run }),
+                thread_event(
+                    &thread_id,
+                    OrchestrationEvent::TurnItemUpserted { item: user_item },
+                ),
+            ];
+            if let Some(mut task) = delegated_task {
+                task.status = RunStatus::Running;
+                task.work_state = DelegatedTaskWorkState::Working;
+                task.child_run_id = Some(run_id.clone());
+                task.summary = None;
+                task.has_pending_question = false;
+                task.has_pending_approval = false;
+                task.completed_at = None;
+                task.updated_at = now.clone();
+                let parent_thread_id = task.parent_thread_id.clone();
+                events.push(thread_event(
+                    &parent_thread_id,
+                    OrchestrationEvent::DelegatedTaskUpdated { task },
+                ));
+            }
+            thread.status = ThreadStatus::Running;
+            thread.active_run_id = Some(run_id.clone());
+            thread.latest_run_id = Some(run_id.clone());
+            thread.model_selection = effective_selection.clone();
+            thread.provider_instance_id = effective_selection.instance_id;
+            thread.runtime_mode = effective_mode;
+            thread.latest_message_preview = Some(preview_text(&text));
+            thread.item_count = thread.item_count.saturating_add(1);
+            thread.last_error = None;
+            thread.updated_at = now.clone();
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            ));
+            ProjectionStore::mark_restart_continuation(tx, &thread_id, &run_id, &now)?;
+            let effects = vec![PendingEffect::new(
+                thread_id.clone(),
+                OutboxEffect::StartTurn {
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                    prompt: text,
+                },
+            )];
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id: commit_command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type: "runRestartContinue".to_owned(),
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        })?;
+        Ok(outcome.receipt)
+    }
+
     /// Idempotent delegation helper for M3's `OrchestratorMcpService`.
     /// Deduplicates by `(parent_run_id, client_request_id)` when `client_request_id` is set.
     pub async fn create_delegated_task(
@@ -1648,6 +1837,7 @@ impl Orchestrator {
                     // Apply now so `find_next_queued_run` below does not re-promote this run
                     // when a provider settles directly from `queued` without `TurnStarted`.
                     ProjectionStore::upsert_run(tx, &run)?;
+                    ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
                     events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: run.clone() },
@@ -1915,6 +2105,7 @@ impl Orchestrator {
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: run.clone() },
                     ));
+                    ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
 
                     if let Some(native) = native_turn_id {
                         thread.active_provider_thread_id = Some(native);
@@ -2811,6 +3002,7 @@ fn build_command(
             }
             thread.archived_at = Some(now.clone());
             thread.updated_at = now;
+            ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
@@ -3127,6 +3319,9 @@ fn build_command(
             {
                 thread.title = title;
             }
+            if created_by == Actor::User {
+                ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
+            }
 
             let effective_selection = model_selection.unwrap_or_else(|| thread.model_selection.clone());
             let mut ceiling = max_mode;
@@ -3387,6 +3582,7 @@ fn build_command(
                 &thread_id,
                 OrchestrationEvent::ThreadUpdated { thread },
             ));
+            ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
 
             // Stop active child delegations spawned by this parent thread.
             let children = ProjectionStore::list_delegated_tasks(tx, &thread_id)?;
@@ -3460,6 +3656,7 @@ fn build_command(
                     &thread_id,
                     OrchestrationEvent::ThreadUpdated { thread },
                 ));
+                ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
             }
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
@@ -4163,6 +4360,7 @@ fn stop_delegated_task(
                 thread: child_thread,
             },
         ));
+        ProjectionStore::delete_restart_recovery_state(tx, &task.child_thread_id)?;
     }
     task.status = RunStatus::Cancelled;
     task.work_state = DelegatedTaskWorkState::Cancelled;

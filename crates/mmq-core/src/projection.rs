@@ -37,6 +37,16 @@ pub struct NotificationMailboxEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartRecoveryState {
+    pub thread_id: ThreadId,
+    pub interrupted_run_id: Option<RunId>,
+    pub interrupted_at: IsoDateTime,
+    pub continuation_count: u32,
+    pub last_continuation_run_id: Option<RunId>,
+    pub updated_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderSessionRecord {
     pub session_id: SessionId,
     pub thread_id: ThreadId,
@@ -458,6 +468,123 @@ impl ProjectionStore {
     pub fn delete_thread(tx: &Transaction<'_>, thread_id: &ThreadId) -> Result<()> {
         tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id.as_str()])?;
         Ok(())
+    }
+
+    pub fn get_restart_recovery_state(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<Option<RestartRecoveryState>> {
+        conn.query_row(
+            "SELECT thread_id, interrupted_run_id, interrupted_at, continuation_count,
+                    last_continuation_run_id, updated_at
+             FROM restart_recovery_state WHERE thread_id = ?1",
+            [thread_id.as_str()],
+            map_restart_recovery_state_row,
+        )
+        .optional()
+        .context("failed to query restart recovery state")
+    }
+
+    pub fn list_restart_recovery_states(conn: &Connection) -> Result<Vec<RestartRecoveryState>> {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, interrupted_run_id, interrupted_at, continuation_count,
+                    last_continuation_run_id, updated_at
+             FROM restart_recovery_state ORDER BY interrupted_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_restart_recovery_state_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_restart_recovery_state(
+        tx: &Transaction<'_>,
+        state: &RestartRecoveryState,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO restart_recovery_state (
+                thread_id, interrupted_run_id, interrupted_at, continuation_count,
+                last_continuation_run_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                interrupted_run_id = excluded.interrupted_run_id,
+                interrupted_at = excluded.interrupted_at,
+                continuation_count = excluded.continuation_count,
+                last_continuation_run_id = excluded.last_continuation_run_id,
+                updated_at = excluded.updated_at",
+            params![
+                state.thread_id.as_str(),
+                state.interrupted_run_id.as_ref().map(RunId::as_str),
+                state.interrupted_at.as_str(),
+                state.continuation_count as i64,
+                state.last_continuation_run_id.as_ref().map(RunId::as_str),
+                state.updated_at.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_restart_recovery_state(
+        tx: &Transaction<'_>,
+        thread_id: &ThreadId,
+    ) -> Result<()> {
+        tx.execute(
+            "DELETE FROM restart_recovery_state WHERE thread_id = ?1",
+            [thread_id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_restart_interruption(
+        tx: &Transaction<'_>,
+        thread_id: &ThreadId,
+        interrupted_run_id: Option<&RunId>,
+        now: &IsoDateTime,
+    ) -> Result<RestartRecoveryState> {
+        let existing = Self::get_restart_recovery_state(tx, thread_id)?;
+        let (continuation_count, last_continuation_run_id) = match existing {
+            Some(state)
+                if interrupted_run_id.is_some_and(|run_id| {
+                    state.last_continuation_run_id.as_ref() == Some(run_id)
+                        || state.interrupted_run_id.as_ref() == Some(run_id)
+                }) => (state.continuation_count, state.last_continuation_run_id),
+            _ => (0, None),
+        };
+        let state = RestartRecoveryState {
+            thread_id: thread_id.clone(),
+            interrupted_run_id: interrupted_run_id.cloned(),
+            interrupted_at: now.clone(),
+            continuation_count,
+            last_continuation_run_id,
+            updated_at: now.clone(),
+        };
+        Self::upsert_restart_recovery_state(tx, &state)?;
+        Ok(state)
+    }
+
+    pub fn mark_restart_continuation(
+        tx: &Transaction<'_>,
+        thread_id: &ThreadId,
+        continuation_run_id: &RunId,
+        now: &IsoDateTime,
+    ) -> Result<RestartRecoveryState> {
+        let mut state = Self::get_restart_recovery_state(tx, thread_id)?.unwrap_or(
+            RestartRecoveryState {
+                thread_id: thread_id.clone(),
+                interrupted_run_id: None,
+                interrupted_at: now.clone(),
+                continuation_count: 0,
+                last_continuation_run_id: None,
+                updated_at: now.clone(),
+            },
+        );
+        state.continuation_count = state.continuation_count.saturating_add(1);
+        state.last_continuation_run_id = Some(continuation_run_id.clone());
+        state.updated_at = now.clone();
+        Self::upsert_restart_recovery_state(tx, &state)?;
+        Ok(state)
     }
 
     pub fn get_thread_detail(
@@ -1552,6 +1679,21 @@ fn map_notification_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notificatio
         status: row.get(5)?,
         created_at: IsoDateTime::new(row.get::<_, String>(6)?),
         delivered_at: delivered_at.map(IsoDateTime::new),
+    })
+}
+
+fn map_restart_recovery_state_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<RestartRecoveryState> {
+    let interrupted_run_id: Option<String> = row.get(1)?;
+    let last_continuation_run_id: Option<String> = row.get(4)?;
+    Ok(RestartRecoveryState {
+        thread_id: ThreadId::new(row.get::<_, String>(0)?),
+        interrupted_run_id: interrupted_run_id.map(RunId::new),
+        interrupted_at: IsoDateTime::new(row.get::<_, String>(2)?),
+        continuation_count: row.get::<_, i64>(3)?.max(0) as u32,
+        last_continuation_run_id: last_continuation_run_id.map(RunId::new),
+        updated_at: IsoDateTime::new(row.get::<_, String>(5)?),
     })
 }
 

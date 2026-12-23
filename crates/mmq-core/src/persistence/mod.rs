@@ -93,6 +93,7 @@ mod tests {
         "server_settings",
         "mcp_servers",
         "scheduled_tasks",
+        "restart_recovery_state",
     ];
 
     #[test]

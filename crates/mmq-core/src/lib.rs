@@ -11,8 +11,9 @@ pub mod workspace_hooks;
 
 pub use attachments::{AttachmentStore, MAX_ATTACHMENT_BYTES, is_valid_attachment_id};
 pub use effect_worker::{
-    EffectWorker, McpEnvInjection, McpSessionFactory, ProviderEventIngestor, ProviderRegistry,
-    ProviderRuntimeRecoveryService, ProviderSessionManager, RecoverySummary, RegisteredProvider,
+    EffectWorker, MAX_RESTART_RESENDS, MAX_RESTART_RESUME_AGE_SECS, McpEnvInjection,
+    McpSessionFactory, ProviderEventIngestor, ProviderRegistry, ProviderRuntimeRecoveryService,
+    ProviderSessionManager, RecoverySummary, RegisteredProvider,
 };
 pub use event_sink::{
     CommandCommit, CommandDecision, CommitOutcome, EventSink, InternalWrite, PendingEffect,
@@ -25,7 +26,8 @@ pub use peer_store::PeerStore;
 pub use persistence::Database;
 pub use projection::{
     DEFAULT_EVENT_RETENTION, EnvironmentMeta, NotificationMailboxEntry, ProjectionStore,
-    ProviderSessionRecord, ShellSnapshotData, StoredEvent, StoredOutboxEffect,
+    ProviderSessionRecord, RestartRecoveryState, ShellSnapshotData, StoredEvent,
+    StoredOutboxEffect,
 };
 pub use settings_store::SettingsStore;
 pub use streams::{

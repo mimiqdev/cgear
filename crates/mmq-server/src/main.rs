@@ -184,7 +184,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             rusqlite::params![name, now.as_str()],
         )?;
     }
-    let recovery = ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator)?;
+    let recovery = ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator).await?;
     tracing::info!(
         interrupted_runs = recovery.interrupted_runs,
         interrupted_threads = recovery.interrupted_threads,
@@ -192,6 +192,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         interrupted_tasks = recovery.interrupted_tasks,
         settled_effects = recovery.settled_effects,
         stopped_sessions = recovery.stopped_sessions,
+        continued_threads = recovery.continued_threads,
         "startup recovery complete"
     );
 
@@ -274,11 +275,6 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     )
     .with_web_dir(args.web_dir.clone());
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
-    let resumed_goals =
-        ProviderRuntimeRecoveryService::resume_active_goals_on_startup(&orchestrator).await?;
-    if resumed_goals > 0 {
-        tracing::info!(resumed_goals, "auto-resumed active /goal threads after startup");
-    }
 
     tracing::info!(
         %addr,
@@ -288,7 +284,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
 
     let result = start_server_with_shutdown(listener, state, shutdown_signal()).await;
     // Mark any still-active runs as interrupted before tearing down provider child processes.
-    let _ = ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator);
+    let _ = ProviderRuntimeRecoveryService::recover_on_shutdown(&orchestrator);
     worker.shutdown().await;
     result?;
     Ok(())
