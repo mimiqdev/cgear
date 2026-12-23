@@ -308,6 +308,21 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.getByTestId("right-panel-add-surface").click();
         await client.getByTestId("right-panel-add-peers").click();
         await filesTab.click({ modifiers: ["Shift"] });
+        const tabOrder = async () => client.getByRole("tab").evaluateAll(els => els
+          .map(el => el.dataset.testid)
+          .filter(id => /^inspector-tab-(changes|files|peers)$/.test(id))
+          .map(id => id.slice("inspector-tab-".length)).join(","));
+        const beforeDrag = await tabOrder();
+        const source = await filesTab.boundingBox();
+        const target = await changes.boundingBox();
+        await client.mouse.move(source.x + 12, source.y + source.height / 2);
+        await client.mouse.down();
+        await client.mouse.move(target.x + 12, target.y + target.height / 2, { steps: 20 });
+        await client.mouse.up();
+        await client.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const afterDrag = await tabOrder();
+        record("panel-tab-drag", beforeDrag === "changes,files,peers" && afterDrag === "files,peers,changes",
+          beforeDrag + " → " + afterDrag);
         await filesTab.click({ button: "right" });
         await client.getByText("Close selected tabs", { exact: true }).click();
         await filesTab.waitFor({ state: "detached" });

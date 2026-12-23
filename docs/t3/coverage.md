@@ -43,7 +43,7 @@ DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDr
 
 2026-12-24 [A72/A74](audit/a72-panes.md) 真实双 PTY 键盘与退出状态通过 Web 验证。NSH 已测四窗格与布局恢复，物理 IME 待验。
 
-2026-12-24 [A75](audit/a75-tabs.md) 多选关闭与重开已在隔离 Web 验证，成组拖放已通过无头测试。真实拖放及更多标签类型待补。
+2026-12-24 [A75](audit/a75-tabs.md) 多选关闭与重开已在隔离 Web 验证，Chromium 已验证用指针把 Files 和 Peers 一起拖到 Changes 前。溢出区边缘滚动及更多标签类型待补。
 
 2026-12-24 [A73](audit/a73-replay.md) 已测试历史裁剪和重连跨帧跳过 ASCII 控制序列余部。独立观察、完整屏幕还原待补。
 

@@ -138,3 +138,7 @@ fixture 使用真实 `ClientRegistry`、内存存储与假网络/空文件终端
 无头验证跨线程恢复、空历史、加载等待、已删除目标跳过、遗忘环境、20 项上限和持久化边界。浏览器或系统可能保留默认组合，可在设置中改键。独立文件或 PR 资源恢复仍依赖对应标签模型。
 
 隔离 Chromium 的 panel-reopen 通过。中键关闭 Peers 后按 Control+Shift+T，Peers 重新出现且 Files 保留。真实浏览器保留快捷键的情况仍需按宿主验证。
+
+## 2026-12-24 成组拖动实测
+
+复核同一上游提交的 `apps/web/src/components/RightPanelTabs.tsx` 中 Shift 选择和拖动结束逻辑。隔离 Chromium 的 `panel-tab-drag` 从 Changes、Files、Peers 三个标签开始。以 Peers 为活动项，Shift 点击 Files，鼠标按下 Files 并分 20 步移到 Changes 后松开。实际顺序为 Files、Peers、Changes。随后右键批量关闭选中两项、全部重开以及中键关闭和快捷键重开均通过。未覆盖溢出边缘滚动和触屏长按。
