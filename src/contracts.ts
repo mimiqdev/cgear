@@ -275,6 +275,8 @@ export interface GitStackedActionRequest {
   resume?: { step: "push" | "pull_request"; commit: string };
   message: string;
   stageAll: boolean;
+  /** Exact repository-relative status paths. Commits their full working copies. */
+  filePaths?: string[];
   prTitle?: string;
   prBody?: string;
   prBase?: string;

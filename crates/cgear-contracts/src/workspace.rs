@@ -357,6 +357,9 @@ pub struct GitStackedActionRequest {
     pub message: String,
     #[serde(default)]
     pub stage_all: bool,
+    /// Exact repository-relative status paths. Commits their full working copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
