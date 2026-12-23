@@ -84,6 +84,7 @@ struct CachedSnapshot {
 struct PrWatcherState {
     cache: HashMap<(String, Option<String>), CachedSnapshot>,
     pending: HashMap<(String, Option<String>), Arc<()>>,
+    feeds: HashMap<String, std::sync::Weak<PrFeed>>,
     watches: HashMap<String, WatchEntry>,
 }
 
@@ -106,6 +107,7 @@ impl PrWatcher {
         refresh: bool,
     ) -> ThreadPullRequestSnapshot {
         // A thread's creation-time branch can outlive an external checkout.
+        let follow_checkout = branch_override.is_none();
         let branch_override = match branch_override.filter(|b| !b.trim().is_empty()) {
             Some(branch) => Some(branch),
             None => {
@@ -125,6 +127,9 @@ impl PrWatcher {
                 .retain(|_, entry| entry.cached_at.elapsed() < SNAPSHOT_CACHE_TTL);
             if !refresh {
                 if let Some(entry) = guard.cache.get(&cache_key) {
+                    if follow_checkout {
+                        guard.publish_checkout(&workspace_root, &entry.snapshot);
+                    }
                     return entry.snapshot.clone();
                 }
             }
@@ -155,6 +160,9 @@ impl PrWatcher {
             return snapshot;
         }
         guard.pending.remove(&cache_key);
+        if follow_checkout {
+            guard.publish_checkout(&workspace_root, &snapshot);
+        }
         guard.cache.insert(
             cache_key,
             CachedSnapshot {
@@ -429,5 +437,155 @@ impl PrWatcherRunner {
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.handle.await;
+    }
+}
+
+// UI viewers share one checkout poller. Unlike an MCP watch this never enqueues a turn.
+struct PrFeed {
+    tx: watch::Sender<Option<Arc<ThreadPullRequestSnapshot>>>,
+    rx: watch::Receiver<Option<Arc<ThreadPullRequestSnapshot>>>,
+}
+
+impl PrWatcherState {
+    // Commit the cache and viewer update under the same lock. Explicit branch
+    // watches never publish to viewers following the working tree.
+    fn publish_checkout(&self, root: &str, snapshot: &ThreadPullRequestSnapshot) {
+        let Some(feed) = self.feeds.get(root).and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        feed.tx.send_if_modified(|latest| {
+            if let Some(old) = latest.as_ref() {
+                if old.branch == snapshot.branch
+                    && old.repo == snapshot.repo
+                    && old.forge == snapshot.forge
+                    && old.error == snapshot.error
+                    && old.pull_request == snapshot.pull_request
+                {
+                    return false;
+                }
+            }
+            *latest = Some(Arc::new(snapshot.clone()));
+            true
+        });
+    }
+}
+
+fn poll_delay(changed: bool, previous: Duration) -> Duration {
+    if changed {
+        SNAPSHOT_CACHE_TTL
+    } else {
+        (previous * 2).min(Duration::from_secs(300))
+    }
+}
+
+impl PrWatcher {
+    fn feed(&self, root: String) -> Arc<PrFeed> {
+        let mut state = self.state.lock().expect("pr_watcher mutex poisoned");
+        state.feeds.retain(|_, feed| feed.strong_count() > 0);
+        if let Some(feed) = state.feeds.get(&root).and_then(std::sync::Weak::upgrade) {
+            return feed;
+        }
+        let (tx, rx) = watch::channel(None);
+        let feed = Arc::new(PrFeed { tx: tx.clone(), rx });
+        state.feeds.insert(root.clone(), Arc::downgrade(&feed));
+        let watcher = self.clone();
+        tokio::spawn(async move {
+            let mut delay = SNAPSHOT_CACHE_TTL;
+            let mut previous = None;
+            while !tx.is_closed() {
+                watcher.get_snapshot_cached(root.clone(), None, false).await;
+                let current = tx.borrow().clone();
+                let unchanged =
+                    matches!((&previous, &current), (Some(a), Some(b)) if Arc::ptr_eq(a,b));
+                delay = poll_delay(!unchanged, delay);
+                previous = current;
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        });
+        feed
+    }
+
+    pub(crate) fn stream(
+        &self,
+        state: &crate::http_ws::AppState,
+        root: String,
+        thread_id: ThreadId,
+        subscription_id: String,
+        out: tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>,
+    ) -> JoinHandle<()> {
+        let state = state.clone();
+        let feed = self.feed(root.clone());
+        let mut rx = feed.rx.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                if !crate::workspace_api::resolve_thread_workspace_root(&state, &thread_id)
+                    .is_ok_and(|path| path == root)
+                {
+                    break;
+                }
+                let Some(snapshot) = rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                let frame = cgear_contracts::WsServerFrame::PullRequestStatus {
+                    thread_id: thread_id.clone(),
+                    subscription_id: subscription_id.clone(),
+                    snapshot: Box::new((*snapshot).clone()),
+                };
+                if !crate::http_ws::queue_frame(&out, &frame) {
+                    break;
+                }
+            }
+            drop(feed);
+        })
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_checkout_releases_and_ignores_timestamp_only_updates() {
+        let watcher = PrWatcher::new();
+        let first = watcher.feed("checkout".into());
+        let second = watcher.feed("checkout".into());
+        assert!(Arc::ptr_eq(&first, &second));
+        let mut snapshot = ThreadPullRequestSnapshot {
+            branch: Some("main".into()),
+            forge: None,
+            repo: None,
+            pull_request: None,
+            error: None,
+            fetched_at: IsoDateTime::new("2026-12-24T00:00:00Z"),
+        };
+        let mut listener = second.rx.clone();
+        let state = watcher.state.lock().unwrap();
+        state.publish_checkout("other", &snapshot);
+        assert!(!listener.has_changed().unwrap());
+        state.publish_checkout("checkout", &snapshot);
+        assert!(listener.has_changed().unwrap());
+        listener.borrow_and_update();
+        snapshot.fetched_at = IsoDateTime::now();
+        state.publish_checkout("checkout", &snapshot);
+        assert!(!listener.has_changed().unwrap());
+        snapshot.branch = Some("next".into());
+        state.publish_checkout("checkout", &snapshot);
+        assert!(listener.has_changed().unwrap());
+        let sender = first.tx.clone();
+        drop((listener, first, second));
+        assert!(sender.is_closed());
+    }
+
+    #[test]
+    fn idle_backoff_caps_and_resets_on_change() {
+        let mut delay = SNAPSHOT_CACHE_TTL;
+        for seconds in [30, 60, 120, 240, 300, 300] {
+            delay = poll_delay(false, delay);
+            assert_eq!(delay.as_secs(), seconds);
+        }
+        assert_eq!(poll_delay(true, delay), SNAPSHOT_CACHE_TTL);
     }
 }

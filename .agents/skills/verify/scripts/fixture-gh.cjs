@@ -6,7 +6,8 @@ const url = "https://github.example.invalid/test/sample/pull/31";
 const reply = value => process.stdout.write(JSON.stringify(value));
 if (cmd === "pr" && verb === "view" && target === branch) {
   reply({ number: 31, title: "Verify activity", url, state: "OPEN", isDraft: false,
-    headRefName: branch, baseRefName: "main", statusCheckRollup: [] });
+    headRefName: branch, baseRefName: "main", statusCheckRollup: require("node:fs").existsSync(".git/verify-ci-passed")
+      ? [{ name: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: url }] : [] });
 } else if (cmd === "api" && verb === "--hostname" && target === "github.example.invalid") {
   switch (route) {
     case "graphql": {

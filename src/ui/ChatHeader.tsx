@@ -1,7 +1,7 @@
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import type { PressEvent } from "nsh";
-import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, lifecycle, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Dialog, Input, Select, Menu as ScriptMenu, MenuItem as ScriptItem } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 
@@ -601,10 +601,25 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   });
 
+  const remoteAvailable = computed(() => !!prSnapshot()?.forge);
+  effect(() => {
+    const env = props.registry.activeEnvironmentId();
+    const tid = props.registry.activeThreadId();
+    const streams = store()?.pullRequestStreams;
+    if (!streams || !env || !tid || lifecycle() === "background" || !remoteAvailable()) return;
+    cleanup(streams.watch(tid, snapshot => {
+      if (snapshot) props.registry.applyPullRequestStatus(env, tid, snapshot);
+    }));
+  });
+
+  let previousPrUrl: string | undefined;
   let previousBranch: string | undefined;
   effect(() => {
     const branch = prSnapshot()?.branch;
-    if (previousBranch !== undefined && branch !== previousBranch) resetPrUiState();
+    const url = pullRequest()?.url;
+    if ((previousBranch !== undefined && branch !== previousBranch) ||
+        (previousPrUrl && previousPrUrl !== url)) resetPrUiState();
+    previousPrUrl = url;
     previousBranch = branch;
   });
 
@@ -1032,7 +1047,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         <View class="shrink-0 flex-row items-center gap-1.5">
           <If when={pullRequest()}>
             {(pr) => {
-              const ciText = prCiSummary(pr());
+              const ciText = computed(() => prCiSummary(pr()));
               return (
                 <Button
                   onPress={openPrDialog}
@@ -1055,13 +1070,13 @@ export function ChatHeader(props: ChatHeaderProps) {
                   >
                     {`#${pr().number}`}
                   </Text>
-                  <If when={ciText !== null}>
+                  <If when={ciText() !== null}>
                     <Text
                       testID="header-pr-ci"
                       class="text-xs font-mono"
                       classList={prCiColorClass(pr().ciStatus)}
                     >
-                      {ciText}
+                      {ciText()}
                     </Text>
                   </If>
                 </Button>

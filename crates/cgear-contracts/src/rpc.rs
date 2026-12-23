@@ -137,6 +137,10 @@ pub enum WsClientFrame {
     #[serde(rename_all = "camelCase")]
     UnsubscribeVcsStatus { thread_id: ThreadId, subscription_id: String },
     #[serde(rename_all = "camelCase")]
+    SubscribePullRequest { thread_id: ThreadId, subscription_id: String },
+    #[serde(rename_all = "camelCase")]
+    UnsubscribePullRequest { thread_id: ThreadId, subscription_id: String },
+    #[serde(rename_all = "camelCase")]
     SubscribeCommandOutput {
         thread_id: ThreadId,
         item_id: TurnItemId,
@@ -242,6 +246,12 @@ pub enum WsServerFrame {
         thread_id: ThreadId,
         subscription_id: String,
         snapshot: Option<Box<VcsStatusSnapshot>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PullRequestStatus {
+        thread_id: ThreadId,
+        subscription_id: String,
+        snapshot: Box<crate::workspace::ThreadPullRequestSnapshot>,
     },
     #[serde(rename_all = "camelCase")]
     CommandOutput {

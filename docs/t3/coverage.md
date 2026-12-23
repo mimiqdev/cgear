@@ -8,7 +8,9 @@
 
 DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDrawer.handleBeforeKey。终端输入聚焦后 Tab 发送制表符，方向键发送 CSI，无法用 Tab 退出。TerminalRef 只有 focus，没有 blur 或应用可声明的焦点退出键。建议框架提供可选退出键并在命中时阻止 PTY 收到该键。升级后验证焦点可移回工具栏，普通按键、IME 与 Ctrl+D 仍送到 shell。复现见 [A74 键盘记录](audit/a74-keyboard.md)。
 
-2026-12-24 [A68 PR 活动](audit/a68-branch.md) 已接入评论、评审和提交的按需分页读取。已用隔离假平台和 Chromium 验证评论翻页、评审、提交与外部切分支关闭旧面板。GitHub Threads 已验证讨论与回复独立分页、去重和过期行号隐藏。Forgejo 行内讨论、写回复、产物、推送和真实平台待验。
+2026-12-24 [A68 状态订阅](audit/a68-branch.md) 与 [A71 文件冲突比较](audit/a71-conflict.md) 通过隔离 Chromium 验证。前台线程按检出目录共享 PR 查询，CI 更新保留评论分页。重新加载磁盘版本前可比较并取消，取消后保留草稿。真实托管平台和多版本保存仍待验。
+
+2026-12-24 [A68 PR 活动](audit/a68-branch.md) 已接入评论、评审和提交的按需分页读取。已用隔离假平台和 Chromium 验证评论翻页、评审、提交与外部切分支关闭旧面板。GitHub Threads 已验证讨论与回复独立分页、去重和过期行号隐藏。Forgejo 行内讨论、写回复、产物、评论列表自动刷新和真实平台待验。
 
 2026-12-24 [A69 文件内容搜索](audit/a69-batch1.md) 在正则编译失败时按原文搜索，返回可选 regexFallbackError，Files 显示降级提示并保留可点击结果。路径和读取错误仍按原流程处理。
 
@@ -51,7 +53,7 @@ DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDr
 
 2026-12-24 [A40](audit/a40-read.md) 时间线已支持文件摘录、按块展开与首行跳转回调。浏览器联验待补。
 
-2026-12-24 [A68](audit/a68-branch.md) 已验证切分支、分离 HEAD 与迟到响应。PR 活动、评审、产物和独立订阅仍待补。
+2026-12-24 [A68](audit/a68-branch.md) 已验证切分支、分离 HEAD 与迟到响应。后续进展见上方 PR 活动与状态订阅记录。
 
 2026-12-24 [A73](audit/a73-replay.md) 终端补漏验证覆盖 UTF-8 分块、错误代次、预算与已退出 shell。
 

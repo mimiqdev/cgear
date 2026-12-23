@@ -864,6 +864,7 @@ export class EnvironmentSupervisor {
       if (this.socket === socket) {
         this.store.commandOutputs.disconnect(socket);
         this.store.vcsStatusStreams.disconnect(socket);
+        this.store.pullRequestStreams.disconnect(socket);
         this.socket = null;
         this.socketScope = null;
       }
@@ -939,6 +940,7 @@ export class EnvironmentSupervisor {
       if (!this.isSocketCurrent(socket, socketGeneration)) return;
       this.store.commandOutputs.connect(socket);
       this.store.vcsStatusStreams.connect(socket);
+      this.store.pullRequestStreams.connect(socket);
       const shellSeq = this.store.shellSeq();
       await socket.subscribeShell(shellSeq > 0 ? shellSeq : undefined);
 
@@ -988,6 +990,9 @@ export class EnvironmentSupervisor {
       },
       onVcsStatus: frame => {
         if (isCurrent()) this.store.vcsStatusStreams.apply(frame);
+      },
+      onPullRequestStatus: frame => {
+        if (isCurrent()) this.store.pullRequestStreams.apply(frame);
       },
       onCommandOutput: frame => {
         if (isCurrent()) this.store.commandOutputs.apply(frame);
@@ -1102,6 +1107,7 @@ export class EnvironmentSupervisor {
     const socket = this.socket;
     if (socket) this.store.commandOutputs.disconnect(socket);
     if (socket) this.store.vcsStatusStreams.disconnect(socket);
+    if (socket) this.store.pullRequestStreams.disconnect(socket);
     this.socket = null;
     const resolveEnded = this.resolveActiveSocketEnd;
     this.resolveActiveSocketEnd = null;

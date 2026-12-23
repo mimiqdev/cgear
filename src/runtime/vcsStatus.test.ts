@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { VcsStatusStreams } from "./vcsStatus";
+import { PullRequestStreams, VcsStatusStreams } from "./vcsStatus";
 
 function transport() {
   const calls: string[] = [];
@@ -60,4 +60,26 @@ test("VCS reconnect drops old frames, late disconnects and forgotten targets", (
   expect(events).toEqual(["fallback", "main", "fallback"]);
   expect(old.calls).toEqual(["+t/1"]);
   expect(current.calls).toEqual(["+t/2"]);
+});
+
+test("PR reconnect rejects late frames and releases only the current subscription", () => {
+  const streams = new PullRequestStreams();
+  const calls: string[] = [];
+  const transport = () => ({
+    async subscribePullRequest(thread: string, id: string) { calls.push("+" + thread + id); },
+    async unsubscribePullRequest(thread: string, id: string) { calls.push("-" + thread + id); },
+  });
+  const snapshot = { branch: "main", fetchedAt: "2026-12-24T00:00:00Z" };
+  const update = { type: "pullRequestStatus" as const, threadId: "t", subscriptionId: "1", snapshot };
+  const events: string[] = [];
+  streams.connect(transport());
+  const release = streams.watch("t", value => events.push(value?.branch ?? "offline"));
+  streams.apply(update);
+  streams.connect(transport());
+  streams.apply(update);
+  streams.apply({ ...update, subscriptionId: "2", snapshot: { ...snapshot, branch: "next" } });
+  release();
+  release();
+  expect(events).toEqual(["main", "offline", "next"]);
+  expect(calls).toEqual(["+t1", "+t2", "-t2"]);
 });

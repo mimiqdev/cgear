@@ -1,28 +1,27 @@
-import type { VcsStatusSnapshot, WsServerFrame } from "../contracts";
+import type { WsServerFrame } from "../contracts";
 import type { RpcWebSocket } from "./rpcClient";
 
-type Socket = Pick<RpcWebSocket, "subscribeVcsStatus" | "unsubscribeVcsStatus">;
-type Frame = Extract<WsServerFrame, { type: "vcsStatus" }>;
-type Listener = (value: VcsStatusSnapshot | null) => void;
-type Target = { id: string; listeners: Set<Listener>; latest: VcsStatusSnapshot | null };
+type Listener<T> = (value: T | null) => void;
+type Target<T> = { id: string; listeners: Set<Listener<T>>; latest: T | null };
+type Action<S> = (socket: S, thread: string, id: string) => Promise<void>;
 
-// One subscription per thread per environment. Null releases the UI to HTTP fallback.
-export class VcsStatusStreams {
+class SnapshotStreams<Socket, Frame extends { threadId: string; subscriptionId: string; snapshot: unknown }> {
+  constructor(private start: Action<Socket>, private stop: Action<Socket>) {}
   private socket: Socket | null = null;
-  private targets = new Map<string, Target>();
+  private targets = new Map<string, Target<Frame["snapshot"]>>();
   private sequence = 0;
 
-  private publish(target: Target, snapshot: VcsStatusSnapshot | null) {
+  private publish(target: Target<Frame["snapshot"]>, snapshot: Frame["snapshot"] | null) {
     target.latest = snapshot;
     for (const send of [...target.listeners]) send(snapshot);
   }
 
-  private subscribe(threadId: string, target: Target) {
+  private subscribe(threadId: string, target: Target<Frame["snapshot"]>) {
     const socket = this.socket;
     if (!socket) return;
     const id = String(++this.sequence);
     target.id = id;
-    void socket.subscribeVcsStatus(threadId, id).catch(() => {
+    void this.start(socket, threadId, id).catch(() => {
       if (socket === this.socket && target.id === id) this.publish(target, null);
     });
   }
@@ -48,9 +47,9 @@ export class VcsStatusStreams {
     this.targets.clear();
   }
 
-  watch(threadId: string, listener: Listener) {
-    const target: Target = this.targets.get(threadId) ?? { id: "", listeners: new Set(), latest: null };
-    const send: Listener = snapshot => listener(snapshot);
+  watch(threadId: string, listener: Listener<Frame["snapshot"]>) {
+    const target: Target<Frame["snapshot"]> = this.targets.get(threadId) ?? { id: "", listeners: new Set(), latest: null };
+    const send: Listener<Frame["snapshot"]> = snapshot => listener(snapshot);
     target.listeners.add(send);
     if (!this.targets.has(threadId)) {
       this.targets.set(threadId, target);
@@ -59,7 +58,7 @@ export class VcsStatusStreams {
     return () => {
       if (!target.listeners.delete(send) || target.listeners.size || this.targets.get(threadId) !== target) return;
       this.targets.delete(threadId);
-      if (target.id) void this.socket?.unsubscribeVcsStatus(threadId, target.id).catch(() => undefined);
+      if (target.id && this.socket) void this.stop(this.socket, threadId, target.id).catch(() => undefined);
     };
   }
 
@@ -67,5 +66,25 @@ export class VcsStatusStreams {
     const target = this.targets.get(frame.threadId);
     if (!this.socket || !target?.id || frame.subscriptionId !== target.id) return;
     this.publish(target, frame.snapshot);
+  }
+}
+
+export class VcsStatusStreams extends SnapshotStreams<
+  Pick<RpcWebSocket, "subscribeVcsStatus" | "unsubscribeVcsStatus">,
+  Extract<WsServerFrame, { type: "vcsStatus" }>
+> {
+  constructor() {
+    super((socket, thread, id) => socket.subscribeVcsStatus(thread, id),
+      (socket, thread, id) => socket.unsubscribeVcsStatus(thread, id));
+  }
+}
+
+export class PullRequestStreams extends SnapshotStreams<
+  Pick<RpcWebSocket, "subscribePullRequest" | "unsubscribePullRequest">,
+  Extract<WsServerFrame, { type: "pullRequestStatus" }>
+> {
+  constructor() {
+    super((socket, thread, id) => socket.subscribePullRequest(thread, id),
+      (socket, thread, id) => socket.unsubscribePullRequest(thread, id));
   }
 }

@@ -1562,7 +1562,9 @@ export interface VcsStatusSnapshot {
 
 export type WsClientFrame =
   | { type: "subscribeVcsStatus"; threadId: ThreadId; subscriptionId: string }
+  | { type: "subscribePullRequest"; threadId: ThreadId; subscriptionId: string }
   | { type: "unsubscribeVcsStatus"; threadId: ThreadId; subscriptionId: string }
+  | { type: "unsubscribePullRequest"; threadId: ThreadId; subscriptionId: string }
   | { type: "subscribeShell"; afterSeq?: number }
   | { type: "unsubscribeShell" }
   | { type: "subscribeThread"; threadId: ThreadId; afterSeq?: number }
@@ -1598,6 +1600,7 @@ export type WsClientFrame =
 
 export type WsServerFrame =
   | { type: "vcsStatus"; threadId: ThreadId; subscriptionId: string; snapshot: VcsStatusSnapshot | null }
+  | { type: "pullRequestStatus"; threadId: ThreadId; subscriptionId: string; snapshot: ThreadPullRequestSnapshot }
   | { type: "shellEvent"; message: ShellStreamMessage }
   | { type: "threadEvent"; threadId: ThreadId; message: ThreadStreamMessage }
   | {

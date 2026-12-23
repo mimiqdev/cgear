@@ -17,6 +17,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     let interrupts = 0;
     const outputSubscriptions = [];
     const vcsFrames = [];
+    const prFrames = [];
     const creations = [];
     for (const code of codes) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -52,6 +53,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         });
         server.onMessage(message => {
           const frame = JSON.parse(message.toString());
+          if (page === pages[0] && frame.type === "pullRequestStatus") prFrames.push(frame);
           if (page === pages[0] && frame.type === "vcsStatus") vcsFrames.push(frame);
           if (frame.type === "commandResult" && approvalRequests.has(frame.requestId)) {
             replies.push(frame.receipt.status);
@@ -170,6 +172,10 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await client.getByTestId("pr-activity-31").waitFor();
       record("pr-pagination", await client.getByTestId("pr-activity-1").count() === 1 &&
         await client.getByTestId("pr-activity-more").count() === 0, "two pages retain the first comment exactly once");
+      fs.writeFileSync(path.join(projectDir, ".git/verify-ci-passed"), "ok");
+      await client.getByTestId("header-pr-ci").filter({ hasText: "✓ 1" }).waitFor({ timeout: 35000, state: "attached" });
+      record("pr-live-ci", prFrames.some(f => f.threadId === threadId && f.snapshot.pullRequest?.checksPassed === 1) &&
+        await client.getByTestId("pr-activity-31").count() === 1, "CI updated via WS while the second comment page remained open");
       await client.getByTestId("pr-tab-reviews").click();
       await client.getByTestId("pr-activity-32").waitFor();
       await client.getByTestId("pr-tab-threads").click();
@@ -326,6 +332,14 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.getByTestId("files-save").click();
         const conflict = client.getByTestId("files-conflict");
         await conflict.getByText("external edit one", { exact: true }).waitFor();
+        await client.getByTestId("files-conflict-diff-toggle").click();
+        const comparison = await client.getByTestId("files-conflict-diff").textContent();
+        await client.getByTestId("files-conflict-diff-toggle").click();
+        await client.getByTestId("files-conflict-reload").click();
+        await client.getByTestId("files-conflict-reload-cancel").click();
+        record("file-compare", comparison.includes("local draft") && comparison.includes("external edit one") &&
+          await editor.inputValue() === "local draft" && fs.readFileSync(editable, "utf8") === "external edit one",
+          "conflict preview covers both versions and cancelling reload keeps both intact");
         fs.writeFileSync(editable, "external edit two");
         await client.getByTestId("files-conflict-overwrite").click();
         await conflict.getByText("external edit two", { exact: true }).waitFor();

@@ -2326,6 +2326,11 @@ test("phase 1 git, diff, commits, stacked action, and PR CI runtime helpers", as
     release(new Response(JSON.stringify({ branch: "old" }), { status: 200 }));
     await late;
     expect(registry.getThreadPullRequest("env-1", "t1")?.branch).toBe("feat/demo");
+    const newer = { branch: "new", fetchedAt: "2026-12-24T00:00:00Z" };
+    registry.applyPullRequestStatus("env-1", "t1", newer);
+    registry.applyPullRequestStatus("env-1", "t1", { branch: "late", fetchedAt: "2026-12-23T00:00:00Z" });
+    await registry.fetchThreadPullRequest("env-1", "t1", true);
+    expect(registry.getThreadPullRequest("env-1", "t1")?.branch).toBe("new");
     await registry.forgetEnvironment("env-1");
     expect(registry.getThreadPullRequest("env-1", "t1")).toBe(null);
   } finally {

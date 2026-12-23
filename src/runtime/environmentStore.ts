@@ -1,4 +1,4 @@
-import { VcsStatusStreams } from "./vcsStatus";
+import { PullRequestStreams, VcsStatusStreams } from "./vcsStatus";
 import { trimTerminalChunks } from "./terminalHistory";
 import { CommandOutputStreams } from "./commandOutput";
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
@@ -104,6 +104,7 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
  */
 export class EnvironmentStore {
   readonly vcsStatusStreams = new VcsStatusStreams();
+  readonly pullRequestStreams = new PullRequestStreams();
   readonly commandOutputs = new CommandOutputStreams();
   readonly environmentId: EnvironmentId;
 
@@ -908,6 +909,7 @@ export class EnvironmentStore {
   /** Clears all cached server data (used when an environment is forgotten). */
   reset(): void {
     this.vcsStatusStreams.reset();
+    this.pullRequestStreams.reset();
     this.commandOutputs.reset();
     batch(() => {
       this.sessionScopes.set([]);

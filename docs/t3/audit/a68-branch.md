@@ -30,3 +30,15 @@
 - 隔离验证覆盖不同 PR 或讨论串 ID、部分 GraphQL 错误、游标缺失、UTF-8 裁剪、失败重试、跨页重复评论和失效行号。使用模拟 gh 和真实 Git 的隔离 Chromium 104 项通过，证据目录 `2026-12-23T18-42-25-125Z-aadc8ac5-3a54-4747-89b5-e60ced502188`。
 - 当前是只读讨论列表。未验证真实 GitHub 或企业版 GraphQL。Forgejo 讨论串、写回复、解决与反应、差异行内嵌讨论仍有缺口。
 - 本批 `nsh check` 与 NSH 全量 530 项通过，`cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 137 项通过。
+
+## 2026-12-24 PR 和 CI 实时状态
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/vcs/VcsStatusBroadcaster.ts`、`apps/server/src/pullRequest/PullRequestService.ts` 与 `apps/web/src/components/pullRequest/PullRequestDetailPanel.tsx`。
+
+前台线程首次 HTTP 查询识别到支持的平台后，使用带 threadId 和 subscriptionId 的 `subscribePullRequest`、`unsubscribePullRequest` 与 `pullRequestStatus`。与本地 Git 订阅合计每连接最多 32 项，要求 orchestration:read。重连更换订阅 ID，后台、切线程和卸载释放订阅。服务端每次发送前检查工作区绑定。
+
+同一检出目录共用一个按需查询任务，复用 15 秒缓存。连续未变化时倍增间隔至最多 300 秒，有变化后回到 15 秒。仅查询时间变化不发送。手动刷新与自动查询在同一锁内发布，固定分支的 MCP 查询不向当前检出发布。最后一个订阅释放后停止轮询，已发出的外部查询允许结束。不会创建 MCP 唤醒任务或运行 git fetch。
+
+客户端按服务端 fetchedAt 拒绝旧结果。同分支查询报错时保留已有 PR。PR URL 或分支变化关闭旧弹窗，单纯 CI 变化不清空评论页。服务端依靠轮询，未使用托管平台 webhook。评论内容和产物不在本次订阅内。
+
+隔离验证通过 `nsh check`、全量 NSH 546 项、服务端 lib 与 forge_integration、a47_command_output_integration 共 14 项，以及 Web 打包与 Chromium 107 项。浏览器证据 `2026-12-23T18-50-32-076Z-ceb16dc0-b033-42ed-9912-1e9b40da83f3` 中 pr-live-ci 核对实际 WS 帧、页头检查数和第二页评论。平台使用模拟 gh，未连接真实账号。
