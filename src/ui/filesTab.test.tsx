@@ -1331,3 +1331,27 @@ test("external deletion keeps the editor draft until explicit create-only public
     app.dispose();
   }
 });
+
+test("file name filters rerun the same query for directories, files and images", async () => {
+  const app = await openFilesFixture(undefined, 390);
+  try {
+    await app.type("id:files-search-input", "src");
+    await app.submit("id:files-search-input");
+    await app.waitFor("id:files-entry-result-src/app.ts");
+    await app.press("id:files-entry-filter");
+    await app.press("text:Folders");
+    await app.waitFor("id:files-entry-result-src");
+    expect(app.shows("id:files-entry-result-src/app.ts")).toBe(false);
+    await app.press("id:files-entry-filter");
+    await app.press("text:Images");
+    await app.waitFor("id:files-entry-result-src/icon.png");
+    expect(app.shows("id:files-entry-result-src")).toBe(false);
+    expect(app.shows("id:files-entry-result-src/app.ts")).toBe(false);
+    await app.press("id:files-entry-filter");
+    await app.press("text:Files only");
+    await app.waitFor("id:files-entry-result-src/app.ts");
+    expect(app.shows("id:files-entry-result-src")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

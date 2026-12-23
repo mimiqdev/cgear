@@ -1092,18 +1092,18 @@ fn search_file_entries_and_search_files_with_options() {
     fs::write(root.join("target/debug/Sidebar.o"), "foo\n").unwrap();
 
     // Entry search skips ignored dirs and supports substring + subsequence + truncation.
-    let sub = search_file_entries(root, "sidebar", 10).expect("entry substring search");
+    let sub = search_file_entries(root, "sidebar", 10, Default::default()).expect("entry substring search");
     assert!(!sub.truncated);
     assert_eq!(sub.matches.len(), 1);
     assert_eq!(sub.matches[0].path, "src/ui/Sidebar.tsx");
     assert_eq!(sub.matches[0].name, "Sidebar.tsx");
     assert!(!sub.matches[0].is_dir);
 
-    let subseq = search_file_entries(root, "suisb", 10).expect("entry subsequence search");
+    let subseq = search_file_entries(root, "suisb", 10, Default::default()).expect("entry subsequence search");
     assert_eq!(subseq.matches.len(), 1);
     assert_eq!(subseq.matches[0].path, "src/ui/Sidebar.tsx");
 
-    let capped = search_file_entries(root, "", 2).expect("entry empty query cap");
+    let capped = search_file_entries(root, "", 2, Default::default()).expect("entry empty query cap");
     assert!(capped.truncated);
     assert_eq!(capped.matches.len(), 2);
 

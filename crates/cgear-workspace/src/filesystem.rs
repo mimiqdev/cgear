@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use cgear_contracts::{
-    FileContent, FileContentSearchResult, FileEntry, FileEntryMatch, FileEntrySearchResult,
+    FileContent, FileContentSearchResult, FileEntry, FileEntryFilter, FileEntryKind, FileEntryMatch, FileEntrySearchResult,
     FileSearchMatch, FileSearchMatchRange, FileWriteRequest, FileWriteResult, FsBrowseEntry,
     FsBrowseResult, IgnoredFileEntry, IgnoredFilesResult, ProjectScript, ProjectScriptOptions, ProjectScriptsSnapshot,
 };
@@ -2131,6 +2131,7 @@ pub fn search_file_entries(
     root_path: impl AsRef<Path>,
     query: &str,
     limit: usize,
+    filter: FileEntryFilter,
 ) -> Result<FileEntrySearchResult> {
     let root = fs::canonicalize(root_path.as_ref())
         .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
@@ -2156,6 +2157,7 @@ pub fn search_file_entries(
         0,
         &needle,
         cap,
+        filter,
         &mut visited,
         &mut truncated,
         &mut scored,
@@ -2188,12 +2190,28 @@ pub fn search_file_entries(
     })
 }
 
+fn include_entry(filter: FileEntryFilter, name: &str, is_dir: bool) -> bool {
+    if filter.image_only {
+        return !is_dir && name.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(ext.to_ascii_lowercase().as_str(),
+                "apng" | "avif" | "bmp" | "gif" | "ico" | "heic" | "heif" | "jfif" |
+                "jpeg" | "jpg" | "png" | "svg" | "tif" | "tiff" | "webp" | "icns")
+        });
+    }
+    match filter.kind {
+        None => true,
+        Some(FileEntryKind::File) => !is_dir,
+        Some(FileEntryKind::Directory) => is_dir,
+    }
+}
+
 fn walk_entries(
     dir: &Path,
     rel_prefix: &mut PathBuf,
     depth: usize,
     needle: &str,
     cap: usize,
+    filter: FileEntryFilter,
     visited: &mut usize,
     truncated: &mut bool,
     out: &mut Vec<(u8, usize, FileEntryMatch)>,
@@ -2240,29 +2258,15 @@ fn walk_entries(
         }
         *visited += 1;
 
-        if needle.is_empty() {
-            out.push((
-                0,
-                rel.len(),
-                FileEntryMatch {
-                    path: rel,
-                    name,
-                    is_dir,
-                },
-            ));
-        } else {
-            let rel_lower = rel.to_lowercase();
-            let name_lower = name.to_lowercase();
-            if let Some(score) = entry_match_score(&rel_lower, &name_lower, needle) {
-                out.push((
-                    score,
-                    rel.len(),
-                    FileEntryMatch {
-                        path: rel,
-                        name,
-                        is_dir,
-                    },
-                ));
+        // Always traverse visible directories, including in file-only searches.
+        if include_entry(filter, &name, is_dir) {
+            let score = if needle.is_empty() {
+                Some(0)
+            } else {
+                entry_match_score(&rel.to_lowercase(), &name.to_lowercase(), needle)
+            };
+            if let Some(score) = score {
+                out.push((score, rel.len(), FileEntryMatch { path: rel, name, is_dir }));
             }
         }
 
@@ -2273,6 +2277,7 @@ fn walk_entries(
                 depth + 1,
                 needle,
                 cap,
+                filter,
                 visited,
                 truncated,
                 out,

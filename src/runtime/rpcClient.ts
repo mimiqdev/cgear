@@ -19,6 +19,7 @@ import type {
   FileContent,
   FileContentSearchResult,
   FileEntry,
+  FileEntryFilter,
   FileEntrySearchResult,
   FileWriteRequest,
   FileWriteResult,
@@ -1317,9 +1318,12 @@ export async function searchFileEntries(
   query: string,
   limit?: number,
   signal?: AbortSignal,
+  filter?: FileEntryFilter,
 ): Promise<FileEntrySearchResult> {
   const suffix = encodeQuery([
     ["query", query],
+    ["kind", filter?.kind],
+    ["imageOnly", filter?.imageOnly ? "true" : undefined],
     ["limit", limit !== undefined ? String(limit) : undefined],
   ]);
   const payload = await requestJson<unknown>(

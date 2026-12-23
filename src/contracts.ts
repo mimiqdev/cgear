@@ -609,6 +609,13 @@ export interface FsBrowseResult {
   entries: FsBrowseEntry[];
 }
 
+export type FileEntryKind = "file" | "directory";
+
+export interface FileEntryFilter {
+  kind?: FileEntryKind;
+  imageOnly?: boolean;
+}
+
 export interface FileEntryMatch {
   path: string;
   name: string;

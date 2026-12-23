@@ -430,7 +430,11 @@ pub struct FsBrowseQuery {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct FileEntriesQuery {
+    kind: Option<cgear_contracts::FileEntryKind>,
+    #[serde(default)]
+    image_only: bool,
     #[serde(default)]
     pub query: String,
     #[serde(default)]
@@ -1441,8 +1445,9 @@ pub(crate) async fn get_file_entries(
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
     let q = query.query;
     let limit = query.limit.unwrap_or(80).clamp(1, 500);
+    let filter = cgear_contracts::FileEntryFilter { kind: query.kind, image_only: query.image_only };
     let result =
-        tokio::task::spawn_blocking(move || filesystem::search_file_entries(root, &q, limit))
+        tokio::task::spawn_blocking(move || filesystem::search_file_entries(root, &q, limit, filter))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?
             .map_err(|err| map_workspace_err("fs_error", err))?;

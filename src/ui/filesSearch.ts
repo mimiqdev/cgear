@@ -1,5 +1,6 @@
 import type {
   FileEntryMatch,
+  FileEntryFilter,
   FileSearchMatch,
   FileSearchMatchRange,
   IgnoredFileEntry,
@@ -13,7 +14,10 @@ export interface FilesSearchOptions {
   readonly regex: boolean;
 }
 
+export type EntryFilterMode = "all" | "file" | "directory" | "image";
+
 export interface FilesSearchRequest {
+  readonly entryFilter?: FileEntryFilter;
   readonly mode: FilesSearchMode;
   readonly query: string;
   readonly key: string;
@@ -128,6 +132,7 @@ export function buildFilesSearchRequest(input: {
   readonly mode: FilesSearchMode;
   readonly query: string;
   readonly options: FilesSearchOptions;
+  readonly entryMode?: EntryFilterMode;
 }): FilesSearchRequest | null {
   const query = normalizeSearchQuery(input.query);
   if (query === "" && input.mode !== "ignored") return null;
@@ -136,6 +141,9 @@ export function buildFilesSearchRequest(input: {
     wholeWord: input.mode === "content" ? input.options.wholeWord : false,
     regex: input.mode === "content" ? input.options.regex : false,
   };
+  const mode = input.mode === "files" ? input.entryMode : undefined;
+  const entryFilter: FileEntryFilter | null = mode === "image" ? { imageOnly: true }
+    : mode === "file" || mode === "directory" ? { kind: mode } : null;
   const key = JSON.stringify([
     input.mode,
     query,
@@ -145,9 +153,9 @@ export function buildFilesSearchRequest(input: {
           contentOptions.wholeWord,
           contentOptions.regex,
         ]
-      : null,
+      : entryFilter,
   ]);
-  return { mode: input.mode, query, key, contentOptions };
+  return { mode: input.mode, query, key, contentOptions, ...(entryFilter ? { entryFilter } : {}) };
 }
 
 // Wire ranges are UTF-16 offsets within the returned preview, including ellipses.

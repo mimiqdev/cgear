@@ -105,7 +105,7 @@ fn filename_and_content_search_apply_gitignore_dotignore_and_info_exclude() {
     write_file(root, "node_modules/pkg/index.js", "NEEDLE\n");
     write_file(root, ".nsh/out/bundle.js", "NEEDLE\n");
 
-    let entries = search_file_entries(root, "", 200).expect("entry search");
+    let entries = search_file_entries(root, "", 200, Default::default()).expect("entry search");
     assert!(!entries.truncated);
     let paths: HashSet<String> = entries
         .matches

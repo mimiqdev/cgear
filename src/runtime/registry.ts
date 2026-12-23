@@ -23,6 +23,7 @@ import type {
   FileContent,
   FileContentSearchResult,
   FileEntry,
+  FileEntryFilter,
   FileEntrySearchResult,
   FileWriteRequest,
   FileWriteResult,
@@ -2301,6 +2302,7 @@ export class ClientRegistry {
     query: string,
     limit?: number,
     signal?: AbortSignal,
+    filter?: FileEntryFilter,
   ): Promise<FileEntrySearchResult> {
     const connection = this.requireConnection(environmentId);
     return searchFileEntriesHttp(
@@ -2310,6 +2312,7 @@ export class ClientRegistry {
       query,
       limit,
       signal,
+      filter,
     );
   }
 

@@ -11,7 +11,7 @@ import {
   type ScrollEvent,
   type ViewRef,
 } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button, Input, Select } from "nsh/base";
 
 import type {
   FileContent,
@@ -41,6 +41,7 @@ import {
   VISIBLE_MATCH_WINDOW,
   type FilesSearchMode,
   type FilesSearchOutcome,
+  type EntryFilterMode,
   type FilesSearchRequest,
 } from "./filesSearch";
 import {
@@ -68,7 +69,7 @@ import {
 } from "./filesConflict";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
-import { UiButton, UiErrorBanner } from "./primitives";
+import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
 export interface FilesTabProps {
   registry: ClientRegistry;
@@ -288,6 +289,11 @@ export function FilesTab(props: FilesTabProps) {
 
   const searchQuery = signal("");
   const searchMode = signal<FilesSearchMode>("files");
+  const entryMode = signal<EntryFilterMode>("all");
+  const entryModes: Array<{ value: EntryFilterMode; title: string }> = [
+    { value: "all", title: "All" }, { value: "file", title: "Files only" },
+    { value: "directory", title: "Folders" }, { value: "image", title: "Images" },
+  ];
   const searchCaseSensitive = signal(false);
   const searchWholeWord = signal(false);
   const searchRegex = signal(false);
@@ -304,6 +310,7 @@ export function FilesTab(props: FilesTabProps) {
   const currentSearchRequest = computed(() =>
     buildFilesSearchRequest({
       mode: searchMode(),
+      entryMode: entryMode(),
       query: searchQuery(),
       options: {
         caseSensitive: searchCaseSensitive(),
@@ -885,6 +892,7 @@ export function FilesTab(props: FilesTabProps) {
           request.query,
           ENTRY_SEARCH_LIMIT,
           controller.signal,
+          request.entryFilter,
         );
         if (
           controller.signal.aborted ||
@@ -1721,6 +1729,7 @@ export function FilesTab(props: FilesTabProps) {
     dirErrors.set({});
     searchQuery.set("");
     searchMode.set("files");
+    entryMode.set("all");
     searchCaseSensitive.set(false);
     searchWholeWord.set(false);
     searchRegex.set(false);
@@ -2051,6 +2060,25 @@ export function FilesTab(props: FilesTabProps) {
             </Text>
           </Button>
           <View class="flex-1" />
+          <If when={searchMode() === "files"}>
+            <Select
+              testID="files-entry-filter"
+              accessibilityLabel="Filter names by type"
+              items={entryModes}
+              value={entryMode()}
+              trigger={<SelectTrigger label={entryModes.find(item => item.value === entryMode())!.title}
+                minWidth={56} maxWidth={80} />}
+              popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
+              itemClass="h-7 flex-row items-center rounded-md px-2 text-xs focus:bg-accent"
+              onChange={({ value }) => {
+                const next = entryModes.find(item => item.value === value);
+                if (!next || next.value === entryMode()) return;
+                entryMode.set(next.value);
+                clearSearchResults();
+                void runSearch();
+              }}
+            />
+          </If>
           <If when={searchMode() === "content"}>
             <View class="flex-row items-center gap-1">
               <Button

@@ -722,6 +722,24 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         record("file-preview", preview.truncated && !preview.binary && preview.sizeBytes === fs.statSync(large).size &&
           Buffer.byteLength(preview.content) <= 1024 * 1024, "bounded text preview reports original byte count");
 
+        const image = path.join(searchDir, "FilterNeedle.ICNS");
+        const folder = path.join(searchDir, "FilterNeedle");
+        fs.writeFileSync(image, "extension fixture");
+        fs.mkdirSync(folder);
+        const entry = file => client.getByTestId("files-entry-result-" + path.relative(projectDir, file));
+        const entryInput = client.getByTestId("files-search-input").locator("input, textarea");
+        await entryInput.fill("FilterNeedle");
+        await entryInput.press("Enter");
+        await entry(folder).waitFor({timeout: 5000});
+        await client.getByTestId("files-entry-filter").click();
+        await client.getByText("Images", {exact: true}).filter({ visible: true }).first().click();
+        await entry(folder).waitFor({state: "detached"});
+        await entry(image).waitFor({timeout: 5000});
+        await client.getByTestId("files-entry-filter").click();
+        await client.getByText("Folders", {exact: true}).filter({ visible: true }).first().click();
+        await entry(folder).waitFor({timeout: 5000});
+        record("file-entry-filter", await entry(image).count() === 0 && await entryInput.inputValue() === "FilterNeedle",
+          "one query distinguishes a folder and an ICNS file without clearing the search");
         await client.getByTestId("files-search-mode-content").click();
         await client.getByTestId("files-search-input").locator("input, textarea").fill("PreviewTarget");
         await client.getByTestId("files-search-input").locator("input, textarea").press("Enter");

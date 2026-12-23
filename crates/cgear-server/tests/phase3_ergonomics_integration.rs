@@ -263,6 +263,24 @@ async fn phase3_ergonomics_http_routes() {
     assert_eq!(entries["truncated"], false);
     assert_eq!(entries["matches"][0]["path"], "src/hello.rs");
 
+    std::fs::write(ws_root.join("src/icon.ICNS"), b"image fixture").unwrap();
+    std::fs::write(ws_root.join("src/photo.PNG"), b"image fixture").unwrap();
+    for (filter, path, truncated) in [
+        ("kind=directory&query=src", "src", false),
+        ("kind=file&query=hello", "src/hello.rs", false),
+        ("kind=directory&imageOnly=true&query=icon", "src/icon.ICNS", false),
+        ("imageOnly=true&limit=1", "src/icon.ICNS", true),
+    ] {
+        let (status, page) = http_request(addr, "GET",
+            &format!("/api/threads/t-p3-search/files/entries?{filter}"), Some(&token), None).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(page["matches"][0]["path"], path);
+        assert_eq!(page["truncated"], truncated);
+    }
+    std::fs::remove_file(ws_root.join("src/icon.ICNS")).unwrap();
+    std::fs::remove_file(ws_root.join("src/photo.PNG")).unwrap();
+
     // GET /api/threads/{id}/files/search with caseSensitive & wholeWord
     let (status, cs_hits) = http_request(
         addr,

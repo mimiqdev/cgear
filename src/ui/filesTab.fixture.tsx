@@ -490,6 +490,7 @@ export function FilesTabFixture() {
     query,
     limit,
     abortSignal,
+    filter,
   ): Promise<FileEntrySearchResult> => {
     record(`entries|${envId}|${threadId}|${query}|${limit ?? 0}`);
     await waitIfHeld("search", envId, threadId, abortSignal);
@@ -499,8 +500,11 @@ export function FilesTabFixture() {
     const all: FileEntry[] = [
       ...dataset.rootEntries,
       ...Object.values(dataset.dirs).flat(),
+      entry("src/icon.png"),
     ];
     const matches: FileEntryMatch[] = all
+      .filter(item => filter?.imageOnly ? item.path.endsWith(".png")
+        : !filter?.kind || (filter.kind === "directory") === item.isDir)
       .filter(
         (item) =>
           item.name.toLowerCase().includes(needle) ||

@@ -776,6 +776,22 @@ pub struct FsBrowseResult {
     pub entries: Vec<FsBrowseEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileEntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntryFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FileEntryKind>,
+    #[serde(default)]
+    pub image_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntryMatch {
