@@ -1,31 +1,25 @@
 import type { Accessor } from "nsh";
-import { computed, Scroll, signal, Text, View } from "nsh";
-import { Button, Input } from "nsh/base";
+import { computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 
 import type {
   EnvironmentId,
   ProjectId,
   ProjectShell,
   ThreadShell,
+  ThreadStatus,
   WorkspaceMode,
 } from "../contracts";
-import type { ClientRegistry, ConnectionState } from "../runtime";
+import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
+import { UiIcon, UiIconButton } from "./icons";
 import {
-  connectionMeta,
   describeError,
   dispatchChecked,
   formatHostPort,
   resolvePiModelSelection,
-  threadStatusMeta,
   type ThreadTreeRow,
 } from "./logic";
-import {
-  UiBadge,
-  UiButton,
-  UiErrorBanner,
-  UiField,
-  UiToggle,
-} from "./primitives";
+import { UiButton, UiErrorBanner, UiField } from "./primitives";
 
 export interface SidebarProps {
   registry: ClientRegistry;
@@ -37,6 +31,56 @@ export interface SidebarProps {
 interface SidebarThreadTreeNode {
   readonly thread: ThreadShell;
   readonly children: SidebarThreadTreeNode[];
+}
+
+const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
+
+function nextTheme(current: ThemePreference): ThemePreference {
+  const index = THEME_CYCLE.indexOf(current);
+  return THEME_CYCLE[(index + 1) % THEME_CYCLE.length] ?? "system";
+}
+
+function themeIconName(theme: ThemePreference): "monitor" | "moon" | "sun" {
+  switch (theme) {
+    case "dark":
+      return "moon";
+    case "light":
+      return "sun";
+    case "system":
+      return "monitor";
+  }
+}
+
+function formatRelativeShort(iso: string): string {
+  const time = new Date(iso).getTime();
+  if (Number.isNaN(time)) return "";
+  const diff = Math.max(0, Date.now() - time);
+  if (diff < 60_000) return "now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
+  return `${Math.floor(diff / 86_400_000)}d`;
+}
+
+function connectionDotClass(state: ConnectionState): Record<string, boolean> {
+  return {
+    "bg-emerald-500": state === "connected",
+    "bg-sky-500": state === "connecting" || state === "reconnecting",
+    "bg-red-500": state === "auth_error",
+    "bg-muted-foreground/40":
+      state !== "connected" &&
+      state !== "connecting" &&
+      state !== "reconnecting" &&
+      state !== "auth_error",
+  };
+}
+
+function threadDotClass(status: ThreadStatus): Record<string, boolean> {
+  return {
+    "bg-sky-500": status === "running",
+    "bg-amber-500": status === "waiting_approval" || status === "interrupted",
+    "bg-red-500": status === "error",
+    "bg-muted-foreground/40": status === "idle",
+  };
 }
 
 function isPinnedThread(thread: ThreadShell): boolean {
@@ -112,46 +156,25 @@ function buildSidebarThreadRows(
   return rows;
 }
 
-function connectionDotClass(state: ConnectionState): Record<string, boolean> {
-  return {
-    "bg-emerald-500": state === "connected",
-    "bg-sky-500": state === "connecting" || state === "reconnecting",
-    "bg-red-500": state === "auth_error",
-  };
-}
-
 export function Sidebar(props: SidebarProps) {
-  const searchQuery = signal("");
   const showArchived = signal(false);
-  const workspaceMode = signal<WorkspaceMode>("shared");
   const addProjectEnvId = signal<EnvironmentId | null>(null);
   const sidebarError = signal<string | null>(null);
 
   const environments = computed(() => props.registry.environments());
   const entries = computed(() => props.registry.allEnvironmentEntries());
-  const activeEnvironment = computed(() => {
-    const id = props.registry.activeEnvironmentId();
-    if (id === null) return null;
-    return entries().find((entry) => entry.environmentId === id)?.saved ?? null;
-  });
-  const activeEnvironmentName = computed(
-    () => activeEnvironment()?.displayName ?? "No server paired",
-  );
-  const activeEnvironmentHost = computed(() => {
-    const environment = activeEnvironment();
-    return environment !== null
-      ? formatHostPort(environment)
-      : "Pair an mmq-server to begin";
-  });
-  const activeStore = computed(() => props.registry.activeStore());
-  const activeConnectionState = computed(
-    () => activeStore()?.connectionState() ?? "disconnected",
-  );
-  const activeConnectionStatus = computed(() =>
-    connectionMeta(activeConnectionState()),
-  );
+  const theme = computed(() => props.registry.theme());
+  const themeIcon = computed(() => themeIconName(theme()));
 
-  const createThread = async (environmentId: EnvironmentId, projectId: ProjectId) => {
+  effect(() => {
+    setColorScheme(props.registry.theme());
+  });
+
+  const createThread = async (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    mode: WorkspaceMode,
+  ) => {
     const store = props.registry.getStore(environmentId);
     if (store === null) {
       sidebarError.set("Pair and connect a server before creating a thread.");
@@ -162,7 +185,6 @@ export function Sidebar(props: SidebarProps) {
     const modelSelection =
       props.registry.getPreferredModelForProject(environmentId, projectId) ??
       resolvePiModelSelection(store);
-    const runtimeMode = props.registry.getPreferredRuntimeMode(environmentId);
     try {
       await dispatchChecked(props.registry, environmentId, {
         type: "threadCreate",
@@ -170,11 +192,11 @@ export function Sidebar(props: SidebarProps) {
         projectId,
         title: "New thread",
         modelSelection,
-        runtimeMode,
+        runtimeMode: "full-access",
         interactionMode: "default",
         createdBy: "user",
         creationSource: "client",
-        workspaceMode: workspaceMode(),
+        workspaceMode: mode,
       });
       props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
     } catch (error) {
@@ -182,100 +204,54 @@ export function Sidebar(props: SidebarProps) {
     }
   };
 
+  const cycleTheme = () => {
+    const next = nextTheme(theme());
+    setColorScheme(next);
+    void props.registry.setTheme(next).catch((error) => {
+      sidebarError.set(describeError(error));
+    });
+  };
+
   return (
-    <View class="h-full flex-1 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
-      <View class="shrink-0 gap-2 border-b border-sidebar-border p-3">
-        <View class="flex-row items-center gap-2">
-          <View class="flex-1 min-w-0 gap-0.5">
-            <Text class="text-sm font-semibold text-sidebar-foreground truncate">
-              {activeEnvironmentName()}
-            </Text>
-            <Text class="text-xs text-muted-foreground truncate">
-              {activeEnvironmentHost()}
-            </Text>
-          </View>
-          <UiButton
-            size="xs"
-            variant="secondary"
-            label="Search ⌘K"
+    <View class="h-full flex-1 flex-col border-r border-border/60 bg-muted/30 text-foreground">
+      <View class="h-11 shrink-0 px-3 flex-row items-center justify-between gap-2">
+        <Text class="truncate text-xs font-semibold tracking-tight text-foreground">
+          mmq-studio
+        </Text>
+        <View class="shrink-0 flex-row items-center gap-0.5">
+          <UiIconButton
+            icon="search"
+            size="sm"
             accessibilityLabel="Open command palette"
             disabled={props.onOpenCommandPalette === undefined}
             onPress={() => props.onOpenCommandPalette?.()}
             testID="open-command-palette"
           />
-        </View>
-        <View class="flex-row items-center gap-2">
-          <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-            <View
-              class="size-2 rounded-full bg-muted-foreground"
-              classList={connectionDotClass(activeConnectionState())}
-            />
-            <Text class="flex-1 text-xs text-muted-foreground truncate">
-              {activeEnvironment() !== null
-                ? activeConnectionStatus().label
-                : "No cloud relay or account required"}
-            </Text>
-          </View>
-          <UiButton
-            size="xs"
-            variant="secondary"
-            label={environments().length > 0 ? "Environments" : "Pair server"}
+          <UiIconButton
+            icon="server"
+            size="sm"
+            accessibilityLabel="Pair server"
             onPress={props.onOpenPairing}
             testID="open-pairing"
           />
-        </View>
-      </View>
-
-      <View class="shrink-0 gap-2 border-b border-sidebar-border px-3 py-2">
-        <Input
-          value={searchQuery()}
-          onChange={({ value }) => searchQuery.set(value)}
-          placeholder="Search threads"
-          autoCapitalize="none"
-          autoCorrect={false}
-          testID="sidebar-search"
-          class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-        />
-        <View class="flex-row items-center gap-2">
-          <UiToggle
-            checked={showArchived()}
-            onChange={showArchived.set}
-            label="Show archived"
-            accessibilityLabel="Show archived threads"
-          />
-          <View class="flex-1" />
-          <Text class="text-xs text-muted-foreground">
-            {`${entries().length} ${entries().length === 1 ? "machine" : "machines"}`}
-          </Text>
-        </View>
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          <Text class="text-xs text-muted-foreground">New thread:</Text>
-          <UiButton
-            size="xs"
-            variant={workspaceMode() === "shared" ? "primary" : "secondary"}
-            selected={workspaceMode() === "shared"}
-            label="Shared"
-            accessibilityLabel="Create new threads in the shared workspace"
-            onPress={() => workspaceMode.set("shared")}
-            testID="new-thread-mode-shared"
-          />
-          <UiButton
-            size="xs"
-            variant={workspaceMode() === "worktree" ? "primary" : "secondary"}
-            selected={workspaceMode() === "worktree"}
-            label="Worktree"
-            accessibilityLabel="Create new threads in a Git worktree"
-            onPress={() => workspaceMode.set("worktree")}
-            testID="new-thread-mode-worktree"
+          <UiIconButton
+            icon="archive"
+            size="sm"
+            active={showArchived()}
+            accessibilityLabel={
+              showArchived() ? "Hide archived threads" : "Show archived threads"
+            }
+            onPress={() => showArchived.update((value) => !value)}
+            testID="sidebar-toggle-archived"
           />
         </View>
       </View>
 
-      <Scroll class="flex-1 min-h-0" contentClass="gap-2 p-2">
+      <Scroll class="flex-1 min-h-0" contentClass="px-2 py-1.5 gap-2">
         <UiErrorBanner message={sidebarError()} />
 
         <If when={entries().length === 0}>
-          <View class="gap-1 rounded-md border border-dashed border-border p-3">
+          <View class="gap-0.5 px-1 py-1">
             <Text class="text-xs font-medium text-foreground">No server paired</Text>
             <Text class="text-xs text-muted-foreground">
               Pair a direct-IP mmq-server to load projects and threads.
@@ -288,7 +264,6 @@ export function Sidebar(props: SidebarProps) {
             <EnvironmentSection
               registry={props.registry}
               environmentId={entry().environmentId}
-              query={searchQuery()}
               showArchived={showArchived()}
               addProjectOpen={addProjectEnvId() === entry().environmentId}
               onToggleAddProject={() =>
@@ -297,8 +272,8 @@ export function Sidebar(props: SidebarProps) {
                 )
               }
               onCloseAddProject={() => addProjectEnvId.set(null)}
-              onCreateThread={(environmentId, projectId) =>
-                void createThread(environmentId, projectId)
+              onCreateThread={(environmentId, projectId, mode) =>
+                void createThread(environmentId, projectId, mode)
               }
             />
           )}
@@ -307,17 +282,24 @@ export function Sidebar(props: SidebarProps) {
 
       <View
         testID="sidebar-footer"
-        class="shrink-0 border-t border-sidebar-border bg-sidebar px-3 py-2"
+        class="h-10 shrink-0 border-t border-border/60 px-2.5 flex-row items-center justify-between"
       >
-        <UiButton
-          size="sm"
-          variant="secondary"
-          label="Settings ⌘,"
-          accessibilityLabel="Open settings"
+        <Button
           disabled={props.onOpenSettings === undefined}
+          accessibilityLabel="Open settings"
           onPress={() => props.onOpenSettings?.()}
           testID="open-settings"
-          style={{ alignSelf: "stretch" }}
+          class="h-7 flex-row items-center gap-1.5 rounded-md px-2 transition hover:bg-accent/80 active:opacity-80 disabled:opacity-40"
+        >
+          <UiIcon name="settings" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Text class="text-xs text-muted-foreground">Settings</Text>
+        </Button>
+        <UiIconButton
+          icon={themeIcon()}
+          size="xs"
+          accessibilityLabel="Cycle color theme"
+          onPress={cycleTheme}
+          testID="sidebar-theme-toggle"
         />
       </View>
     </View>
@@ -327,12 +309,15 @@ export function Sidebar(props: SidebarProps) {
 interface EnvironmentSectionProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
-  query: string;
   showArchived: boolean;
   addProjectOpen: boolean;
   onToggleAddProject: () => void;
   onCloseAddProject: () => void;
-  onCreateThread: (environmentId: EnvironmentId, projectId: ProjectId) => void;
+  onCreateThread: (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    mode: WorkspaceMode,
+  ) => void;
 }
 
 function EnvironmentSection(props: EnvironmentSectionProps) {
@@ -346,57 +331,44 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
   const saved = computed(() => entry()?.saved ?? null);
   const projects = computed(() => store()?.projects() ?? []);
   const connectionState = computed(() => store()?.connectionState() ?? "disconnected");
-  const connectionStatus = computed(() => connectionMeta(connectionState()));
-  const isActiveEnvironment = computed(
-    () => props.registry.activeEnvironmentId() === props.environmentId,
-  );
   const displayName = computed(() => saved()?.displayName ?? props.environmentId);
   const host = computed(() => {
     const current = saved();
     return current !== null ? formatHostPort(current) : "";
   });
+  const isActiveEnvironment = computed(
+    () => props.registry.activeEnvironmentId() === props.environmentId,
+  );
 
   return (
-    <View
-      class="gap-1.5 rounded-lg border border-sidebar-border bg-background/40 p-2"
-      testID={`environment-${props.environmentId}`}
-    >
-      <View class="flex-row items-center gap-1.5">
+    <View class="gap-1" testID={`environment-${props.environmentId}`}>
+      <View class="h-7 px-1 flex-row items-center gap-1.5">
         <View
-          class="size-2 rounded-full bg-muted-foreground"
+          class="size-1.5 shrink-0 rounded-full"
           classList={connectionDotClass(connectionState())}
           testID={`environment-dot-${props.environmentId}`}
         />
-        <View class="flex-1 min-w-0 gap-0.5">
-          <View class="flex-row items-center gap-1.5">
-            <Text class="truncate text-sm font-semibold text-sidebar-foreground">
-              {displayName()}
-            </Text>
-            <If when={isActiveEnvironment()}>
-              <UiBadge
-                label="Active"
-                tone="accent"
-                testID={`environment-active-${props.environmentId}`}
-              />
-            </If>
-          </View>
-          <Text class="truncate text-xs text-muted-foreground">{host()}</Text>
+        <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+          <Text
+            class="flex-1 min-w-0 truncate text-xs font-medium"
+            classList={{
+              "text-foreground": isActiveEnvironment(),
+              "text-muted-foreground": !isActiveEnvironment(),
+            }}
+          >
+            {displayName()}
+          </Text>
+          <Text
+            class="shrink-0 truncate text-xs text-muted-foreground/60"
+            style={{ maxWidth: 120 }}
+          >
+            {host()}
+          </Text>
         </View>
-        <UiBadge
-          label={connectionStatus().label}
-          tone={connectionStatus().tone}
-          testID={`environment-status-${props.environmentId}`}
-        />
-      </View>
-
-      <View class="flex-row items-center gap-1.5">
-        <Text class="flex-1 text-xs text-muted-foreground">
-          {`${projects().length} ${projects().length === 1 ? "project" : "projects"}`}
-        </Text>
-        <UiButton
+        <UiIconButton
+          icon="plus"
           size="xs"
-          variant={props.addProjectOpen ? "secondary" : "ghost"}
-          label={props.addProjectOpen ? "Cancel" : "Add project"}
+          active={props.addProjectOpen}
           accessibilityLabel={`Add project on ${displayName()}`}
           onPress={props.onToggleAddProject}
           testID={
@@ -417,13 +389,13 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
 
       <If when={projects().length === 0}>
         <View class="gap-0.5 px-1 py-0.5">
-          <Text class="text-xs font-medium text-foreground">
+          <Text class="text-xs text-muted-foreground">
             {connectionState() === "connected" ? "No projects yet" : "Waiting for server…"}
           </Text>
-          <Text class="text-xs text-muted-foreground">
+          <Text class="text-xs text-muted-foreground/60">
             {connectionState() === "connected"
-              ? "Use Add project to give this machine a workspace."
-              : "The environment will load its projects once it connects."}
+              ? "Use + to give this machine a workspace."
+              : "Projects load once this environment connects."}
           </Text>
         </View>
       </If>
@@ -436,10 +408,9 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 registry={props.registry}
                 environmentId={props.environmentId}
                 project={project}
-                query={props.query}
                 showArchived={props.showArchived}
-                onCreateThread={(projectId) =>
-                  props.onCreateThread(props.environmentId, projectId)
+                onCreateThread={(projectId, mode) =>
+                  props.onCreateThread(props.environmentId, projectId, mode)
                 }
               />
             )}
@@ -454,9 +425,8 @@ interface ProjectSectionProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
   project: Accessor<ProjectShell>;
-  query: string;
   showArchived: boolean;
-  onCreateThread: (projectId: ProjectId) => void;
+  onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
 }
 
 function ProjectSection(props: ProjectSectionProps) {
@@ -471,7 +441,7 @@ function ProjectSection(props: ProjectSectionProps) {
     if (currentStore === null) return [];
     const projectId = props.project().id;
     const threads = currentStore.threads().filter((thread) => thread.projectId === projectId);
-    return buildSidebarThreadRows(threads, props.query, props.showArchived);
+    return buildSidebarThreadRows(threads, "", props.showArchived);
   });
   const activeProject = computed(
     () =>
@@ -501,45 +471,43 @@ function ProjectSection(props: ProjectSectionProps) {
   };
 
   return (
-    <View class="gap-1">
-      <View
-        class="flex-row items-center gap-1 rounded-md"
-        classList={{ "bg-sidebar-accent": activeProject() }}
-      >
+    <View class="gap-0.5">
+      <View class="h-7 px-1.5 flex-row items-center gap-1.5">
         <Button
           onPress={openProject}
           accessibilityLabel={`Select project ${props.project().title}`}
-          class="flex-1 min-w-0 flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-sidebar-accent"
+          testID={`project-${props.project().id}`}
+          class="flex-1 min-w-0 h-7 flex-row items-center gap-1.5 rounded-md px-1 transition hover:bg-accent/60 active:opacity-80"
         >
-          <View class="flex-1 min-w-0 gap-0.5">
-            <Text
-              class="truncate text-sm font-medium text-sidebar-foreground"
-              classList={{ "text-sidebar-accent-foreground": activeProject() }}
-            >
-              {props.project().title}
-            </Text>
-            <Text class="truncate text-xs text-muted-foreground">
-              {props.project().workspaceRoot}
-            </Text>
-          </View>
-          <Text class="text-xs text-muted-foreground">{`${rows().length}`}</Text>
+          <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Text
+            class="flex-1 min-w-0 truncate text-xs font-medium"
+            classList={{
+              "text-foreground": activeProject(),
+              "text-muted-foreground": !activeProject(),
+            }}
+          >
+            {props.project().title}
+          </Text>
         </Button>
-        <UiButton
+        <UiIconButton
+          icon="plus"
           size="xs"
-          variant="ghost"
-          label="New"
           accessibilityLabel={`New thread in ${props.project().title}`}
-          onPress={() => props.onCreateThread(props.project().id)}
+          onPress={() => props.onCreateThread(props.project().id, "shared")}
           testID={`new-thread-${props.project().id}`}
+        />
+        <UiIconButton
+          icon="gitBranch"
+          size="xs"
+          accessibilityLabel={`New worktree thread in ${props.project().title}`}
+          onPress={() => props.onCreateThread(props.project().id, "worktree")}
+          testID={`new-worktree-thread-${props.project().id}`}
         />
       </View>
 
       <If when={rows().length === 0}>
-        <Text class="px-2 py-1 text-xs text-muted-foreground">
-          {props.query.trim() !== ""
-            ? "No matching threads."
-            : "No threads yet. Press New to start one."}
-        </Text>
+        <Text class="px-2 py-0.5 text-xs text-muted-foreground/60">No threads yet.</Text>
       </If>
 
       <If when={rows().length > 0}>
@@ -577,14 +545,9 @@ function ThreadRow(props: ThreadRowProps) {
   );
   const archived = computed(() => thread().archivedAt !== null);
   const pinned = computed(() => isPinnedThread(thread()));
-  const status = computed(() => threadStatusMeta(thread().status));
-  const branch = computed(() => thread().workspace?.branch ?? null);
-  const linkOrigin = computed(() => thread().linkOrigin ?? null);
-  const handoff = computed(() => thread().handoff ?? null);
   const unread = computed(() =>
     props.registry.isThreadUnread(props.environmentId, thread().id),
   );
-  const goalActive = computed(() => thread().goal?.status === "active");
 
   const openThread = () => {
     props.registry.selectEnvironmentProjectThread(
@@ -653,137 +616,92 @@ function ThreadRow(props: ThreadRowProps) {
   return (
     <View class="gap-0.5">
       <View
-        class="gap-0.5 rounded-md"
-        classList={{ "bg-sidebar-accent": active() }}
-        style={{ paddingLeft: depth() * 12 }}
+        class="h-8 rounded-md flex-row items-center gap-2"
+        classList={{
+          "pl-4 pr-2": depth() > 0,
+          "px-2": depth() === 0,
+          "bg-background text-foreground shadow-sm": active(),
+          "hover:bg-accent/60": !active(),
+        }}
       >
-        <View class="flex-row items-center gap-1">
-          <Button
-            onPress={openThread}
-            accessibilityLabel={`Open thread ${thread().title}`}
-            testID={`thread-${thread().id}`}
-            class="flex-1 min-w-0 flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-sidebar-accent"
-          >
-            <View class="flex-1 min-w-0 gap-0.5">
-              <View class="flex-row items-center gap-1.5">
-                <If when={unread()}>
-                  <View
-                    testID={`thread-unread-${thread().id}`}
-                    accessibilityLabel="Unread thread"
-                    class="size-1.5 shrink-0 rounded-full bg-primary"
-                  />
-                </If>
-                <Text
-                  class="truncate text-sm text-sidebar-foreground"
-                  classList={{ "font-medium text-sidebar-accent-foreground": active() }}
-                >
-                  {thread().title}
-                </Text>
-                <If when={pinned()}>
-                  <UiBadge
-                    label="Pinned"
-                    tone="accent"
-                    testID={`thread-pinned-${thread().id}`}
-                  />
-                </If>
-                <If when={goalActive()}>
-                  <UiBadge
-                    label="Goal"
-                    tone="info"
-                    testID={`thread-goal-${thread().id}`}
-                  />
-                </If>
-                <If when={thread().lineage.parentThreadId !== null}>
-                  <Text class="text-xs text-muted-foreground">
-                    {thread().lineage.relationshipToParent ?? "child"}
-                  </Text>
-                </If>
-              </View>
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <UiBadge label={status().label} tone={status().tone} />
-                <If when={branch()}>
-                  {(branchName) => (
-                    <UiBadge
-                      label={branchName()}
-                      tone="neutral"
-                      testID={`thread-branch-${thread().id}`}
-                    />
-                  )}
-                </If>
-                <If when={linkOrigin()}>
-                  {(origin) => (
-                    <UiBadge
-                      label={origin().fenced ? "Linked · fenced" : "Linked"}
-                      tone={origin().fenced ? "warning" : "info"}
-                      testID={`thread-link-${thread().id}`}
-                    />
-                  )}
-                </If>
-                <If when={handoff()}>
-                  {(record) => (
-                    <UiBadge
-                      label="Handoff"
-                      tone={
-                        record().status === "failed"
-                          ? "danger"
-                          : record().status === "released" ||
-                              record().status === "adopted"
-                            ? "success"
-                            : "warning"
-                      }
-                      testID={`thread-handoff-${thread().id}`}
-                    />
-                  )}
-                </If>
-                <If when={thread().pendingRequestCount > 0}>
-                  <Text class="text-xs text-amber-700 dark:text-amber-300">
-                    {`${thread().pendingRequestCount} pending`}
-                  </Text>
-                </If>
-                <If when={archived()}>
-                  <Text class="text-xs text-muted-foreground">Archived</Text>
-                </If>
-              </View>
+        <Button
+          onPress={openThread}
+          accessibilityLabel={`Open thread ${thread().title}`}
+          testID={`thread-${thread().id}`}
+          class="flex-1 min-w-0 h-8 flex-row items-center gap-2 rounded-md active:opacity-80"
+        >
+          <If when={unread()}>
+            <View
+              testID={`thread-unread-${thread().id}`}
+              accessibilityLabel="Unread thread"
+              class="size-1.5 shrink-0 rounded-full bg-primary"
+            />
+          </If>
+          <If when={!unread()}>
+            <View
+              class="size-1.5 shrink-0 rounded-full"
+              classList={threadDotClass(thread().status)}
+            />
+          </If>
+          <If when={pinned()}>
+            <View testID={`thread-pinned-${thread().id}`} class="shrink-0">
+              <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
             </View>
-          </Button>
-        </View>
-        <View class="flex-row flex-wrap items-center gap-1 px-2 pb-1">
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label={pinned() ? "Unpin" : "Pin"}
-            accessibilityLabel={
-              pinned()
-                ? `Unpin thread ${thread().title}`
-                : `Pin thread ${thread().title}`
-            }
-            disabled={busy()}
-            onPress={() => void togglePin()}
-            testID={`pin-thread-${thread().id}`}
-          />
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label="Fork"
-            accessibilityLabel={`Fork thread ${thread().title}`}
-            disabled={busy()}
-            onPress={() => void forkThread()}
-            testID={`fork-thread-${thread().id}`}
-          />
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label={archived() ? "Restore" : "Archive"}
-            accessibilityLabel={
-              archived()
-                ? `Restore thread ${thread().title}`
-                : `Archive thread ${thread().title}`
-            }
-            disabled={busy()}
-            onPress={() => void toggleArchive()}
-            testID={`archive-thread-${thread().id}`}
-          />
-        </View>
+          </If>
+          <Text
+            class="flex-1 min-w-0 truncate text-xs"
+            classList={{
+              "font-medium text-foreground": active(),
+              "text-muted-foreground": !active(),
+            }}
+          >
+            {thread().title}
+          </Text>
+        </Button>
+
+        <If when={!active()}>
+          <Text class="shrink-0 text-xs text-muted-foreground/60">
+            {formatRelativeShort(thread().updatedAt)}
+          </Text>
+        </If>
+
+        <If when={active()}>
+          <View class="shrink-0 flex-row items-center gap-0.5">
+            <UiIconButton
+              icon="pin"
+              size="xs"
+              active={pinned()}
+              accessibilityLabel={
+                pinned()
+                  ? `Unpin thread ${thread().title}`
+                  : `Pin thread ${thread().title}`
+              }
+              disabled={busy()}
+              onPress={() => void togglePin()}
+              testID={`pin-thread-${thread().id}`}
+            />
+            <UiIconButton
+              icon="gitFork"
+              size="xs"
+              accessibilityLabel={`Fork thread ${thread().title}`}
+              disabled={busy()}
+              onPress={() => void forkThread()}
+              testID={`fork-thread-${thread().id}`}
+            />
+            <UiIconButton
+              icon="archive"
+              size="xs"
+              accessibilityLabel={
+                archived()
+                  ? `Restore thread ${thread().title}`
+                  : `Archive thread ${thread().title}`
+              }
+              disabled={busy()}
+              onPress={() => void toggleArchive()}
+              testID={`archive-thread-${thread().id}`}
+            />
+          </View>
+        </If>
       </View>
       <UiErrorBanner message={rowError()} />
     </View>
@@ -832,8 +750,8 @@ function AddProjectForm(props: AddProjectFormProps) {
   };
 
   return (
-    <View class="gap-2 rounded-lg border border-border bg-card p-3 text-card-foreground">
-      <Text class="text-sm font-medium text-foreground">Add project</Text>
+    <View class="gap-1.5 rounded-md border border-border/60 bg-background/70 p-2">
+      <Text class="text-xs font-medium text-foreground">Add project</Text>
       <UiField
         label="Title"
         value={title()}
@@ -850,9 +768,9 @@ function AddProjectForm(props: AddProjectFormProps) {
         onSubmit={() => void submit()}
       />
       <UiErrorBanner message={error()} />
-      <View class="flex-row items-center gap-2">
+      <View class="flex-row items-center gap-1.5">
         <UiButton
-          size="sm"
+          size="xs"
           variant="primary"
           label={busy() ? "Creating…" : "Create project"}
           busy={busy()}
@@ -860,7 +778,7 @@ function AddProjectForm(props: AddProjectFormProps) {
           onPress={() => void submit()}
           testID="add-project-submit"
         />
-        <UiButton size="sm" variant="ghost" label="Cancel" onPress={props.onClose} />
+        <UiButton size="xs" variant="ghost" label="Cancel" onPress={props.onClose} />
       </View>
     </View>
   );

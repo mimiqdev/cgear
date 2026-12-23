@@ -5,33 +5,59 @@ import { Button, Input, Select } from "nsh/base";
 import type {
   CheckpointRecord,
   GitBranchesSnapshot,
+  GitChangeStatus,
   GitFilePatch,
   GitStatusSnapshot,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { UiIcon, UiIconButton } from "./icons";
 import {
   checkpointStatusMeta,
   classifyDiffLines,
   describeError,
   formatClock,
   shortCommit,
-  vcsChangeStatusLabel,
-  vcsChangeStatusTone,
   vcsEntryRows,
   type DiffDisplayLine,
   type VcsEntryRow,
 } from "./logic";
-import { SelectTrigger, UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChangesTabProps {
   registry: ClientRegistry;
+}
+
+function vcsStatusLetter(status: GitChangeStatus): string {
+  switch (status) {
+    case "added":
+      return "A";
+    case "modified":
+      return "M";
+    case "deleted":
+      return "D";
+    case "renamed":
+      return "R";
+    case "untracked":
+      return "?";
+    case "conflicted":
+      return "!";
+  }
+}
+
+function vcsStatusClassList(status: GitChangeStatus): Record<string, boolean> {
+  return {
+    "text-emerald-600 dark:text-emerald-400": status === "added" || status === "untracked",
+    "text-red-600 dark:text-red-400": status === "deleted" || status === "conflicted",
+    "text-sky-600 dark:text-sky-400": status === "modified",
+    "text-amber-600 dark:text-amber-400": status === "renamed",
+  };
 }
 
 function diffLineClassList(kind: DiffDisplayLine["kind"]): Record<string, boolean> {
   return {
     "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300": kind === "add",
     "bg-red-500/10 text-red-700 dark:text-red-300": kind === "del",
-    "bg-primary/10 text-primary font-medium": kind === "hunk",
+    "bg-sky-500/10 text-sky-700 dark:text-sky-300": kind === "hunk",
     "text-muted-foreground": kind === "meta",
     "text-foreground": kind === "context",
   };
@@ -57,76 +83,84 @@ function VcsFileRow(props: VcsFileRowProps) {
   const confirmingDiscard = computed(
     () => props.confirmDiscardKey() === props.row().key,
   );
-  const statusLabel = computed(() => vcsChangeStatusLabel(props.row().status));
-  const statusTone = computed(() => vcsChangeStatusTone(props.row().status));
   const side = computed(() => (props.row().staged ? "staged" : "unstaged"));
   const otherActionBusy = computed(
     () => props.discardingKey() !== null || (props.stagingKey() !== null && !staging()),
   );
 
   return (
-    <View class="gap-1 rounded-md" classList={{ "bg-accent": selected() }}>
-      <View class="flex-row items-center gap-1">
-        <Button
-          onPress={() => props.onSelect(props.row())}
-          accessibilityLabel={`View diff for ${props.row().path}`}
-          testID={`vcs-file-${side()}-${props.row().path}`}
-          class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 py-1 hover:bg-accent"
+    <View
+      class="h-7 rounded-md flex-row items-center gap-1 px-2 transition"
+      classList={{
+        "bg-accent/70": selected(),
+        "hover:bg-accent/50": !selected(),
+      }}
+    >
+      <Button
+        onPress={() => props.onSelect(props.row())}
+        accessibilityLabel={`View diff for ${props.row().path}`}
+        testID={`vcs-file-${side()}-${props.row().path}`}
+        class="flex-1 min-w-0 h-7 flex-row items-center gap-2 rounded-md active:opacity-80"
+      >
+        <Text
+          class="w-3 shrink-0 text-xs font-mono font-semibold"
+          classList={vcsStatusClassList(props.row().status)}
         >
-          <UiBadge label={statusLabel()} tone={statusTone()} />
-          <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-            {props.row().path}
+          {vcsStatusLetter(props.row().status)}
+        </Text>
+        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+          {props.row().path}
+        </Text>
+        <If when={props.row().oldPath !== undefined}>
+          <Text
+            class="shrink-0 truncate text-xs font-mono text-muted-foreground/70"
+            style={{ maxWidth: 88 }}
+          >
+            {`← ${props.row().oldPath ?? ""}`}
           </Text>
-          <If when={props.row().oldPath !== undefined}>
-            <Text class="text-xs text-muted-foreground truncate">
-              {`← ${props.row().oldPath ?? ""}`}
-            </Text>
-          </If>
-        </Button>
-        <UiButton
+        </If>
+      </Button>
+
+      <If when={!confirmingDiscard()}>
+        <UiIconButton
+          icon={props.row().staged ? "check" : "plus"}
           size="xs"
-          variant={props.row().staged ? "secondary" : "primary"}
-          label={staging() ? "…" : props.row().staged ? "Unstage" : "Stage"}
+          active={props.row().staged}
           accessibilityLabel={`${props.row().staged ? "Unstage" : "Stage"} ${props.row().path}`}
           disabled={otherActionBusy()}
-          busy={staging()}
           onPress={() => props.onToggleStage(props.row())}
           testID={`vcs-${props.row().staged ? "unstage" : "stage"}-${props.row().path}`}
         />
-        <If when={!confirmingDiscard()}>
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label="Discard"
-            accessibilityLabel={`Discard changes to ${props.row().path}`}
-            disabled={otherActionBusy()}
-            onPress={() => props.onDiscardRequest(props.row())}
-            testID={`vcs-discard-${props.row().path}`}
-          />
-        </If>
-      </View>
+        <UiIconButton
+          icon="rotateCcw"
+          size="xs"
+          tone="danger"
+          accessibilityLabel={`Discard changes to ${props.row().path}`}
+          disabled={otherActionBusy()}
+          onPress={() => props.onDiscardRequest(props.row())}
+          testID={`vcs-discard-${props.row().path}`}
+        />
+      </If>
+
       <If when={confirmingDiscard()}>
-        <View class="flex-row flex-wrap items-center gap-1 px-1.5 pb-1">
-          <UiButton
-            size="xs"
-            variant="danger"
-            label={discarding() ? "Discarding…" : "Confirm discard?"}
-            accessibilityLabel={`Confirm discard changes to ${props.row().path}`}
-            busy={discarding()}
-            disabled={props.discardingKey() !== null}
-            onPress={() => props.onDiscardConfirm(props.row())}
-            testID={`vcs-discard-${props.row().path}`}
-          />
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label="Cancel"
-            accessibilityLabel={`Cancel discard for ${props.row().path}`}
-            disabled={discarding()}
-            onPress={props.onDiscardCancel}
-            testID={`vcs-cancel-discard-${props.row().path}`}
-          />
-        </View>
+        <Text class="shrink-0 text-xs text-red-600 dark:text-red-400">Discard?</Text>
+        <UiIconButton
+          icon="check"
+          size="xs"
+          tone="danger"
+          accessibilityLabel={`Confirm discard changes to ${props.row().path}`}
+          disabled={props.discardingKey() !== null}
+          onPress={() => props.onDiscardConfirm(props.row())}
+          testID={`vcs-discard-${props.row().path}`}
+        />
+        <UiIconButton
+          icon="x"
+          size="xs"
+          accessibilityLabel={`Cancel discard for ${props.row().path}`}
+          disabled={discarding()}
+          onPress={props.onDiscardCancel}
+          testID={`vcs-cancel-discard-${props.row().path}`}
+        />
       </If>
     </View>
   );
@@ -454,9 +488,12 @@ export function ChangesTab(props: ChangesTabProps) {
 
   return (
     <View class="h-full min-h-0 flex-col">
-      <View class="shrink-0 gap-1.5 border-b border-border px-3 py-2" testID="vcs-branch-bar">
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          <Text class="text-xs font-medium text-muted-foreground">Branch</Text>
+      <View
+        class="shrink-0 h-10 border-b border-border/60 px-2 flex-row items-center gap-1"
+        testID="vcs-branch-bar"
+      >
+        <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
+        <View testID="vcs-branch" class="min-w-0 flex-row items-center">
           <Select
             items={branchItems()}
             value={currentBranch()}
@@ -468,103 +505,89 @@ export function ChangesTab(props: ChangesTabProps) {
             trigger={
               <SelectTrigger
                 label={currentBranch() ?? "detached"}
-                minWidth={128}
-                maxWidth={210}
+                minWidth={88}
+                maxWidth={170}
+                mono
               />
             }
             testID="vcs-branch-select"
-            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+            popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
+            itemClass="h-7 flex-row items-center rounded-md px-2 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+          />
+        </View>
+        <Text class="shrink-0 text-xs font-mono text-muted-foreground/70">
+          {`↑${status()?.ahead ?? 0} ↓${status()?.behind ?? 0}`}
+        </Text>
+        <View class="flex-1" />
+        <UiIconButton
+          icon="plus"
+          size="xs"
+          active={newBranchOpen()}
+          accessibilityLabel={newBranchOpen() ? "Cancel new branch" : "Create a new git branch"}
+          disabled={branchBusy()}
+          onPress={() => {
+            newBranchOpen.update((open) => !open);
+            newBranchName.set("");
+            branchError.set(null);
+          }}
+          testID="vcs-new-branch-toggle"
+        />
+        <UiIconButton
+          icon="refresh"
+          size="xs"
+          accessibilityLabel={loading() ? "Refreshing changes" : "Refresh changes"}
+          disabled={loading()}
+          onPress={() => void refresh()}
+          testID="vcs-refresh"
+        />
+      </View>
+
+      <If when={newBranchOpen()}>
+        <View class="shrink-0 border-b border-border/60 px-2 py-1.5 flex-row items-center gap-1.5">
+          <Input
+            value={newBranchName()}
+            onChange={({ value }) => newBranchName.set(value)}
+            onSubmit={() => void createBranch()}
+            placeholder="New branch name"
+            autoCapitalize="none"
+            autoCorrect={false}
+            submitBehavior="submit"
+            testID="vcs-new-branch-input"
+            class="h-7 flex-1 min-w-0 rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
           />
           <UiButton
             size="xs"
-            variant="secondary"
-            label={newBranchOpen() ? "Cancel" : "+ New branch"}
-            accessibilityLabel="Create a new git branch"
-            disabled={branchBusy()}
-            onPress={() => {
-              newBranchOpen.update((open) => !open);
-              newBranchName.set("");
-              branchError.set(null);
-            }}
-            testID="vcs-new-branch-toggle"
-          />
-          <If when={branchBusy()}>
-            <Text class="text-xs text-muted-foreground">Updating branch…</Text>
-          </If>
-        </View>
-        <If when={newBranchOpen()}>
-          <View class="flex-row items-center gap-1.5">
-            <Input
-              value={newBranchName()}
-              onChange={({ value }) => newBranchName.set(value)}
-              onSubmit={() => void createBranch()}
-              placeholder="New branch name"
-              autoCapitalize="none"
-              autoCorrect={false}
-              testID="vcs-new-branch-input"
-              class="flex-1 min-w-0 rounded-md border border-input bg-background px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-            />
-            <UiButton
-              size="xs"
-              variant="primary"
-              label={branchBusy() ? "Creating…" : "Create"}
-              busy={branchBusy()}
-              disabled={branchBusy() || newBranchName().trim() === ""}
-              onPress={() => void createBranch()}
-              testID="vcs-new-branch-submit"
-            />
-          </View>
-        </If>
-        <UiErrorBanner message={branchError()} />
-      </View>
-
-      <View class="shrink-0 gap-1.5 border-b border-border px-3 py-2">
-        <View class="flex-row items-center gap-2">
-          <View class="flex-1 min-w-0 flex-row flex-wrap items-center gap-1.5">
-            <UiBadge
-              label={currentBranch() ?? "detached"}
-              tone="info"
-              testID="vcs-branch"
-            />
-            <Text class="text-xs text-muted-foreground">{`HEAD ${shortCommit(status()?.headCommit)}`}</Text>
-            <Text class="text-xs text-muted-foreground">
-              {`↑${status()?.ahead ?? 0} ↓${status()?.behind ?? 0}`}
-            </Text>
-          </View>
-          <UiButton
-            size="xs"
-            variant="secondary"
-            label={loading() ? "Refreshing…" : "Refresh"}
-            busy={loading()}
-            disabled={loading()}
-            onPress={() => void refresh()}
-            testID="vcs-refresh"
+            variant="primary"
+            label={branchBusy() ? "Creating…" : "Create"}
+            busy={branchBusy()}
+            disabled={branchBusy() || newBranchName().trim() === ""}
+            onPress={() => void createBranch()}
+            testID="vcs-new-branch-submit"
           />
         </View>
-        <If when={(status()?.rootPath ?? "") !== ""}>
-          <Text class="text-xs text-muted-foreground truncate">
-            {status()?.rootPath}
-          </Text>
-        </If>
-      </View>
+      </If>
 
-      <Scroll class="flex-1 min-h-0" contentClass="gap-3 p-3">
+      <If when={branchError() !== null}>
+        <View class="shrink-0 px-2 pt-1.5">
+          <UiErrorBanner message={branchError()} />
+        </View>
+      </If>
+
+      <Scroll class="flex-1 min-h-0" contentClass="gap-2 p-2">
         <UiErrorBanner message={error()} />
         <UiErrorBanner message={actionError()} />
-        <UiErrorBanner message={commitResult()} tone="success" />
 
         <If when={loading() && status() === null}>
-          <Text class="text-xs text-muted-foreground">Loading changes…</Text>
+          <Text class="px-1 text-xs text-muted-foreground">Loading changes…</Text>
         </If>
 
         <If when={status() !== null && !loading() && rows().length === 0}>
-          <Text class="text-xs text-muted-foreground">No uncommitted changes.</Text>
+          <Text class="px-1 text-xs text-muted-foreground">No uncommitted changes.</Text>
         </If>
 
         <If when={unstagedRows().length > 0}>
-          <View class="gap-1">
-            <Text class="text-xs font-medium text-muted-foreground">
+          <View class="gap-0.5">
+            <Text class="px-1 text-xs font-medium text-muted-foreground">
               {`Unstaged (${unstagedRows().length})`}
             </Text>
             <View class="gap-0.5">
@@ -589,8 +612,8 @@ export function ChangesTab(props: ChangesTabProps) {
         </If>
 
         <If when={stagedRows().length > 0}>
-          <View class="gap-1">
-            <Text class="text-xs font-medium text-muted-foreground">
+          <View class="gap-0.5">
+            <Text class="px-1 text-xs font-medium text-muted-foreground">
               {`Staged (${stagedRows().length})`}
             </Text>
             <View class="gap-0.5">
@@ -614,44 +637,21 @@ export function ChangesTab(props: ChangesTabProps) {
           </View>
         </If>
 
-        <If when={status() !== null}>
-          <View class="gap-1.5 rounded-md border border-border bg-background p-2">
-            <Text class="text-xs font-medium text-muted-foreground">Commit</Text>
-            <View class="flex-row items-center gap-1.5">
-              <Input
-                value={commitMessage()}
-                onChange={({ value }) => commitMessage.set(value)}
-                onSubmit={() => void commit()}
-                placeholder="Commit message"
-                testID="vcs-commit-input"
-                class="flex-1 min-w-0 rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-              />
-              <UiButton
-                size="xs"
-                variant="primary"
-                label={commitBusy() ? "Committing…" : "Commit"}
-                busy={commitBusy()}
-                disabled={commitBusy() || commitMessage().trim() === ""}
-                onPress={() => void commit()}
-                testID="vcs-commit-submit"
-              />
-            </View>
-          </View>
-        </If>
-
         <If when={selectedKey() !== null}>
           <View class="gap-1.5">
-            <Text class="text-xs font-medium text-muted-foreground">
+            <Text class="px-1 text-xs font-medium text-muted-foreground">
               {selectedKey()?.startsWith("staged:") ? "Staged diff" : "Unstaged diff"}
             </Text>
             <UiErrorBanner message={diffError()} />
             <If when={diffLoading()}>
-              <Text class="text-xs text-muted-foreground">Loading diff…</Text>
+              <Text class="px-1 text-xs text-muted-foreground">Loading diff…</Text>
             </If>
             <If when={diff() !== null}>
               <View class="gap-1.5">
                 <If when={diff()?.binary === true}>
-                  <Text class="text-xs text-muted-foreground">Binary file cannot be shown as text.</Text>
+                  <Text class="px-1 text-xs text-muted-foreground">
+                    Binary file cannot be shown as text.
+                  </Text>
                 </If>
                 <If when={diff()?.truncated === true}>
                   <UiErrorBanner
@@ -660,10 +660,10 @@ export function ChangesTab(props: ChangesTabProps) {
                   />
                 </If>
                 <If when={diff()?.binary !== true && diffLines().length === 0}>
-                  <Text class="text-xs text-muted-foreground">No diff output.</Text>
+                  <Text class="px-1 text-xs text-muted-foreground">No diff output.</Text>
                 </If>
                 <If when={diff()?.binary !== true && diffLines().length > 0}>
-                  <View class="overflow-hidden rounded-md border border-border bg-background">
+                  <View class="overflow-hidden rounded-md border border-border/60 bg-background">
                     <Scroll style={{ maxHeight: 320 }} contentClass="py-1">
                       <View class="min-w-full">
                         <Each of={diffLines()} key="index">
@@ -687,79 +687,116 @@ export function ChangesTab(props: ChangesTabProps) {
           </View>
         </If>
 
-        <View class="gap-1.5">
-          <View class="flex-row items-center gap-2">
+        <If when={status() !== null}>
+          <View class="gap-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+            <Text class="text-xs font-medium text-muted-foreground">Commit</Text>
+            <View class="flex-row items-center gap-1.5">
+              <Input
+                value={commitMessage()}
+                onChange={({ value }) => commitMessage.set(value)}
+                onSubmit={() => void commit()}
+                placeholder="Commit message"
+                submitBehavior="submit"
+                testID="vcs-commit-input"
+                class="h-7 flex-1 min-w-0 rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+              />
+              <UiButton
+                size="xs"
+                variant="primary"
+                label={commitBusy() ? "Committing…" : "Commit"}
+                busy={commitBusy()}
+                disabled={commitBusy() || commitMessage().trim() === ""}
+                onPress={() => void commit()}
+                testID="vcs-commit-submit"
+              />
+            </View>
+            <If when={commitResult() !== null}>
+              <Text class="text-xs text-emerald-700 dark:text-emerald-300 select-text">
+                {commitResult()}
+              </Text>
+            </If>
+          </View>
+        </If>
+
+        <View class="gap-0.5">
+          <View class="flex-row items-center gap-2 px-1">
             <Text class="flex-1 text-xs font-medium text-muted-foreground">
               {`Checkpoints (${checkpoints().length})`}
             </Text>
             <If when={threadBusy()}>
-              <Text class="text-xs text-amber-700 dark:text-amber-300">
-                Turn running
-              </Text>
+              <Text class="text-xs text-amber-700 dark:text-amber-300">Turn running</Text>
             </If>
           </View>
           <If when={checkpoints().length === 0}>
-            <Text class="text-xs text-muted-foreground">No checkpoints captured yet.</Text>
+            <Text class="px-1 text-xs text-muted-foreground/70">
+              No checkpoints captured yet.
+            </Text>
           </If>
-          <View class="gap-1">
-            <Each of={checkpoints()} key={(checkpoint) => checkpoint.id}>
-              {(checkpoint) => {
-                const meta = computed(() => checkpointStatusMeta(checkpoint().status));
-                const busy = computed(() => rollingBackId() === checkpoint().id);
-                const rollbackDisabled = computed(
-                  () =>
-                    checkpoint().status !== "captured" ||
-                    threadBusy() ||
-                    rollingBackId() !== null,
-                );
-                return (
-                  <View class="gap-1 rounded-md border border-border bg-background p-2">
-                    <View class="flex-row items-center gap-1.5">
-                      <UiBadge label={meta().label} tone={meta().tone} />
-                      <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                        {checkpoint().gitRef}
-                      </Text>
-                    </View>
-                    <Text class="text-xs text-muted-foreground">
-                      {`Run ${checkpoint().runId} · ${formatClock(checkpoint().createdAt)}`}
+          <Each of={checkpoints()} key={(checkpoint) => checkpoint.id}>
+            {(checkpoint) => {
+              const meta = computed(() => checkpointStatusMeta(checkpoint().status));
+              const busy = computed(() => rollingBackId() === checkpoint().id);
+              const rollbackDisabled = computed(
+                () =>
+                  checkpoint().status !== "captured" ||
+                  threadBusy() ||
+                  rollingBackId() !== null,
+              );
+              return (
+                <View class="gap-0.5 rounded-md px-1 py-1 hover:bg-accent/40">
+                  <View class="flex-row items-center gap-2">
+                    <View
+                      class="size-1.5 shrink-0 rounded-full"
+                      classList={{
+                        "bg-emerald-500": checkpoint().status === "captured",
+                        "bg-amber-500": checkpoint().status === "pending",
+                        "bg-red-500": checkpoint().status === "failed",
+                      }}
+                    />
+                    <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                      {checkpoint().gitRef}
                     </Text>
-                    <If when={checkpoint().error !== undefined}>
-                      <Text class="text-xs text-red-700 dark:text-red-300 select-text">
-                        {checkpoint().error}
-                      </Text>
-                    </If>
-                    <View class="flex-row items-center gap-2">
-                      <UiButton
-                        size="xs"
-                        variant="secondary"
-                        label={busy() ? "Rolling back…" : "Rollback"}
-                        busy={busy()}
-                        disabled={rollbackDisabled()}
-                        onPress={() => void rollback(checkpoint())}
-                        testID={`checkpoint-rollback-${checkpoint().id}`}
-                      />
-                      <If when={checkpoint().status === "pending"}>
-                        <Text class="flex-1 text-xs text-muted-foreground">
-                          Rollback is disabled while this checkpoint is still pending.
-                        </Text>
-                      </If>
-                      <If
-                        when={
-                          checkpoint().status === "captured" &&
-                          threadBusy() &&
-                          !busy()
-                        }
-                      >
-                        <Text class="flex-1 text-xs text-muted-foreground">
-                          Wait for the current turn to settle before rolling back.
-                        </Text>
-                      </If>
-                    </View>
+                    <Text class="shrink-0 text-xs text-muted-foreground/60">
+                      {formatClock(checkpoint().createdAt)}
+                    </Text>
+                    <UiIconButton
+                      icon="rotateCcw"
+                      size="xs"
+                      accessibilityLabel={`Rollback checkpoint ${checkpoint().gitRef}`}
+                      disabled={rollbackDisabled()}
+                      onPress={() => void rollback(checkpoint())}
+                      testID={`checkpoint-rollback-${checkpoint().id}`}
+                    />
                   </View>
-                );
-              }}
-            </Each>
-          </View>
+                  <Text class="pl-3.5 text-xs text-muted-foreground/70">
+                    {`${meta().label} · Run ${checkpoint().runId}`}
+                  </Text>
+                  <If when={checkpoint().error !== undefined}>
+                    <Text class="pl-3.5 text-xs text-red-700 dark:text-red-300 select-text">
+                      {checkpoint().error}
+                    </Text>
+                  </If>
+                  <If when={busy()}>
+                    <Text class="pl-3.5 text-xs text-muted-foreground/70">Rolling back…</Text>
+                  </If>
+                  <If when={checkpoint().status === "pending"}>
+                    <Text class="pl-3.5 text-xs text-muted-foreground/60">
+                      Rollback is disabled while this checkpoint is still pending.
+                    </Text>
+                  </If>
+                  <If
+                    when={
+                      checkpoint().status === "captured" && threadBusy() && !busy()
+                    }
+                  >
+                    <Text class="pl-3.5 text-xs text-muted-foreground/60">
+                      Wait for the current turn to settle before rolling back.
+                    </Text>
+                  </If>
+                </View>
+              );
+            }}
+          </Each>
         </View>
       </Scroll>
     </View>

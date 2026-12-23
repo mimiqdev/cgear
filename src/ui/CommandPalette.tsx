@@ -3,14 +3,16 @@ import { Button, Dialog, Input } from "nsh/base";
 
 import type { EnvironmentId, ProjectId, ThreadId } from "../contracts";
 import type { ClientRegistry, ThemePreference } from "../runtime";
+import { UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
   dispatchChecked,
   resolvePiModelSelection,
   threadStatusMeta,
   type StatusMeta,
+  type Tone,
 } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { UiErrorBanner } from "./primitives";
 
 export interface CommandPaletteProps {
   registry: ClientRegistry;
@@ -32,6 +34,7 @@ interface PaletteThreadItem {
   readonly branch: string | null;
   readonly status: StatusMeta;
   readonly pinned: boolean;
+  readonly unread: boolean;
 }
 
 interface PaletteProjectItem {
@@ -57,6 +60,17 @@ const THEME_ORDER: readonly ThemePreference[] = ["system", "dark", "light"];
 function nextTheme(current: ThemePreference): ThemePreference {
   const index = THEME_ORDER.indexOf(current);
   return THEME_ORDER[(index + 1) % THEME_ORDER.length] ?? "system";
+}
+
+function statusDotClass(tone: Tone): Record<string, boolean> {
+  return {
+    "bg-sky-500": tone === "info",
+    "bg-emerald-500": tone === "success",
+    "bg-amber-500": tone === "warning",
+    "bg-red-500": tone === "danger",
+    "bg-primary": tone === "accent",
+    "bg-muted-foreground/40": tone === "neutral",
+  };
 }
 
 function matchesQuery(
@@ -104,6 +118,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           branch,
           status: threadStatusMeta(thread.status),
           pinned: thread.pinnedAt !== undefined && thread.pinnedAt !== null,
+          unread: props.registry.isThreadUnread(entry.environmentId, thread.id),
         });
       }
     }
@@ -180,14 +195,13 @@ export function CommandPalette(props: CommandPaletteProps) {
       const modelSelection =
         props.registry.getPreferredModelForProject(environmentId, projectId) ??
         resolvePiModelSelection(store);
-      const runtimeMode = props.registry.getPreferredRuntimeMode(environmentId);
       await dispatchChecked(props.registry, environmentId, {
         type: "threadCreate",
         threadId,
         projectId,
         title: "New thread",
         modelSelection,
-        runtimeMode,
+        runtimeMode: "full-access",
         interactionMode: "default",
         createdBy: "user",
         creationSource: "client",
@@ -321,44 +335,42 @@ export function CommandPalette(props: CommandPaletteProps) {
       accessibilityLabel="Command palette"
       onOpenChange={({ open }) => props.onOpenChange(open)}
       backdropClass="bg-black/40"
-      class="m-auto w-full max-w-2xl rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+      class="m-auto w-full max-w-xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
     >
-      <View class="gap-2 p-3" testID="command-palette">
-        <View class="flex-row items-center gap-2">
-          <View class="flex-1 min-w-0 gap-0.5">
-            <Text class="text-sm font-semibold text-foreground">Command palette</Text>
-            <Text class="text-xs text-muted-foreground">
-              Search threads, projects, branches, and actions across all paired machines.
-            </Text>
-          </View>
-          <UiButton
+      <View class="flex-col" style={{ height: 460 }} testID="command-palette">
+        <View class="shrink-0 border-b border-border/60 px-3.5 py-2.5 flex-row items-center gap-2">
+          <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Input
+            value={query()}
+            onChange={({ value }) => {
+              query.set(value);
+              actionError.set(null);
+            }}
+            onSubmit={() => activateFirstMatch()}
+            placeholder="Search threads, projects, branches, and actions…"
+            autoFocus={props.open}
+            autoCapitalize="none"
+            autoCorrect={false}
+            submitBehavior="submit"
+            testID="command-palette-input"
+            class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+          />
+          <UiIconButton
+            icon="x"
             size="xs"
-            variant="ghost"
-            label="Close"
             accessibilityLabel="Close command palette"
             onPress={close}
             testID="command-palette-close"
           />
         </View>
 
-        <Input
-          value={query()}
-          onChange={({ value }) => {
-            query.set(value);
-            actionError.set(null);
-          }}
-          onSubmit={() => activateFirstMatch()}
-          placeholder="Search threads, projects, branches, and actions…"
-          autoFocus={props.open}
-          autoCapitalize="none"
-          autoCorrect={false}
-          testID="command-palette-input"
-          class="w-full rounded-md border border-input bg-background px-2.5 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-        />
+        <If when={actionError() !== null}>
+          <View class="shrink-0 px-3 pt-2">
+            <UiErrorBanner message={actionError()} />
+          </View>
+        </If>
 
-        <UiErrorBanner message={actionError()} />
-
-        <Scroll style={{ maxHeight: 420 }} contentClass="gap-3 p-1">
+        <Scroll class="flex-1 min-h-0" contentClass="gap-2 p-1.5">
           <If when={environmentCount() === 0}>
             <Text class="px-2 py-1 text-xs text-muted-foreground">
               No machines paired yet. Pair a machine to browse its projects and threads here.
@@ -366,106 +378,104 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={threadItems().length > 0}>
-            <View class="gap-1">
-              <Text class="text-xs font-medium text-muted-foreground">
+            <View class="gap-0.5">
+              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
                 {`Threads (${threadItems().length})`}
               </Text>
-              <View class="gap-0.5">
-                <Each of={threadItems()} key={(item) => item.key}>
-                  {(item) => (
-                    <Button
-                      onPress={() => selectThread(item())}
-                      accessibilityLabel={`Open thread ${item().title} on ${item().environmentName}`}
-                      testID={`command-palette-thread-${item().threadId}`}
-                      class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent"
-                    >
-                      <View class="flex-1 min-w-0 gap-0.5">
-                        <View class="flex-row items-center gap-1.5">
-                          <Text class="truncate text-sm text-foreground">
-                            {item().title}
-                          </Text>
-                          <If when={item().pinned}>
-                            <UiBadge
-                              label="Pinned"
-                              tone="accent"
-                              testID={`command-palette-pinned-${item().threadId}`}
-                            />
-                          </If>
-                        </View>
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <UiBadge label={item().environmentName} tone="neutral" />
-                          <If when={item().projectTitle !== ""}>
-                            <Text class="truncate text-xs text-muted-foreground">
-                              {item().projectTitle}
-                            </Text>
-                          </If>
-                          <If when={item().branch !== null}>
-                            <UiBadge label={item().branch ?? ""} tone="neutral" />
-                          </If>
-                        </View>
+              <Each of={threadItems()} key={(item) => item.key}>
+                {(item) => (
+                  <Button
+                    onPress={() => selectThread(item())}
+                    accessibilityLabel={`Open thread ${item().title} on ${item().environmentName}`}
+                    testID={`command-palette-thread-${item().threadId}`}
+                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent/60 active:opacity-80"
+                  >
+                    <If when={item().unread}>
+                      <View class="size-1.5 shrink-0 rounded-full bg-primary" />
+                    </If>
+                    <If when={!item().unread}>
+                      <View
+                        class="size-1.5 shrink-0 rounded-full"
+                        classList={statusDotClass(item().status.tone)}
+                      />
+                    </If>
+                    <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                      {item().title}
+                    </Text>
+                    <If when={item().pinned}>
+                      <View testID={`command-palette-pinned-${item().threadId}`} class="shrink-0">
+                        <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
                       </View>
-                      <UiBadge label={item().status.label} tone={item().status.tone} />
-                    </Button>
-                  )}
-                </Each>
-              </View>
+                    </If>
+                    <Text
+                      class="shrink-0 truncate text-xs text-muted-foreground/70"
+                      style={{ maxWidth: 170 }}
+                    >
+                      {item().branch !== null
+                        ? `${item().environmentName} · ${item().branch}`
+                        : item().environmentName}
+                    </Text>
+                  </Button>
+                )}
+              </Each>
             </View>
           </If>
 
           <If when={projectItems().length > 0}>
-            <View class="gap-1">
-              <Text class="text-xs font-medium text-muted-foreground">
+            <View class="gap-0.5">
+              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
                 {`Projects (${projectItems().length})`}
               </Text>
-              <View class="gap-0.5">
-                <Each of={projectItems()} key={(item) => item.key}>
-                  {(item) => (
-                    <Button
-                      onPress={() => selectProject(item())}
-                      accessibilityLabel={`Open project ${item().title} on ${item().environmentName}`}
-                      testID={`command-palette-project-${item().projectId}`}
-                      class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent"
-                    >
-                      <View class="flex-1 min-w-0 gap-0.5">
-                        <Text class="truncate text-sm text-foreground">
-                          {item().title}
-                        </Text>
-                        <Text class="truncate text-xs text-muted-foreground">
-                          {item().workspaceRoot}
-                        </Text>
-                      </View>
-                      <UiBadge label={item().environmentName} tone="neutral" />
-                    </Button>
-                  )}
-                </Each>
-              </View>
+              <Each of={projectItems()} key={(item) => item.key}>
+                {(item) => (
+                  <Button
+                    onPress={() => selectProject(item())}
+                    accessibilityLabel={`Open project ${item().title} on ${item().environmentName}`}
+                    testID={`command-palette-project-${item().projectId}`}
+                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent/60 active:opacity-80"
+                  >
+                    <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                      {item().title}
+                    </Text>
+                    <Text class="shrink-0 truncate text-xs text-muted-foreground/70">
+                      {item().environmentName}
+                    </Text>
+                  </Button>
+                )}
+              </Each>
             </View>
           </If>
 
           <If when={actionItems().length > 0}>
-            <View class="gap-1">
-              <Text class="text-xs font-medium text-muted-foreground">Quick actions</Text>
-              <View class="gap-0.5">
-                <Each of={actionItems()} key={(item) => item.key}>
-                  {(item) => (
-                    <Button
-                      onPress={() => {
-                        if (!item().disabled) item().run();
-                      }}
-                      disabled={item().disabled}
-                      accessibilityLabel={item().title}
-                      testID={`command-palette-action-${item().key}`}
-                      class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent"
-                      classList={{ "opacity-40": item().disabled }}
+            <View class="gap-0.5">
+              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+                Quick actions
+              </Text>
+              <Each of={actionItems()} key={(item) => item.key}>
+                {(item) => (
+                  <Button
+                    onPress={() => {
+                      if (!item().disabled) item().run();
+                    }}
+                    disabled={item().disabled}
+                    accessibilityLabel={item().title}
+                    testID={`command-palette-action-${item().key}`}
+                    class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition hover:bg-accent/60 active:opacity-80 disabled:opacity-40"
+                  >
+                    <UiIcon name="command" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                      {item().title}
+                    </Text>
+                    <Text
+                      class="shrink-0 truncate text-xs text-muted-foreground/70"
+                      style={{ maxWidth: 210 }}
                     >
-                      <View class="flex-1 min-w-0 gap-0.5">
-                        <Text class="text-sm text-foreground">{item().title}</Text>
-                        <Text class="text-xs text-muted-foreground">{item().detail}</Text>
-                      </View>
-                    </Button>
-                  )}
-                </Each>
-              </View>
+                      {item().detail}
+                    </Text>
+                  </Button>
+                )}
+              </Each>
             </View>
           </If>
 
@@ -490,9 +500,12 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
         </Scroll>
 
-        <Text class="text-xs text-muted-foreground">
-          Enter opens the first match · Esc closes the palette
-        </Text>
+        <View class="shrink-0 h-9 border-t border-border/60 px-3.5 flex-row items-center justify-between">
+          <Text class="text-xs text-muted-foreground/70">
+            Enter opens the first match
+          </Text>
+          <Text class="text-xs text-muted-foreground/70">Esc closes</Text>
+        </View>
       </View>
     </Dialog>
   );
