@@ -634,6 +634,16 @@ async fn close_inactive(socket: &mut WebSocket, request_id: Option<String>, err:
             reason: reason.into(),
         })))
         .await;
+    // Allow the peer to acknowledge the close. Dropping TCP with unread data can
+    // reset the connection before the client receives the close code. Never dispatch
+    // frames after revocation, and bound the wait for peers that do not reply.
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        while let Some(Ok(frame)) = socket.recv().await {
+            if matches!(frame, Message::Close(_)) {
+                break;
+            }
+        }
+    }).await;
 }
 
 async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedSession) {
