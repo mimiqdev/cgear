@@ -1,0 +1,284 @@
+﻿上游方法,T/ 声明,T/ 处理器,相关清单项（按主题，非等价判定）,C/ 该项本地参照
+projects.listEntries,T/packages/contracts/src/rpc.ts:546,T/apps/server/src/ws.ts:3330,A71 文件编辑与引用,C/src/ui/FilesTab.tsx:643
+projects.listIgnoredFiles,T/packages/contracts/src/rpc.ts:547,T/apps/server/src/ws.ts:4714,A69 文件检索,C/crates/cgear-workspace/src/filesystem.rs:284
+projects.readFile,T/packages/contracts/src/rpc.ts:548,T/apps/server/src/ws.ts:4725,A70 文件读取,C/crates/cgear-workspace/src/filesystem.rs:175
+projects.searchContents,T/packages/contracts/src/rpc.ts:549,T/apps/server/src/ws.ts:4701,A69 文件检索,C/crates/cgear-workspace/src/filesystem.rs:284
+projects.searchEntries,T/packages/contracts/src/rpc.ts:550,T/apps/server/src/ws.ts:4688,A69 文件检索,C/crates/cgear-workspace/src/filesystem.rs:284
+projects.writeFile,T/packages/contracts/src/rpc.ts:551,T/apps/server/src/ws.ts:4736,A71 文件编辑与引用,C/src/ui/FilesTab.tsx:643
+projects.mutate,T/packages/contracts/src/rpc.ts:552,T/apps/server/src/ws.ts:4748,A04 项目入口,C/src/ui/Sidebar.tsx:1372
+projects.ensureScratch,T/packages/contracts/src/rpc.ts:553,T/apps/server/src/ws.ts:4639,A04 项目入口,C/src/ui/Sidebar.tsx:1372
+projects.createNew,T/packages/contracts/src/rpc.ts:554,T/apps/server/src/ws.ts:4645,A04 项目入口,C/src/ui/Sidebar.tsx:1372
+projects.createFromThread,T/packages/contracts/src/rpc.ts:555,T/apps/server/src/ws.ts:4663,A04 项目入口,C/src/ui/Sidebar.tsx:1372
+threads.moveWorkspace,T/packages/contracts/src/rpc.ts:556,T/apps/server/src/ws.ts:4654,A04 项目入口,C/src/ui/Sidebar.tsx:1372
+shell.openInEditor,T/packages/contracts/src/rpc.ts:558,T/apps/server/src/ws.ts:4762,B23 外部编辑器,C/src/ui/FilesTab.tsx:1
+filesystem.browse,T/packages/contracts/src/rpc.ts:560,T/apps/server/src/ws.ts:4764,A04 项目入口,C/src/ui/Sidebar.tsx:1372
+workspace.listFolders,T/packages/contracts/src/rpc.ts:561,T/apps/server/src/ws.ts:4775,B44 多仓库任务目录,C/crates/cgear-workspace/src/worktree.rs:118
+workspace.scanFolders,T/packages/contracts/src/rpc.ts:562,T/apps/server/src/ws.ts:4776,B44 多仓库任务目录,C/crates/cgear-workspace/src/worktree.rs:118
+workspace.taskFolder,T/packages/contracts/src/rpc.ts:563,T/apps/server/src/ws.ts:4777,B44 多仓库任务目录,C/crates/cgear-workspace/src/worktree.rs:118
+workspace.addTaskFolderRepository,T/packages/contracts/src/rpc.ts:564,T/apps/server/src/ws.ts:4779,B44 多仓库任务目录,C/crates/cgear-workspace/src/worktree.rs:118
+workspace.layoutCommands,T/packages/contracts/src/rpc.ts:565,T/apps/server/src/ws.ts:4781,B44 多仓库任务目录,C/crates/cgear-workspace/src/worktree.rs:118
+workspace.approveLayoutCommands,T/packages/contracts/src/rpc.ts:566,T/apps/server/src/ws.ts:4784,B44 多仓库任务目录,C/crates/cgear-workspace/src/worktree.rs:118
+filesystem.getMetadata,T/packages/contracts/src/rpc.ts:567,T/apps/server/src/ws.ts:4763,A70 文件读取,C/crates/cgear-workspace/src/filesystem.rs:175
+agentSessions.scan,T/packages/contracts/src/rpc.ts:568,T/apps/server/src/ws.ts:4793,B41 外部线程导入,C/crates/cgear-core/src/orchestrator.rs:867
+agentSessions.import,T/packages/contracts/src/rpc.ts:569,T/apps/server/src/ws.ts:4794,B41 外部线程导入,C/crates/cgear-core/src/orchestrator.rs:867
+assets.createUrl,T/packages/contracts/src/rpc.ts:570,T/apps/server/src/ws.ts:4796,A31 图片,C/src/ui/ChatComposer.tsx:887
+assets.persistChatAttachments,T/packages/contracts/src/rpc.ts:571,T/apps/server/src/ws.ts:4878,A31 图片,C/src/ui/ChatComposer.tsx:887
+attachments.createUploadUrl,T/packages/contracts/src/rpc.ts:572,T/apps/server/src/ws.ts:4791,A31 图片,C/src/ui/ChatComposer.tsx:887
+attachments.delete,T/packages/contracts/src/rpc.ts:573,T/apps/server/src/ws.ts:4792,A31 图片,C/src/ui/ChatComposer.tsx:887
+mcpApps.callTool,T/packages/contracts/src/rpc.ts:575,T/apps/server/src/ws.ts:4221,B08 MCP Apps 服务端,C/src/ui/SettingsDialog.tsx:1696
+mcpApps.toolInfo,T/packages/contracts/src/rpc.ts:576,T/apps/server/src/ws.ts:4222,B08 MCP Apps 服务端,C/src/ui/SettingsDialog.tsx:1696
+mcpApps.readResource,T/packages/contracts/src/rpc.ts:577,T/apps/server/src/ws.ts:4225,B08 MCP Apps 服务端,C/src/ui/SettingsDialog.tsx:1696
+mcpApps.updateModelContext,T/packages/contracts/src/rpc.ts:578,T/apps/server/src/ws.ts:4223,B08 MCP Apps 服务端,C/src/ui/SettingsDialog.tsx:1696
+provider.uploadFeedback,T/packages/contracts/src/rpc.ts:580,T/apps/server/src/ws.ts:4233,B21 反馈报告,C/src/ui/SettingsDialog.tsx:2389
+provider.mcpSignIn.start,T/packages/contracts/src/rpc.ts:581,T/apps/server/src/ws.ts:4226,A13 MCP 配置,C/src/ui/SettingsDialog.tsx:1717
+mcpGateway.servers,T/packages/contracts/src/rpc.ts:582,T/apps/server/src/ws.ts:4228,A13 MCP 配置,C/src/ui/SettingsDialog.tsx:1717
+mcpGateway.serverIcons,T/packages/contracts/src/rpc.ts:583,T/apps/server/src/ws.ts:4229,A13 MCP 配置,C/src/ui/SettingsDialog.tsx:1717
+mcpGateway.signIn.start,T/packages/contracts/src/rpc.ts:584,T/apps/server/src/ws.ts:4230,A13 MCP 配置,C/src/ui/SettingsDialog.tsx:1717
+mcpGateway.signIn.complete,T/packages/contracts/src/rpc.ts:585,T/apps/server/src/ws.ts:4231,A13 MCP 配置,C/src/ui/SettingsDialog.tsx:1717
+mcpGateway.signOut,T/packages/contracts/src/rpc.ts:586,T/apps/server/src/ws.ts:4232,A13 MCP 配置,C/src/ui/SettingsDialog.tsx:1717
+provider.mcpSignIn.complete,T/packages/contracts/src/rpc.ts:587,T/apps/server/src/ws.ts:4227,A13 MCP 配置,C/src/ui/SettingsDialog.tsx:1717
+provider.auth.start,T/packages/contracts/src/rpc.ts:588,T/apps/server/src/ws.ts:4315,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.consumeResetCredit,T/packages/contracts/src/rpc.ts:589,T/apps/server/src/ws.ts:4283,A51 额度恢复,C/crates/cgear-core/src/effect_worker.rs:1730
+provider.auth.complete,T/packages/contracts/src/rpc.ts:590,T/apps/server/src/ws.ts:4320,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.chatgpt.reconnect-profile,T/packages/contracts/src/rpc.ts:591,T/apps/server/src/ws.ts:4322,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.chatgpt.import-profile,T/packages/contracts/src/rpc.ts:592,T/apps/server/src/ws.ts:4323,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.chatgpt.handoff.subscribe,T/packages/contracts/src/rpc.ts:593,T/apps/server/src/ws.ts:4324,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.auth.respond,T/packages/contracts/src/rpc.ts:594,T/apps/server/src/ws.ts:4316,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.auth.cancel,T/packages/contracts/src/rpc.ts:595,T/apps/server/src/ws.ts:4326,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.auth.removeMethod,T/packages/contracts/src/rpc.ts:596,T/apps/server/src/ws.ts:4327,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.auth.logout,T/packages/contracts/src/rpc.ts:597,T/apps/server/src/ws.ts:4328,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.auth.subscribe,T/packages/contracts/src/rpc.ts:598,T/apps/server/src/ws.ts:4329,B38 服务商账号管理,C/crates/cgear-server/src/main.rs:223
+provider.install.start,T/packages/contracts/src/rpc.ts:599,T/apps/server/src/ws.ts:4331,B39 服务商安装与更新,C/crates/cgear-provider-antigravity/src/adapter.rs:117
+provider.install.cancel,T/packages/contracts/src/rpc.ts:600,T/apps/server/src/ws.ts:4332,B39 服务商安装与更新,C/crates/cgear-provider-antigravity/src/adapter.rs:117
+provider.install.subscribe,T/packages/contracts/src/rpc.ts:601,T/apps/server/src/ws.ts:4333,B39 服务商安装与更新,C/crates/cgear-provider-antigravity/src/adapter.rs:117
+provider.install.remove,T/packages/contracts/src/rpc.ts:602,T/apps/server/src/ws.ts:4334,B39 服务商安装与更新,C/crates/cgear-provider-antigravity/src/adapter.rs:117
+vcs.pull,T/packages/contracts/src/rpc.ts:604,T/apps/server/src/ws.ts:4904,A60 Git 基本操作,C/crates/cgear-server/src/http_ws.rs:947
+vcs.refreshStatus,T/packages/contracts/src/rpc.ts:605,T/apps/server/src/ws.ts:4889,A62 分支选择,C/crates/cgear-workspace/src/vcs.rs:554
+vcs.listRefs,T/packages/contracts/src/rpc.ts:606,T/apps/server/src/ws.ts:4971,A62 分支选择,C/crates/cgear-workspace/src/vcs.rs:554
+vcs.createWorktree,T/packages/contracts/src/rpc.ts:607,T/apps/server/src/ws.ts:4972,A63 隔离工作树,C/crates/cgear-workspace/src/worktree.rs:118
+vcs.removeWorktree,T/packages/contracts/src/rpc.ts:608,T/apps/server/src/ws.ts:4990,A63 隔离工作树,C/crates/cgear-workspace/src/worktree.rs:118
+vcs.createRef,T/packages/contracts/src/rpc.ts:609,T/apps/server/src/ws.ts:5018,A62 分支选择,C/crates/cgear-workspace/src/vcs.rs:554
+vcs.switchRef,T/packages/contracts/src/rpc.ts:610,T/apps/server/src/ws.ts:5033,A62 分支选择,C/crates/cgear-workspace/src/vcs.rs:554
+vcs.init,T/packages/contracts/src/rpc.ts:611,T/apps/server/src/ws.ts:5038,A60 Git 基本操作,C/crates/cgear-server/src/http_ws.rs:947
+git.runStackedAction,T/packages/contracts/src/rpc.ts:613,T/apps/server/src/ws.ts:4915,A61 Git 组合操作,C/src/ui/ChangesTab.tsx:1376
+git.resolvePullRequest,T/packages/contracts/src/rpc.ts:614,T/apps/server/src/ws.ts:4958,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:475
+git.preparePullRequestThread,T/packages/contracts/src/rpc.ts:615,T/apps/server/src/ws.ts:4959,A63 隔离工作树,C/crates/cgear-workspace/src/worktree.rs:118
+review.getBranchCommits,T/packages/contracts/src/rpc.ts:617,T/apps/server/src/ws.ts:5042,A65 本地代码审阅,C/src/ui/ChangesTab.tsx:745
+review.getDiffPreview,T/packages/contracts/src/rpc.ts:618,T/apps/server/src/ws.ts:3329,A65 本地代码审阅,C/src/ui/ChangesTab.tsx:745
+review.getDiffFileContents,T/packages/contracts/src/rpc.ts:619,T/apps/server/src/ws.ts:5043,A65 本地代码审阅,C/src/ui/ChangesTab.tsx:745
+terminal.open,T/packages/contracts/src/rpc.ts:621,T/apps/server/src/ws.ts:3356,A72 终端交互,C/src/ui/TerminalTab.tsx:353
+terminal.attach,T/packages/contracts/src/rpc.ts:622,T/apps/server/src/ws.ts:3364,A73 终端连接恢复,C/src/contracts.ts:1214
+terminal.observe,T/packages/contracts/src/rpc.ts:623,T/apps/server/src/ws.ts:3380,A73 终端连接恢复,C/src/contracts.ts:1214
+terminal.write,T/packages/contracts/src/rpc.ts:624,T/apps/server/src/ws.ts:3374,A72 终端交互,C/src/ui/TerminalTab.tsx:353
+terminal.resize,T/packages/contracts/src/rpc.ts:625,T/apps/server/src/ws.ts:3376,A72 终端交互,C/src/ui/TerminalTab.tsx:353
+terminal.clear,T/packages/contracts/src/rpc.ts:626,T/apps/server/src/ws.ts:3378,A73 终端连接恢复,C/src/contracts.ts:1214
+terminal.close,T/packages/contracts/src/rpc.ts:627,T/apps/server/src/ws.ts:3379,A73 终端连接恢复,C/src/contracts.ts:1214
+preview.open,T/packages/contracts/src/rpc.ts:629,T/apps/server/src/ws.ts:5044,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.resize,T/packages/contracts/src/rpc.ts:630,T/apps/server/src/ws.ts:5045,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.adjust,T/packages/contracts/src/rpc.ts:631,T/apps/server/src/ws.ts:5046,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.close,T/packages/contracts/src/rpc.ts:632,T/apps/server/src/ws.ts:5047,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.list,T/packages/contracts/src/rpc.ts:633,T/apps/server/src/ws.ts:5048,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.clearProfile,T/packages/contracts/src/rpc.ts:634,T/apps/server/src/ws.ts:5049,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.reportProfiles,T/packages/contracts/src/rpc.ts:635,T/apps/server/src/ws.ts:5050,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.reportStatus,T/packages/contracts/src/rpc.ts:636,T/apps/server/src/ws.ts:5051,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+preview.stopLocalServer,T/packages/contracts/src/rpc.ts:637,T/apps/server/src/ws.ts:5079,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+device.configure,T/packages/contracts/src/rpc.ts:639,T/apps/server/src/ws.ts:5055,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.list,T/packages/contracts/src/rpc.ts:640,T/apps/server/src/ws.ts:5059,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.testHost,T/packages/contracts/src/rpc.ts:641,T/apps/server/src/ws.ts:5056,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.easAccount,T/packages/contracts/src/rpc.ts:642,T/apps/server/src/ws.ts:5057,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.simlockIdentity,T/packages/contracts/src/rpc.ts:643,T/apps/server/src/ws.ts:5058,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.open,T/packages/contracts/src/rpc.ts:644,T/apps/server/src/ws.ts:5070,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.close,T/packages/contracts/src/rpc.ts:645,T/apps/server/src/ws.ts:5074,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.shutdown,T/packages/contracts/src/rpc.ts:646,T/apps/server/src/ws.ts:5075,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.detail,T/packages/contracts/src/rpc.ts:647,T/apps/server/src/ws.ts:5076,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+device.action,T/packages/contracts/src/rpc.ts:648,T/apps/server/src/ws.ts:5077,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+server.probe,T/packages/contracts/src/rpc.ts:650,T/apps/server/src/ws.ts:2923,A17 连接恢复,C/src/runtime/supervisor.ts:321
+server.getConfig,T/packages/contracts/src/rpc.ts:651,T/apps/server/src/ws.ts:2480,A10 分层设置,C/src/ui/SettingsDialog.tsx:1414
+server.getNpmRelease,T/packages/contracts/src/rpc.ts:652,T/apps/server/src/ws.ts:4336,B26 升级链路,C/crates/cgear-server/src/main.rs:40
+server.refreshProviders,T/packages/contracts/src/rpc.ts:653,T/apps/server/src/ws.ts:2524,A52 服务商实例,C/crates/cgear-server/src/main.rs:223
+tools.list,T/packages/contracts/src/rpc.ts:654,T/apps/server/src/ws.ts:4369,A25 工具目录,C/crates/cgear-server/src/mcp.rs:70
+tools.agentMcpServers,T/packages/contracts/src/rpc.ts:655,T/apps/server/src/ws.ts:4368,A25 工具目录,C/crates/cgear-server/src/mcp.rs:70
+server.getProviderRuntimeModeLimits,T/packages/contracts/src/rpc.ts:656,T/apps/server/src/ws.ts:4213,A52 服务商实例,C/crates/cgear-server/src/main.rs:223
+server.updateProvider,T/packages/contracts/src/rpc.ts:657,T/apps/server/src/ws.ts:4281,B39 服务商安装与更新,C/crates/cgear-provider-antigravity/src/adapter.rs:117
+server.updateServer,T/packages/contracts/src/rpc.ts:658,T/apps/server/src/ws.ts:4335,B26 升级链路,C/crates/cgear-server/src/main.rs:40
+server.updateServerWithProgress,T/packages/contracts/src/rpc.ts:659,T/apps/server/src/ws.ts:4337,B26 升级链路,C/crates/cgear-server/src/main.rs:40
+server.commitDesktopUpdate,T/packages/contracts/src/rpc.ts:660,T/apps/server/src/ws.ts:4339,B26 升级链路,C/crates/cgear-server/src/main.rs:40
+server.upsertKeybinding,T/packages/contracts/src/rpc.ts:661,T/apps/server/src/ws.ts:2514,A12 快捷键,C/src/ui/SettingsDialog.tsx:2355
+server.removeKeybinding,T/packages/contracts/src/rpc.ts:662,T/apps/server/src/ws.ts:2519,A12 快捷键,C/src/ui/SettingsDialog.tsx:2355
+server.runStorageCleanup,T/packages/contracts/src/rpc.ts:663,T/apps/server/src/ws.ts:4341,B12 存储维护,C/crates/cgear-server/src/http_ws.rs:939
+server.getStorageCleanupReport,T/packages/contracts/src/rpc.ts:664,T/apps/server/src/ws.ts:4342,B12 存储维护,C/crates/cgear-server/src/http_ws.rs:939
+server.getDatabaseStorage,T/packages/contracts/src/rpc.ts:665,T/apps/server/src/ws.ts:4343,B12 存储维护,C/crates/cgear-server/src/http_ws.rs:939
+server.reclaimDatabaseSpace,T/packages/contracts/src/rpc.ts:666,T/apps/server/src/ws.ts:4344,B12 存储维护,C/crates/cgear-server/src/http_ws.rs:939
+peerLinks.list,T/packages/contracts/src/rpc.ts:667,T/apps/server/src/ws.ts:4345,A20 机器互联,C/crates/cgear-server/src/http_ws.rs:1016
+peerLinks.names,T/packages/contracts/src/rpc.ts:668,T/apps/server/src/ws.ts:4347,A20 机器互联,C/crates/cgear-server/src/http_ws.rs:1016
+threadHandoff.options,T/packages/contracts/src/rpc.ts:669,T/apps/server/src/ws.ts:4417,A22 交接,C/crates/cgear-server/src/handoff.rs:323
+threadHandoff.start,T/packages/contracts/src/rpc.ts:670,T/apps/server/src/ws.ts:4421,A22 交接,C/crates/cgear-server/src/handoff.rs:323
+threadHandoff.cancel,T/packages/contracts/src/rpc.ts:671,T/apps/server/src/ws.ts:4430,A22 交接,C/crates/cgear-server/src/handoff.rs:323
+threadHandoff.adopt,T/packages/contracts/src/rpc.ts:672,T/apps/server/src/ws.ts:4425,A22 交接,C/crates/cgear-server/src/handoff.rs:323
+peerLinks.link,T/packages/contracts/src/rpc.ts:673,T/apps/server/src/ws.ts:4349,A20 机器互联,C/crates/cgear-server/src/http_ws.rs:1016
+peerLinks.unlink,T/packages/contracts/src/rpc.ts:674,T/apps/server/src/ws.ts:4350,A20 机器互联,C/crates/cgear-server/src/http_ws.rs:1016
+peerLinks.answerRequest,T/packages/contracts/src/rpc.ts:675,T/apps/server/src/ws.ts:4364,A20 机器互联,C/crates/cgear-server/src/http_ws.rs:1016
+peerLinks.subscribeThread,T/packages/contracts/src/rpc.ts:676,T/apps/server/src/ws.ts:4351,A21 远端线程,C/crates/cgear-server/src/http_ws.rs:766
+peerLinks.threadHistoryPage,T/packages/contracts/src/rpc.ts:677,T/apps/server/src/ws.ts:4352,A21 远端线程,C/crates/cgear-server/src/http_ws.rs:766
+peerLinks.threadItem,T/packages/contracts/src/rpc.ts:678,T/apps/server/src/ws.ts:4356,A21 远端线程,C/crates/cgear-server/src/http_ws.rs:766
+peerLinks.pairClient,T/packages/contracts/src/rpc.ts:679,T/apps/server/src/ws.ts:4360,A20 机器互联,C/crates/cgear-server/src/http_ws.rs:1016
+peerLinks.pairLink,T/packages/contracts/src/rpc.ts:680,T/apps/server/src/ws.ts:4362,A20 机器互联,C/crates/cgear-server/src/http_ws.rs:1016
+server.getSettings,T/packages/contracts/src/rpc.ts:681,T/apps/server/src/ws.ts:2486,A10 分层设置,C/src/ui/SettingsDialog.tsx:1414
+server.updateSettings,T/packages/contracts/src/rpc.ts:682,T/apps/server/src/ws.ts:2491,A10 分层设置,C/src/ui/SettingsDialog.tsx:1414
+server.discoverSourceControl,T/packages/contracts/src/rpc.ts:683,T/apps/server/src/ws.ts:4435,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+server.checkSecretSource,T/packages/contracts/src/rpc.ts:684,T/apps/server/src/ws.ts:4436,B10 密钥服务,C/src/ui/SettingsDialog.tsx:1844
+server.searchAcpRegistry,T/packages/contracts/src/rpc.ts:685,T/apps/server/src/ws.ts:4099,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.prepareAcpRegistryAgent,T/packages/contracts/src/rpc.ts:686,T/apps/server/src/ws.ts:4103,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.uninstallAcpRegistryManagedBinary,T/packages/contracts/src/rpc.ts:687,T/apps/server/src/ws.ts:4124,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.acceptAcpRegistryUrlAuth,T/packages/contracts/src/rpc.ts:688,T/apps/server/src/ws.ts:4132,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.listAcpRegistrySessions,T/packages/contracts/src/rpc.ts:689,T/apps/server/src/ws.ts:4140,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.importAcpRegistrySession,T/packages/contracts/src/rpc.ts:690,T/apps/server/src/ws.ts:4145,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.deleteAcpRegistrySession,T/packages/contracts/src/rpc.ts:691,T/apps/server/src/ws.ts:4150,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.listAcpRegistryProviders,T/packages/contracts/src/rpc.ts:692,T/apps/server/src/ws.ts:4155,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.setAcpRegistryProvider,T/packages/contracts/src/rpc.ts:693,T/apps/server/src/ws.ts:4160,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.disableAcpRegistryProvider,T/packages/contracts/src/rpc.ts:694,T/apps/server/src/ws.ts:4165,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.logoutAcpRegistry,T/packages/contracts/src/rpc.ts:695,T/apps/server/src/ws.ts:4170,B37 通用 ACP 注册表,C/crates/cgear-provider-antigravity/src/adapter.rs:738
+server.getTraceDiagnostics,T/packages/contracts/src/rpc.ts:696,T/apps/server/src/ws.ts:4437,A14 诊断,C/src/ui/SettingsDialog.tsx:2389
+server.getProcessDiagnostics,T/packages/contracts/src/rpc.ts:697,T/apps/server/src/ws.ts:4442,A14 诊断,C/src/ui/SettingsDialog.tsx:2389
+server.getHostResources,T/packages/contracts/src/rpc.ts:698,T/apps/server/src/ws.ts:4443,A14 诊断,C/src/ui/SettingsDialog.tsx:2389
+server.getProcessResourceHistory,T/packages/contracts/src/rpc.ts:699,T/apps/server/src/ws.ts:4444,A14 诊断,C/src/ui/SettingsDialog.tsx:2389
+server.getResourceTelemetryHistory,T/packages/contracts/src/rpc.ts:700,T/apps/server/src/ws.ts:2925,B13 遥测与导出,C/src/ui/SettingsDialog.tsx:2389
+server.retryResourceTelemetry,T/packages/contracts/src/rpc.ts:701,T/apps/server/src/ws.ts:2927,B13 遥测与导出,C/src/ui/SettingsDialog.tsx:2389
+server.checkOtlpEndpoint,T/packages/contracts/src/rpc.ts:702,T/apps/server/src/ws.ts:4448,B13 遥测与导出,C/src/ui/SettingsDialog.tsx:2389
+server.setTelemetryTier,T/packages/contracts/src/rpc.ts:703,T/apps/server/src/ws.ts:2490,B13 遥测与导出,C/src/ui/SettingsDialog.tsx:2389
+server.reportClientError,T/packages/contracts/src/rpc.ts:704,T/apps/server/src/ws.ts:2922,B13 遥测与导出,C/src/ui/SettingsDialog.tsx:2389
+server.listTextGeneratorModels,T/packages/contracts/src/rpc.ts:705,T/apps/server/src/ws.ts:4449,B19 文本生成服务,C/src/ui/SettingsDialog.tsx:1479
+server.prepareTriage,T/packages/contracts/src/rpc.ts:706,T/apps/server/src/ws.ts:4450,B07 分诊,C/crates/cgear-server/src/main.rs:40
+server.signalProcess,T/packages/contracts/src/rpc.ts:707,T/apps/server/src/ws.ts:4451,A14 诊断,C/src/ui/SettingsDialog.tsx:2389
+server.reportClientActivity,T/packages/contracts/src/rpc.ts:708,T/apps/server/src/ws.ts:2928,A14 诊断,C/src/ui/SettingsDialog.tsx:2389
+server.getUsageSummary,T/packages/contracts/src/rpc.ts:709,T/apps/server/src/ws.ts:4446,B40 跨服务商历史用量中心,C/crates/cgear-provider-pi/src/adapter.rs:1195
+server.refreshUsageRates,T/packages/contracts/src/rpc.ts:710,T/apps/server/src/ws.ts:4447,B40 跨服务商历史用量中心,C/crates/cgear-provider-pi/src/adapter.rs:1195
+workflows.subscribe,T/packages/contracts/src/rpc.ts:712,T/apps/server/src/ws.ts:3999,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.counts,T/packages/contracts/src/rpc.ts:713,T/apps/server/src/ws.ts:4001,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.get,T/packages/contracts/src/rpc.ts:714,T/apps/server/src/ws.ts:4002,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.about,T/packages/contracts/src/rpc.ts:715,T/apps/server/src/ws.ts:4004,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.answer,T/packages/contracts/src/rpc.ts:716,T/apps/server/src/ws.ts:4006,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.resume,T/packages/contracts/src/rpc.ts:717,T/apps/server/src/ws.ts:4029,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.cancel,T/packages/contracts/src/rpc.ts:718,T/apps/server/src/ws.ts:4031,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.getDefinition,T/packages/contracts/src/rpc.ts:719,T/apps/server/src/ws.ts:4035,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.saveDefinition,T/packages/contracts/src/rpc.ts:720,T/apps/server/src/ws.ts:4036,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+workflows.deleteDefinition,T/packages/contracts/src/rpc.ts:721,T/apps/server/src/ws.ts:4038,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+scheduledTasks.subscribe,T/packages/contracts/src/rpc.ts:723,T/apps/server/src/ws.ts:4039,A58 计划任务执行,C/crates/cgear-core/src/persistence/schema.sql:383
+homeWidgets.subscribe,T/packages/contracts/src/rpc.ts:724,T/apps/server/src/ws.ts:4046,B31 系统小组件,C/src/ui/Workspace.tsx:492
+homeWidgets.delete,T/packages/contracts/src/rpc.ts:725,T/apps/server/src/ws.ts:4051,B31 系统小组件,C/src/ui/Workspace.tsx:492
+homeWidgets.applyEdits,T/packages/contracts/src/rpc.ts:726,T/apps/server/src/ws.ts:4047,B31 系统小组件,C/src/ui/Workspace.tsx:492
+scheduledTasks.upsert,T/packages/contracts/src/rpc.ts:727,T/apps/server/src/ws.ts:4041,A58 计划任务执行,C/crates/cgear-core/src/persistence/schema.sql:383
+scheduledTasks.setEnabled,T/packages/contracts/src/rpc.ts:728,T/apps/server/src/ws.ts:4042,A58 计划任务执行,C/crates/cgear-core/src/persistence/schema.sql:383
+scheduledTasks.delete,T/packages/contracts/src/rpc.ts:729,T/apps/server/src/ws.ts:4055,A58 计划任务执行,C/crates/cgear-core/src/persistence/schema.sql:383
+scheduledTasks.runNow,T/packages/contracts/src/rpc.ts:730,T/apps/server/src/ws.ts:4059,A58 计划任务执行,C/crates/cgear-core/src/persistence/schema.sql:383
+scheduledTasks.rotateWebhookToken,T/packages/contracts/src/rpc.ts:731,T/apps/server/src/ws.ts:4063,B42 Webhook 触发器,C/crates/cgear-core/src/persistence/schema.sql:383
+secrets.answerRequest,T/packages/contracts/src/rpc.ts:732,T/apps/server/src/ws.ts:4071,B10 密钥服务,C/src/ui/SettingsDialog.tsx:1844
+secrets.storePasted,T/packages/contracts/src/rpc.ts:733,T/apps/server/src/ws.ts:4075,B10 密钥服务,C/src/ui/SettingsDialog.tsx:1844
+agentFeedback.answerRequest,T/packages/contracts/src/rpc.ts:734,T/apps/server/src/ws.ts:4090,B21 反馈报告,C/src/ui/SettingsDialog.tsx:2389
+guestShare.create,T/packages/contracts/src/rpc.ts:735,T/apps/server/src/ws.ts:4067,B05 访客分享,C/crates/cgear-server/src/http_ws.rs:927
+scheduledTasks.listWebhookDeliveries,T/packages/contracts/src/rpc.ts:736,T/apps/server/src/ws.ts:4091,B42 Webhook 触发器,C/crates/cgear-core/src/persistence/schema.sql:383
+scheduledTasks.getWebhookDelivery,T/packages/contracts/src/rpc.ts:737,T/apps/server/src/ws.ts:4095,B42 Webhook 触发器,C/crates/cgear-core/src/persistence/schema.sql:383
+cloud.getRelayClientStatus,T/packages/contracts/src/rpc.ts:739,T/apps/server/src/ws.ts:4452,B32 官方账号与中继,C/crates/cgear-server/src/auth.rs:249
+cloud.installRelayClient,T/packages/contracts/src/rpc.ts:740,T/apps/server/src/ws.ts:4453,B32 官方账号与中继,C/crates/cgear-server/src/auth.rs:249
+pullRequests.list,T/packages/contracts/src/rpc.ts:742,T/apps/server/src/ws.ts:4479,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.listStats,T/packages/contracts/src/rpc.ts:743,T/apps/server/src/ws.ts:4480,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.filterOptions,T/packages/contracts/src/rpc.ts:744,T/apps/server/src/ws.ts:4481,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.summary,T/packages/contracts/src/rpc.ts:745,T/apps/server/src/ws.ts:4484,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.routing,T/packages/contracts/src/rpc.ts:746,T/apps/server/src/ws.ts:4483,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.routingIdentity,T/packages/contracts/src/rpc.ts:747,T/apps/server/src/ws.ts:4482,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.stack,T/packages/contracts/src/rpc.ts:748,T/apps/server/src/ws.ts:4486,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.linkedThreads,T/packages/contracts/src/rpc.ts:749,T/apps/server/src/ws.ts:4488,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.detail,T/packages/contracts/src/rpc.ts:750,T/apps/server/src/ws.ts:4498,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.preview,T/packages/contracts/src/rpc.ts:751,T/apps/server/src/ws.ts:4500,B46 PR 收件箱,C/crates/cgear-workspace/src/forge.rs:578
+pullRequests.checks,T/packages/contracts/src/rpc.ts:752,T/apps/server/src/ws.ts:4502,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:475
+pullRequests.activity,T/packages/contracts/src/rpc.ts:753,T/apps/server/src/ws.ts:4504,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:475
+pullRequests.artifacts,T/packages/contracts/src/rpc.ts:754,T/apps/server/src/ws.ts:4506,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:475
+pullRequests.reviewGuide,T/packages/contracts/src/rpc.ts:755,T/apps/server/src/ws.ts:4532,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.generateReviewGuide,T/packages/contracts/src/rpc.ts:756,T/apps/server/src/ws.ts:4534,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.threadComments,T/packages/contracts/src/rpc.ts:757,T/apps/server/src/ws.ts:4536,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.diffFileContents,T/packages/contracts/src/rpc.ts:758,T/apps/server/src/ws.ts:4538,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.filesViewed,T/packages/contracts/src/rpc.ts:759,T/apps/server/src/ws.ts:4540,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.changeBreakdown,T/packages/contracts/src/rpc.ts:760,T/apps/server/src/ws.ts:4542,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.setFilesViewed,T/packages/contracts/src/rpc.ts:761,T/apps/server/src/ws.ts:4544,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.runAction,T/packages/contracts/src/rpc.ts:762,T/apps/server/src/ws.ts:4546,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.update,T/packages/contracts/src/rpc.ts:763,T/apps/server/src/ws.ts:4556,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.comment,T/packages/contracts/src/rpc.ts:764,T/apps/server/src/ws.ts:4558,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.updateComment,T/packages/contracts/src/rpc.ts:765,T/apps/server/src/ws.ts:4560,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.submitReview,T/packages/contracts/src/rpc.ts:766,T/apps/server/src/ws.ts:4562,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.replyToThread,T/packages/contracts/src/rpc.ts:767,T/apps/server/src/ws.ts:4564,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.setThreadResolution,T/packages/contracts/src/rpc.ts:768,T/apps/server/src/ws.ts:4566,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.setReaction,T/packages/contracts/src/rpc.ts:769,T/apps/server/src/ws.ts:4568,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.invalidate,T/packages/contracts/src/rpc.ts:770,T/apps/server/src/ws.ts:4571,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.reportState,T/packages/contracts/src/rpc.ts:771,T/apps/server/src/ws.ts:4570,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.subscribeRefreshes,T/packages/contracts/src/rpc.ts:772,T/apps/server/src/ws.ts:4585,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:475
+pullRequests.subscribeLinkedThreadRefreshes,T/packages/contracts/src/rpc.ts:773,T/apps/server/src/ws.ts:4589,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:475
+pullRequests.reviewerCandidates,T/packages/contracts/src/rpc.ts:774,T/apps/server/src/ws.ts:4591,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.requestReviewers,T/packages/contracts/src/rpc.ts:775,T/apps/server/src/ws.ts:4593,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.labelCandidates,T/packages/contracts/src/rpc.ts:776,T/apps/server/src/ws.ts:4595,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+pullRequests.setLabels,T/packages/contracts/src/rpc.ts:777,T/apps/server/src/ws.ts:4597,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:212
+issues.list,T/packages/contracts/src/rpc.ts:780,T/apps/server/src/ws.ts:3695,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.detail,T/packages/contracts/src/rpc.ts:781,T/apps/server/src/ws.ts:3697,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.summaries,T/packages/contracts/src/rpc.ts:782,T/apps/server/src/ws.ts:3696,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.comments,T/packages/contracts/src/rpc.ts:783,T/apps/server/src/ws.ts:3698,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.templates,T/packages/contracts/src/rpc.ts:784,T/apps/server/src/ws.ts:3699,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.candidates,T/packages/contracts/src/rpc.ts:785,T/apps/server/src/ws.ts:3700,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.create,T/packages/contracts/src/rpc.ts:786,T/apps/server/src/ws.ts:3702,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.comment,T/packages/contracts/src/rpc.ts:787,T/apps/server/src/ws.ts:3703,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.update,T/packages/contracts/src/rpc.ts:788,T/apps/server/src/ws.ts:3704,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.setState,T/packages/contracts/src/rpc.ts:789,T/apps/server/src/ws.ts:3705,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.react,T/packages/contracts/src/rpc.ts:790,T/apps/server/src/ws.ts:3706,B06 Issue 集成,C/src/runtime/registry.ts:737
+issues.linkedThreads,T/packages/contracts/src/rpc.ts:791,T/apps/server/src/ws.ts:3701,B06 Issue 集成,C/src/runtime/registry.ts:737
+issueTrackers.list,T/packages/contracts/src/rpc.ts:792,T/apps/server/src/ws.ts:3707,B06 Issue 集成,C/src/runtime/registry.ts:737
+issueTrackers.connect,T/packages/contracts/src/rpc.ts:793,T/apps/server/src/ws.ts:3708,B06 Issue 集成,C/src/runtime/registry.ts:737
+issueTrackers.bindProject,T/packages/contracts/src/rpc.ts:794,T/apps/server/src/ws.ts:3709,B06 Issue 集成,C/src/runtime/registry.ts:737
+sourceControl.lookupRepository,T/packages/contracts/src/rpc.ts:796,T/apps/server/src/ws.ts:4599,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.cloneRepository,T/packages/contracts/src/rpc.ts:797,T/apps/server/src/ws.ts:4601,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.publishRepository,T/packages/contracts/src/rpc.ts:798,T/apps/server/src/ws.ts:4679,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.publishHost,T/packages/contracts/src/rpc.ts:799,T/apps/server/src/ws.ts:4603,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.signInStart,T/packages/contracts/src/rpc.ts:800,T/apps/server/src/ws.ts:4605,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.signInWait,T/packages/contracts/src/rpc.ts:801,T/apps/server/src/ws.ts:4606,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.signInCancel,T/packages/contracts/src/rpc.ts:802,T/apps/server/src/ws.ts:4607,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.appAccess,T/packages/contracts/src/rpc.ts:803,T/apps/server/src/ws.ts:4608,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.starred,T/packages/contracts/src/rpc.ts:804,T/apps/server/src/ws.ts:4609,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+sourceControl.star,T/packages/contracts/src/rpc.ts:805,T/apps/server/src/ws.ts:4610,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+projectClone.start,T/packages/contracts/src/rpc.ts:806,T/apps/server/src/ws.ts:4611,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+projectClone.cancel,T/packages/contracts/src/rpc.ts:807,T/apps/server/src/ws.ts:4672,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+projectClone.retry,T/packages/contracts/src/rpc.ts:808,T/apps/server/src/ws.ts:4676,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+subscribeProjectClones,T/packages/contracts/src/rpc.ts:809,T/apps/server/src/ws.ts:4678,B45 远程仓库管理,C/crates/cgear-workspace/src/forge.rs:141
+subscribeVcsStatus,T/packages/contracts/src/rpc.ts:811,T/apps/server/src/ws.ts:3328,A60 Git 基本操作,C/crates/cgear-server/src/http_ws.rs:947
+subscribeVcsBranch,T/packages/contracts/src/rpc.ts:812,T/apps/server/src/ws.ts:4880,A62 分支选择,C/crates/cgear-workspace/src/vcs.rs:554
+vcs.refreshBranch,T/packages/contracts/src/rpc.ts:813,T/apps/server/src/ws.ts:4882,A62 分支选择,C/crates/cgear-workspace/src/vcs.rs:554
+subscribeWorktreeSetup,T/packages/contracts/src/rpc.ts:814,T/apps/server/src/ws.ts:4884,A63 隔离工作树,C/crates/cgear-workspace/src/worktree.rs:118
+worktreeSetup.cancel,T/packages/contracts/src/rpc.ts:815,T/apps/server/src/ws.ts:4885,A63 隔离工作树,C/crates/cgear-workspace/src/worktree.rs:118
+subscribeTerminalMetadata,T/packages/contracts/src/rpc.ts:816,T/apps/server/src/ws.ts:3387,A73 终端连接恢复,C/src/contracts.ts:1214
+subscribePreviewEvents,T/packages/contracts/src/rpc.ts:817,T/apps/server/src/ws.ts:5052,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+subscribeHtmlPreviewTheme,T/packages/contracts/src/rpc.ts:818,T/apps/server/src/ws.ts:5053,B22 网页渲染服务,C/crates/cgear-server/src/http_ws.rs:123
+subscribeDiscoveredLocalServers,T/packages/contracts/src/rpc.ts:819,T/apps/server/src/ws.ts:5080,B50 内嵌浏览器与开发服务预览,C/src/ui/RightPanel.tsx:225
+subscribeDeviceState,T/packages/contracts/src/rpc.ts:820,T/apps/server/src/ws.ts:5078,B17 设备实验室,C/src/ui/PairingDialog.tsx:28
+subscribeServerConfig,T/packages/contracts/src/rpc.ts:821,T/apps/server/src/ws.ts:2647,A10 分层设置,C/src/ui/SettingsDialog.tsx:1414
+subscribeServerLifecycle,T/packages/contracts/src/rpc.ts:822,T/apps/server/src/ws.ts:2942,A17 连接恢复,C/src/runtime/supervisor.ts:321
+subscribeAuthAccess,T/packages/contracts/src/rpc.ts:823,T/apps/server/src/ws.ts:1270,A18 配对授权,C/crates/cgear-server/src/auth.rs:199
+subscribeResourceTelemetry,T/packages/contracts/src/rpc.ts:824,T/apps/server/src/ws.ts:2962,B13 遥测与导出,C/src/ui/SettingsDialog.tsx:2389
+orchestration.dispatchCommand,T/packages/contracts/src/orchestrationV2.ts:4492,T/apps/server/src/ws.ts:1282,A45 消息调度,C/crates/cgear-contracts/src/orchestration.rs:593
+orchestration.getTurnDiff,T/packages/contracts/src/orchestrationV2.ts:4493,T/apps/server/src/ws.ts:3729,A64 检查点对比,C/crates/cgear-workspace/src/checkpoint.rs:72
+orchestration.getFullThreadDiff,T/packages/contracts/src/orchestrationV2.ts:4494,T/apps/server/src/ws.ts:3739,A64 检查点对比,C/crates/cgear-workspace/src/checkpoint.rs:72
+orchestration.searchThreads,T/packages/contracts/src/orchestrationV2.ts:4495,T/apps/server/src/ws.ts:3760,B01 服务端全文检索,C/src/ui/CommandPalette.tsx:122
+orchestration.searchThread,T/packages/contracts/src/orchestrationV2.ts:4496,T/apps/server/src/ws.ts:3749,B01 服务端全文检索,C/src/ui/CommandPalette.tsx:122
+orchestration.searchThreadStream,T/packages/contracts/src/orchestrationV2.ts:4497,T/apps/server/src/ws.ts:3754,B01 服务端全文检索,C/src/ui/CommandPalette.tsx:122
+orchestration.getArchivedShellSnapshot,T/packages/contracts/src/orchestrationV2.ts:4498,T/apps/server/src/ws.ts:3778,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.getThreadFamily,T/packages/contracts/src/orchestrationV2.ts:4499,T/apps/server/src/ws.ts:3080,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.getThreadTitles,T/packages/contracts/src/orchestrationV2.ts:4500,T/apps/server/src/ws.ts:3790,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.getThreadLinkMetadata,T/packages/contracts/src/orchestrationV2.ts:4501,T/apps/server/src/ws.ts:3780,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.getWorktreeThreadIds,T/packages/contracts/src/orchestrationV2.ts:4502,T/apps/server/src/ws.ts:3821,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.getOlderSettledThreads,T/packages/contracts/src/orchestrationV2.ts:4503,T/apps/server/src/ws.ts:3800,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.getThreadProjection,T/packages/contracts/src/orchestrationV2.ts:4504,T/apps/server/src/ws.ts:3091,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.getWorkflowScript,T/packages/contracts/src/orchestrationV2.ts:4505,T/apps/server/src/ws.ts:3714,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+orchestration.getNativeChildWork,T/packages/contracts/src/orchestrationV2.ts:4506,T/apps/server/src/ws.ts:3716,A41 子代理面板,C/src/ui/SubagentsTab.tsx:131
+orchestration.stopWorkflow,T/packages/contracts/src/orchestrationV2.ts:4507,T/apps/server/src/ws.ts:3710,B43 持久化工作流引擎,C/crates/cgear-core/src/orchestrator.rs:1269
+orchestration.forceStopThread,T/packages/contracts/src/orchestrationV2.ts:4508,T/apps/server/src/ws.ts:3712,A45 消息调度,C/crates/cgear-contracts/src/orchestration.rs:593
+orchestration.getTurnItem,T/packages/contracts/src/orchestrationV2.ts:4509,T/apps/server/src/ws.ts:3718,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.launchThread,T/packages/contracts/src/orchestrationV2.ts:4510,T/apps/server/src/ws.ts:3832,A45 消息调度,C/crates/cgear-contracts/src/orchestration.rs:593
+orchestration.subscribeShell,T/packages/contracts/src/orchestrationV2.ts:4511,T/apps/server/src/ws.ts:3201,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.subscribeThread,T/packages/contracts/src/orchestrationV2.ts:4512,T/apps/server/src/ws.ts:3203,A46 历史读取,C/crates/cgear-core/src/projection.rs:590
+orchestration.subscribeCommandOutput,T/packages/contracts/src/orchestrationV2.ts:4513,T/apps/server/src/ws.ts:3210,A47 命令输出订阅,C/crates/cgear-server/src/http_ws.rs:623
+orchestration.subscribePromptSuggestion,T/packages/contracts/src/orchestrationV2.ts:4514,T/apps/server/src/ws.ts:3997,A33 发送提示,C/src/ui/ChatComposer.tsx:590
