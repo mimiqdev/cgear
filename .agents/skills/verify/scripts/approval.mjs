@@ -2052,6 +2052,16 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       "a plain project isolates the chosen checkout only and leaves the dirty source intact");
     await page.getByTestId("header-thread-details").click();
     await page.getByTestId("thread-repositories").filter({hasText: path.basename(folder)}).waitFor();
+    const inspectFolder = page.getByTestId("task-folder-inspect");
+    const folderReport = page.getByTestId("task-folder-report");
+    await inspectFolder.click();
+    await folderReport.filter({hasText: "No blockers found in local checks"}).waitFor();
+    const localPath = path.join(binding.rootPath, path.basename(folder), "README.md");
+    fs.writeFileSync(localPath, "keep this change\n");
+    await inspectFolder.click();
+    await folderReport.filter({hasText: "Local changes or extra files"}).waitFor();
+    record("task-folder-inspection", (await folderReport.innerText()).includes(path.basename(folder)) &&
+      fs.readFileSync(localPath, "utf8") === "keep this change\n", "refresh reports the changed checkout and preserves its content");
     await page.keyboard.press("Escape");
     await page.getByTestId("header-open-handoff").click();
     await page.getByTestId("handoff-repositories-notice").waitFor();

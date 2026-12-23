@@ -1688,6 +1688,18 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
             assert_eq!(binding["repositories"], paths);
             let root = Path::new(binding["rootPath"].as_str().unwrap());
             assert!(root.starts_with(server.join("worktrees")));
+            let url = format!("{}/api/threads/{tid}/task-folder/inspection", srv.base_url);
+            assert_eq!(client.get(&url).send().await?.status(), 401);
+            let inspect = || client.get(&url).bearer_auth(&srv.admin_token);
+            let clean: Value = inspect().send().await?.json()?;
+            assert_eq!(clean["blockers"], json!([]), "{clean}");
+            assert_eq!(clean["checkouts"].as_array().unwrap().len(), if git_root { 3 } else { 2 });
+            assert_eq!(clean["checkouts"][0], json!({"path":"packages/api","blockers":[]}));
+            std::fs::write(root.join("web/private"), "keep")?;
+            let dirty: Value = inspect().send().await?.json()?;
+            assert_eq!(dirty["checkouts"][1]["blockers"], json!(["Local changes or extra files"]));
+            assert_eq!(std::fs::read_to_string(root.join("web/private"))?, "keep");
+            std::fs::remove_file(root.join("web/private"))?;
             assert_eq!(run_git(&root.join("web"), &["rev-parse", "HEAD"]), web_head);
             assert_eq!(
                 run_git(&root.join("packages/api"), &["rev-parse", "HEAD"]),
@@ -1738,6 +1750,17 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
                 std::fs::read_to_string(a.join("README.md"))?,
                 "private local edit"
             );
+            create_project(&client, &srv, &root.join("web"), "Nested owner").await?;
+            let term: cgear_contracts::TerminalSessionInfo = client
+                .post(&format!("{}/api/threads/{tid}/terminals", srv.base_url))
+                .bearer_auth(&srv.admin_token)
+                .json(&json!({"cols":80,"rows":24,"shell":"/bin/sh"}))
+                .send().await?.json()?;
+            let held: Value = inspect().send().await?.json()?;
+            assert_eq!(held["blockers"], json!([
+                "Another project or thread uses this folder", "Running terminal"
+            ]));
+            srv.state.pty_manager.close_session(&term.id, term.id.as_str())?;
             let error = srv
                 .state
                 .orchestrator

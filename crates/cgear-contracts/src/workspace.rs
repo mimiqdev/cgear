@@ -1029,3 +1029,18 @@ pub enum PullRequestDiscussionPage {
         next_cursor: Option<String>,
     },
 }
+
+/// Point-in-time observations only. A subsequent removal must recheck under a lease.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFolderInspection {
+    pub blockers: Vec<String>,
+    pub checkouts: Vec<TaskCheckoutInspection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCheckoutInspection {
+    pub path: String,
+    pub blockers: Vec<String>,
+}

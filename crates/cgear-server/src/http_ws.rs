@@ -1213,6 +1213,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ws-ticket", post(post_ws_ticket))
         // Phase 2 workspace routes
         .route(
+            "/api/threads/{thread_id}/task-folder/inspection",
+            get(workspace_api::get_task_folder_inspection),
+        )
+        .route(
             "/api/threads/{thread_id}/vcs/status",
             get(workspace_api::get_vcs_status),
         )

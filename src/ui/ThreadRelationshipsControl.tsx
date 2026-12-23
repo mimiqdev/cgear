@@ -1,6 +1,6 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Popover } from "nsh/base";
-import type { ThreadId } from "../contracts";
+import type { TaskFolderInspection, ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { isSubagentStatusActive, summarizeSubagents } from "./subagents";
@@ -19,6 +19,48 @@ export function ThreadRelationshipsControl(props: {
     registry.activeThreadId();
     open.set(false);
     expanded.set(false);
+  });
+  const inspecting = signal(false);
+  const report = signal<TaskFolderInspection | null>(null);
+  const failed = signal(false);
+  let inspection: AbortController | null = null;
+  effect(() => {
+    open();
+    registry.activeEnvironmentId();
+    registry.activeThreadId();
+    report.set(null);
+    failed.set(false);
+    inspecting.set(false);
+    cleanup(() => {
+      inspection?.abort();
+      inspection = null;
+    });
+  });
+  const inspect = async () => {
+    const env = registry.activeEnvironmentId();
+    const id = registry.activeThreadId();
+    if (!env || !id || !open() || inspecting()) return;
+    const controller = new AbortController();
+    inspection = controller;
+    const current = () => inspection === controller && open()
+      && registry.activeEnvironmentId() === env && registry.activeThreadId() === id;
+    inspecting.set(true);
+    report.set(null);
+    failed.set(false);
+    try {
+      const result = await registry.inspectTaskFolder(env, id, controller.signal);
+      if (current()) report.set(result);
+    } catch {
+      if (current()) failed.set(true);
+    } finally {
+      if (current()) inspecting.set(false);
+    }
+  };
+  const reasons = computed(() => {
+    const result = report();
+    if (!result) return [];
+    return [...result.blockers, ...result.checkouts.flatMap(row =>
+      row.blockers.map(reason => (row.path === "." ? "Project root" : row.path) + " · " + reason))];
   });
   const agents = computed(() => summarizeSubagents(
     open() ? registry.activeStore() : null, registry.activeThreadId(),
@@ -147,6 +189,26 @@ export function ThreadRelationshipsControl(props: {
               <Text class="text-xs font-medium text-muted-foreground">
                 {`Isolated repositories (${repositories().length})`}
               </Text>
+              <Button class={rowClass} testID="task-folder-inspect" disabled={inspecting()}
+                onPress={() => void inspect()}>
+                <UiIcon name="gitFork" class="size-3.5 tint-muted-foreground" />
+                <Text class="text-xs">{inspecting() ? "Checking…" : failed() ? "Retry check" :
+                  report() ? "Check again" : "Check cleanup blockers"}</Text>
+              </Button>
+              <If when={failed()}>
+                <Text role="alert" class="text-xs text-destructive">Could not inspect this task folder.</Text>
+              </If>
+              <If when={report() !== null}>
+                <View role="status" testID="task-folder-report" class="gap-1">
+                  <Text class="text-xs text-muted-foreground">
+                    {reasons().length ? "Reasons to keep this folder" : "No blockers found in local checks"}
+                  </Text>
+                  <Each of={reasons()} key={(reason) => reason}>
+                    {(reason) => <Text class="text-xs select-text">{reason()}</Text>}
+                  </Each>
+                  <Text class="text-xs text-muted-foreground">Local snapshot only. No files removed.</Text>
+                </View>
+              </If>
               <Each of={repositories()} key={(path) => path}>
                 {(path) => <Text class="text-xs font-mono text-foreground select-text">{path()}</Text>}
               </Each>

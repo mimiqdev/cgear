@@ -13,6 +13,8 @@ use crate::vcs::{git_succeeds, run_git_output, run_git_stdout};
 
 #[path = "task_folder.rs"]
 mod task_folder;
+#[path = "task_inspection.rs"]
+mod task_inspection;
 
 /// Derive the short, branch-safe identifier used in `mmq/<short_thread_id>`.
 pub(crate) fn short_thread_id(thread_id: &ThreadId) -> String {
@@ -155,6 +157,7 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 
 #[derive(Debug, Clone)]
 struct LinkedWorktree {
+    admin_dir: PathBuf,
     root: PathBuf,
     common_dir: PathBuf,
     branch: Option<String>,
@@ -230,6 +233,7 @@ fn inspect_linked_worktree(root: &Path) -> Option<LinkedWorktree> {
         .ok()
         .filter(|sha| !sha.is_empty());
     Some(LinkedWorktree {
+        admin_dir: git_dir_real,
         root: root_real,
         common_dir: common_dir_real,
         branch,

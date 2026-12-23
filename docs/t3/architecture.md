@@ -24,7 +24,7 @@
 
 2026-12-24 [A72 移动终端按键栏](audit/a72-mobile.md) 在 390px Chromium 验证 Ctrl 只修饰一次方向键，恢复桌面后双 PTY 拆分和焦点通过。物理触屏、软键盘和 IME 待测。
 
-2026-12-24 [B44 多仓工作树](audit/b44-worktree.md) 已联测。新建工作树时可勾选项目内仓库，threadCreate.worktreeRepositories 传入相对路径，workspace.repositories 保存实际布局。普通容器和 Git 项目根都已验证分仓比较与回退。多仓交接仅传对话，预览 source 为 null。创建失败时按归属清理。子仓有改动时保留其父目录及父工作树，干净的兄弟仓仍可回收。线程结束后的目录回收仍待实现。
+2026-12-24 [B44 多仓工作树](audit/b44-worktree.md) 已联测。新建工作树时可勾选项目内仓库，threadCreate.worktreeRepositories 传入相对路径，workspace.repositories 保存实际布局。普通容器和 Git 项目根都已验证分仓比较与回退。多仓交接仅传对话，预览 source 为 null。线程详情可手动检查回收阻碍，按本地引用核对提交归属，结果仅代表检查当时。创建失败时按归属清理。子仓有改动时保留其父目录及父工作树，干净的兄弟仓仍可回收。线程结束后的目录回收仍待实现。
 
 2026-12-24 [A01/A02 侧栏菜单](audit/a02-context-menu.md) 改用 nsh/base ContextMenu。隔离 Chromium 验证项目右键打开工作树对话框、单行和选区菜单、Escape 后保留选择。物理触屏与原生宿主待验。
 

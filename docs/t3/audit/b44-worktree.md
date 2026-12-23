@@ -42,3 +42,15 @@
 - `cargo test --offline -p cgear-server --test peer_handoff_integration explicit_task_folder -- --test-threads=1` 通过 1 项。
 
 没有启用线程归档或删除后的自动工作树回收。此类清理还需核实共享占用、未推送提交、工作区租约和清理策略。
+
+## 2026-12-24 回收前的只读检查
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/storageCleanup.ts:1567–1639,2097–2158`、`apps/server/src/workspace/TaskFolders.ts:1065–1207` 及 `apps/web/src/components/settings/StorageSettings.tsx:326–425`。上游按策略进行清理并展示结果。C-Gear 在多仓线程的右上角详情中提供 **Check cleanup blockers**，按需显示保留原因。此操作仅检查，不执行回收。
+
+- `GET /api/threads/{thread_id}/task-folder/inspection` 要求 `orchestration:read`。项目、工作树根和仓库列表均从线程投影读取。报告包括正在运行的终端、活动或排队运行、待答请求、交接锁和引用此目录及其子目录的其他项目或线程。SQLite 读取结束后才运行 Git。
+- 逐仓核对管理目录、回链、分支、工作树锁、Git 操作标记及本地改动。Git 父仓检查排除已单独检查的子仓，普通容器只沿选中路径查找额外内容。未能确认检出归属时报告无法验证。检查本地远端跟踪引用是否包含检出 HEAD，否则核对其是否为源仓 HEAD 的祖先。源仓未提交改动不会被当成任务工作树改动。
+- 检查不主动 fetch，远端跟踪引用可能过期。关闭详情、切换环境或线程时中止客户端读取并清空报告。没有自动监视，需手动刷新。报告不构成删除授权。实际回收前仍需在工作区租约下重查归属、占用、提交、工作区内容与策略。
+
+验证覆盖普通容器和 Git 根、忽略文件、未推送提交与远端跟踪引用、分支切换、目录缺失、额外文件、工作树锁、未授权读取、嵌套项目占用和真实 PTY。NSH `timelineNotifications.test.tsx` 验证按需读取、失败重试、分仓提示与重开清空。隔离 Chromium 的 `task-folder-inspection` 验证干净检出变为有改动后刷新，文件内容不变。首次运行共 151 项通过，随后补充了 Git 锁与进行中操作的检查。
+
+补充 Git 锁与状态检查后，`cargo test --offline -p cgear-workspace -p cgear-server -- --test-threads=1` 共 202 项通过，未发现编译警告。

@@ -234,3 +234,42 @@ test("import continuation links to its source without folding other input on the
     app.dispose();
   }
 });
+
+test("task folder checks are explicit, retryable and scoped to the open thread", async () => {
+  let reads = 0;
+  const app = await open("./timelineNotifications.fixture.tsx", {
+    platform: "linux", width: 1120, height: 760,
+    network: {
+      ...makeNetwork(),
+      "GET http://127.0.0.1:7363/api/threads/t-single/task-folder/inspection": () => {
+        reads++;
+        if (reads === 1) return { status: 409, body: { error: "unavailable" } };
+        return { status: 200, body: {
+          blockers: ["Running terminal"], checkouts: [{ path: "web", blockers: ["Branch changed"] }],
+        } };
+      },
+    },
+  });
+  try {
+    await app.press("id:tn-init");
+    await app.waitUntil(() => app.texts().includes("status:ready"));
+    await app.press("id:tn-go-single");
+    await app.press("id:header-thread-details");
+    await app.waitFor("id:task-folder-inspect");
+    expect(reads).toBe(0);
+    await app.press("id:task-folder-inspect");
+    await app.waitUntil(() => app.texts().includes("Retry check"));
+    await app.press("id:task-folder-inspect");
+    await app.waitFor("id:task-folder-report");
+    expect(app.texts()).toContain("web · Branch changed");
+    expect(app.texts()).toContain("Running terminal");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:thread-lineage", { state: "gone" });
+    await app.press("id:header-thread-details");
+    await app.waitFor("id:task-folder-inspect");
+    expect(app.shows("id:task-folder-report")).toBe(false);
+    expect(reads).toBe(2);
+  } finally {
+    app.dispose();
+  }
+});

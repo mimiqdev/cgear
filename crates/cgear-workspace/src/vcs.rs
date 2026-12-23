@@ -416,6 +416,16 @@ fn read_bounded_stdout(reader: impl Read, limit: usize) -> std::io::Result<(Vec<
     Ok((output, truncated))
 }
 
+/// A single byte suffices for status checks, even in very large dirty trees.
+pub(crate) fn git_has_output(root: &Path, args: &[&str]) -> Result<bool> {
+    let result = run_git_bounded(root, args, 0)?;
+    if result.truncated {
+        return Ok(true);
+    }
+    anyhow::ensure!(result.status.success(), "git did not complete");
+    Ok(false)
+}
+
 fn run_git_bounded(
     root: &Path,
     args: &[&str],

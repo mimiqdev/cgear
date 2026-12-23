@@ -75,6 +75,7 @@ import type {
   ShellStreamMessage,
   TerminalCreateRequest,
   TerminalId,
+  TaskFolderInspection,
   TerminalSessionInfo,
   ThreadHandoffMode,
   ThreadHandoffRecord,
@@ -1412,6 +1413,19 @@ export async function createTerminal(
     postJsonInit(token, request),
   );
   return expectRecord<TerminalSessionInfo>(payload, "terminal create");
+}
+
+export async function fetchTaskFolderInspection(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<TaskFolderInspection> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/task-folder/inspection"),
+    getInit(token, signal),
+  );
+  return expectRecord<TaskFolderInspection>(payload, "task folder inspection");
 }
 
 export async function fetchTerminals(

@@ -1798,3 +1798,68 @@ pub(crate) async fn get_thread_pr_discussions(
     })?;
     Ok(Json(result))
 }
+
+pub(crate) async fn get_task_folder_inspection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<cgear_contracts::TaskFolderInspection> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    tokio::task::spawn_blocking(move || inspect_task_folder(&state, &tid))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+}
+
+fn inspect_task_folder(state: &AppState, tid: &ThreadId) -> ApiResult<cgear_contracts::TaskFolderInspection> {
+    let (binding, project, other_roots, busy, fenced) = {
+        let db = state.orchestrator.db().lock().expect("database mutex poisoned");
+        let conn = db.connection();
+        let thread = ProjectionStore::get_thread_shell(conn, tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found("Thread not found"))?;
+        let fenced = cgear_core::orchestrator::check_handoff_mutation_lock(&thread).is_some();
+        let binding = thread.workspace.filter(|ws| !ws.repositories.is_empty())
+            .ok_or_else(|| ApiError::bad_request("Thread has no task folder"))?;
+        let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| ApiError::not_found("Project not found"))?;
+        let busy = thread.active_run_id.is_some() || thread.pending_request_count != 0 ||
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id=?1 AND status IN ('queued','running'))",
+                [tid.as_str()], |row| row.get::<_, bool>(0),
+            ).map_err(|err| ApiError::internal(err.to_string()))?;
+        // Include archived owners. Release SQLite before resolving paths or running Git.
+        let mut stmt = conn.prepare(
+            "SELECT workspace_root FROM projects UNION
+             SELECT json_extract(workspace_json, '$.rootPath') FROM threads
+             WHERE id <> ?1 AND workspace_json IS NOT NULL",
+        ).map_err(|err| ApiError::internal(err.to_string()))?;
+        let roots = stmt.query_map([tid.as_str()], |row| row.get::<_, String>(0))
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        (binding, project.workspace_root, roots, busy, fenced)
+    };
+    let mut report = cgear_workspace::GitWorktreeBackend::new(&state.worktrees_root)
+        .inspect_task_folder(std::path::Path::new(&project), tid, &binding)
+        .map_err(|_| ApiError::new(StatusCode::CONFLICT, "task_folder_unverified",
+            "Could not verify the managed task folder.", false))?;
+    let root = std::path::Path::new(&binding.root_path);
+    if other_roots.iter().any(|path| {
+        std::path::Path::new(path).starts_with(root)
+            || std::fs::canonicalize(path).is_ok_and(|resolved| resolved.starts_with(root))
+    }) {
+        report.blockers.push("Another project or thread uses this folder".into());
+    }
+    if busy {
+        report.blockers.push("Active run, queued work or pending request".into());
+    }
+    if fenced {
+        report.blockers.push("Thread locked for handoff".into());
+    }
+    if state.pty_manager.list_sessions(tid).iter().any(|session| session.running) {
+        report.blockers.push("Running terminal".into());
+    }
+    Ok(Json(report))
+}

@@ -229,6 +229,9 @@ export function TimelineNotificationsFixture() {
       }),
     );
     const single = makeThreadShell("t-single", "Single Manual Turn", 4);
+    single.workspace = {
+      mode: "worktree", backend: "git-worktree", rootPath: "/fixture/task", repositories: ["web"],
+    };
 
     const parentItems: TurnItem[] = [
       makeUser("u1", "t-parent", "Please review the repository", {

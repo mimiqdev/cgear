@@ -778,3 +778,57 @@ async fn failed_child_checkout_protects_its_parent_but_not_clean_siblings() {
     assert!(!branch_exists(&sibling, &branch));
     assert_eq!(worktree_count(&sibling), 1);
 }
+
+#[tokio::test]
+async fn inspect_task_folder_distinguishes_local_work_from_reachable_commits() {
+    for git_root in [false, true] {
+        let temp = TestDir::new("inspect");
+        let project = temp.join("project");
+        if git_root {
+            init_repo(&project);
+            write_and_commit(&project, &[("root", "root\n")], "root");
+        }
+        let repo = project.join("packages/api");
+        init_repo(&repo);
+        write_and_commit(&repo, &[("tracked", "base\n"), (".gitignore", "build\n")], "base");
+        let (backend, _) = backend_with_root(&temp);
+        let id = ThreadId::new("thread_inspect");
+        let binding = backend
+            .prepare_task_folder(project.to_str().unwrap(), &id, None, &["packages/api".into()])
+            .await.unwrap();
+        let root = Path::new(&binding.root_path);
+        let target = root.join("packages/api");
+        let inspect = || backend.inspect_task_folder(&project, &id, &binding).unwrap();
+        let initial = inspect();
+        assert_eq!(initial.checkouts.len(), if git_root { 2 } else { 1 });
+        assert!(initial.blockers.is_empty());
+        assert!(initial.checkouts.iter().all(|row| row.blockers.is_empty()), "{initial:?}");
+        git(&repo, &["worktree", "lock", target.to_str().unwrap()]);
+        assert_eq!(inspect().checkouts[0].blockers, ["Worktree locked"]);
+        git(&repo, &["worktree", "unlock", target.to_str().unwrap()]);
+        fs::write(target.join("build"), "ignored").unwrap();
+        assert_eq!(inspect().checkouts[0].blockers, ["Local changes or extra files"]);
+        fs::remove_file(target.join("build")).unwrap();
+        let sha = write_and_commit(&target, &[("tracked", "local\n")], "local");
+        assert!(inspect().checkouts[0].blockers[0].contains("outside source HEAD"));
+        git(&repo, &["update-ref", "refs/remotes/test/topic", &sha]);
+        assert!(inspect().checkouts[0].blockers.is_empty());
+        git(&target, &["checkout", "--detach"]);
+        assert_eq!(inspect().checkouts[0].blockers, ["Branch changed"]);
+        fs::write(root.join("packages/other"), "keep").unwrap();
+        let extra = inspect();
+        if git_root {
+            assert_eq!(extra.checkouts[1].blockers, ["Local changes or extra files"]);
+        } else {
+            assert_eq!(extra.blockers, ["Extra files in the task folder"]);
+        }
+        assert_eq!(fs::read_to_string(target.join("tracked")).unwrap(), "local\n");
+        assert_eq!(worktree_count(&repo), 2);
+        assert!(backend.inspect_task_folder(&project, &ThreadId::new("other"), &binding).is_err());
+        let mut invalid = binding.clone();
+        invalid.repositories = vec!["../other".into()];
+        assert!(backend.inspect_task_folder(&project, &id, &invalid).is_err());
+        fs::rename(&target, root.join("moved")).unwrap();
+        assert_eq!(inspect().checkouts[0].blockers, ["Could not verify checkout"]);
+    }
+}

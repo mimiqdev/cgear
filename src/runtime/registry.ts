@@ -71,6 +71,7 @@ import type {
   SessionId,
   TerminalCreateRequest,
   TerminalId,
+  TaskFolderInspection,
   TerminalSessionInfo,
   ThreadGoalAction,
   ThreadHandoffRecord,
@@ -140,6 +141,7 @@ import {
   fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
+  fetchTaskFolderInspection,
   fetchTerminals as fetchTerminalsHttp,
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
@@ -2344,6 +2346,20 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       request,
+    );
+  }
+
+  async inspectTaskFolder(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<TaskFolderInspection> {
+    const connection = this.requireConnection(environmentId);
+    return fetchTaskFolderInspection(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
     );
   }
 

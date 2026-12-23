@@ -147,6 +147,16 @@ export type WorkspaceMode = "shared" | "worktree";
 
 export type WorkspaceBackendKind = "git-worktree" | "layerfs";
 
+export interface TaskCheckoutInspection {
+  path: string;
+  blockers: string[];
+}
+
+export interface TaskFolderInspection {
+  blockers: string[];
+  checkouts: TaskCheckoutInspection[];
+}
+
 export interface WorkspaceBinding {
   mode: WorkspaceMode;
   backend: WorkspaceBackendKind;
