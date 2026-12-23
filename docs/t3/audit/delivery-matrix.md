@@ -1,5 +1,7 @@
 # 127 项交付与验收索引
 
+阶段 1 联合验收记录见[重启与回执](phase1-restart-batch1.md)、[双客户端审批](phase1-approval-batch1.md)和[委派投递](a24-batch1.md)。
+
 [执行路线图](ROADMAP.md) · [范围](../../../T3_CODE_SCOPE.md) · [静态基线](baseline.md) · [RPC 索引](rpc-review.csv)
 
 2026-12-23。上游 `739704f1`，本地审计 `6282427`，规划基线 `5ad8deb`，收尾复测见[覆盖记录](../coverage.md)。模块链接指向审计表对应行，包含细项、源码与验收步骤。主责是派工角色。依赖列表示要先具备的能力，已有能力可以复用。按表内顺序可逐项实施，独立项可并行。范围分组 P0–P4 与工程批次分别管理。
@@ -26,7 +28,7 @@
 | [A52 服务商实例](review-runtime.md#L37) | 适配 | [部分已测](a52-batch1.md) | - | 实例配置、状态、能力隔离 |
 | [A50 会话切换](review-runtime.md#L35) | 适配 | [部分已测](a50-transition-batch1.md) | A52 | 原生句柄重建与选项转换决策 |
 | [A45 消息调度](review-runtime.md#L30) | 运行 | [部分已测](a45-batch1.md) | A50、A42 | 显式与跟随选择、转引导和重启队列 |
-| [A24 委派回执](review-runtime.md#L24) | 运行 | 部分已测 | A42、A18 | 父轮切换、观察确认、合并与处置 |
+| [A24 委派回执](review-runtime.md#L24) | 运行 | [部分已测](a24-batch1.md) | A42、A18 | 父轮切换、观察确认、合并与处置 |
 | [A56 文档附件](review-runtime.md#L41) | 适配 | [部分已测](a56-batch1.md) | A52 | 上传文件、正文提取与适配器实际可读性 |
 | [A49 上下文压缩](review-runtime.md#L34) | 运行 | [部分已测](a49-batch1.md) | A46、A50 | 压缩摘要只消费一次 |
 | [A51 额度恢复](review-runtime.md#L36) | 运行 | [部分已测](a51-batch1.md) | A45 | 额度恢复只启动合格队列项 |

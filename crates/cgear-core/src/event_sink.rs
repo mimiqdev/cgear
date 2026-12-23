@@ -320,6 +320,19 @@ impl EventSink {
     where
         F: FnOnce(&Transaction<'_>) -> Result<InternalWrite>,
     {
+        self.write_internal_and_record(None, build)
+    }
+
+    /// A mailbox delivery determines its command ID inside the transaction.
+    /// Record it after the events receive their actual sequence numbers.
+    pub(crate) fn write_internal_and_record<F>(
+        &self,
+        receipt: Option<(AggregateKind, &str, &str)>,
+        build: F,
+    ) -> Result<Vec<StoredEvent>>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<InternalWrite>,
+    {
         let now = IsoDateTime::now();
         let retention = self.event_retention;
         let synthetic_cmd = CommandId::generate();
@@ -334,7 +347,19 @@ impl EventSink {
                 {
                     return Ok((Vec::new(), Vec::new()));
                 }
-                let (stored, _) = append_and_apply(tx, write.command_id.as_ref(), &write.events, &now)?;
+                let (stored, last_seq) = append_and_apply(tx, write.command_id.as_ref(), &write.events, &now)?;
+                if let (Some((kind, id, command_type)), Some(command_id)) = (receipt, &write.command_id) {
+                    ProjectionStore::insert_command_receipt(tx, &CommandReceipt {
+                        command_id: command_id.clone(),
+                        aggregate_kind: kind,
+                        aggregate_id: id.to_owned(),
+                        command_type: command_type.to_owned(),
+                        accepted_at: now.clone(),
+                        result_sequence: last_seq,
+                        status: CommandReceiptStatus::Accepted,
+                        error: None,
+                    })?;
+                }
                 for entry in &write.notifications {
                     ProjectionStore::insert_notification_mailbox(tx, entry)?;
                 }

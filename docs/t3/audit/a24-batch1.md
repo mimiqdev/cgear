@@ -1,0 +1,91 @@
+# A24 委派回执第 1 批：原子结果投递、重启恢复、去重与队列保护（`cgear-core`）
+
+**2026-12-23 主线集成校正**　委派唤醒回执的 result_sequence 取本事务末条事件序号。MCP 查询进行中的子任务不再提前标记结果已观察。a24_delegated_delivery_batch1 的 9 项测试和 p5_settings_integration 均通过。多子任务合并仍待验证。
+
+以下保留独立工作树的历史记录。
+
+- 日期：2026-12-23
+- 基线：`5a58de3`（独立工作树分支 `mmq/22eb3d8a`）
+- 阶段：`docs/t3/audit/delivery-matrix.md` 阶段 1 · A24 委派回执
+- 审计来源：[review-runtime.md](review-runtime.md#L24)、[ROADMAP.md](ROADMAP.md) 核心可靠性第 5 项；承接历史修订 `cf4598e` 与 `7925b64`
+- 上游对照：`/tmp/t3code` @ `739704f19f2800bba80974f4b0fb28f8ecee43d6`
+  - `apps/server/src/orchestration-v2/Orchestrator.ts`：
+    - `planDelegatedCompletionDelivery`（`:17521-17695`，含 `:17546-17561` 归档/删除丢弃、`:17566` 仅原始派发轮活跃时抑制 `settled_only`）
+    - `dispatchDelegatedTaskWakePolicy`（`:12786-12895`，含 `:12835-12855` 终态任务仅在原始派发轮仍活跃时切 `always` 重规划）
+    - `dispatchDelegatedTaskCompletionDeliveryResolution`（`:4450-4560`，含 `:4531-4549` 幂等重放）
+  - `apps/server/src/orchestration-v2/QueuedRunOrder.ts`（`LANES = ["completion", "notification", "message"]`、`queuedRunsInDeliveryOrder`）
+- 本批改动范围（未改共享契约、`schema.sql`、`projection.rs`、额度恢复、压缩、通用队列逻辑、`mcp.rs`、`src/`、已有测试或路线图）：
+  - `crates/cgear-core/src/orchestrator.rs`（仅委派结果投递相关函数：`DelegatedResultDeliveryOutcome`、`mark_delegated_task_delivered_by`、`deliver_delegated_result`、`TurnSettled`/`TurnFailed` 委派收尾分支、`DelegatedTaskUpdateWakePolicy`、`DelegatedTaskDisposeNotification` 及 4 个本地辅助函数）
+  - `crates/cgear-core/src/effect_worker.rs`（仅 `reconcile_interrupted_state` 孤儿 `claimed` 邮箱复位与 `OutboxEffect::DeliverDelegatedResult` 执行分支）
+  - `crates/cgear-core/tests/a24_delegated_delivery_batch1.rs`（新增独立集成测试，9 项）
+  - `docs/t3/audit/a24-batch1.md`（本记录）
+
+## 核对结论与修复内容
+
+### 1. 重启/崩溃丢失 `claimed` 邮箱条目（结果丢失）
+
+- **根因**：`effect_worker.rs` 原先在 `reconcile_interrupted_state` 中把 `running` 态的 `deliverDelegatedResult` 复位回 `pending`，却把 `notification_mailbox` 中已置为 `claimed` 的 `delegated_task` 记录留在 `claimed`。重启重试时 `claim_notification_for_source` 只查 `pending`，返回 `None` 后静默结束，结果永久丢失。
+- **修复**：
+  - `reconcile_interrupted_state` 在存在 `pending`/`running` 的 `deliverDelegatedResult` outbox 行时，将对应的 `source_kind = 'delegated_task'` 孤儿 `claimed` 记录复位为 `pending`。
+  - `deliver_delegated_result` 使用确定性 `command_id`（`deliver-delegated:{parent_thread_id}:{task_id}:{entry.id}`）和确定性 `wake_run_id`（`run_del_{entry.id}`），并把“邮箱标记 `delivered` + 写入父轮引导/消息 + 写入回执 + 更新任务 `work_state`/`observed_by_parent_run_id`”收敛进同一 SQLite 事务。
+
+### 2. 投递忽略 `RunSendMessage` 拒绝与竞态（结果丢失 / 幽灵观察者 / 处置后仍唤醒）
+
+- **根因**：
+  - 原 `effect_worker.rs` 调用 `claim_notification_for_source` 后释放 DB 锁，再异步查询活跃会话并派发 `RunSteer`/`RunSendMessage`，与 `dispose`、改策略、`task_status` 观察存在 TOCTOU 窗口，可能导致已处置/已消费/已改静默的结果仍唤醒父线程。
+  - 原 `effect_worker.rs` 丢弃 `RunSendMessage` 返回的 `CommandReceipt`，当父线程被交接锁定或归档拒绝时，仍把邮箱标为 `delivered`、将任务置为 `Completed`，并写入一个不存在的 `observed_by_parent_run_id`。
+- **修复**：
+  - 在 `Orchestrator::deliver_delegated_result` 内统一持有 `command_lock` 并在单事务内重新校验邮箱状态、任务状态、`should_wake_for_result`（含 `settled_only` 仅检查原始 `parent_run_id` 是否活跃）、父线程存在性、归档与交接锁。
+  - 任务不存在、已取消、受策略抑制（含原始父轮活跃时的 `settled_only` 与 `silent`）、已处置或父线程已归档/删除时，直接把邮箱标为 `dismissed` 并返回 `Skipped`，不伪造 `Completed` 或 `observed_by_parent_run_id`（归档行为对齐上游 `Orchestrator.ts:17546-17561`）。
+  - 任务已是 `Completed` 或已有同 `command_id` 的 `Accepted` 回执时，仅确保邮箱为 `delivered` 并返回 `Skipped`，避免重复唤醒。
+  - 父线程受交接锁临时阻塞时，把 `claimed` 释放回 `pending` 并返回错误，不丢失结果也不伪造观察者；解锁后可再次投递一次。
+  - 引导路径仅在 `!queue_held`、`status == Running`、传入的 `steerable_session_id` 与 DB 活跃会话一致且活跃运行未终态时才执行 `SteerTurn`；否则回退为新建/排队唤醒运行。
+
+### 3. `TurnSettled` / `TurnFailed` 重复入队与取消复活
+
+- **根因**：子运行结束分支未检查 `task.child_run_id` 是否匹配、未排除已 `Cancelled`/`Completed` 任务，也未校验邮箱是否已有待处理或同 `childRunId` 已投递记录。
+- **修复**：
+  - 仅在 `task.child_run_id` 为空或等于当前 `run_id`、且任务非 `Cancelled`/`Completed` 时更新任务终态。
+  - 邮箱 `payload_json` 记录 `childRunId`；经 `has_delegated_result_notification` 阻止重复 `pending`/`claimed` 或同 `childRunId` 已 `delivered` 记录入队（重启续跑产生的新 `child_run_id` 仍可正常投递）。
+
+### 4. 改策略、处置与观察一致性
+
+- `mark_delegated_task_delivered_by` 在 `ResultAvailable -> Completed` 时同步 `dismiss` 该任务尚待处理的 `delegated_task` 邮箱行，保留首个 `observed_by_parent_run_id`。
+- `DelegatedTaskDisposeNotification` 重复处置时保留首次 `notification_disposed_at` 与 `updated_at`，并幂等清理残留 `pending`/`claimed` 邮箱行。
+- `DelegatedTaskUpdateWakePolicy`：
+  - 切到 `Silent` 或当前受抑制的 `SettledOnly` 时，清理残留 `pending`/`claimed` 邮箱行。
+  - 对照上游 `Orchestrator.ts:12835-12855`，终态 `ResultAvailable`/`Failed` 任务（非 `Cancelled`）在未处置、父线程未归档、**原始 `parent_run_id` 仍活跃**且邮箱无 `pending`/`claimed`/`delivered` 记录时，切到 `OnComplete` 会重新入队一次投递；原始父轮已结束或已投递过则不补发不重复。
+
+### 5. `settled_only` 与用户队列优先
+
+- 保留 `7925b64` 语义：`settled_only` 仅在原始 `parent_run_id` 仍未终态时抑制唤醒（可查结果、原轮结束后不自动补发）；原轮结束后父线程进入后续轮次时，迟到结果仍经邮箱投递（可引导则引导后续轮次并记录后续 `run_id`；不可引导则排队在后续轮次之后）。
+- `deliver_delegated_result` 不再在 `parent_thread.queue_held == true` 时绕过暂停直接启动唤醒轮；此时以 `Queued` 入队并保留 `queue_held`，恢复队列后按顺序先执行既有用户排队消息，再执行自动唤醒。
+- 当父线程正在运行且已有排队用户消息时，后到达的委派唤醒排在用户消息之后。
+
+## 验证命令与结果
+
+仅使用内存 SQLite 与假 `ProviderAdapter`，未接触线上服务或 DB，未重启服务，未改 `src/` 因此未运行 NSH 检查/测试。
+
+- `cargo test --offline -p cgear-core --test a24_delegated_delivery_batch1 -- --test-threads=1`：`9 passed; 0 failed`（0.42s）
+  - `settled_only_suppresses_original_run_and_does_not_replay_on_settle`
+  - `settled_only_late_result_queues_behind_non_steerable_subsequent_parent_run`
+  - `restart_recovers_orphaned_claimed_notification_and_deduplicates_retries`
+  - `handoff_locked_and_archived_parents_never_forge_delivery`
+  - `dispose_observation_and_policy_changes_stay_consistent_and_idempotent`
+  - `cancelled_task_and_existing_receipt_prevent_resurrection_or_duplicate_wake`
+  - `delegated_delivery_respects_queue_held_and_existing_user_queue_priority`
+  - `delegated_delivery_queues_behind_user_message_when_parent_is_running`
+  - `failed_child_delivery_keeps_failed_work_state_and_records_observer_run`
+- `cargo test --offline -p cgear-core --test restart_continuation_integration --test phase2_resilience --test orchestration_v2_alignment --test orchestration_integration --test a49_compaction_batch1 -- --test-threads=1`：`43 passed; 0 failed`（零编译警告）
+- `node scripts/check-repo.mjs`：`✓ check-repo passed (5 structural checks, 0 violations)`
+
+## 未覆盖项与剩余依赖（需协调者统一处理）
+
+以下项目涉及共享契约、`schema.sql`、队列模块、MCP 层或外部环境，本批未改，建议协调者按下列证据排期：
+
+1. **默认唤醒策略差异（契约/行为口径）**：C-Gear 默认仍为 `OnComplete`（`orchestrator.rs`/`mcp.rs`），上游 `/tmp/t3code` 默认 `settled_only`；变更默认会影响现有 MCP 调用与测试预期。
+2. **持久化 `completionDelivery` 状态机与同父运行多子任务 cohort 合并（契约/Schema 依赖）**：当前表仅 `work_state`、`observed_by_parent_run_id`、`notification_disposed_at`；缺上游 `completionDelivery`（`pending`/`claimed`/`delivered`/`acknowledged`/`disposed` + `observedByRunId`）、显式 `delegated_task.completion-delivery.acknowledge` 命令及同父运行多结果合并（`delegatedCompletion` cohort）。需在 `cgear-contracts`、`schema.sql`、`projection.rs` 统一建模。
+3. **自动唤醒先于用户入队时的队列优先（队列模块依赖）**：本批按范围未改 `find_next_queued_run`。当前 `runs` 为单车道 `(queue_order, ordinal)`；若父线程运行中且不可引导，**自动唤醒先入队、用户消息后入队**时，仍会先执行自动唤醒。上游 `QueuedRunOrder.ts` 通过 `completion`/`notification`/`message` 三车道与请求时间交错解决，并禁止手工编辑/重排自动完成运行，需配合 A45 队列契约改造。
+4. **`mcp.rs:task_status` 过早记录 `observed_by_parent_run_id`**：`crates/cgear-server/src/mcp.rs:896` 在任务仍处于 `Working` 时也会调用 `mark_delegated_task_observed`，混淆了“进行中查进度”和“终态结果确认”，建议后续结合 `completionDelivery` 区分。
+5. **瞬时失败自动重试退避与 `notifyDelegatedQuestion`**：交接锁解除后目前不会由 `effect_worker` 自动重新捞起已 `failed` 的 `deliverDelegatedResult` outbox 行（仅保留邮箱 `pending` 以防丢失，需后续重投递触发或退避调度）；`notifyDelegatedQuestion` 尚未接入本次原子投递与 `claimed` 复位。
+6. **未运行项**：未跑 `cgear-core` 其余测试、`cgear-server` / 其他 crate 测试、`nsh check` / 前端测试、远端/共享结果（`sharedRemoteResult`）及真实 CLI（`pi`/`codex`/`agy`）端到端验收。

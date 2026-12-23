@@ -282,14 +282,14 @@ impl ProviderAdapter for TestProviderAdapter {
 }
 
 #[tokio::test]
-async fn active_thread_restart_continuation_respects_resume_age_window() {
+async fn explicit_goal_restart_continuation_respects_resume_age_window() {
     // 1. Interrupted within the 5-minute window: auto-continues on startup.
     let recent = make_orchestrator();
     let project_id = create_project(&recent).await;
     let recent_thread = create_thread(&recent, &project_id, "Recent").await;
     let recent_run = RunId::generate();
     assert_eq!(
-        send_message(&recent, &recent_thread, recent_run.clone(), "work in progress").await,
+        send_message(&recent, &recent_thread, recent_run.clone(), "/goal work in progress").await,
         CommandReceiptStatus::Accepted
     );
 
@@ -314,7 +314,7 @@ async fn active_thread_restart_continuation_respects_resume_age_window() {
         Some(&detail.runs[1].id)
     );
     assert_eq!(detail.thread.status, ThreadStatus::Running);
-    assert!(detail.thread.goal.is_none());
+    assert!(detail.thread.goal.is_some());
     assert!(detail.items.iter().any(|item| matches!(
         item,
         TurnItem::UserMessage {
@@ -322,8 +322,7 @@ async fn active_thread_restart_continuation_respects_resume_age_window() {
             creation_source: CreationSource::Server,
             text,
             ..
-        } if text
-            == "Note: cgear-server restarted. Review current workspace/git state and continue the interrupted work."
+        } if text.contains("Active goal: work in progress")
     )));
 
     // 2. Interrupted longer than 5 minutes ago: treated as a normal shutdown, not continued.
@@ -332,7 +331,7 @@ async fn active_thread_restart_continuation_respects_resume_age_window() {
     let stale_thread = create_thread(&stale, &stale_project, "Stale").await;
     let stale_run = RunId::generate();
     assert_eq!(
-        send_message(&stale, &stale_thread, stale_run.clone(), "old work").await,
+        send_message(&stale, &stale_thread, stale_run.clone(), "/goal old work").await,
         CommandReceiptStatus::Accepted
     );
 
@@ -371,7 +370,7 @@ async fn restart_continuation_stops_after_max_consecutive_resends() {
     let project_id = create_project(&orch).await;
     let thread_id = create_thread(&orch, &project_id, "Loop guard").await;
     assert_eq!(
-        send_message(&orch, &thread_id, RunId::generate(), "keep restarting").await,
+        send_message(&orch, &thread_id, RunId::generate(), "/goal keep restarting").await,
         CommandReceiptStatus::Accepted
     );
 
@@ -642,7 +641,7 @@ async fn ineligible_threads_are_not_continued_and_shutdown_never_enqueues() {
             &orch,
             &handoff_thread,
             RunId::generate(),
-            "handoff work",
+            "/goal handoff work",
         )
         .await,
         CommandReceiptStatus::Accepted

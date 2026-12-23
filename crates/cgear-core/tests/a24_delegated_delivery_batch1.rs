@@ -1,0 +1,1087 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use cgear_contracts::{
+    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskRecord,
+    DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, InteractionMode,
+    IsoDateTime, ModelSelection, OrchestrationCommand, OutboxEffect, ProjectId, ProviderAdapter,
+    ProviderAdapterError, ProviderApprovalCapabilities, ProviderCapabilities, ProviderDriverKind,
+    ProviderEvent, ProviderInstanceId, ProviderInterruptTurnInput, ProviderModelInfo,
+    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderSessionCapabilities,
+    ProviderStartTurnInput, ProviderSteerTurnInput, ProviderStreamingCapabilities,
+    ProviderToolCapabilities, ProviderTurnCapabilities, RunId, RunStatus, RuntimeMode,
+    RuntimePolicyEnforcement, SessionId, ThreadHandoffMode, ThreadHandoffRecord,
+    ThreadHandoffStatus, ThreadId, ThreadStatus, TurnItem,
+};
+use cgear_core::orchestrator::DelegatedResultDeliveryOutcome;
+use cgear_core::{
+    CreateDelegatedTaskInput, Database, EffectWorker, Orchestrator, OrchestratorConfig,
+    ProjectionStore, ProviderRegistry, ProviderRuntimeRecoveryService,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+fn make_orchestrator() -> Orchestrator {
+    let db = Database::open_in_memory().expect("open in-memory db");
+    Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "a24-delegated-delivery-test".to_owned(),
+            ..Default::default()
+        },
+    )
+}
+
+fn model_selection() -> ModelSelection {
+    ModelSelection {
+        instance_id: ProviderInstanceId::new("mock"),
+        model: "mock-model".to_owned(),
+        options: Vec::new(),
+    }
+}
+
+async fn create_project(orch: &Orchestrator) -> ProjectId {
+    let project_id = ProjectId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "A24 Project".to_owned(),
+            workspace_root: "/tmp/a24-workspace".to_owned(),
+            default_model_selection: Some(model_selection()),
+        })
+        .await
+        .expect("project create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    project_id
+}
+
+async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str) -> ThreadId {
+    let thread_id = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id: project_id.clone(),
+            title: title.to_owned(),
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            workspace_mode: None,
+            link_origin: None,
+        })
+        .await
+        .expect("thread create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    thread_id
+}
+
+async fn send_user_message(
+    orch: &Orchestrator,
+    thread_id: &ThreadId,
+    run_id: RunId,
+    text: &str,
+    queue_if_running: bool,
+) -> CommandReceiptStatus {
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id,
+        text: text.to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running,
+        attachments: Vec::new(),
+    })
+    .await
+    .expect("run send message")
+    .status
+}
+
+async fn delegate_task(
+    orch: &Orchestrator,
+    parent_thread_id: &ThreadId,
+    parent_run_id: &RunId,
+    wake_policy: DelegatedWakePolicy,
+) -> DelegatedTaskRecord {
+    let (task, receipt) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: parent_thread_id.clone(),
+            parent_run_id: parent_run_id.clone(),
+            title: "Child task".to_owned(),
+            task: "Do delegated work".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy,
+        })
+        .await
+        .expect("create delegated task");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    task
+}
+
+async fn settle_run(orch: &Orchestrator, thread_id: &ThreadId, run_id: &RunId, summary: &str) {
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        native_turn_id: None,
+        summary: Some(summary.to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("turn settled");
+}
+
+async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < timeout {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("condition not met within {timeout:?}");
+}
+
+fn notification_statuses(
+    orch: &Orchestrator,
+    thread_id: &ThreadId,
+    task_id: &cgear_contracts::DelegatedTaskId,
+) -> Vec<String> {
+    let db = orch.db().lock().unwrap();
+    let mut stmt = db
+        .connection()
+        .prepare(
+            "SELECT status FROM notification_mailbox
+             WHERE thread_id = ?1 AND source_kind = 'delegated_task' AND source_id = ?2
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .unwrap();
+    stmt.query_map(
+        rusqlite::params![thread_id.as_str(), task_id.as_str()],
+        |row| row.get::<_, String>(0),
+    )
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect()
+}
+
+fn set_notification_status(
+    orch: &Orchestrator,
+    thread_id: &ThreadId,
+    task_id: &cgear_contracts::DelegatedTaskId,
+    status: &str,
+) {
+    let db = orch.db().lock().unwrap();
+    db.connection()
+        .execute(
+            "UPDATE notification_mailbox SET status = ?1
+             WHERE thread_id = ?2 AND source_kind = 'delegated_task' AND source_id = ?3",
+            rusqlite::params![status, thread_id.as_str(), task_id.as_str()],
+        )
+        .unwrap();
+}
+
+struct MockAdapter {
+    instance_id: ProviderInstanceId,
+    supports_active_steering: bool,
+    sessions: Mutex<HashMap<SessionId, UnboundedSender<ProviderEvent>>>,
+}
+
+impl MockAdapter {
+    fn new(supports_active_steering: bool) -> Self {
+        Self {
+            instance_id: ProviderInstanceId::new("mock"),
+            supports_active_steering,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ProviderAdapter for MockAdapter {
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.instance_id
+    }
+
+    fn driver(&self) -> ProviderDriverKind {
+        ProviderDriverKind::Pi
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            sessions: ProviderSessionCapabilities {
+                supports_model_switch_in_session: true,
+                supports_runtime_mode_switch_in_session: true,
+                can_resume_after_restart: false,
+            },
+            turns: ProviderTurnCapabilities {
+                supports_interrupt: true,
+                supports_active_steering: self.supports_active_steering,
+                supports_queued_messages: true,
+                emits_turn_started: true,
+                emits_turn_completed: true,
+            },
+            streaming: ProviderStreamingCapabilities {
+                streams_assistant_text: true,
+                streams_reasoning: false,
+                streams_tool_output: false,
+            },
+            tools: ProviderToolCapabilities {
+                emits_tool_started: true,
+                emits_tool_completed: true,
+                supports_mcp_tools: true,
+            },
+            approvals: ProviderApprovalCapabilities {
+                supports_command_approval: false,
+                supports_file_change_approval: false,
+                supports_structured_questions: false,
+            },
+            runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+        Ok(vec![ProviderModelInfo {
+            id: "mock-model".to_owned(),
+            label: Some("Mock Model".to_owned()),
+            description: None,
+            context_window: None,
+            options: Vec::new(),
+            is_default: Some(true),
+        }])
+    }
+
+    async fn open_session(
+        &self,
+        input: ProviderOpenSessionInput,
+        event_tx: UnboundedSender<ProviderEvent>,
+    ) -> Result<String, ProviderAdapterError> {
+        let session_id = input.session_id.clone();
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id, event_tx);
+        Ok(format!("native_{}", input.thread_id))
+    }
+
+    async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        if let Some(tx) = self.sessions.lock().unwrap().get(&input.session_id) {
+            let _ = tx.send(ProviderEvent::TurnStarted {
+                thread_id: input.thread_id,
+                run_id: input.run_id,
+                native_turn_id: None,
+                started_at: IsoDateTime::now(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn interrupt_turn(
+        &self,
+        input: ProviderInterruptTurnInput,
+    ) -> Result<(), ProviderAdapterError> {
+        if let Some(tx) = self.sessions.lock().unwrap().get(&input.session_id) {
+            let _ = tx.send(ProviderEvent::TurnFailed {
+                thread_id: input.thread_id,
+                run_id: input.run_id,
+                native_turn_id: None,
+                message: "interrupted".to_owned(),
+                code: None,
+                retryable: false,
+                failed_at: IsoDateTime::now(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn respond_to_request(
+        &self,
+        _input: ProviderRespondRequestInput,
+    ) -> Result<(), ProviderAdapterError> {
+        Ok(())
+    }
+
+    async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+        self.sessions.lock().unwrap().remove(session_id);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn settled_only_suppresses_original_run_and_does_not_replay_on_settle() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let original_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, original_run.clone(), "Initial", false).await,
+        CommandReceiptStatus::Accepted
+    );
+
+    let task = delegate_task(&orch, &parent, &original_run, DelegatedWakePolicy::SettledOnly).await;
+    settle_run(
+        &orch,
+        &task.child_thread_id,
+        task.child_run_id.as_ref().unwrap(),
+        "Suppressed result",
+    )
+    .await;
+
+    assert!(notification_statuses(&orch, &parent, &task.task_id).is_empty());
+    let after_child = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(after_child.work_state, DelegatedTaskWorkState::ResultAvailable);
+    assert_eq!(after_child.summary.as_deref(), Some("Suppressed result"));
+
+    settle_run(&orch, &parent, &original_run, "Parent done").await;
+    assert!(notification_statuses(&orch, &parent, &task.task_id).is_empty());
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 1);
+    assert_eq!(detail.thread.status, ThreadStatus::Idle);
+}
+
+#[tokio::test]
+async fn settled_only_late_result_queues_behind_non_steerable_subsequent_parent_run() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(MockAdapter::new(false)), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let original_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, original_run.clone(), "Original", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    let task = delegate_task(&orch, &parent, &original_run, DelegatedWakePolicy::SettledOnly).await;
+    let run_is_running = |tid: &ThreadId, rid: &RunId| {
+        orch.get_thread_detail(tid)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|r| &r.id == rid && r.status == RunStatus::Running)
+    };
+    wait_until(Duration::from_secs(5), || {
+        run_is_running(&parent, &original_run)
+            && run_is_running(&task.child_thread_id, task.child_run_id.as_ref().unwrap())
+    })
+    .await;
+
+    settle_run(&orch, &parent, &original_run, "Original settled").await;
+    let later_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, later_run.clone(), "Later turn", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    wait_until(Duration::from_secs(5), || run_is_running(&parent, &later_run)).await;
+
+    settle_run(
+        &orch,
+        &task.child_thread_id,
+        task.child_run_id.as_ref().unwrap(),
+        "Late non-steerable result",
+    )
+    .await;
+
+    wait_until(Duration::from_secs(5), || {
+        notification_statuses(&orch, &parent, &task.task_id) == vec!["delivered".to_owned()]
+    })
+    .await;
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(detail.thread.active_run_id, Some(later_run.clone()));
+    assert_eq!(detail.runs.len(), 3);
+    assert_eq!(detail.runs[2].status, RunStatus::Queued);
+    assert_eq!(detail.runs[2].created_by, Actor::Agent);
+    let delivered_task = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(delivered_task.work_state, DelegatedTaskWorkState::Completed);
+    assert_eq!(
+        delivered_task.observed_by_parent_run_id,
+        Some(detail.runs[2].id.clone())
+    );
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_recovers_orphaned_claimed_notification_and_deduplicates_retries() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let original_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, original_run.clone(), "Start", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    let task = delegate_task(&orch, &parent, &original_run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &parent, &original_run, "Parent idle").await;
+    settle_run(
+        &orch,
+        &task.child_thread_id,
+        task.child_run_id.as_ref().unwrap(),
+        "Child done",
+    )
+    .await;
+
+    // Simulate a crash after mailbox claim while the durable outbox effect was still running.
+    set_notification_status(&orch, &parent, &task.task_id, "claimed");
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "UPDATE effect_outbox SET status = 'running'
+                 WHERE thread_id = ?1 AND effect_type = 'deliverDelegatedResult'",
+                [parent.as_str()],
+            )
+            .unwrap();
+    }
+
+    ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("startup recovery");
+    assert_eq!(
+        notification_statuses(&orch, &parent, &task.task_id),
+        vec!["pending".to_owned()]
+    );
+
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(MockAdapter::new(false)), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+    wait_until(Duration::from_secs(5), || {
+        notification_statuses(&orch, &parent, &task.task_id) == vec!["delivered".to_owned()]
+    })
+    .await;
+
+    let first_run_count = orch.get_thread_detail(&parent).unwrap().unwrap().runs.len();
+    assert_eq!(first_run_count, 2);
+    {
+        let db = orch.db().lock().unwrap();
+        let (receipt_seq, final_event_seq): (i64, i64) = db.connection().query_row(
+            "SELECT c.result_sequence, MAX(e.sequence) FROM command_receipts c
+             JOIN events e ON e.command_id = c.command_id
+             WHERE c.aggregate_id = ?1 AND c.command_type = 'deliverDelegatedResult'
+             GROUP BY c.command_id",
+            [parent.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(receipt_seq, final_event_seq);
+    }
+
+    // Calling delivery again or enqueuing a duplicate outbox effect must not wake the parent twice.
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &task.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Skipped
+    );
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| {
+            ProjectionStore::enqueue_outbox_effect(
+                tx,
+                "eff_dup_delivery",
+                &CommandId::generate(),
+                &parent,
+                &OutboxEffect::DeliverDelegatedResult {
+                    parent_thread_id: parent.clone(),
+                    parent_run_id: original_run.clone(),
+                    task_id: task.task_id.clone(),
+                },
+                &IsoDateTime::now(),
+            )
+        })
+        .unwrap();
+    }
+    wait_until(Duration::from_secs(5), || {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT status FROM effect_outbox WHERE effect_id = 'eff_dup_delivery'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+            == "succeeded"
+    })
+    .await;
+    assert_eq!(
+        orch.get_thread_detail(&parent).unwrap().unwrap().runs.len(),
+        first_run_count
+    );
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn handoff_locked_and_archived_parents_never_forge_delivery() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let original_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, original_run.clone(), "Start", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    let task = delegate_task(&orch, &parent, &original_run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &parent, &original_run, "Parent idle").await;
+    settle_run(
+        &orch,
+        &task.child_thread_id,
+        task.child_run_id.as_ref().unwrap(),
+        "Needs delivery",
+    )
+    .await;
+
+    // Lock parent thread via an Offered handoff and simulate a previously claimed mailbox row.
+    set_notification_status(&orch, &parent, &task.task_id, "claimed");
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| {
+            let mut shell = ProjectionStore::get_thread_shell(tx, &parent)?.unwrap();
+            shell.handoff = Some(ThreadHandoffRecord {
+                id: HandoffId::generate(),
+                thread_id: parent.clone(),
+                status: ThreadHandoffStatus::Offered,
+                mode: ThreadHandoffMode::ConversationOnly,
+                source_environment_id: EnvironmentId::new("env_src"),
+                target_environment_id: EnvironmentId::new("env_dst"),
+                target_project_id: None,
+                summary: None,
+                error: None,
+                created_at: IsoDateTime::now(),
+                updated_at: IsoDateTime::now(),
+            });
+            ProjectionStore::upsert_thread(tx, &shell)
+        })
+        .unwrap();
+    }
+
+    let err = orch
+        .deliver_delegated_result(&parent, &task.task_id, None)
+        .await
+        .expect_err("handoff-locked parent must defer delivery");
+    assert!(err.to_string().contains("deferred"));
+    assert_eq!(
+        notification_statuses(&orch, &parent, &task.task_id),
+        vec!["pending".to_owned()]
+    );
+    let still_waiting = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(still_waiting.work_state, DelegatedTaskWorkState::ResultAvailable);
+    assert!(still_waiting.observed_by_parent_run_id.is_none());
+
+    // Release lock and retry delivery -> succeeds once.
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| {
+            let mut shell = ProjectionStore::get_thread_shell(tx, &parent)?.unwrap();
+            shell.handoff = None;
+            ProjectionStore::upsert_thread(tx, &shell)
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &task.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Delivered
+    );
+    let delivered = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(delivered.work_state, DelegatedTaskWorkState::Completed);
+    let obs_run = delivered.observed_by_parent_run_id.expect("observed run");
+    assert!(
+        orch.get_thread_detail(&parent)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|r| r.id == obs_run),
+        "observed_by_parent_run_id must point to an existing run"
+    );
+
+    // Archived parent dismisses pending notification without forging Completed/observation.
+    let archived_parent = create_thread(&orch, &project, "Archived Parent").await;
+    let archived_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &archived_parent, archived_run.clone(), "Start", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    let archived_task =
+        delegate_task(&orch, &archived_parent, &archived_run, DelegatedWakePolicy::OnComplete)
+            .await;
+    settle_run(&orch, &archived_parent, &archived_run, "Idle").await;
+    settle_run(
+        &orch,
+        &archived_task.child_thread_id,
+        archived_task.child_run_id.as_ref().unwrap(),
+        "Too late",
+    )
+    .await;
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| {
+            let mut shell = ProjectionStore::get_thread_shell(tx, &archived_parent)?.unwrap();
+            shell.archived_at = Some(IsoDateTime::now());
+            ProjectionStore::upsert_thread(tx, &shell)
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        orch.deliver_delegated_result(&archived_parent, &archived_task.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Skipped
+    );
+    assert_eq!(
+        notification_statuses(&orch, &archived_parent, &archived_task.task_id),
+        vec!["dismissed".to_owned()]
+    );
+    let unconsumed = orch
+        .get_delegated_task(&archived_task.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unconsumed.work_state, DelegatedTaskWorkState::ResultAvailable);
+    assert!(unconsumed.observed_by_parent_run_id.is_none());
+}
+
+#[tokio::test]
+async fn dispose_observation_and_policy_changes_stay_consistent_and_idempotent() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let parent_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, parent_run.clone(), "Start", false).await,
+        CommandReceiptStatus::Accepted
+    );
+
+    // 1. Dispose cancels even a previously claimed notification and repeated dispose keeps timestamp.
+    let t1 = delegate_task(&orch, &parent, &parent_run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(
+        &orch,
+        &t1.child_thread_id,
+        t1.child_run_id.as_ref().unwrap(),
+        "t1 result",
+    )
+    .await;
+    set_notification_status(&orch, &parent, &t1.task_id, "claimed");
+    assert_eq!(
+        orch.dispose_delegated_task_notification(parent.clone(), t1.task_id.clone())
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    let first_disposed = orch.get_delegated_task(&t1.task_id).unwrap().unwrap();
+    assert!(first_disposed.notification_disposed_at.is_some());
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t1.task_id),
+        vec!["dismissed".to_owned()]
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        orch.dispose_delegated_task_notification(parent.clone(), t1.task_id.clone())
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    let second_disposed = orch.get_delegated_task(&t1.task_id).unwrap().unwrap();
+    assert_eq!(
+        second_disposed.notification_disposed_at,
+        first_disposed.notification_disposed_at
+    );
+    assert_eq!(second_disposed.updated_at, first_disposed.updated_at);
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &t1.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Skipped
+    );
+
+    // 2. Reading result via mark_delegated_task_delivered_by dismisses pending wake and locks observer.
+    let t2 = delegate_task(&orch, &parent, &parent_run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(
+        &orch,
+        &t2.child_thread_id,
+        t2.child_run_id.as_ref().unwrap(),
+        "t2 result",
+    )
+    .await;
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t2.task_id),
+        vec!["pending".to_owned()]
+    );
+    let observed = orch
+        .mark_delegated_task_delivered_by(&t2.task_id, Some(&parent_run))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.work_state, DelegatedTaskWorkState::Completed);
+    assert_eq!(observed.observed_by_parent_run_id, Some(parent_run.clone()));
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t2.task_id),
+        vec!["dismissed".to_owned()]
+    );
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &t2.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Skipped
+    );
+
+    // 3. Policy Silent -> OnComplete on a terminal task while parent_run is live re-plans one wake;
+    //    OnComplete -> Silent dismisses pending wake; switching after parent_run settles does not replay.
+    let t3 = delegate_task(&orch, &parent, &parent_run, DelegatedWakePolicy::Silent).await;
+    settle_run(
+        &orch,
+        &t3.child_thread_id,
+        t3.child_run_id.as_ref().unwrap(),
+        "t3 result",
+    )
+    .await;
+    assert!(notification_statuses(&orch, &parent, &t3.task_id).is_empty());
+    orch.update_delegated_task_wake_policy(
+        parent.clone(),
+        t3.task_id.clone(),
+        DelegatedWakePolicy::OnComplete,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t3.task_id),
+        vec!["pending".to_owned()]
+    );
+    // Changing back to Silent dismisses the pending notification.
+    orch.update_delegated_task_wake_policy(
+        parent.clone(),
+        t3.task_id.clone(),
+        DelegatedWakePolicy::Silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t3.task_id),
+        vec!["dismissed".to_owned()]
+    );
+    // Re-enabling OnComplete while parent_run is still live re-plans cleanly.
+    orch.update_delegated_task_wake_policy(
+        parent.clone(),
+        t3.task_id.clone(),
+        DelegatedWakePolicy::OnComplete,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t3.task_id),
+        vec!["dismissed".to_owned(), "pending".to_owned()]
+    );
+    // After delivery, toggling Silent -> OnComplete must NOT duplicate the wake.
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &t3.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Delivered
+    );
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t3.task_id),
+        vec!["dismissed".to_owned(), "delivered".to_owned()]
+    );
+    orch.update_delegated_task_wake_policy(
+        parent.clone(),
+        t3.task_id.clone(),
+        DelegatedWakePolicy::Silent,
+    )
+    .await
+    .unwrap();
+    orch.update_delegated_task_wake_policy(
+        parent.clone(),
+        t3.task_id.clone(),
+        DelegatedWakePolicy::OnComplete,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        notification_statuses(&orch, &parent, &t3.task_id),
+        vec!["dismissed".to_owned(), "delivered".to_owned()]
+    );
+
+    // 4. Switching Silent -> OnComplete after the spawning parent_run settled must not enqueue a late wake.
+    let t4 = delegate_task(&orch, &parent, &parent_run, DelegatedWakePolicy::Silent).await;
+    settle_run(
+        &orch,
+        &t4.child_thread_id,
+        t4.child_run_id.as_ref().unwrap(),
+        "t4 result",
+    )
+    .await;
+    settle_run(&orch, &parent, &parent_run, "Parent settled").await;
+    orch.update_delegated_task_wake_policy(
+        parent.clone(),
+        t4.task_id.clone(),
+        DelegatedWakePolicy::OnComplete,
+    )
+    .await
+    .unwrap();
+    assert!(notification_statuses(&orch, &parent, &t4.task_id).is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_task_and_existing_receipt_prevent_resurrection_or_duplicate_wake() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let parent_run = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, parent_run.clone(), "Start", false).await,
+        CommandReceiptStatus::Accepted
+    );
+
+    // Cancel task and simulate a stray non-terminal run pointing at the same delegated_task_id.
+    let task = delegate_task(&orch, &parent, &parent_run, DelegatedWakePolicy::OnComplete).await;
+    assert_eq!(
+        orch.cancel_delegated_task(parent.clone(), task.task_id.clone(), Some("stop".to_owned()))
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    let stray_run_id = RunId::generate();
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| {
+            let mut stray = ProjectionStore::get_run(tx, task.child_run_id.as_ref().unwrap())?
+                .unwrap();
+            stray.id = stray_run_id.clone();
+            stray.ordinal = 2;
+            stray.status = RunStatus::Running;
+            stray.completed_at = None;
+            stray.error = None;
+            ProjectionStore::upsert_run(tx, &stray)
+        })
+        .unwrap();
+    }
+    settle_run(&orch, &task.child_thread_id, &stray_run_id, "stray result").await;
+    let still_cancelled = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(still_cancelled.status, RunStatus::Cancelled);
+    assert_eq!(still_cancelled.work_state, DelegatedTaskWorkState::Cancelled);
+    assert!(notification_statuses(&orch, &parent, &task.task_id).is_empty());
+
+    // A pre-existing Accepted receipt for the notification entry prevents duplicate wake even if mailbox is reset to pending.
+    let task2 = delegate_task(&orch, &parent, &parent_run, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &parent, &parent_run, "Parent idle").await;
+    settle_run(
+        &orch,
+        &task2.child_thread_id,
+        task2.child_run_id.as_ref().unwrap(),
+        "done",
+    )
+    .await;
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &task2.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Delivered
+    );
+    let run_count = orch.get_thread_detail(&parent).unwrap().unwrap().runs.len();
+    set_notification_status(&orch, &parent, &task2.task_id, "pending");
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &task2.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Skipped
+    );
+    assert_eq!(
+        notification_statuses(&orch, &parent, &task2.task_id),
+        vec!["delivered".to_owned()]
+    );
+    assert_eq!(
+        orch.get_thread_detail(&parent).unwrap().unwrap().runs.len(),
+        run_count
+    );
+}
+
+#[tokio::test]
+async fn delegated_delivery_respects_queue_held_and_existing_user_queue_priority() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let r1 = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, r1.clone(), "First", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    let task = delegate_task(&orch, &parent, &r1, DelegatedWakePolicy::OnComplete).await;
+
+    let user_queued = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, user_queued.clone(), "User follow-up", true).await,
+        CommandReceiptStatus::Accepted
+    );
+    // Interrupting r1 with a queued user follow-up sets queue_held = true and leaves parent idle/interrupted.
+    let interrupt_r = orch
+        .dispatch(OrchestrationCommand::RunInterrupt {
+            command_id: CommandId::generate(),
+            thread_id: parent.clone(),
+            run_id: Some(r1.clone()),
+            reason: None,
+            hold_queue: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(interrupt_r.status, CommandReceiptStatus::Accepted);
+    assert!(orch.get_thread_detail(&parent).unwrap().unwrap().thread.queue_held);
+
+    settle_run(
+        &orch,
+        &task.child_thread_id,
+        task.child_run_id.as_ref().unwrap(),
+        "Child done while held",
+    )
+    .await;
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &task.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Delivered
+    );
+
+    let after_deliver = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert!(after_deliver.thread.queue_held, "delivery must not clear queue_held");
+    assert!(
+        after_deliver.thread.active_run_id.is_none(),
+        "delivery must not start immediately while queue_held"
+    );
+    assert_eq!(after_deliver.runs.len(), 3);
+    assert_eq!(after_deliver.runs[1].id, user_queued);
+    assert_eq!(after_deliver.runs[1].status, RunStatus::Queued);
+    assert_eq!(after_deliver.runs[2].created_by, Actor::Agent);
+    assert_eq!(after_deliver.runs[2].status, RunStatus::Queued);
+
+    // Resuming the queue starts the user's queued message FIRST, and only after it settles starts the wake.
+    let resume_r = orch
+        .dispatch(OrchestrationCommand::QueueResume {
+            command_id: CommandId::generate(),
+            thread_id: parent.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(resume_r.status, CommandReceiptStatus::Accepted);
+    assert_eq!(
+        orch.get_thread_detail(&parent).unwrap().unwrap().thread.active_run_id,
+        Some(user_queued.clone())
+    );
+    let wake_id = after_deliver.runs[2].id.clone();
+    settle_run(&orch, &parent, &user_queued, "User turn done").await;
+    assert_eq!(
+        orch.get_thread_detail(&parent).unwrap().unwrap().thread.active_run_id,
+        Some(wake_id)
+    );
+}
+
+#[tokio::test]
+async fn delegated_delivery_queues_behind_user_message_when_parent_is_running() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let r1 = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, r1.clone(), "First", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    let task = delegate_task(&orch, &parent, &r1, DelegatedWakePolicy::OnComplete).await;
+    let user_queued = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, user_queued.clone(), "User queued", true).await,
+        CommandReceiptStatus::Accepted
+    );
+
+    settle_run(
+        &orch,
+        &task.child_thread_id,
+        task.child_run_id.as_ref().unwrap(),
+        "Child done while busy",
+    )
+    .await;
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &task.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Delivered
+    );
+
+    let after_deliver = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(after_deliver.thread.active_run_id, Some(r1.clone()));
+    assert_eq!(after_deliver.runs.len(), 3);
+    assert_eq!(after_deliver.runs[1].id, user_queued);
+    assert_eq!(after_deliver.runs[2].created_by, Actor::Agent);
+    let wake_id = after_deliver.runs[2].id.clone();
+
+    settle_run(&orch, &parent, &r1, "r1 done").await;
+    assert_eq!(
+        orch.get_thread_detail(&parent).unwrap().unwrap().thread.active_run_id,
+        Some(user_queued.clone())
+    );
+    settle_run(&orch, &parent, &user_queued, "user queued done").await;
+    assert_eq!(
+        orch.get_thread_detail(&parent).unwrap().unwrap().thread.active_run_id,
+        Some(wake_id)
+    );
+}
+
+#[tokio::test]
+async fn failed_child_delivery_keeps_failed_work_state_and_records_observer_run() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let r1 = RunId::generate();
+    assert_eq!(
+        send_user_message(&orch, &parent, r1.clone(), "Start", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    let task = delegate_task(&orch, &parent, &r1, DelegatedWakePolicy::OnComplete).await;
+    settle_run(&orch, &parent, &r1, "Parent idle").await;
+
+    orch.ingest_provider_event(ProviderEvent::TurnFailed {
+        thread_id: task.child_thread_id.clone(),
+        run_id: task.child_run_id.clone().unwrap(),
+        native_turn_id: None,
+        message: "boom".to_owned(),
+        code: None,
+        retryable: false,
+        failed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        orch.deliver_delegated_result(&parent, &task.task_id, None)
+            .await
+            .unwrap(),
+        DelegatedResultDeliveryOutcome::Delivered
+    );
+    let failed_task = orch.get_delegated_task(&task.task_id).unwrap().unwrap();
+    assert_eq!(failed_task.work_state, DelegatedTaskWorkState::Failed);
+    let obs_run = failed_task.observed_by_parent_run_id.expect("observer run");
+    let detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    assert_eq!(detail.thread.active_run_id, Some(obs_run));
+    assert!(detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage { text, .. } if text.contains("boom") && text.contains("failed")
+    )));
+}

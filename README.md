@@ -14,7 +14,7 @@
 
 - **Direct-IP & Peer-to-Peer**: Single-use pairing invites, scoped bearer sessions, server-to-server `PeerLinks`, cross-machine `delegate_task`, and workspace `ThreadHandoff` (no T3 Connect / cloud relay).
 - **Multi-Provider Support**: First-class Rust adapters for **Pi** (`pi --mode rpc`), **Codex** (`codex app-server`), and **Antigravity** (`agy acp`), with dynamic model discovery, reasoning/thinking effort controls, image/file attachments, custom stdio/HTTP MCP server injection, and token usage tracking.
-- **Orchestration-v2 Alignment**: Serialized `Orchestrator`, single-transaction SQLite `EventSink` (`command_receipts` + `effect_outbox`), parent/child delegation with optional Git worktree isolation, inline completion wakeups, `/goal` auto-continuation that waits for delegated result notifications, `/compact` context carry-over, 429 retry, and cross-restart active-thread recovery.
+- **Orchestration-v2 Alignment**: Serialized `Orchestrator`, single-transaction SQLite `EventSink` (`command_receipts` + `effect_outbox`), parent/child delegation with optional Git worktree isolation, inline completion wakeups, `/goal` auto-continuation that waits for delegated result notifications, `/compact` context carry-over, 429 retry, and restart recovery for eligible goals and delegated work.
 - **T3-Parity Workspace UI**: NSH Web + Desktop client with T3 Light/Dark theme tokens, collapsible `WorkGroups`, floating polymorphic composer (`Send` / `Stop` / `Steer` / `Queue`), searchable `ModelPicker` with favorites and docked effort panel, `BranchToolbar`, dynamic multi-surface right panel (`Changes`, `Files`, `Subagents` side-thread panes, `Terminal`, `Peers`), `CommandPalette`, and instant-apply `Settings`.
 - **Workspace & Automation**: Git worktrees, branch switching/discard, hidden-ref checkpoints & safe rollback, GitHub/Forgejo PR detection & CI watcher, jailed filesystem API, Unix PTY terminals, and a built-in 5-field cron `TaskScheduler`.
 
@@ -83,6 +83,8 @@ Provider executable paths are host-controlled by default. To let trusted full-ac
 Open `http://<HOST>:7319` in any browser (or run the native NSH client with `nsh run . --target linux`), enter the host, port, and one-time pairing code, and start working.
 
 ### 4. Zero-Downtime Rebuild & Restart (`systemd --user`)
+
+After restart, interrupted ordinary messages are not automatically resent. An unclaimed prompt stays in the held queue for explicit resume. Active goals and delegated tasks have separate recovery rules.
 
 When running under `cgear.service`, rebuild and cleanly restart with:
 

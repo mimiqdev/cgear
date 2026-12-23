@@ -2,6 +2,8 @@
 
 2026-12-22 · [上游 64c0efd6](https://github.com/pingdotgg/t3code/tree/64c0efd6cbbda6866586c0c70b358f1208014f77) · [模块及接口索引](inventory.md) · [功能差距和验收](coverage.md) · [Agent 编排与 MCP](orchestration.md)
 
+2026-12-23 [恢复与投递](orchestration.md)按普通运行、显式 Goal 和委派分别处理。恢复原生会话还要求目标适配器声明支持重启续接。
+
 **执行归属。** [NSH 入口](../../App.tsx) 只挂载[服务端工作台](../../RemoteWorkspace.tsx)。回环和异机共用 cgear-server，Agent 工具与用户操作共用 Rust 线程命令、权限和回执。
 
 本次以源码目录与声明全量清点、关键路径抽读、用户指南交叉核对。7 个应用、35 个包目录、46 个服务端一级目录、283 个 Rpc.make 和 104 个 Tool.make 是静态基线。没有把每个声明算成独立功能，也没有运行上游的全部客户端。下文区分上游行为、当前实现与建议。以下 S 代表 apps/server/src，O 代表 S/orchestration-v2，C 代表 packages/client-runtime/src。文件均可沿索引定位。

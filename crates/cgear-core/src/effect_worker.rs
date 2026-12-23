@@ -117,9 +117,7 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::event_sink::{InternalWrite, PendingEvent};
-use crate::orchestrator::{
-    Orchestrator, delegated_completion_text, format_delegated_completion_wake,
-};
+use crate::orchestrator::Orchestrator;
 use crate::projection::{ProjectionStore, ProviderSessionRecord, StoredOutboxEffect};
 use crate::settings_store::SettingsStore;
 use crate::workspace_hooks::CheckpointEngine;
@@ -1346,7 +1344,13 @@ impl ProviderSessionManager {
             anyhow::bail!("provider instance {provider_instance_id} is disabled");
         }
 
+        // A persisted handle is meaningful only to an adapter that can resume it.
+        let needs_handoff = resume_native_thread_id.is_some()
+            && !registered.adapter.capabilities().sessions.can_resume_after_restart;
+        let is_provider_switch = is_provider_switch || needs_handoff;
+        let resume_native_thread_id = if needs_handoff { None } else { resume_native_thread_id };
         let force_fresh_session = has_pending_compaction
+            || is_provider_switch
             || matches!(transition, ProviderSessionTransition::CreateWithHandoff);
         if force_fresh_session {
             input.native_thread_id = None;
@@ -1687,7 +1691,7 @@ pub struct ProviderRuntimeRecoveryService;
 
 impl ProviderRuntimeRecoveryService {
     /// Startup recovery: reconciles interrupted runtime state and enqueues automatic
-    /// restart continuations for eligible active threads (parent, `/goal`, and delegated children).
+    /// restart continuations for eligible explicit goals and delegated children.
     pub async fn recover_on_startup(orchestrator: &Orchestrator) -> Result<RecoverySummary> {
         let mut summary = reconcile_interrupted_state(orchestrator, RecoveryTrigger::Startup)?;
         summary.continued_threads = continue_interrupted_threads_on_startup(orchestrator).await?;
@@ -1714,21 +1718,41 @@ fn reconcile_interrupted_state(
     orchestrator.event_sink().write_internal_with(|tx| {
         let mut events = Vec::new();
 
-        // 1. Mark running runs and unstarted thread-active runs as interrupted, while preserving
-        //    queued follow-up user runs so waiting messages survive server restarts.
-        let thread_active_runs: HashMap<ThreadId, Option<RunId>> =
-            ProjectionStore::list_threads(tx, true)?
-                .into_iter()
-                .map(|t| (t.id, t.active_run_id))
-                .collect();
-        let active_runs = ProjectionStore::list_active_runs(tx)?;
-        for mut run in active_runs {
-            let is_thread_active_run = thread_active_runs
-                .get(&run.thread_id)
-                .and_then(Option::as_ref)
-                .is_some_and(|active_id| active_id == &run.id);
-            if run.status == RunStatus::Queued && !is_thread_active_run {
-                continue;
+        // Ordinary user work requires review on restart. Requeue only a start
+        // we know was never claimed. A lost acknowledgement is not proof of that.
+        let threads = ProjectionStore::list_threads(tx, true)?;
+        let shells: HashMap<_, _> = threads.iter().map(|t| (&t.id, t)).collect();
+        let mut held = std::collections::HashSet::new();
+        for mut run in ProjectionStore::list_active_runs(tx)? {
+            let Some(thread) = shells.get(&run.thread_id) else { continue };
+            let ordinary = thread.goal.is_none()
+                && thread.archived_at.is_none()
+                && !is_handoff_locked(thread)
+                && run.created_by == Actor::User;
+            if run.status == RunStatus::Queued {
+                if thread.active_run_id.as_ref() != Some(&run.id) {
+                    if ordinary {
+                        held.insert(run.thread_id.clone());
+                    }
+                    continue;
+                }
+                if ordinary && run.started_at.is_none() && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM effect_outbox
+                     WHERE thread_id = ?1 AND effect_type = 'startTurn'
+                       AND json_extract(payload_json, '$.runId') = ?2
+                       AND status = 'pending' AND attempt_count = 0)",
+                    params![run.thread_id.as_str(), run.id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    held.insert(run.thread_id.clone());
+                    run.queue_order = Some(0);
+                    events.push(PendingEvent {
+                        aggregate_kind: AggregateKind::Thread,
+                        stream_id: run.thread_id.to_string(),
+                        event: OrchestrationEvent::RunUpdated { run },
+                    });
+                    continue;
+                }
             }
             run.status = RunStatus::Interrupted;
             run.completed_at = Some(now.clone());
@@ -1749,7 +1773,6 @@ fn reconcile_interrupted_state(
         }
 
         // 2. Mark threads that were running/waiting_approval or holding active_run_id.
-        let threads = ProjectionStore::list_threads(tx, true)?;
         for mut thread in threads {
             let pending_reqs = ProjectionStore::list_pending_requests(tx, &thread.id)?;
             for mut req in pending_reqs {
@@ -1801,6 +1824,7 @@ fn reconcile_interrupted_state(
                         &now,
                     )?;
                 }
+                thread.queue_held |= held.contains(&thread.id);
                 thread.active_run_id = None;
                 thread.pending_request_count = 0;
                 thread.status = ThreadStatus::Interrupted;
@@ -1830,6 +1854,21 @@ fn reconcile_interrupted_state(
              WHERE status = 'running'
                AND effect_type IN ('deliverDelegatedResult', 'notifyDelegatedQuestion', 'captureCheckpoint')",
             params![now.as_str()],
+        )?;
+        // Reset orphaned in-flight delegated result claims so retried effects can deliver them.
+        tx.execute(
+            "UPDATE notification_mailbox
+             SET status = 'pending'
+             WHERE status = 'claimed'
+               AND source_kind = 'delegated_task'
+               AND EXISTS (
+                   SELECT 1 FROM effect_outbox e
+                   WHERE e.thread_id = notification_mailbox.thread_id
+                     AND e.effect_type = 'deliverDelegatedResult'
+                     AND e.status IN ('pending', 'running')
+                     AND json_extract(e.payload_json, '$.taskId') = notification_mailbox.source_id
+               )",
+            [],
         )?;
         summary.settled_effects = affected_effects;
 
@@ -1884,6 +1923,7 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
                 continue;
             }
             if thread.status != ThreadStatus::Interrupted
+                || thread.queue_held
                 || thread.last_error.as_deref() != Some(RESTART_INTERRUPTED_REASON)
                 || thread.active_run_id.is_some()
             {
@@ -1914,6 +1954,9 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
                 }
                 None => None,
             };
+            if thread.goal.is_none() && delegated_task_id.is_none() {
+                continue;
+            }
             candidates.push(RestartContinuationCandidate {
                 thread_id: thread.id,
                 goal_objective: thread
@@ -2544,118 +2587,23 @@ async fn execute_effect(
             task_id,
             ..
         } => {
-            let claimed = {
-                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-                db.transaction(|tx| -> Result<_> {
-                    ProjectionStore::claim_notification_for_source(
-                        tx,
-                        parent_thread_id,
-                        "delegated_task",
-                        task_id.as_str(),
-                    )
-                })?
-            };
-            let Some(entry) = claimed else {
-                return Ok(EffectOutcome::Completed);
-            };
-
-            let (parent_thread, task, already_delivered) = {
-                let db = orchestrator.db().lock().expect("database mutex poisoned");
-                let conn = db.connection();
-                let parent = ProjectionStore::get_thread_shell(conn, parent_thread_id)?;
-                let task = ProjectionStore::get_delegated_task(conn, task_id)?;
-                // Failed results still need a wake. Recheck policy in case it
-                // changed between completion and the mailbox claim.
-                let delivered = match &task {
-                    Some(t) => {
-                        matches!(
-                            t.work_state,
-                            DelegatedTaskWorkState::Completed | DelegatedTaskWorkState::Cancelled
-                        ) || !ProjectionStore::should_wake_for_result(conn, t)?
-                    }
-                    None => false,
-                };
-                (parent, task, delivered)
-            };
-
-            if already_delivered {
-                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-                db.transaction(|tx| -> Result<()> {
-                    ProjectionStore::mark_notification_delivered(tx, &entry.id, &IsoDateTime::now())
-                })?;
-                return Ok(EffectOutcome::Completed);
-            }
-
-            let is_result_available = task
-                .as_ref()
-                .is_some_and(|t| t.work_state == DelegatedTaskWorkState::ResultAvailable);
-            let child_thread_id = task.as_ref().map(|t| t.child_thread_id.clone());
-            let text = task
-                .as_ref()
-                .map(format_delegated_completion_wake)
-                .unwrap_or_else(|| delegated_completion_text(task_id));
-            let mut steered = false;
-
-            let mut observer_run_id: Option<RunId> = None;
-
-            if let Some(parent) = parent_thread
-                && let Some(active_run_id) = parent.active_run_id
-                && parent.status == ThreadStatus::Running
-                && let Some((_, adapter)) = session_manager.get_active(parent_thread_id).await
-                && adapter.capabilities().turns.supports_active_steering
-            {
-                let receipt = orchestrator
-                    .dispatch(OrchestrationCommand::RunSteer {
-                        command_id: cgear_contracts::CommandId::generate(),
-                        thread_id: parent_thread_id.clone(),
-                        target_run_id: active_run_id.clone(),
-                        text: text.clone(),
-                        created_by: Actor::Agent,
-                        creation_source: CreationSource::Server,
-                    })
-                    .await?;
-                if receipt.status == cgear_contracts::CommandReceiptStatus::Accepted {
-                    steered = true;
-                    observer_run_id = Some(active_run_id);
-                }
-            }
-
-            if !steered {
-                let wake_run_id = RunId::generate();
-                orchestrator
-                    .dispatch(OrchestrationCommand::RunSendMessage {
-                        command_id: cgear_contracts::CommandId::generate(),
-                        thread_id: parent_thread_id.clone(),
-                        run_id: wake_run_id.clone(),
-                        text,
-                        created_by: Actor::Agent,
-                        creation_source: CreationSource::Server,
-                        sender_thread_id: child_thread_id,
-                        model_selection: None,
-                        queue_if_running: true,
-                        attachments: Vec::new(),
-                    })
-                    .await?;
-                observer_run_id = Some(wake_run_id);
-            }
-
-            let now = IsoDateTime::now();
-            {
-                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-                db.transaction(|tx| -> Result<()> {
-                    ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)
-                })?;
-            }
-
-            if is_result_available {
-                orchestrator
-                    .mark_delegated_task_delivered_by(task_id, observer_run_id.as_ref())
-                    .await?;
-            } else if let Some(ref obs_run) = observer_run_id {
-                orchestrator
-                    .mark_delegated_task_observed(task_id, obs_run)
-                    .await?;
-            }
+            let steerable_session_id = session_manager
+                .get_active(parent_thread_id)
+                .await
+                .and_then(|(sid, adapter)| {
+                    adapter
+                        .capabilities()
+                        .turns
+                        .supports_active_steering
+                        .then_some(sid)
+                });
+            orchestrator
+                .deliver_delegated_result(
+                    parent_thread_id,
+                    task_id,
+                    steerable_session_id.as_ref(),
+                )
+                .await?;
             Ok(EffectOutcome::Completed)
         }
         OutboxEffect::NotifyDelegatedQuestion {

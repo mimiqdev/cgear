@@ -893,14 +893,6 @@ impl OrchestratorMcpService {
                 {
                     task = updated;
                 }
-            } else if task.observed_by_parent_run_id.is_none()
-                && let Some(updated) = self
-                    .orchestrator
-                    .mark_delegated_task_observed(&task_id, &self.scope.parent_run_id)
-                    .await
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
-            {
-                task = updated;
             }
             return serde_json::to_value(&task).map_err(|e| McpToolError::internal(e.to_string()));
         }

@@ -676,7 +676,7 @@ async fn phase5_settings_mcp_scheduler_sessions_and_mcp_tool() {
     assert!(page["totalItemCount"].as_u64().unwrap() >= 1);
     assert!(!page["items"].as_array().unwrap().is_empty());
 
-    // MCP delegate_task supports wakePolicy: "silent" and task_status stamps observedByParentRunId.
+    // MCP delegate_task supports wakePolicy: "silent" and only reading the result acknowledges it.
     let delegated = mcp_call_tool(
         addr,
         &mcp_token,
@@ -704,12 +704,22 @@ async fn phase5_settings_mcp_scheduler_sessions_and_mcp_tool() {
     )
     .await;
     assert_eq!(status_res["isError"], false, "task_status failed: {status_res}");
-    assert!(
-        status_res["structuredContent"]["observedByParentRunId"]
-            .as_str()
-            .is_some(),
-        "task_status must stamp observedByParentRunId: {status_res}"
-    );
+    let task = &status_res["structuredContent"];
+    assert!(task["observedByParentRunId"].is_null(), "progress lookup acknowledged the result");
+    orchestrator.ingest_provider_event(cgear_contracts::ProviderEvent::TurnSettled {
+        thread_id: ThreadId::new(task["childThreadId"].as_str().unwrap()),
+        run_id: RunId::new(task["childRunId"].as_str().unwrap()),
+        native_turn_id: None,
+        summary: Some("quiet child finished".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    }).await.unwrap();
+    for id in [22, 23] {
+        let result = mcp_call_tool(addr, &mcp_token, id, "task_status", json!({
+            "taskId": delegated_task_id,
+        })).await;
+        assert_eq!(result["structuredContent"]["observedByParentRunId"], _run1.as_str(), "{result}");
+    }
 
     // One-shot task fires on scheduler tick and disables itself.
     let (status, body) = http_request(

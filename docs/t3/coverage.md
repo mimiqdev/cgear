@@ -2,7 +2,7 @@
 
 ## 本轮复核
 
-2026-12-23 阶段 1 的 19 项均已有局部实测记录。新增 [A21 远端线程](audit/a21-batch1.md)、[A49 上下文压缩](audit/a49-batch1.md) 和 [A51 额度恢复](audit/a51-batch1.md)。仍需联合验收双客户端审批、重启后的回执与执行次数、委派结果投递。独立远端审批界面、后台预制摘要与跨重启额度定时器仍有缺口。
+2026-12-23 阶段 1 的 19 项均已有局部实测记录。新增 [A21 远端线程](audit/a21-batch1.md)、[A49 上下文压缩](audit/a49-batch1.md) 和 [A51 额度恢复](audit/a51-batch1.md)。[双客户端审批](audit/phase1-approval-batch1.md)已验证并发单次投递，[磁盘重开](audit/phase1-restart-batch1.md)已核对回执与执行次数，[委派回执](audit/a24-batch1.md)已验证防重复投递。独立远端审批界面、后台预制摘要与跨重启额度定时器仍有缺口。
 
 - `cargo test --offline --workspace -- --test-threads=1` 通过 209 项，无编译警告。按配置跳过 `real_codex_probe_status_and_list_models`，需要已登录的真实 CLI。A49 单独复跑 9 项未重复计数。
 - NSH 类型检查、84 项测试、Web 打包成功。隔离 release 服务与 Chromium 共 45 步通过，证据为 `2026-12-23T11-28-49-840Z` 的 API（9dde6ff5）、输入框（64d518bb）、交接（6b0f4bc0）、重配（4684eb8b）。远端同环境判断顺序最后收紧，重新运行 NSH 测试和打包，远端审批未做浏览器实测。

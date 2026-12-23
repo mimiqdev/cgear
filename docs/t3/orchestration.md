@@ -4,6 +4,10 @@
 
 **移植目标**。同一任务从 NSH 或受管 Agent 发起，都应在同一线程树里出现，受同一权限机制管理。用户换到另一台设备能接着审批、发消息、看结果或停止。提供方无需修改自身源码，需要具备可配置的 MCP、桥接或扩展入口。没有这些能力时明确标为不支持。
 
+## 重启和委派回执（2026-12-23）
+
+普通运行中断后等待用户处理。未认领的原消息暂停在队首，恢复时沿用原运行 ID。暂停队列阻止自动续跑。MCP 查询工作进度不确认结果。委派结果投递时，父轮消息或引导、任务状态、邮箱和命令回执同事务提交，回执指向末条事件。服务商实际接收需另查出箱结果。见 [A24](audit/a24-batch1.md) 和[重启测试](audit/phase1-restart-batch1.md)。
+
 ## Goal 等待子任务（2026-12-23）
 
 对照 T3 Code `739704f1` 的 `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts`（goalHolds）和 `packages/contracts/src/orchestrationV2.ts`（delegated_task.wake-policy）。C-Gear 在 Rust 编排层统一处理服务端 Goal 续跑。提供方自行续跑的机制独立于此规则。
