@@ -73,6 +73,21 @@ import type {
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
 import {
+  findNavigationStep,
+  isNavigationTargetNavigable,
+  MAX_NAVIGATION_HISTORY,
+  pruneDeletedNavigationEntries,
+  pruneNavigationForEnvironment,
+  pushNavigationEntry,
+  resolveNavigationTarget,
+  type NavigationDirection,
+  type NavigationEvent,
+  type NavigationHistoryState,
+  type NavigationResolution,
+  type NavigationStep,
+  type NavigationTarget,
+} from "./navigationHistory";
+import {
   adoptThreadHandoff as adoptThreadHandoffHttp,
   browseFilesystem as browseFilesystemHttp,
   buildAttachmentUrl,
@@ -324,8 +339,6 @@ const IDLE_MODEL_CATALOG_STATUS: ModelCatalogStatus = {
   updatedAt: null,
 };
 
-const MAX_NAVIGATION_HISTORY = 50;
-
 function errorMessageOf(error: unknown): string {
   if (error instanceof Error) {
     return error.message !== "" ? error.message : error.name;
@@ -383,14 +396,6 @@ function cloneProviderDescriptor(
   };
 }
 
-function sameNavigationEntry(a: NavigationEntry, b: NavigationEntry): boolean {
-  return (
-    a.environmentId === b.environmentId &&
-    a.projectId === b.projectId &&
-    a.threadId === b.threadId
-  );
-}
-
 function targetOf(saved: SavedEnvironment): DirectTarget {
   return { host: saved.host, port: saved.port, useTls: saved.useTls };
 }
@@ -435,6 +440,9 @@ export class ClientRegistry {
   >({});
   readonly canGoBack: Accessor<boolean>;
   readonly canGoForward: Accessor<boolean>;
+  readonly lastNavigationEvent: Signal<NavigationEvent | null> = signal<NavigationEvent | null>(
+    null,
+  );
   readonly draftRevision: Signal<number> = signal<number>(0);
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
@@ -453,6 +461,7 @@ export class ClientRegistry {
   private readonly projectModelWriteSeq = new Map<string, number>();
   private readonly navHistory = signal<NavigationEntry[]>([]);
   private readonly navIndex = signal<number>(-1);
+  private navEventSeq = 0;
   private isTraversingHistory = false;
   private readonly projectModelsByEnv = signal<
     Record<EnvironmentId, Record<ProjectId, ModelSelection>>
@@ -479,12 +488,8 @@ export class ClientRegistry {
       if (environmentId === null) return null;
       return this.connections.get(environmentId)?.store ?? null;
     });
-    this.canGoBack = computed(() => this.navIndex() > 0);
-    this.canGoForward = computed(() => {
-      const idx = this.navIndex();
-      const len = this.navHistory().length;
-      return idx >= 0 && idx < len - 1;
-    });
+    this.canGoBack = computed(() => this.findHistoryStep("back") !== null);
+    this.canGoForward = computed(() => this.findHistoryStep("forward") !== null);
   }
 
   /** Loads persisted environments, drafts, and selection, then starts supervisors. */
@@ -861,9 +866,11 @@ export class ClientRegistry {
       if (wasActive) {
         this.lastSelection = { environmentId: null, projectId: null, threadId: null };
         await saveLastSelection(this.lastSelection);
-        const next = this.environments()[0];
-        if (next !== undefined) {
-          this.selectEnvironment(next.environmentId);
+        if (!this.restoreSurvivingHistoryEntry()) {
+          const next = this.environments()[0];
+          if (next !== undefined) {
+            this.selectEnvironment(next.environmentId);
+          }
         }
       }
     });
@@ -918,9 +925,11 @@ export class ClientRegistry {
       if (wasActive) {
         this.lastSelection = { environmentId: null, projectId: null, threadId: null };
         await saveLastSelection(this.lastSelection);
-        const next = this.environments()[0];
-        if (next !== undefined) {
-          this.selectEnvironment(next.environmentId);
+        if (!this.restoreSurvivingHistoryEntry()) {
+          const next = this.environments()[0];
+          if (next !== undefined) {
+            this.selectEnvironment(next.environmentId);
+          }
         }
       }
     });
@@ -979,30 +988,124 @@ export class ClientRegistry {
     this.applySelection(environmentId, projectId, threadId);
   }
 
+  getNavigationSnapshot(): NavigationHistoryState {
+    const entries = this.navHistory().map((entry) => ({ ...entry }));
+    return { entries, index: this.navIndex() };
+  }
+
+  getNavigationEntryAt(direction: NavigationDirection): NavigationEntry | null {
+    const step = this.findHistoryStep(direction);
+    return step !== null ? { ...step.entry } : null;
+  }
+
+  pruneDeletedNavigationTargets(): number {
+    const state: NavigationHistoryState = {
+      entries: this.navHistory(),
+      index: this.navIndex(),
+    };
+    const { state: next, removedCount } = pruneDeletedNavigationEntries(state, (entry) =>
+      this.resolveNavigationEntry(entry),
+    );
+    if (removedCount === 0) return 0;
+    batch(() => {
+      this.navHistory.set([...next.entries]);
+      this.navIndex.set(next.index);
+    });
+    return removedCount;
+  }
+
   goBack(): boolean {
-    const history = this.navHistory();
-    let idx = this.navIndex();
-    while (idx > 0) {
-      idx -= 1;
-      const entry = history[idx];
-      if (entry !== undefined && this.connections.has(entry.environmentId)) {
-        this.traverseHistoryTo(idx, entry);
-        return true;
-      }
-    }
-    return false;
+    return this.stepHistory("back");
   }
 
   goForward(): boolean {
-    const history = this.navHistory();
-    let idx = this.navIndex();
-    while (idx >= 0 && idx < history.length - 1) {
-      idx += 1;
-      const entry = history[idx];
-      if (entry !== undefined && this.connections.has(entry.environmentId)) {
-        this.traverseHistoryTo(idx, entry);
+    return this.stepHistory("forward");
+  }
+
+  private stepHistory(direction: NavigationDirection): boolean {
+    const step = this.findHistoryStep(direction);
+    if (step === null) return false;
+    const fromEnv = this.activeEnvironmentId();
+    const from: NavigationTarget | null =
+      fromEnv !== null
+        ? {
+            environmentId: fromEnv,
+            projectId: this.activeProjectId(),
+            threadId: this.activeThreadId(),
+          }
+        : null;
+    this.traverseHistoryTo(step.index, step.entry);
+    this.navEventSeq += 1;
+    this.lastNavigationEvent.set({
+      seq: this.navEventSeq,
+      direction,
+      from,
+      to: { ...step.entry },
+      skipped: step.skipped,
+      skippedTargets: step.skippedTargets.map((target) => ({ ...target })),
+    });
+    return true;
+  }
+
+  private resolveNavigationEntry(entry: NavigationTarget): NavigationResolution {
+    this.connectionsRevision();
+    const connection = this.connections.get(entry.environmentId);
+    if (connection === undefined) {
+      return resolveNavigationTarget(entry, null);
+    }
+    const projects = connection.store.projects();
+    const threads = connection.store.threads();
+    const shellSeq = connection.store.shellSeq();
+    return resolveNavigationTarget(entry, {
+      shellReady: shellSeq > 0 || projects.length > 0 || threads.length > 0,
+      projects,
+      threads,
+    });
+  }
+
+  private findHistoryStep(direction: NavigationDirection): NavigationStep | null {
+    const state: NavigationHistoryState = {
+      entries: this.navHistory(),
+      index: this.navIndex(),
+    };
+    const activeEnv = this.activeEnvironmentId();
+    const currentTarget: NavigationTarget | null =
+      activeEnv !== null
+        ? {
+            environmentId: activeEnv,
+            projectId: this.activeProjectId(),
+            threadId: this.activeThreadId(),
+          }
+        : null;
+    return findNavigationStep(
+      state,
+      direction,
+      (entry) => this.resolveNavigationEntry(entry),
+      currentTarget,
+    );
+  }
+
+  private restoreSurvivingHistoryEntry(): boolean {
+    const entries = this.navHistory();
+    const index = this.navIndex();
+    if (entries.length === 0 || index < 0 || index >= entries.length) return false;
+    const current = entries[index];
+    if (current !== undefined) {
+      const resolved = this.resolveNavigationEntry(current);
+      if (isNavigationTargetNavigable(resolved.status)) {
+        this.traverseHistoryTo(index, resolved.target);
         return true;
       }
+    }
+    const back = this.findHistoryStep("back");
+    if (back !== null) {
+      this.traverseHistoryTo(back.index, back.entry);
+      return true;
+    }
+    const forward = this.findHistoryStep("forward");
+    if (forward !== null) {
+      this.traverseHistoryTo(forward.index, forward.entry);
+      return true;
     }
     return false;
   }
@@ -1019,45 +1122,36 @@ export class ClientRegistry {
 
   private pushNavigationHistory(entry: NavigationEntry): void {
     if (this.isTraversingHistory) return;
-    const history = this.navHistory();
-    const index = this.navIndex();
-    const current = index >= 0 && index < history.length ? history[index] : undefined;
-    if (current !== undefined && sameNavigationEntry(current, entry)) return;
-
-    const base = index >= 0 ? history.slice(0, index + 1) : [];
-    base.push(entry);
-    const trimmed =
-      base.length > MAX_NAVIGATION_HISTORY
-        ? base.slice(base.length - MAX_NAVIGATION_HISTORY)
-        : base;
+    const current: NavigationHistoryState = {
+      entries: this.navHistory(),
+      index: this.navIndex(),
+    };
+    const next = pushNavigationEntry(current, entry, MAX_NAVIGATION_HISTORY);
+    if (next === current) return;
     batch(() => {
-      this.navHistory.set(trimmed);
-      this.navIndex.set(trimmed.length - 1);
+      this.navHistory.set([...next.entries]);
+      this.navIndex.set(next.index);
     });
   }
 
   private pruneNavigationHistoryForEnvironment(environmentId: EnvironmentId): void {
-    const history = this.navHistory();
-    if (history.length === 0) return;
-    const currentIndex = this.navIndex();
-    let removedBeforeOrAt = 0;
-    const filtered: NavigationEntry[] = [];
-    for (let i = 0; i < history.length; i += 1) {
-      const entry = history[i]!;
-      if (entry.environmentId === environmentId) {
-        if (i <= currentIndex) removedBeforeOrAt += 1;
-        continue;
-      }
-      filtered.push(entry);
+    const lastEvent = this.lastNavigationEvent();
+    if (
+      lastEvent !== null &&
+      (lastEvent.to.environmentId === environmentId ||
+        lastEvent.from?.environmentId === environmentId)
+    ) {
+      this.lastNavigationEvent.set(null);
     }
-    if (filtered.length === history.length) return;
-    const nextIndex =
-      filtered.length === 0
-        ? -1
-        : Math.max(0, Math.min(filtered.length - 1, currentIndex - removedBeforeOrAt));
+    const current: NavigationHistoryState = {
+      entries: this.navHistory(),
+      index: this.navIndex(),
+    };
+    const next = pruneNavigationForEnvironment(current, environmentId);
+    if (next === current) return;
     batch(() => {
-      this.navHistory.set(filtered);
-      this.navIndex.set(nextIndex);
+      this.navHistory.set([...next.entries]);
+      this.navIndex.set(next.index);
     });
   }
 

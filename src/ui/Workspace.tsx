@@ -4,6 +4,17 @@ import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { clientRegistry } from "../runtime";
+import {
+  createNavigationFocusMemory,
+  detectNavigationFocusHint,
+  formatSkippedNavigationMessage,
+  isEditableElementLike,
+  resolveNavigationShortcutAction,
+  type FocusableHintElementLike,
+  type NavigationDirection,
+  type NavigationEvent,
+  type NavigationTarget,
+} from "../runtime/navigationHistory";
 import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
 import { clearComposerCache } from "./composerDraftState";
@@ -38,7 +49,9 @@ import {
   clearSidebarWidth,
   computeWorkspaceLayout,
   createRightPanelSessionCache,
+  isElementFocusableOutside,
   observePrefersReducedMotion,
+  queryDomTestIdElement,
   readInitialPanelAnimationDurationMs,
   readInitialRightPanelOpen,
   readInitialRightPanelWidth,
@@ -161,6 +174,45 @@ export function Workspace(props: WorkspaceProps) {
   let inspectorFocusWithin = false;
   let focusedEditor: InputRef | null = null;
 
+  const handleContainerFocusOut = (
+    containerRef: () => FocusableElementLike | null,
+    setWithin: (value: boolean) => void,
+  ) => {
+    queueMicrotask(() => {
+      const currentContainer = containerRef();
+      const active = captureDomActiveElement();
+      if (
+        active !== null &&
+        currentContainer !== null &&
+        typeof currentContainer.contains === "function"
+      ) {
+        try {
+          if (currentContainer.contains(active)) {
+            setWithin(true);
+            return;
+          }
+        } catch {
+          // Ignore non-DOM element errors.
+        }
+      }
+      setWithin(false);
+    });
+  };
+
+  const captureOriginOutside = (
+    closingContainer: FocusableElementLike | null,
+    inheritedOrigin: FocusableElementLike | null,
+  ): FocusableElementLike | null => {
+    const active = captureDomActiveElement();
+    if (active !== null && isElementFocusableOutside(active, closingContainer)) {
+      return active;
+    }
+    if (inheritedOrigin !== null && isElementFocusableOutside(inheritedOrigin, closingContainer)) {
+      return inheritedOrigin;
+    }
+    return null;
+  };
+
   const restoreFromSidebar = (forceRestore = false) => {
     const shouldRestore = forceRestore || sidebarFocusWithin;
     const origin = sidebarFocusOrigin;
@@ -207,8 +259,16 @@ export function Workspace(props: WorkspaceProps) {
   const setSidebarOpen = (open: boolean) => {
     if (compact()) {
       if (open) {
-        if (overlayInspectorOpen()) overlayInspectorOpen.set(false);
-        sidebarFocusOrigin = captureDomActiveElement();
+        const hadInspectorOverlay = overlayInspectorOpen();
+        const origin = hadInspectorOverlay
+          ? captureOriginOutside(inspectorContainer, inspectorFocusOrigin)
+          : captureDomActiveElement();
+        if (hadInspectorOverlay) {
+          overlayInspectorOpen.set(false);
+          inspectorMaximized.set(false);
+          inspectorFocusOrigin = null;
+        }
+        sidebarFocusOrigin = origin;
         mobileSidebarOpen.set(true);
       } else {
         closeMobileSidebar(true);
@@ -220,7 +280,13 @@ export function Workspace(props: WorkspaceProps) {
       desktopSidebarOpen.set(true);
       writeSidebarOpen(true, storage);
     } else {
-      const hadFocus = sidebarFocusWithin;
+      const active = captureDomActiveElement();
+      const hadFocus =
+        sidebarFocusWithin ||
+        (sidebarContainer !== null &&
+          typeof sidebarContainer.contains === "function" &&
+          active !== null &&
+          sidebarContainer.contains(active));
       desktopSidebarOpen.set(false);
       writeSidebarOpen(false, storage);
       if (hadFocus) restoreFromSidebar(true);
@@ -229,9 +295,16 @@ export function Workspace(props: WorkspaceProps) {
 
   const openInspector = () => {
     if (layout().inspectorMode === "overlay") {
-      if (mobileSidebarOpen()) mobileSidebarOpen.set(false);
+      const hadMobileSidebar = mobileSidebarOpen();
+      const origin = hadMobileSidebar
+        ? captureOriginOutside(sidebarContainer, sidebarFocusOrigin)
+        : captureDomActiveElement();
+      if (hadMobileSidebar) {
+        mobileSidebarOpen.set(false);
+        sidebarFocusOrigin = null;
+      }
       if (!overlayInspectorOpen()) {
-        inspectorFocusOrigin = captureDomActiveElement();
+        inspectorFocusOrigin = origin;
         overlayInspectorOpen.set(true);
       }
       return;
@@ -385,23 +458,164 @@ export function Workspace(props: WorkspaceProps) {
       if (!current.has(id)) {
         clearComposerCache(registry, id);
         citationsByContext.update((prev) => pruneCitationsForEnvironment(prev, id));
+        navFocusMemory.deleteEnvironment(id);
       }
     }
     previousEnvironments = current;
   });
+
+  let lastSeenNavEventSeq = registry.lastNavigationEvent()?.seq ?? 0;
+  effect(() => {
+    const event = registry.lastNavigationEvent();
+    if (event === null || event.seq === lastSeenNavEventSeq) return;
+    lastSeenNavEventSeq = event.seq;
+    showSkippedNavBanner(event.skipped);
+    // Sidebar owns focus for button navigation, including disabled boundaries.
+    if (pendingShortcut) scheduleNavigationFocusRestore(event);
+    pendingShortcut = false;
+  });
   const initError = signal<string | null>(null);
+  const skippedNavBanner = signal<string | null>(null);
+  let skippedNavTimer: ReturnType<typeof setTimeout> | null = null;
+  const navFocusMemory = createNavigationFocusMemory();
+  let navFocusRestoreSeq = 0;
+  let pendingShortcut = false;
+  let navShortcutHandledInTick = false;
+
+  const isAnyDialogOpen = () =>
+    commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen();
+
+  const clearSkippedNavTimer = () => {
+    if (skippedNavTimer !== null) {
+      clearTimeout(skippedNavTimer);
+      skippedNavTimer = null;
+    }
+  };
+  cleanup(clearSkippedNavTimer);
+
+  const dismissSkippedNavBanner = () => {
+    clearSkippedNavTimer();
+    skippedNavBanner.set(null);
+  };
+
+  const showSkippedNavBanner = (skipped: number) => {
+    const message = formatSkippedNavigationMessage(skipped);
+    clearSkippedNavTimer();
+    skippedNavBanner.set(message);
+    if (message !== null) {
+      skippedNavTimer = setTimeout(() => {
+        skippedNavTimer = null;
+        skippedNavBanner.set(null);
+      }, 4000);
+    }
+  };
+
+  const getCurrentNavTarget = (): NavigationTarget | null => {
+    const environmentId = registry.activeEnvironmentId();
+    if (environmentId === null) return null;
+    return {
+      environmentId,
+      projectId: registry.activeProjectId(),
+      threadId: registry.activeThreadId(),
+    };
+  };
+
+  const rememberCurrentNavFocus = (element: FocusableElementLike | null = captureDomActiveElement()) => {
+    if (isAnyDialogOpen()) return;
+    const target = getCurrentNavTarget();
+    if (target === null) return;
+    const hint = detectNavigationFocusHint(element as FocusableHintElementLike | null);
+    if (hint !== null) {
+      navFocusMemory.remember(target, hint);
+    }
+  };
+
+  const cancelPendingNavFocusRestore = () => {
+    navFocusRestoreSeq += 1;
+  };
+
+  const scheduleNavigationFocusRestore = (event: NavigationEvent) => {
+    const seq = ++navFocusRestoreSeq;
+    queueMicrotask(() => {
+      if (seq !== navFocusRestoreSeq) return;
+      if (isAnyDialogOpen() || layout().mobileSidebarVisible || layout().overlayInspectorVisible) {
+        return;
+      }
+
+      const remembered = navFocusMemory.get(event.to);
+      if (remembered?.testId) {
+        const rememberedEl = queryDomTestIdElement(remembered.testId);
+        if (isElementFocusableOutside(rememberedEl, null)) {
+          restoreWorkspaceFocus({
+            origin: rememberedEl,
+            fallbackTestId: sidebarOpen() ? "toggle-inspector" : "workspace-show-sidebar",
+            editor: event.to.threadId !== null ? focusedEditor : null,
+          });
+          return;
+        }
+      }
+
+      if (event.to.threadId !== null && (remembered === null || remembered.area === "composer")) {
+        if (focusedEditor !== null) {
+          try {
+            focusedEditor.focus();
+            return;
+          } catch {
+            // Fall through to fallback control.
+          }
+        }
+      }
+
+      restoreWorkspaceFocus({
+        fallbackTestId: sidebarOpen() ? "toggle-inspector" : "workspace-show-sidebar",
+        editor: event.to.threadId !== null ? focusedEditor : null,
+      });
+    });
+  };
+
+  const performHistoryNavigation = (direction: NavigationDirection): boolean => {
+    rememberCurrentNavFocus();
+    pendingShortcut = true;
+    const moved = direction === "back" ? registry.goBack() : registry.goForward();
+    if (!moved) pendingShortcut = false;
+    return moved;
+  };
+
+  const closeOverlaysForDialog = () => {
+    if (mobileSidebarOpen()) {
+      mobileSidebarOpen.set(false);
+      sidebarFocusOrigin = null;
+    }
+  };
+
+  const openPairingDialog = () => {
+    closeOverlaysForDialog();
+    pairingOpen.set(true);
+  };
+
+  const openCommandPaletteDialog = () => {
+    closeOverlaysForDialog();
+    commandPaletteOpen.set(true);
+  };
+
+  const openHandoffDialog = () => {
+    closeOverlaysForDialog();
+    handoffOpen.set(true);
+  };
 
   const openAddProject = () => {
     openAddProjectCounter.update((value) => value + 1);
   };
 
   const openProjectSettings = (projectId: ProjectId) => {
+    closeOverlaysForDialog();
     settingsInitialSection.set("projects");
     settingsInitialProjectId.set(projectId);
     settingsOpen.set(true);
   };
 
   const openGeneralSettings = () => {
+    closeOverlaysForDialog();
     settingsInitialSection.set(undefined);
     settingsInitialProjectId.set(null);
     settingsOpen.set(true);
@@ -434,12 +648,23 @@ export function Workspace(props: WorkspaceProps) {
   };
 
   let lastCompact = layout().compact;
+  let lastMobileEnvId = registry.activeEnvironmentId();
+  let lastMobileProjectId = registry.activeProjectId();
   let lastMobileThreadId = registry.activeThreadId();
   effect(() => {
+    const activeEnvId = registry.activeEnvironmentId();
+    const activeProjectId = registry.activeProjectId();
     const activeId = registry.activeThreadId();
     const isCompact = compact();
-    if (activeId !== lastMobileThreadId || isCompact !== lastCompact) {
+    if (
+      activeEnvId !== lastMobileEnvId ||
+      activeProjectId !== lastMobileProjectId ||
+      activeId !== lastMobileThreadId ||
+      isCompact !== lastCompact
+    ) {
       const compactChanged = isCompact !== lastCompact;
+      lastMobileEnvId = activeEnvId;
+      lastMobileProjectId = activeProjectId;
       lastMobileThreadId = activeId;
       lastCompact = isCompact;
       if (untracked(() => mobileSidebarOpen())) {
@@ -491,16 +716,67 @@ export function Workspace(props: WorkspaceProps) {
     const action = resolveEscapeOverlayAction({
       mobileSidebarVisible: layout().mobileSidebarVisible,
       overlayInspectorVisible: layout().overlayInspectorVisible,
-      dialogOpen: commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen(),
+      dialogOpen: isAnyDialogOpen(),
       citationEditorOpen: citationEditorOpen(),
     });
     if (action === "close-mobile-sidebar" || action === "close-inspector-overlay") {
       return keymap.bind("escape", () => {
         if (action === "close-mobile-sidebar") closeMobileSidebar(true);
         else closeInspectorOverlay(true);
-      }, { when: "notEditing" });
+      }, { when: "notEditing", repeat: false });
     }
   });
+
+  // Back/forward navigation shortcuts via NSH keymap.
+  const runNavShortcut = (direction: NavigationDirection) => {
+    if (
+      isAnyDialogOpen() ||
+      layout().mobileSidebarVisible ||
+      layout().overlayInspectorVisible ||
+      citationEditorOpen()
+    ) {
+      return;
+    }
+    if (navShortcutHandledInTick) return;
+    navShortcutHandledInTick = true;
+    queueMicrotask(() => {
+      navShortcutHandledInTick = false;
+    });
+    performHistoryNavigation(direction);
+  };
+  cleanup(keymap.bind("alt+left", () => runNavShortcut("back"), { when: "notEditing", repeat: false }));
+  cleanup(keymap.bind("alt+right", () => runNavShortcut("forward"), { when: "notEditing", repeat: false }));
+  cleanup(keymap.bind("mod+[", () => runNavShortcut("back"), { when: "always", repeat: false }));
+  cleanup(keymap.bind("mod+]", () => runNavShortcut("forward"), { when: "always", repeat: false }));
+
+  // Remember focus target per (env, project, thread) and cancel stale focus restores on user input.
+  const doc = (
+    globalThis as {
+      document?: {
+        addEventListener?: (type: string, fn: (event: unknown) => void, capture?: boolean) => void;
+        removeEventListener?: (type: string, fn: (event: unknown) => void, capture?: boolean) => void;
+      };
+    }
+  ).document;
+  if (
+    doc !== undefined &&
+    typeof doc.addEventListener === "function" &&
+    typeof doc.removeEventListener === "function"
+  ) {
+    const onFocusIn = (raw: unknown) => {
+      const target = (raw as { target?: FocusableElementLike | null } | null)?.target ?? null;
+      rememberCurrentNavFocus(target);
+    };
+    const onPointerDown = () => {
+      cancelPendingNavFocusRestore();
+    };
+    doc.addEventListener("focusin", onFocusIn, true);
+    doc.addEventListener("pointerdown", onPointerDown, true);
+    cleanup(() => {
+      doc.removeEventListener?.("focusin", onFocusIn, true);
+      doc.removeEventListener?.("pointerdown", onPointerDown, true);
+    });
+  }
 
   // Global keyboard shortcuts when running in web/browser hosts.
   const win = globalThis as unknown as {
@@ -513,6 +789,10 @@ export function Workspace(props: WorkspaceProps) {
         key?: string;
         metaKey?: boolean;
         ctrlKey?: boolean;
+        altKey?: boolean;
+        shiftKey?: boolean;
+        repeat?: boolean;
+        target?: FocusableHintElementLike | null;
         defaultPrevented?: boolean;
         preventDefault?: () => void;
       };
@@ -520,25 +800,53 @@ export function Workspace(props: WorkspaceProps) {
       const key = (event.key ?? "").toLowerCase();
       if (mod && key === "k") {
         event.preventDefault?.();
+        if (!commandPaletteOpen()) closeOverlaysForDialog();
         commandPaletteOpen.update((open) => !open);
         return;
       }
       if (mod && key === ",") {
         event.preventDefault?.();
+        if (!settingsOpen()) closeOverlaysForDialog();
         settingsOpen.update((open) => !open);
         return;
       }
       if (mod && key === "b") {
+        if (isAnyDialogOpen()) return;
         event.preventDefault?.();
         setSidebarOpen(!sidebarOpen());
         return;
       }
+      const navDirection = resolveNavigationShortcutAction(event, {
+        dialogOpen: isAnyDialogOpen(),
+        overlayOpen: layout().mobileSidebarVisible || layout().overlayInspectorVisible,
+        citationEditorOpen: citationEditorOpen(),
+        isEditable: isEditableElementLike(event.target ?? (captureDomActiveElement() as FocusableHintElementLike | null)),
+      });
+      if (navDirection !== null) {
+        if (navShortcutHandledInTick) {
+          event.preventDefault?.();
+          return;
+        }
+        navShortcutHandledInTick = true;
+        queueMicrotask(() => {
+          navShortcutHandledInTick = false;
+        });
+        if (performHistoryNavigation(navDirection)) {
+          event.preventDefault?.();
+        }
+        return;
+      }
       if (key === "escape") {
+        // Ignore held Escape repeats so closing a nested popup never dismisses an overlay underneath.
+        if (event.repeat) {
+          event.preventDefault?.();
+          return;
+        }
         if (event.defaultPrevented) return;
         const action = resolveEscapeOverlayAction({
           mobileSidebarVisible: layout().mobileSidebarVisible,
           overlayInspectorVisible: layout().overlayInspectorVisible,
-          dialogOpen: commandPaletteOpen() || settingsOpen() || pairingOpen() || handoffOpen(),
+          dialogOpen: isAnyDialogOpen(),
           citationEditorOpen: citationEditorOpen(),
         });
         if (action === "close-mobile-sidebar") {
@@ -651,7 +959,12 @@ export function Workspace(props: WorkspaceProps) {
               sidebarFocusWithin = true;
             }}
             onFocusOut={() => {
-              sidebarFocusWithin = false;
+              handleContainerFocusOut(
+                () => sidebarContainer,
+                (within) => {
+                  sidebarFocusWithin = within;
+                },
+              );
             }}
             class="h-full w-full"
             testID="workspace-sidebar-panel"
@@ -659,8 +972,8 @@ export function Workspace(props: WorkspaceProps) {
             <If when={!compact()}>
               <Sidebar
                 registry={registry}
-                onOpenPairing={() => pairingOpen.set(true)}
-                onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+                onOpenPairing={openPairingDialog}
+                onOpenCommandPalette={openCommandPaletteDialog}
                 onOpenSettings={openGeneralSettings}
                 onOpenProjectSettings={openProjectSettings}
                 openAddProjectSignal={openAddProjectCounter}
@@ -695,10 +1008,28 @@ export function Workspace(props: WorkspaceProps) {
               registry={registry}
               inspectorOpen={inspectorOpen()}
               onToggleInspector={toggleInspector}
-              onOpenHandoff={() => handoffOpen.set(true)}
-              onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+              onOpenHandoff={openHandoffDialog}
+              onOpenCommandPalette={openCommandPaletteDialog}
               onOpenTerminal={openInspector}
             />
+
+            <If when={skippedNavBanner()}>
+              {(message) => (
+                <View
+                  class="shrink-0 flex-row items-center justify-between gap-2 border-b border-border bg-muted/60 px-4 py-1.5"
+                  testID="workspace-nav-skipped-banner"
+                >
+                  <Text class="text-xs text-muted-foreground">{message()}</Text>
+                  <UiIconButton
+                    icon="x"
+                    size="sm"
+                    accessibilityLabel="Dismiss navigation notice"
+                    onPress={dismissSkippedNavBanner}
+                    testID="workspace-nav-skipped-dismiss"
+                  />
+                </View>
+              )}
+            </If>
 
             <If when={!registry.initialized()}>
               <View class="flex-1 items-center justify-center p-8">
@@ -761,7 +1092,7 @@ export function Workspace(props: WorkspaceProps) {
             <If when={registry.initialized() && activeThread() === null}>
               <WorkspaceEmpty
                 registry={registry}
-                onOpenPairing={() => pairingOpen.set(true)}
+                onOpenPairing={openPairingDialog}
               />
             </If>
           </View>
@@ -801,7 +1132,12 @@ export function Workspace(props: WorkspaceProps) {
               inspectorFocusWithin = true;
             }}
             onFocusOut={() => {
-              inspectorFocusWithin = false;
+              handleContainerFocusOut(
+                () => inspectorContainer,
+                (within) => {
+                  inspectorFocusWithin = within;
+                },
+              );
             }}
             class="h-full w-full"
             testID="workspace-inspector-panel"
@@ -837,7 +1173,12 @@ export function Workspace(props: WorkspaceProps) {
               sidebarFocusWithin = true;
             }}
             onFocusOut={() => {
-              sidebarFocusWithin = false;
+              handleContainerFocusOut(
+                () => sidebarContainer,
+                (within) => {
+                  sidebarFocusWithin = within;
+                },
+              );
             }}
             style={{
               width: layout().overlaySidebarWidth,
@@ -850,8 +1191,8 @@ export function Workspace(props: WorkspaceProps) {
           >
             <Sidebar
               registry={registry}
-              onOpenPairing={() => pairingOpen.set(true)}
-              onOpenCommandPalette={() => commandPaletteOpen.set(true)}
+              onOpenPairing={openPairingDialog}
+              onOpenCommandPalette={openCommandPaletteDialog}
               onOpenSettings={openGeneralSettings}
               onOpenProjectSettings={openProjectSettings}
               openAddProjectSignal={openAddProjectCounter}
@@ -886,7 +1227,12 @@ export function Workspace(props: WorkspaceProps) {
               inspectorFocusWithin = true;
             }}
             onFocusOut={() => {
-              inspectorFocusWithin = false;
+              handleContainerFocusOut(
+                () => inspectorContainer,
+                (within) => {
+                  inspectorFocusWithin = within;
+                },
+              );
             }}
             style={{
               width: layout().overlayInspectorWidth,
@@ -931,7 +1277,7 @@ export function Workspace(props: WorkspaceProps) {
         registry={registry}
         open={commandPaletteOpen()}
         onOpenChange={(open) => commandPaletteOpen.set(open)}
-        onOpenPairing={() => pairingOpen.set(true)}
+        onOpenPairing={openPairingDialog}
         onToggleInspector={toggleInspector}
         onOpenSettings={openGeneralSettings}
         onOpenAddProject={openAddProject}
@@ -956,7 +1302,7 @@ export function Workspace(props: WorkspaceProps) {
         }}
         onOpenPairing={() => {
           settingsOpen.set(false);
-          pairingOpen.set(true);
+          openPairingDialog();
         }}
       />
     </View>

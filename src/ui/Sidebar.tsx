@@ -309,6 +309,18 @@ export function Sidebar(props: SidebarProps) {
   const scopedProjectTarget = signal<{ environmentId: EnvironmentId; projectId: ProjectId } | null>(null);
   const addProjectEnvId = signal<EnvironmentId | null>(null);
   const addProjectInitialMode = signal<AddProjectEntryMode>("path");
+  let backButton: ViewRef | null = null;
+  let forwardButton: ViewRef | null = null;
+  const navigate = (back: boolean) => {
+    const moved = back ? props.registry.goBack() : props.registry.goForward();
+    if (!moved) return;
+    queueMicrotask(() => {
+      const canBack = props.registry.canGoBack();
+      const canForward = props.registry.canGoForward();
+      if (canBack && (back || !canForward)) backButton?.focus();
+      else if (canForward) forwardButton?.focus();
+    });
+  };
   let lastAddProjectTrigger: ViewRef | null = null;
   let headerAddProjectRef: ViewRef | null = null;
   let scopeTriggerRef: ViewRef | null = null;
@@ -674,23 +686,21 @@ export function Sidebar(props: SidebarProps) {
           </Text>
           <View class="shrink-0 flex-row items-center gap-0.5">
             <Button
+              ref={(el) => { backButton = el; }}
               testID="sidebar-nav-back"
               accessibilityLabel="Navigate back"
               disabled={!props.registry.canGoBack()}
-              onPress={() => {
-                props.registry.goBack();
-              }}
+              onPress={() => navigate(true)}
               class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
             >
               <Text class="text-xs leading-none">←</Text>
             </Button>
             <Button
+              ref={(el) => { forwardButton = el; }}
               testID="sidebar-nav-forward"
               accessibilityLabel="Navigate forward"
               disabled={!props.registry.canGoForward()}
-              onPress={() => {
-                props.registry.goForward();
-              }}
+              onPress={() => navigate(false)}
               class="size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-sidebar-accent/80 hover:text-sidebar-foreground active:opacity-80 disabled:opacity-35"
             >
               <Text class="text-xs leading-none">→</Text>

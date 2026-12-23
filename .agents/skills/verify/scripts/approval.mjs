@@ -296,6 +296,23 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     record("workspace-drawers", await page.getByTestId("workspace-chat-panel").getByTestId("composer-input").isVisible(),
       "mobile drawers dismiss and desktop controls return");
 
+    const back = page.getByTestId("sidebar-nav-back");
+    const forward = page.getByTestId("sidebar-nav-forward");
+    const title = page.getByTestId("header-title-button");
+    const focusedControl = () => page.evaluate(() =>
+      document.activeElement?.closest("[data-testid]")?.getAttribute("data-testid"));
+    await back.click();
+    await title.filter({ hasText: "Plan" }).waitFor();
+    await forward.click();
+    await title.filter({ hasText: "Approval test" }).waitFor();
+    record("nav-boundary", await focusedControl() === "sidebar-nav-back",
+      "forward boundary returns focus to Back");
+    await page.keyboard.press("Control+[");
+    await title.filter({ hasText: "Plan" }).waitFor();
+    await page.keyboard.press("Control+]");
+    await title.filter({ hasText: "Approval test" }).waitFor();
+    record("nav-shortcuts", await forward.isDisabled(), "one history step per shortcut");
+
     const [original] = await request("projects");
     await addProject.click();
     await page.getByTestId("add-project-tab-scratch").click();
@@ -312,6 +329,28 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     const createdDetail = await request("threads/" + created.threadId);
     record("scratch-owner", project.id !== projectId && project.title === original.title &&
       createdDetail.thread.projectId === project.id, "new thread belongs to the selected same-name scratch project");
+
+    const openProfile = async () => {
+      await page.getByTestId("open-settings").click();
+      await page.getByTestId("settings-tab-projects").click();
+      const field = page.getByTestId("settings-project-title").locator("input, textarea");
+      const row = page.getByTestId("settings-project-item-" + project.id);
+      await row.or(field).first().waitFor();
+      if (await row.isVisible()) await row.click();
+      await field.waitFor();
+      return field;
+    };
+    const profile = await openProfile();
+    await profile.fill("Isolated scratch");
+    await page.getByTestId("settings-project-save-title").click();
+    await page.getByTestId("settings-project-success").waitFor();
+    const persisted = await request("projects");
+    await page.reload();
+    await page.getByTestId("thread-" + created.threadId).waitFor();
+    const reopened = await openProfile();
+    record("project-profile", persisted.find(p => p.id === project.id)?.title === "Isolated scratch" &&
+      persisted.find(p => p.id === original.id)?.title === original.title &&
+      await reopened.inputValue() === "Isolated scratch", "only the scratch title changes and survives reload");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

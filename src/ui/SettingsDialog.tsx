@@ -22,17 +22,13 @@ import type { ClientRegistry, ThemePreference } from "../runtime";
 import {
   RUNTIME_MODES,
   connectionMeta,
-  decodeModelValue,
   describeError,
-  dispatchChecked,
-  encodeModelValue,
   formatHostPort,
-  modelLabelForSelection,
-  modelSelectItems,
   runtimeModeDescription,
   runtimeModeLabel,
   type StatusMeta,
 } from "./logic";
+import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { UiIcon, UiIconButton } from "./icons";
 import type { IconName } from "./icons";
 import {
@@ -282,20 +278,6 @@ function threadStrategyBadgeLabel(strategy: ScheduledThreadStrategy | undefined)
 }
 
 const DEFAULT_OVERRIDE_VALUE = "__default__";
-
-function copyTextToClipboard(text: string): Promise<unknown> | null {
-  const nav = (
-    globalThis as { navigator?: { clipboard?: { writeText?: (value: string) => unknown } } }
-  ).navigator;
-  const clipboard = nav?.clipboard;
-  const writeText = clipboard?.writeText;
-  if (clipboard === undefined || typeof writeText !== "function") return null;
-  try {
-    return Promise.resolve(writeText.call(clipboard, text));
-  } catch {
-    return null;
-  }
-}
 
 const OPTIONAL_RUNTIME_MODE_ITEMS = [
   { value: DEFAULT_OVERRIDE_VALUE, title: "Server default" },
@@ -752,17 +734,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const pathsError = signal<string | null>(null);
   const pathsSuccess = signal<string | null>(null);
 
-  // Projects state (null = "All projects" scope / Choose a project view).
+  // Projects scope (null = "All projects" scope / Choose a project view).
   const scopedProjectId = signal<ProjectId | null>(null);
-  const projectTitleDraft = signal("");
-  const projectPathDraft = signal("");
-  const projectTitleSaving = signal(false);
-  const projectModelSaving = signal(false);
-  const projectDeleteConfirmId = signal<ProjectId | null>(null);
-  const projectDeleting = signal(false);
-  const projectsError = signal<string | null>(null);
-  const projectsSuccess = signal<string | null>(null);
-  let lastSyncedProjectKey = "";
+  const dialogOpenGeneration = signal(0);
+  const projectEscapeGuard = signal(false);
+  let projectEscapeRevert: (() => boolean) | null = null;
 
   // Providers state.
   const providersRefreshingAll = signal(false);
@@ -861,8 +837,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const resetFeedback = () => {
     generalError.set(null);
     generalSuccess.set(null);
-    projectsError.set(null);
-    projectsSuccess.set(null);
     pathsError.set(null);
     pathsSuccess.set(null);
     providersError.set(null);
@@ -957,7 +931,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
       searchQuery.set("");
       editingMcpId.set(null);
       editingTaskId.set(null);
-      projectDeleteConfirmId.set(null);
       savedPill.set(false);
       if (savedPillTimer !== null) {
         clearTimeout(savedPillTimer);
@@ -967,13 +940,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
     }
     if (!wasDialogOpen) {
       wasDialogOpen = true;
+      dialogOpenGeneration.update((n) => n + 1);
       const targetSection = resolveInitialSection(initialSec);
       if (targetSection !== null) {
         section.set(targetSection);
       }
       scopedProjectId.set(initialProj);
-      lastSyncedProjectKey = "";
-      projectDeleteConfirmId.set(null);
     }
     const key = envId ?? "__none__";
     if (key === lastLoadKey) return;
@@ -989,7 +961,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
       sessions.set([]);
       scheduledTasks.set([]);
       scopedProjectId.set(null);
-      lastSyncedProjectKey = "";
       return;
     }
     const defaultTaskProject =
@@ -998,56 +969,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (!isInitialOpenLoad) {
       // Environment changed while Settings stayed open: clear stale project scope.
       scopedProjectId.set(null);
-      lastSyncedProjectKey = "";
-      projectDeleteConfirmId.set(null);
     } else if (initialProj !== null) {
       scopedProjectId.set(initialProj);
     }
     loadAll(envId);
   });
 
-  // Keep scoped project and draft fields aligned with loaded projects.
   // When scopedProjectId is null, stay unscoped ("Choose a project" view).
   const scopedProject = computed<ProjectShell | null>(() => {
     const id = scopedProjectId();
     if (id === null) return null;
     return projects().find((project) => project.id === id) ?? null;
-  });
-
-  effect(() => {
-    const project = scopedProject();
-    if (project === null) {
-      lastSyncedProjectKey = "";
-      projectTitleDraft.set("");
-      projectPathDraft.set("");
-      return;
-    }
-    const syncKey = `${project.id}:${project.title}:${project.workspaceRoot}`;
-    if (syncKey !== lastSyncedProjectKey) {
-      lastSyncedProjectKey = syncKey;
-      projectTitleDraft.set(project.title);
-      projectPathDraft.set(project.workspaceRoot);
-    }
-  });
-
-  const threadCountForProject = (projectId: ProjectId): number =>
-    threads().filter((thread) => thread.projectId === projectId).length;
-
-  const projectDefaultModelItems = computed(() => [
-    { value: DEFAULT_OVERRIDE_VALUE, title: "None (server default)" },
-    ...modelSelectItems(activeStore(), scopedProject()?.defaultModelSelection ?? null),
-  ]);
-
-  const projectDefaultModelValue = computed(() => {
-    const selection = scopedProject()?.defaultModelSelection ?? null;
-    if (selection === null) return DEFAULT_OVERRIDE_VALUE;
-    return encodeModelValue(selection.instanceId, selection.model);
-  });
-
-  const projectDefaultModelLabel = computed(() => {
-    const selection = scopedProject()?.defaultModelSelection ?? null;
-    if (selection === null) return "None (server default)";
-    return modelLabelForSelection(activeStore(), selection);
   });
 
   const environmentScopeItems = computed(() =>
@@ -1069,9 +1001,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   const selectProjectScope = (projectId: ProjectId | null) => {
     scopedProjectId.set(projectId);
-    projectDeleteConfirmId.set(null);
-    projectsError.set(null);
-    projectsSuccess.set(null);
   };
 
   // Ensure default project selection tracks available projects once loaded.
@@ -1218,116 +1147,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
         if (seq === instructionsSaveSeq) instructionsSaving.set(false);
       }
     });
-  };
-
-  // --- Handlers: Projects --------------------------------------------------
-
-  const saveProjectTitle = async (project: ProjectShell) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || projectTitleSaving()) return;
-    const trimmed = projectTitleDraft().trim();
-    if (trimmed === "") {
-      projectsError.set("Project title cannot be empty.");
-      return;
-    }
-    projectTitleSaving.set(true);
-    projectsError.set(null);
-    projectsSuccess.set(null);
-    clearSavedPill();
-    try {
-      await dispatchChecked(props.registry, envId, {
-        type: "projectUpdate",
-        projectId: project.id,
-        title: trimmed,
-      });
-      projectsSuccess.set(`Renamed project to “${trimmed}”.`);
-      flashSavedPill();
-    } catch (error) {
-      projectsError.set(describeError(error));
-    } finally {
-      projectTitleSaving.set(false);
-    }
-  };
-
-  const updateProjectDefaultModel = async (project: ProjectShell, value: string | null) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || projectModelSaving() || value === null) return;
-    projectsError.set(null);
-    projectsSuccess.set(null);
-    clearSavedPill();
-    if (value === DEFAULT_OVERRIDE_VALUE) {
-      if (project.defaultModelSelection === null) return;
-      projectModelSaving.set(true);
-      try {
-        await dispatchChecked(props.registry, envId, {
-          type: "projectUpdate",
-          projectId: project.id,
-          clearDefaultModel: true,
-        });
-        projectsSuccess.set(`Cleared default model for “${project.title}”.`);
-        flashSavedPill();
-      } catch (error) {
-        projectsError.set(describeError(error));
-      } finally {
-        projectModelSaving.set(false);
-      }
-      return;
-    }
-    const decoded = decodeModelValue(value);
-    if (decoded === null) return;
-    projectModelSaving.set(true);
-    try {
-      await dispatchChecked(props.registry, envId, {
-        type: "projectUpdate",
-        projectId: project.id,
-        defaultModelSelection: {
-          instanceId: decoded.instanceId,
-          model: decoded.model,
-        },
-      });
-      projectsSuccess.set(`Updated default model for “${project.title}”.`);
-      flashSavedPill();
-    } catch (error) {
-      projectsError.set(describeError(error));
-    } finally {
-      projectModelSaving.set(false);
-    }
-  };
-
-  const copyProjectPath = async (workspaceRoot: string) => {
-    projectsError.set(null);
-    try {
-      const pending = copyTextToClipboard(workspaceRoot);
-      if (pending !== null) await pending;
-      projectsSuccess.set("Copied workspace path.");
-    } catch (error) {
-      projectsError.set(describeError(error));
-    }
-  };
-
-  const deleteSelectedProject = async (project: ProjectShell) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || projectDeleting()) return;
-    projectDeleting.set(true);
-    projectsError.set(null);
-    projectsSuccess.set(null);
-    try {
-      const remaining = projects().filter((item) => item.id !== project.id);
-      await dispatchChecked(props.registry, envId, {
-        type: "projectDelete",
-        projectId: project.id,
-      });
-      projectDeleteConfirmId.set(null);
-      if (props.registry.activeProjectId() === project.id) {
-        props.registry.selectEnvironmentProjectThread(envId, remaining[0]?.id ?? null, null);
-      }
-      scopedProjectId.set(null);
-      projectsSuccess.set(`Deleted project “${project.title}”.`);
-    } catch (error) {
-      projectsError.set(describeError(error));
-    } finally {
-      projectDeleting.set(false);
-    }
   };
 
   // --- Handlers: Providers -------------------------------------------------
@@ -1813,6 +1632,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
       role="dialog"
       accessibilityLabel="Settings"
       testID="settings-dialog"
+      closeOnEscape={!(section() === "projects" && projectEscapeGuard())}
+      onCancel={() => {
+        if (section() === "projects" && projectEscapeGuard() && projectEscapeRevert?.()) {
+          return;
+        }
+        props.onOpenChange(false);
+      }}
       onOpenChange={({ open }) => props.onOpenChange(open)}
       backdropClass="bg-black/45"
       class="m-auto w-full max-w-5xl overflow-hidden rounded-2xl border border-border/80 bg-background text-foreground shadow-2xl"
@@ -2322,251 +2148,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </View>
             </If>
 
-            {/* 2. Projects (1:1 T3 ProjectsSettings + ProjectSettingsPanel) */}
+            {/* 2. Projects (dedicated ProjectProfilePanel) */}
             <If when={section() === "projects"}>
-              <View class="gap-5">
-                <If
-                  when={activeEnvironmentId() !== null}
-                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
-                >
-                  <View class="gap-5">
-                    <UiErrorBanner message={projectsError()} />
-                    <UiErrorBanner message={projectsSuccess()} tone="success" />
-
-                    <If
-                      when={scopedProject()}
-                      else={
-                        <View class="gap-6 py-4">
-                          {/* PageEmptyState: Choose a project */}
-                          <View class="mx-auto w-full max-w-lg items-center gap-5 py-4 text-center">
-                            <View class="size-11 items-center justify-center rounded-xl border border-border/70 bg-muted/40">
-                              <UiIcon
-                                name="folderOpen"
-                                class="size-5 shrink-0 tint-muted-foreground"
-                              />
-                            </View>
-                            <View class="max-w-md items-center gap-1.5">
-                              <Text class="text-sm font-semibold text-foreground">
-                                Choose a project
-                              </Text>
-                              <Text class="text-center text-sm text-muted-foreground">
-                                Choose a project to manage its name, workspace path, default model, and actions.
-                              </Text>
-                            </View>
-                            <UiButton
-                              size="sm"
-                              variant="secondary"
-                              disabled={props.onOpenAddProject === undefined}
-                              onPress={() => {
-                                props.onOpenChange(false);
-                                props.onOpenAddProject?.();
-                              }}
-                              testID="settings-projects-add"
-                            >
-                              <UiIcon name="plus" class="size-3.5 shrink-0 tint-foreground" />
-                              <Text class="text-xs font-medium text-foreground">Add project</Text>
-                            </UiButton>
-                          </View>
-
-                          {/* Your projects list */}
-                          <If
-                            when={projects().length > 0}
-                            else={
-                              <SettingsGroup label="Your projects">
-                                <View class="px-3.5 py-4 items-center gap-2">
-                                  <Text class="text-xs text-muted-foreground">
-                                    No projects registered on this environment yet.
-                                  </Text>
-                                </View>
-                              </SettingsGroup>
-                            }
-                          >
-                            <SettingsGroup label="Your projects">
-                              <Each of={projects()} key={(project) => project.id}>
-                                {(project) => {
-                                  const count = computed(() =>
-                                    threadCountForProject(project().id),
-                                  );
-                                  return (
-                                    <Button
-                                      onPress={() => selectProjectScope(project().id)}
-                                      testID={`settings-project-item-${project().id}`}
-                                      class="w-full flex-row items-center gap-3 border-b border-border/50 px-3.5 py-2.5 text-left last:border-b-0 transition hover:bg-accent/50"
-                                    >
-                                      <UiIcon
-                                        name="folder"
-                                        class="size-4 shrink-0 tint-muted-foreground"
-                                      />
-                                      <View class="flex-1 min-w-0 gap-0.5">
-                                        <Text class="truncate text-sm font-medium text-foreground">
-                                          {project().title}
-                                        </Text>
-                                        <Text class="truncate font-mono text-xs text-muted-foreground">
-                                          {project().workspaceRoot}
-                                        </Text>
-                                      </View>
-                                      <UiBadge
-                                        label={`${count()} ${count() === 1 ? "thread" : "threads"}`}
-                                        tone="neutral"
-                                      />
-                                      <UiIcon
-                                        name="chevronRight"
-                                        class="size-3.5 shrink-0 tint-muted-foreground"
-                                      />
-                                    </Button>
-                                  );
-                                }}
-                              </Each>
-                            </SettingsGroup>
-                          </If>
-                        </View>
-                      }
-                    >
-                      {(project) => (
-                        <View class="gap-5">
-                          <View class="flex-row items-center gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-2">
-                            <UiIcon
-                              name="alertCircle"
-                              class="size-3.5 shrink-0 tint-sky-700 dark:tint-sky-300"
-                            />
-                            <Text class="flex-1 text-xs text-sky-900 dark:text-sky-200">
-                              Can&apos;t find a setting? Keep this project picked in the sidebar and hop to any other settings page.
-                            </Text>
-                          </View>
-
-                          <SettingsGroup
-                            label="Project"
-                            description={`Editing “${project().title}” on ${activeEnvironment()?.displayName ?? "active server"}.`}
-                          >
-                            <SettingsRow
-                              title="Title"
-                              description="Display name shown in the sidebar and command palette."
-                              control={
-                                <View class="flex-row items-center gap-2">
-                                  <SettingsShortInput
-                                    value={projectTitleDraft()}
-                                    onChange={projectTitleDraft.set}
-                                    placeholder="Project title"
-                                    testID="settings-project-title"
-                                    width={220}
-                                  />
-                                  <UiButton
-                                    variant="primary"
-                                    size="xs"
-                                    label={projectTitleSaving() ? "Saving…" : "Save"}
-                                    busy={projectTitleSaving()}
-                                    disabled={
-                                      projectTitleSaving() ||
-                                      projectTitleDraft().trim() === "" ||
-                                      projectTitleDraft().trim() === project().title
-                                    }
-                                    onPress={() => void saveProjectTitle(project())}
-                                    testID="settings-project-save-title"
-                                  />
-                                </View>
-                              }
-                            />
-                            <SettingsRow
-                              title="Workspace path"
-                              description="Filesystem path on the server. Changing workspace path is not supported by projectUpdate."
-                              control={
-                                <View class="flex-row items-center gap-2">
-                                  <View
-                                    class="h-7 justify-center rounded-md border border-input bg-muted/40 px-2.5"
-                                    style={{ width: 220 }}
-                                  >
-                                    <Text
-                                      class="truncate font-mono text-xs text-muted-foreground select-text"
-                                      testID="settings-project-path"
-                                    >
-                                      {projectPathDraft()}
-                                    </Text>
-                                  </View>
-                                  <UiButton
-                                    variant="secondary"
-                                    size="xs"
-                                    label="Copy"
-                                    onPress={() => void copyProjectPath(project().workspaceRoot)}
-                                    testID="settings-project-copy-path"
-                                  />
-                                </View>
-                              }
-                            />
-                            <SettingsRow
-                              title="Default model"
-                              description="Used when creating new threads in this project."
-                              control={
-                                <Select
-                                  items={projectDefaultModelItems()}
-                                  value={projectDefaultModelValue()}
-                                  disabled={projectModelSaving()}
-                                  onChange={({ value }) =>
-                                    void updateProjectDefaultModel(project(), value)
-                                  }
-                                  accessibilityLabel="Project default model"
-                                  testID="settings-project-default-model"
-                                  trigger={
-                                    <SelectTrigger
-                                      label={projectDefaultModelLabel()}
-                                      minWidth={200}
-                                      maxWidth={260}
-                                    />
-                                  }
-                                  popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                                  itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                                />
-                              }
-                            />
-                          </SettingsGroup>
-
-                          <SettingsGroup
-                            label="Danger Zone"
-                            description="Destructive actions for this project record. Files on disk are never deleted."
-                          >
-                            <SettingsRow
-                              title="Delete project"
-                              description={`Removes “${project().title}” and its ${threadCountForProject(project().id)} ${threadCountForProject(project().id) === 1 ? "thread" : "threads"} from this server.`}
-                              control={
-                                <If
-                                  when={projectDeleteConfirmId() === project().id}
-                                  else={
-                                    <UiButton
-                                      variant="danger"
-                                      size="xs"
-                                      label="Delete project"
-                                      onPress={() => projectDeleteConfirmId.set(project().id)}
-                                      testID="settings-project-delete"
-                                    />
-                                  }
-                                >
-                                  <View class="flex-row items-center gap-2">
-                                    <UiButton
-                                      variant="ghost"
-                                      size="xs"
-                                      label="Cancel"
-                                      disabled={projectDeleting()}
-                                      onPress={() => projectDeleteConfirmId.set(null)}
-                                    />
-                                    <UiButton
-                                      variant="danger"
-                                      size="xs"
-                                      label={projectDeleting() ? "Deleting…" : "Confirm delete?"}
-                                      busy={projectDeleting()}
-                                      disabled={projectDeleting()}
-                                      onPress={() => void deleteSelectedProject(project())}
-                                      testID="settings-project-delete-confirm"
-                                    />
-                                  </View>
-                                </If>
-                              }
-                            />
-                          </SettingsGroup>
-                        </View>
-                      )}
-                    </If>
-                  </View>
-                </If>
-              </View>
+              <ProjectProfilePanel
+                registry={props.registry}
+                open={props.open}
+                openGeneration={dialogOpenGeneration()}
+                environmentId={activeEnvironmentId()}
+                environmentName={activeEnvironment()?.displayName ?? "active server"}
+                scopedProjectId={scopedProjectId()}
+                onSelectProjectScope={selectProjectScope}
+                onOpenAddProject={props.onOpenAddProject}
+                onCloseDialog={() => props.onOpenChange(false)}
+                onFlashSavedPill={(envId) => {
+                  if (props.open && activeEnvironmentId() === envId) {
+                    flashSavedPill();
+                  }
+                }}
+                onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+                onDirtyEscapeGuardChange={(active) => projectEscapeGuard.set(active)}
+                registerEscapeRevert={(fn) => {
+                  projectEscapeRevert = fn;
+                }}
+              />
             </If>
 
             {/* 3. Providers */}
