@@ -1,5 +1,13 @@
 # A24 委派回执第 1 批：原子结果投递、重启恢复、去重与队列保护（`cgear-core`）
 
+## 2026-12-23 · P0 A24.1 发送者与 A46 分页
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6`。上游 `packages/provider-core/src/server/notification.ts` 将带来源的消息投影为通知，`apps/web/src/components/chat/timelineMinimapItems.ts` 依赖投影后的角色。保留实际交给模型的原文与来源，后续在读模型中区分通知，避免用文本前缀猜测。上游 `apps/server/src/orchestration-v2/QueuedRunOrder.ts` 按各通道队首的请求时间交错调度。`apps/web/src/components/chat/MessagesTimeline.logic.ts` 的唤醒合并要求归属匹配，不能越过新的用户轮次。
+
+本批 `startTurn` 取本轮首条输入的发送线程，`steerTurn` 按已落库的 itemId 核对线程、轮次与会话，再传递对应作者和来源。引导失败后按条目生成确定性回退命令，保留作者与发送线程，来源为服务端。委派消息遵守队列暂停并跳过斜杠命令解析。发布前须先让旧服务处理完旧格式的待执行及执行中 `steerTurn`，新出箱结构以 itemId 取代 text，未提供旧格式读取。本批未重启服务。
+
+隔离验证通过 `cargo test --offline -p cgear-core --test a24_delegated_delivery_batch1 --test a46_history_paging --test orchestration_v2_alignment --test a45_queue_batch1 -- --test-threads=1`（33 项）、`cargo check --offline --workspace` 和 `nsh check`。假适配器验证父子双向发送者和失败回退。真实 CLI、结构化通知、合并唤醒及界面折叠待验。
+
 **2026-12-23 主线集成校正**　委派唤醒回执的 result_sequence 取本事务末条事件序号。MCP 查询进行中的子任务不再提前标记结果已观察。a24_delegated_delivery_batch1 的 9 项测试和 p5_settings_integration 均通过。多子任务合并仍待验证。
 
 以下保留独立工作树的历史记录。

@@ -2179,7 +2179,7 @@ async fn execute_effect(
             run_id,
             prompt,
         } => {
-            let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers) = {
+            let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers, sender_thread_id) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
                 let conn = db.connection();
                 let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
@@ -2208,6 +2208,7 @@ async fn execute_effect(
                     prior_runs,
                     custom_instructions,
                     extra_mcp_servers,
+                    ProjectionStore::run_input_sender(conn, thread_id, run_id)?,
                 )
             };
 
@@ -2425,7 +2426,7 @@ async fn execute_effect(
                     runtime_policy: policy,
                     message: ProviderTurnMessage {
                         text: effective_prompt,
-                        sender_thread_id: thread.lineage.parent_thread_id.clone(),
+                        sender_thread_id,
                         created_by: run.created_by,
                         creation_source: run.creation_source,
                     },
@@ -2471,13 +2472,26 @@ async fn execute_effect(
         OutboxEffect::SteerTurn {
             thread_id,
             run_id,
-            text,
-            ..
+            item_id,
+            session_id: expected_session,
         } => {
+            // A steer can come from a different actor than the run it interrupts.
+            let item = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                ProjectionStore::get_turn_item_for_thread(db.connection(), thread_id, item_id)?
+            };
+            let Some(TurnItem::UserMessage {
+                run_id: Some(owner), text, sender_thread_id, created_by, creation_source, ..
+            }) = item else {
+                anyhow::bail!("steer input {item_id} missing on thread {thread_id}");
+            };
+            anyhow::ensure!(&owner == run_id, "steer input {item_id} belongs to another run");
             let steer_result = match session_manager.get_active(thread_id).await {
                 None => Err(anyhow::anyhow!("no active session for thread {thread_id}")),
                 Some((session_id, adapter)) => {
-                    if !adapter.capabilities().turns.supports_active_steering {
+                    if &session_id != expected_session {
+                        Err(anyhow::anyhow!("steer session changed for thread {thread_id}"))
+                    } else if !adapter.capabilities().turns.supports_active_steering {
                         Err(anyhow::anyhow!(
                             "provider adapter for thread {thread_id} does not support active steering"
                         ))
@@ -2489,9 +2503,9 @@ async fn execute_effect(
                                 run_id: run_id.clone(),
                                 message: ProviderTurnMessage {
                                     text: text.clone(),
-                                    sender_thread_id: None,
-                                    created_by: Actor::User,
-                                    creation_source: CreationSource::Client,
+                                    sender_thread_id: sender_thread_id.clone(),
+                                    created_by,
+                                    creation_source,
                                 },
                             })
                             .await
@@ -2508,13 +2522,13 @@ async fn execute_effect(
                 );
                 let receipt = orchestrator
                     .dispatch(OrchestrationCommand::RunSendMessage {
-                        command_id: cgear_contracts::CommandId::generate(),
+                        command_id: cgear_contracts::CommandId::new(format!("steer-fallback:{item_id}")),
                         thread_id: thread_id.clone(),
                         run_id: RunId::generate(),
-                        text: text.clone(),
-                        created_by: Actor::User,
+                        text,
+                        created_by,
                         creation_source: CreationSource::Server,
-                        sender_thread_id: None,
+                        sender_thread_id,
                         model_selection: None,
                         queue_if_running: true,
                         attachments: Vec::new(),

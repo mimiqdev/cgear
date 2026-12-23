@@ -908,7 +908,7 @@ pub enum OutboxEffect {
         session_id: SessionId,
         thread_id: ThreadId,
         run_id: RunId,
-        text: String,
+        item_id: TurnItemId,
     },
     #[serde(rename_all = "camelCase")]
     InterruptTurn {

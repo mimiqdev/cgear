@@ -1241,7 +1241,7 @@ export type OutboxEffect =
       sessionId: SessionId;
       threadId: ThreadId;
       runId: RunId;
-      text: string;
+      itemId: TurnItemId;
     }
   | {
       type: "interruptTurn";

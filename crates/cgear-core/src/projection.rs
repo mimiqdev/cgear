@@ -1139,65 +1139,30 @@ impl ProjectionStore {
             });
         }
 
-        let fetch_limit = (limit.saturating_add(1)) as i64;
-        let mut raw_rows: Vec<(String, String)> = Vec::new();
-        if let Some(cursor_id) = before_item_id {
-            let cursor_ordinal: Option<i64> = conn
-                .query_row(
-                    "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
-                    params![thread_id.as_str(), cursor_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(ord) = cursor_ordinal else {
-                return Ok(ThreadItemsPage {
-                    items: Vec::new(),
-                    has_earlier_items: false,
-                    total_item_count,
-                    earliest_loaded_item_id: None,
-                    encoded_bytes: 0,
-                    user_turn_count: 0,
-                });
-            };
-            let mut stmt = conn.prepare(
-                "SELECT id, payload_json FROM turn_items
-                 WHERE thread_id = ?1 AND ordinal < ?2
-                 ORDER BY ordinal DESC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![thread_id.as_str(), ord, fetch_limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                raw_rows.push(row?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, payload_json FROM turn_items
-                 WHERE thread_id = ?1
-                 ORDER BY ordinal DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![thread_id.as_str(), fetch_limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                raw_rows.push(row?);
-            }
-        }
-
+        let upper = match before_item_id {
+            Some(id) => match find_turn_item_ordinal(conn, thread_id, id)? {
+                Some(ord) => Some(ord),
+                None => return Ok(empty_turn_items_page(total_item_count, false)),
+            },
+            None => None,
+        };
+        let mut raw_rows =
+            fetch_turn_item_rows_desc(conn, thread_id, upper, limit.saturating_add(1))?;
         let has_earlier_items = raw_rows.len() > limit;
         if has_earlier_items {
             raw_rows.truncate(limit);
         }
         raw_rows.reverse();
 
-        let earliest_loaded_item_id = raw_rows.first().map(|(id, _)| TurnItemId::new(id.clone()));
+        let first_input_ord = load_first_input_ordinals(conn, thread_id, &raw_rows)?;
+        let earliest_loaded_item_id = raw_rows.first().map(|row| TurnItemId::new(row.id.clone()));
         let mut items = Vec::with_capacity(raw_rows.len());
         let mut encoded_bytes = 0usize;
         let mut user_turn_count = 0usize;
-        for (_, json) in raw_rows {
-            let item: TurnItem = serde_json::from_str(&json)?;
+        for row in raw_rows {
+            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
             encoded_bytes = encoded_bytes.saturating_add(serde_json::to_string(&item)?.len());
-            if matches!(item, TurnItem::UserMessage { .. }) {
+            if classify_history_turn_item(&item, row.ordinal, &first_input_ord).0 {
                 user_turn_count = user_turn_count.saturating_add(1);
             }
             items.push(item);
@@ -1222,6 +1187,22 @@ impl ProjectionStore {
             )
             .optional()?;
         raw.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+    }
+
+    /// Only the opening input owns a run's sender. Later steers have their own sender.
+    pub(crate) fn run_input_sender(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<Option<ThreadId>> {
+        let sender: Option<String> = conn.query_row(
+            "SELECT json_extract(payload_json, '$.senderThreadId') FROM turn_items
+             WHERE thread_id = ?1 AND run_id = ?2 AND item_type = 'user_message'
+             ORDER BY ordinal LIMIT 1",
+            params![thread_id.as_str(), run_id.as_str()],
+            |row| row.get(0),
+        ).optional()?.flatten();
+        Ok(sender.map(ThreadId::new))
     }
 
     /// Reads a single turn item scoped to `thread_id` so callers cannot fetch items

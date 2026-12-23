@@ -358,6 +358,10 @@ fn steers_and_mid_run_system_notes_do_not_inflate_user_turns_or_split_turn() {
 
     let page1 = ProjectionStore::list_turn_items_with_policy(db.connection(), &tid, None, policy).unwrap();
     assert_eq!(page1.user_turn_count, 1, "steers and mid-run notes must not count as extra user turns");
+    let fixed = ProjectionStore::list_turn_items_page(db.connection(), &tid, None, 28).unwrap();
+    assert_eq!(fixed.user_turn_count, 0, "the opening item precedes the page");
+    let older = ProjectionStore::list_turn_items_page(db.connection(), &tid, Some("r2_u"), 8).unwrap();
+    assert_eq!(older.user_turn_count, 1);
     assert_eq!(page1.items.len(), 1 + 12 + 4 + 12, "entire turn 2 including steers must remain intact");
     assert_eq!(item_id_str(&page1.items[0]), "r2_u");
     assert!(page1.has_earlier_items);
@@ -460,6 +464,8 @@ fn agent_only_thread_uses_max_items_not_max_turn_items() {
     })
     .unwrap();
 
+    let fixed = ProjectionStore::list_turn_items_page(db.connection(), &tid, None, 120).unwrap();
+    assert_eq!(fixed.user_turn_count, 0);
     // 120 items total, 0 human user turns: INITIAL max_items=75 (not max_turn_items=500).
     let page1 = ProjectionStore::list_turn_items_with_policy(
         db.connection(),

@@ -198,6 +198,9 @@ fn set_notification_status(
 struct MockAdapter {
     instance_id: ProviderInstanceId,
     supports_active_steering: bool,
+    starts: Mutex<Vec<ProviderStartTurnInput>>,
+    steers: Mutex<Vec<ProviderSteerTurnInput>>,
+    fail_steer: bool,
     sessions: Mutex<HashMap<SessionId, UnboundedSender<ProviderEvent>>>,
 }
 
@@ -206,6 +209,9 @@ impl MockAdapter {
         Self {
             instance_id: ProviderInstanceId::new("mock"),
             supports_active_steering,
+            starts: Mutex::default(),
+            steers: Mutex::default(),
+            fail_steer: false,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -279,6 +285,7 @@ impl ProviderAdapter for MockAdapter {
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        self.starts.lock().unwrap().push(input.clone());
         if let Some(tx) = self.sessions.lock().unwrap().get(&input.session_id) {
             let _ = tx.send(ProviderEvent::TurnStarted {
                 thread_id: input.thread_id,
@@ -290,7 +297,11 @@ impl ProviderAdapter for MockAdapter {
         Ok(())
     }
 
-    async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+    async fn steer_turn(&self, input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        self.steers.lock().unwrap().push(input);
+        if self.fail_steer {
+            return Err(ProviderAdapterError::SteerFailed("fixture refusal".into()));
+        }
         Ok(())
     }
 
@@ -1084,4 +1095,53 @@ async fn failed_child_delivery_keeps_failed_work_state_and_records_observer_run(
         item,
         TurnItem::UserMessage { text, .. } if text.contains("boom") && text.contains("failed")
     )));
+}
+
+#[tokio::test]
+async fn provider_receives_correct_sender_for_child_steer_and_fallback() {
+    for fail_steer in [false, true] {
+        let orch = make_orchestrator();
+        let project = create_project(&orch).await;
+        let parent = create_thread(&orch, &project, "Parent").await;
+        let registry = ProviderRegistry::new();
+        let adapter = Arc::new(MockAdapter { fail_steer, ..MockAdapter::new(true) });
+        registry.register(adapter.clone(), "Mock", true);
+        let worker = EffectWorker::start(orch.clone(), registry);
+        let run = RunId::generate();
+        send_user_message(&orch, &parent, run.clone(), "First", false).await;
+        let task = delegate_task(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+        let child = &task.child_thread_id;
+        let running = |id: &ThreadId| {
+            orch.get_thread_detail(id).unwrap().unwrap().runs[0].status == RunStatus::Running
+        };
+        wait_until(Duration::from_secs(5), || running(&parent) && running(child)).await;
+        {
+            let starts = adapter.starts.lock().unwrap();
+            let prompt = &starts.iter().find(|s| s.thread_id == parent).unwrap().message;
+            assert_eq!(prompt.created_by, Actor::User);
+            assert_eq!(prompt.sender_thread_id, None);
+            let assignment = &starts.iter().find(|s| &s.thread_id == child).unwrap().message;
+            assert_eq!(assignment.sender_thread_id.as_ref(), Some(&parent));
+            assert_eq!(assignment.creation_source, CreationSource::Mcp);
+        }
+        settle_run(&orch, child, task.child_run_id.as_ref().unwrap(), "Result ABC").await;
+        wait_until(Duration::from_secs(5), || !adapter.steers.lock().unwrap().is_empty()).await;
+        let steer = adapter.steers.lock().unwrap()[0].message.clone();
+        assert_eq!(steer.created_by, Actor::Agent);
+        assert_eq!(steer.creation_source, CreationSource::Server);
+        assert_eq!(steer.sender_thread_id.as_ref(), Some(child));
+        assert!(steer.text.contains("Result ABC"));
+        if fail_steer {
+            wait_until(Duration::from_secs(5), || {
+                orch.get_thread_detail(&parent).unwrap().unwrap().runs.len() == 2
+            }).await;
+            settle_run(&orch, &parent, &run, "Done").await;
+            wait_until(Duration::from_secs(5), || adapter.starts.lock().unwrap().len() == 3).await;
+            let starts = adapter.starts.lock().unwrap();
+            assert_eq!(starts[2].thread_id, parent);
+            assert_eq!(starts[2].message, steer);
+        }
+        assert_eq!(adapter.steers.lock().unwrap().len(), 1);
+        worker.shutdown().await;
+    }
 }

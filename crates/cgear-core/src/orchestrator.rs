@@ -2162,8 +2162,9 @@ impl Orchestrator {
                 && ProjectionStore::get_active_provider_session(tx, parent_thread_id)?
                     .is_some_and(|s| &s.session_id == sid)
             {
+                let item_id = TurnItemId::generate();
                 let steer_item = TurnItem::UserMessage {
-                    id: TurnItemId::generate(),
+                    id: item_id.clone(),
                     thread_id: parent_thread_id.clone(),
                     run_id: Some(active_run_id.clone()),
                     created_by: Actor::Agent,
@@ -2192,7 +2193,7 @@ impl Orchestrator {
                         session_id: sid.clone(),
                         thread_id: parent_thread_id.clone(),
                         run_id: active_run_id.clone(),
-                        text,
+                        item_id,
                     },
                 ));
                 active_run_id
@@ -5776,7 +5777,9 @@ fn build_command(
             }
 
             let mut goal_set_objective: Option<String> = None;
-            if attachments.is_empty() {
+            let delegated_return = created_by == Actor::Agent
+                && creation_source == CreationSource::Server && sender_thread_id.is_some();
+            if attachments.is_empty() && !delegated_return {
                 if let Some(goal_cmd) = parse_goal_command(&text) {
                     match goal_cmd {
                         ParsedGoalCommand::Show => {
@@ -6017,7 +6020,7 @@ fn build_command(
             };
 
             let mut effects = Vec::new();
-            if !has_active {
+            if !has_active && !(delegated_return && thread.queue_held) {
                 thread.status = ThreadStatus::Running;
                 thread.active_run_id = Some(run_id.clone());
                 thread.model_selection = effective_selection.clone();
@@ -6130,8 +6133,9 @@ fn build_command(
                 });
             };
 
+            let item_id = TurnItemId::generate();
             let steer_item = TurnItem::UserMessage {
-                id: TurnItemId::generate(),
+                id: item_id.clone(),
                 thread_id: thread_id.clone(),
                 run_id: Some(target_run_id.clone()),
                 created_by,
@@ -6163,7 +6167,7 @@ fn build_command(
                         session_id: session.session_id,
                         thread_id,
                         run_id: target_run_id,
-                        text,
+                        item_id,
                     },
                 )],
                 notifications: Vec::new(),
@@ -6642,6 +6646,7 @@ fn build_command(
                     error: format!("no user message item found for queued run {run_id}"),
                 });
             };
+            let sender_thread_id = ProjectionStore::run_input_sender(tx, &thread_id, &run_id)?;
             if queued_run.provider_instance_id != queued_run.model_selection.instance_id {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -6739,13 +6744,14 @@ fn build_command(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run: queued_run },
                 ));
+                let item_id = TurnItemId::generate();
                 let steer_item = TurnItem::UserMessage {
-                    id: TurnItemId::generate(),
+                    id: item_id.clone(),
                     thread_id: thread_id.clone(),
                     run_id: Some(target_run_id.clone()),
                     created_by,
                     creation_source,
-                    sender_thread_id: None,
+                    sender_thread_id,
                     text: prompt_text.clone(),
                     attachments,
                     created_at: now.clone(),
@@ -6767,7 +6773,7 @@ fn build_command(
                         session_id: session.session_id,
                         thread_id,
                         run_id: target_run_id,
-                        text: prompt_text,
+                        item_id,
                     },
                 ));
             } else {
