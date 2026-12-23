@@ -98,7 +98,7 @@
 | [A70 文件读取](review-workspace.md#L24) | 工作区 | [Web 部分已测](a70-batch1.md) | A69 | 大文件与二进制读取边界 |
 | [A71 文件编辑与引用](review-workspace.md#L25) | 工作台 | [选区与冲突已测](a71-save.md) | A70、A27 | 已支持草稿与选区恢复，结构化消息引用待补 |
 | [A40 文件读取结果](review-ui.md#L52) | 对话 | [摘录部分已测](a40-read.md) | A70、A38 | 文件工具结果定位到行 |
-| [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [菜单已测](a69-ui-batch1.md) | A09 | 右栏标签切换与线程隔离 |
+| [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [多选部分已测](a75-tabs.md) | A09 | 多选、成组移动、关闭与恢复，真实拖放待验 |
 | [A72 终端交互](review-workspace.md#L26) | 工作区 | 有基础 | A75 | 真实终端控制序列、输入与尺寸 |
 | [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出和 ASCII 控制序列截断已测，观察模式待补 |
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | 有基础 | A73 | 拆分窗格与焦点恢复 |

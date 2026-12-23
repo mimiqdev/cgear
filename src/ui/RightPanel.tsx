@@ -1,6 +1,19 @@
-import { untracked, cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Menu, MenuItem, MenuSeparator, Tab, Tabs } from "nsh/base";
-
+import {
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type KeyEvent,
+  type ScrollRef,
+  type ViewRef,
+  type WheelEvent as NshWheelEvent,
+} from "nsh";
+import { Button, ContextMenu, Menu, MenuItem, MenuSeparator, Tabs } from "nsh/base";
 
 import type { ThreadId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
@@ -8,6 +21,21 @@ import { ChangesTab } from "./ChangesTab";
 import { FilesTab } from "./FilesTab";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import { describeError, runtimeModeLabel } from "./logic";
+import {
+  adjacentRightPanelSurfaceId,
+  clampRightPanelTabScrollOffset,
+  closeRightPanelSurfaces,
+  createRightPanelDragPayload,
+  moveRightPanelSurfaces,
+  moveRightPanelSurfacesByStep,
+  parseRightPanelDragPayload,
+  planReopenRightPanelSurface,
+  reopenAllRightPanelSurfaces,
+  resolveTabDragAutoScrollDirection,
+  rightPanelSelectionIds,
+  shiftClickSelection,
+  type RightPanelSelection,
+} from "./rightPanelTabs";
 import {
   isSubagentStatusActive,
   SideThreadPane,
@@ -20,6 +48,7 @@ import {
   createRightPanelSessionCache,
   DEFAULT_BUILT_IN_SURFACE,
   MAX_CLOSED_SURFACES,
+  rightPanelContextKey,
   type AnyRightPanelSurface,
   type WebStorageLike,
 } from "./workspaceLayout";
@@ -45,7 +74,8 @@ export interface RightPanelProps {
 }
 
 const DEFAULT_SURFACE: RightPanelSurface = DEFAULT_BUILT_IN_SURFACE;
-
+const TAB_MENU_POPUP_CLASS =
+  "w-56 rounded-lg border border-border bg-popover p-1 shadow-lg";
 
 function threadSurface(threadId: ThreadId): Extract<RightPanelSurface, { kind: "thread" }> {
   return {
@@ -95,24 +125,29 @@ export function RightPanel(props: RightPanelProps) {
   const contextKey = () => {
     const env = environmentId();
     const parent = threadId();
-    return env && parent ? JSON.stringify([env, parent]) : null;
+    return env && parent ? rightPanelContextKey(env, parent) : null;
   };
+  const selectionScope = computed(() => contextKey());
+
   const loadState = (key: string | null) => {
     const state = sessionCache.load(key);
     const parent = threadId();
     const current = store();
-    const children = new Set(summarizeSubagents(current, parent).entries.map(entry => entry.id));
+    const children = new Set(summarizeSubagents(current, parent).entries.map((entry) => entry.id));
     const valid = (surface: RightPanelSurface) =>
-      surface.kind !== "thread" || (parent !== null && (
-        children.has(surface.threadId) ||
-        current?.threads().some(t => t.id === surface.threadId && t.lineage.parentThreadId === parent)
-      ));
+      surface.kind !== "thread" ||
+      (parent !== null &&
+        (children.has(surface.threadId) ||
+          current?.threads().some(
+            (thread) => thread.id === surface.threadId && thread.lineage.parentThreadId === parent,
+          )));
     const tabs = state.surfaces.filter(valid);
     if (!tabs.length) tabs.push(DEFAULT_SURFACE);
     return {
       surfaces: tabs,
-      activeSurfaceId: tabs.some(tab => tab.id === state.activeSurfaceId)
-        ? state.activeSurfaceId : tabs[0]!.id,
+      activeSurfaceId: tabs.some((tab) => tab.id === state.activeSurfaceId)
+        ? state.activeSurfaceId
+        : tabs[0]!.id,
       closedSurfaces: state.closedSurfaces.filter(valid),
     };
   };
@@ -123,7 +158,49 @@ export function RightPanel(props: RightPanelProps) {
   const closedSurfaces = signal<RightPanelSurface[]>(initial.closedSurfaces);
   const hoveredTabId = signal<string | null>(null);
   const focusedTabId = signal<string | null>(null);
-  const tabRefs = new Map<string, { focus: () => void }>();
+  const selection = signal<RightPanelSelection | null>(null);
+  const dragState = signal<{
+    targetId: string;
+    movingIds: string[];
+    draggedId: string;
+    wasSelected: boolean;
+  } | null>(null);
+  const scrollMetrics = signal({
+    offsetX: 0,
+    contentWidth: 0,
+    viewportWidth: 0,
+  });
+  const tabRefs = new Map<string, ViewRef>();
+  const tabLayouts = new Map<string, { x: number; width: number }>();
+  let tabsOriginX = 0;
+  let tabScrollRef: ScrollRef | undefined;
+  let dragAutoScrollTimer: number | null = null;
+  let dragScrollDirection: -1 | 0 | 1 = 0;
+  let disposed = false;
+
+  const stopDragAutoScroll = () => {
+    if (dragAutoScrollTimer !== null) {
+      clearInterval(dragAutoScrollTimer);
+      dragAutoScrollTimer = null;
+    }
+    dragScrollDirection = 0;
+  };
+
+  cleanup(() => {
+    disposed = true;
+    stopDragAutoScroll();
+  });
+
+  const focusTab = (surfaceId: string) => {
+    queueMicrotask(() => {
+      if (disposed) return;
+      try {
+        tabRefs.get(surfaceId)?.focus();
+      } catch {
+        // Ignore focus failures on non-interactive hosts.
+      }
+    });
+  };
 
   const changedFileCount = signal(0);
   effect(() => {
@@ -134,6 +211,9 @@ export function RightPanel(props: RightPanelProps) {
       changedFileCount.set(0);
       hoveredTabId.set(null);
       focusedTabId.set(null);
+      selection.set(null);
+      dragState.set(null);
+      stopDragAutoScroll();
       surfaces.set(next.surfaces);
       activeSurfaceId.set(next.activeSurfaceId);
       closedSurfaces.set(next.closedSurfaces);
@@ -145,70 +225,28 @@ export function RightPanel(props: RightPanelProps) {
     });
   });
 
-  let disposed = false;
-  cleanup(() => {
-    disposed = true;
+  const selectedIds = computed(() =>
+    rightPanelSelectionIds(surfaces(), activeSurfaceId(), selection(), selectionScope()),
+  );
+
+  effect(() => {
+    const current = selection();
+    if (current === null) return;
+    if (rightPanelSelectionIds(surfaces(), activeSurfaceId(), current, selectionScope()).length === 0) {
+      selection.set(null);
+    }
   });
 
-  if (props.autoFocusOnMount) {
-    queueMicrotask(() => {
-      if (disposed) return;
-      const target = tabRefs.get(activeSurfaceId()) ?? tabRefs.get(surfaces()[0]?.id ?? "");
-      try {
-        target?.focus();
-      } catch {
-        // Ignore focus failures on non-interactive hosts.
-      }
-    });
-  }
-
-  const openOrActivateSurface = (surface: RightPanelSurface) => {
-    const current = surfaces();
-    if (!current.some((entry) => entry.id === surface.id)) {
-      surfaces.set([...current, surface]);
-    }
-    closedSurfaces.update((stack) => stack.filter((entry) => entry.id !== surface.id));
-    activeSurfaceId.set(surface.id);
-  };
-
-  const closeSurface = (surfaceId: string) => {
-    const current = surfaces();
-    const index = current.findIndex((entry) => entry.id === surfaceId);
-    if (index === -1) return;
-    const closing = current[index]!;
-    const wasActive = activeSurfaceId() === surfaceId;
-    const next = current.filter((entry) => entry.id !== surfaceId);
-    if (next.length === 0) {
-      if (closing.id !== DEFAULT_SURFACE.id) {
-        closedSurfaces.update((stack) =>
-          [...stack.filter((entry) => entry.id !== closing.id), closing].slice(
-            -MAX_CLOSED_SURFACES,
-          ),
-        );
-      }
-      surfaces.set([DEFAULT_SURFACE]);
-      activeSurfaceId.set(DEFAULT_SURFACE.id);
-      props.onClose?.();
-      return;
-    }
-    closedSurfaces.update((stack) =>
-      [...stack.filter((entry) => entry.id !== closing.id), closing].slice(
-        -MAX_CLOSED_SURFACES,
-      ),
+  effect(() => {
+    if (selection() === null) return;
+    return keymap.bind(
+      "escape",
+      () => {
+        selection.set(null);
+      },
+      { when: "notEditing", repeat: false },
     );
-    surfaces.set(next);
-    if (wasActive) {
-      const nextActiveId = next[Math.min(index, next.length - 1)]!.id;
-      activeSurfaceId.set(nextActiveId);
-      queueMicrotask(() => {
-        try {
-          tabRefs.get(nextActiveId)?.focus();
-        } catch {
-          // Ignore focus failures on non-interactive hosts.
-        }
-      });
-    }
-  };
+  });
 
   const subagentSummary = computed(() => summarizeSubagents(store(), threadId()));
   const subagentById = computed(() => {
@@ -239,7 +277,7 @@ export function RightPanel(props: RightPanelProps) {
         return "Peers";
       case "thread": {
         const entry = subagentById().get(surface.threadId);
-        const thread = store()?.threads().find((t) => t.id === surface.threadId);
+        const thread = store()?.threads().find((entryThread) => entryThread.id === surface.threadId);
         return thread?.title || entry?.title || "Subagent";
       }
     }
@@ -248,16 +286,360 @@ export function RightPanel(props: RightPanelProps) {
   const isThreadSurfaceRunning = (subId: ThreadId): boolean => {
     const entry = subagentById().get(subId);
     if (entry !== undefined) return isSubagentStatusActive(entry.status);
-    const thread = store()?.threads().find((t) => t.id === subId);
+    const thread = store()?.threads().find((candidate) => candidate.id === subId);
     return thread?.status === "running" || thread?.status === "waiting_approval";
   };
 
   const isThreadSurfaceWaiting = (subId: ThreadId): boolean => {
     const entry = subagentById().get(subId);
     if (entry !== undefined) return entry.status === "waiting_approval";
-    const thread = store()?.threads().find((t) => t.id === subId);
+    const thread = store()?.threads().find((candidate) => candidate.id === subId);
     return thread?.status === "waiting_approval";
   };
+
+  const canReopenSurface = (surface: RightPanelSurface): boolean => {
+    if (surface.kind !== "thread") return true;
+    const parent = threadId();
+    if (parent === null) return false;
+    if (subagentById().has(surface.threadId)) return true;
+    return (
+      store()
+        ?.threads()
+        .some((thread) => thread.id === surface.threadId && thread.lineage.parentThreadId === parent) ??
+      false
+    );
+  };
+
+  const openOrActivateSurface = (
+    surface: RightPanelSurface,
+    options?: { focus?: boolean },
+  ) => {
+    selection.set(null);
+    const current = surfaces();
+    if (!current.some((entry) => entry.id === surface.id)) {
+      surfaces.set([...current, surface]);
+    }
+    closedSurfaces.update((stack) => stack.filter((entry) => entry.id !== surface.id));
+    activeSurfaceId.set(surface.id);
+    if (options?.focus) focusTab(surface.id);
+  };
+
+  const closeSurfaceIds = (
+    closingIds: readonly string[],
+    options?: {
+      forcedActiveId?: string | null;
+      fallbackActiveId?: string | null;
+    },
+  ) => {
+    const current = surfaces();
+    const openIds = new Set<string>(current.map((entry) => entry.id));
+    const existing = closingIds.filter((id) => openIds.has(id));
+    if (existing.length === 0) return;
+    const result = closeRightPanelSurfaces({
+      surfaces: current,
+      activeSurfaceId: activeSurfaceId(),
+      closedSurfaces: closedSurfaces(),
+      closingIds: existing,
+      fallbackSurface: DEFAULT_SURFACE,
+      maxClosed: MAX_CLOSED_SURFACES,
+      forcedActiveId: options?.forcedActiveId ?? null,
+      fallbackActiveId: options?.fallbackActiveId ?? null,
+    });
+    surfaces.set(result.surfaces);
+    activeSurfaceId.set(result.activeSurfaceId);
+    closedSurfaces.set(result.closedSurfaces);
+    if (result.closedActive && !result.closedPanel) {
+      focusTab(result.activeSurfaceId);
+    }
+    if (result.closedPanel) {
+      props.onClose?.();
+    }
+  };
+
+  const closeSurface = (surfaceId: string) => {
+    closeSurfaceIds([surfaceId]);
+  };
+
+  const closeOtherSurfaces = (surfaceId: string) => {
+    const current = surfaces();
+    if (!current.some((entry) => entry.id === surfaceId)) return;
+    const closing = current
+      .filter((entry) => entry.id !== surfaceId)
+      .map((entry) => entry.id);
+    if (closing.length === 0) return;
+    closeSurfaceIds(closing, { forcedActiveId: surfaceId });
+  };
+
+  const closeSurfacesToRight = (surfaceId: string) => {
+    const current = surfaces();
+    const index = current.findIndex((entry) => entry.id === surfaceId);
+    if (index < 0 || index >= current.length - 1) return;
+    const closing = current.slice(index + 1).map((entry) => entry.id);
+    closeSurfaceIds(closing, { fallbackActiveId: surfaceId });
+  };
+
+  const closeAllSurfaces = () => {
+    const current = surfaces();
+    if (current.length === 0) return;
+    closeSurfaceIds(current.map((entry) => entry.id));
+  };
+
+  const activateTab = (surface: RightPanelSurface, extendSelection: boolean) => {
+    if (extendSelection) {
+      const activeId = activeSurfaceId();
+      if (activeId === null) return;
+      selection.set(shiftClickSelection(activeId, surface.id, selectionScope()));
+      return;
+    }
+    selection.set(null);
+    activeSurfaceId.set(surface.id);
+    focusTab(surface.id);
+  };
+
+  const handleTabKeyDown = (surface: RightPanelSurface, event: KeyEvent) => {
+    if (event.isComposing) return;
+    const { key, modifiers } = event;
+    if (modifiers.alt && modifiers.shift && (key === "ArrowLeft" || key === "ArrowRight")) {
+      const step = key === "ArrowLeft" ? -1 : 1;
+      const ids = selectedIds();
+      const moving = ids.includes(surface.id) ? ids : [surface.id];
+      const current = surfaces();
+      const next = moveRightPanelSurfacesByStep(current, moving, step);
+      if (next.map((entry) => entry.id).join("\u0000") !== current.map((entry) => entry.id).join("\u0000")) {
+        surfaces.set(next);
+      }
+      focusTab(surface.id);
+      return;
+    }
+    if (key === "ArrowLeft" || key === "ArrowRight") {
+      const nextId = adjacentRightPanelSurfaceId(
+        surfaces(),
+        surface.id,
+        key === "ArrowLeft" ? -1 : 1,
+      );
+      if (nextId === null) return;
+      if (modifiers.shift) {
+        const activeId = activeSurfaceId() ?? surface.id;
+        selection.set(shiftClickSelection(activeId, nextId, selectionScope()));
+        focusTab(nextId);
+        return;
+      }
+      selection.set(null);
+      activeSurfaceId.set(nextId);
+      focusTab(nextId);
+      return;
+    }
+    if (key === "Home" || key === "End") {
+      const current = surfaces();
+      const next = current[key === "Home" ? 0 : current.length - 1];
+      if (next === undefined) return;
+      if (modifiers.shift) {
+        const activeId = activeSurfaceId() ?? surface.id;
+        selection.set(shiftClickSelection(activeId, next.id, selectionScope()));
+        focusTab(next.id);
+        return;
+      }
+      selection.set(null);
+      activeSurfaceId.set(next.id);
+      focusTab(next.id);
+      return;
+    }
+    if (key === "Escape" && selection() !== null) {
+      selection.set(null);
+    }
+  };
+
+  const reopenClosedTab = () => {
+    const plan = planReopenRightPanelSurface(
+      surfaces(),
+      closedSurfaces(),
+      canReopenSurface,
+    );
+    if (plan.surface === null) {
+      if (closedSurfaces().length > 0) closedSurfaces.set([]);
+      return;
+    }
+    closedSurfaces.set(plan.closedSurfaces);
+    openOrActivateSurface(plan.surface, { focus: true });
+  };
+
+  const reopenAllClosedTabs = () => {
+    const result = reopenAllRightPanelSurfaces({
+      surfaces: surfaces(),
+      activeSurfaceId: activeSurfaceId(),
+      closedSurfaces: closedSurfaces(),
+      canReopen: canReopenSurface,
+    });
+    if (result.reopenedIds.length === 0) {
+      if (closedSurfaces().length > 0) closedSurfaces.set([]);
+      return;
+    }
+    selection.set(null);
+    surfaces.set(result.surfaces);
+    activeSurfaceId.set(result.activeSurfaceId);
+    closedSurfaces.set(result.closedSurfaces);
+    focusTab(result.activeSurfaceId);
+  };
+
+  const updateScrollMetrics = (patch: Partial<{
+    offsetX: number;
+    contentWidth: number;
+    viewportWidth: number;
+  }>) => {
+    scrollMetrics.update((current) => {
+      const next = { ...current, ...patch };
+      if (
+        current.offsetX === next.offsetX &&
+        current.contentWidth === next.contentWidth &&
+        current.viewportWidth === next.viewportWidth
+      ) {
+        return current;
+      }
+      return next;
+    });
+  };
+
+  const hasOverflow = computed(
+    () => scrollMetrics().contentWidth - scrollMetrics().viewportWidth > 1,
+  );
+  const canScrollLeft = computed(
+    () => hasOverflow() && scrollMetrics().offsetX > 1,
+  );
+  const canScrollRight = computed(
+    () =>
+      hasOverflow() &&
+      scrollMetrics().offsetX + scrollMetrics().viewportWidth <
+        scrollMetrics().contentWidth - 1,
+  );
+
+  const scrollTabs = (direction: -1 | 1) => {
+    const metrics = scrollMetrics();
+    const step = Math.max(120, metrics.viewportWidth * 0.75);
+    const next = clampRightPanelTabScrollOffset(
+      metrics.offsetX + direction * step,
+      metrics.contentWidth,
+      metrics.viewportWidth,
+    );
+    tabScrollRef?.scrollTo({ x: next, animated: false });
+  };
+
+  const handleTabWheel = (event: NshWheelEvent) => {
+    if (event.modifiers.control) return;
+    const dominant =
+      Math.abs(event.delta.x) >= Math.abs(event.delta.y) ? event.delta.x : event.delta.y;
+    const scale = event.deltaMode === "lines" ? 16 : 1;
+    const delta = dominant * scale;
+    if (delta === 0) return;
+    const metrics = scrollMetrics();
+    const next = clampRightPanelTabScrollOffset(
+      metrics.offsetX + delta,
+      metrics.contentWidth,
+      metrics.viewportWidth,
+    );
+    if (next === metrics.offsetX) return;
+    tabScrollRef?.scrollTo({ x: next, animated: false });
+  };
+
+  const ensureDragAutoScroll = (direction: -1 | 0 | 1) => {
+    if (direction === dragScrollDirection && (direction === 0 || dragAutoScrollTimer !== null)) {
+      return;
+    }
+    stopDragAutoScroll();
+    dragScrollDirection = direction;
+    if (direction === 0) return;
+    dragAutoScrollTimer = setInterval(() => {
+      if (dragScrollDirection === 0 || tabScrollRef === undefined) return;
+      const metrics = scrollMetrics();
+      const next = clampRightPanelTabScrollOffset(
+        metrics.offsetX + dragScrollDirection * 24,
+        metrics.contentWidth,
+        metrics.viewportWidth,
+      );
+      if (next === metrics.offsetX) return;
+      tabScrollRef.scrollTo({ x: next, animated: false });
+    }, 30);
+  };
+
+  const handleTabDragOver = (
+    targetId: string,
+    event: { value: unknown; x: number; width: number },
+  ) => {
+    const payload = parseRightPanelDragPayload(event.value);
+    if (payload === null) return;
+    if (!payload.wasSelected && selection() !== null) selection.set(null);
+    const current = dragState();
+    const movingKey = payload.ids.join("\u0000");
+    if (
+      current === null ||
+      current.targetId !== targetId ||
+      current.draggedId !== payload.draggedId ||
+      current.wasSelected !== payload.wasSelected ||
+      current.movingIds.join("\u0000") !== movingKey
+    ) {
+      dragState.set({
+        targetId,
+        movingIds: [...payload.ids],
+        draggedId: payload.draggedId,
+        wasSelected: payload.wasSelected,
+      });
+    }
+    const layout = tabLayouts.get(targetId);
+    if (layout === undefined) {
+      ensureDragAutoScroll(0);
+      return;
+    }
+    const metrics = scrollMetrics();
+    const pointerViewportX = tabsOriginX + layout.x + event.x - metrics.offsetX;
+    ensureDragAutoScroll(
+      resolveTabDragAutoScrollDirection({
+        pointerViewportX,
+        scroll: metrics,
+      }),
+    );
+  };
+
+  const handleTabDrop = (targetId: string, event: { value: unknown }) => {
+    const payload = parseRightPanelDragPayload(event.value);
+    dragState.set(null);
+    ensureDragAutoScroll(0);
+    if (payload === null) return;
+    if (!payload.wasSelected && selection() !== null) selection.set(null);
+    const current = surfaces();
+    const next = moveRightPanelSurfaces(current, payload.ids, targetId);
+    if (
+      next.map((entry) => entry.id).join("\u0000") !==
+      current.map((entry) => entry.id).join("\u0000")
+    ) {
+      surfaces.set(next);
+    }
+  };
+
+  effect(() => {
+    const id = activeSurfaceId();
+    if (id === "") return;
+    if (!hasOverflow()) return;
+    surfaces();
+    queueMicrotask(() => {
+      if (disposed) return;
+      try {
+        tabRefs.get(id)?.reveal({ horizontal: "nearest", vertical: "nearest", animated: false });
+      } catch {
+        // Ignore reveal failures on headless or detached hosts.
+      }
+    });
+  });
+
+  if (props.autoFocusOnMount) {
+    queueMicrotask(() => {
+      if (disposed) return;
+      const target = tabRefs.get(activeSurfaceId()) ?? tabRefs.get(surfaces()[0]?.id ?? "");
+      try {
+        target?.focus();
+      } catch {
+        // Ignore focus failures on non-interactive hosts.
+      }
+    });
+  }
 
   effect(() => {
     const requested = props.requestedFilePath ?? null;
@@ -269,41 +651,25 @@ export function RightPanel(props: RightPanelProps) {
   effect(() => {
     const requested = props.requestedSubagent ?? null;
     if (requested !== null) {
-      openOrActivateSurface(requested.threadId === null
-        ? { id: "subagents", kind: "subagents" }
-        : threadSurface(requested.threadId));
+      openOrActivateSurface(
+        requested.threadId === null
+          ? { id: "subagents", kind: "subagents" }
+          : threadSurface(requested.threadId),
+      );
       props.onClearRequestedSubagent?.();
     }
   });
 
   const activeSurface = computed<RightPanelSurface>(
-    () => surfaces().find((entry) => entry.id === activeSurfaceId()) ?? surfaces()[0] ?? DEFAULT_SURFACE,
+    () =>
+      surfaces().find((entry) => entry.id === activeSurfaceId()) ??
+      surfaces()[0] ??
+      DEFAULT_SURFACE,
   );
   const activeThreadSurfaceId = computed<ThreadId | null>(() => {
     const surface = activeSurface();
     return surface.kind === "thread" ? surface.threadId : null;
   });
-
-  const reopenClosedTab = () => {
-    const openIds = new Set(surfaces().map((entry) => entry.id));
-    const stack = closedSurfaces();
-    const activeParentId = threadId();
-    for (let i = stack.length - 1; i >= 0; i -= 1) {
-      const candidate = stack[i]!;
-      if (openIds.has(candidate.id)) continue;
-      if (candidate.kind === "thread") {
-        const existsInSubagents = subagentById().has(candidate.threadId);
-        const shell = store()?.threads().find((t) => t.id === candidate.threadId);
-        if (!existsInSubagents && shell?.lineage.parentThreadId !== activeParentId) {
-          continue;
-        }
-      }
-      closedSurfaces.set(stack.slice(0, i));
-      openOrActivateSurface(candidate);
-      return;
-    }
-    closedSurfaces.set([]);
-  };
 
   const addChoices = computed(() => {
     const items: { surface: RightPanelSurface; label: string; icon: IconName }[] = [
@@ -318,7 +684,8 @@ export function RightPanel(props: RightPanelProps) {
     }
     return items;
   });
-  const menuRow = "flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent";
+  const menuRow =
+    "flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent";
 
   return (
     <View
@@ -328,173 +695,363 @@ export function RightPanel(props: RightPanelProps) {
       }}
     >
       <View class="h-[52px] shrink-0 border-b border-border/60 bg-background px-2 flex-row items-center justify-between gap-1">
-        <Scroll
-          horizontal
-          scrollbar={false}
-          class="flex-1 min-w-0"
-          contentClass="flex-row items-center gap-0.5 pr-1"
-        >
-          <Tabs
-            orientation="horizontal"
-            class="flex-row items-center gap-0.5"
-            accessibilityLabel="Inspector sections"
+        <View class="flex-1 min-w-0 flex-row items-center gap-1">
+          <Scroll
+            ref={(el) => {
+              tabScrollRef = el;
+            }}
+            horizontal
+            scrollbar={false}
+            class="flex-1 min-w-0"
+            testID="right-panel-tab-strip"
+            onLayout={(event) => {
+              updateScrollMetrics({ viewportWidth: event.bounds.size.width });
+            }}
+            onScroll={(event) => {
+              updateScrollMetrics({
+                offsetX: event.offset.x,
+                contentWidth: event.contentSize.width,
+                viewportWidth: event.size.width,
+              });
+            }}
           >
-            <Each of={surfaces()} key={(surface) => surface.id}>
-              {(surface) => {
-                const isActive = computed(() => activeSurface().id === surface().id);
-                const isHovered = computed(() => hoveredTabId() === surface().id);
-                const isFocused = computed(() => focusedTabId() === surface().id);
-                const label = computed(() => surfaceTitle(surface()));
-                const threadRunning = computed(() => {
-                  const s = surface();
-                  return s.kind === "thread" && isThreadSurfaceRunning(s.threadId);
-                });
-                const threadWaiting = computed(() => {
-                  const s = surface();
-                  return s.kind === "thread" && isThreadSurfaceWaiting(s.threadId);
-                });
-                return (
-                  <View
-                    onMouseEnter={() => hoveredTabId.set(surface().id)}
-                    onMouseLeave={() => {
-                      if (hoveredTabId() === surface().id) hoveredTabId.set(null);
-                    }}
-                    onFocusIn={() => focusedTabId.set(surface().id)}
-                    onFocusOut={() => {
-                      if (focusedTabId() === surface().id) focusedTabId.set(null);
-                    }}
-                    class="h-7 shrink-0 flex-row items-center rounded-md transition"
-                    classList={{
-                      "bg-accent text-foreground": isActive(),
-                      "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
-                        !isActive(),
-                    }}
-                  >
-                    <Tab
-                      ref={(el) => {
-                        const id = surface().id;
-                        if (el !== null) tabRefs.set(id, el);
-                        else tabRefs.delete(id);
-                      }}
-                      selected={isActive()}
-                      onPress={() => activeSurfaceId.set(surface().id)}
-                      testID={surfaceTestId(surface())}
-                      class="h-7 shrink-0 flex-row items-center gap-1 rounded-md pl-1.5 pr-1 active:opacity-80"
-                    >
-                      <UiIcon
-                        name={surfaceIcon(surface().kind)}
-                        class={
-                          isActive()
-                            ? "size-3 shrink-0 tint-foreground"
-                            : "size-3 shrink-0 tint-muted-foreground"
-                        }
-                      />
-                      <If when={threadRunning()}>
-                        <View
-                          class="size-1.5 shrink-0 rounded-full"
-                          classList={{
-                            "bg-amber-500": threadWaiting(),
-                            "bg-sky-500": !threadWaiting(),
-                          }}
-                        />
-                      </If>
-                      <Text
-                        class="truncate text-xs font-medium"
-                        style={surface().kind === "thread" ? { maxWidth: 120 } : undefined}
+            <View
+              class="h-full flex-row items-center gap-0.5 pr-1"
+              onLayout={(event) => {
+                updateScrollMetrics({ contentWidth: event.bounds.size.width });
+              }}
+              onWheel={handleTabWheel}
+            >
+              <Tabs
+                orientation="horizontal"
+                class="flex-row items-center gap-0.5"
+                accessibilityLabel="Inspector sections"
+                onLayout={(event) => {
+                  tabsOriginX = event.bounds.origin.x;
+                }}
+              >
+                <Each of={surfaces()} key={(surface) => surface.id}>
+                  {(surface) => {
+                    const isActive = computed(() => activeSurface().id === surface().id);
+                    const isHovered = computed(() => hoveredTabId() === surface().id);
+                    const isFocused = computed(() => focusedTabId() === surface().id);
+                    const isSelected = computed(() => selectedIds().includes(surface().id));
+                    const isDragTarget = computed(() => {
+                      const currentDrag = dragState();
+                      return (
+                        currentDrag !== null &&
+                        currentDrag.targetId === surface().id &&
+                        !currentDrag.movingIds.includes(surface().id)
+                      );
+                    });
+                    const label = computed(() => surfaceTitle(surface()));
+                    const threadRunning = computed(() => {
+                      const s = surface();
+                      return s.kind === "thread" && isThreadSurfaceRunning(s.threadId);
+                    });
+                    const threadWaiting = computed(() => {
+                      const s = surface();
+                      return s.kind === "thread" && isThreadSurfaceWaiting(s.threadId);
+                    });
+                    const row = (
+                      <View
+                        ref={(el) => {
+                          const id = surface().id;
+                          if (el !== null) tabRefs.set(id, el);
+                          else tabRefs.delete(id);
+                        }}
+                        testID={surfaceTestId(surface())}
+                        role="tab"
+                        accessibilityLabel={label()}
+                        accessibilityState={{ selected: isActive() || isSelected() }}
+                        onPress={(event) => activateTab(surface(), event.modifiers.shift)}
+                        onKeyDown={(event) => handleTabKeyDown(surface(), event)}
+                        onMouseEnter={() => hoveredTabId.set(surface().id)}
+                        onMouseLeave={() => {
+                          if (hoveredTabId() === surface().id) hoveredTabId.set(null);
+                        }}
+                        onFocusIn={() => focusedTabId.set(surface().id)}
+                        onFocusOut={() => {
+                          if (focusedTabId() === surface().id) focusedTabId.set(null);
+                        }}
+                        onAuxClick={(event) => {
+                          if (event.button === "middle") closeSurface(surface().id);
+                        }}
+                        dragValue={createRightPanelDragPayload(surface().id, selectedIds())}
+                        canDrop={(value) => parseRightPanelDragPayload(value) !== null}
+                        onDragOver={(event) => handleTabDragOver(surface().id, event)}
+                        onDragLeave={() => {
+                          if (dragState()?.targetId === surface().id) {
+                            dragState.set(null);
+                            ensureDragAutoScroll(0);
+                          }
+                        }}
+                        onDrop={(event) => handleTabDrop(surface().id, event)}
+                        class="h-7 shrink-0 flex-row items-center rounded-md transition"
+                        classList={{
+                          "bg-accent text-foreground": isActive() && !isSelected(),
+                          "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                            !isActive() && !isSelected(),
+                          "bg-primary/15 text-foreground ring-1 ring-inset ring-primary/50 hover:bg-primary/20":
+                            isSelected(),
+                          "ring-1 ring-primary/60": isDragTarget(),
+                        }}
                       >
-                        {label()}
-                      </Text>
-                      <If when={surface().kind === "changes" && changedFileCount() > 0}>
-                        <View
-                          class="shrink-0 flex-row items-center justify-center rounded-full bg-muted px-1"
-                          style={{ minWidth: 16, height: 16 }}
-                          testID="inspector-changes-count"
-                        >
-                          <Text class="text-[10px] font-mono leading-none text-muted-foreground">
-                            {changedFileCount() > 99 ? "99+" : String(changedFileCount())}
-                          </Text>
-                        </View>
-                      </If>
-                      <If when={surface().kind === "subagents" && subagentBadgeCount() > 0}>
-                        <View
-                          class="shrink-0 flex-row items-center justify-center rounded-full px-1"
-                          classList={{
-                            "bg-sky-500/20": subagentBadgeRunning(),
-                            "bg-muted": !subagentBadgeRunning(),
-                          }}
-                          style={{ minWidth: 16, height: 16 }}
-                          testID="inspector-subagents-count"
-                        >
+                        <View class="h-7 shrink-0 flex-row items-center gap-1 rounded-md pl-1.5 pr-1">
+                          <UiIcon
+                            name={surfaceIcon(surface().kind)}
+                            class={
+                              isActive() || isSelected()
+                                ? "size-3 shrink-0 tint-foreground"
+                                : "size-3 shrink-0 tint-muted-foreground"
+                            }
+                          />
+                          <If when={threadRunning()}>
+                            <View
+                              class="size-1.5 shrink-0 rounded-full"
+                              classList={{
+                                "bg-amber-500": threadWaiting(),
+                                "bg-sky-500": !threadWaiting(),
+                              }}
+                            />
+                          </If>
                           <Text
-                            class="text-[10px] font-mono leading-none"
-                            classList={{
-                              "text-sky-700 dark:text-sky-300": subagentBadgeRunning(),
-                              "text-muted-foreground": !subagentBadgeRunning(),
+                            class="truncate text-xs font-medium"
+                            style={
+                              surface().kind === "thread" ? { maxWidth: 120 } : undefined
+                            }
+                          >
+                            {label()}
+                          </Text>
+                          <If when={surface().kind === "changes" && changedFileCount() > 0}>
+                            <View
+                              class="shrink-0 flex-row items-center justify-center rounded-full bg-muted px-1"
+                              style={{ minWidth: 16, height: 16 }}
+                              testID="inspector-changes-count"
+                            >
+                              <Text class="text-[10px] font-mono leading-none text-muted-foreground">
+                                {changedFileCount() > 99 ? "99+" : String(changedFileCount())}
+                              </Text>
+                            </View>
+                          </If>
+                          <If
+                            when={
+                              surface().kind === "subagents" && subagentBadgeCount() > 0
+                            }
+                          >
+                            <View
+                              class="shrink-0 flex-row items-center justify-center rounded-full px-1"
+                              classList={{
+                                "bg-sky-500/20": subagentBadgeRunning(),
+                                "bg-muted": !subagentBadgeRunning(),
+                              }}
+                              style={{ minWidth: 16, height: 16 }}
+                              testID="inspector-subagents-count"
+                            >
+                              <Text
+                                class="text-[10px] font-mono leading-none"
+                                classList={{
+                                  "text-sky-700 dark:text-sky-300": subagentBadgeRunning(),
+                                  "text-muted-foreground": !subagentBadgeRunning(),
+                                }}
+                              >
+                                {subagentBadgeCount() > 99
+                                  ? "99+"
+                                  : String(subagentBadgeCount())}
+                              </Text>
+                            </View>
+                          </If>
+                        </View>
+                        <Button
+                          onPress={() => closeSurface(surface().id)}
+                          accessibilityLabel={`Close ${label()}`}
+                          testID={`inspector-tab-close-${surface().id}`}
+                          class="mr-0.5 size-4 shrink-0 items-center justify-center rounded-sm transition hover:bg-background/80 active:opacity-70"
+                          classList={{
+                            "opacity-75 hover:opacity-100":
+                              isActive() || isHovered() || isFocused() || isSelected(),
+                            "opacity-0":
+                              !isActive() && !isHovered() && !isFocused() && !isSelected(),
+                          }}
+                        >
+                          <UiIcon
+                            name="x"
+                            class="size-2.5 shrink-0 tint-muted-foreground"
+                          />
+                        </Button>
+                      </View>
+                    );
+                    return (
+                      <ContextMenu
+                        presentation="popover"
+                        popupClass={TAB_MENU_POPUP_CLASS}
+                        class="h-7 shrink-0"
+                        onLayout={(event) => {
+                          tabLayouts.set(surface().id, {
+                            x: event.bounds.origin.x,
+                            width: event.bounds.size.width,
+                          });
+                        }}
+                        trigger={row}
+                      >
+                        <If when={surface().kind === "thread"}>
+                          <MenuItem
+                            class={menuRow}
+                            testID="right-panel-tab-menu-open-main"
+                            onSelect={() => {
+                              const selectedSurface = surface();
+                              if (selectedSurface.kind === "thread") {
+                                props.registry.selectThread(selectedSurface.threadId);
+                              }
                             }}
                           >
-                            {subagentBadgeCount() > 99 ? "99+" : String(subagentBadgeCount())}
+                            <UiIcon
+                              name="externalLink"
+                              class="size-3.5 tint-muted-foreground"
+                            />
+                            <Text class="text-sm text-foreground">Open in main view</Text>
+                          </MenuItem>
+                        </If>
+                        <MenuItem
+                          class={menuRow}
+                          testID="right-panel-tab-menu-close"
+                          onSelect={() => {
+                            const selected = selectedIds();
+                            const target = surface();
+                            if (selected.includes(target.id)) closeSurfaceIds(selected);
+                            else closeSurfaceIds([target.id]);
+                          }}
+                        >
+                          <Text class="text-sm text-foreground">
+                            {selectedIds().includes(surface().id)
+                              ? "Close selected tabs"
+                              : "Close"}
                           </Text>
-                        </View>
-                      </If>
-                    </Tab>
-                    <Button
-                      onPress={() => closeSurface(surface().id)}
-                      accessibilityLabel={`Close ${label()}`}
-                      testID={`inspector-tab-close-${surface().id}`}
-                      class="mr-0.5 size-4 shrink-0 items-center justify-center rounded-sm transition hover:bg-background/80 active:opacity-70"
-                      classList={{
-                        "opacity-75 hover:opacity-100": isActive() || isHovered() || isFocused(),
-                        "opacity-0": !isActive() && !isHovered() && !isFocused(),
-                      }}
-                    >
-                      <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
-                    </Button>
-                  </View>
-                );
-              }}
-            </Each>
-          </Tabs>
-          <Menu
-            align="end"
-            popupClass="w-56 rounded-lg border border-border bg-popover p-1 shadow-lg"
-            trigger={
-              <Button
-                class="size-6 items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-                accessibilityLabel="Add panel surface"
-                testID="right-panel-add-surface"
+                        </MenuItem>
+                        <MenuItem
+                          class={menuRow}
+                          testID="right-panel-tab-menu-close-others"
+                          disabled={surfaces().length <= 1}
+                          onSelect={() => closeOtherSurfaces(surface().id)}
+                        >
+                          <Text class="text-sm text-foreground">Close others</Text>
+                        </MenuItem>
+                        <MenuItem
+                          class={menuRow}
+                          testID="right-panel-tab-menu-close-right"
+                          disabled={
+                            surfaces().findIndex((entry) => entry.id === surface().id) >=
+                            surfaces().length - 1
+                          }
+                          onSelect={() => closeSurfacesToRight(surface().id)}
+                        >
+                          <Text class="text-sm text-foreground">Close to the right</Text>
+                        </MenuItem>
+                        <MenuItem
+                          class={menuRow}
+                          testID="right-panel-tab-menu-close-all"
+                          disabled={surfaces().length === 0}
+                          onSelect={closeAllSurfaces}
+                        >
+                          <Text class="text-sm text-foreground">Close all</Text>
+                        </MenuItem>
+                      </ContextMenu>
+                    );
+                  }}
+                </Each>
+              </Tabs>
+              <Menu
+                align="end"
+                popupClass="w-56 rounded-lg border border-border bg-popover p-1 shadow-lg"
+                trigger={
+                  <Button
+                    class="size-6 items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                    accessibilityLabel="Add panel surface"
+                    testID="right-panel-add-surface"
+                  >
+                    <UiIcon name="plus" class="size-3.5 tint-muted-foreground" />
+                  </Button>
+                }
               >
-                <UiIcon name="plus" class="size-3.5 tint-muted-foreground" />
+                <Each of={addChoices()} key={(choice) => choice.surface.id}>
+                  {(choice) => (
+                    <MenuItem
+                      class={menuRow}
+                      checked={surfaces().some((entry) => entry.id === choice().surface.id)}
+                      testID={`right-panel-add-${choice().surface.id}`}
+                      onSelect={() => openOrActivateSurface(choice().surface)}
+                    >
+                      <UiIcon name={choice().icon} class="size-3.5 tint-muted-foreground" />
+                      <Text class="flex-1 truncate text-sm text-foreground">
+                        {choice().label}
+                      </Text>
+                    </MenuItem>
+                  )}
+                </Each>
+                <If when={closedSurfaces().length > 0 || props.onResetWidth !== undefined}>
+                  <MenuSeparator class="my-1 h-px bg-border" />
+                </If>
+                <If when={closedSurfaces().length > 0}>
+                  <MenuItem
+                    class={menuRow}
+                    testID="right-panel-reopen-closed"
+                    onSelect={reopenClosedTab}
+                  >
+                    <Text class="text-sm text-foreground">Reopen closed tab</Text>
+                  </MenuItem>
+                  <If when={closedSurfaces().length > 1}>
+                    <MenuItem
+                      class={menuRow}
+                      testID="right-panel-reopen-all"
+                      onSelect={reopenAllClosedTabs}
+                    >
+                      <Text class="text-sm text-foreground">Reopen all closed tabs</Text>
+                    </MenuItem>
+                  </If>
+                </If>
+                <If when={props.onResetWidth !== undefined}>
+                  <MenuItem class={menuRow} onSelect={() => props.onResetWidth?.()}>
+                    <Text class="text-sm text-foreground">Reset panel width</Text>
+                  </MenuItem>
+                </If>
+              </Menu>
+            </View>
+          </Scroll>
+          <If when={hasOverflow()}>
+            <View
+              class="shrink-0 flex-row items-center gap-0.5"
+              role="group"
+              accessibilityLabel="Scroll panel tabs"
+            >
+              <Button
+                disabled={!canScrollLeft()}
+                accessibilityLabel="Scroll tabs left"
+                testID="right-panel-tab-scroll-left"
+                onPress={() => scrollTabs(-1)}
+                class="size-6 shrink-0 items-center justify-center rounded-md transition hover:bg-accent active:opacity-80 disabled:opacity-35"
+              >
+                <View style={{ rotate: "180deg" }}>
+                  <UiIcon
+                    name="chevronRight"
+                    class="size-3.5 shrink-0 tint-muted-foreground"
+                  />
+                </View>
               </Button>
-            }
-          >
-            <Each of={addChoices()} key={(choice) => choice.surface.id}>
-              {(choice) => (
-                <MenuItem
-                  class={menuRow}
-                  checked={surfaces().some((entry) => entry.id === choice().surface.id)}
-                  testID={`right-panel-add-${choice().surface.id}`}
-                  onSelect={() => openOrActivateSurface(choice().surface)}
-                >
-                  <UiIcon name={choice().icon} class="size-3.5 tint-muted-foreground" />
-                  <Text class="flex-1 truncate text-sm text-foreground">{choice().label}</Text>
-                </MenuItem>
-              )}
-            </Each>
-            <If when={closedSurfaces().length > 0 || props.onResetWidth !== undefined}>
-              <MenuSeparator class="my-1 h-px bg-border" />
-            </If>
-            <If when={closedSurfaces().length > 0}>
-              <MenuItem class={menuRow} onSelect={reopenClosedTab}>
-                <Text class="text-sm text-foreground">Reopen closed tab</Text>
-              </MenuItem>
-            </If>
-            <If when={props.onResetWidth !== undefined}>
-              <MenuItem class={menuRow} onSelect={() => props.onResetWidth?.()}>
-                <Text class="text-sm text-foreground">Reset panel width</Text>
-              </MenuItem>
-            </If>
-          </Menu>
-        </Scroll>
+              <Button
+                disabled={!canScrollRight()}
+                accessibilityLabel="Scroll tabs right"
+                testID="right-panel-tab-scroll-right"
+                onPress={() => scrollTabs(1)}
+                class="size-6 shrink-0 items-center justify-center rounded-md transition hover:bg-accent active:opacity-80 disabled:opacity-35"
+              >
+                <UiIcon
+                  name="chevronRight"
+                  class="size-3.5 shrink-0 tint-muted-foreground"
+                />
+              </Button>
+            </View>
+          </If>
+        </View>
         <View class="shrink-0 flex-row items-center gap-0.5">
           <If when={props.onToggleMaximize !== undefined}>
             <UiIconButton
@@ -557,7 +1114,9 @@ export function RightPanel(props: RightPanelProps) {
               <SideThreadPane
                 registry={props.registry}
                 threadId={subId()}
-                onBackToSubagents={() => openOrActivateSurface({ id: "subagents", kind: "subagents" })}
+                onBackToSubagents={() =>
+                  openOrActivateSurface({ id: "subagents", kind: "subagents" })
+                }
                 onOpenInMainView={(targetId) => props.registry.selectThread(targetId)}
                 onClose={() => closeSurface(`thread:${subId()}`)}
                 onOpenFile={props.onOpenFile}

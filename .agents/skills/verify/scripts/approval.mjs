@@ -240,6 +240,20 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
         await conflict.waitFor({ state: "detached" });
         record("file-review-conflict", preserved && fs.readFileSync(editable, "utf8") === "local draft",
           "a second external change requires another confirmation and retains the draft");
+        const filesTab = client.getByTestId("inspector-tab-files");
+        const peersTab = client.getByTestId("inspector-tab-peers");
+        await client.getByTestId("right-panel-add-surface").click();
+        await client.getByTestId("right-panel-add-peers").click();
+        await filesTab.click({ modifiers: ["Shift"] });
+        await filesTab.click({ button: "right" });
+        await client.getByText("Close selected tabs", { exact: true }).click();
+        await filesTab.waitFor({ state: "detached" });
+        await peersTab.waitFor({ state: "detached" });
+        await client.getByTestId("right-panel-add-surface").click();
+        await client.getByTestId("right-panel-reopen-all").click();
+        await filesTab.waitFor();
+        await peersTab.waitFor();
+        record("panel-tab-range", await changes.isVisible(), "Shift selection, context close and reopen all preserve Changes");
         await changes.click();
         await branch.waitFor();
       } finally {

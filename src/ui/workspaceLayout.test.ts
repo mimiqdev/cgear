@@ -14,7 +14,6 @@ import {
   PANEL_ANIMATION_DURATION_STORAGE_KEY,
   readInitialPanelAnimationDurationMs,
   readInitialRightPanelOpen,
-  readInitialRightPanelSurfaces,
   readInitialRightPanelWidth,
   readInitialSidebarOpen,
   readInitialSidebarWidth,
@@ -31,6 +30,8 @@ import {
   RIGHT_PANEL_OPEN_STORAGE_KEY,
   RIGHT_PANEL_SURFACES_STORAGE_KEY,
   RIGHT_PANEL_WIDTH_STORAGE_KEY,
+  readRightPanelSurfacesForContext,
+  rightPanelContextKey,
   sanitizePersistedRightPanelSurfaces,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
@@ -39,7 +40,7 @@ import {
   SIDEBAR_WIDTH_STORAGE_KEY,
   writePanelAnimationDurationMs,
   writeRightPanelOpen,
-  writeRightPanelSurfaces,
+  writeRightPanelSurfacesForContext,
   writeRightPanelWidth,
   writeSidebarOpen,
   writeSidebarWidth,
@@ -133,7 +134,7 @@ test("persists and recovers layout preferences across valid, corrupt, and blocke
   expect(readInitialRightPanelWidth(corrupt)).toBe(RIGHT_PANEL_DEFAULT_WIDTH);
   expect(readInitialRightPanelOpen(corrupt)).toBe(true);
   expect(readInitialPanelAnimationDurationMs(corrupt)).toBe(DEFAULT_PANEL_ANIMATION_DURATION_MS);
-  expect(readInitialRightPanelSurfaces(corrupt)).toEqual({
+  expect(readRightPanelSurfacesForContext("env-corrupt:thread", corrupt)).toEqual({
     surfaces: [{ id: "changes", kind: "changes" }],
     activeSurfaceId: "changes",
     closedSurfaces: [],
@@ -307,15 +308,52 @@ test("right panel surface persistence keeps A41 subagent tabs strictly thread-sc
   expect(sameThread.closedSurfaces.map((s) => s.id)).toEqual(["terminal", `thread:${subB}`]);
 
   // Persistent storage never leaks thread:<subagentId> tabs across threads or reloads.
-  const persisted = readInitialRightPanelSurfaces(storage);
+  const persisted = readRightPanelSurfacesForContext("env1:parentA", storage);
   expect(persisted.surfaces.map((s) => s.id)).toEqual(["changes", "files"]);
   expect(persisted.activeSurfaceId).toBe("changes");
   expect(persisted.closedSurfaces.map((s) => s.id)).toEqual(["terminal"]);
 
-  // A different thread context sees only built-in persisted surfaces.
+  // A different thread context is isolated: no foreign tabs, active id, or closed history.
   const otherThread = cache.load("env1:parentB");
-  expect(otherThread.surfaces.map((s) => s.id)).toEqual(["changes", "files"]);
-  expect(otherThread.closedSurfaces.map((s) => s.id)).toEqual(["terminal"]);
+  expect(otherThread.surfaces.map((s) => s.id)).toEqual(["changes"]);
+  expect(otherThread.activeSurfaceId).toBe("changes");
+  expect(otherThread.closedSurfaces).toEqual([]);
+
+  // The same thread id in another environment has its own persisted layout.
+  const otherEnvironment = readRightPanelSurfacesForContext(
+    rightPanelContextKey("env2", "parentA"),
+    storage,
+  );
+  expect(otherEnvironment.surfaces.map((s) => s.id)).toEqual(["changes"]);
+  expect(otherEnvironment.closedSurfaces).toEqual([]);
+  writeRightPanelSurfacesForContext(
+    rightPanelContextKey("env2", "parentA"),
+    {
+      surfaces: [
+        { id: "terminal", kind: "terminal" },
+        { id: "files", kind: "files" },
+      ],
+      activeSurfaceId: "terminal",
+      closedSurfaces: [{ id: "peers", kind: "peers" }],
+    },
+    storage,
+  );
+  expect(
+    readRightPanelSurfacesForContext("env1:parentA", storage).surfaces.map((s) => s.id),
+  ).toEqual(["changes", "files"]);
+  expect(
+    readRightPanelSurfacesForContext(
+      rightPanelContextKey("env2", "parentA"),
+      storage,
+    ),
+  ).toEqual({
+    surfaces: [
+      { id: "terminal", kind: "terminal" },
+      { id: "files", kind: "files" },
+    ],
+    activeSurfaceId: "terminal",
+    closedSurfaces: [{ id: "peers", kind: "peers" }],
+  });
 
   // Direct sanitization drops duplicates, unknown kinds, and closed tabs already open.
   const sanitized = sanitizePersistedRightPanelSurfaces({
@@ -338,7 +376,8 @@ test("right panel surface persistence keeps A41 subagent tabs strictly thread-sc
     closedSurfaces: [{ id: "peers", kind: "peers" }],
   });
 
-  writeRightPanelSurfaces(
+  writeRightPanelSurfacesForContext(
+    "env1:subOnly",
     {
       surfaces: [{ id: `thread:${subA}`, kind: "thread", threadId: subA }],
       activeSurfaceId: `thread:${subA}`,
@@ -346,9 +385,9 @@ test("right panel surface persistence keeps A41 subagent tabs strictly thread-sc
     },
     storage,
   );
-  expect(readInitialRightPanelSurfaces(storage).surfaces).toEqual([
-    { id: "changes", kind: "changes" },
-  ]);
+  expect(
+    readRightPanelSurfacesForContext("env1:subOnly", storage).surfaces,
+  ).toEqual([{ id: "changes", kind: "changes" }]);
 });
 
 test("restoreWorkspaceFocus prefers valid origin, skips contained or detached nodes, and falls back to editor", () => {

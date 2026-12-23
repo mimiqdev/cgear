@@ -36,6 +36,7 @@ export const MAX_PANEL_ANIMATION_DURATION_MS = 400;
 export const DEFAULT_PANEL_ANIMATION_DURATION_MS = 0;
 
 export const MAX_CLOSED_SURFACES = 10;
+export const MAX_PERSISTED_RIGHT_PANEL_CONTEXTS = 64;
 
 export interface WebStorageLike {
   getItem(key: string): string | null;
@@ -73,6 +74,10 @@ export interface PersistedRightPanelSurfacesState {
   surfaces: PersistedRightPanelSurface[];
   activeSurfaceId: BuiltInRightPanelSurfaceKind;
   closedSurfaces: PersistedRightPanelSurface[];
+}
+
+export interface PersistedRightPanelSurfacesByContext {
+  byContext: Record<string, PersistedRightPanelSurfacesState>;
 }
 
 export interface ThreadRightPanelSessionState {
@@ -337,8 +342,12 @@ function dedupeBuiltInSurfaces(items: unknown): PersistedRightPanelSurface[] {
   return out;
 }
 
+export function rightPanelContextKey(environmentId: string, threadId: string): string {
+  return JSON.stringify([environmentId, threadId]);
+}
+
 /**
- * Only built-in surfaces are persisted globally across reloads; ephemeral
+ * Only built-in surfaces are persisted, per environment/thread context. Ephemeral
  * `thread:<subagentId>` tabs remain strictly thread-scoped in memory so A41
  * subagent isolation cannot leak across parent threads or sessions.
  */
@@ -370,26 +379,29 @@ export function sanitizePersistedRightPanelSurfaces(
   return { surfaces: effectiveSurfaces, activeSurfaceId, closedSurfaces };
 }
 
-export function readInitialRightPanelSurfaces(
-  storage?: WebStorageLike,
-): PersistedRightPanelSurfacesState {
-  const target = resolveStorage(storage);
-  if (target === undefined) return sanitizePersistedRightPanelSurfaces(null);
-  try {
-    const raw = target.getItem(RIGHT_PANEL_SURFACES_STORAGE_KEY);
-    if (raw === null) return sanitizePersistedRightPanelSurfaces(null);
-    return sanitizePersistedRightPanelSurfaces(JSON.parse(raw));
-  } catch {
-    return sanitizePersistedRightPanelSurfaces(null);
+export function sanitizePersistedRightPanelSurfacesByContext(
+  raw: unknown,
+): PersistedRightPanelSurfacesByContext {
+  if (typeof raw !== "object" || raw === null) return { byContext: {} };
+  const candidate = (raw as { byContext?: unknown }).byContext;
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+    return { byContext: {} };
   }
+  const entries: [string, PersistedRightPanelSurfacesState][] = [];
+  for (const key of Object.keys(candidate)) {
+    if (key === "") continue;
+    const value = (candidate as Record<string, unknown>)[key];
+    if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+    entries.push([key, sanitizePersistedRightPanelSurfaces(value)]);
+  }
+  return {
+    byContext: Object.fromEntries(entries.slice(-MAX_PERSISTED_RIGHT_PANEL_CONTEXTS)),
+  };
 }
 
-export function writeRightPanelSurfaces(
+export function toPersistedRightPanelSurfacesState(
   state: ThreadRightPanelSessionState,
-  storage?: WebStorageLike,
-): void {
-  const target = resolveStorage(storage);
-  if (target === undefined) return;
+): PersistedRightPanelSurfacesState {
   const builtInOpen = dedupeBuiltInSurfaces(state.surfaces);
   const openSurfaces = builtInOpen.length > 0 ? builtInOpen : [DEFAULT_BUILT_IN_SURFACE];
   const openIds = new Set<string>(openSurfaces.map((entry) => entry.id));
@@ -399,10 +411,55 @@ export function writeRightPanelSurfaces(
   const closedSurfaces = dedupeBuiltInSurfaces(state.closedSurfaces)
     .filter((entry) => !openIds.has(entry.id))
     .slice(-MAX_CLOSED_SURFACES);
-  const payload: PersistedRightPanelSurfacesState = {
+  return {
     surfaces: openSurfaces,
     activeSurfaceId,
     closedSurfaces,
+  };
+}
+
+function readPersistedRightPanelSurfacesByContextFromTarget(
+  target: WebStorageLike,
+): PersistedRightPanelSurfacesByContext {
+  try {
+    const raw = target.getItem(RIGHT_PANEL_SURFACES_STORAGE_KEY);
+    if (raw === null) return { byContext: {} };
+    return sanitizePersistedRightPanelSurfacesByContext(JSON.parse(raw));
+  } catch {
+    return { byContext: {} };
+  }
+}
+
+export function readPersistedRightPanelSurfacesByContext(
+  storage?: WebStorageLike,
+): PersistedRightPanelSurfacesByContext {
+  const target = resolveStorage(storage);
+  if (target === undefined) return { byContext: {} };
+  return readPersistedRightPanelSurfacesByContextFromTarget(target);
+}
+
+export function readRightPanelSurfacesForContext(
+  contextKey: string | null,
+  storage?: WebStorageLike,
+): PersistedRightPanelSurfacesState {
+  if (contextKey === null) return sanitizePersistedRightPanelSurfaces(null);
+  const persisted = readPersistedRightPanelSurfacesByContext(storage);
+  return persisted.byContext[contextKey] ?? sanitizePersistedRightPanelSurfaces(null);
+}
+
+export function writeRightPanelSurfacesForContext(
+  contextKey: string | null,
+  state: ThreadRightPanelSessionState,
+  storage?: WebStorageLike,
+): void {
+  if (contextKey === null) return;
+  const target = resolveStorage(storage);
+  if (target === undefined) return;
+  const persisted = readPersistedRightPanelSurfacesByContextFromTarget(target);
+  const entries = Object.entries(persisted.byContext).filter(([key]) => key !== contextKey);
+  entries.push([contextKey, toPersistedRightPanelSurfacesState(state)]);
+  const payload: PersistedRightPanelSurfacesByContext = {
+    byContext: Object.fromEntries(entries.slice(-MAX_PERSISTED_RIGHT_PANEL_CONTEXTS)),
   };
   try {
     target.setItem(RIGHT_PANEL_SURFACES_STORAGE_KEY, JSON.stringify(payload));
@@ -741,7 +798,7 @@ export function createRightPanelSessionCache(storage?: WebStorageLike) {
         };
       }
     }
-    const persisted = readInitialRightPanelSurfaces(storage);
+    const persisted = readRightPanelSurfacesForContext(contextKey, storage);
     return {
       surfaces: [...persisted.surfaces],
       activeSurfaceId: persisted.activeSurfaceId,
@@ -756,13 +813,14 @@ export function createRightPanelSessionCache(storage?: WebStorageLike) {
       closedSurfaces: [...state.closedSurfaces],
     };
     if (contextKey !== null) {
+      byContext.delete(contextKey);
       byContext.set(contextKey, snapshot);
-      if (byContext.size > 64) {
+      if (byContext.size > MAX_PERSISTED_RIGHT_PANEL_CONTEXTS) {
         const oldest = byContext.keys().next().value;
         if (oldest !== undefined) byContext.delete(oldest);
       }
     }
-    writeRightPanelSurfaces(snapshot, storage);
+    writeRightPanelSurfacesForContext(contextKey, snapshot, storage);
   };
 
   const clear = (): void => {

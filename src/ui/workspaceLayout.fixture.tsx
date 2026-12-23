@@ -8,6 +8,7 @@ import {
   RIGHT_PANEL_OPEN_STORAGE_KEY,
   RIGHT_PANEL_SURFACES_STORAGE_KEY,
   RIGHT_PANEL_WIDTH_STORAGE_KEY,
+  rightPanelContextKey,
   SIDEBAR_OPEN_STORAGE_KEY,
   SIDEBAR_WIDTH_STORAGE_KEY,
   type WebStorageLike,
@@ -260,16 +261,22 @@ export function WorkspaceLayoutFixture() {
         <Button
           testID="a09-seed-tabs"
           onPress={() => {
+            const seededState = {
+              surfaces: [
+                { id: "changes", kind: "changes" },
+                { id: "files", kind: "files" },
+                { id: "peers", kind: "peers" },
+              ],
+              activeSurfaceId: "peers",
+              closedSurfaces: [{ id: "terminal", kind: "terminal" }],
+            };
             storage.setItem(
               RIGHT_PANEL_SURFACES_STORAGE_KEY,
               JSON.stringify({
-                surfaces: [
-                  { id: "changes", kind: "changes" },
-                  { id: "files", kind: "files" },
-                  { id: "peers", kind: "peers" },
-                ],
-                activeSurfaceId: "peers",
-                closedSurfaces: [{ id: "terminal", kind: "terminal" }],
+                byContext: {
+                  [rightPanelContextKey("env-a09", "thr-a09-a")]: seededState,
+                  [rightPanelContextKey("env-a09", "thr-a09-b")]: seededState,
+                },
               }),
             );
             refreshStorageSnapshot();
