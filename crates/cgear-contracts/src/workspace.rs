@@ -456,7 +456,7 @@ pub struct ReviewDiffFileInput {
 #[serde(rename_all = "camelCase")]
 pub struct ReviewDiffFileContentsInput {
     pub scope: GitDiffScope,
-    pub head_ref: String,
+    pub head_ref: Option<String>,
     pub base_ref: Option<String>,
     pub old_path: String,
     pub new_path: String,

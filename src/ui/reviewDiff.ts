@@ -228,10 +228,23 @@ function stripGitPrefix(path: string, prefix: string): string {
 }
 
 function parseHeaderPath(line: string, prefix: "a/" | "b/"): string | null {
-  const raw = line.slice(4);
+  const raw = line.slice(4).split("\t", 1)[0] ?? "";
   const token = raw.startsWith('"') ? readQuotedToken(raw, 0).value : raw;
   if (token === "/dev/null") return null;
   return stripGitPrefix(token, prefix);
+}
+
+// Only a single text change with two real sides can have hidden context.
+export function reviewWorkspacePaths(patch: string) {
+  const hunk = patch.indexOf("\n@@ ");
+  if (hunk < 0 || patch.includes("\ndiff --git ")) return null;
+  const header = patch.slice(0, hunk).replace(/\r\n/g, "\n").split("\n");
+  const before = header.at(-2), after = header.at(-1);
+  if (!before?.startsWith("--- ") || !after?.startsWith("+++ ")) return null;
+  const oldPath = parseHeaderPath(before, "a/");
+  const newPath = parseHeaderPath(after, "b/");
+  if (!oldPath || !newPath) return null;
+  return { oldPath, newPath };
 }
 
 function parseDiffGitHeader(line: string): {

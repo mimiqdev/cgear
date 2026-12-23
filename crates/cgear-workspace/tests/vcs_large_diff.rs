@@ -785,7 +785,7 @@ fn full_review_contents_pin_both_sides_and_validate_identity() {
     let src = dir.join("src");
     let mut request = ReviewDiffFileContentsInput {
         scope: GitDiffScope::Commit,
-        head_ref: first.clone(),
+        head_ref: Some(first.clone()),
         base_ref: None,
         old_path: "a[1]".into(),
         new_path: "a[1]".into(),
@@ -799,7 +799,7 @@ fn full_review_contents_pin_both_sides_and_validate_identity() {
     fs::remove_file(src.join("gone")).unwrap();
     let second = write_and_commit(root, &[("src/a[1]", "new\n")], "update");
     fs::write(src.join("a[1]"), "unsaved").unwrap();
-    request.head_ref = second;
+    request.head_ref = Some(second);
     request.change_type = Change::Change;
     let changed = git_review_file_contents(&src, &request).unwrap();
     assert_eq!(
@@ -820,7 +820,7 @@ fn full_review_contents_pin_both_sides_and_validate_identity() {
     );
     request.old_path = "../outside".into();
     assert!(git_review_file_contents(&src, &request).is_err());
-    request.head_ref = "HEAD".into();
+    request.head_ref = Some("HEAD".into());
     assert!(git_review_file_contents(&src, &request).is_err());
 }
 
@@ -845,7 +845,7 @@ fn review_contents_handle_renames_and_refuse_binary_or_oversized_blobs() {
     );
     let mut input = ReviewDiffFileContentsInput {
         scope: GitDiffScope::Commit,
-        head_ref: head,
+        head_ref: Some(head),
         base_ref: None,
         old_path: "old".into(),
         new_path: "new".into(),
@@ -865,4 +865,138 @@ fn review_contents_handle_renames_and_refuse_binary_or_oversized_blobs() {
                 .contains(reason)
         );
     }
+}
+
+#[test]
+fn expand_partially_staged_file_uses_the_correct_pair_for_each_scope() {
+    use cgear_contracts::ReviewDiffFileContentsInput;
+    use cgear_workspace::vcs::git_review_file_contents;
+    let dir = TestDir::new("partial");
+    let root = &dir.path;
+    init_repo(root);
+    let path = "src/中文 [x].txt";
+    write_and_commit(root, &[(path, "original\n")], "start");
+    fs::write(dir.join(path), "staged\n").unwrap();
+    git(root, &["add", "--", path]);
+    fs::write(dir.join(path), "worktree\n").unwrap();
+    let mut input = ReviewDiffFileContentsInput {
+        scope: GitDiffScope::Working,
+        head_ref: None,
+        base_ref: None,
+        old_path: path.into(),
+        new_path: path.into(),
+        change_type: Change::Change,
+    };
+    for (scope, old, new) in [
+        (GitDiffScope::Working, "original\n", "worktree\n"),
+        (GitDiffScope::Staged, "original\n", "staged\n"),
+        (GitDiffScope::Unstaged, "staged\n", "worktree\n"),
+    ] {
+        input.scope = scope;
+        let result = git_review_file_contents(root, &input).unwrap();
+        assert_eq!(
+            (result.old_contents.as_str(), result.new_contents.as_str()),
+            (old, new)
+        );
+    }
+    for bytes in [
+        b"x\0y".to_vec(),
+        vec![0xff],
+        vec![b'a'; MAX_FILE_PATCH_BYTES + 1],
+    ] {
+        fs::write(dir.join(path), bytes).unwrap();
+        assert!(git_review_file_contents(root, &input).is_err());
+    }
+    input.scope = GitDiffScope::Staged;
+    assert_eq!(
+        git_review_file_contents(root, &input).unwrap().new_contents,
+        "staged\n"
+    );
+    input.scope = GitDiffScope::Unstaged;
+    input.head_ref = Some("HEAD".into());
+    assert!(git_review_file_contents(root, &input).is_err());
+}
+
+#[test]
+fn worktree_expansion_matches_git_ident_and_preserves_literal_markers() {
+    use cgear_contracts::ReviewDiffFileContentsInput;
+    use cgear_workspace::vcs::git_review_file_contents;
+    let dir = TestDir::new("ident");
+    let root = &dir.path;
+    init_repo(root);
+    write_and_commit(
+        root,
+        &[
+            (".gitattributes", "a ident\nb ident=set\n"),
+            ("a", "$Id$\nold\n"),
+            ("b", "$Id$\nold\n"),
+        ],
+        "base",
+    );
+    for (name, expected) in [("a", "$Id$"), ("b", "$Id: 123 $")] {
+        fs::write(dir.join(name), "$Id: 123 $\nnew\n").unwrap();
+        let result = git_review_file_contents(
+            root,
+            &ReviewDiffFileContentsInput {
+                scope: GitDiffScope::Unstaged,
+                head_ref: None,
+                base_ref: None,
+                old_path: name.into(),
+                new_path: name.into(),
+                change_type: Change::Change,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.new_contents, format!("{expected}\nnew\n"));
+    }
+}
+
+#[test]
+fn staged_rename_expands_index_even_when_worktree_path_disappears() {
+    use cgear_contracts::ReviewDiffFileContentsInput;
+    use cgear_workspace::vcs::git_review_file_contents;
+    let dir = TestDir::new("rename-index");
+    let root = &dir.path;
+    init_repo(root);
+    let original = "keep\n".repeat(100);
+    write_and_commit(root, &[("old file", &original)], "start");
+    git(root, &["mv", "old file", "new file"]);
+    let changed = format!("{original}extra\n");
+    fs::write(dir.join("new file"), &changed).unwrap();
+    git(root, &["add", "new file"]);
+    fs::remove_file(dir.join("new file")).unwrap();
+    let input = ReviewDiffFileContentsInput {
+        scope: GitDiffScope::Staged,
+        head_ref: None,
+        base_ref: None,
+        old_path: "old file".into(),
+        new_path: "new file".into(),
+        change_type: Change::RenameChanged,
+    };
+    let result = git_review_file_contents(root, &input).unwrap();
+    assert_eq!(result.old_contents, original);
+    assert_eq!(result.new_contents, changed);
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_expansion_does_not_follow_replaced_links() {
+    use cgear_contracts::ReviewDiffFileContentsInput;
+    use cgear_workspace::vcs::git_review_file_contents;
+    let dir = TestDir::new("links");
+    let root = dir.join("project");
+    init_repo(&root);
+    write_and_commit(&root, &[("file", "old")], "start");
+    fs::write(dir.join("other"), "outside").unwrap();
+    fs::remove_file(root.join("file")).unwrap();
+    std::os::unix::fs::symlink(dir.join("other"), root.join("file")).unwrap();
+    let input = ReviewDiffFileContentsInput {
+        scope: GitDiffScope::Working,
+        head_ref: None,
+        base_ref: None,
+        old_path: "file".into(),
+        new_path: "file".into(),
+        change_type: Change::Change,
+    };
+    assert!(git_review_file_contents(&root, &input).is_err());
 }

@@ -30,3 +30,16 @@ test("respects whitespace mode, CRLF and no-newline markers", () => {
   expect(() => expandReviewPatch(body, input, false)).toThrow();
   expect(expandReviewPatch(body, input, true)).toBe(body.replace("@@ -2 +2 @@", "@@ -1,2 +1,2 @@\n ab"));
 });
+
+import { reviewWorkspacePaths } from "./reviewDiff";
+
+test("workspace expansion resolves literal paths, quoted renames and refuses absent sides", () => {
+  const body = "@@ -1 +1 @@\n-a\n+b\n";
+  expect(reviewWorkspacePaths("--- a/file name\t\n+++ b/file name\t\n" + body))
+    .toEqual({ oldPath: "file name", newPath: "file name" });
+  expect(reviewWorkspacePaths('--- "a/a\\tb"\n+++ "b/new\\tpath"\n' + body))
+    .toEqual({ oldPath: "a\tb", newPath: "new\tpath" });
+  expect(reviewWorkspacePaths("--- /dev/null\n+++ b/file\n" + body)).toBeNull();
+  expect(reviewWorkspacePaths("--- a/file\n+++ /dev/null\n" + body)).toBeNull();
+  expect(reviewWorkspacePaths(patch + patch)).toBeNull();
+});

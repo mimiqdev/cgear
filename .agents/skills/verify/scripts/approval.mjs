@@ -390,6 +390,34 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         else fs.writeFileSync(attrs, savedAttrs);
       }
       await chooseReviewScope("Working Tree");
+      fs.writeFileSync(reviewEnd, unchanged + "index version\n");
+      git("add", "--", "review-32.txt");
+      fs.writeFileSync(reviewEnd, unchanged + "disk version\n");
+      try {
+        await client.getByTestId("vcs-refresh").click();
+        for (const [scope, side, before, after] of [
+          ["Working Tree", "unstaged", "review-32.txt added", "disk version"],
+          ["Staged", "staged", "review-32.txt added", "index version"],
+          ["Unstaged", "unstaged", "index version", "disk version"],
+        ]) {
+          if (scope !== "Working Tree") await chooseReviewScope(scope);
+          await client.getByTestId("vcs-file-" + side + "-review-32.txt").click();
+          await client.getByText("-" + before, {exact:true}).first().waitFor();
+          await client.getByText("+" + after, {exact:true}).first().waitFor();
+          await expand.click();
+          await contextLine.waitFor({timeout:5000});
+          await expand.click();
+          await contextLine.waitFor({state:"detached"});
+        }
+        fs.writeFileSync(reviewEnd, unchanged + "late replacement\n");
+        await expand.click();
+        await client.getByText(/File contents do not match this patch/).first().waitFor({timeout:5000});
+        record("review-working", await contextLine.count() === 0,
+          "HEAD, index and disk sides verified independently, stale expansion rejected");
+      } finally {
+        git("restore", "--staged", "--worktree", "--", "review-32.txt");
+      }
+      await chooseReviewScope("Working Tree");
       git("switch", "external-change");
       git("branch", "-D", "verify-review-groups");
       const original = fs.readFileSync(readme);

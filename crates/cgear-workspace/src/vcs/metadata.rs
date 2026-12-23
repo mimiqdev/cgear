@@ -384,14 +384,16 @@ pub fn git_review_file_contents(
     input: &cgear_contracts::ReviewDiffFileContentsInput,
 ) -> Result<cgear_contracts::ReviewDiffFileContentsResult> {
     let pinned = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
-    ensure!(pinned(&input.head_ref), "Expected a pinned head commit");
+    let fixed = input.head_ref.as_deref().is_some_and(pinned);
     ensure!(
         match input.scope {
-            GitDiffScope::Commit => input.base_ref.is_none(),
-            GitDiffScope::BranchBase => input.base_ref.as_deref().is_some_and(pinned),
-            _ => false,
+            GitDiffScope::Commit => fixed && input.base_ref.is_none(),
+            GitDiffScope::BranchBase => fixed && input.base_ref.as_deref().is_some_and(pinned),
+            GitDiffScope::Working | GitDiffScope::Unstaged | GitDiffScope::Staged =>
+                input.head_ref.is_none() && input.base_ref.is_none(),
+            GitDiffScope::Checkpoint => false,
         },
-        "Expected a commit or pinned branch comparison"
+        "Invalid review scope or revision"
     );
     let mut paths = Vec::new();
     for path in [&input.old_path, &input.new_path] {
@@ -406,12 +408,11 @@ pub fn git_review_file_contents(
     let comparison = resolve_comparison(
         root,
         input.scope,
-        Some(&input.head_ref),
+        input.head_ref.as_deref(),
         input.base_ref.as_deref(),
     )?;
     ensure!(
-        comparison.head_ref.as_ref() == Some(&input.head_ref)
-            && comparison.merge_base == input.base_ref,
+        comparison.head_ref == input.head_ref && comparison.merge_base == input.base_ref,
         "Comparison changed. Refresh the review."
     );
     let mut args = build_review_diff_args(
@@ -464,6 +465,122 @@ pub fn git_review_file_contents(
     let (old, new) = blob_ids(row).context("Cannot expand a submodule")?;
     Ok(cgear_contracts::ReviewDiffFileContentsResult {
         old_contents: read_review_blob(root, old)?,
-        new_contents: read_review_blob(root, new)?,
+        new_contents: if matches!(input.scope, GitDiffScope::Unstaged | GitDiffScope::Working)
+            && change_type != Change::Deleted
+            && new.bytes().all(|b| b == b'0')
+        {
+            ensure!(
+                row.split_ascii_whitespace()
+                    .nth(1)
+                    .is_some_and(|mode| mode.starts_with("100")),
+                "Only regular working tree files can be expanded"
+            );
+            read_review_worktree(root, new_path)?
+        } else {
+            read_review_blob(root, new)?
+        },
     })
+}
+
+fn read_review_worktree(root: &Path, path: &str) -> Result<String> {
+    let resolved = super::resolve_safe_path(root, path)?;
+    ensure!(resolved.is_file(), "Expected a regular working tree file");
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+        let dir = std::fs::File::open(root)?;
+        std::fs::File::from(openat2(
+            &dir,
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        )?)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(resolved)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Expected a regular working tree file"
+    );
+    let (bytes, truncated) = super::read_bounded_stdout(file, super::MAX_FILE_PATCH_BYTES)?;
+    ensure!(!truncated, "Cannot expand a file larger than 1 MiB");
+    ensure!(!bytes.contains(&0), "Cannot expand a binary file");
+    let text = String::from_utf8(bytes).context("Cannot expand non-UTF-8 text")?;
+    if text.contains("$Id:") && uses_git_ident(root, path)? {
+        return Ok(collapse_ident(&text));
+    }
+    Ok(text)
+}
+
+// Git prints canonical Id keywords in patches. A literal ident=set looks
+// identical to boolean ident in check-attr, so confirm with a disposable probe.
+fn uses_git_ident(root: &Path, path: &str) -> Result<bool> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let attrs = run_git_bounded(
+        root,
+        &["check-attr", "-z", "ident", "filter", "--", path],
+        65536,
+    )?;
+    let fields: Vec<_> = attrs.stdout.split(|b| *b == 0).collect();
+    if !attrs.status.success()
+        || attrs.truncated
+        || fields.get(2).copied() != Some(b"set")
+        || fields.get(5).copied() != Some(b"unspecified")
+    {
+        return Ok(false);
+    }
+    let filters = run_git_bounded(
+        root,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\.unspecified\.",
+        ],
+        1024,
+    )?;
+    if filters.status.code() != Some(1) || !filters.stdout.is_empty() {
+        return Ok(false);
+    }
+    let probe = |value: &str| -> Result<Vec<u8>> {
+        let mut child = super::git_base_command(root)
+            .args(["hash-object", "--stdin", &format!("--path={path}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let sent = child
+            .stdin
+            .take()
+            .context("Missing Git stdin")?
+            .write_all(value.as_bytes());
+        let output = child.wait_with_output()?;
+        sent?;
+        ensure!(
+            output.status.success(),
+            "Failed to check Git ident conversion"
+        );
+        Ok(output.stdout)
+    };
+    Ok(probe("$Id: probe $")? == probe("$Id$")?)
+}
+
+fn collapse_ident(mut input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    while let Some((prefix, rest)) = input.split_once("$Id:") {
+        output.push_str(prefix);
+        if let Some(end) = rest.find(['$', '\n'])
+            && rest.as_bytes()[end] == b'$'
+        {
+            output.push_str("$Id$");
+            input = &rest[end + 1..];
+        } else {
+            output.push_str("$Id:");
+            input = rest;
+        }
+    }
+    output.push_str(input);
+    output
 }

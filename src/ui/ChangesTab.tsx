@@ -11,6 +11,7 @@ import type {
   GitCommitSummary,
   GitDiffScope,
   GitFilePatch,
+  ReviewDiffFileContentsInput,
   GitStackedAction,
   GitStackedActionResult,
   GitStackedActionRequest,
@@ -67,6 +68,7 @@ import {
   createReviewAnnotation,
   formatReviewMessage,
   parseReviewPatchSections,
+  reviewWorkspacePaths,
   resolveReviewAnnotations,
   reviewLocationLabel,
   reviewSourceJumpForResolved,
@@ -1009,13 +1011,25 @@ export function ChangesTab(props: ChangesTabProps) {
   const expanding = signal(false);
   const expansionError = signal<string | null>(null);
   let expansionController: AbortController | null = null;
-  const expandableFile = computed(() => {
-    const w = reviewWindow();
+  const expandableFile = computed<ReviewDiffFileContentsInput | null>(() => {
     const base = displayDiff();
-    if (!w || w.key !== expectedDiffKey() || !base || base.truncated || !w.metadata.headRef ||
+    if (!base || base.truncated || base.binary) return null;
+    const scope = diffScope();
+    if (isFileListScope(scope)) {
+      const paths = reviewWorkspacePaths(base.patch);
+      if (!paths || (base.path !== paths.newPath && base.path !== paths.oldPath)) return null;
+      return { ...paths, scope, headRef: null, baseRef: null,
+        changeType: paths.oldPath === paths.newPath ? "change" : "rename-changed" };
+    }
+    const w = reviewWindow();
+    if (!w || w.key !== expectedDiffKey() || !w.metadata.headRef ||
         !/^@@ /m.test(base.patch.split("\ndiff --git ", 1)[0] ?? "")) return null;
     const file = w.metadata.files?.[w.start];
-    return file && !file.binary && file.changeType !== "new" && file.changeType !== "deleted" ? file : null;
+    if (!file || file.binary || file.changeType === "new" || file.changeType === "deleted") return null;
+    return {
+      scope: w.metadata.scope, headRef: w.metadata.headRef, baseRef: w.metadata.mergeBase ?? null,
+      oldPath: file.previousPath ?? file.path, newPath: file.path, changeType: file.changeType,
+    };
   });
   const toggleExpansion = async () => {
     if (expandedPatch() !== null) {
@@ -1024,7 +1038,7 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     const env = environmentId(), tid = threadId(), w = reviewWindow();
     const file = expandableFile(), base = displayDiff();
-    if (!env || !tid || !file || !base || !w?.metadata.headRef || expanding()) return;
+    if (!env || !tid || !file || !base || expanding()) return;
     const controller = new AbortController();
     expansionController = controller;
     expansionError.set(null);
@@ -1032,11 +1046,9 @@ export function ChangesTab(props: ChangesTabProps) {
     const current = () => mounted && !controller.signal.aborted && w === reviewWindow() &&
       base === displayDiff() && env === environmentId() && tid === threadId();
     try {
-      const contents = await props.registry.fetchReviewFileContents(env, tid, {
-        scope: w.metadata.scope, headRef: w.metadata.headRef, baseRef: w.metadata.mergeBase ?? null,
-        oldPath: file.previousPath ?? file.path, newPath: file.path, changeType: file.changeType,
-      }, controller.signal);
-      if (current()) expandedPatch.set(expandReviewPatch(base.patch, contents, w.metadata.ignoreWhitespace));
+      const contents = await props.registry.fetchReviewFileContents(env, tid, file, controller.signal);
+      if (current()) expandedPatch.set(expandReviewPatch(base.patch, contents,
+        "ignoreWhitespace" in base ? base.ignoreWhitespace : false));
     } catch (error) {
       if (current()) expansionError.set(sanitizeGitMessage(describeError(error)));
     } finally {
@@ -4485,7 +4497,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   label={expanding() ? "Loading…" : expandedPatch() !== null ? "Collapse context" : "Show full file"}
                   disabled={expanding() || commentTarget() !== null}
                   onPress={() => void toggleExpansion()} />
-                <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">{expandableFile()?.path}</Text>
+                <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">{expandableFile()?.newPath}</Text>
               </View>
               <If when={expansionError() !== null}>
                 <UiErrorBanner message={expansionError()} />

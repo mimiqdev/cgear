@@ -332,7 +332,7 @@ export interface ReviewDiffFileInput {
 
 export interface ReviewDiffFileContentsInput {
   scope: GitDiffScope;
-  headRef: string;
+  headRef: string | null;
   baseRef: string | null;
   oldPath: string;
   newPath: string;
