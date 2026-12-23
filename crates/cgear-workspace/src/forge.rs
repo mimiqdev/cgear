@@ -1,8 +1,14 @@
 //! Forge & Pull Request integration for GitHub (`gh` CLI) and Forgejo (REST API via `curl`).
 //!
-//! Automatically detects the forge and `owner/repo` from the workspace's Git remote,
-//! resolves the pull request associated with the current branch, creates PRs, fetches
-//! CI check logs, and triggers CI reruns.
+//! Detects supported hosts from the workspace's Git remote using the same ownership rules as
+//! upstream source-control definitions: GitHub claims `github.com`, `*.ghe.com`, and hosts with
+//! a `github` label; Forgejo claims `codeberg.org` and hosts with a `forgejo` or `gitea` label.
+//! Arbitrary self-hosted hosts opt in explicitly through `CGEAR_GITHUB_HOST` or
+//! `CGEAR_FORGEJO_URL` / `FORGEJO_URL` / `CGEAR_FORGEJO_API_BASE`. Unknown hosts are reported as
+//! unsupported rather than misidentified as Forgejo.
+//!
+//! Resolves the pull request associated with the current branch, creates PRs, fetches CI check
+//! logs, and triggers CI reruns.
 
 use std::path::Path;
 use std::process::Command;
@@ -26,91 +32,304 @@ pub struct ForgeRemote {
     pub repo: String,
 }
 
+fn nonempty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 impl ForgeRemote {
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
 
     pub fn api_base(&self) -> String {
-        if let Ok(override_base) = std::env::var("CGEAR_FORGEJO_API_BASE") {
-            let trimmed = override_base.trim().trim_end_matches('/');
-            if !trimmed.is_empty() {
+        if let Some(override_base) = nonempty_env("CGEAR_FORGEJO_API_BASE") {
+            return override_base.trim_end_matches('/').to_owned();
+        }
+        if let Some(url) = nonempty_env("CGEAR_FORGEJO_URL").or_else(|| nonempty_env("FORGEJO_URL"))
+        {
+            let trimmed = url.trim_end_matches('/');
+            if trimmed.ends_with("/api/v1") {
                 return trimmed.to_owned();
             }
-        }
-        if let Ok(url) = std::env::var("CGEAR_FORGEJO_URL").or_else(|_| std::env::var("FORGEJO_URL"))
-        {
-            let trimmed = url.trim().trim_end_matches('/');
-            if !trimmed.is_empty() {
-                if trimmed.ends_with("/api/v1") {
-                    return trimmed.to_owned();
-                }
-                return format!("{trimmed}/api/v1");
-            }
+            return format!("{trimmed}/api/v1");
         }
         format!("{}://{}/api/v1", self.scheme, self.host)
     }
 }
 
-/// Parses a Git remote URL (SSH or HTTP/HTTPS) into a `ForgeRemote`.
-pub fn parse_forge_remote(raw_url: &str) -> Option<ForgeRemote> {
-    let url = raw_url.trim();
-    if url.is_empty() {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRemoteUrl {
+    scheme: String,
+    /// Lower-case host, keeping an HTTP/HTTPS port when the remote names one.
+    host: String,
+    /// Lower-case host without a port.
+    hostname: String,
+    path: String,
+    is_http: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfiguredHost {
+    mount: String,
+    host: String,
+    hostname: String,
+}
+
+/// Splits `[userinfo@]host[:port]` and returns `(host, hostname)` in lower case.
+fn split_authority(authority: &str) -> Option<(String, String)> {
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty()
+        || host_port
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
         return None;
     }
-
-    let (scheme, host, path) = if let Some(rest) = url.strip_prefix("https://") {
-        let (h, p) = rest.split_once('/')?;
-        let host = h.rsplit('@').next().unwrap_or(h);
-        ("https".to_owned(), host.to_owned(), p.to_owned())
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        let (h, p) = rest.split_once('/')?;
-        let host = h.rsplit('@').next().unwrap_or(h);
-        ("http".to_owned(), host.to_owned(), p.to_owned())
-    } else if let Some(rest) = url.strip_prefix("ssh://") {
-        let (h, p) = rest.split_once('/')?;
-        let host_with_port = h.rsplit('@').next().unwrap_or(h);
-        // Strip SSH port (e.g. `:22` or `:2222`) when deriving web host.
-        let host = host_with_port.split(':').next().unwrap_or(host_with_port);
-        ("https".to_owned(), host.to_owned(), p.to_owned())
-    } else if let Some((left, right)) = url.split_once(':') {
-        // SCP-like syntax: `git@github.com:owner/repo.git`
-        if left.contains('/') {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inside = &rest[..close];
+        if inside.is_empty() {
             return None;
         }
-        let host = left.rsplit('@').next().unwrap_or(left);
-        ("https".to_owned(), host.to_owned(), right.to_owned())
-    } else {
-        return None;
-    };
+        let tail = &rest[close + 1..];
+        let host = if tail.is_empty() {
+            format!("[{inside}]")
+        } else {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.chars().all(|character| character.is_ascii_digit()) {
+                return None;
+            }
+            format!("[{inside}]:{port}")
+        };
+        return Some((host.to_ascii_lowercase(), inside.to_ascii_lowercase()));
+    }
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.is_empty()
+            || host.contains(':')
+            || port.is_empty()
+            || !port.chars().all(|character| character.is_ascii_digit())
+        {
+            return None;
+        }
+        return Some((
+            format!("{host}:{port}").to_ascii_lowercase(),
+            host.to_ascii_lowercase(),
+        ));
+    }
+    let host = host_port.to_ascii_lowercase();
+    Some((host.clone(), host))
+}
 
-    let clean_path = path.trim_start_matches('/').trim_end_matches('/');
-    let clean_path = clean_path.strip_suffix(".git").unwrap_or(clean_path);
-    let mut segments = clean_path.split('/').filter(|s| !s.is_empty());
-    let owner = segments.next()?.to_owned();
-    let repo = segments.next()?.to_owned();
-    if owner.is_empty() || repo.is_empty() {
+fn parse_remote_url(raw_url: &str) -> Option<ParsedRemoteUrl> {
+    let url = raw_url.trim();
+    if url.is_empty()
+        || url.starts_with('/')
+        || url.starts_with('.')
+        || url.starts_with('~')
+        || url.starts_with('-')
+    {
         return None;
     }
 
-    let lower_host = host.to_ascii_lowercase();
-    let github_host = std::env::var("CGEAR_GITHUB_HOST")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let forge = if lower_host == "github.com"
-        || lower_host.ends_with(".github.com")
-        || github_host.as_deref() == Some(lower_host.as_str())
+    let (scheme, host, hostname, path, is_http) =
+        if let Some((raw_scheme, rest)) = url.split_once("://") {
+            let scheme = raw_scheme.to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https" | "ssh" | "git") {
+                return None;
+            }
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let (host_with_port, hostname) = split_authority(authority)?;
+            let path_rest = &rest[authority_end..];
+            let path_segment = if path_rest.starts_with('/') {
+                path_rest.split(['?', '#']).next().unwrap_or("")
+            } else {
+                ""
+            };
+            let path = path_segment.trim_start_matches('/').to_owned();
+            let is_http = scheme == "http" || scheme == "https";
+            let web_scheme = if scheme == "http" {
+                "http".to_owned()
+            } else {
+                "https".to_owned()
+            };
+            let host = if is_http {
+                host_with_port
+            } else {
+                // SSH and git URLs do not name the web origin; drop any transport port.
+                hostname.clone()
+            };
+            (web_scheme, host, hostname, path, is_http)
+        } else {
+            // SCP-like syntax: `git@github.com:owner/repo.git` or `github.com:owner/repo.git`.
+            let colon = url.find(':')?;
+            let left = &url[..colon];
+            let right = &url[colon + 1..];
+            if left.is_empty()
+                || left.contains('/')
+                || left.contains('\\')
+                || left.starts_with('-')
+                || right.starts_with('-')
+            {
+                return None;
+            }
+            let (host_with_port, hostname) = split_authority(left)?;
+            if host_with_port != hostname {
+                // SCP-like syntax has no port component.
+                return None;
+            }
+            (
+                "https".to_owned(),
+                hostname.clone(),
+                hostname,
+                right.trim_start_matches('/').to_owned(),
+                false,
+            )
+        };
+
+    if host.is_empty() || hostname.is_empty() {
+        return None;
+    }
+    Some(ParsedRemoteUrl {
+        scheme,
+        host,
+        hostname,
+        path,
+        is_http,
+    })
+}
+
+fn split_owner_repo(path: &str) -> Option<(String, String)> {
+    let clean_path = path.trim_start_matches('/').trim_end_matches('/');
+    let clean_path = clean_path.strip_suffix(".git").unwrap_or(clean_path);
+    let mut segments = clean_path.split('/');
+    let owner = segments.next()?.to_owned();
+    let repo = segments.next()?.to_owned();
+    if segments.next().is_some()
+        || [&owner, &repo].iter().any(|s| {
+            matches!(s.as_str(), "" | "." | "..")
+                || s.chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || "%?#\\".contains(c))
+        })
+    {
+        return None;
+    }
+    Some((owner, repo))
+}
+
+fn parse_configured_host(raw: &str) -> Option<ConfiguredHost> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority_end = without_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(without_scheme.len());
+    let authority = &without_scheme[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, hostname) = split_authority(authority)?;
+    let path = without_scheme[authority_end..]
+        .split(['?', '#'])
+        .next()?
+        .trim_end_matches('/');
+    let mount = path
+        .strip_suffix("/api/v1")
+        .unwrap_or(path)
+        .trim_matches('/')
+        .to_owned();
+    Some(ConfiguredHost {
+        host,
+        hostname,
+        mount,
+    })
+}
+
+fn configured_github_host() -> Option<ConfiguredHost> {
+    nonempty_env("CGEAR_GITHUB_HOST").and_then(|value| parse_configured_host(&value))
+}
+
+fn configured_forgejo_hosts() -> Vec<ConfiguredHost> {
+    ["CGEAR_FORGEJO_API_BASE", "CGEAR_FORGEJO_URL", "FORGEJO_URL"]
+        .into_iter()
+        .filter_map(nonempty_env)
+        .filter_map(|value| parse_configured_host(&value))
+        .collect()
+}
+
+fn configured_host_matches(remote: &ParsedRemoteUrl, configured: &ConfiguredHost) -> bool {
+    if remote.is_http {
+        remote.host == configured.host
+    } else {
+        remote.hostname == configured.hostname
+    }
+}
+
+/// Matches upstream `isGitHubHost`: `github.com`, `*.ghe.com`, or a `github` host label.
+fn is_github_hostname(hostname: &str) -> bool {
+    let hostname = hostname.to_ascii_lowercase();
+    hostname == "github.com"
+        || hostname.ends_with(".ghe.com")
+        || hostname.split('.').any(|label| label == "github")
+}
+
+/// Matches upstream `isForgejoHost`: Codeberg, or a `forgejo`/`gitea` host label.
+fn is_forgejo_hostname(hostname: &str) -> bool {
+    let hostname = hostname.to_ascii_lowercase();
+    hostname == "codeberg.org"
+        || hostname
+            .split('.')
+            .any(|label| label == "forgejo" || label == "gitea")
+}
+
+/// Parses a supported Git remote URL (SSH or HTTP/HTTPS) into a `ForgeRemote`.
+///
+/// Unknown hosts return `None`; explicit self-hosted host configuration is honored.
+pub fn parse_forge_remote(raw_url: &str) -> Option<ForgeRemote> {
+    let parsed = parse_remote_url(raw_url)?;
+    let configured = configured_forgejo_hosts()
+        .into_iter()
+        .find(|c| configured_host_matches(&parsed, c));
+
+    let forge = if is_github_hostname(&parsed.hostname)
+        || configured_github_host()
+            .is_some_and(|configured| configured_host_matches(&parsed, &configured))
     {
         ForgeKind::Github
-    } else {
+    } else if is_forgejo_hostname(&parsed.hostname) || configured.is_some() {
         ForgeKind::Forgejo
+    } else {
+        return None;
     };
 
+    // HTTP paths include the web mount. SSH normally uses just owner/repo.
+    let mut path = parsed.path.as_str();
+    if forge == ForgeKind::Forgejo && parsed.is_http {
+        if let Some(config) = configured.filter(|c| !c.mount.is_empty()) {
+            path = path.strip_prefix(&config.mount)?.strip_prefix('/')?;
+        }
+    }
+    let (owner, repo) = split_owner_repo(path)?;
+    if forge == ForgeKind::Github
+        && !owner
+            .chars()
+            .chain(repo.chars())
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    {
+        return None;
+    }
     Some(ForgeRemote {
         forge,
-        host,
-        scheme,
+        host: parsed.host,
+        scheme: parsed.scheme,
         owner,
         repo,
     })
@@ -138,22 +357,72 @@ pub fn current_branch(root: impl AsRef<Path>) -> Option<String> {
     }
 }
 
-pub fn detect_forge_remote(root: impl AsRef<Path>) -> Option<ForgeRemote> {
-    let root = root.as_ref();
-    if let Ok(url) = run_git(root, &["remote", "get-url", "origin"]) {
-        if let Some(remote) = parse_forge_remote(&url) {
-            return Some(remote);
-        }
+#[derive(Debug)]
+enum RemoteDetection {
+    Supported(ForgeRemote),
+    Unsupported { host: String },
+    None,
+}
+
+fn inspect_remote_url(url: &str, first_unsupported: &mut Option<String>) -> Option<ForgeRemote> {
+    if let Some(remote) = parse_forge_remote(url) {
+        return Some(remote);
     }
-    let remotes = run_git(root, &["remote"]).ok()?;
-    for name in remotes.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(url) = run_git(root, &["remote", "get-url", name]) {
-            if let Some(remote) = parse_forge_remote(&url) {
-                return Some(remote);
+    if first_unsupported.is_none() {
+        if let Some(parsed) = parse_remote_url(url) {
+            if parsed.path.contains('/') {
+                *first_unsupported = Some(parsed.host);
             }
         }
     }
     None
+}
+
+fn detect_forge_remote_state(root: &Path) -> RemoteDetection {
+    let mut first_unsupported = None;
+    if let Ok(url) = run_git(root, &["remote", "get-url", "origin"]) {
+        if let Some(remote) = inspect_remote_url(&url, &mut first_unsupported) {
+            return RemoteDetection::Supported(remote);
+        }
+    }
+    if let Ok(remotes) = run_git(root, &["remote"]) {
+        for name in remotes.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(url) = run_git(root, &["remote", "get-url", name]) {
+                if let Some(remote) = inspect_remote_url(&url, &mut first_unsupported) {
+                    return RemoteDetection::Supported(remote);
+                }
+            }
+        }
+    }
+    match first_unsupported {
+        Some(host) => RemoteDetection::Unsupported { host },
+        None => RemoteDetection::None,
+    }
+}
+
+fn remote_detection_error(detection: RemoteDetection) -> anyhow::Error {
+    match detection {
+        RemoteDetection::Unsupported { host } => anyhow!(
+            "Unsupported git remote host `{host}`. Only GitHub and Forgejo remotes are supported."
+        ),
+        RemoteDetection::Supported(_) | RemoteDetection::None => {
+            anyhow!("No GitHub or Forgejo git remote detected in workspace.")
+        }
+    }
+}
+
+fn require_forge_remote(root: &Path) -> Result<ForgeRemote> {
+    match detect_forge_remote_state(root) {
+        RemoteDetection::Supported(remote) => Ok(remote),
+        other => Err(remote_detection_error(other)),
+    }
+}
+
+pub fn detect_forge_remote(root: impl AsRef<Path>) -> Option<ForgeRemote> {
+    match detect_forge_remote_state(root.as_ref()) {
+        RemoteDetection::Supported(remote) => Some(remote),
+        RemoteDetection::Unsupported { .. } | RemoteDetection::None => None,
+    }
 }
 
 fn gh_bin() -> String {
@@ -586,17 +855,30 @@ pub fn get_branch_pull_request(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| current_branch(root));
-    let remote = detect_forge_remote(root);
-
-    let Some(remote) = remote else {
-        return ThreadPullRequestSnapshot {
-            branch,
-            forge: None,
-            repo: None,
-            pull_request: None,
-            error: None,
-            fetched_at,
-        };
+    let remote = match detect_forge_remote_state(root) {
+        RemoteDetection::Supported(remote) => remote,
+        RemoteDetection::Unsupported { host } => {
+            return ThreadPullRequestSnapshot {
+                branch,
+                forge: None,
+                repo: None,
+                pull_request: None,
+                error: Some(format!(
+                    "Unsupported git remote host `{host}`. Only GitHub and Forgejo remotes are supported."
+                )),
+                fetched_at,
+            };
+        }
+        RemoteDetection::None => {
+            return ThreadPullRequestSnapshot {
+                branch,
+                forge: None,
+                repo: None,
+                pull_request: None,
+                error: None,
+                fetched_at,
+            };
+        }
     };
 
     let Some(ref branch_name) = branch else {
@@ -645,8 +927,7 @@ pub fn create_pull_request(
     if title.is_empty() {
         bail!("Pull request title cannot be empty.");
     }
-    let remote = detect_forge_remote(root)
-        .ok_or_else(|| anyhow!("No GitHub or Forgejo git remote detected in workspace."))?;
+    let remote = require_forge_remote(root)?;
     let head_branch = req
         .head
         .as_deref()
@@ -727,8 +1008,7 @@ pub fn fetch_ci_logs(
 ) -> Result<CiLogsResult> {
     let root = workspace_root.as_ref();
     let max_bytes = max_bytes.clamp(1024, 512 * 1024);
-    let remote = detect_forge_remote(root)
-        .ok_or_else(|| anyhow!("No GitHub or Forgejo git remote detected in workspace."))?;
+    let remote = require_forge_remote(root)?;
     let branch = current_branch(root);
 
     match remote.forge {
@@ -883,8 +1163,7 @@ pub fn rerun_ci(
     failed_only: bool,
 ) -> Result<CiRerunResult> {
     let root = workspace_root.as_ref();
-    let remote = detect_forge_remote(root)
-        .ok_or_else(|| anyhow!("No GitHub or Forgejo git remote detected in workspace."))?;
+    let remote = require_forge_remote(root)?;
     let branch = current_branch(root);
 
     match remote.forge {
@@ -959,8 +1238,45 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var(key).ok();
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.as_deref() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
     #[test]
     fn parses_github_and_forgejo_remotes() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _github_host = EnvGuard::set("CGEAR_GITHUB_HOST", None);
+        let _legacy_url = EnvGuard::set("FORGEJO_URL", None);
+        let _api_base = EnvGuard::set("CGEAR_FORGEJO_API_BASE", None);
+        let _configured_url = EnvGuard::set("CGEAR_FORGEJO_URL", None);
+
         let gh_ssh = parse_forge_remote("git@github.com:octocat/hello-world.git").unwrap();
         assert_eq!(gh_ssh.forge, ForgeKind::Github);
         assert_eq!(gh_ssh.slug(), "octocat/hello-world");
@@ -969,16 +1285,27 @@ mod tests {
         assert_eq!(gh_https.forge, ForgeKind::Github);
         assert_eq!(gh_https.slug(), "octocat/hello-world");
 
-        let fj_ssh = parse_forge_remote("ssh://git@git.example.com:2222/team/cgear.git").unwrap();
-        assert_eq!(fj_ssh.forge, ForgeKind::Forgejo);
-        assert_eq!(fj_ssh.host, "git.example.com");
-        assert_eq!(fj_ssh.slug(), "team/cgear");
+        // Unknown hosts are not assumed to be Forgejo.
+        assert!(parse_forge_remote("ssh://git@git.example.com:2222/team/cgear.git").is_none());
+        assert!(parse_forge_remote("http://127.0.0.1:3000/org/app.git").is_none());
 
-        let fj_http = parse_forge_remote("http://127.0.0.1:3000/org/app.git").unwrap();
-        assert_eq!(fj_http.forge, ForgeKind::Forgejo);
-        assert_eq!(fj_http.scheme, "http");
-        assert_eq!(fj_http.host, "127.0.0.1:3000");
-        assert_eq!(fj_http.slug(), "org/app");
+        // Explicit self-hosted configuration still claims the same arbitrary hosts.
+        {
+            let _url = EnvGuard::set("CGEAR_FORGEJO_URL", Some("https://git.example.com"));
+            let fj_ssh =
+                parse_forge_remote("ssh://git@git.example.com:2222/team/cgear.git").unwrap();
+            assert_eq!(fj_ssh.forge, ForgeKind::Forgejo);
+            assert_eq!(fj_ssh.host, "git.example.com");
+            assert_eq!(fj_ssh.slug(), "team/cgear");
+        }
+        {
+            let _url = EnvGuard::set("CGEAR_FORGEJO_URL", Some("http://127.0.0.1:3000"));
+            let fj_http = parse_forge_remote("http://127.0.0.1:3000/org/app.git").unwrap();
+            assert_eq!(fj_http.forge, ForgeKind::Forgejo);
+            assert_eq!(fj_http.scheme, "http");
+            assert_eq!(fj_http.host, "127.0.0.1:3000");
+            assert_eq!(fj_http.slug(), "org/app");
+        }
     }
 
     #[test]
@@ -1021,6 +1348,7 @@ mod tests {
 
     #[test]
     fn github_fake_cli_roundtrip() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let tmp = std::env::temp_dir().join(format!("cgear-forge-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
         Command::new("git")
@@ -1086,9 +1414,7 @@ exit 1
         perms.set_mode(0o755);
         fs::set_permissions(&fake_gh, perms).unwrap();
 
-        unsafe {
-            std::env::set_var("CGEAR_GH_BIN", &fake_gh);
-        }
+        let _gh_guard = EnvGuard::set("CGEAR_GH_BIN", Some(fake_gh.to_str().unwrap()));
         let snap = get_branch_pull_request(&tmp, None);
         assert_eq!(snap.forge, Some(ForgeKind::Github));
         assert_eq!(snap.repo.as_deref(), Some("acme/demo"));
@@ -1117,9 +1443,6 @@ exit 1
         assert!(rerun.triggered);
         assert_eq!(rerun.run_id.as_deref(), Some("555"));
 
-        unsafe {
-            std::env::remove_var("CGEAR_GH_BIN");
-        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

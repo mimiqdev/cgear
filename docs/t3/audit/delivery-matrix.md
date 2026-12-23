@@ -91,7 +91,7 @@
 | [A64 检查点对比](review-workspace.md#L18) | 工作区 | 有基础 | B44 | 检查点按轮分仓比较与原子恢复 |
 | [A66 大型差异加载](review-workspace.md#L20) | 工作区 | 有基础 | A64 | 大差异分组按需读取 |
 | [A65 本地代码审阅](review-workspace.md#L19) | 工作台 | 有基础 | A66 | 逐提交审阅与批注 |
-| [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | 有基础 | A60 | 托管平台能力与认证状态 |
+| [A67 源码托管驱动](review-workspace.md#L21) | 工作区 | [隔离部分已测](a67-batch1.md) | A60 | 托管平台能力与认证状态 |
 | [A61 Git 组合操作](review-workspace.md#L15) | 工作区 | 有基础 | A60、A67 | 独立提交、推送、建 PR 与错误恢复 |
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | 有基础 | A61 | PR 活动、评审、CI 更新与重试 |
 | [A69 文件检索](review-workspace.md#L23) | 工作区 | 有基础 | A04 | 忽略规则、正则和匹配区间 |
