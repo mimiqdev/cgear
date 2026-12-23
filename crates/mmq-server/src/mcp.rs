@@ -58,6 +58,10 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "mmq_thread_send",
     "mmq_thread_interrupt",
     "schedule_task",
+    "pull_request_create",
+    "ci_logs",
+    "ci_rerun",
+    "watch_pull_request",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -73,6 +77,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "mmq_thread_send",
     "mmq_thread_interrupt",
     "schedule_task",
+    "pull_request_create",
+    "ci_logs",
+    "ci_rerun",
+    "watch_pull_request",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -248,6 +256,7 @@ pub struct OrchestratorMcpService {
     registry: ProviderRegistry,
     scope: McpRunScope,
     http_client: crate::peer_http::PeerHttpClient,
+    pr_watcher: crate::pr_watcher::PrWatcher,
 }
 
 impl OrchestratorMcpService {
@@ -257,11 +266,17 @@ impl OrchestratorMcpService {
             registry,
             scope,
             http_client: crate::peer::build_http_client(),
+            pr_watcher: crate::pr_watcher::PrWatcher::new(),
         }
     }
 
     pub fn with_http_client(mut self, client: crate::peer_http::PeerHttpClient) -> Self {
         self.http_client = client;
+        self
+    }
+
+    pub fn with_pr_watcher(mut self, pr_watcher: crate::pr_watcher::PrWatcher) -> Self {
+        self.pr_watcher = pr_watcher;
         self
     }
 
@@ -288,10 +303,159 @@ impl OrchestratorMcpService {
             "mmq_thread_send" => self.thread_send(args).await,
             "mmq_thread_interrupt" => self.thread_interrupt(args).await,
             "schedule_task" => self.schedule_task(args).await,
+            "pull_request_create" => self.pull_request_create(args).await,
+            "ci_logs" => self.ci_logs(args).await,
+            "ci_rerun" => self.ci_rerun(args).await,
+            "watch_pull_request" => self.watch_pull_request(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
             )),
+        }
+    }
+
+    fn resolve_workspace_root_for_mcp(&self, thread_id: &ThreadId) -> Result<(String, Option<String>), McpToolError> {
+        let db = self
+            .orchestrator
+            .db()
+            .lock()
+            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+        let conn = db.connection();
+        let thread = ProjectionStore::get_thread_shell(conn, thread_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::not_found(format!("Thread {thread_id} not found.")))?;
+        let branch = thread.workspace.as_ref().and_then(|ws| ws.branch.clone());
+        if let Some(root) = thread
+            .workspace
+            .as_ref()
+            .map(|ws| ws.root_path.trim())
+            .filter(|root| !root.is_empty())
+        {
+            return Ok((root.to_owned(), branch));
+        }
+        let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| {
+                McpToolError::not_found(format!(
+                    "Project {} for thread {thread_id} not found.",
+                    thread.project_id
+                ))
+            })?;
+        let root = project.workspace_root.trim();
+        if root.is_empty() {
+            return Err(McpToolError::invalid(format!(
+                "Thread {thread_id} has no configured workspace root."
+            )));
+        }
+        Ok((root.to_owned(), branch))
+    }
+
+    async fn pull_request_create(&self, args: &Value) -> Result<Value, McpToolError> {
+        let title = required_str(args, &["title"])?;
+        let body = optional_str(args, &["body"])?;
+        let base = optional_str(args, &["base", "baseBranch", "base_branch"])?;
+        let head = optional_str(args, &["head", "headBranch", "head_branch"])?;
+        let draft = optional_bool(args, &["draft"])?.unwrap_or(false);
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let req = mmq_contracts::PullRequestCreateRequest {
+            title,
+            body,
+            base,
+            head,
+            draft,
+        };
+        let root_for_call = root.clone();
+        let pr = tokio::task::spawn_blocking(move || {
+            mmq_workspace::forge::create_pull_request(root_for_call, &req)
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+        self.pr_watcher.invalidate_workspace(&root);
+        serde_json::to_value(&pr).map_err(|e| McpToolError::internal(e.to_string()))
+    }
+
+    async fn ci_logs(&self, args: &Value) -> Result<Value, McpToolError> {
+        let run_id = optional_str(args, &["runId", "run_id"])?;
+        let check_name = optional_str(args, &["checkName", "check_name", "check"])?;
+        let max_bytes = optional_u64(args, &["maxBytes", "max_bytes"])?
+            .map(|n| n as usize)
+            .unwrap_or(mmq_workspace::forge::DEFAULT_MAX_CI_LOG_BYTES);
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let result = tokio::task::spawn_blocking(move || {
+            mmq_workspace::forge::fetch_ci_logs(
+                root,
+                run_id.as_deref(),
+                check_name.as_deref(),
+                max_bytes,
+            )
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+        serde_json::to_value(&result).map_err(|e| McpToolError::internal(e.to_string()))
+    }
+
+    async fn ci_rerun(&self, args: &Value) -> Result<Value, McpToolError> {
+        let run_id = optional_str(args, &["runId", "run_id"])?;
+        let failed_only = optional_bool(args, &["failedOnly", "failed_only"])?.unwrap_or(true);
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        let (root, _) = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root_for_call = root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            mmq_workspace::forge::rerun_ci(root_for_call, run_id.as_deref(), failed_only)
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+        self.pr_watcher.invalidate_workspace(&root);
+        serde_json::to_value(&result).map_err(|e| McpToolError::internal(e.to_string()))
+    }
+
+    async fn watch_pull_request(&self, args: &Value) -> Result<Value, McpToolError> {
+        let action = optional_str(args, &["action"])?
+            .unwrap_or_else(|| "start".to_owned())
+            .to_ascii_lowercase();
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+
+        match action.as_str() {
+            "start" => {
+                let (root, branch_hint) = self.resolve_workspace_root_for_mcp(&thread_id)?;
+                let branch = optional_str(args, &["branch"])?.or(branch_hint);
+                let interval_secs = optional_u64(args, &["intervalSecs", "interval_secs"])?;
+                let once = optional_bool(args, &["once"])?.unwrap_or(false);
+                let record = self
+                    .pr_watcher
+                    .start_watch(thread_id, root, branch, interval_secs, once)
+                    .await;
+                serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
+            }
+            "list" => {
+                let watches = self.pr_watcher.list_watches(Some(&thread_id));
+                Ok(json!({ "watches": watches }))
+            }
+            "cancel" => {
+                let watch_id = required_str(args, &["watchId", "watch_id"])?;
+                let Some(record) = self.pr_watcher.cancel_watch(&watch_id) else {
+                    return Err(McpToolError::not_found(format!(
+                        "PR watch `{watch_id}` not found."
+                    )));
+                };
+                serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
+            }
+            other => Err(McpToolError::invalid(format!(
+                "Invalid watch_pull_request action `{other}`. Expected start, list, or cancel."
+            ))),
         }
     }
 
@@ -307,6 +471,13 @@ impl OrchestratorMcpService {
                 && !terms.iter().any(|term| term == "schedule_task")
             {
                 terms.push("schedule_task".to_owned());
+            }
+            if terms
+                .iter()
+                .any(|term| matches!(term.as_str(), "pr" | "github" | "forgejo" | "forge"))
+                && !terms.iter().any(|term| term == "pull_request")
+            {
+                terms.push("pull_request".to_owned());
             }
             let mut scored: Vec<(i32, Value)> = tools
                 .into_iter()
@@ -464,7 +635,12 @@ impl OrchestratorMcpService {
             .ok_or_else(|| {
                 McpToolError::internal(format!("Delegated task {task_id} was not persisted."))
             })?;
-        serde_json::to_value(&task_record).map_err(|e| McpToolError::internal(e.to_string()))
+        task_json_with(
+            &task_record,
+            json!({
+                "next": "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+            }),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1910,6 +2086,86 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "destructiveHint": true
             }
         }),
+        json!({
+            "name": "pull_request_create",
+            "description": "Create a GitHub or Forgejo pull request for the current thread's workspace branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Pull request title." },
+                    "body": { "type": "string", "description": "Pull request body/description." },
+                    "base": { "type": "string", "description": "Target base branch (defaults to repository default branch)." },
+                    "head": { "type": "string", "description": "Source head branch (defaults to current branch)." },
+                    "draft": { "type": "boolean", "description": "Create as a draft pull request." },
+                    "threadId": { "type": "string", "description": "Optional target thread ID (defaults to current thread)." }
+                },
+                "required": ["title"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Create a pull request",
+                "destructiveHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "ci_logs",
+            "description": "Fetch CI check or workflow run logs (GitHub Actions / Forgejo Actions) for the current thread's PR or branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "runId": { "type": "string", "description": "Optional CI run/job ID (auto-detects latest failing run if omitted)." },
+                    "checkName": { "type": "string", "description": "Optional check name filter." },
+                    "maxBytes": { "type": "integer", "minimum": 1024, "maximum": 524288 },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Fetch CI logs",
+                "readOnlyHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "ci_rerun",
+            "description": "Rerun a failed or specified CI workflow run (GitHub Actions / Forgejo Actions) for the current thread's PR or branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "runId": { "type": "string", "description": "Optional CI run ID (auto-detects latest failing run on GitHub if omitted)." },
+                    "failedOnly": { "type": "boolean", "description": "Only rerun failed jobs (default true)." },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Rerun CI checks",
+                "destructiveHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "watch_pull_request",
+            "description": "Watch the current thread's pull request for CI check, review decision, or PR state changes and automatically wake this thread when a change occurs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "list", "cancel"], "description": "Watch action (default start)." },
+                    "branch": { "type": "string", "description": "Optional branch override." },
+                    "intervalSecs": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Polling interval in seconds (default 30)." },
+                    "once": { "type": "boolean", "description": "Stop watching after the first change wakeup (default false)." },
+                    "watchId": { "type": "string", "description": "Watch ID required when action is cancel." },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Watch pull request",
+                "destructiveHint": false,
+                "openWorldHint": true
+            }
+        }),
     ]
 }
 
@@ -2140,7 +2396,8 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
                 state.registry.clone(),
                 scope,
             )
-            .with_http_client(state.http_client.clone());
+            .with_http_client(state.http_client.clone())
+            .with_pr_watcher(state.pr_watcher.clone());
             let result = service.call_tool(name, &args).await;
             match result {
                 Ok(value) => rpc_result(

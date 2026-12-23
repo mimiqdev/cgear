@@ -33,6 +33,8 @@ import type {
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
+  PullRequestCreateRequest,
+  PullRequestInfo,
   RpcError,
   RunId,
   RuntimeMode,
@@ -46,6 +48,7 @@ import type {
   ThreadHandoffMode,
   ThreadHandoffRecord,
   ThreadId,
+  ThreadPullRequestSnapshot,
   ThreadStreamMessage,
   WsClientFrame,
   WsServerFrame,
@@ -516,6 +519,34 @@ export async function fetchVcsStatus(
     getInit(token, signal),
   );
   return expectRecord<GitStatusSnapshot>(payload, "VCS status");
+}
+
+export async function fetchThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  refresh = false,
+  signal?: AbortSignal,
+): Promise<ThreadPullRequestSnapshot> {
+  const query = refresh ? "?refresh=true" : "";
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/pull-request${query}`),
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadPullRequestSnapshot>(payload, "pull request snapshot");
+}
+
+export async function createThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: PullRequestCreateRequest,
+): Promise<PullRequestInfo> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<PullRequestInfo>(payload, "pull request");
 }
 
 export async function fetchVcsDiff(

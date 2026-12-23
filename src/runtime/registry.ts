@@ -30,6 +30,8 @@ import type {
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
+  PullRequestCreateRequest,
+  PullRequestInfo,
   RunId,
   RuntimeMode,
   ScheduledTaskRecord,
@@ -41,6 +43,7 @@ import type {
   ThreadGoalAction,
   ThreadHandoffRecord,
   ThreadId,
+  ThreadPullRequestSnapshot,
   WorkspaceMode,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
@@ -54,6 +57,7 @@ import {
   createPairingInvite as createPairingInviteHttp,
   createScheduledTask as createScheduledTaskHttp,
   createTerminal as createTerminalHttp,
+  createThreadPullRequest as createThreadPullRequestHttp,
   deleteMcpServer as deleteMcpServerHttp,
   deleteScheduledTask as deleteScheduledTaskHttp,
   deleteTerminal as deleteTerminalHttp,
@@ -69,6 +73,7 @@ import {
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
   fetchTerminals as fetchTerminalsHttp,
+  fetchThreadPullRequest as fetchThreadPullRequestHttp,
   fetchVcsBranches as fetchVcsBranchesHttp,
   fetchVcsDiff as fetchVcsDiffHttp,
   fetchVcsStatus as fetchVcsStatusHttp,
@@ -206,6 +211,7 @@ export class ClientRegistry {
     Record<EnvironmentId, Record<ProjectId, ModelSelection>>
   >({});
   private readonly runtimeModesByEnv = signal<Record<EnvironmentId, RuntimeMode>>({});
+  private readonly pullRequestsByThread = signal<Record<string, ThreadPullRequestSnapshot>>({});
   private readonly drafts = new Map<string, string>();
   private lastSelection: LastSelection = {
     environmentId: null,
@@ -727,6 +733,50 @@ export class ClientRegistry {
   }
 
   // --- VCS and checkpoints -------------------------------------------------
+
+  getThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): ThreadPullRequestSnapshot | null {
+    return this.pullRequestsByThread()[`${environmentId}:${threadId}`] ?? null;
+  }
+
+  async fetchThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    refresh = false,
+    signal?: AbortSignal,
+  ): Promise<ThreadPullRequestSnapshot> {
+    const connection = this.requireConnection(environmentId);
+    const snapshot = await fetchThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      refresh,
+      signal,
+    );
+    this.pullRequestsByThread.update((current) => ({
+      ...current,
+      [`${environmentId}:${threadId}`]: snapshot,
+    }));
+    return snapshot;
+  }
+
+  async createThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: PullRequestCreateRequest,
+  ): Promise<PullRequestInfo> {
+    const connection = this.requireConnection(environmentId);
+    const pr = await createThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+    await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    return pr;
+  }
 
   async fetchVcsStatus(
     environmentId: EnvironmentId,

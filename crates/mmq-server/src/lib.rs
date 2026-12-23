@@ -6,6 +6,7 @@ pub mod http_ws;
 pub mod mcp;
 pub mod peer;
 pub mod peer_http;
+pub mod pr_watcher;
 pub mod scheduler;
 pub mod settings_api;
 pub mod workspace_api;
@@ -17,6 +18,7 @@ pub use auth::{
 };
 pub use http_ws::{AppState, build_router, extract_bearer_token};
 pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
+pub use pr_watcher::{PrFingerprint, PrWatchRecord, PrWatcher, PrWatcherRunner};
 pub use scheduler::TaskScheduler;
 pub use workspace_api::WorkspaceCheckpointEngine;
 
@@ -41,9 +43,11 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let scheduler = TaskScheduler::start(state.orchestrator.clone());
+    let pr_watcher = PrWatcherRunner::start(state.orchestrator.clone(), state.pr_watcher.clone());
     let served = axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown)
         .await;
+    pr_watcher.shutdown().await;
     scheduler.shutdown().await;
     served?;
     Ok(())

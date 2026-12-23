@@ -39,6 +39,7 @@ use crate::peer::{
     self, HEADER_MODE_LIMIT, HEADER_PEER_LINK_ID, HEADER_SOURCE_ENV, build_http_client,
     get_active_peer_link_with_token, spawn_peer_thread_relay,
 };
+use crate::pr_watcher::PrWatcher;
 use crate::workspace_api::{self, WorkspaceCheckpointEngine};
 
 #[derive(Clone)]
@@ -50,6 +51,7 @@ pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
     pub worktrees_root: PathBuf,
     pub attachment_store: Arc<AttachmentStore>,
+    pub pr_watcher: PrWatcher,
     pub web_dir: Option<PathBuf>,
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
@@ -103,6 +105,7 @@ impl AppState {
             pty_manager: Arc::new(PtyManager::new()),
             worktrees_root,
             attachment_store,
+            pr_watcher: PrWatcher::new(),
             web_dir: None,
             http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
@@ -971,6 +974,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/threads/{thread_id}/vcs/checkout",
             post(workspace_api::post_vcs_checkout),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request",
+            get(workspace_api::get_thread_pull_request)
+                .post(workspace_api::post_thread_pull_request),
         )
         .route(
             "/api/threads/{thread_id}/checkpoints",

@@ -209,6 +209,79 @@ export interface GitCommitResult {
   summary: string;
 }
 
+export type ForgeKind = "github" | "forgejo";
+
+export type PullRequestState = "open" | "draft" | "merged" | "closed";
+
+export type PullRequestReviewState =
+  | "approved"
+  | "changes_requested"
+  | "review_required"
+  | "commented"
+  | "none";
+
+export type CiCheckStatus = "passing" | "failing" | "pending" | "neutral" | "none";
+
+export interface PullRequestCheck {
+  name: string;
+  status: CiCheckStatus;
+  conclusion?: string;
+  detailsUrl?: string;
+  runId?: string;
+}
+
+export interface PullRequestInfo {
+  forge: ForgeKind;
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  state: PullRequestState;
+  headBranch: string;
+  baseBranch: string;
+  reviewState: PullRequestReviewState;
+  ciStatus: CiCheckStatus;
+  checks: PullRequestCheck[];
+  checksPassed: number;
+  checksFailed: number;
+  checksPending: number;
+  updatedAt?: string;
+}
+
+export interface ThreadPullRequestSnapshot {
+  branch?: string;
+  forge?: ForgeKind;
+  repo?: string;
+  pullRequest?: PullRequestInfo;
+  error?: string;
+  fetchedAt: IsoDateTime;
+}
+
+export interface PullRequestCreateRequest {
+  title: string;
+  body?: string;
+  base?: string;
+  head?: string;
+  draft?: boolean;
+}
+
+export interface CiLogsResult {
+  forge: ForgeKind;
+  repo: string;
+  runId?: string;
+  checkName?: string;
+  logs: string;
+  truncated: boolean;
+}
+
+export interface CiRerunResult {
+  forge: ForgeKind;
+  repo: string;
+  runId?: string;
+  triggered: boolean;
+  message: string;
+}
+
 export type CheckpointStatus = "pending" | "captured" | "failed";
 
 export interface CheckpointRecord {

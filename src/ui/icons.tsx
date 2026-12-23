@@ -21,6 +21,9 @@ export const ICONS = {
   gitFork: svgDataUri(
     "<circle cx='12' cy='18' r='3'/><circle cx='6' cy='6' r='3'/><circle cx='18' cy='6' r='3'/><path d='M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9'/><path d='M12 12v3'/>",
   ),
+  gitPullRequest: svgDataUri(
+    "<circle cx='18' cy='18' r='3'/><circle cx='6' cy='6' r='3'/><path d='M13 6h3a2 2 0 0 1 2 2v7'/><line x1='6' x2='6' y1='9' y2='21'/>",
+  ),
   pin: svgDataUri(
     "<path d='M12 17v5'/><path d='M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z'/>",
   ),
@@ -90,6 +93,11 @@ export const ICONS = {
   pause: svgDataUri("<rect x='14' y='4' width='4' height='16' rx='1'/><rect x='6' y='4' width='4' height='16' rx='1'/>"),
   play: svgDataUri("<polygon points='6 3 20 12 6 21 6 3'/>"),
   rotateCcw: svgDataUri("<path d='M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8'/><path d='M3 3v5h5'/>"),
+  listPlus: svgDataUri("<path d='M11 12H3'/><path d='M16 6H3'/><path d='M16 18H3'/><path d='M18 9v6'/><path d='M21 12h-6'/>"),
+  cornerUpRight: svgDataUri("<polyline points='15 14 20 9 15 4'/><path d='M4 20v-7a4 4 0 0 1 4-4h12'/>"),
+  bookmark: svgDataUri("<path d='m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z'/>"),
+  bell: svgDataUri("<path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/>"),
+  chevronUp: svgDataUri("<path d='m18 15-6-6-6 6'/>"),
 } as const;
 
 export type IconName = keyof typeof ICONS;

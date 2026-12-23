@@ -1,0 +1,1125 @@
+//! Forge & Pull Request integration for GitHub (`gh` CLI) and Forgejo (REST API via `curl`).
+//!
+//! Automatically detects the forge and `owner/repo` from the workspace's Git remote,
+//! resolves the pull request associated with the current branch, creates PRs, fetches
+//! CI check logs, and triggers CI reruns.
+
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result, anyhow, bail};
+use mmq_contracts::{
+    CiCheckStatus, CiLogsResult, CiRerunResult, ForgeKind, IsoDateTime, PullRequestCheck,
+    PullRequestCreateRequest, PullRequestInfo, PullRequestReviewState, PullRequestState,
+    ThreadPullRequestSnapshot,
+};
+use serde_json::{Value, json};
+
+pub const DEFAULT_MAX_CI_LOG_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeRemote {
+    pub forge: ForgeKind,
+    pub host: String,
+    pub scheme: String,
+    pub owner: String,
+    pub repo: String,
+}
+
+impl ForgeRemote {
+    pub fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    pub fn api_base(&self) -> String {
+        if let Ok(override_base) = std::env::var("MMQ_FORGEJO_API_BASE") {
+            let trimmed = override_base.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        if let Ok(url) = std::env::var("MMQ_FORGEJO_URL").or_else(|_| std::env::var("FORGEJO_URL"))
+        {
+            let trimmed = url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                if trimmed.ends_with("/api/v1") {
+                    return trimmed.to_owned();
+                }
+                return format!("{trimmed}/api/v1");
+            }
+        }
+        format!("{}://{}/api/v1", self.scheme, self.host)
+    }
+}
+
+/// Parses a Git remote URL (SSH or HTTP/HTTPS) into a `ForgeRemote`.
+pub fn parse_forge_remote(raw_url: &str) -> Option<ForgeRemote> {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return None;
+    }
+
+    let (scheme, host, path) = if let Some(rest) = url.strip_prefix("https://") {
+        let (h, p) = rest.split_once('/')?;
+        let host = h.rsplit('@').next().unwrap_or(h);
+        ("https".to_owned(), host.to_owned(), p.to_owned())
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        let (h, p) = rest.split_once('/')?;
+        let host = h.rsplit('@').next().unwrap_or(h);
+        ("http".to_owned(), host.to_owned(), p.to_owned())
+    } else if let Some(rest) = url.strip_prefix("ssh://") {
+        let (h, p) = rest.split_once('/')?;
+        let host_with_port = h.rsplit('@').next().unwrap_or(h);
+        // Strip SSH port (e.g. `:22` or `:2222`) when deriving web host.
+        let host = host_with_port.split(':').next().unwrap_or(host_with_port);
+        ("https".to_owned(), host.to_owned(), p.to_owned())
+    } else if let Some((left, right)) = url.split_once(':') {
+        // SCP-like syntax: `git@github.com:owner/repo.git`
+        if left.contains('/') {
+            return None;
+        }
+        let host = left.rsplit('@').next().unwrap_or(left);
+        ("https".to_owned(), host.to_owned(), right.to_owned())
+    } else {
+        return None;
+    };
+
+    let clean_path = path.trim_start_matches('/').trim_end_matches('/');
+    let clean_path = clean_path.strip_suffix(".git").unwrap_or(clean_path);
+    let mut segments = clean_path.split('/').filter(|s| !s.is_empty());
+    let owner = segments.next()?.to_owned();
+    let repo = segments.next()?.to_owned();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+
+    let lower_host = host.to_ascii_lowercase();
+    let github_host = std::env::var("MMQ_GITHUB_HOST")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let forge = if lower_host == "github.com"
+        || lower_host.ends_with(".github.com")
+        || github_host.as_deref() == Some(lower_host.as_str())
+    {
+        ForgeKind::Github
+    } else {
+        ForgeKind::Forgejo
+    };
+
+    Some(ForgeRemote {
+        forge,
+        host,
+        scheme,
+        owner,
+        repo,
+    })
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .with_context(|| format!("failed to invoke git {:?}", args))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!("git {:?} failed: {}", args, stderr);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+pub fn current_branch(root: impl AsRef<Path>) -> Option<String> {
+    let branch = run_git(root.as_ref(), &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    if branch.is_empty() || branch == "HEAD" {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+pub fn detect_forge_remote(root: impl AsRef<Path>) -> Option<ForgeRemote> {
+    let root = root.as_ref();
+    if let Ok(url) = run_git(root, &["remote", "get-url", "origin"]) {
+        if let Some(remote) = parse_forge_remote(&url) {
+            return Some(remote);
+        }
+    }
+    let remotes = run_git(root, &["remote"]).ok()?;
+    for name in remotes.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(url) = run_git(root, &["remote", "get-url", name]) {
+            if let Some(remote) = parse_forge_remote(&url) {
+                return Some(remote);
+            }
+        }
+    }
+    None
+}
+
+fn gh_bin() -> String {
+    std::env::var("MMQ_GH_BIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "gh".to_owned())
+}
+
+fn forgejo_token() -> Option<String> {
+    for key in ["MMQ_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn run_gh(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
+    let bin = gh_bin();
+    let output = Command::new(&bin)
+        .args(args)
+        .current_dir(root)
+        .output()
+        .with_context(|| format!("failed to run `{bin}`"))?;
+    Ok((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn run_curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Value> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-f", "-X", method, "--max-time", "15"]);
+    cmd.args(["-H", "Accept: application/json"]);
+    if let Some(tok) = token {
+        cmd.args(["-H", &format!("Authorization: token {tok}")]);
+    }
+    if let Some(payload) = body {
+        cmd.args(["-H", "Content-Type: application/json"]);
+        cmd.args(["-d", &payload.to_string()]);
+    }
+    cmd.arg(url);
+    let output = cmd.output().context("failed to run curl for Forgejo API")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        bail!(
+            "Forgejo API {method} {url} failed: {}",
+            if !stderr.is_empty() { stderr } else { stdout }
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&text).context("invalid JSON from Forgejo API")
+}
+
+fn run_curl_text(url: &str, token: Option<&str>) -> Result<String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-f", "--max-time", "20"]);
+    if let Some(tok) = token {
+        cmd.args(["-H", &format!("Authorization: token {tok}")]);
+    }
+    cmd.arg(url);
+    let output = cmd.output().context("failed to run curl for Forgejo API")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        bail!("Forgejo API GET {url} failed: {stderr}");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn summarize_checks(checks: &[PullRequestCheck]) -> (CiCheckStatus, u32, u32, u32) {
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut pending = 0u32;
+    for check in checks {
+        match check.status {
+            CiCheckStatus::Passing => passed += 1,
+            CiCheckStatus::Failing => failed += 1,
+            CiCheckStatus::Pending => pending += 1,
+            CiCheckStatus::Neutral | CiCheckStatus::None => {}
+        }
+    }
+    let overall = if checks.is_empty() {
+        CiCheckStatus::None
+    } else if failed > 0 {
+        CiCheckStatus::Failing
+    } else if pending > 0 {
+        CiCheckStatus::Pending
+    } else if passed > 0 {
+        CiCheckStatus::Passing
+    } else {
+        CiCheckStatus::Neutral
+    };
+    (overall, passed, failed, pending)
+}
+
+fn extract_gh_run_id_from_url(url: &str) -> Option<String> {
+    // e.g. https://github.com/owner/repo/actions/runs/123456789/job/987654
+    let after = url.split("/actions/runs/").nth(1)?;
+    let id = after.split('/').next()?.trim();
+    if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+        Some(id.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Parses `gh pr view --json ...` output into a `PullRequestInfo`.
+pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo> {
+    let number = value
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow!("missing PR number in gh output"))?;
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let head_branch = value
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let base_branch = value
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let is_draft = value
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let raw_state = value
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("OPEN")
+        .to_ascii_uppercase();
+    let state = match raw_state.as_str() {
+        "MERGED" => PullRequestState::Merged,
+        "CLOSED" => PullRequestState::Closed,
+        _ if is_draft => PullRequestState::Draft,
+        _ => PullRequestState::Open,
+    };
+    let review_state = match value
+        .get("reviewDecision")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "APPROVED" => PullRequestReviewState::Approved,
+        "CHANGES_REQUESTED" => PullRequestReviewState::ChangesRequested,
+        "REVIEW_REQUIRED" => PullRequestReviewState::ReviewRequired,
+        "COMMENTED" => PullRequestReviewState::Commented,
+        _ => PullRequestReviewState::None,
+    };
+
+    let mut checks = Vec::new();
+    if let Some(arr) = value.get("statusCheckRollup").and_then(Value::as_array) {
+        for item in arr {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("context"))
+                .and_then(Value::as_str)
+                .unwrap_or("check")
+                .to_owned();
+            let details_url = item
+                .get("detailsUrl")
+                .or_else(|| item.get("targetUrl"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let run_id = details_url.as_deref().and_then(extract_gh_run_id_from_url);
+            let conclusion_raw = item
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let state_raw = item
+                .get("state")
+                .or_else(|| item.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let normalized = conclusion_raw.unwrap_or(state_raw).to_ascii_uppercase();
+            let status = match normalized.as_str() {
+                "SUCCESS" => CiCheckStatus::Passing,
+                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
+                | "STARTUP_FAILURE" => CiCheckStatus::Failing,
+                "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING" | "REQUESTED" => {
+                    CiCheckStatus::Pending
+                }
+                "NEUTRAL" | "SKIPPED" | "STALE" => CiCheckStatus::Neutral,
+                _ => CiCheckStatus::None,
+            };
+            checks.push(PullRequestCheck {
+                name,
+                status,
+                conclusion: conclusion_raw.map(|s| s.to_ascii_lowercase()),
+                details_url,
+                run_id,
+            });
+        }
+    }
+
+    let (ci_status, checks_passed, checks_failed, checks_pending) = summarize_checks(&checks);
+    let updated_at = value
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    Ok(PullRequestInfo {
+        forge: ForgeKind::Github,
+        repo: repo.to_owned(),
+        number,
+        title,
+        url,
+        state,
+        head_branch,
+        base_branch,
+        review_state,
+        ci_status,
+        checks,
+        checks_passed,
+        checks_failed,
+        checks_pending,
+        updated_at,
+    })
+}
+
+fn fetch_github_pr(root: &Path, remote: &ForgeRemote, branch: &str) -> Result<Option<PullRequestInfo>> {
+    let (ok, stdout, stderr) = run_gh(
+        root,
+        &[
+            "pr",
+            "view",
+            branch,
+            "--json",
+            "number,title,url,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,updatedAt",
+        ],
+    )?;
+    if !ok {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("no pull requests found")
+            || lower.contains("could not resolve to a pullrequest")
+            || lower.contains("not found")
+        {
+            return Ok(None);
+        }
+        bail!("gh pr view failed: {}", stderr.trim());
+    }
+    let value: Value = serde_json::from_str(&stdout).context("invalid JSON from gh pr view")?;
+    Ok(Some(parse_github_pr_json(&remote.slug(), &value)?))
+}
+
+fn fetch_forgejo_pr(remote: &ForgeRemote, branch: &str) -> Result<Option<PullRequestInfo>> {
+    let base = remote.api_base();
+    let token = forgejo_token();
+    let list_url = format!(
+        "{base}/repos/{}/{}/pulls?state=all&limit=50",
+        remote.owner, remote.repo
+    );
+    let pulls = run_curl_json("GET", &list_url, token.as_deref(), None)?;
+    let Some(arr) = pulls.as_array() else {
+        return Ok(None);
+    };
+    let Some(pr) = arr.iter().find(|item| {
+        item.pointer("/head/ref")
+            .and_then(Value::as_str)
+            .is_some_and(|head| head == branch)
+    }) else {
+        return Ok(None);
+    };
+
+    let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+    let title = pr.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+    let url = pr.get("html_url").and_then(Value::as_str).unwrap_or("").to_owned();
+    let head_branch = pr
+        .pointer("/head/ref")
+        .and_then(Value::as_str)
+        .unwrap_or(branch)
+        .to_owned();
+    let base_branch = pr
+        .pointer("/base/ref")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false);
+    let draft = pr.get("draft").and_then(Value::as_bool).unwrap_or(false)
+        || title.starts_with("WIP:");
+    let raw_state = pr.get("state").and_then(Value::as_str).unwrap_or("open");
+    let state = if merged {
+        PullRequestState::Merged
+    } else if raw_state.eq_ignore_ascii_case("closed") {
+        PullRequestState::Closed
+    } else if draft {
+        PullRequestState::Draft
+    } else {
+        PullRequestState::Open
+    };
+
+    // Fetch commit statuses if head SHA is present.
+    let mut checks = Vec::new();
+    if let Some(sha) = pr.pointer("/head/sha").and_then(Value::as_str) {
+        let status_url = format!(
+            "{base}/repos/{}/{}/commits/{sha}/status",
+            remote.owner, remote.repo
+        );
+        if let Ok(status_json) = run_curl_json("GET", &status_url, token.as_deref(), None) {
+            if let Some(statuses) = status_json.get("statuses").and_then(Value::as_array) {
+                for item in statuses {
+                    let name = item
+                        .get("context")
+                        .and_then(Value::as_str)
+                        .unwrap_or("status")
+                        .to_owned();
+                    let raw = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let status = match raw.as_str() {
+                        "success" => CiCheckStatus::Passing,
+                        "failure" | "error" => CiCheckStatus::Failing,
+                        "pending" => CiCheckStatus::Pending,
+                        _ => CiCheckStatus::Neutral,
+                    };
+                    let details_url = item
+                        .get("target_url")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let run_id = item
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string());
+                    checks.push(PullRequestCheck {
+                        name,
+                        status,
+                        conclusion: Some(raw),
+                        details_url,
+                        run_id,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fetch reviews to derive review_state.
+    let mut review_state = PullRequestReviewState::None;
+    if number > 0 {
+        let reviews_url = format!(
+            "{base}/repos/{}/{}/pulls/{number}/reviews",
+            remote.owner, remote.repo
+        );
+        if let Ok(reviews_json) = run_curl_json("GET", &reviews_url, token.as_deref(), None) {
+            if let Some(reviews) = reviews_json.as_array() {
+                for rev in reviews {
+                    let st = rev
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    match st.as_str() {
+                        "REQUEST_CHANGES" | "CHANGES_REQUESTED" => {
+                            review_state = PullRequestReviewState::ChangesRequested;
+                        }
+                        "APPROVED" => {
+                            if review_state != PullRequestReviewState::ChangesRequested {
+                                review_state = PullRequestReviewState::Approved;
+                            }
+                        }
+                        "COMMENT" | "COMMENTED" => {
+                            if review_state == PullRequestReviewState::None {
+                                review_state = PullRequestReviewState::Commented;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let (ci_status, checks_passed, checks_failed, checks_pending) = summarize_checks(&checks);
+    let updated_at = pr
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    Ok(Some(PullRequestInfo {
+        forge: ForgeKind::Forgejo,
+        repo: remote.slug(),
+        number,
+        title,
+        url,
+        state,
+        head_branch,
+        base_branch,
+        review_state,
+        ci_status,
+        checks,
+        checks_passed,
+        checks_failed,
+        checks_pending,
+        updated_at,
+    }))
+}
+
+/// Resolves the current branch's pull request snapshot for a workspace directory.
+pub fn get_branch_pull_request(
+    workspace_root: impl AsRef<Path>,
+    branch_override: Option<&str>,
+) -> ThreadPullRequestSnapshot {
+    let root = workspace_root.as_ref();
+    let fetched_at = IsoDateTime::now();
+    let branch = branch_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| current_branch(root));
+    let remote = detect_forge_remote(root);
+
+    let Some(remote) = remote else {
+        return ThreadPullRequestSnapshot {
+            branch,
+            forge: None,
+            repo: None,
+            pull_request: None,
+            error: None,
+            fetched_at,
+        };
+    };
+
+    let Some(ref branch_name) = branch else {
+        return ThreadPullRequestSnapshot {
+            branch: None,
+            forge: Some(remote.forge),
+            repo: Some(remote.slug()),
+            pull_request: None,
+            error: None,
+            fetched_at,
+        };
+    };
+
+    let result = match remote.forge {
+        ForgeKind::Github => fetch_github_pr(root, &remote, branch_name),
+        ForgeKind::Forgejo => fetch_forgejo_pr(&remote, branch_name),
+    };
+
+    match result {
+        Ok(pull_request) => ThreadPullRequestSnapshot {
+            branch,
+            forge: Some(remote.forge),
+            repo: Some(remote.slug()),
+            pull_request,
+            error: None,
+            fetched_at,
+        },
+        Err(err) => ThreadPullRequestSnapshot {
+            branch,
+            forge: Some(remote.forge),
+            repo: Some(remote.slug()),
+            pull_request: None,
+            error: Some(err.to_string()),
+            fetched_at,
+        },
+    }
+}
+
+/// Creates a pull request on GitHub or Forgejo for the workspace.
+pub fn create_pull_request(
+    workspace_root: impl AsRef<Path>,
+    req: &PullRequestCreateRequest,
+) -> Result<PullRequestInfo> {
+    let root = workspace_root.as_ref();
+    let title = req.title.trim();
+    if title.is_empty() {
+        bail!("Pull request title cannot be empty.");
+    }
+    let remote = detect_forge_remote(root)
+        .ok_or_else(|| anyhow!("No GitHub or Forgejo git remote detected in workspace."))?;
+    let head_branch = req
+        .head
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| current_branch(root))
+        .ok_or_else(|| anyhow!("Cannot determine head branch (detached HEAD)."))?;
+
+    match remote.forge {
+        ForgeKind::Github => {
+            let mut args = vec!["pr", "create", "--title", title];
+            let body = req.body.as_deref().unwrap_or("");
+            args.extend(["--body", body]);
+            if let Some(base) = req.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                args.extend(["--base", base]);
+            }
+            args.extend(["--head", &head_branch]);
+            if req.draft {
+                args.push("--draft");
+            }
+            let (ok, _stdout, stderr) = run_gh(root, &args)?;
+            if !ok {
+                bail!("gh pr create failed: {}", stderr.trim());
+            }
+            fetch_github_pr(root, &remote, &head_branch)?
+                .ok_or_else(|| anyhow!("PR created but could not be loaded via gh pr view."))
+        }
+        ForgeKind::Forgejo => {
+            let base_branch = req
+                .base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main");
+            let effective_title = if req.draft && !title.starts_with("WIP:") {
+                format!("WIP: {title}")
+            } else {
+                title.to_owned()
+            };
+            let url = format!(
+                "{}/repos/{}/{}/pulls",
+                remote.api_base(),
+                remote.owner,
+                remote.repo
+            );
+            let token = forgejo_token();
+            let payload = json!({
+                "title": effective_title,
+                "body": req.body.as_deref().unwrap_or(""),
+                "head": head_branch,
+                "base": base_branch,
+            });
+            let _created = run_curl_json("POST", &url, token.as_deref(), Some(&payload))?;
+            fetch_forgejo_pr(&remote, &head_branch)?
+                .ok_or_else(|| anyhow!("PR created on Forgejo but could not be loaded."))
+        }
+    }
+}
+
+fn truncate_logs(raw: String, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (raw[..end].to_owned(), true)
+}
+
+/// Fetches CI logs for a run ID or the latest failing/active run on the branch.
+pub fn fetch_ci_logs(
+    workspace_root: impl AsRef<Path>,
+    run_id: Option<&str>,
+    check_name: Option<&str>,
+    max_bytes: usize,
+) -> Result<CiLogsResult> {
+    let root = workspace_root.as_ref();
+    let max_bytes = max_bytes.clamp(1024, 512 * 1024);
+    let remote = detect_forge_remote(root)
+        .ok_or_else(|| anyhow!("No GitHub or Forgejo git remote detected in workspace."))?;
+    let branch = current_branch(root);
+
+    match remote.forge {
+        ForgeKind::Github => {
+            let mut resolved_run_id = run_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut resolved_check = check_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            if resolved_run_id.is_none() {
+                if let Some(ref b) = branch {
+                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b) {
+                        let picked = if let Some(ref wanted) = resolved_check {
+                            let needle = wanted.to_ascii_lowercase();
+                            pr.checks
+                                .iter()
+                                .find(|c| c.name.to_ascii_lowercase().contains(&needle))
+                        } else {
+                            pr.checks
+                                .iter()
+                                .find(|c| c.status == CiCheckStatus::Failing && c.run_id.is_some())
+                                .or_else(|| pr.checks.iter().find(|c| c.run_id.is_some()))
+                        };
+                        if let Some(check) = picked {
+                            resolved_run_id = check.run_id.clone();
+                            if resolved_check.is_none() {
+                                resolved_check = Some(check.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            if resolved_run_id.is_none() {
+                let mut list_args = vec![
+                    "run",
+                    "list",
+                    "--limit",
+                    "5",
+                    "--json",
+                    "databaseId,conclusion,status,name",
+                ];
+                if let Some(ref b) = branch {
+                    list_args.extend(["--branch", b.as_str()]);
+                }
+                let (ok, stdout, _) = run_gh(root, &list_args)?;
+                if ok {
+                    if let Ok(Value::Array(runs)) = serde_json::from_str::<Value>(&stdout) {
+                        let picked = runs
+                            .iter()
+                            .find(|r| {
+                                r.get("conclusion")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|c| c.eq_ignore_ascii_case("failure"))
+                            })
+                            .or_else(|| runs.first());
+                        if let Some(run) = picked {
+                            resolved_run_id = run
+                                .get("databaseId")
+                                .and_then(Value::as_u64)
+                                .map(|n| n.to_string());
+                            if resolved_check.is_none() {
+                                resolved_check =
+                                    run.get("name").and_then(Value::as_str).map(str::to_owned);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let target_run_id = resolved_run_id
+                .ok_or_else(|| anyhow!("No GitHub Actions run found for this branch."))?;
+            let (ok, stdout, stderr) =
+                run_gh(root, &["run", "view", &target_run_id, "--log-failed"])?;
+            let raw_logs = if ok && !stdout.trim().is_empty() {
+                stdout
+            } else {
+                let (ok2, stdout2, stderr2) =
+                    run_gh(root, &["run", "view", &target_run_id, "--log"])?;
+                if !ok2 {
+                    bail!(
+                        "gh run view failed: {}",
+                        if !stderr2.trim().is_empty() {
+                            stderr2.trim()
+                        } else {
+                            stderr.trim()
+                        }
+                    );
+                }
+                stdout2
+            };
+            let (logs, truncated) = truncate_logs(raw_logs, max_bytes);
+            Ok(CiLogsResult {
+                forge: ForgeKind::Github,
+                repo: remote.slug(),
+                run_id: Some(target_run_id),
+                check_name: resolved_check,
+                logs,
+                truncated,
+            })
+        }
+        ForgeKind::Forgejo => {
+            let token = forgejo_token();
+            let base = remote.api_base();
+            let target_run_id = run_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(id) = target_run_id {
+                let url = format!(
+                    "{base}/repos/{}/{}/actions/jobs/{id}/logs",
+                    remote.owner, remote.repo
+                );
+                let raw = run_curl_text(&url, token.as_deref())?;
+                let (logs, truncated) = truncate_logs(raw, max_bytes);
+                return Ok(CiLogsResult {
+                    forge: ForgeKind::Forgejo,
+                    repo: remote.slug(),
+                    run_id: Some(id),
+                    check_name: check_name.map(str::to_owned),
+                    logs,
+                    truncated,
+                });
+            }
+            let url = format!(
+                "{base}/repos/{}/{}/actions/tasks",
+                remote.owner, remote.repo
+            );
+            let tasks = run_curl_json("GET", &url, token.as_deref(), None)?;
+            let summary = serde_json::to_string_pretty(&tasks).unwrap_or_default();
+            let (logs, truncated) = truncate_logs(summary, max_bytes);
+            Ok(CiLogsResult {
+                forge: ForgeKind::Forgejo,
+                repo: remote.slug(),
+                run_id: None,
+                check_name: check_name.map(str::to_owned),
+                logs,
+                truncated,
+            })
+        }
+    }
+}
+
+/// Reruns a CI workflow run on GitHub or Forgejo.
+pub fn rerun_ci(
+    workspace_root: impl AsRef<Path>,
+    run_id: Option<&str>,
+    failed_only: bool,
+) -> Result<CiRerunResult> {
+    let root = workspace_root.as_ref();
+    let remote = detect_forge_remote(root)
+        .ok_or_else(|| anyhow!("No GitHub or Forgejo git remote detected in workspace."))?;
+    let branch = current_branch(root);
+
+    match remote.forge {
+        ForgeKind::Github => {
+            let mut resolved_run_id = run_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if resolved_run_id.is_none() {
+                if let Some(ref b) = branch {
+                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b) {
+                        resolved_run_id = pr
+                            .checks
+                            .iter()
+                            .find(|c| c.status == CiCheckStatus::Failing && c.run_id.is_some())
+                            .or_else(|| pr.checks.iter().find(|c| c.run_id.is_some()))
+                            .and_then(|c| c.run_id.clone());
+                    }
+                }
+            }
+            let target_run_id = resolved_run_id
+                .ok_or_else(|| anyhow!("No GitHub Actions run found to rerun."))?;
+            let mut args = vec!["run", "rerun", &target_run_id];
+            if failed_only {
+                args.push("--failed");
+            }
+            let (ok, stdout, stderr) = run_gh(root, &args)?;
+            if !ok {
+                bail!("gh run rerun failed: {}", stderr.trim());
+            }
+            let message = if !stdout.trim().is_empty() {
+                stdout.trim().to_owned()
+            } else {
+                format!("Triggered rerun for GitHub Actions run {target_run_id}.")
+            };
+            Ok(CiRerunResult {
+                forge: ForgeKind::Github,
+                repo: remote.slug(),
+                run_id: Some(target_run_id),
+                triggered: true,
+                message,
+            })
+        }
+        ForgeKind::Forgejo => {
+            let target_run_id = run_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("Forgejo CI rerun requires an explicit `runId`."))?;
+            let token = forgejo_token();
+            let url = format!(
+                "{}/repos/{}/{}/actions/runs/{target_run_id}/rerun",
+                remote.api_base(),
+                remote.owner,
+                remote.repo
+            );
+            let _ = run_curl_json("POST", &url, token.as_deref(), Some(&json!({})))?;
+            Ok(CiRerunResult {
+                forge: ForgeKind::Forgejo,
+                repo: remote.slug(),
+                run_id: Some(target_run_id.clone()),
+                triggered: true,
+                message: format!("Triggered rerun for Forgejo run {target_run_id}."),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn parses_github_and_forgejo_remotes() {
+        let gh_ssh = parse_forge_remote("git@github.com:octocat/hello-world.git").unwrap();
+        assert_eq!(gh_ssh.forge, ForgeKind::Github);
+        assert_eq!(gh_ssh.slug(), "octocat/hello-world");
+
+        let gh_https = parse_forge_remote("https://github.com/octocat/hello-world").unwrap();
+        assert_eq!(gh_https.forge, ForgeKind::Github);
+        assert_eq!(gh_https.slug(), "octocat/hello-world");
+
+        let fj_ssh = parse_forge_remote("ssh://git@git.example.com:2222/team/mmq.git").unwrap();
+        assert_eq!(fj_ssh.forge, ForgeKind::Forgejo);
+        assert_eq!(fj_ssh.host, "git.example.com");
+        assert_eq!(fj_ssh.slug(), "team/mmq");
+
+        let fj_http = parse_forge_remote("http://127.0.0.1:3000/org/app.git").unwrap();
+        assert_eq!(fj_http.forge, ForgeKind::Forgejo);
+        assert_eq!(fj_http.scheme, "http");
+        assert_eq!(fj_http.host, "127.0.0.1:3000");
+        assert_eq!(fj_http.slug(), "org/app");
+    }
+
+    #[test]
+    fn parses_github_pr_json_with_checks_and_review() {
+        let raw = json!({
+            "number": 42,
+            "title": "Add forge integration",
+            "url": "https://github.com/octocat/mmq/pull/42",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feat/forge",
+            "baseRefName": "main",
+            "reviewDecision": "APPROVED",
+            "updatedAt": "2026-12-23T04:00:00Z",
+            "statusCheckRollup": [
+                {
+                    "name": "cargo test",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/octocat/mmq/actions/runs/987654/job/1"
+                },
+                {
+                    "name": "nsh check",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/octocat/mmq/actions/runs/987654/job/2"
+                }
+            ]
+        });
+        let info = parse_github_pr_json("octocat/mmq", &raw).unwrap();
+        assert_eq!(info.number, 42);
+        assert_eq!(info.state, PullRequestState::Open);
+        assert_eq!(info.review_state, PullRequestReviewState::Approved);
+        assert_eq!(info.ci_status, CiCheckStatus::Failing);
+        assert_eq!(info.checks_passed, 1);
+        assert_eq!(info.checks_failed, 1);
+        assert_eq!(info.checks_pending, 0);
+        assert_eq!(info.checks[0].run_id.as_deref(), Some("987654"));
+    }
+
+    #[test]
+    fn github_fake_cli_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("mmq-forge-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        Command::new("git")
+            .args(["init", "-b", "feat/pr-test"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["remote", "add", "origin", "git@github.com:acme/demo.git"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        fs::write(tmp.join("README.md"), "hi\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+
+        let fake_gh = tmp.join("fake-gh.sh");
+        fs::write(
+            &fake_gh,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "pr" && "$2" == "view" ]]; then
+  cat <<'EOF'
+{"number":7,"title":"Demo PR","url":"https://github.com/acme/demo/pull/7","state":"OPEN","isDraft":false,"headRefName":"feat/pr-test","baseRefName":"main","reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/demo/actions/runs/555/job/1"}],"updatedAt":"2026-12-23T04:00:00Z"}
+EOF
+  exit 0
+fi
+if [[ "$1" == "pr" && "$2" == "create" ]]; then
+  echo "https://github.com/acme/demo/pull/7"
+  exit 0
+fi
+if [[ "$1" == "run" && "$2" == "view" ]]; then
+  echo "ERROR: assertion failed in test_widget"
+  exit 0
+fi
+if [[ "$1" == "run" && "$2" == "rerun" ]]; then
+  echo "Requested rerun of run $3"
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_gh).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_gh, perms).unwrap();
+
+        unsafe {
+            std::env::set_var("MMQ_GH_BIN", &fake_gh);
+        }
+        let snap = get_branch_pull_request(&tmp, None);
+        assert_eq!(snap.forge, Some(ForgeKind::Github));
+        assert_eq!(snap.repo.as_deref(), Some("acme/demo"));
+        let pr = snap.pull_request.expect("expected PR");
+        assert_eq!(pr.number, 7);
+        assert_eq!(pr.ci_status, CiCheckStatus::Failing);
+
+        let created = create_pull_request(
+            &tmp,
+            &PullRequestCreateRequest {
+                title: "Demo PR".to_owned(),
+                body: Some("Body".to_owned()),
+                base: Some("main".to_owned()),
+                head: None,
+                draft: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(created.number, 7);
+
+        let logs = fetch_ci_logs(&tmp, None, None, 4096).unwrap();
+        assert_eq!(logs.run_id.as_deref(), Some("555"));
+        assert!(logs.logs.contains("assertion failed"));
+
+        let rerun = rerun_ci(&tmp, None, true).unwrap();
+        assert!(rerun.triggered);
+        assert_eq!(rerun.run_id.as_deref(), Some("555"));
+
+        unsafe {
+            std::env::remove_var("MMQ_GH_BIN");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

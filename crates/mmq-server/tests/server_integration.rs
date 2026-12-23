@@ -381,7 +381,9 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     let meta = orchestrator
         .get_or_init_environment_meta()
         .expect("init env meta");
-    ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator).expect("recovery");
+    ProviderRuntimeRecoveryService::recover_on_startup(&orchestrator)
+        .await
+        .expect("recovery");
 
     let pi_instance = ProviderInstanceId::new("pi");
     let adapter = std::sync::Arc::new(PiProviderAdapter::new(
@@ -801,12 +803,16 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     assert_eq!(
         deferred_names,
         vec![
+            "ci_logs",
+            "ci_rerun",
             "mmq_thread_interrupt",
             "mmq_thread_list",
             "mmq_thread_read",
             "mmq_thread_send",
+            "pull_request_create",
             "schedule_task",
             "task_cancel",
+            "watch_pull_request",
         ],
         "tool_search must list every deferred tool"
     );

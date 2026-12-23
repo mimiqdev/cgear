@@ -1,7 +1,16 @@
 import { computed, effect, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 
-import type { RunRecord, ThreadGoal, ThreadGoalAction, ThreadGoalStatus, TokenUsage } from "../contracts";
+import type {
+  CiCheckStatus,
+  PullRequestInfo,
+  PullRequestReviewState,
+  RunRecord,
+  ThreadGoal,
+  ThreadGoalAction,
+  ThreadGoalStatus,
+  TokenUsage,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
@@ -40,6 +49,47 @@ function formatTokenCount(count: number): string {
     return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
   }
   return `${Math.max(0, Math.round(count))}`;
+}
+
+function prCiSummary(pr: PullRequestInfo): string | null {
+  if (pr.ciStatus === "none") return null;
+  if (pr.ciStatus === "failing") return `✗ ${pr.checksFailed || 1}`;
+  if (pr.ciStatus === "pending") return `● ${pr.checksPending || 1}`;
+  if (pr.ciStatus === "passing") return `✓ ${pr.checksPassed || 1}`;
+  return "·";
+}
+
+function prReviewLabel(review: PullRequestReviewState): string | null {
+  switch (review) {
+    case "approved":
+      return "Approved";
+    case "changes_requested":
+      return "Changes";
+    case "review_required":
+      return "Review";
+    case "commented":
+      return "Commented";
+    case "none":
+      return null;
+  }
+}
+
+function prCiColorClass(status: CiCheckStatus): Record<string, boolean> {
+  return {
+    "text-emerald-600 dark:text-emerald-400": status === "passing",
+    "text-red-600 dark:text-red-400": status === "failing",
+    "text-amber-600 dark:text-amber-400": status === "pending",
+    "text-muted-foreground": status === "neutral" || status === "none",
+  };
+}
+
+function openExternalUrl(url: string): void {
+  if (url === "") return;
+  const win = (globalThis as { open?: (u: string, target?: string, features?: string) => unknown })
+    .open;
+  if (typeof win === "function") {
+    win(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 export function ChatHeader(props: ChatHeaderProps) {
@@ -81,6 +131,28 @@ export function ChatHeader(props: ChatHeaderProps) {
   const branch = computed(() => activeThread()?.workspace?.branch ?? null);
   const linkOrigin = computed(() => activeThread()?.linkOrigin ?? null);
   const handoff = computed(() => activeThread()?.handoff ?? null);
+  const prSnapshot = computed(() => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null) return null;
+    return props.registry.getThreadPullRequest(envId, threadId);
+  });
+  const pullRequest = computed(() => prSnapshot()?.pullRequest ?? null);
+  const prRefreshing = signal(false);
+
+  const refreshPullRequest = async (force = false) => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null) return;
+    prRefreshing.set(true);
+    try {
+      await props.registry.fetchThreadPullRequest(envId, threadId, force);
+    } catch {
+      // Non-fatal: workspaces without a remote or offline gh should not block chat.
+    } finally {
+      prRefreshing.set(false);
+    }
+  };
 
   effect(() => {
     setColorScheme(props.registry.theme());
@@ -88,11 +160,15 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   effect(() => {
     const threadId = props.registry.activeThreadId();
+    const envId = props.registry.activeEnvironmentId();
     if (threadId !== lastThreadId) {
       lastThreadId = threadId;
       editingTitle.set(false);
       titleDraft.set("");
       actionError.set(null);
+      if (envId !== null && threadId !== null) {
+        void refreshPullRequest(false);
+      }
     }
   });
 
@@ -287,6 +363,76 @@ export function ChatHeader(props: ChatHeaderProps) {
                   </Text>
                 </View>
               )}
+            </If>
+
+            <If when={pullRequest()}>
+              {(pr) => {
+                const ciText = prCiSummary(pr());
+                const reviewText = prReviewLabel(pr().reviewState);
+                return (
+                  <View
+                    testID="header-pr-badge"
+                    class="shrink-0 flex-row items-center gap-1 rounded-md border border-border/60 bg-muted/40 px-1.5 py-0.5"
+                  >
+                    <Button
+                      onPress={() => openExternalUrl(pr().url)}
+                      accessibilityLabel={`Open pull request #${pr().number}: ${pr().title}`}
+                      testID="header-pr-link"
+                      class="flex-row items-center gap-1 rounded-sm hover:opacity-80"
+                    >
+                      <UiIcon
+                        name="gitPullRequest"
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                      <Text
+                        class="text-xs font-mono font-medium"
+                        classList={{
+                          "text-emerald-600 dark:text-emerald-400": pr().state === "open",
+                          "text-purple-600 dark:text-purple-400": pr().state === "merged",
+                          "text-red-600 dark:text-red-400": pr().state === "closed",
+                          "text-muted-foreground": pr().state === "draft",
+                        }}
+                      >
+                        {`#${pr().number}`}
+                      </Text>
+                      <If when={ciText !== null}>
+                        <Text
+                          testID="header-pr-ci"
+                          class="text-xs font-mono"
+                          classList={prCiColorClass(pr().ciStatus)}
+                        >
+                          {ciText}
+                        </Text>
+                      </If>
+                      <If when={reviewText !== null}>
+                        <Text
+                          testID="header-pr-review"
+                          class="text-xs"
+                          classList={{
+                            "text-emerald-600 dark:text-emerald-400":
+                              pr().reviewState === "approved",
+                            "text-red-600 dark:text-red-400":
+                              pr().reviewState === "changes_requested",
+                            "text-muted-foreground":
+                              pr().reviewState !== "approved" &&
+                              pr().reviewState !== "changes_requested",
+                          }}
+                        >
+                          {reviewText}
+                        </Text>
+                      </If>
+                    </Button>
+                    <UiIconButton
+                      icon="refresh"
+                      size="xs"
+                      accessibilityLabel="Refresh pull request status"
+                      disabled={prRefreshing()}
+                      onPress={() => void refreshPullRequest(true)}
+                      testID="header-pr-refresh"
+                    />
+                  </View>
+                );
+              }}
             </If>
 
             <If when={isPinned()}>

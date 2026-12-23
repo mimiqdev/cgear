@@ -11,11 +11,12 @@ use axum::http::{HeaderMap, StatusCode};
 use mmq_contracts::{
     AuthScope, CheckpointRecord, CheckpointRollbackSafety, FileContent, FileEntry,
     FileSearchMatch, FileWriteRequest, FileWriteResult, GitBranchesSnapshot, GitCommitRequest,
-    GitCommitResult, GitFilePatch, GitStatusSnapshot, RunId, TerminalCreateRequest, TerminalId,
-    TerminalSessionInfo, ThreadId,
+    GitCommitResult, GitFilePatch, GitStatusSnapshot, PullRequestCreateRequest, PullRequestInfo,
+    RunId, TerminalCreateRequest, TerminalId, TerminalSessionInfo, ThreadId,
+    ThreadPullRequestSnapshot,
 };
 use mmq_core::{CheckpointEngine, ProjectionStore};
-use mmq_workspace::{checkpoint, filesystem, vcs};
+use mmq_workspace::{checkpoint, filesystem, forge, vcs};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -176,6 +177,12 @@ pub struct FileReadQuery {
 #[derive(Debug, Deserialize)]
 pub struct FileSearchQuery {
     pub q: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PullRequestQuery {
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 pub(crate) async fn get_vcs_status(
@@ -493,4 +500,44 @@ pub(crate) async fn delete_terminal(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("terminal_error", err))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn get_thread_pull_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<PullRequestQuery>,
+) -> ApiResult<ThreadPullRequestSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let branch_hint = state
+        .orchestrator
+        .get_thread_shell(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .and_then(|thread| thread.workspace.and_then(|ws| ws.branch));
+    let snapshot = state
+        .pr_watcher
+        .get_snapshot_cached(root, branch_hint, query.refresh)
+        .await;
+    Ok(Json(snapshot))
+}
+
+pub(crate) async fn post_thread_pull_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<PullRequestCreateRequest>, JsonRejection>,
+) -> ApiResult<PullRequestInfo> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let tid = ThreadId::new(thread_id);
+    let root = resolve_thread_workspace_root(&state, &tid)?;
+    let root_for_call = root.clone();
+    let pr = tokio::task::spawn_blocking(move || forge::create_pull_request(root_for_call, &req))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("forge_error", err))?;
+    state.pr_watcher.invalidate_workspace(&root);
+    Ok(Json(pr))
 }
