@@ -1,3 +1,4 @@
+import { PullRequestActivityList } from "./PullRequestActivityList";
 import type { PressEvent } from "nsh";
 import { cleanup, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Button, Dialog, Input, Select, Menu as ScriptMenu, MenuItem as ScriptItem } from "nsh/base";
@@ -8,6 +9,7 @@ import type {
   ProjectScript,
   PullRequestCheck,
   PullRequestInfo,
+  PullRequestActivityKind,
   PullRequestReviewState,
   PullRequestState,
   RunRecord,
@@ -192,6 +194,12 @@ export function ChatHeader(props: ChatHeaderProps) {
   const adoptError = signal<string | null>(null);
 
   const prDialogOpen = signal(false);
+  const activityKind = signal<PullRequestActivityKind | null>(null);
+  const activityRevision = signal(0);
+  const activityTabs = ["comments", "reviews", "commits"] as const;
+  effect(() => {
+    if (!prDialogOpen()) activityKind.set(null);
+  });
   const prRefreshing = signal(false);
   const prActionError = signal<string | null>(null);
   const ciLogsOpen = signal(false);
@@ -342,6 +350,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
     try {
       await props.registry.fetchThreadPullRequest(envId, threadId, force);
+      if (force && generation === prGeneration) activityRevision.set(activityRevision() + 1);
     } catch (err) {
       if (force && generation === prGeneration) prActionError.set(describeError(err));
       // Non-fatal on background load: workspaces without a remote or offline gh should not block chat.
@@ -474,6 +483,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     if (envId === null || threadId === null) return;
     const mine = ++ciLogsGeneration;
     const targetCheck = options ?? firstFailingCheck();
+    activityKind.set(null);
     ciLogsOpen.set(true);
     ciLogsLoading.set(true);
     ciLogsError.set(null);
@@ -1430,6 +1440,24 @@ export function ChatHeader(props: ChatHeaderProps) {
                   </If>
 
                   <If when={!ciLogsOpen()}>
+                    <View class="shrink-0 flex-row flex-wrap gap-1">
+                      <UiButton size="xs" label="Checks" testID="pr-tab-checks"
+                        variant={activityKind() === null ? "secondary" : "ghost"}
+                        onPress={() => activityKind.set(null)} />
+                      <Each of={activityTabs} key={(kind) => kind}>
+                        {(kind) => (
+                          <UiButton size="xs" label={kind()[0]!.toUpperCase() + kind().slice(1)}
+                            variant={activityKind() === kind() ? "secondary" : "ghost"}
+                            testID={`pr-tab-${kind()}`} onPress={() => activityKind.set(kind())} />
+                        )}
+                      </Each>
+                    </View>
+                    <If when={prDialogOpen() && activityKind() !== null}>
+                      <PullRequestActivityList registry={props.registry} pr={pr()}
+                        kind={activityKind()!} revision={activityRevision()} />
+                    </If>
+                  </If>
+                  <If when={!ciLogsOpen() && activityKind() === null}>
                     <Scroll
                       class="flex-1 min-h-0 rounded-lg border border-border/60 bg-background/50"
                       contentClass="gap-1 p-2"

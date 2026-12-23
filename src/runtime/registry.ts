@@ -52,6 +52,8 @@ import type {
   ProviderModelOption,
   PullRequestCreateRequest,
   PullRequestInfo,
+  PullRequestActivityKind,
+  PullRequestActivityPage,
   RequestId,
   RunId,
   RuntimeMode,
@@ -123,6 +125,7 @@ import {
   fetchPeerLinks as fetchPeerLinksHttp,
   fetchProjectScripts as fetchProjectScriptsHttp,
   fetchProviders,
+  fetchPullRequestActivity as fetchPullRequestActivityHttp,
   fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
@@ -1725,6 +1728,17 @@ export class ClientRegistry {
     request: PullRequestCreateRequest,
   ): Promise<PullRequestInfo> {
     return this.createThreadPullRequest(environmentId, threadId, request);
+  }
+
+  async fetchPullRequestActivity(
+    environmentId: EnvironmentId, threadId: ThreadId, pr: PullRequestInfo,
+    kind: PullRequestActivityKind, page: number, signal: AbortSignal,
+  ): Promise<PullRequestActivityPage> {
+    const connection = this.requireConnection(environmentId);
+    return fetchPullRequestActivityHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      threadId, pr, kind, page, signal,
+    );
   }
 
   async fetchPullRequestCiLogs(

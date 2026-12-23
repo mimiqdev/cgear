@@ -1448,3 +1448,7 @@ exit 1
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+#[path = "forge_activity.rs"]
+mod activity;
+pub use activity::{ActivityTargetChanged, fetch_pull_request_activity};

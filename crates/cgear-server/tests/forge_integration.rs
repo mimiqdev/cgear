@@ -175,6 +175,16 @@ async fn pull_request_http_mcp_and_watch_wakeup_flow() {
             r#"#!/usr/bin/env bash
 set -euo pipefail
 STATE_FILE="{}"
+if [[ "$1" == "api" && "$2" == "--hostname" && "$3" == "github.com" ]]; then
+  case "$4" in
+    "repos/acme/studio/pulls/101") echo '{{"number":101,"head":{{"ref":"feat/forge-e2e"}},"html_url":"https://github.com/acme/studio/pull/101"}}' ;;
+    "repos/acme/studio/issues/101/comments?page=1&per_page=30") echo '[{{"id":7,"user":{{"login":"alex"}},"body":"Please check"}}]' ;;
+    "repos/acme/studio/pulls/101/reviews?page=1&per_page=30") echo '[{{"id":8,"state":"APPROVED","user":{{"login":"lee"}}}}]' ;;
+    "repos/acme/studio/pulls/101/commits?page=1&per_page=30") echo '[{{"sha":"abc1234","commit":{{"message":"Test","author":{{"name":"dev"}}}}}}]' ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
 if [[ "$1" == "pr" && "$2" == "view" ]]; then
   cat "$STATE_FILE"
   exit 0
@@ -307,6 +317,27 @@ exit 1
     assert_eq!(pr_snap["repo"], "acme/studio");
     assert_eq!(pr_snap["pullRequest"]["number"], 101);
     assert_eq!(pr_snap["pullRequest"]["ciStatus"], "pending");
+
+    let endpoint = format!(
+        "/api/threads/{thread_id}/pull-request/activity?number=101&headBranch=feat%2Fforge-e2e&url=https%3A%2F%2Fgithub.com%2Facme%2Fstudio%2Fpull%2F101"
+    );
+    for (kind, field, expected) in [
+        ("comments", "text", "Please check"),
+        ("reviews", "reviewState", "APPROVED"),
+        ("commits", "author", "dev"),
+    ] {
+        let path = format!("{endpoint}&kind={kind}&page=1");
+        let (status, result) = http_json(addr, "GET", &path, Some(&bearer), None).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["entries"][0][field], expected);
+        assert_eq!(result["kind"], kind);
+        assert!(result.get("nextPage").is_none());
+    }
+    let path = format!("{endpoint}&kind=comments&page=1");
+    for bad in [path.replace("feat%2Fforge-e2e", "other"), path.replace("github.com", "other.test")] {
+        let (status, _) = http_json(addr, "GET", &bad, Some(&bearer), None).await;
+        assert_eq!(status, 409);
+    }
 
     // External checkout must bypass the old cache even within its TTL.
     for (args, expected) in [

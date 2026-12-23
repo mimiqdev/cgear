@@ -1721,3 +1721,22 @@ export type ProviderEvent =
       reason?: string;
       closedAt: IsoDateTime;
     };
+
+export type PullRequestActivityKind = "comments" | "reviews" | "commits";
+
+export interface PullRequestActivityEntry {
+  id: string;
+  author: string;
+  text: string;
+  truncated: boolean;
+  occurredAt?: string;
+  reviewState?: string;
+}
+
+export interface PullRequestActivityPage {
+  number: number;
+  headBranch: string;
+  kind: PullRequestActivityKind;
+  entries: PullRequestActivityEntry[];
+  nextPage?: number;
+}

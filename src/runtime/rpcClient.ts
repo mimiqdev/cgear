@@ -55,6 +55,8 @@ import type {
   ProviderModelInfo,
   PullRequestCreateRequest,
   PullRequestInfo,
+  PullRequestActivityKind,
+  PullRequestActivityPage,
   RpcError,
   RunId,
   RuntimeMode,
@@ -721,6 +723,20 @@ export async function fetchVcsStatus(
     getInit(token, signal),
   );
   return expectRecord<GitStatusSnapshot>(payload, "VCS status");
+}
+
+export async function fetchPullRequestActivity(
+  baseUrl: string, token: string, threadId: ThreadId, pr: PullRequestInfo,
+  kind: PullRequestActivityKind, page: number, signal: AbortSignal,
+): Promise<PullRequestActivityPage> {
+  const query = encodeQuery([
+    ["number", String(pr.number)], ["url", pr.url], ["headBranch", pr.headBranch],
+    ["kind", kind], ["page", String(page)],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/activity" + query), getInit(token, signal),
+  );
+  return expectRecord<PullRequestActivityPage>(payload, "pull request activity");
 }
 
 export async function fetchThreadPullRequest(

@@ -298,3 +298,67 @@ test("ChatHeader adopt flow handles limited session hint, cancel, failure, and b
     app.dispose();
   }
 });
+
+test("PR activity loads on demand, retries the same page and clears rows when tabs change", async () => {
+  const requests: string[] = [];
+  let fails = true;
+  const app = await open("./handoffAdopt.fixture.tsx", {
+    platform: "linux",
+    width: 1200,
+    height: 800,
+    network: {
+      ...makeNetwork({ adoptHandler: () => ({ status: 403, body: {} }) }),
+      "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request": () => ({
+        status: 200,
+        body: {
+          branch: "feature/test", fetchedAt: "2026-12-24T00:00:00Z",
+          pullRequest: {
+            forge: "github", repo: "team/app", number: 31, title: "PR demo", state: "open",
+            url: "https://github.com/team/app/pull/31", headBranch: "feature/test",
+            baseBranch: "main", reviewState: "none", ciStatus: "none", checks: [],
+            checksPassed: 0, checksFailed: 0, checksPending: 0,
+          },
+        },
+      }),
+      "GET http://127.0.0.1:7320/api/threads/t-fenced/pull-request/activity*": (req: { url: string }) => {
+        requests.push(req.url);
+        const more = req.url.includes("page=2");
+        if (more && fails) {
+          fails = false;
+          return { status: 503, body: { code: "unavailable", message: "offline", retryable: true } };
+        }
+        const kind = req.url.includes("kind=reviews") ? "reviews" : "comments";
+        return { status: 200, body: {
+          kind, number: 31, headBranch: "feature/test",
+          entries: kind === "reviews" ? [] : [
+            { id: more ? "2" : "1", author: "dev", text: more ? "Next" : "First", truncated: false },
+          ],
+          nextPage: !more && kind === "comments" ? 2 : undefined,
+        } };
+      },
+    },
+  });
+  try {
+    await app.press("id:fixture-load-full");
+    await app.waitFor("id:header-pr-link");
+    await app.press("id:header-pr-link");
+    await app.waitFor("id:pr-tab-comments");
+    expect(requests.length).toBe(0);
+    await app.press("id:pr-tab-comments");
+    await app.waitFor("id:pr-activity-1");
+    expect(requests[0]!.includes("headBranch=feature%2Ftest")).toBe(true);
+    await app.press("id:pr-activity-more");
+    await app.waitUntil(() => app.texts().includes("Retry"));
+    expect(app.shows("id:pr-activity-1")).toBe(true);
+    await app.press("id:pr-activity-more");
+    await app.waitFor("id:pr-activity-2");
+    expect(requests[1]).toBe(requests[2]);
+    await app.press("id:pr-tab-reviews");
+    await app.waitUntil(() => app.texts().includes("No reviews yet."));
+    expect(app.shows("id:pr-activity-1")).toBe(false);
+    await app.press("id:pr-tab-checks");
+    await app.waitUntil(() => app.texts().includes("No checks reported."));
+  } finally {
+    app.dispose();
+  }
+});

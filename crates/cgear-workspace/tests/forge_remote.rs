@@ -508,6 +508,12 @@ EOF
 {"statuses":[{"context":"ci/test","status":"success","target_url":"http://scm.example.test:3000/team/app/actions/runs/77","id":77}]}
 EOF
     ;;
+  "GET $base/pulls/12")
+    echo '{"number":12,"head":{"ref":"feat/forge-e2e"},"html_url":"http://scm.example.test:3000/team/app/pulls/12"}'
+    ;;
+  "GET $base/issues/12/comments?page=2&limit=30")
+    echo '[{"id":11,"user":{"login":"casey"},"body":"review note"}]'
+    ;;
   "GET $base/pulls/12/reviews")
     echo '[{"state":"APPROVED"}]'
     ;;
@@ -548,6 +554,11 @@ esac
     assert_eq!(pr.forge, ForgeKind::Forgejo);
     assert_eq!(pr.number, 12);
     assert_eq!(pr.title, "Demo Forgejo PR");
+    let activity = cgear_workspace::forge::fetch_pull_request_activity(
+        &repo, 12, &pr.url, &pr.head_branch, cgear_contracts::PullRequestActivityKind::Comments, 2,
+    ).unwrap();
+    assert_eq!(activity.entries[0].text, "review note");
+    assert_eq!(activity.entries[0].author, "casey");
     assert_eq!(pr.url, "http://scm.example.test:3000/team/app/pulls/12");
     assert_eq!(pr.state, PullRequestState::Open);
     assert_eq!(pr.head_branch, "feat/forge-e2e");

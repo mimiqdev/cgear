@@ -798,3 +798,35 @@ pub struct CiRerunResponse {
     pub ok: bool,
     pub summary: String,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PullRequestActivityKind {
+    Comments,
+    Reviews,
+    Commits,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestActivityEntry {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestActivityPage {
+    pub number: u64,
+    pub head_branch: String,
+    pub kind: PullRequestActivityKind,
+    pub entries: Vec<PullRequestActivityEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<u32>,
+}

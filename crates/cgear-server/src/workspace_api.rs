@@ -1432,3 +1432,46 @@ pub(crate) async fn post_thread_pr_ci_rerun(
         summary: res.message,
     }))
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ActivityQuery {
+    number: u64,
+    url: String,
+    head_branch: String,
+    kind: cgear_contracts::PullRequestActivityKind,
+    page: u32,
+}
+
+pub(crate) async fn get_thread_pr_activity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<ActivityQuery>,
+) -> ApiResult<cgear_contracts::PullRequestActivityPage> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    if query.page == 0 || query.number == 0 {
+        return Err(ApiError::bad_request("Invalid PR number or page".to_owned()));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        forge::fetch_pull_request_activity(
+            std::path::Path::new(&root),
+            query.number,
+            &query.url,
+            &query.head_branch,
+            query.kind,
+            query.page,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| {
+        if err.is::<forge::ActivityTargetChanged>() {
+            ApiError::new(StatusCode::CONFLICT, "pr_changed", err.to_string(), false)
+        } else {
+            map_workspace_err("forge_error", err)
+        }
+    })?;
+    Ok(Json(result))
+}
