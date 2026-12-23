@@ -1676,7 +1676,7 @@ impl Orchestrator {
             ProviderEvent::TurnStarted {
                 thread_id,
                 run_id,
-                native_turn_id,
+                native_turn_id: _,
                 started_at,
             } => {
                 let _guard = self.command_lock.lock().await;
@@ -1703,9 +1703,6 @@ impl Orchestrator {
                     thread.status = ThreadStatus::Running;
                     thread.active_run_id = Some(run_id.clone());
                     thread.latest_run_id = Some(run_id.clone());
-                    if let Some(native) = native_turn_id {
-                        thread.active_provider_thread_id = Some(native);
-                    }
                     thread.updated_at = started_at.clone();
                     events.push(thread_event(
                         &thread_id,
@@ -2059,7 +2056,7 @@ impl Orchestrator {
             ProviderEvent::TurnSettled {
                 thread_id,
                 run_id,
-                native_turn_id,
+                native_turn_id: _,
                 summary,
                 usage,
                 completed_at,
@@ -2134,9 +2131,6 @@ impl Orchestrator {
                         },
                     ));
 
-                    if let Some(native) = native_turn_id {
-                        thread.active_provider_thread_id = Some(native);
-                    }
                     if let Some(preview) = latest_preview {
                         thread.latest_message_preview = Some(preview);
                     } else if let Some(ref s) = summary {
@@ -2362,7 +2356,7 @@ impl Orchestrator {
             ProviderEvent::TurnFailed {
                 thread_id,
                 run_id,
-                native_turn_id,
+                native_turn_id: _,
                 message,
                 code,
                 retryable,
@@ -2418,9 +2412,6 @@ impl Orchestrator {
                     ));
                     ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
 
-                    if let Some(native) = native_turn_id {
-                        thread.active_provider_thread_id = Some(native);
-                    }
                     // Dismiss any stale pending runtime_requests so approval cards never linger
                     // after a turn fails.
                     cancel_pending_requests_for_thread(

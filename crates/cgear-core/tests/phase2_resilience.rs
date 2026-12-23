@@ -1897,7 +1897,17 @@ async fn maybe_idle_compact_honors_idle_window_and_pending_requests() {
     // Fresh run must NOT be compacted immediately when idle window is set.
     assert_eq!(orch.maybe_idle_compact().await.unwrap(), 0);
     let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
-    assert!(detail.thread.active_provider_thread_id.is_some());
+    assert!(
+        detail.thread.active_provider_thread_id.is_none(),
+        "native_turn_id must not pollute active_provider_thread_id"
+    );
+    assert!(
+        !detail.items.iter().any(|i| matches!(
+            i,
+            TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted")
+        )),
+        "fresh run must not have a compaction note yet"
+    );
 
     // Backdate completed_at by 20 minutes, but add a pending runtime_request -> must skip!
     let old_ts = IsoDateTime::new("2020-01-01T00:00:00.000Z");

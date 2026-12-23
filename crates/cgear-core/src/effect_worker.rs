@@ -247,6 +247,33 @@ fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
     }
 }
 
+fn resolve_resume_native_thread_id(
+    latest_session: Option<&ProviderSessionRecord>,
+    target_driver: ProviderDriverKind,
+    target_instance_id: &ProviderInstanceId,
+    transition: &ProviderSessionTransition,
+    has_pending_compaction: bool,
+) -> Option<String> {
+    if has_pending_compaction {
+        return None;
+    }
+    match transition {
+        ProviderSessionTransition::CreateWithHandoff
+        | ProviderSessionTransition::Reject { .. } => None,
+        ProviderSessionTransition::Reuse
+        | ProviderSessionTransition::SwitchModelInSession
+        | ProviderSessionTransition::RestartAndResume => latest_session
+            .filter(|session| {
+                session.driver == target_driver
+                    && session.provider_instance_id == *target_instance_id
+            })
+            .and_then(|session| session.native_thread_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned),
+    }
+}
+
 fn find_pending_compaction_note(items: &[TurnItem], current_run_id: &RunId) -> Option<String> {
     let (idx, message) = items.iter().enumerate().rev().find_map(|(i, item)| match item {
         TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted") => {
@@ -563,7 +590,9 @@ impl ProviderSessionManager {
         let interaction_mode = input.runtime_policy.interaction_mode;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let native_thread_id = adapter.open_session(input, tx).await?;
+        let native_thread_id = Some(adapter.open_session(input, tx).await?)
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
 
         let now = IsoDateTime::now();
         {
@@ -580,7 +609,7 @@ impl ProviderSessionManager {
                         thread_id: thread_id.clone(),
                         provider_instance_id: provider_instance_id.clone(),
                         driver: adapter.driver(),
-                        native_thread_id: Some(native_thread_id),
+                        native_thread_id,
                         status: "ready".to_owned(),
                         runtime_mode,
                         interaction_mode,
@@ -1350,21 +1379,14 @@ async fn execute_effect(
             });
             let is_provider_switch = latest_session.is_some()
                 && transition == ProviderSessionTransition::CreateWithHandoff;
-            let resume_native_thread_id = match transition {
-                ProviderSessionTransition::CreateWithHandoff
-                | ProviderSessionTransition::Reject { .. } => None,
-                ProviderSessionTransition::Reuse
-                | ProviderSessionTransition::SwitchModelInSession
-                | ProviderSessionTransition::RestartAndResume => {
-                    if latest_session.is_none()
-                        && thread.provider_instance_id != run.provider_instance_id
-                    {
-                        None
-                    } else {
-                        thread.active_provider_thread_id.clone()
-                    }
-                }
-            };
+            let pending_compaction_note = find_pending_compaction_note(&turn_items, run_id);
+            let resume_native_thread_id = resolve_resume_native_thread_id(
+                latest_session.as_ref(),
+                target_driver,
+                &run.provider_instance_id,
+                &transition,
+                pending_compaction_note.is_some(),
+            );
 
             let is_fork_first_turn = thread.lineage.relationship_to_parent
                 == Some(ThreadRelationship::Fork)
@@ -1400,7 +1422,7 @@ async fn execute_effect(
                     None => prompt.clone(),
                 }
             } else if resume_native_thread_id.is_none()
-                && let Some(compaction_note) = find_pending_compaction_note(&turn_items, run_id)
+                && let Some(compaction_note) = pending_compaction_note
             {
                 format!(
                     "[Context summary from previous compaction]\n{compaction_note}\n\n[Current request]\n{prompt}"

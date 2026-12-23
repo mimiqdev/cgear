@@ -1896,7 +1896,7 @@ impl ProjectionStore {
                     created_at, updated_at, closed_at
              FROM provider_sessions
              WHERE thread_id = ?1
-             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
             [thread_id.as_str()],
             map_provider_session_row,
         )

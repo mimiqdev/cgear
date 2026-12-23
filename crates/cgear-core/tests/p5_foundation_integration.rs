@@ -463,7 +463,8 @@ async fn auto_title_goal_compact_and_token_usage_flow() {
         "compaction note should mention the summary"
     );
 
-    // Direct ThreadCompact command resets a previously pinned provider thread id.
+    // native_turn_id must NOT pollute threads.active_provider_thread_id, and
+    // direct ThreadCompact still emits a compaction summary note and keeps it cleared.
     let compact_cmd_thread = create_thread(&orch, &project_id, "Compact Command Thread").await;
     let run_cmd = RunId::generate();
     assert_eq!(
@@ -473,16 +474,16 @@ async fn auto_title_goal_compact_and_token_usage_flow() {
     orch.ingest_provider_event(ProviderEvent::TurnStarted {
         thread_id: compact_cmd_thread.clone(),
         run_id: run_cmd.clone(),
-        native_turn_id: Some("native-thread-42".to_owned()),
+        native_turn_id: Some("turn-id-not-thread-42".to_owned()),
         started_at: IsoDateTime::now(),
     })
     .await
     .unwrap();
     settle_run(&orch, &compact_cmd_thread, &run_cmd, Some("done"), None).await;
     let detail = orch.get_thread_detail(&compact_cmd_thread).unwrap().unwrap();
-    assert_eq!(
-        detail.thread.active_provider_thread_id.as_deref(),
-        Some("native-thread-42")
+    assert!(
+        detail.thread.active_provider_thread_id.is_none(),
+        "native_turn_id must not populate active_provider_thread_id"
     );
     let receipt = orch
         .dispatch(OrchestrationCommand::ThreadCompact {
