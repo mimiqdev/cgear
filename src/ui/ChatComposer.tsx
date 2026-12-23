@@ -42,6 +42,7 @@ import {
   failedUploadBanner,
   formatAttachmentRejectionSummary,
   guessMimeTypeForName,
+  isImageAttachment,
   isSupportedRasterImageMimeType,
   parseDataUrlBase64,
   resolveFileAttachmentMimeType,
@@ -49,6 +50,22 @@ import {
   stripInlineBinary,
   validatePickedFile,
 } from "./composerAttachments";
+import {
+  QUEUE_PROMOTE_SHORTCUT_LABEL,
+  type QueuedEditDraft,
+  type QueuedEditRecoveryNotice,
+  type QueuedEditUndoOffer,
+  appendRecoveredEditToDraft,
+  buildQueuedImagePreviewItems,
+  computeVisibleQueuedRows,
+  getPromptLengthValidation,
+  getQueuedContextState,
+  hydrateQueuedEditDrafts,
+  persistQueuedEditDrafts,
+  queuedEditChanged,
+  resolveComposerSendHint,
+  resolveQueuedEditDeparture,
+} from "./composerQueue";
 import {
   type ComposerSlashCommandItem,
   applyComposerCompletion,
@@ -95,7 +112,7 @@ export interface ChatComposerProps {
   registry: ClientRegistry;
   threadId?: ThreadId | null;
   embedded?: boolean;
-  pendingQuote?: { text: string; author: string } | null;
+  pendingQuote?: { text: string; author: string; onConsumed?: () => void } | null;
   onClearQuote?: () => void;
   onEditorFocus?: (editor: InputRef | null) => void;
 }
@@ -335,12 +352,23 @@ export function ChatComposer(props: ChatComposerProps) {
   const attachError = signal<string | null>(null);
   let hydrationGeneration = 0;
   const pendingImages = signal(0);
-  const imagePreviewState = signal<{ contextKey: string; index: number } | null>(null);
+  const imagePreviewState = signal<
+    | { contextKey: string; source: "composer"; index: number }
+    | { contextKey: string; source: "queued"; runId: string; index: number }
+    | null
+  >(null);
 
-  // Inline queued-run editing state
+  // Inline queued-run editing, undo, recovery, and collapse state (mirrored per context)
   const editingQueuedRunId = signal<string | null>(null);
+  const editingQueuedOriginalText = signal("");
   const editingQueuedText = signal("");
-  const busyQueuedRunId = signal<string | null>(null);
+  const busyQueuedByContext = signal<Record<string, string | null>>({});
+  const queueError = signal<string | null>(null);
+  const queueUndoOffer = signal<QueuedEditUndoOffer | null>(null);
+  const queueRecoveryNotice = signal<QueuedEditRecoveryNotice | null>(null);
+  const queueSavedEditDrafts = signal<Record<string, QueuedEditDraft>>({});
+  const queueShowAll = signal(false);
+  const queueHydratedForKey = signal<string | null>(null);
 
   // @ file mention and / command completion state
   let mentionScroll: ScrollRef | undefined;
@@ -401,6 +429,59 @@ export function ChatComposer(props: ChatComposerProps) {
       else next[contextKey] = action;
       return next;
     });
+  };
+  const busyQueuedRunId = computed<string | null>(() => {
+    const key = activeContextKey();
+    if (key === null) return null;
+    return busyQueuedByContext()[key] ?? null;
+  });
+  const setQueueBusy = (contextKey: string, action: string | null) => {
+    const state = getQueuedContextState(props.registry, contextKey);
+    state.busyRunId = action;
+    busyQueuedByContext.update((current) => {
+      if ((current[contextKey] ?? null) === action) return current;
+      const next = { ...current };
+      if (action === null) delete next[contextKey];
+      else next[contextKey] = action;
+      return next;
+    });
+  };
+  const setQueueError = (contextKey: string, message: string | null) => {
+    const state = getQueuedContextState(props.registry, contextKey);
+    state.queueError = message;
+    if (currentComposerKey() === contextKey) queueError.set(message);
+  };
+  const setQueueUndoOffer = (
+    contextKey: string,
+    offer: QueuedEditUndoOffer | null,
+  ) => {
+    const state = getQueuedContextState(props.registry, contextKey);
+    state.undoOffer = offer;
+    if (currentComposerKey() === contextKey) queueUndoOffer.set(offer);
+  };
+  const setQueueRecoveryNotice = (
+    contextKey: string,
+    notice: QueuedEditRecoveryNotice | null,
+  ) => {
+    const state = getQueuedContextState(props.registry, contextKey);
+    state.recoveryNotice = notice;
+    if (currentComposerKey() === contextKey) queueRecoveryNotice.set(notice);
+  };
+  const syncSavedQueuedEditDraft = (
+    contextKey: string,
+    runId: string,
+    entry: QueuedEditDraft | null,
+  ) => {
+    const state = getQueuedContextState(props.registry, contextKey);
+    const next = { ...state.savedEditDrafts };
+    if (entry === null || !queuedEditChanged(entry.originalText, entry.text)) {
+      delete next[runId];
+    } else {
+      next[runId] = { ...entry };
+    }
+    state.savedEditDrafts = next;
+    if (currentComposerKey() === contextKey) queueSavedEditDrafts.set(next);
+    void persistQueuedEditDrafts(props.registry, contextKey, next);
   };
   const detail = computed(() => {
     const id = targetThreadId();
@@ -478,6 +559,14 @@ export function ChatComposer(props: ChatComposerProps) {
     snapshot.stashPanelOpen = untracked(() => stashPanelOpen());
     snapshot.stashNotice = untracked(() => stashNotice());
     snapshot.runningSendMode = untracked(() => runningSendMode());
+    const qState = getQueuedContextState(props.registry, contextKey);
+    qState.showAll = untracked(() => queueShowAll());
+    qState.queueError = untracked(() => queueError());
+    qState.undoOffer = untracked(() => queueUndoOffer());
+    qState.recoveryNotice = untracked(() => queueRecoveryNotice());
+    qState.editingRunId = null;
+    qState.editingOriginalText = "";
+    qState.editingText = "";
   };
 
   effect(() => {
@@ -508,11 +597,12 @@ export function ChatComposer(props: ChatComposerProps) {
       imeComposing.set(false);
       composerFocusWithin.set(false);
       editingQueuedRunId.set(null);
+      editingQueuedOriginalText.set("");
       editingQueuedText.set("");
-      busyQueuedRunId.set(null);
       imagePreviewState.set(null);
       if (contextKey !== null) {
         const snapshot = getComposerSnapshot(props.registry, contextKey);
+        const qState = getQueuedContextState(props.registry, contextKey);
         stashedDrafts.set(snapshot.stashedDrafts.slice());
         stashNotice.set(snapshot.stashNotice);
         highlightedStashId.set(snapshot.stashedDrafts[0]?.id ?? null);
@@ -530,9 +620,24 @@ export function ChatComposer(props: ChatComposerProps) {
         attachImageData.set(snapshot.attachImageData);
         stashPanelOpen.set(snapshot.stashPanelOpen);
         runningSendMode.set(snapshot.runningSendMode);
+        queueError.set(qState.queueError);
+        queueUndoOffer.set(qState.undoOffer);
+        queueRecoveryNotice.set(qState.recoveryNotice);
+        queueSavedEditDrafts.set({ ...qState.savedEditDrafts });
+        queueShowAll.set(qState.showAll);
+        queueHydratedForKey.set(qState.hydrated ? contextKey : null);
         if (snapshot.lastSendBlockError !== null) {
           error.set(snapshot.lastSendBlockError);
         }
+        void hydrateQueuedEditDrafts(props.registry, contextKey).then((result) => {
+          if (myHydration !== hydrationGeneration || lastMentionContext !== contextKey) {
+            return;
+          }
+          if (result.updated) {
+            queueSavedEditDrafts.set({ ...result.state.savedEditDrafts });
+          }
+          queueHydratedForKey.set(contextKey);
+        });
         void hydrateComposerSnapshot(props.registry, contextKey, {
           maxHistory: MAX_SENT_HISTORY,
         }).then((result) => {
@@ -570,6 +675,12 @@ export function ChatComposer(props: ChatComposerProps) {
         attachImageData.set("");
         stashPanelOpen.set(false);
         runningSendMode.set("steer");
+        queueError.set(null);
+        queueUndoOffer.set(null);
+        queueRecoveryNotice.set(null);
+        queueSavedEditDrafts.set({});
+        queueShowAll.set(false);
+        queueHydratedForKey.set(null);
       }
     }
     if (environmentId === null || threadId === null) {
@@ -772,7 +883,21 @@ export function ChatComposer(props: ChatComposerProps) {
   const hasContent = computed(
     () => draft().trim() !== "" || attachments().length > 0,
   );
-  const canSend = computed(() => busyAction() === null && pendingImages() === 0 && hasContent());
+  const promptLengthValidation = computed(() => {
+    const quote = props.pendingQuote?.text;
+    return getPromptLengthValidation((quote?.trim() ? formatQuotedPrefix(quote) : "") + draft().trim());
+  });
+  const composerAttachmentBlockReason = computed(() => {
+    const list = attachments();
+    return list.length === 0 ? null : attachmentSendBlockReason(list, attachmentStatuses());
+  });
+  const canSend = computed(
+    () =>
+      busyAction() === null &&
+      pendingImages() === 0 &&
+      hasContent() &&
+      promptLengthValidation().level !== "error",
+  );
   const supportsActiveSteering = computed(() => {
     const selection = activeThread()?.modelSelection ?? modelSelection();
     if (selection === null) return false;
@@ -829,12 +954,149 @@ export function ChatComposer(props: ChatComposerProps) {
       });
   });
 
-  effect(() => {
+  const queuedVisible = computed(() =>
+    computeVisibleQueuedRows(queuedEntries(), {
+      showAll: queueShowAll(),
+      pinnedRunId: editingQueuedRunId(),
+    }),
+  );
+
+  const queuedSavedDraftEntries = computed(() => {
+    const entries = queuedEntries();
+    const saved = queueSavedEditDrafts();
     const editingId = editingQueuedRunId();
-    if (editingId === null) return;
-    if (!queuedEntries().some((entry) => entry.run.id === editingId)) {
+    const list: Array<{
+      runId: string;
+      preview: string;
+      saved: QueuedEditDraft;
+    }> = [];
+    for (const entry of entries) {
+      if (entry.run.id === editingId) continue;
+      const draftEntry = saved[entry.run.id];
+      if (draftEntry === undefined) continue;
+      const collapsed = draftEntry.text.replace(/\s+/g, " ").trim();
+      const preview =
+        collapsed === ""
+          ? "Empty draft"
+          : collapsed.length > 80
+            ? `${collapsed.slice(0, 77)}…`
+            : collapsed;
+      list.push({ runId: entry.run.id, preview, saved: draftEntry });
+    }
+    return list;
+  });
+
+  const headQueuedEntry = computed(() => queuedEntries()[0] ?? null);
+  const canPromoteHeadQueued = computed(() => {
+    const head = headQueuedEntry();
+    if (head === null || busyQueuedRunId() !== null) return false;
+    if (activeRunningRunId() === null) return true;
+    return supportsActiveSteering() && head.rawText.trim() !== "";
+  });
+
+  const sendHint = computed(() =>
+    resolveComposerSendHint({
+      running: running(),
+      effectiveRunningMode: effectiveRunningMode(),
+      supportsActiveSteering: supportsActiveSteering(),
+      hasText: draft().trim() !== "",
+      hasAttachments: attachments().length > 0,
+      pendingImages: pendingImages(),
+      attachmentBlockReason: composerAttachmentBlockReason(),
+      promptLengthError:
+        promptLengthValidation().level === "error"
+          ? promptLengthValidation().message
+          : null,
+      queueHeld: queueHeld(),
+      queuedCount: queuedEntries().length,
+      canPromoteHead: canPromoteHeadQueued(),
+    }),
+  );
+
+  effect(() => {
+    const key = activeContextKey();
+    const currentDetail = detail();
+    if (key === null || currentDetail === null) return;
+    const entries = queuedEntries();
+    const queuedIds = new Set(entries.map((entry) => entry.run.id));
+
+    // Drop stale undo offers once their queued run starts or is cancelled.
+    const undo = untracked(() => queueUndoOffer());
+    if (undo !== null && !queuedIds.has(undo.runId)) {
+      setQueueUndoOffer(key, null);
+    }
+
+    // Recover unsaved active inline edit if the run left the queue externally.
+    const editingId = untracked(() => editingQueuedRunId());
+    if (editingId !== null && !queuedIds.has(editingId)) {
+      const originalText = untracked(() => editingQueuedOriginalText());
+      const editedText = untracked(() => editingQueuedText());
+      const composerDraft = untracked(() => draft());
+      const outcome = resolveQueuedEditDeparture({
+        originalText,
+        editedText,
+        composerDraft,
+      });
+      syncSavedQueuedEditDraft(key, editingId, null);
       editingQueuedRunId.set(null);
+      editingQueuedOriginalText.set("");
       editingQueuedText.set("");
+      queuedEditIme.reset();
+      if (outcome === "moved-to-composer") {
+        changeDraft(editedText);
+        setQueueRecoveryNotice(key, {
+          kind: "moved-to-composer",
+          tone: "info",
+          runId: editingId,
+          title: "Queued message is no longer queued",
+          description: "Your unsaved edit was moved to the composer.",
+        });
+      } else if (outcome === "draft-conflict") {
+        setQueueRecoveryNotice(key, {
+          kind: "draft-conflict",
+          tone: "warning",
+          runId: editingId,
+          text: editedText,
+          title: "Queued message is no longer queued",
+          description:
+            "Your composer already has a draft. Append your unsaved edit or dismiss it.",
+        });
+      }
+      return;
+    }
+
+    // Recover persisted dirty edit drafts whose runs departed before reload/return.
+    if (queueHydratedForKey() !== key) return;
+    const saved = untracked(() => queueSavedEditDrafts());
+    for (const [runId, savedDraft] of Object.entries(saved)) {
+      if (queuedIds.has(runId) || runId === editingId) continue;
+      const composerDraft = untracked(() => draft());
+      const outcome = resolveQueuedEditDeparture({
+        originalText: savedDraft.originalText,
+        editedText: savedDraft.text,
+        composerDraft,
+      });
+      syncSavedQueuedEditDraft(key, runId, null);
+      if (outcome === "moved-to-composer") {
+        changeDraft(savedDraft.text);
+        setQueueRecoveryNotice(key, {
+          kind: "moved-to-composer",
+          tone: "info",
+          runId,
+          title: "Queued message is no longer queued",
+          description: "Your unsaved edit was moved to the composer.",
+        });
+      } else if (outcome === "draft-conflict") {
+        setQueueRecoveryNotice(key, {
+          kind: "draft-conflict",
+          tone: "warning",
+          runId,
+          text: savedDraft.text,
+          title: "Queued message is no longer queued",
+          description:
+            "Your composer already has a draft. Append your unsaved edit or dismiss it.",
+        });
+      }
     }
   });
   const slashCommandSuggestions = computed<ComposerSlashCommandItem[]>(() => {
@@ -1185,7 +1447,7 @@ export function ChatComposer(props: ChatComposerProps) {
         threadId: originThreadId,
         contextKey: originKey,
         clearDraftText: draftUnchanged,
-        preserveQuote: props.pendingQuote !== quote,
+        consumedQuote: quote,
       });
       if (currentComposerKey() === originKey) {
         composerInput?.commitComposition();
@@ -1655,14 +1917,23 @@ export function ChatComposer(props: ChatComposerProps) {
     return props.registry.attachmentUrl(envId, att.id);
   };
 
+  const resolveAttachmentPreviewSrc = (attachment: ChatAttachment): string | null =>
+    attachmentImageSrc(attachment) ??
+    (hasImagePreview(attachment)
+      ? `data:${attachment.mimeType};base64,${attachment.dataBase64 ?? ""}`
+      : null);
+
   const previewItems = computed<ImagePreviewItem[]>(() => {
+    const state = imagePreviewState();
+    const key = activeContextKey();
+    if (state !== null && key !== null && state.contextKey === key && state.source === "queued") {
+      const entry = queuedEntries().find((candidate) => candidate.run.id === state.runId);
+      if (entry === undefined) return [];
+      return buildQueuedImagePreviewItems(entry.attachments, resolveAttachmentPreviewSrc);
+    }
     const items: ImagePreviewItem[] = [];
     for (const attachment of attachments()) {
-      const src =
-        attachmentImageSrc(attachment) ??
-        (hasImagePreview(attachment)
-          ? `data:${attachment.mimeType};base64,${attachment.dataBase64 ?? ""}`
-          : null);
+      const src = resolveAttachmentPreviewSrc(attachment);
       if (src === null) continue;
       items.push({
         id: attachment.id,
@@ -1687,9 +1958,25 @@ export function ChatComposer(props: ChatComposerProps) {
   const openImagePreview = (attachmentId: string) => {
     const key = currentComposerKey();
     if (key === null) return;
-    const idx = untracked(() => previewItems()).findIndex((entry) => entry.id === attachmentId);
+    const composerImages = untracked(() => attachments()).filter(
+      (attachment) => resolveAttachmentPreviewSrc(attachment) !== null,
+    );
+    const idx = composerImages.findIndex((entry) => entry.id === attachmentId);
     if (idx < 0) return;
-    imagePreviewState.set({ contextKey: key, index: idx });
+    imagePreviewState.set({ contextKey: key, source: "composer", index: idx });
+  };
+
+  const openQueuedImagePreview = (runId: string, attachmentId: string) => {
+    const key = currentComposerKey();
+    if (key === null) return;
+    const entry = untracked(() => queuedEntries()).find(
+      (candidate) => candidate.run.id === runId,
+    );
+    if (entry === undefined) return;
+    const items = buildQueuedImagePreviewItems(entry.attachments, resolveAttachmentPreviewSrc);
+    const idx = items.findIndex((item) => item.id === attachmentId);
+    if (idx < 0) return;
+    imagePreviewState.set({ contextKey: key, source: "queued", runId, index: idx });
   };
 
   const restorePreviewFocus = (originKey: string) => {
@@ -2233,7 +2520,7 @@ export function ChatComposer(props: ChatComposerProps) {
     threadId: ThreadId;
     contextKey: string;
     clearDraftText: boolean;
-    preserveQuote?: boolean;
+    consumedQuote: ChatComposerProps["pendingQuote"];
   }) => {
     const environmentId = target?.environmentId ?? props.registry.activeEnvironmentId();
     const threadId = target?.threadId ?? targetThreadId();
@@ -2279,13 +2566,17 @@ export function ChatComposer(props: ChatComposerProps) {
         }
       }
       composerInput?.commitComposition();
-      if (!target?.preserveQuote) props.onClearQuote?.();
+
     } else if (contextKey !== null && shouldClearDraftText) {
       const snapshot = getComposerSnapshot(props.registry, contextKey);
       snapshot.historyIndex = -1;
       snapshot.historyDraft = "";
       persistComposerSelection(props.registry, contextKey, { start: 0, end: 0 });
     }
+
+    const consumed = target?.consumedQuote;
+    if (consumed?.onConsumed) consumed.onConsumed();
+    else if (isCurrent && consumed && props.pendingQuote === consumed) props.onClearQuote?.();
 
     if (shouldClearDraftText && environmentId !== null && threadId !== null) {
       void props.registry.clearDraft(environmentId, threadId).catch(() => undefined);
@@ -2373,6 +2664,12 @@ export function ChatComposer(props: ChatComposerProps) {
     if (kind === "steer" && text === "") return;
     if (kind !== "steer" && text === "" && currentAttachments.length === 0) return;
 
+    const lengthCheck = promptLengthValidation();
+    if (lengthCheck.level === "error" && lengthCheck.message !== null) {
+      error.set(lengthCheck.message);
+      return;
+    }
+
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
@@ -2428,6 +2725,7 @@ export function ChatComposer(props: ChatComposerProps) {
           threadId: thread.id,
           contextKey: originKey,
           clearDraftText: draftUnchanged,
+          consumedQuote: pendingQuote,
         });
       } else if (kind === "steer") {
         const targetRunId =
@@ -2455,6 +2753,7 @@ export function ChatComposer(props: ChatComposerProps) {
           threadId: thread.id,
           contextKey: originKey,
           clearDraftText: draftUnchanged,
+          consumedQuote: pendingQuote,
         });
       } else {
         await dispatchChecked(props.registry, environmentId, {
@@ -2477,6 +2776,7 @@ export function ChatComposer(props: ChatComposerProps) {
           threadId: thread.id,
           contextKey: originKey,
           clearDraftText: draftUnchanged,
+          consumedQuote: pendingQuote,
         });
       }
     } catch (actionError) {
@@ -2494,26 +2794,30 @@ export function ChatComposer(props: ChatComposerProps) {
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
     const originKey = composerContextKey(environmentId, thread.id);
-    error.set(null);
-    busyQueuedRunId.set(runId);
+    setQueueError(originKey, null);
+    setQueueBusy(originKey, runId);
     try {
       await dispatchChecked(props.registry, environmentId, {
         type: "runCancelQueued",
         threadId: thread.id,
         runId,
       });
+      syncSavedQueuedEditDraft(originKey, runId, null);
+      if (getQueuedContextState(props.registry, originKey).undoOffer?.runId === runId) {
+        setQueueUndoOffer(originKey, null);
+      }
       if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
         editingQueuedRunId.set(null);
+        editingQueuedOriginalText.set("");
         editingQueuedText.set("");
         queuedEditIme.reset();
+        restorePreviewFocus(originKey);
       }
     } catch (cancelError) {
-      if (currentComposerKey() === originKey) {
-        error.set(describeError(cancelError));
-      }
+      setQueueError(originKey, describeError(cancelError));
     } finally {
-      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
-        busyQueuedRunId.set(null);
+      if (getQueuedContextState(props.registry, originKey).busyRunId === runId) {
+        setQueueBusy(originKey, null);
       }
     }
   };
@@ -2524,20 +2828,18 @@ export function ChatComposer(props: ChatComposerProps) {
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
     const originKey = composerContextKey(environmentId, thread.id);
-    error.set(null);
-    busyQueuedRunId.set("__resume__");
+    setQueueError(originKey, null);
+    setQueueBusy(originKey, "__resume__");
     try {
       const receipt = await props.registry.resumeQueue(environmentId, thread.id);
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected resuming the queue.");
       }
     } catch (resumeError) {
-      if (currentComposerKey() === originKey) {
-        error.set(describeError(resumeError));
-      }
+      setQueueError(originKey, describeError(resumeError));
     } finally {
-      if (currentComposerKey() === originKey && busyQueuedRunId() === "__resume__") {
-        busyQueuedRunId.set(null);
+      if (getQueuedContextState(props.registry, originKey).busyRunId === "__resume__") {
+        setQueueBusy(originKey, null);
       }
     }
   };
@@ -2548,8 +2850,8 @@ export function ChatComposer(props: ChatComposerProps) {
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
     const originKey = composerContextKey(environmentId, thread.id);
-    error.set(null);
-    busyQueuedRunId.set(runId);
+    setQueueError(originKey, null);
+    setQueueBusy(originKey, runId);
     try {
       const receipt = await props.registry.startQueuedRun(
         environmentId,
@@ -2559,18 +2861,22 @@ export function ChatComposer(props: ChatComposerProps) {
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected starting the queued message.");
       }
+      syncSavedQueuedEditDraft(originKey, runId, null);
+      if (getQueuedContextState(props.registry, originKey).undoOffer?.runId === runId) {
+        setQueueUndoOffer(originKey, null);
+      }
       if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
         editingQueuedRunId.set(null);
+        editingQueuedOriginalText.set("");
         editingQueuedText.set("");
         queuedEditIme.reset();
+        restorePreviewFocus(originKey);
       }
     } catch (startError) {
-      if (currentComposerKey() === originKey) {
-        error.set(describeError(startError));
-      }
+      setQueueError(originKey, describeError(startError));
     } finally {
-      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
-        busyQueuedRunId.set(null);
+      if (getQueuedContextState(props.registry, originKey).busyRunId === runId) {
+        setQueueBusy(originKey, null);
       }
     }
   };
@@ -2581,8 +2887,8 @@ export function ChatComposer(props: ChatComposerProps) {
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
     const originKey = composerContextKey(environmentId, thread.id);
-    error.set(null);
-    busyQueuedRunId.set(runId);
+    setQueueError(originKey, null);
+    setQueueBusy(originKey, runId);
     try {
       const receipt = await props.registry.promoteQueuedRunToSteer(
         environmentId,
@@ -2592,48 +2898,139 @@ export function ChatComposer(props: ChatComposerProps) {
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected promoting the queued message.");
       }
+      syncSavedQueuedEditDraft(originKey, runId, null);
+      if (getQueuedContextState(props.registry, originKey).undoOffer?.runId === runId) {
+        setQueueUndoOffer(originKey, null);
+      }
       if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
         editingQueuedRunId.set(null);
+        editingQueuedOriginalText.set("");
         editingQueuedText.set("");
         queuedEditIme.reset();
+        restorePreviewFocus(originKey);
       }
     } catch (steerError) {
-      if (currentComposerKey() === originKey) {
-        error.set(describeError(steerError));
-      }
+      setQueueError(originKey, describeError(steerError));
     } finally {
-      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
-        busyQueuedRunId.set(null);
+      if (getQueuedContextState(props.registry, originKey).busyRunId === runId) {
+        setQueueBusy(originKey, null);
       }
     }
   };
 
   const startEditQueuedRun = (runId: string, rawText: string) => {
     if (busyQueuedRunId() !== null) return;
-    error.set(null);
+    const originKey = currentComposerKey();
+    if (originKey === null) return;
+    setQueueError(originKey, null);
     queuedEditIme.reset();
+    const saved = untracked(() => queueSavedEditDrafts())[runId];
+    const originalText = saved?.originalText ?? rawText;
+    const initialText = saved?.text ?? rawText;
+    const qState = getQueuedContextState(props.registry, originKey);
+    qState.editingRunId = runId;
+    qState.editingOriginalText = originalText;
+    qState.editingText = initialText;
     editingQueuedRunId.set(runId);
-    editingQueuedText.set(rawText);
+    editingQueuedOriginalText.set(originalText);
+    editingQueuedText.set(initialText);
+    if (saved !== undefined) {
+      const notice = untracked(() => queueRecoveryNotice());
+      if (notice?.runId === runId) {
+        setQueueRecoveryNotice(originKey, null);
+      }
+    }
+  };
+
+  const updateEditingQueuedText = (runId: string, value: string) => {
+    editingQueuedText.set(value);
+    const originKey = currentComposerKey();
+    if (originKey === null) return;
+    const originalText = untracked(() => editingQueuedOriginalText());
+    const qState = getQueuedContextState(props.registry, originKey);
+    if (qState.editingRunId === runId) {
+      qState.editingText = value;
+    }
+    if (queuedEditIme.isComposing()) return;
+    if (queuedEditChanged(originalText, value)) {
+      syncSavedQueuedEditDraft(originKey, runId, {
+        runId,
+        originalText,
+        text: value,
+        updatedAt: new Date().toISOString(),
+      });
+    } else {
+      syncSavedQueuedEditDraft(originKey, runId, null);
+    }
   };
 
   const cancelEditQueuedRun = () => {
     if (busyQueuedRunId() !== null) return;
+    const originKey = currentComposerKey();
+    const runId = untracked(() => editingQueuedRunId());
     queuedEditIme.reset();
     editingQueuedRunId.set(null);
+    editingQueuedOriginalText.set("");
     editingQueuedText.set("");
+    if (originKey !== null) {
+      const qState = getQueuedContextState(props.registry, originKey);
+      qState.editingRunId = null;
+      qState.editingOriginalText = "";
+      qState.editingText = "";
+      if (runId !== null) syncSavedQueuedEditDraft(originKey, runId, null);
+      restorePreviewFocus(originKey);
+    }
+  };
+
+  const discardSavedQueuedEdit = (runId: string) => {
+    const originKey = currentComposerKey();
+    if (originKey === null) return;
+    syncSavedQueuedEditDraft(originKey, runId, null);
+    const notice = untracked(() => queueRecoveryNotice());
+    if (notice?.runId === runId) setQueueRecoveryNotice(originKey, null);
+    restorePreviewFocus(originKey);
+  };
+
+  const appendRecoveredQueuedEdit = () => {
+    const originKey = currentComposerKey();
+    const notice = untracked(() => queueRecoveryNotice());
+    if (originKey === null || notice === null || notice.kind !== "draft-conflict") return;
+    const nextDraft = appendRecoveredEditToDraft(untracked(() => draft()), notice.text);
+    activeRowSetDraft?.(nextDraft);
+    changeDraft(nextDraft);
+    setQueueRecoveryNotice(originKey, null);
+    focusComposerAtEnd(originKey, nextDraft.length);
   };
 
   const saveEditQueuedRun = async (runId: string) => {
     if (busyQueuedRunId() !== null) return;
     if (queuedEditIme.isComposing()) return;
-    const trimmed = editingQueuedText().trim();
-    if (trimmed === "") return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
     const originKey = composerContextKey(environmentId, thread.id);
-    error.set(null);
-    busyQueuedRunId.set(runId);
+    const rawEdited = untracked(() => editingQueuedText());
+    const trimmed = rawEdited.trim();
+    if (trimmed === "") return;
+
+    const lengthCheck = getPromptLengthValidation(trimmed);
+    if (lengthCheck.level === "error" && lengthCheck.message !== null) {
+      setQueueError(originKey, lengthCheck.message);
+      return;
+    }
+
+    const previousText = untracked(() => editingQueuedOriginalText());
+    if (!queuedEditChanged(previousText, trimmed)) {
+      cancelEditQueuedRun();
+      return;
+    }
+
+    const qState = getQueuedContextState(props.registry, originKey);
+    qState.editingRunId = runId;
+    qState.editingOriginalText = previousText;
+    qState.editingText = rawEdited;
+    setQueueError(originKey, null);
+    setQueueBusy(originKey, runId);
     try {
       const receipt = await props.registry.editQueuedRun(
         environmentId,
@@ -2644,18 +3041,108 @@ export function ChatComposer(props: ChatComposerProps) {
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected editing the queued message.");
       }
-      if (currentComposerKey() === originKey) {
-        editingQueuedRunId.set(null);
-        editingQueuedText.set("");
-        queuedEditIme.reset();
+
+      setQueueUndoOffer(originKey, {
+        id: crypto.randomUUID(),
+        runId,
+        previousText,
+        savedText: trimmed,
+        createdAt: new Date().toISOString(),
+      });
+
+      const currentLatestText =
+        currentComposerKey() === originKey && untracked(() => editingQueuedRunId()) === runId
+          ? untracked(() => editingQueuedText())
+          : qState.editingText;
+      const changedWhileSaving =
+        qState.editingRunId === runId && currentLatestText !== rawEdited;
+
+      if (changedWhileSaving) {
+        qState.editingOriginalText = trimmed;
+        syncSavedQueuedEditDraft(originKey, runId, {
+          runId,
+          originalText: trimmed,
+          text: currentLatestText,
+          updatedAt: new Date().toISOString(),
+        });
+        setQueueRecoveryNotice(originKey, {
+          kind: "saved-while-typing",
+          tone: "info",
+          runId,
+          title: "Earlier edit saved",
+          description:
+            "Your newer changes are still open in the editor. Review and save again.",
+        });
+        if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
+          editingQueuedOriginalText.set(trimmed);
+        }
+      } else {
+        syncSavedQueuedEditDraft(originKey, runId, null);
+        qState.editingRunId = null;
+        qState.editingOriginalText = "";
+        qState.editingText = "";
+        if (qState.recoveryNotice?.runId === runId) {
+          setQueueRecoveryNotice(originKey, null);
+        }
+        if (currentComposerKey() === originKey && editingQueuedRunId() === runId) {
+          editingQueuedRunId.set(null);
+          editingQueuedOriginalText.set("");
+          editingQueuedText.set("");
+          queuedEditIme.reset();
+          restorePreviewFocus(originKey);
+        }
       }
     } catch (editError) {
-      if (currentComposerKey() === originKey) {
-        error.set(describeError(editError));
-      }
+      setQueueError(originKey, describeError(editError));
     } finally {
-      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
-        busyQueuedRunId.set(null);
+      if (getQueuedContextState(props.registry, originKey).busyRunId === runId) {
+        setQueueBusy(originKey, null);
+      }
+    }
+  };
+
+  const undoQueuedEdit = async () => {
+    if (busyQueuedRunId() !== null) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
+    const offer = untracked(() => queueUndoOffer());
+    if (offer === null) return;
+
+    if (!untracked(() => queuedEntries()).some((entry) => entry.run.id === offer.runId)) {
+      setQueueUndoOffer(originKey, null);
+      setQueueRecoveryNotice(originKey, {
+        kind: "undo-unavailable",
+        tone: "warning",
+        runId: offer.runId,
+        title: "Could not undo edit",
+        description: "That queued message is no longer in the queue.",
+      });
+      return;
+    }
+
+    setQueueError(originKey, null);
+    setQueueBusy(originKey, offer.runId);
+    try {
+      const receipt = await props.registry.editQueuedRun(
+        environmentId,
+        thread.id,
+        offer.runId,
+        offer.previousText,
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected undoing the queued edit.");
+      }
+      setQueueUndoOffer(originKey, null);
+      if (currentComposerKey() === originKey) {
+        restorePreviewFocus(originKey);
+      }
+    } catch (undoError) {
+      setQueueError(originKey, describeError(undoError));
+    } finally {
+      if (getQueuedContextState(props.registry, originKey).busyRunId === offer.runId) {
+        setQueueBusy(originKey, null);
       }
     }
   };
@@ -2675,8 +3162,8 @@ export function ChatComposer(props: ChatComposerProps) {
     const moved = nextIds[fromIndex]!;
     nextIds[fromIndex] = nextIds[toIndex]!;
     nextIds[toIndex] = moved;
-    error.set(null);
-    busyQueuedRunId.set(runId);
+    setQueueError(originKey, null);
+    setQueueBusy(originKey, runId);
     try {
       const receipt = await props.registry.reorderQueuedRuns(
         environmentId,
@@ -2687,15 +3174,49 @@ export function ChatComposer(props: ChatComposerProps) {
         throw new Error(receipt.error ?? "The server rejected reordering queued messages.");
       }
     } catch (reorderError) {
-      if (currentComposerKey() === originKey) {
-        error.set(describeError(reorderError));
-      }
+      setQueueError(originKey, describeError(reorderError));
     } finally {
-      if (currentComposerKey() === originKey && busyQueuedRunId() === runId) {
-        busyQueuedRunId.set(null);
+      if (getQueuedContextState(props.registry, originKey).busyRunId === runId) {
+        setQueueBusy(originKey, null);
       }
     }
   };
+
+  const promoteHeadQueuedFromKeyboard = () => {
+    const head = untracked(() => headQueuedEntry());
+    if (head === null || busyQueuedRunId() !== null) return;
+    if (untracked(() => activeRunningRunId()) === null) {
+      void startQueuedNow(head.run.id);
+    } else if (
+      untracked(() => supportsActiveSteering()) &&
+      head.rawText.trim() !== ""
+    ) {
+      void steerQueuedNow(head.run.id);
+    }
+  };
+
+  effect(() => {
+    if (
+      !composerFocusWithin() ||
+      imeComposing() ||
+      mentionMenuOpen() ||
+      stashMenuOpen() ||
+      activeImagePreview() !== null ||
+      editingQueuedRunId() !== null ||
+      !canPromoteHeadQueued()
+    ) {
+      return;
+    }
+    cleanup(
+      keymap.bind(
+        "mod+shift+enter",
+        () => {
+          promoteHeadQueuedFromKeyboard();
+        },
+        { when: "always", repeat: false },
+      ),
+    );
+  });
 
   const stopRun = async () => {
     if (busyAction() !== null) return;
@@ -2982,21 +3503,143 @@ export function ChatComposer(props: ChatComposerProps) {
           </View>
         </If>
 
-        <UiErrorBanner message={error()} />
+        <If when={error()}>
+          {(err) => (
+            <View role="alert" testID="composer-error">
+              <UiErrorBanner message={err()} />
+            </View>
+          )}
+        </If>
 
         <If when={uploadErrorBanner()}>
           {(banner) => (
-            <View testID="composer-upload-error">
+            <View role="alert" testID="composer-upload-error">
               <UiErrorBanner message={banner()} />
             </View>
           )}
         </If>
 
-        <If when={queuedEntries().length > 0}>
+        <If
+          when={
+            queuedEntries().length > 0 ||
+            queueUndoOffer() !== null ||
+            queueRecoveryNotice() !== null ||
+            queueError() !== null
+          }
+        >
           <View
             testID="composer-queued-strip"
             class="gap-1.5 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
           >
+            <If when={queueError()}>
+              {(qErr) => (
+                <View
+                  role="alert"
+                  testID="composer-queue-error"
+                  class="flex-row items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-2 py-1"
+                >
+                  <UiIcon
+                    name="alertCircle"
+                    class="size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
+                  />
+                  <Text class="flex-1 min-w-0 text-xs text-red-700 dark:text-red-300">
+                    {qErr()}
+                  </Text>
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
+                    accessibilityLabel="Dismiss queue error"
+                    testID="queued-error-dismiss"
+                    onPress={() => {
+                      const key = currentComposerKey();
+                      if (key !== null) setQueueError(key, null);
+                    }}
+                  />
+                </View>
+              )}
+            </If>
+
+            <If when={queueUndoOffer() !== null}>
+              <View
+                role="status"
+                testID="queued-edit-undo-banner"
+                class="flex-row items-center gap-2 rounded-lg border border-border/70 bg-background/80 px-2 py-1"
+              >
+                <UiIcon name="check" class="size-3 shrink-0 tint-muted-foreground" />
+                <Text class="flex-1 min-w-0 text-xs text-foreground">
+                  Queued message updated.
+                </Text>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label="Undo"
+                  disabled={busyQueuedRunId() !== null}
+                  testID="queued-edit-undo"
+                  onPress={() => void undoQueuedEdit()}
+                />
+                <UiIconButton
+                  icon="x"
+                  size="xs"
+                  accessibilityLabel="Dismiss undo notice"
+                  testID="queued-edit-undo-dismiss"
+                  onPress={() => {
+                    const key = currentComposerKey();
+                    if (key !== null) setQueueUndoOffer(key, null);
+                  }}
+                />
+              </View>
+            </If>
+
+            <If when={queueRecoveryNotice()}>
+              {(notice) => (
+                <View
+                  role="status"
+                  testID="queued-recovery-notice"
+                  class="flex-row items-start gap-2 rounded-lg border px-2 py-1.5"
+                  classList={{
+                    "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",
+                    "border-border/70 bg-background/80": notice().tone === "info",
+                  }}
+                >
+                  <UiIcon
+                    name="alertCircle"
+                    class={
+                      notice().tone === "warning"
+                        ? "mt-0.5 size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                        : "mt-0.5 size-3.5 shrink-0 tint-muted-foreground"
+                    }
+                  />
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <Text class="text-xs font-medium text-foreground">
+                      {notice().title}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">
+                      {notice().description}
+                    </Text>
+                  </View>
+                  <If when={notice().kind === "draft-conflict"}>
+                    <UiButton
+                      size="xs"
+                      variant="secondary"
+                      label="Append"
+                      testID="queued-recovery-append"
+                      onPress={appendRecoveredQueuedEdit}
+                    />
+                  </If>
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
+                    accessibilityLabel="Dismiss queue notice"
+                    testID="queued-recovery-dismiss"
+                    onPress={() => {
+                      const key = currentComposerKey();
+                      if (key !== null) setQueueRecoveryNotice(key, null);
+                    }}
+                  />
+                </View>
+              )}
+            </If>
+
             <If when={queueHeld()}>
               <View
                 testID="composer-queue-paused-banner"
@@ -3018,23 +3661,77 @@ export function ChatComposer(props: ChatComposerProps) {
                 </Button>
               </View>
             </If>
-            <View class="flex-row items-center gap-1.5">
-              <UiIcon name="listPlus" class="size-3 shrink-0 tint-muted-foreground" />
-              <Text class="text-xs font-medium text-muted-foreground">
-                {`Queued (${queuedEntries().length})`}
-              </Text>
-            </View>
+
+            <If when={queuedSavedDraftEntries().length > 0}>
+              <View class="gap-1">
+                <Each of={queuedSavedDraftEntries()} key={(item) => item.runId}>
+                  {(item) => (
+                    <View
+                      testID={`queued-saved-draft-${item().runId}`}
+                      class="flex-row items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1"
+                    >
+                      <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                        {`Unsaved edit: ${item().preview}`}
+                      </Text>
+                      <UiButton
+                        size="xs"
+                        variant="secondary"
+                        label="Resume edit"
+                        disabled={busyQueuedRunId() !== null}
+                        testID={`queued-resume-edit-${item().runId}`}
+                        onPress={() =>
+                          startEditQueuedRun(item().runId, item().saved.originalText)
+                        }
+                      />
+                      <UiButton
+                        size="xs"
+                        variant="ghost"
+                        label="Discard"
+                        disabled={busyQueuedRunId() !== null}
+                        testID={`queued-discard-edit-${item().runId}`}
+                        onPress={() => discardSavedQueuedEdit(item().runId)}
+                      />
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
+
+            <If when={queuedEntries().length > 0}>
+              <View class="flex-row items-center justify-between gap-2">
+                <View class="flex-row items-center gap-1.5">
+                  <UiIcon name="listPlus" class="size-3 shrink-0 tint-muted-foreground" />
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    {`Queued (${queuedEntries().length})`}
+                  </Text>
+                </View>
+                <If when={canPromoteHeadQueued()}>
+                  <Text class="text-xs font-mono text-muted-foreground">
+                    {QUEUE_PROMOTE_SHORTCUT_LABEL}
+                  </Text>
+                </If>
+              </View>
+            </If>
+
             <View class="gap-0.5">
-              <Each of={queuedEntries()} key={(entry) => entry.run.id}>
+              <Each of={queuedVisible().visible} key={(entry) => entry.run.id}>
                 {(entry, index) => (
                   <View class="gap-1 rounded-lg px-1.5 py-1 hover:bg-accent/40">
                     <View class="flex-row items-center gap-1.5">
                       <If when={editingQueuedRunId() === entry().run.id}>
                         <Input
                           value={editingQueuedText()}
-                          onChange={({ value }) => editingQueuedText.set(value)}
+                          onChange={({ value }) =>
+                            updateEditingQueuedText(entry().run.id, value)
+                          }
                           onCompositionChange={({ composing, text }) => {
-                            queuedEditIme.update({ composing, text });
+                            const { ended } = queuedEditIme.update({ composing, text });
+                            if (ended) {
+                              updateEditingQueuedText(
+                                entry().run.id,
+                                untracked(() => editingQueuedText()),
+                              );
+                            }
                           }}
                           onSubmit={() => {
                             if (queuedEditIme.isComposing()) return;
@@ -3052,6 +3749,11 @@ export function ChatComposer(props: ChatComposerProps) {
                           testID={`queued-edit-input-${entry().run.id}`}
                           class="h-6 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
                         />
+                        <If when={busyQueuedRunId() === entry().run.id}>
+                          <Text class="shrink-0 text-xs text-muted-foreground">
+                            Saving…
+                          </Text>
+                        </If>
                         <UiIconButton
                           icon="check"
                           size="xs"
@@ -3076,6 +3778,11 @@ export function ChatComposer(props: ChatComposerProps) {
                         <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
                           {entry().preview}
                         </Text>
+                        <If when={busyQueuedRunId() === entry().run.id}>
+                          <Text class="shrink-0 text-xs text-muted-foreground">
+                            Working…
+                          </Text>
+                        </If>
                         <If when={queuedEntries().length >= 2}>
                           <UiIconButton
                             icon="chevronUp"
@@ -3148,28 +3855,58 @@ export function ChatComposer(props: ChatComposerProps) {
                         />
                       </If>
                     </View>
+                    <If when={editingQueuedRunId() === entry().run.id}>
+                      <Text
+                        testID="queued-edit-hint"
+                        class="pl-0.5 text-xs text-muted-foreground"
+                      >
+                        Enter to save · Esc to cancel
+                      </Text>
+                    </If>
                     <If when={entry().attachments.length > 0}>
                       <View class="flex-row flex-wrap items-center gap-1.5 pl-0.5">
                         <Each of={entry().attachments} key={(att) => att.id}>
                           {(att) => (
-                            <View class="flex-row items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5">
-                              <If when={attachmentImageSrc(att()) !== null}>
-                                <Image
-                                  src={attachmentImageSrc(att()) ?? ""}
-                                  accessibilityLabel={att().name}
-                                  class="size-5 shrink-0 rounded-sm bg-muted/40 object-cover"
-                                />
+                            <>
+                              <If when={isImageAttachment(att())}>
+                                <Button
+                                  accessibilityLabel={`Preview ${att().name}`}
+                                  testID={`queued-preview-image-${entry().run.id}-${att().id}`}
+                                  onPress={() =>
+                                    openQueuedImagePreview(entry().run.id, att().id)
+                                  }
+                                  class="flex-row items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5 transition hover:bg-accent/60 active:opacity-80"
+                                >
+                                  <If when={resolveAttachmentPreviewSrc(att()) !== null}>
+                                    <Image
+                                      src={resolveAttachmentPreviewSrc(att()) ?? ""}
+                                      accessibilityLabel={att().name}
+                                      class="size-5 shrink-0 rounded-sm bg-muted/40 object-cover"
+                                    />
+                                  </If>
+                                  <If when={resolveAttachmentPreviewSrc(att()) === null}>
+                                    <UiIcon
+                                      name="file"
+                                      class="size-3 shrink-0 tint-muted-foreground"
+                                    />
+                                  </If>
+                                  <Text class="max-w-36 truncate text-xs text-muted-foreground">
+                                    {att().name}
+                                  </Text>
+                                </Button>
                               </If>
-                              <If when={attachmentImageSrc(att()) === null}>
-                                <UiIcon
-                                  name="paperclip"
-                                  class="size-3 shrink-0 tint-muted-foreground"
-                                />
+                              <If when={!isImageAttachment(att())}>
+                                <View class="flex-row items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5">
+                                  <UiIcon
+                                    name="paperclip"
+                                    class="size-3 shrink-0 tint-muted-foreground"
+                                  />
+                                  <Text class="max-w-36 truncate text-xs text-muted-foreground">
+                                    {att().name}
+                                  </Text>
+                                </View>
                               </If>
-                              <Text class="max-w-36 truncate text-xs text-muted-foreground">
-                                {att().name}
-                              </Text>
-                            </View>
+                            </>
                           )}
                         </Each>
                       </View>
@@ -3178,6 +3915,27 @@ export function ChatComposer(props: ChatComposerProps) {
                 )}
               </Each>
             </View>
+
+            <If when={queuedVisible().collapsible}>
+              <View class="flex-row justify-end">
+                <Button
+                  accessibilityLabel={
+                    queuedVisible().effectiveShowAll
+                      ? "Show fewer queued messages"
+                      : `Show all ${queuedEntries().length} queued messages`
+                  }
+                  testID="queued-toggle-show-all"
+                  onPress={() => queueShowAll.update((v) => !v)}
+                  class="flex-row items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground"
+                >
+                  <Text class="text-xs font-medium">
+                    {queuedVisible().effectiveShowAll
+                      ? "Show fewer"
+                      : `Show all ${queuedEntries().length} queued`}
+                  </Text>
+                </Button>
+              </View>
+            </If>
           </View>
         </If>
 
@@ -3752,11 +4510,7 @@ export function ChatComposer(props: ChatComposerProps) {
                     if (event.key === "ArrowUp") navigateHistory("up");
                     else if (event.key === "ArrowDown") navigateHistory("down");
                   }}
-                  placeholder={
-                    running()
-                      ? "Queue a follow-up, @ to mention files…"
-                      : "Ask anything, @ to mention files, /goal or /compact…"
-                  }
+                  placeholder={sendHint().placeholder}
                   multiline
                   submitBehavior="submit"
                   autoCapitalize="sentences"
@@ -3892,11 +4646,10 @@ export function ChatComposer(props: ChatComposerProps) {
                 disabled={
                   busyAction() !== null ||
                   pendingImages() > 0 ||
+                  promptLengthValidation().level === "error" ||
                   (effectiveRunningMode() === "steer" ? draft().trim() === "" : !hasContent())
                 }
-                accessibilityLabel={
-                  effectiveRunningMode() === "steer" ? "Steer message" : "Queue message"
-                }
+                accessibilityLabel={sendHint().primaryLabel}
                 onPress={() =>
                   void runAction(effectiveRunningMode() === "steer" ? "steer" : "queue")
                 }
@@ -3932,7 +4685,7 @@ export function ChatComposer(props: ChatComposerProps) {
               <Button
                 disabled={!canSend()}
                 busy={busyAction() === "send"}
-                accessibilityLabel="Send message"
+                accessibilityLabel={sendHint().primaryLabel}
                 onPress={() => void runAction("send")}
                 testID="composer-send"
                 class="size-8 shrink-0 items-center justify-center rounded-full bg-primary shadow-sm transition hover:bg-primary/90 active:opacity-80 disabled:opacity-35"
@@ -3943,6 +4696,43 @@ export function ChatComposer(props: ChatComposerProps) {
               </Button>
             </If>
           </View>
+
+          <If when={promptLengthValidation().message !== null}>
+            <View
+              role={promptLengthValidation().level === "error" ? "alert" : "status"}
+              testID="composer-prompt-length-validation"
+              class="mt-1.5 flex-row items-center gap-1.5"
+            >
+              <Text
+                class={
+                  promptLengthValidation().level === "error"
+                    ? "text-xs text-red-700 dark:text-red-300"
+                    : "text-xs text-amber-800 dark:text-amber-300"
+                }
+              >
+                {promptLengthValidation().message ?? ""}
+              </Text>
+            </View>
+          </If>
+
+          <If
+            when={
+              promptLengthValidation().level !== "error" &&
+              (sendHint().blockedReason !== null || sendHint().modeHint !== null)
+            }
+          >
+            <View testID="composer-send-hint" class="mt-1 flex-row items-center gap-1.5">
+              <Text
+                class={
+                  sendHint().blockedReason !== null
+                    ? "text-xs text-amber-800 dark:text-amber-300"
+                    : "text-xs text-muted-foreground"
+                }
+              >
+                {sendHint().blockedReason ?? sendHint().modeHint ?? ""}
+              </Text>
+            </View>
+          </If>
         </View>
 
         <If when={props.embedded !== true}>

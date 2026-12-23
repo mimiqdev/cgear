@@ -355,6 +355,11 @@ impl ProjectionStore {
 
     pub fn delete_project(tx: &Transaction<'_>, project_id: &ProjectId) -> Result<()> {
         tx.execute(
+            "DELETE FROM environment_meta WHERE key IN
+             (SELECT ?1 || id FROM threads WHERE project_id = ?2)",
+            params![crate::thread_title::TITLE_ORIGIN_KEY_PREFIX, project_id.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM projects WHERE id = ?1",
             [project_id.as_str()],
         )?;
@@ -517,6 +522,7 @@ impl ProjectionStore {
     }
 
     pub fn delete_thread(tx: &Transaction<'_>, thread_id: &ThreadId) -> Result<()> {
+        crate::thread_title::delete_title_origin(tx, thread_id)?;
         tx.execute("DELETE FROM threads WHERE id = ?1", [thread_id.as_str()])?;
         Ok(())
     }

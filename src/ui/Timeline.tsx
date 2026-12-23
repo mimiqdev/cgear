@@ -31,6 +31,16 @@ import {
 import { TimelineMinimap } from "./TimelineMinimap";
 import { isSafeMarkdownLinkUrl, type HtmlPreviewRequest } from "./markdownExtensions";
 import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
+import {
+  assistantCitationToPendingQuote,
+  createAssistantCitationFromMessage,
+  createAssistantCitationFromSelection,
+  decodeAssistantCitationSourceTestId,
+  encodeAssistantCitationSourceTestId,
+  findAssistantCitationText,
+  type AssistantCitation,
+  type AssistantCitationJumpRequest,
+} from "./assistantCitations";
 
 export type QuotedSnippet = { text: string; author: string };
 
@@ -42,8 +52,12 @@ export interface TimelineProps {
   onOpenSubagent?: (childThreadId: ThreadId) => void;
   focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
+  onQuoteCitation?: (citation: AssistantCitation) => void;
   requestedItemId?: TurnItemId | null;
   onClearRequestedItem?: () => void;
+  citationEditorOpen?: boolean;
+  requestedCitation?: AssistantCitationJumpRequest | null;
+  onClearRequestedCitation?: () => void;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -358,7 +372,33 @@ function writeTextToBrowserClipboard(text: string): Promise<unknown> | null {
   }
 }
 
+interface TimelineDomNodeLike {
+  parentElement?: TimelineDomElementLike | null;
+  parentNode?: TimelineDomNodeLike | null;
+  nodeType?: number;
+  textContent?: string | null;
+}
+
+interface TimelineDomElementLike extends TimelineDomNodeLike {
+  dataset?: { testid?: string };
+  getAttribute?: (name: string) => string | null;
+}
+
+interface TimelineDomRangeLike {
+  collapsed?: boolean;
+  startContainer?: TimelineDomNodeLike | null;
+  endContainer?: TimelineDomNodeLike | null;
+  startOffset?: number;
+  endOffset?: number;
+  setStart?: (node: TimelineDomNodeLike, offset: number) => void;
+  setEnd?: (node: TimelineDomNodeLike, offset: number) => void;
+  toString?: () => string;
+}
+
 interface TimelineBrowserSelection {
+  rangeCount?: number;
+  isCollapsed?: boolean;
+  getRangeAt?: (index: number) => TimelineDomRangeLike;
   toString?: () => string;
   removeAllRanges?: () => void;
 }
@@ -366,6 +406,7 @@ interface TimelineBrowserSelection {
 interface TimelineBrowserDocument {
   addEventListener?: (type: string, fn: (event: unknown) => void) => void;
   removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  createRange?: () => TimelineDomRangeLike;
   activeElement?: { tagName?: string; focus?: () => void; isConnected?: boolean } | null;
 }
 
@@ -374,6 +415,44 @@ interface TimelineBrowserGlobal {
   removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
   getSelection?: () => TimelineBrowserSelection | string | null | undefined;
   document?: TimelineBrowserDocument;
+}
+
+interface SelectionQuoteState {
+  text: string;
+  citation: AssistantCitation | null;
+}
+
+function findAssistantSourceAncestor(
+  node: TimelineDomNodeLike | null | undefined,
+): { element: TimelineDomElementLike; testId: string } | null {
+  let current: TimelineDomNodeLike | null | undefined = node;
+  while (current !== null && current !== undefined) {
+    const asEl = current as TimelineDomElementLike;
+    const testId =
+      typeof asEl.dataset?.testid === "string"
+        ? asEl.dataset.testid
+        : typeof asEl.getAttribute === "function"
+          ? asEl.getAttribute("data-testid")
+          : null;
+    if (
+      typeof testId === "string" &&
+      decodeAssistantCitationSourceTestId(testId) !== null
+    ) {
+      return { element: asEl, testId };
+    }
+    current = asEl.parentElement ?? asEl.parentNode;
+  }
+  return null;
+}
+
+function citationMatchesMessageText(
+  messageText: string,
+  citation: AssistantCitation,
+): boolean {
+  if (findAssistantCitationText(messageText, citation) !== null) return true;
+  const strippedMessage = messageText.replace(/[`*_~>#]/g, "").replace(/\s+/g, " ");
+  const strippedQuote = citation.text.replace(/[`*_~>#]/g, "").replace(/\s+/g, " ");
+  return strippedQuote.trim() !== "" && strippedMessage.includes(strippedQuote);
 }
 
 function turnItemSearchText(item: TurnItem): string {
@@ -416,7 +495,8 @@ export function Timeline(props: TimelineProps) {
   const searchOpen = signal(false);
   const searchQuery = signal("");
   const activeMatchIndex = signal(0);
-  const selectionQuote = signal<string | null>(null);
+  const selectionQuote = signal<SelectionQuoteState | null>(null);
+  const citationNotice = signal<{ tone: "warning" | "info"; message: string } | null>(null);
   const expandedWorkGroups = signal<Record<string, boolean>>({});
   const highlightedItemId = signal<TurnItemId | null>(null);
   const minimapVisibleStart = signal<number | null>(null);
@@ -438,6 +518,8 @@ export function Timeline(props: TimelineProps) {
   let anchorScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let lastRequestedKey: string | null = null;
   let lastJumpCursorId: string | null = null;
+  let lastCitationKey: string | null = null;
+  let lastCitationCursorId: string | null = null;
   let lastScrolledSearchKey: string | null = null;
   let pendingPaginationAnchor: { threadId: ThreadId; itemId: TurnItemId; prevCount: number } | null =
     null;
@@ -673,9 +755,9 @@ export function Timeline(props: TimelineProps) {
   });
 
   const selectionPreview = computed(() => {
-    const text = selectionQuote();
-    if (text === null) return "";
-    const collapsed = text.replace(/\s+/g, " ").trim();
+    const quote = selectionQuote();
+    if (quote === null) return "";
+    const collapsed = quote.text.replace(/\s+/g, " ").trim();
     return collapsed.length > 72 ? `${collapsed.slice(0, 72)}…` : collapsed;
   });
 
@@ -775,27 +857,107 @@ export function Timeline(props: TimelineProps) {
 
   const browserGlobal = globalThis as unknown as TimelineBrowserGlobal;
 
-  const readSelectedText = (): string => {
+  const readSelectedQuote = (): SelectionQuoteState | null => {
     try {
       const activeTag = browserGlobal.document?.activeElement?.tagName?.toUpperCase() ?? "";
-      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return "";
+      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return null;
       const selection = browserGlobal.getSelection?.();
-      if (selection === null || selection === undefined) return "";
+      if (selection === null || selection === undefined) return null;
       const raw =
         typeof selection === "string"
           ? selection
           : typeof selection.toString === "function"
             ? selection.toString()
             : "";
-      return typeof raw === "string" ? raw.trim() : "";
+      const text = typeof raw === "string" ? raw.trim() : "";
+      if (text === "") return null;
+
+      let citation: AssistantCitation | null = null;
+      if (
+        typeof selection !== "string" &&
+        typeof selection.getRangeAt === "function" &&
+        (selection.rangeCount ?? 0) > 0 &&
+        selection.isCollapsed !== true
+      ) {
+        const range = selection.getRangeAt(0);
+        const startSource = findAssistantSourceAncestor(range.startContainer);
+        const endSource = findAssistantSourceAncestor(range.endContainer);
+        if (
+          startSource !== null &&
+          endSource !== null &&
+          startSource.element === endSource.element
+        ) {
+          const decoded = decodeAssistantCitationSourceTestId(startSource.testId);
+          const envId = props.registry.activeEnvironmentId();
+          const activeThread = targetThreadId();
+          if (
+            decoded !== null &&
+            envId !== null &&
+            activeThread !== null &&
+            decoded.environmentId === envId &&
+            decoded.threadId === activeThread
+          ) {
+            const matched = items().find((entry) => entry.id === decoded.messageId);
+            if (matched !== undefined && matched.type === "assistant_message") {
+              const renderedText =
+                typeof startSource.element.textContent === "string"
+                  ? startSource.element.textContent
+                  : "";
+              let rawStart: number | undefined;
+              let rawEnd: number | undefined;
+              let sourceText = matched.text;
+              if (
+                renderedText.trim() !== "" &&
+                typeof browserGlobal.document?.createRange === "function" &&
+                range.startContainer != null &&
+                range.endContainer != null &&
+                typeof range.startOffset === "number" &&
+                typeof range.endOffset === "number"
+              ) {
+                try {
+                  const prefixRange = browserGlobal.document.createRange();
+                  if (
+                    typeof prefixRange.setStart === "function" &&
+                    typeof prefixRange.setEnd === "function" &&
+                    typeof prefixRange.toString === "function"
+                  ) {
+                    prefixRange.setStart(startSource.element, 0);
+                    prefixRange.setEnd(range.startContainer, range.startOffset);
+                    const beforeText = prefixRange.toString();
+                    rawStart = beforeText.length;
+                    const rangeText =
+                      typeof range.toString === "function" ? range.toString() : raw;
+                    rawEnd = rawStart + rangeText.length;
+                    sourceText = renderedText;
+                  }
+                } catch {
+                  rawStart = undefined;
+                  rawEnd = undefined;
+                  sourceText = matched.text;
+                }
+              }
+              citation = createAssistantCitationFromSelection({
+                environmentId: decoded.environmentId,
+                threadId: decoded.threadId,
+                messageId: decoded.messageId,
+                selectedText: text,
+                sourceText,
+                rawStart,
+                rawEnd,
+              });
+            }
+          }
+        }
+      }
+
+      return { text, citation };
     } catch {
-      return "";
+      return null;
     }
   };
 
   const refreshSelectionQuote = () => {
-    const text = readSelectedText();
-    selectionQuote.set(text === "" ? null : text);
+    selectionQuote.set(readSelectedQuote());
   };
 
   const clearBrowserSelection = () => {
@@ -815,9 +977,17 @@ export function Timeline(props: TimelineProps) {
   };
 
   const quoteSelection = () => {
-    const text = selectionQuote();
-    if (text === null || text === "") return;
-    props.onQuoteText?.({ text, author: "Selection" });
+    const quote = selectionQuote();
+    if (quote === null || quote.text === "") return;
+    if (quote.citation !== null) {
+      if (props.onQuoteCitation !== undefined) {
+        props.onQuoteCitation(quote.citation);
+      } else {
+        props.onQuoteText?.(assistantCitationToPendingQuote(quote.citation));
+      }
+    } else {
+      props.onQuoteText?.({ text: quote.text, author: "Selection" });
+    }
     selectionQuote.set(null);
     clearBrowserSelection();
   };
@@ -825,7 +995,7 @@ export function Timeline(props: TimelineProps) {
   if (props.embedded !== true) {
     cleanup(keymap.bind("mod+f", openSearch, { when: "always" }));
     effect(() => {
-      if (searchOpen() && htmlPreview() === null && previewImage() === null) {
+      if (searchOpen() && !props.citationEditorOpen && htmlPreview() === null && previewImage() === null) {
         return keymap.bind("escape", closeSearch, { when: "always" });
       }
     });
@@ -845,7 +1015,7 @@ export function Timeline(props: TimelineProps) {
     if (event.isComposing === true || event.defaultPrevented === true) return;
     const key = (event.key ?? "").toLowerCase();
     if (key === "escape") {
-      if (previewImage() !== null || htmlPreview() !== null) {
+      if (props.citationEditorOpen || previewImage() !== null || htmlPreview() !== null) {
         return;
       }
       if (minimapConsumedEscape) {
@@ -922,6 +1092,7 @@ export function Timeline(props: TimelineProps) {
       searchQuery.set("");
       activeMatchIndex.set(0);
       selectionQuote.set(null);
+      citationNotice.set(null);
       expandedWorkGroups.set({});
       highlightedItemId.set(null);
       minimapVisibleStart.set(null);
@@ -944,6 +1115,8 @@ export function Timeline(props: TimelineProps) {
       itemRefs.clear();
       lastRequestedKey = null;
       lastJumpCursorId = null;
+      lastCitationKey = null;
+      lastCitationCursorId = null;
       lastScrolledSearchKey = null;
     }
   });
@@ -1159,6 +1332,96 @@ export function Timeline(props: TimelineProps) {
     props.onClearRequestedItem?.();
   });
 
+  effect(() => {
+    const req = props.requestedCitation ?? null;
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    const currentDetail = detail();
+    const list = items();
+    const isLoading = loadingEarlier();
+
+    if (req === null) {
+      lastCitationKey = null;
+      lastCitationCursorId = null;
+      return;
+    }
+    if (
+      envId === null ||
+      threadId === null ||
+      currentDetail === null ||
+      currentDetail.thread.id !== threadId
+    ) {
+      return;
+    }
+    if (req.citation.environmentId !== envId || req.citation.threadId !== threadId) {
+      citationNotice.set({
+        tone: "warning",
+        message: "Cited source belongs to a different thread or environment.",
+      });
+      props.onClearRequestedCitation?.();
+      return;
+    }
+
+    const requestKey = `${envId}:${threadId}:${req.citation.messageId}:${req.activation}`;
+    if (requestKey !== lastCitationKey) {
+      lastCitationKey = requestKey;
+      lastCitationCursorId = null;
+    }
+
+    const matched = list.find((entry) => entry.id === req.citation.messageId);
+    if (matched !== undefined) {
+      stickToBottom.set(false);
+      if (matched.type === "assistant_message") {
+        citationNotice.set(
+          citationMatchesMessageText(matched.text, req.citation)
+            ? null
+            : {
+                tone: "warning",
+                message:
+                  "Cited passage changed or could not be matched exactly; scrolled to its source message.",
+              },
+        );
+      } else {
+        citationNotice.set({
+          tone: "warning",
+          message: "Cited source is no longer an assistant message.",
+        });
+      }
+      clearHighlightTimer();
+      highlightedItemId.set(matched.id);
+      highlightTimer = setTimeout(() => {
+        highlightTimer = null;
+        if (highlightedItemId() === matched.id) {
+          highlightedItemId.set(null);
+        }
+      }, 2500);
+      clearRequestedScrollTimer();
+      requestedScrollTimer = setTimeout(() => {
+        requestedScrollTimer = null;
+        itemRefs.get(matched.id)?.reveal({ vertical: "center", animated: true });
+      }, 0);
+      props.onClearRequestedCitation?.();
+      return;
+    }
+
+    if (isLoading) return;
+    const currentCursor = currentDetail.earliestLoadedItemId ?? list[0]?.id ?? "";
+    if (
+      currentDetail.hasEarlierItems === true &&
+      loadEarlierError() === null &&
+      currentCursor !== lastCitationCursorId
+    ) {
+      lastCitationCursorId = currentCursor;
+      void loadEarlier(req.citation.messageId);
+      return;
+    }
+    citationNotice.set({
+      tone: "warning",
+      message: "Cited source message is no longer available in this thread.",
+    });
+    props.onClearRequestedCitation?.();
+  });
+
   const jumpToLatest = () => {
     pendingPaginationAnchor = null;
     stickToBottom.set(true);
@@ -1360,6 +1623,19 @@ export function Timeline(props: TimelineProps) {
             </View>
           </If>
 
+          <If when={citationNotice()}>
+            {(notice) => (
+              <View class="mb-4" testID="timeline-citation-notice">
+                <UiErrorBanner
+                  tone={notice().tone}
+                  message={notice().message}
+                  actionLabel="Dismiss"
+                  onAction={() => citationNotice.set(null)}
+                />
+              </View>
+            )}
+          </If>
+
           <If when={thread()?.status === "interrupted"}>
             <View class="mb-4 flex-row items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
               <View class="mt-1.5 size-1.5 shrink-0 rounded-full bg-amber-500" />
@@ -1480,12 +1756,15 @@ export function Timeline(props: TimelineProps) {
                       >
                         <NonWorkTimelineItem
                           item={item}
+                          environmentId={computed(() => props.registry.activeEnvironmentId())}
+                          threadId={targetThreadId}
                           groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
                           groupedWithNext={computed(() => entry().groupedWithNext)}
                           isLatestAssistant={computed(() => entry().isLatestAssistant)}
                           onOpenFile={props.onOpenFile}
                           onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                           onQuoteText={props.onQuoteText}
+                          onQuoteCitation={props.onQuoteCitation}
                           resolveImageSrc={resolveAttachmentImageSrc}
                           onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
                           runsById={runsById}
@@ -1558,6 +1837,9 @@ export function Timeline(props: TimelineProps) {
           >
             <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
             <Text class="shrink-0 text-xs font-medium text-foreground">Quote selection</Text>
+            <If when={selectionQuote()?.citation !== null}>
+              <UiBadge label="Assistant" tone="accent" testID="timeline-quote-source-badge" />
+            </If>
             <Text class="max-w-64 truncate text-xs text-muted-foreground">
               {selectionPreview()}
             </Text>
@@ -1742,12 +2024,15 @@ function WorkGroupView(props: {
 
 function NonWorkTimelineItem(props: {
   item: Accessor<NonWorkLogItem>;
+  environmentId: Accessor<string | null>;
+  threadId: Accessor<ThreadId | null>;
   groupedWithPrevious: Accessor<boolean>;
   groupedWithNext: Accessor<boolean>;
   isLatestAssistant: Accessor<boolean>;
   onOpenFile: ((path: string) => void) | undefined;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
+  onQuoteCitation: ((citation: AssistantCitation) => void) | undefined;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewImage: (attachment: ChatAttachment, src: string) => void;
   runsById: Accessor<Map<RunId, RunRecord>>;
@@ -1771,11 +2056,14 @@ function NonWorkTimelineItem(props: {
       <If when={props.item().type === "assistant_message"}>
         <AssistantMessageRow
           item={props.item as Accessor<AssistantMessageItem>}
+          environmentId={props.environmentId}
+          threadId={props.threadId}
           isLatest={props.isLatestAssistant}
           runsById={props.runsById}
           onOpenFile={props.onOpenFile}
           onOpenHtmlPreview={props.onOpenHtmlPreview}
           onQuoteText={props.onQuoteText}
+          onQuoteCitation={props.onQuoteCitation}
           showFork={props.showFork}
           forking={props.forking}
           onFork={props.onFork}
@@ -1947,16 +2235,45 @@ function UserMessageRow(props: {
 
 function AssistantMessageRow(props: {
   item: Accessor<AssistantMessageItem>;
+  environmentId: Accessor<string | null>;
+  threadId: Accessor<ThreadId | null>;
   isLatest: Accessor<boolean>;
   runsById: Accessor<Map<RunId, RunRecord>>;
   onOpenFile: ((path: string) => void) | undefined;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
+  onQuoteCitation: ((citation: AssistantCitation) => void) | undefined;
   showFork: boolean;
   forking: boolean;
   onFork: () => void;
 }) {
   const streaming = computed(() => props.item().streaming);
+  const sourceTestId = computed(() => {
+    const envId = props.environmentId();
+    const threadId = props.threadId();
+    if (envId === null || threadId === null) return undefined;
+    return encodeAssistantCitationSourceTestId(envId, threadId, props.item().id);
+  });
+  const quoteResponse = () => {
+    const envId = props.environmentId();
+    const threadId = props.threadId();
+    if (props.onQuoteCitation !== undefined && envId !== null && threadId !== null) {
+      const citation = createAssistantCitationFromMessage({
+        environmentId: envId,
+        threadId,
+        messageId: props.item().id,
+        messageText: props.item().text,
+      });
+      if (citation !== null) {
+        props.onQuoteCitation(citation);
+        return;
+      }
+    }
+    props.onQuoteText?.({
+      text: props.item().text.slice(0, 400),
+      author: "Assistant",
+    });
+  };
   const hovered = signal(false);
   const copied = signal(false);
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2017,16 +2334,18 @@ function AssistantMessageRow(props: {
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
     >
-      <TimelineMarkdown
-        markdown={props.item().text}
-        streaming={streaming()}
-        streamingCaret={
-          streaming() ? <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" /> : undefined
-        }
-        onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
-        onOpenHtmlPreview={props.onOpenHtmlPreview}
-        onCopyText={writeTextToBrowserClipboard}
-      />
+      <View class="min-w-0" testID={sourceTestId()}>
+        <TimelineMarkdown
+          markdown={props.item().text}
+          streaming={streaming()}
+          streamingCaret={
+            streaming() ? <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" /> : undefined
+          }
+          onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+          onOpenHtmlPreview={props.onOpenHtmlPreview}
+          onCopyText={writeTextToBrowserClipboard}
+        />
+      </View>
       <If when={!streaming()}>
         <View
           class={
@@ -2042,17 +2361,12 @@ function AssistantMessageRow(props: {
             onPress={copyResponse}
             testID={`copy-assistant-${props.item().id}`}
           />
-          <If when={props.onQuoteText !== undefined}>
+          <If when={props.onQuoteCitation !== undefined || props.onQuoteText !== undefined}>
             <UiIconButton
               icon="quote"
               size="xs"
               accessibilityLabel="Quote response"
-              onPress={() =>
-                props.onQuoteText?.({
-                  text: props.item().text.slice(0, 400),
-                  author: "Assistant",
-                })
-              }
+              onPress={quoteResponse}
               testID={`quote-assistant-${props.item().id}`}
             />
           </If>

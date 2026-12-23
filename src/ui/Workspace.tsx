@@ -16,6 +16,16 @@ import { PairingDialog } from "./PairingDialog";
 import { RightPanel } from "./RightPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
+import { PendingAssistantCitationBar } from "./AssistantCitation";
+import {
+  assistantCitationContextKey,
+  assistantCitationToPendingQuote,
+  pruneCitationsForEnvironment,
+  resolveAssistantCitationSourceStatus,
+  withAssistantCitationComment,
+  type AssistantCitation,
+  type AssistantCitationJumpRequest,
+} from "./assistantCitations";
 import { Timeline, type QuotedSnippet } from "./Timeline";
 import { UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
@@ -212,17 +222,113 @@ export function Workspace(props: WorkspaceProps) {
   const requestedSubagentId = signal<ThreadId | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
   let focusedEditor: InputRef | null = null;
-  const pendingQuote = signal<QuotedSnippet | null>(null);
+  let citationActivationCounter = 0;
+  const citationsByContext = signal<Record<string, AssistantCitation>>({});
+  const plainQuote = signal<QuotedSnippet | null>(null);
+  const requestedCitation = signal<AssistantCitationJumpRequest | null>(null);
+  const citationEditorOpen = signal(false);
+
+  const activeCitationContext = computed(() =>
+    assistantCitationContextKey(registry.activeEnvironmentId(), registry.activeThreadId()),
+  );
+  const activeCitation = computed<AssistantCitation | null>(() => {
+    const key = activeCitationContext();
+    if (key === null) return null;
+    return citationsByContext()[key] ?? null;
+  });
+  const pendingQuote = computed<(QuotedSnippet & { onConsumed?: () => void }) | null>(() => {
+    const citation = activeCitation();
+    const key = activeCitationContext();
+    if (citation !== null && key !== null) return {
+      ...assistantCitationToPendingQuote(citation),
+      onConsumed: () => {
+        // A late receipt can consume only the exact revision that was sent.
+        if (citationsByContext()[key] !== citation) return;
+        if (activeCitationContext() === key) return clearActiveQuote();
+        citationsByContext.update(prev => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      },
+    };
+    return plainQuote();
+  });
+  const activeCitationSourceStatus = computed(() => {
+    const citation = activeCitation();
+    if (citation === null) return "missing" as const;
+    const store = registry.activeStore();
+    const detail = store?.getThreadDetail(citation.threadId) ?? null;
+    return resolveAssistantCitationSourceStatus(
+      citation,
+      detail?.items ?? [],
+      detail?.hasEarlierItems === true,
+    );
+  });
+
+  const setActiveCitation = (citation: AssistantCitation) => {
+    const key = assistantCitationContextKey(citation.environmentId, citation.threadId);
+    if (key === null) return;
+    if (key === activeCitationContext()) {
+      plainQuote.set(null);
+    }
+    citationsByContext.update((prev) => ({ ...prev, [key]: citation }));
+  };
+
+  const clearActiveQuote = () => {
+    const key = activeCitationContext();
+    if (key !== null && key in citationsByContext()) {
+      citationsByContext.update((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+    plainQuote.set(null);
+    requestedCitation.set(null);
+    citationEditorOpen.set(false);
+  };
+
+  const updateActiveCitationComment = (comment: string) => {
+    const key = activeCitationContext();
+    const current = activeCitation();
+    if (key === null || current === null) return;
+    const updated = withAssistantCitationComment(current, comment);
+    citationsByContext.update((prev) => ({ ...prev, [key]: updated }));
+  };
+
+  const jumpToCitationSource = (citation: AssistantCitation) => {
+    citationActivationCounter += 1;
+    requestedCitation.set({ citation, activation: citationActivationCounter });
+  };
+
+  const writeCitationToClipboard = (text: string): Promise<unknown> | null => {
+    const nav = (globalThis as { navigator?: { clipboard?: { writeText?: (value: string) => Promise<unknown> } } }).navigator;
+    const clipboard = nav?.clipboard;
+    const writeText = clipboard?.writeText;
+    if (clipboard === undefined || typeof writeText !== "function") return null;
+    try {
+      return Promise.resolve(writeText.call(clipboard, text));
+    } catch {
+      return null;
+    }
+  };
+
   effect(() => {
     registry.activeEnvironmentId();
     registry.activeThreadId();
-    pendingQuote.set(null);
+    plainQuote.set(null);
+    requestedCitation.set(null);
+    citationEditorOpen.set(false);
   });
   let previousEnvironments = new Set<string>();
   effect(() => {
     const current = new Set(registry.environments().map(entry => entry.environmentId));
     for (const id of previousEnvironments) {
-      if (!current.has(id)) clearComposerCache(registry, id);
+      if (!current.has(id)) {
+        clearComposerCache(registry, id);
+        citationsByContext.update((prev) => pruneCitationsForEnvironment(prev, id));
+      }
     }
     previousEnvironments = current;
   });
@@ -334,7 +440,8 @@ export function Workspace(props: WorkspaceProps) {
         !commandPaletteOpen() &&
         !settingsOpen() &&
         !pairingOpen() &&
-        !handoffOpen()
+        !handoffOpen() &&
+        !citationEditorOpen()
       ) {
         const envId = registry.activeEnvironmentId();
         const thread = activeThread();
@@ -471,19 +578,49 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenFile={openFileInInspector}
                 onOpenSubagent={openSubagentInInspector}
                 focusedEditor={() => focusedEditor}
-                onQuoteText={(quote) => pendingQuote.set(quote)}
+                onQuoteText={(quote) => {
+                  const key = activeCitationContext();
+                  if (key !== null && key in citationsByContext()) {
+                    citationsByContext.update((prev) => {
+                      const next = { ...prev };
+                      delete next[key];
+                      return next;
+                    });
+                  }
+                  citationEditorOpen.set(false);
+                  plainQuote.set(quote);
+                }}
+                citationEditorOpen={citationEditorOpen()}
+                onQuoteCitation={setActiveCitation}
                 requestedItemId={requestedItemId()}
                 onClearRequestedItem={() => requestedItemId.set(null)}
+                requestedCitation={requestedCitation()}
+                onClearRequestedCitation={() => requestedCitation.set(null)}
               />
               <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
                 <MainSubagentStatus registry={registry} />
               </If>
               <ApprovalBar registry={registry} />
+              <If when={activeCitation()}>
+                {(citation) => (
+                  <PendingAssistantCitationBar
+                    citation={citation()}
+                    sourceStatus={activeCitationSourceStatus()}
+                    editorOpen={citationEditorOpen()}
+                    onEditorOpenChange={(open) => citationEditorOpen.set(open)}
+                    onJumpToSource={jumpToCitationSource}
+                    onSaveComment={updateActiveCitationComment}
+                    onCopyCitation={writeCitationToClipboard}
+                    onRemove={clearActiveQuote}
+                    onRestoreFocus={() => focusedEditor?.focus()}
+                  />
+                )}
+              </If>
               <ChatComposer
                 registry={registry}
                 onEditorFocus={(editor) => { focusedEditor = editor; }}
                 pendingQuote={pendingQuote()}
-                onClearQuote={() => pendingQuote.set(null)}
+                onClearQuote={clearActiveQuote}
               />
             </If>
 

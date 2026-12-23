@@ -31,6 +31,7 @@ use crate::projection::{
 };
 use crate::settings_store::SettingsStore;
 use crate::streams::{ShellStream, ShellSubscription, ThreadStream, ThreadSubscription};
+use crate::thread_title;
 use crate::workspace_hooks::CheckpointEngine;
 
 const MAX_PORTABLE_ITEMS: usize = 100;
@@ -3693,37 +3694,6 @@ fn parse_compact_command(text: &str) -> Option<Option<String>> {
     None
 }
 
-fn derive_auto_title(text: &str) -> Option<String> {
-    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let stripped = if let Some(rest) = first_line.strip_prefix("/goal") {
-        if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
-            rest.trim()
-        } else {
-            first_line
-        }
-    } else {
-        first_line
-    };
-    let clean = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() {
-        return None;
-    }
-    let capped: String = clean.chars().take(60).collect();
-    let title = capped.trim_end();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title.to_owned())
-    }
-}
-
-fn should_auto_title(title: &str) -> bool {
-    let trimmed = title.trim();
-    trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("New thread")
-        || trimmed.eq_ignore_ascii_case("Untitled")
-}
-
 fn goal_status_label(status: ThreadGoalStatus) -> &'static str {
     match status {
         ThreadGoalStatus::Active => "active",
@@ -4500,10 +4470,31 @@ fn build_command(
                 .cloned()
                 .or(link_origin)
                 .or_else(|| caller_link_origin.cloned());
+            let initial_text = initial_text.filter(|s| !s.trim().is_empty());
+            let mut effective_title = title;
+            if let Some(text) = initial_text.as_deref()
+                && thread_title::should_auto_title_on_create(
+                    &effective_title,
+                    SettingsStore::get_server_settings(tx)?.auto_title_enabled,
+                    created_by,
+                    creation_source,
+                )
+                && let Some(derived) = thread_title::derive_auto_title(text, &[])
+            {
+                effective_title = derived;
+                thread_title::set_title_origin(tx, &thread_id, thread_title::TitleOrigin::Auto, &now)?;
+            } else if !thread_title::is_placeholder_thread_title(&effective_title) {
+                thread_title::set_title_origin(
+                    tx,
+                    &thread_id,
+                    thread_title::TitleOrigin::Manual,
+                    &now,
+                )?;
+            }
             let mut thread = ThreadShell {
                 id: thread_id.clone(),
                 project_id,
-                title,
+                title: effective_title,
                 created_by,
                 creation_source,
                 provider_instance_id: model_selection.instance_id.clone(),
@@ -4538,7 +4529,7 @@ fn build_command(
             )];
             let mut effects = Vec::new();
 
-            if let Some(text) = initial_text.filter(|s| !s.trim().is_empty()) {
+            if let Some(text) = initial_text {
                 let run_id = RunId::generate();
                 let run = RunRecord {
                     id: run_id.clone(),
@@ -4635,9 +4626,6 @@ fn build_command(
                     error: err,
                 });
             }
-            if let Some(new_title) = title {
-                thread.title = new_title;
-            }
             if let Some(pinned) = pinned {
                 if pinned {
                     if let Some(err) = check_thread_not_archived(&thread) {
@@ -4654,6 +4642,15 @@ fn build_command(
                 } else {
                     thread.pinned_at = None;
                 }
+            }
+            if let Some(new_title) = title {
+                thread.title = new_title;
+                thread_title::set_title_origin(
+                    tx,
+                    &thread_id,
+                    thread_title::TitleOrigin::Manual,
+                    &now,
+                )?;
             }
             if let Some(selection) = model_selection {
                 thread.provider_instance_id = selection.instance_id.clone();
@@ -4785,7 +4782,18 @@ fn build_command(
                 .cloned()
                 .or_else(|| source.link_origin.clone())
                 .or_else(|| caller_link_origin.cloned());
+            let explicit_non_placeholder_title = title
+                .as_deref()
+                .is_some_and(|candidate| !thread_title::is_placeholder_thread_title(candidate));
             let fork_title = title.unwrap_or_else(|| format!("{} (fork)", source.title));
+            if explicit_non_placeholder_title {
+                thread_title::set_title_origin(
+                    tx,
+                    &new_thread_id,
+                    thread_title::TitleOrigin::Manual,
+                    &now,
+                )?;
+            }
             let item_count = copied_items.len() as u32;
             let latest_message_preview = copied_items.iter().rev().find_map(turn_item_preview);
             let thread = ThreadShell {
@@ -5350,7 +5358,6 @@ fn build_command(
                 });
             }
 
-            let thread_was_empty = thread.item_count == 0;
             let mut goal_set_objective: Option<String> = None;
             if attachments.is_empty() {
                 if let Some(goal_cmd) = parse_goal_command(&text) {
@@ -5539,14 +5546,11 @@ fn build_command(
                 });
                 thread.item_count = thread.item_count.saturating_add(1);
             }
-            if thread_was_empty
-                && should_auto_title(&thread.title)
-                && SettingsStore::get_server_settings(tx)
-                    .map(|settings| settings.auto_title_enabled)
-                    .unwrap_or(true)
-                && let Some(title) = derive_auto_title(&text)
+            if thread_title::should_auto_title_on_message(tx, &thread, created_by, creation_source)?
+                && let Some(title) = thread_title::derive_auto_title(&text, &attachments)
             {
                 thread.title = title;
+                thread_title::set_title_origin(tx, &thread_id, thread_title::TitleOrigin::Auto, &now)?;
             }
             if created_by == Actor::User {
                 ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;

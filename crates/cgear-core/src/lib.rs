@@ -7,6 +7,7 @@ pub mod persistence;
 pub mod projection;
 pub mod settings_store;
 pub mod streams;
+mod thread_title;
 pub mod workspace_hooks;
 
 pub use attachments::{AttachmentStore, MAX_ATTACHMENT_BYTES, is_valid_attachment_id};

@@ -47,7 +47,7 @@ export async function checkComposer({ baseUrl, code, evidenceDir, record, handof
     }
     await page.getByLabel("New thread", { exact: true }).first().click();
     const input = page.getByPlaceholder(/^Ask anything/);
-    const send = page.getByLabel("Send message", { exact: true });
+    const send = page.getByLabel("Send message (Enter)", { exact: true });
     const draft = "audit unsent draft";
     await input.fill(draft);
     const catalogUrl = baseUrl + "/api/providers";

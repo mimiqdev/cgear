@@ -145,6 +145,14 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     await page.keyboard.press("Escape");
     await page.getByTestId("html-preview-source").waitFor({ state: "hidden" });
     record("html-preview", await search.isVisible(), "Escape dismisses preview without closing search");
+    await page.getByTestId(/^quote-assistant-/).last().click();
+    await page.getByTestId("citation-chip-edit-comment").click();
+    await page.getByPlaceholder("Add an optional comment…").fill("Follow up here");
+    await page.getByTestId("citation-comment-save").click();
+    await page.getByTestId("citation-chip-comment-badge").waitFor();
+    await page.getByTestId("citation-chip-jump").click();
+    await page.getByTestId("citation-chip-remove").click();
+    record("citation-comment", await search.isVisible(), "edited, followed and removed citation while searching");
     await search.press("Escape");
     await page.getByTestId("timeline-search-bar").waitFor({ state: "hidden" });
     await page.waitForFunction(el => document.activeElement === el, await editor.elementHandle());
@@ -177,6 +185,39 @@ export async function checkApproval({ baseUrl, codes, evidenceDir, record }) {
     const task = (await detail()).delegatedTasks.find(t => t.taskId === taskId);
     record("subagent-stop", cancellations === 1 && task.status === "cancelled",
       "cancel commands=" + cancellations + ", task=" + task.status);
+
+    const queueThread = "thr_" + crypto.randomUUID();
+    const base = { threadId: queueThread, createdBy: "user", creationSource: "client" };
+    await request("rpc/dispatch", {
+      ...base, type: "threadCreate", commandId: crypto.randomUUID(), projectId, title: "New thread",
+      modelSelection: { instanceId: "pi", model: "default", options: [] },
+      runtimeMode: "approval-required", interactionMode: "default", initialText: "# Keep running",
+    });
+    const queueDetail = () => request("threads/" + queueThread);
+    const auto = (await queueDetail()).thread.title;
+    await page.getByTestId("thread-" + queueThread).click();
+    await request("rpc/dispatch", {
+      type: "threadUpdate", commandId: crypto.randomUUID(), threadId: queueThread, title: "Untitled",
+    });
+    const queuedId = crypto.randomUUID();
+    await request("rpc/dispatch", {
+      ...base, type: "runSendMessage", commandId: crypto.randomUUID(), runId: queuedId,
+      text: "Original draft", queueIfRunning: true,
+    });
+    record("thread-title", auto === "Keep running" && (await queueDetail()).thread.title === "Untitled",
+      "derived initial title and retained explicit rename");
+    const edit = page.getByTestId("queued-edit-" + queuedId);
+    await edit.click();
+    const field = page.getByTestId("queued-edit-input-" + queuedId).locator("textarea, input");
+    await field.fill("Edited draft");
+    await page.getByTestId("queued-edit-save-" + queuedId).click();
+    await page.getByTestId("queued-edit-undo").waitFor();
+    const queuedText = async () => (await queueDetail()).items.find(item => item.runId === queuedId).text;
+    const updated = await queuedText();
+    await page.getByTestId("queued-edit-undo").click();
+    await page.getByTestId("queued-edit-undo-banner").waitFor({ state: "hidden" });
+    record("queue-undo", updated === "Edited draft" && await queuedText() === "Original draft",
+      "saved and restored the same queued run");
   } finally {
     for (const [index, page] of pages.entries()) {
       await page.screenshot({ path: path.join(evidenceDir, "approval-end-" + index + ".png") });

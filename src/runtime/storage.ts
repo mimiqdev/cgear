@@ -765,7 +765,7 @@ export async function saveEnvironment(environment: SavedEnvironment): Promise<vo
 async function clearDraftsForEnvironmentUnlocked(environmentId: EnvironmentId): Promise<void> {
   const drafts = await readDrafts();
   const prefix = draftPrefix(environmentId);
-  const composerPrefixes = ["stash", "history", "selection"].map(
+  const composerPrefixes = ["stash", "history", "selection", "queuedEdits"].map(
     kind => `cgear.composer.${kind}.${prefix}`,
   );
   const keys = await Storage.keys();
