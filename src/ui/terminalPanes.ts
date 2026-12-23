@@ -1,3 +1,4 @@
+import { terminalReplayText } from "./terminalReplay";
 import type { TerminalId } from "../contracts";
 
 export const MAX_TERMINALS_PER_GROUP = 4;
@@ -1073,7 +1074,7 @@ export function planTerminalOutputSync(
   const delta = buffer.displayed - cursor.displayed;
   const reset = cursor.terminalId !== terminalId || cursor.replay !== buffer.replay ||
     delta < 0 || delta > buffer.output.length;
-  const text = reset ? buffer.output : buffer.output.slice(buffer.output.length - delta);
+  const text = reset ? terminalReplayText(buffer.output) : buffer.output.slice(buffer.output.length - delta);
   return {
     reset,
     chunks: text ? [text] : [],

@@ -1392,3 +1392,19 @@ test("clears terminal find on pane, thread, environment, generation, access and 
     app.dispose();
   }
 });
+
+test("replaying a cursor query stays silent while a live query receives one reply", async () => {
+  const app = await openTerminalFixture();
+  try {
+    await app.press("id:terminal-new");
+    await app.waitFor("id:terminal-surface-term-1");
+    await app.press("id:fix-device-query");
+    await app.waitUntil(() => app.texts().some(text => text.includes("device query")));
+    expect(app.texts("id:fix-inputs")[0] ?? "").toBe("");
+    await app.press("id:fix-device-query");
+    await app.waitUntil(() => (app.texts("id:fix-inputs")[0] ?? "").includes("R"));
+    expect(app.texts("id:fix-inputs")[0]!.split("term-1:").length).toBe(2);
+  } finally {
+    app.dispose();
+  }
+});

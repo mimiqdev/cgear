@@ -432,6 +432,9 @@ export function TerminalTabFixture() {
         </Button>
       </View>
 
+      <Button testID="fix-device-query" onPress={() => emit("term-1", "device query\x1b[6n")}>
+        <Text>Device query</Text>
+      </Button>
       <Text testID="fix-log" class="text-[10px] font-mono text-muted-foreground">
         {log().join(" || ")}
       </Text>

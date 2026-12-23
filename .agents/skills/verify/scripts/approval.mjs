@@ -21,6 +21,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const prFrames = [];
     const progressFrames = [];
     const terminalArrows = [];
+    const cursorReplies = [];
+    const cursorChecks = new Set();
     const terminalSizes = [];
     const creations = [];
     let primarySocket;
@@ -41,6 +43,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
           if (frame.type === "subscribeCommandOutput" || frame.type === "unsubscribeCommandOutput") {
             outputSubscriptions.push(frame);
           }
+          if (frame.type === "terminalInput" && /^\x1b\[\d+;\d+R$/.test(frame.data)) cursorReplies.push(frame.terminalId);
           if (frame.type === "terminalResize") terminalSizes.push(frame);
           if (frame.type === "terminalInput" && ["\x1b[1;5D", "\x1b[D"].includes(frame.data)) {
             terminalArrows.push(frame);
@@ -63,6 +66,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         });
         server.onMessage(message => {
           const frame = JSON.parse(message.toString());
+          if (frame.type === "terminalOutput" && frame.data.includes("A73_cursor_done")) cursorChecks.add(frame.terminalId);
           if (frame.type === "gitActionProgress") progressFrames.push({ frame, page });
           if (page === pages[0] && frame.type === "pullRequestStatus") prFrames.push(frame);
           if (page === pages[0] && frame.type === "vcsBranch") branchFrames.push(frame);
@@ -888,6 +892,13 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         const restoredSize = await measureTerminal("reset", largerFont);
         record("terminal-font", largerFont[0] < initialSize[0] && restoredSize.join() === initialSize.join(),
           JSON.stringify({initialSize, largerFont, restoredSize}));
+        const repliesForPane = () => cursorReplies.filter(id => id === activeId).length;
+        const beforeQuery = repliesForPane();
+        await surfaces.first().click();
+        await client.keyboard.type("stty -echo -icanon min 0 time 10; printf '\\033[6n'; dd bs=128 count=1 >/dev/null 2>&1; stty sane; printf '%s%s\\n' A73_ cursor_done");
+        await client.keyboard.press("Enter");
+        for (let n = 0; n < 150 && !cursorChecks.has(activeId); n++) await client.waitForTimeout(20);
+        const afterQuery = repliesForPane();
         const desktop = client.viewportSize();
         await client.setViewportSize({width: 390, height: 844});
         await client.getByTestId("inspector-tab-terminal").waitFor({state: "hidden"});
@@ -909,6 +920,8 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await surfaces.first().waitFor();
         await client.getByTestId("terminal-split-vertical").click();
         await surfaces.nth(1).waitFor();
+        record("terminal-query-replay", cursorChecks.has(activeId) && afterQuery === beforeQuery + 1 &&
+          repliesForPane() === afterQuery, "cursor replies before/live/after remount " + [beforeQuery, afterQuery, repliesForPane()]);
         const ids = await surfaces.evaluateAll(nodes => nodes.map(n => n.dataset.testid.slice("terminal-surface-".length)));
         const paneHeights = () => surfaces.evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().height));
         const initialHeights = await paneHeights();
