@@ -1570,7 +1570,10 @@ pub fn git_pull(root_path: impl AsRef<Path>) -> Result<GitOperationResult> {
 
 /// Push the current branch to its upstream (optionally setting upstream first).
 pub fn git_push(root_path: impl AsRef<Path>, set_upstream: bool) -> Result<GitOperationResult> {
-    let root = root_path.as_ref();
+    push_branch(root_path.as_ref(), set_upstream, None)
+}
+
+pub(crate) fn push_branch(root: &Path, set_upstream: bool, pr_head: Option<&str>) -> Result<GitOperationResult> {
     if !is_git_worktree(root) {
         return Ok(GitOperationResult {
             ok: false,
@@ -1584,7 +1587,7 @@ pub fn git_push(root_path: impl AsRef<Path>, set_upstream: bool) -> Result<GitOp
     }
     let branch = current_branch(root);
     let commit = current_head(root);
-    let owned_args: Vec<String> = if set_upstream {
+    let owned_args: Vec<String> = if set_upstream || pr_head.is_some() {
         let Some(ref branch_name) = branch else {
             return Ok(GitOperationResult {
                 ok: false,
@@ -1607,7 +1610,26 @@ pub fn git_push(root_path: impl AsRef<Path>, set_upstream: bool) -> Result<GitOp
                 commit,
             });
         };
-        vec!["push".to_owned(), "--set-upstream".to_owned(), remote, branch_name.clone()]
+        let mut args = vec!["push".to_owned()];
+        if let Some(head) = pr_head {
+            if head != branch_name {
+                bail!("Branch changed before pull request push.");
+            }
+            // Never redirect a configured fork push to the primary remote.
+            for key in [format!("branch.{head}.pushRemote"), "remote.pushDefault".into(), format!("branch.{head}.remote")] {
+                if let Ok(configured) = run_git_stdout(root, &["config", "--get", &key]) {
+                    if configured != remote {
+                        bail!("Push remote differs from the pull request remote. Review the remotes before continuing.");
+                    }
+                    break;
+                }
+            }
+        }
+        if set_upstream || upstream_ref(root).is_none() {
+            args.push("--set-upstream".into());
+        }
+        args.extend(["--".into(), remote, format!("refs/heads/{branch_name}:refs/heads/{branch_name}")]);
+        args
     } else {
         vec!["push".to_owned()]
     };

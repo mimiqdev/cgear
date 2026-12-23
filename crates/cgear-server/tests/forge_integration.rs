@@ -190,6 +190,7 @@ if [[ "$1" == "pr" && "$2" == "view" ]]; then
   exit 0
 fi
 if [[ "$1" == "pr" && "$2" == "create" ]]; then
+  printf '%s\n' "$@" >> "$STATE_FILE.create-args"
   echo "https://github.com/acme/studio/pull/101"
   exit 0
 fi
@@ -504,6 +505,74 @@ exit 1
         .await
         .expect("list watches");
     assert_eq!(listed["watches"][0]["active"], false);
+
+    // Keep the synthetic GitHub fetch URL for driver selection. Only the local
+    // bare repository can receive pushes and the CLI is a recording fixture.
+    let _protocol = EnvGuard::set("GIT_ALLOW_PROTOCOL", "file");
+    let destination = dir.path().join("destination.git");
+    let git = |args: &[&str]| {
+        let output = Command::new("git").current_dir(&repo_dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "--bare", destination.to_str().unwrap()]);
+    git(&["remote", "set-url", "--push", "origin", destination.to_str().unwrap()]);
+    git(&["switch", "-c", "main"]);
+    git(&["push", "origin", "main"]);
+    let base = git(&["rev-parse", "main"]);
+    std::fs::write(repo_dir.join("hello.txt"), "selected\n").unwrap();
+    std::fs::write(repo_dir.join("later"), "not selected\n").unwrap();
+    git(&["add", "later"]);
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    snapshot["headRefName"] = json!("feature/ship");
+    std::fs::write(&state_file, snapshot.to_string()).unwrap();
+    let log = state_file.with_extension("json.create-args");
+    std::fs::write(&log, "").unwrap();
+    let endpoint = format!("/api/threads/{thread_id}/vcs/stacked-action");
+    let (status, result) = http_json(addr, "POST", &endpoint, Some(&bearer),
+        Some(&json!({"action":"commit_push_pr","featureBranch":true,"expectedBranch":"main",
+            "filePaths":["hello.txt"],"message":"Ship","prBase":"main"}))).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["pullRequest"]["headBranch"], "feature/ship");
+    let args = std::fs::read_to_string(&log).unwrap();
+    assert!(args.contains("--head\nfeature/ship\n"), "{args}");
+    assert!(args.contains("--base\nmain\n"));
+    let remote_ref = |name| git(&["--git-dir", destination.to_str().unwrap(), "rev-parse", name]);
+    assert_eq!(remote_ref("main"), base);
+    assert_eq!(remote_ref("feature/ship"), result["commit"].as_str().unwrap());
+    assert_eq!(git(&["diff","--cached","--name-only"]), "later");
+    let (status, retry) = http_json(addr, "POST", &endpoint, Some(&bearer),
+        Some(&json!({"action":"commit_push_pr","expectedBranch":"feature/ship","prBase":"main",
+            "resume":{"step":"pull_request","commit":result["commit"]}}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(std::fs::read_to_string(log).unwrap(), args);
+    assert_eq!(git(&["rev-parse","HEAD"]), remote_ref("feature/ship"));
+
+    // A branch tracking main under push.default=upstream must still publish
+    // its own name for a PR, without retargeting its configured upstream.
+    git(&["config", "push.default", "upstream"]);
+    git(&["branch", "--set-upstream-to=origin/main"]);
+    std::fs::write(repo_dir.join("hello.txt"), "next change\n").unwrap();
+    let (status, next) = http_json(addr, "POST", &endpoint, Some(&bearer),
+        Some(&json!({"action":"commit_push_pr","expectedBranch":"feature/ship",
+            "filePaths":["hello.txt"],"message":"Next","prBase":"main"}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(next["ok"], true, "{next}");
+    assert_eq!(remote_ref("main"), base);
+    assert_eq!(remote_ref("feature/ship"), next["commit"].as_str().unwrap());
+    assert_eq!(git(&["rev-parse","--abbrev-ref","@{u}"]), "origin/main");
+
+    git(&["config", "remote.pushDefault", "elsewhere"]);
+    let (status, blocked) = http_json(addr, "POST", &endpoint, Some(&bearer),
+        Some(&json!({"action":"commit_push_pr","expectedBranch":"feature/ship",
+            "message":"Later","prBase":"main"}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(blocked["ok"], false);
+    assert!(blocked["error"].as_str().unwrap().contains("Push remote differs"));
+    assert_eq!(remote_ref("main"), base);
+    assert_eq!(remote_ref("feature/ship"), next["commit"].as_str().unwrap());
 
     server.abort();
 }

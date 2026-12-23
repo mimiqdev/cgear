@@ -138,8 +138,9 @@ pub fn run_with_progress(
             phase = "push";
             report(phase, None);
             guard(root, expected, result.commit.as_deref())?;
-            let mut pushed = vcs::git_push(root, req.feature_branch)?;
-            if !req.feature_branch && !pushed.ok && pushed.error_kind == Some(GitActionErrorKind::NoUpstream) {
+            let pr_head = if req.action == GitStackedAction::CommitPushPr { expected } else { None };
+            let mut pushed = vcs::push_branch(root, req.feature_branch, pr_head)?;
+            if pr_head.is_none() && !req.feature_branch && !pushed.ok && pushed.error_kind == Some(GitActionErrorKind::NoUpstream) {
                 guard(root, expected, result.commit.as_deref())?;
                 pushed = vcs::git_push(root, true)?;
             }
@@ -200,7 +201,7 @@ pub fn run_with_progress(
                 title: title.to_owned(),
                 body: req.pr_body,
                 base: req.pr_base,
-                head: branch.clone(),
+                head: expected.map(str::to_owned),
                 draft: req.draft.unwrap_or(false),
             },
         )?;
