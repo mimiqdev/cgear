@@ -11,18 +11,21 @@ import type {
   PullRequestReviewState,
   PullRequestState,
   RunRecord,
+  ThreadId,
   ThreadGoal,
   ThreadGoalAction,
   ThreadGoalStatus,
   TokenUsage,
 } from "../contracts";
 import { isAuthHttpError, type ClientRegistry } from "../runtime";
+import { ThreadRelationshipsControl } from "./ThreadRelationshipsControl";
 import { ICONS, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked, type Tone } from "./logic";
 import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
 
 export interface ChatHeaderProps {
   registry: ClientRegistry;
+  onOpenSubagent?: (threadId: ThreadId | null) => void;
   inspectorOpen?: boolean;
   onToggleInspector?: () => void;
   onOpenHandoff?: () => void;
@@ -1091,6 +1094,12 @@ export function ChatHeader(props: ChatHeaderProps) {
             onPress={() => props.onOpenCommandPalette?.()}
             testID="header-command-palette"
           />
+          <If when={activeThread() !== null && props.onOpenSubagent !== undefined}>
+            <ThreadRelationshipsControl
+              registry={props.registry}
+              onOpenSubagent={(id) => props.onOpenSubagent?.(id)}
+            />
+          </If>
           <UiIconButton
             icon="panelRight"
             size="sm"

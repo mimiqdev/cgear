@@ -365,7 +365,7 @@ export function Workspace(props: WorkspaceProps) {
   const settingsInitialProjectId = signal<ProjectId | null>(null);
   const openAddProjectCounter = signal(0);
   const requestedFilePath = signal<string | null>(null);
-  const requestedSubagentId = signal<ThreadId | null>(null);
+  const requestedSubagent = signal<{ threadId: ThreadId | null } | null>(null);
   const requestedItemId = signal<TurnItemId | null>(null);
   let citationActivationCounter = 0;
   const citationsByContext = signal<Record<string, AssistantCitation>>({});
@@ -659,8 +659,8 @@ export function Workspace(props: WorkspaceProps) {
     openInspector();
   };
 
-  const openSubagentInInspector = (childThreadId: ThreadId) => {
-    requestedSubagentId.set(childThreadId);
+  const openSubagentInInspector = (childThreadId: ThreadId | null) => {
+    requestedSubagent.set({ threadId: childThreadId });
     openInspector();
   };
 
@@ -1064,6 +1064,7 @@ export function Workspace(props: WorkspaceProps) {
             </If>
 
             <ChatHeader
+              onOpenSubagent={openSubagentInInspector}
               registry={registry}
               inspectorOpen={inspectorOpen()}
               onToggleInspector={toggleInspector}
@@ -1100,7 +1101,6 @@ export function Workspace(props: WorkspaceProps) {
               <Timeline
                 registry={registry}
                 onOpenFile={openFileInInspector}
-                onOpenSubagent={openSubagentInInspector}
                 focusedEditor={() => focusedEditor}
                 onQuoteText={(quote) => {
                   const key = activeCitationContext();
@@ -1211,8 +1211,8 @@ export function Workspace(props: WorkspaceProps) {
                 onResetWidth={resetRightPanelWidth}
                 requestedFilePath={requestedFilePath()}
                 onClearRequestedFile={() => requestedFilePath.set(null)}
-                requestedSubagentId={requestedSubagentId()}
-                onClearRequestedSubagent={() => requestedSubagentId.set(null)}
+                requestedSubagent={requestedSubagent()}
+                onClearRequestedSubagent={() => requestedSubagent.set(null)}
                 onOpenFile={openFileInInspector}
                 storage={storage}
                 sessionCache={panelSessionCache}
@@ -1313,8 +1313,8 @@ export function Workspace(props: WorkspaceProps) {
               onResetWidth={resetRightPanelWidth}
               requestedFilePath={requestedFilePath()}
               onClearRequestedFile={() => requestedFilePath.set(null)}
-              requestedSubagentId={requestedSubagentId()}
-              onClearRequestedSubagent={() => requestedSubagentId.set(null)}
+              requestedSubagent={requestedSubagent()}
+              onClearRequestedSubagent={() => requestedSubagent.set(null)}
               onOpenFile={openFileInInspector}
               storage={storage}
               sessionCache={panelSessionCache}

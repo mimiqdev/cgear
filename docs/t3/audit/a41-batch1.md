@@ -1,5 +1,9 @@
 # 阶段 2：子代理面板（A41 第 1 批）
 
+2026-12-23 线程关系入口调整。直接对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/web/src/components/chat/` 下的 `PanelLayoutControls.tsx`、`ThreadDetailsPanel.tsx`、`ThreadRelationshipsControl.tsx` 与 `ThreadSubagentsPanel.tsx`。C-Gear 采用弹出式详情。右上角方框菜单展示当前环境的父线程、直接分叉及活跃子代理，Previous agents 默认折叠，Subagents 打开完整列表。移除按轮和父轮不在当前页时的两类时间线任务卡。审批栏保留。未扩展远端关系与工作流协议。
+
+`nsh check`、`nsh test`（394 项）与隔离 Chromium `node .agents/skills/verify/scripts/drive.mjs --approval`（64 项）通过。验证任务不占时间线、侧栏打开与停止、历史折叠及分叉往返。证据 `2026-12-23T15-22-53-187Z-0b35a3cd-63cb-4535-b7dd-5bfe7387038c/thread-details.png`。
+
 2026-12-23 主线集成补验（以下保留分支记录）。主视图与侧栏共用状态栏。按客户端隔离停止锁，优先显示当前运行信息。实测侧栏打开子线程、主视图显示 effort、返回父线程、双击停止仅派发一次且服务端任务已取消。保留 C-Gear 子线程跟进输入，工作流分组与远端子代理未覆盖。 使用隔离 Chromium 和模拟 Pi，运行 `node .agents/skills/verify/scripts/drive.mjs --approval`，证据目录 `2026-12-23T12-54-04-271Z-f7087acd-5312-4f77-9194-f18b2156e733`。
 
 - 日期：2026-12-23

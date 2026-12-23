@@ -4,7 +4,6 @@ import { Button, Collapsible, Dialog, Input } from "nsh/base";
 
 import type {
   ChatAttachment,
-  DelegatedTaskRecord,
   FileContent,
   FileWriteRequest,
   FileWriteResult,
@@ -60,7 +59,6 @@ export interface TimelineProps {
   threadId?: ThreadId | null;
   embedded?: boolean;
   onOpenFile?: (path: string) => void;
-  onOpenSubagent?: (childThreadId: ThreadId) => void;
   focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
   onQuoteCitation?: (citation: AssistantCitation) => void;
@@ -88,8 +86,6 @@ type TimelineSegment =
       kind: "work_group";
       key: string;
       items: WorkLogItem[];
-      lastId: string;
-      runId: RunId | null;
       running: boolean;
       hasFailure: boolean;
       summary: string;
@@ -343,15 +339,6 @@ function toolStatusDotClass(status: ToolCallStatus): Record<string, boolean> {
     "bg-red-500": status === "failed",
     "bg-amber-500": status === "declined",
     "bg-muted-foreground/50": status === "pending" || status === "cancelled",
-  };
-}
-
-function delegatedStatusDotClass(workState: DelegatedTaskRecord["workState"]): Record<string, boolean> {
-  return {
-    "bg-sky-500": workState === "working" || workState === "waiting_for_children",
-    "bg-emerald-500": workState === "result_available" || workState === "completed",
-    "bg-red-500": workState === "failed",
-    "bg-muted-foreground/50": workState === "cancelled",
   };
 }
 
@@ -650,16 +637,6 @@ export function Timeline(props: TimelineProps) {
     return map;
   });
 
-  const lastItemIdByRun = computed(() => {
-    const map = new Map<RunId, string>();
-    for (const item of items()) {
-      if (item.runId !== null) {
-        map.set(item.runId, item.id);
-      }
-    }
-    return map;
-  });
-
   const lastAssistantIdByRun = computed(() => {
     const map = new Map<RunId, string>();
     for (const item of items()) {
@@ -679,22 +656,6 @@ export function Timeline(props: TimelineProps) {
       }
     }
     return null;
-  });
-
-  const delegatedTasksByParentRun = computed(() => {
-    const map = new Map<RunId, DelegatedTaskRecord[]>();
-    for (const task of detail()?.delegatedTasks ?? []) {
-      const list = map.get(task.parentRunId) ?? [];
-      list.push(task);
-      map.set(task.parentRunId, list);
-    }
-    return map;
-  });
-
-  const orphanDelegatedTasks = computed<DelegatedTaskRecord[]>(() => {
-    const lastIds = lastItemIdByRun();
-    const all = detail()?.delegatedTasks ?? [];
-    return all.filter((task) => !lastIds.has(task.parentRunId));
   });
 
   const searchMatchIds = computed(() => {
@@ -751,7 +712,6 @@ export function Timeline(props: TimelineProps) {
 
       if (entry.kind === "work_group") {
         const first = entry.items[0]!;
-        const last = entry.items[entry.items.length - 1]!;
         const meta = summarizeWorkGroup(entry.items);
         const hasSearchMatch = entry.items.some((it) => matches.has(it.id));
         const hasActiveSearchMatch = entry.items.some((it) => activeMatch === it.id);
@@ -764,8 +724,6 @@ export function Timeline(props: TimelineProps) {
           kind: "work_group",
           key: `wg:${first.id}`,
           items: entry.items,
-          lastId: last.id,
-          runId: last.runId,
           running: meta.running,
           hasFailure: meta.hasFailure,
           summary: meta.summary,
@@ -1529,12 +1487,6 @@ export function Timeline(props: TimelineProps) {
     return true;
   };
 
-  const delegatedTasksAfterId = (itemId: string, runId: RunId | null): DelegatedTaskRecord[] => {
-    if (runId === null) return [];
-    if (lastItemIdByRun().get(runId) !== itemId) return [];
-    return delegatedTasksByParentRun().get(runId) ?? [];
-  };
-
   return (
     <View class="flex-1 min-h-0 flex-col relative bg-background">
       <If when={searchOpen()}>
@@ -1723,7 +1675,7 @@ export function Timeline(props: TimelineProps) {
             </View>
           </If>
 
-          <If when={segments().length === 0 && orphanDelegatedTasks().length === 0}>
+          <If when={segments().length === 0}>
             <View class="items-center gap-1.5 px-4 py-16">
               <UiIcon name="sparkles" class="size-5 shrink-0 tint-muted-foreground opacity-60" />
               <Text class="text-sm font-medium text-foreground">No messages yet</Text>
@@ -1740,9 +1692,6 @@ export function Timeline(props: TimelineProps) {
                   {() => {
                     const group = computed(
                       () => seg() as Extract<TimelineSegment, { kind: "work_group" }>,
-                    );
-                    const tasks = computed(() =>
-                      delegatedTasksAfterId(group().lastId, group().runId),
                     );
                     return (
                       <View
@@ -1763,25 +1712,6 @@ export function Timeline(props: TimelineProps) {
                           onOpenFile={props.onOpenFile}
                           onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                         />
-                        <If when={tasks().length > 0}>
-                          <View class="gap-1.5">
-                            <Each of={tasks()} key={(task) => task.taskId}>
-                              {(task) => (
-                                <DelegatedTaskRow
-                                  task={task}
-                                  onOpenChild={() => {
-                                    const childId = task().childThreadId;
-                                    if (props.onOpenSubagent !== undefined) {
-                                      props.onOpenSubagent(childId);
-                                    } else {
-                                      props.registry.selectThread(childId);
-                                    }
-                                  }}
-                                />
-                              )}
-                            </Each>
-                          </View>
-                        </If>
                       </View>
                     );
                   }}
@@ -1792,9 +1722,6 @@ export function Timeline(props: TimelineProps) {
                       () => seg() as Extract<TimelineSegment, { kind: "item" }>,
                     );
                     const item = computed(() => entry().item);
-                    const tasks = computed(() =>
-                      delegatedTasksAfterId(item().id, item().runId),
-                    );
                     return (
                       <View
                         ref={(node) => {
@@ -1845,25 +1772,6 @@ export function Timeline(props: TimelineProps) {
                             if (runId !== null) void forkFromRun(runId);
                           }}
                         />
-                        <If when={tasks().length > 0}>
-                          <View class="gap-1.5">
-                            <Each of={tasks()} key={(task) => task.taskId}>
-                              {(task) => (
-                                <DelegatedTaskRow
-                                  task={task}
-                                  onOpenChild={() => {
-                                    const childId = task().childThreadId;
-                                    if (props.onOpenSubagent !== undefined) {
-                                      props.onOpenSubagent(childId);
-                                    } else {
-                                      props.registry.selectThread(childId);
-                                    }
-                                  }}
-                                />
-                              )}
-                            </Each>
-                          </View>
-                        </If>
                       </View>
                     );
                   }}
@@ -1871,27 +1779,6 @@ export function Timeline(props: TimelineProps) {
               </View>
             )}
           </Each>
-
-          <If when={orphanDelegatedTasks().length > 0}>
-            <View class="mt-4 gap-1.5">
-              <Text class="text-xs font-medium text-muted-foreground">Delegated tasks</Text>
-              <Each of={orphanDelegatedTasks()} key={(task) => task.taskId}>
-                {(task) => (
-                  <DelegatedTaskRow
-                    task={task}
-                    onOpenChild={() => {
-                      const childId = task().childThreadId;
-                      if (props.onOpenSubagent !== undefined) {
-                        props.onOpenSubagent(childId);
-                      } else {
-                        props.registry.selectThread(childId);
-                      }
-                    }}
-                  />
-                )}
-              </Each>
-            </View>
-          </If>
 
           <View ref={bottomAnchor} style={{ height: 1 }} />
         </View>
@@ -2763,44 +2650,6 @@ function ToolCallRow(props: {
           />
         </View>
       </Collapsible>
-    </View>
-  );
-}
-
-function DelegatedTaskRow(props: {
-  task: Accessor<DelegatedTaskRecord>;
-  onOpenChild: () => void;
-}) {
-  return (
-    <View class="flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-3 py-2">
-      <UiIcon name="gitFork" class="size-3.5 shrink-0 tint-muted-foreground" />
-      <Text class="shrink-0 text-xs font-medium text-foreground">
-        {props.task().title}
-      </Text>
-      <View
-        class="size-1.5 shrink-0 rounded-full"
-        classList={delegatedStatusDotClass(props.task().workState)}
-      />
-      <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
-        {props.task().summary ?? props.task().role ?? props.task().modelSelection.model}
-      </Text>
-      <If when={props.task().hasPendingApproval}>
-        <Text class="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-300">
-          Approval
-        </Text>
-      </If>
-      <If when={!props.task().hasPendingApproval && props.task().hasPendingQuestion}>
-        <Text class="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-300">
-          Question
-        </Text>
-      </If>
-      <UiButton
-        size="xs"
-        variant="ghost"
-        label="Open"
-        onPress={props.onOpenChild}
-        testID={`open-child-${props.task().taskId}`}
-      />
     </View>
   );
 }

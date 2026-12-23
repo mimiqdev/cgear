@@ -159,7 +159,6 @@ export function SubagentsTab(props: SubagentsTabProps) {
             threadId={subId()}
             onBackToSubagents={() => props.onSelectSubagent(null)}
             onClose={() => props.onSelectSubagent(null)}
-            onOpenSubagent={(childId) => props.onSelectSubagent(childId)}
             onOpenInMainView={props.onOpenInMainView}
             onOpenParent={props.onOpenParent}
             onOpenFile={props.onOpenFile}
@@ -651,7 +650,6 @@ export interface SideThreadPaneProps {
   onOpenParent?: (parentThreadId: ThreadId) => void;
   onClose?: () => void;
   onOpenFile?: (path: string) => void;
-  onOpenSubagent?: (threadId: ThreadId) => void;
   cancelTracker?: SubagentCancelTracker;
 }
 
@@ -1012,7 +1010,6 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         threadId={subagentId()}
         embedded
         onOpenFile={props.onOpenFile}
-        onOpenSubagent={props.onOpenSubagent}
       />
       <StatusStrip state={state} />
       <ApprovalBar registry={props.registry} threadId={subagentId()} />

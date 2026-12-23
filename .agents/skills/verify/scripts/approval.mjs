@@ -288,8 +288,15 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
       modelSelection: { instanceId: "pi", model: "verify/alpha", options: [{ id: "thinking", value: "high" }] },
       runtimeMode: "approval-required", interactionMode: "default",
     });
-    const openChild = page.getByTestId("open-child-" + taskId);
-    await openChild.click();
+    const detailsButton = page.getByTestId("header-thread-details");
+    const childLink = page.getByTestId("lineage-agent-" + childThreadId);
+    await detailsButton.click();
+    await childLink.waitFor();
+    record("lineage-active", !await page.getByTestId("timeline-scroll").getByText("Verify child", { exact: true }).count(),
+      "active agent accessible from thread details without a timeline card");
+    await page.screenshot({ path: path.join(evidenceDir, "thread-details.png") });
+    await page.getByTestId("lineage-subagents").click();
+    await page.getByTestId("subagent-row-" + childThreadId).click();
     await page.getByTestId("subagent-status-effort").waitFor();
     await page.getByTestId("subagent-open-main").click();
     const mainStatus = page.getByTestId("main-subagent-status");
@@ -297,14 +304,38 @@ export async function checkApproval({ projectDir, baseUrl, codes, evidenceDir, r
     await page.screenshot({ path: path.join(evidenceDir, "subagent-main.png") });
     await mainStatus.getByTestId("subagent-open-parent").click();
     await mainStatus.waitFor({ state: "hidden" });
-    await openChild.waitFor();
+    await detailsButton.waitFor();
     record("subagent-parent", true, "opened child in main and returned to the owning parent");
-    if (!await page.getByTestId("subagent-pane-stop").isVisible()) await openChild.click();
+    if (!await page.getByTestId("subagent-pane-stop").isVisible()) {
+      await detailsButton.click();
+      await childLink.click();
+    }
     await page.getByTestId("subagent-pane-stop").evaluate(button => { button.click(); button.click(); });
     await page.getByTestId("subagent-pane-stop").waitFor({ state: "hidden" });
     const task = (await detail()).delegatedTasks.find(t => t.taskId === taskId);
     record("subagent-stop", cancellations === 1 && task.status === "cancelled",
       "cancel commands=" + cancellations + ", task=" + task.status);
+
+    const forkId = "thr_" + crypto.randomUUID();
+    await request("rpc/dispatch", {
+      type: "threadFork", commandId: crypto.randomUUID(), sourceThreadId: threadId,
+      newThreadId: forkId, title: "Verify fork",
+    });
+    await detailsButton.click();
+    await page.getByTestId("lineage-previous").waitFor();
+    const collapsed = !await childLink.count();
+    await page.getByTestId("lineage-previous").click();
+    await childLink.waitFor();
+    record("lineage-previous", collapsed, "cancelled agent collapsed until expanded");
+    await page.getByTestId("lineage-thread-" + forkId).click();
+    await detailsButton.click();
+    await page.getByTestId("lineage-thread-" + threadId).click();
+    await detailsButton.click();
+    await page.getByTestId("lineage-thread-" + forkId).waitFor();
+    record("lineage-fork", !await childLink.count(), "fork and parent navigation resets previous agents");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("thread-lineage").waitFor({ state: "hidden" });
+    await request("rpc/dispatch", { type: "threadDelete", threadId: forkId, commandId: crypto.randomUUID() });
 
     const queueThread = "thr_" + crypto.randomUUID();
     const base = { threadId: queueThread, createdBy: "user", creationSource: "client" };

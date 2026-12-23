@@ -35,7 +35,7 @@ export interface RightPanelProps {
   onResetWidth?: () => void;
   requestedFilePath?: string | null;
   onClearRequestedFile?: () => void;
-  requestedSubagentId?: ThreadId | null;
+  requestedSubagent?: { threadId: ThreadId | null } | null;
   onClearRequestedSubagent?: () => void;
   onOpenFile?: (path: string) => void;
   autoFocusOnMount?: boolean;
@@ -266,9 +266,11 @@ export function RightPanel(props: RightPanelProps) {
   });
 
   effect(() => {
-    const requested = props.requestedSubagentId ?? null;
+    const requested = props.requestedSubagent ?? null;
     if (requested !== null) {
-      openOrActivateSurface(threadSurface(requested));
+      openOrActivateSurface(requested.threadId === null
+        ? { id: "subagents", kind: "subagents" }
+        : threadSurface(requested.threadId));
       props.onClearRequestedSubagent?.();
     }
   });
@@ -579,7 +581,6 @@ export function RightPanel(props: RightPanelProps) {
                 onOpenInMainView={(targetId) => props.registry.selectThread(targetId)}
                 onClose={() => closeSurface(`thread:${subId()}`)}
                 onOpenFile={props.onOpenFile}
-                onOpenSubagent={(childId) => openOrActivateSurface(threadSurface(childId))}
               />
             )}
           </If>
