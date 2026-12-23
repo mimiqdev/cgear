@@ -1,0 +1,514 @@
+// Upstream reference: /tmp/t3code @ 739704f19f2800bba80974f4b0fb28f8ecee43d6
+// - packages/shared/src/previewViewport.ts
+// - packages/contracts/src/preview.ts
+// - apps/web/src/browser/BrowserDeviceToolbar.tsx
+// - apps/web/src/browser/browserViewportLayout.ts
+// - apps/web/src/browser/browserDeviceToolbarState.ts
+
+export const PREVIEW_VIEWPORT_MIN_DIMENSION = 240;
+export const PREVIEW_VIEWPORT_MAX_DIMENSION = 3840;
+export const PREVIEW_VIEWPORT_MAX_AREA = 3840 * 2160;
+
+export const PREVIEW_TOOLBAR_STACK_BREAKPOINT = 520;
+export const PREVIEW_TOOLBAR_DIMENSIONS_LABEL_BREAKPOINT = 640;
+
+const PREVIEW_VIEWPORT_PRESET_IDS = [
+  "iphone-se",
+  "iphone-xr",
+  "iphone-12-pro",
+  "iphone-14-pro-max",
+  "pixel-7",
+  "samsung-galaxy-s8-plus",
+  "samsung-galaxy-s20-ultra",
+  "ipad-mini",
+  "ipad-air",
+  "ipad-pro",
+  "surface-pro-7",
+  "surface-duo",
+  "galaxy-z-fold-5",
+  "asus-zenbook-fold",
+  "samsung-galaxy-a51-71",
+  "nest-hub",
+  "nest-hub-max",
+] as const;
+
+export type PreviewViewportPresetId = (typeof PREVIEW_VIEWPORT_PRESET_IDS)[number];
+
+export interface PreviewViewportPreset {
+  readonly id: PreviewViewportPresetId;
+  readonly label: string;
+  readonly category: "Desktop" | "Tablet" | "Phone";
+  readonly detail: string;
+  readonly width: number;
+  readonly height: number;
+}
+
+type PreviewViewportPresetDefinition = Omit<PreviewViewportPreset, "id">;
+
+// Chromium EmulatedDevices.ts CSS viewport sizes in Chrome DevTools default-device order.
+const PREVIEW_VIEWPORT_PRESET_DEFINITIONS = {
+  "iphone-se": {
+    label: "iPhone SE",
+    category: "Phone",
+    detail: "375 × 667",
+    width: 375,
+    height: 667,
+  },
+  "iphone-xr": {
+    label: "iPhone XR",
+    category: "Phone",
+    detail: "414 × 896",
+    width: 414,
+    height: 896,
+  },
+  "iphone-12-pro": {
+    label: "iPhone 12 Pro",
+    category: "Phone",
+    detail: "390 × 844",
+    width: 390,
+    height: 844,
+  },
+  "iphone-14-pro-max": {
+    label: "iPhone 14 Pro Max",
+    category: "Phone",
+    detail: "430 × 932",
+    width: 430,
+    height: 932,
+  },
+  "pixel-7": {
+    label: "Pixel 7",
+    category: "Phone",
+    detail: "412 × 915",
+    width: 412,
+    height: 915,
+  },
+  "samsung-galaxy-s8-plus": {
+    label: "Samsung Galaxy S8+",
+    category: "Phone",
+    detail: "360 × 740",
+    width: 360,
+    height: 740,
+  },
+  "samsung-galaxy-s20-ultra": {
+    label: "Samsung Galaxy S20 Ultra",
+    category: "Phone",
+    detail: "412 × 915",
+    width: 412,
+    height: 915,
+  },
+  "ipad-mini": {
+    label: "iPad Mini",
+    category: "Tablet",
+    detail: "768 × 1024",
+    width: 768,
+    height: 1024,
+  },
+  "ipad-air": {
+    label: "iPad Air",
+    category: "Tablet",
+    detail: "820 × 1180",
+    width: 820,
+    height: 1180,
+  },
+  "ipad-pro": {
+    label: "iPad Pro",
+    category: "Tablet",
+    detail: "1024 × 1366",
+    width: 1024,
+    height: 1366,
+  },
+  "surface-pro-7": {
+    label: "Surface Pro 7",
+    category: "Tablet",
+    detail: "912 × 1368",
+    width: 912,
+    height: 1368,
+  },
+  "surface-duo": {
+    label: "Surface Duo",
+    category: "Phone",
+    detail: "540 × 720",
+    width: 540,
+    height: 720,
+  },
+  "galaxy-z-fold-5": {
+    label: "Galaxy Z Fold 5",
+    category: "Phone",
+    detail: "344 × 882",
+    width: 344,
+    height: 882,
+  },
+  "asus-zenbook-fold": {
+    label: "Asus Zenbook Fold",
+    category: "Tablet",
+    detail: "853 × 1280",
+    width: 853,
+    height: 1280,
+  },
+  "samsung-galaxy-a51-71": {
+    label: "Samsung Galaxy A51/71",
+    category: "Phone",
+    detail: "412 × 914",
+    width: 412,
+    height: 914,
+  },
+  "nest-hub": {
+    label: "Nest Hub",
+    category: "Tablet",
+    detail: "1024 × 600",
+    width: 1024,
+    height: 600,
+  },
+  "nest-hub-max": {
+    label: "Nest Hub Max",
+    category: "Tablet",
+    detail: "1280 × 800",
+    width: 1280,
+    height: 800,
+  },
+} as const satisfies Record<PreviewViewportPresetId, PreviewViewportPresetDefinition>;
+
+export const PREVIEW_VIEWPORT_PRESETS: ReadonlyArray<PreviewViewportPreset> =
+  PREVIEW_VIEWPORT_PRESET_IDS.map((id) => ({
+    id,
+    ...PREVIEW_VIEWPORT_PRESET_DEFINITIONS[id],
+  }));
+
+export const PREVIEW_VIEWPORT_SELECTED_RESPONSIVE = "responsive";
+export const PREVIEW_VIEWPORT_SELECTED_CUSTOM = "custom";
+
+export interface PreviewViewportSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export type PreviewViewportSetting =
+  | { readonly _tag: "fill" }
+  | { readonly _tag: "freeform"; readonly width: number; readonly height: number }
+  | {
+      readonly _tag: "preset";
+      readonly width: number;
+      readonly height: number;
+      readonly presetId: PreviewViewportPresetId;
+    };
+
+export type FixedPreviewViewportSetting = Exclude<PreviewViewportSetting, { readonly _tag: "fill" }>;
+
+export const FILL_PREVIEW_VIEWPORT = {
+  _tag: "fill",
+} as const satisfies PreviewViewportSetting;
+
+export type PreviewViewportResizeInput =
+  | { readonly mode: "fill" }
+  | {
+      readonly mode: "preset";
+      readonly preset: PreviewViewportPresetId;
+      readonly orientation?: "portrait" | "landscape";
+    }
+  | { readonly mode: "freeform"; readonly width: number; readonly height: number };
+
+export function resolvePreviewViewport(input: PreviewViewportResizeInput): PreviewViewportSetting {
+  if (input.mode === "fill") return { _tag: "fill" };
+  if (input.mode === "preset") {
+    const preset = PREVIEW_VIEWPORT_PRESETS.find((candidate) => candidate.id === input.preset);
+    if (!preset) throw new Error(`Unknown preview viewport preset: ${input.preset}`);
+    const landscape = input.orientation === "landscape";
+    const portrait = input.orientation === "portrait";
+    const nativePortrait = preset.height >= preset.width;
+    const shouldSwap = (landscape && nativePortrait) || (portrait && !nativePortrait);
+    return {
+      _tag: "preset",
+      width: shouldSwap ? preset.height : preset.width,
+      height: shouldSwap ? preset.width : preset.height,
+      presetId: preset.id,
+    };
+  }
+  if (input.width === undefined || input.height === undefined) {
+    throw new Error("Custom preview viewport requires width and height");
+  }
+  return {
+    _tag: "freeform",
+    width: input.width,
+    height: input.height,
+  };
+}
+
+export function rotatePreviewViewport<T extends FixedPreviewViewportSetting>(setting: T): T {
+  return {
+    ...setting,
+    width: setting.height,
+    height: setting.width,
+  };
+}
+
+export function previewViewportSettingKey(setting: PreviewViewportSetting): string {
+  return setting._tag === "fill"
+    ? "fill"
+    : `${setting._tag}:${setting.width}:${setting.height}:${setting._tag === "preset" ? setting.presetId : ""}`;
+}
+
+export function previewViewportSelectedValue(setting: PreviewViewportSetting): string {
+  if (setting._tag === "fill") return PREVIEW_VIEWPORT_SELECTED_RESPONSIVE;
+  if (setting._tag === "freeform") return PREVIEW_VIEWPORT_SELECTED_CUSTOM;
+  return (
+    PREVIEW_VIEWPORT_PRESETS.find((preset) => preset.id === setting.presetId)?.id ??
+    PREVIEW_VIEWPORT_SELECTED_CUSTOM
+  );
+}
+
+export function previewViewportTriggerLabel(setting: PreviewViewportSetting): string {
+  if (setting._tag === "fill") return "Responsive";
+  if (setting._tag === "freeform") return "Custom";
+  return (
+    PREVIEW_VIEWPORT_PRESETS.find((preset) => preset.id === setting.presetId)?.label ?? "Custom"
+  );
+}
+
+/**
+ * Keeps the ratio chosen at lock time while the viewport still rounds to it, so rounded sizes
+ * do not drift the lock. A viewport changed elsewhere yields its own ratio.
+ */
+export function lockedPreviewViewportAspectRatio(
+  lockedRatio: number | null,
+  setting: PreviewViewportSetting,
+): number | null {
+  if (lockedRatio === null || setting._tag === "fill") return null;
+  const { width, height } = setting;
+  return Math.round(width / lockedRatio) === height || Math.round(height * lockedRatio) === width
+    ? lockedRatio
+    : width / height;
+}
+
+export function parsePreviewViewportDimension(raw: string): number | null {
+  const value = raw.trim();
+  if (!/^\d+$/.test(value)) return null;
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) ? numeric : null;
+}
+
+export function isValidPreviewViewportDimension(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= PREVIEW_VIEWPORT_MIN_DIMENSION &&
+    value <= PREVIEW_VIEWPORT_MAX_DIMENSION
+  );
+}
+
+export function isValidPreviewViewportSize(width: number, height: number): boolean {
+  return (
+    isValidPreviewViewportDimension(width) &&
+    isValidPreviewViewportDimension(height) &&
+    width * height <= PREVIEW_VIEWPORT_MAX_AREA
+  );
+}
+
+export interface PreviewViewportDraftResolution {
+  readonly valid: boolean;
+  readonly width: number;
+  readonly height: number;
+}
+
+export function resolvePreviewViewportDraft(input: {
+  readonly widthText: string;
+  readonly heightText: string;
+  readonly axis?: "width" | "height" | null;
+  readonly aspectRatio?: number | null;
+}): PreviewViewportDraftResolution {
+  const typedWidth = parsePreviewViewportDimension(input.widthText);
+  const typedHeight = parsePreviewViewportDimension(input.heightText);
+  if (
+    typedWidth === null ||
+    typedHeight === null ||
+    !isValidPreviewViewportDimension(typedWidth) ||
+    !isValidPreviewViewportDimension(typedHeight)
+  ) {
+    return { valid: false, width: 0, height: 0 };
+  }
+  const aspectRatio = input.aspectRatio ?? null;
+  if (aspectRatio === null) {
+    return {
+      valid: typedWidth * typedHeight <= PREVIEW_VIEWPORT_MAX_AREA,
+      width: typedWidth,
+      height: typedHeight,
+    };
+  }
+  const resized = resizePreviewFreeformViewport(
+    { width: typedWidth, height: typedHeight },
+    { x: 0, y: 0 },
+    input.axis === "height" ? "south" : "east",
+    aspectRatio,
+  );
+  const valid =
+    isValidPreviewViewportDimension(resized.width) &&
+    isValidPreviewViewportDimension(resized.height) &&
+    resized.width * resized.height <= PREVIEW_VIEWPORT_MAX_AREA;
+  return { valid, width: resized.width, height: resized.height };
+}
+
+export type PreviewViewportResizeDirection =
+  | "north"
+  | "northeast"
+  | "east"
+  | "southeast"
+  | "south"
+  | "southwest"
+  | "west"
+  | "northwest";
+
+const clampViewportDimension = (value: number): number =>
+  Math.min(PREVIEW_VIEWPORT_MAX_DIMENSION, Math.max(PREVIEW_VIEWPORT_MIN_DIMENSION, value));
+
+const validAspectRatio = (aspectRatio: number | undefined): aspectRatio is number =>
+  aspectRatio !== undefined && Number.isFinite(aspectRatio) && aspectRatio > 0;
+
+function resizeAtAspectRatio(
+  desired: number,
+  aspectRatio: number,
+  primaryAxis: "width" | "height",
+): PreviewViewportSize {
+  if (primaryAxis === "width") {
+    const minimum = Math.ceil(
+      Math.max(PREVIEW_VIEWPORT_MIN_DIMENSION, PREVIEW_VIEWPORT_MIN_DIMENSION * aspectRatio),
+    );
+    const maximum = Math.floor(
+      Math.min(
+        PREVIEW_VIEWPORT_MAX_DIMENSION,
+        PREVIEW_VIEWPORT_MAX_DIMENSION * aspectRatio,
+        Math.sqrt(PREVIEW_VIEWPORT_MAX_AREA * aspectRatio),
+      ),
+    );
+    let width = Math.min(maximum, Math.max(minimum, Math.round(desired)));
+    let height = Math.round(width / aspectRatio);
+    while (width * height > PREVIEW_VIEWPORT_MAX_AREA && width > minimum) {
+      width -= 1;
+      height = Math.round(width / aspectRatio);
+    }
+    return { width, height };
+  }
+
+  const minimum = Math.ceil(
+    Math.max(PREVIEW_VIEWPORT_MIN_DIMENSION, PREVIEW_VIEWPORT_MIN_DIMENSION / aspectRatio),
+  );
+  const maximum = Math.floor(
+    Math.min(
+      PREVIEW_VIEWPORT_MAX_DIMENSION,
+      PREVIEW_VIEWPORT_MAX_DIMENSION / aspectRatio,
+      Math.sqrt(PREVIEW_VIEWPORT_MAX_AREA / aspectRatio),
+    ),
+  );
+  let height = Math.min(maximum, Math.max(minimum, Math.round(desired)));
+  let width = Math.round(height * aspectRatio);
+  while (width * height > PREVIEW_VIEWPORT_MAX_AREA && height > minimum) {
+    height -= 1;
+    width = Math.round(height * aspectRatio);
+  }
+  return { width, height };
+}
+
+export function resizePreviewFreeformViewport(
+  start: PreviewViewportSize,
+  delta: { readonly x: number; readonly y: number },
+  direction: PreviewViewportResizeDirection = "southeast",
+  aspectRatio?: number,
+): PreviewViewportSize {
+  const horizontalDelta = direction.includes("east")
+    ? delta.x
+    : direction.includes("west")
+      ? -delta.x
+      : 0;
+  const verticalDelta = direction.includes("south")
+    ? delta.y
+    : direction.includes("north")
+      ? -delta.y
+      : 0;
+  const desiredWidth = start.width + horizontalDelta;
+  const desiredHeight = start.height + verticalDelta;
+  if (validAspectRatio(aspectRatio)) {
+    const controlsWidth = horizontalDelta !== 0 || direction === "east" || direction === "west";
+    const controlsHeight = verticalDelta !== 0 || direction === "north" || direction === "south";
+    const primaryAxis =
+      controlsWidth && !controlsHeight
+        ? "width"
+        : controlsHeight && !controlsWidth
+          ? "height"
+          : Math.abs(desiredWidth - start.width) / start.width >=
+              Math.abs(desiredHeight - start.height) / start.height
+            ? "width"
+            : "height";
+    return resizeAtAspectRatio(
+      primaryAxis === "width" ? desiredWidth : desiredHeight,
+      aspectRatio,
+      primaryAxis,
+    );
+  }
+  let width = clampViewportDimension(Math.round(desiredWidth));
+  let height = clampViewportDimension(Math.round(desiredHeight));
+  if (width * height <= PREVIEW_VIEWPORT_MAX_AREA) return { width, height };
+  if (Math.abs(horizontalDelta) >= Math.abs(verticalDelta)) {
+    width = Math.max(
+      PREVIEW_VIEWPORT_MIN_DIMENSION,
+      Math.floor(PREVIEW_VIEWPORT_MAX_AREA / height),
+    );
+  } else {
+    height = Math.max(
+      PREVIEW_VIEWPORT_MIN_DIMENSION,
+      Math.floor(PREVIEW_VIEWPORT_MAX_AREA / width),
+    );
+  }
+  return { width, height };
+}
+
+export interface PreviewViewportLayout {
+  readonly fillsPanel: boolean;
+  readonly width: number;
+  readonly height: number;
+  readonly scale: number;
+}
+
+/**
+ * Direct previews have no remote browser guest to resize, so a fixed logical viewport is laid
+ * out at its device CSS size and scaled down to fit the panel without upscaling.
+ */
+export function resolvePreviewViewportLayout(
+  container: PreviewViewportSize,
+  setting: PreviewViewportSetting,
+): PreviewViewportLayout {
+  const containerWidth =
+    Number.isFinite(container.width) && container.width > 0 ? container.width : 0;
+  const containerHeight =
+    Number.isFinite(container.height) && container.height > 0 ? container.height : 0;
+  if (setting._tag === "fill") {
+    return {
+      fillsPanel: true,
+      width: Math.max(1, Math.round(containerWidth)),
+      height: Math.max(1, Math.round(containerHeight)),
+      scale: 1,
+    };
+  }
+  const scale =
+    containerWidth > 0 && containerHeight > 0
+      ? Math.min(1, containerWidth / setting.width, containerHeight / setting.height)
+      : 1;
+  return {
+    fillsPanel: false,
+    width: setting.width * scale,
+    height: setting.height * scale,
+    scale,
+  };
+}
+
+export function isStackedPreviewToolbar(width: number | null | undefined): boolean {
+  return !(
+    typeof width === "number" &&
+    Number.isFinite(width) &&
+    width >= PREVIEW_TOOLBAR_STACK_BREAKPOINT
+  );
+}
+
+export function showPreviewToolbarDimensionsLabel(width: number | null | undefined): boolean {
+  return (
+    typeof width === "number" &&
+    Number.isFinite(width) &&
+    width >= PREVIEW_TOOLBAR_DIMENSIONS_LABEL_BREAKPOINT
+  );
+}
