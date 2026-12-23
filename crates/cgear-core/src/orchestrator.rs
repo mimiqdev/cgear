@@ -2322,16 +2322,7 @@ impl Orchestrator {
                             &task.parent_thread_id,
                             OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
                         ));
-                        let should_wake = task.notification_disposed_at.is_none()
-                            && match task.wake_policy {
-                                DelegatedWakePolicy::OnComplete => true,
-                                DelegatedWakePolicy::SettledOnly => {
-                                    ProjectionStore::get_thread_shell(tx, &task.parent_thread_id)?
-                                        .is_some_and(|parent| parent.active_run_id.is_none())
-                                }
-                                DelegatedWakePolicy::Silent => false,
-                            };
-                        if should_wake {
+                        if ProjectionStore::should_wake_for_result(tx, &task)? {
                             notifications.push(NotificationMailboxEntry {
                                 id: format!("ntf_{}", Uuid::new_v4()),
                                 thread_id: task.parent_thread_id.clone(),
@@ -2463,16 +2454,7 @@ impl Orchestrator {
                             &task.parent_thread_id,
                             OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
                         ));
-                        let should_wake = task.notification_disposed_at.is_none()
-                            && match task.wake_policy {
-                                DelegatedWakePolicy::OnComplete => true,
-                                DelegatedWakePolicy::SettledOnly => {
-                                    ProjectionStore::get_thread_shell(tx, &task.parent_thread_id)?
-                                        .is_some_and(|parent| parent.active_run_id.is_none())
-                                }
-                                DelegatedWakePolicy::Silent => false,
-                            };
-                        if should_wake {
+                        if ProjectionStore::should_wake_for_result(tx, &task)? {
                             notifications.push(NotificationMailboxEntry {
                                 id: format!("ntf_{}", Uuid::new_v4()),
                                 thread_id: task.parent_thread_id.clone(),

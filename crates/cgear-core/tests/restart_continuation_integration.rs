@@ -418,6 +418,12 @@ async fn restart_continuation_stops_after_max_consecutive_resends() {
 
 #[tokio::test]
 async fn delegated_child_restart_continuation_restores_task_and_wakes_parent() {
+    for policy in [DelegatedWakePolicy::OnComplete, DelegatedWakePolicy::SettledOnly] {
+        check_child_restart_wake(policy).await;
+    }
+}
+
+async fn check_child_restart_wake(policy: DelegatedWakePolicy) {
     let orch = make_orchestrator();
     let project_id = create_project(&orch).await;
     let parent_thread_id = create_thread(&orch, &project_id, "Parent").await;
@@ -441,7 +447,7 @@ async fn delegated_child_restart_continuation_restores_task_and_wakes_parent() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
-            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            wake_policy: policy,
         })
         .await
         .unwrap();
@@ -869,13 +875,19 @@ async fn goal_only_defers_for_an_expected_delegated_wake() {
 
 #[tokio::test]
 async fn goal_wait_preserves_user_queue_and_respects_failure_disposal() {
-    for dispose in [false, true] {
+    use DelegatedWakePolicy::{OnComplete, SettledOnly};
+    for (policy, dispose) in [
+        (OnComplete, false),
+        (OnComplete, true),
+        (SettledOnly, false),
+        (SettledOnly, true),
+    ] {
         let orch = make_orchestrator();
         let project = create_project(&orch).await;
         let parent = create_thread(&orch, &project, "Parent").await;
         let run = RunId::generate();
         send_message(&orch, &parent, run.clone(), "/goal Review").await;
-        let child = delegate_for_goal(&orch, &parent, &run, DelegatedWakePolicy::OnComplete).await;
+        let child = delegate_for_goal(&orch, &parent, &run, policy).await;
         let queued = RunId::generate();
         let receipt = orch
             .dispatch(OrchestrationCommand::RunSendMessage {
@@ -920,4 +932,51 @@ async fn goal_wait_preserves_user_queue_and_respects_failure_disposal() {
         assert_eq!(detail.runs.len(), if dispose { 3 } else { 2 });
         assert_eq!(detail.thread.active_run_id.is_some(), dispose);
     }
+}
+
+#[tokio::test]
+async fn settled_only_delivers_late_result_during_a_different_parent_run() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(TestProviderAdapter::new("mock", false)),
+        "Mock",
+        true,
+    );
+    let worker = EffectWorker::start(orch.clone(), registry);
+    let original = RunId::generate();
+    send_message(&orch, &parent, original.clone(), "Review").await;
+    let child = delegate_for_goal(&orch, &parent, &original, DelegatedWakePolicy::SettledOnly).await;
+    let running = |id: &ThreadId| {
+        orch.get_thread_detail(id).unwrap().unwrap().runs.last().unwrap().status == RunStatus::Running
+    };
+    wait_until(Duration::from_secs(5), || {
+        running(&parent) && running(&child.child_thread_id)
+    })
+    .await;
+    settle_run(&orch, &parent, &original, None).await;
+    let later = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &parent, later.clone(), "Follow up").await,
+        CommandReceiptStatus::Accepted
+    );
+    wait_until(Duration::from_secs(5), || running(&parent)).await;
+    settle_run(
+        &orch,
+        &child.child_thread_id,
+        child.child_run_id.as_ref().unwrap(),
+        Some("Late result"),
+    )
+    .await;
+    wait_until(Duration::from_secs(5), || {
+        orch.get_delegated_task(&child.task_id).unwrap().unwrap()
+            .observed_by_parent_run_id.is_some()
+    })
+    .await;
+    let task = orch.get_delegated_task(&child.task_id).unwrap().unwrap();
+    assert_eq!(task.observed_by_parent_run_id, Some(later));
+    assert_eq!(task.work_state, DelegatedTaskWorkState::Completed);
+    worker.shutdown().await;
 }

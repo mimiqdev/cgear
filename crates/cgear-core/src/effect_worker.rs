@@ -6,7 +6,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use cgear_contracts::{
     Actor, AggregateKind, CheckpointRecord, CheckpointStatus, CommandReceiptStatus, CreationSource,
-    DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane,
+    DelegatedTaskId, DelegatedTaskRecord, DelegatedTaskWorkState, EffectLane,
     IsoDateTime, ModelSelection, OrchestrationCommand, OrchestrationEvent, OutboxEffect,
     ProviderAdapter, ProviderDriverKind, ProviderEvent, ProviderInstanceDescriptor,
     ProviderInstanceId, ProviderInterruptTurnInput, ProviderOpenSessionInput, ProviderOptionValue,
@@ -1656,23 +1656,17 @@ async fn execute_effect(
                 let conn = db.connection();
                 let parent = ProjectionStore::get_thread_shell(conn, parent_thread_id)?;
                 let task = ProjectionStore::get_delegated_task(conn, task_id)?;
-                // Only skip wakeup if the parent already consumed a completed result via
-                // `task_status` (`Completed`) or explicitly cancelled the task (`Cancelled`).
-                // Never skip `Failed`: `TurnFailed` sets `work_state = Failed` immediately
-                // before the parent has been woken to handle the failure!
-                let delivered = task.as_ref().is_some_and(|t| {
-                    t.notification_disposed_at.is_some()
-                        || t.wake_policy == DelegatedWakePolicy::Silent
-                        || matches!(
+                // Failed results still need a wake. Recheck policy in case it
+                // changed between completion and the mailbox claim.
+                let delivered = match &task {
+                    Some(t) => {
+                        matches!(
                             t.work_state,
-                            cgear_contracts::DelegatedTaskWorkState::Completed
-                                | cgear_contracts::DelegatedTaskWorkState::Cancelled
-                        )
-                        || (t.wake_policy == DelegatedWakePolicy::SettledOnly
-                            && parent
-                                .as_ref()
-                                .is_some_and(|p| p.active_run_id.is_some()))
-                });
+                            DelegatedTaskWorkState::Completed | DelegatedTaskWorkState::Cancelled
+                        ) || !ProjectionStore::should_wake_for_result(conn, t)?
+                    }
+                    None => false,
+                };
                 (parent, task, delivered)
             };
 

@@ -1528,6 +1528,23 @@ impl ProjectionStore {
         Ok(())
     }
 
+    /// Only the run that spawned the task can still be waiting for it inline.
+    /// A later run on the same thread must not suppress a late result.
+    pub(crate) fn should_wake_for_result(
+        conn: &Connection,
+        task: &DelegatedTaskRecord,
+    ) -> Result<bool> {
+        if task.notification_disposed_at.is_some() {
+            return Ok(false);
+        }
+        Ok(match task.wake_policy {
+            DelegatedWakePolicy::OnComplete => true,
+            DelegatedWakePolicy::Silent => false,
+            DelegatedWakePolicy::SettledOnly => Self::get_run(conn, &task.parent_run_id)?
+                .is_none_or(|run| run.status.is_terminal()),
+        })
+    }
+
     /// A result wake replaces a synthetic goal turn. Check the whole parent thread:
     /// sibling tasks can outlive both the delegating run and earlier result wakes.
     pub(crate) fn expects_delegated_wake(
@@ -1545,7 +1562,8 @@ impl ProjectionStore {
                 JOIN delegated_tasks t ON t.task_id = n.source_id
                 WHERE n.thread_id = ?1 AND n.source_kind = 'delegated_task'
                   AND n.status IN ('pending', 'claimed')
-                  AND t.notification_disposed_at IS NULL AND t.wake_policy = 'on_complete'
+                  AND t.notification_disposed_at IS NULL
+                  AND t.wake_policy IN ('on_complete', 'settled_only')
                   AND t.work_state IN ('result_available', 'failed')
                   AND EXISTS (
                     SELECT 1 FROM effect_outbox e

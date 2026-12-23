@@ -11,11 +11,14 @@
 父线程收到 TurnSettled 时先识别完成和取消标记。若目标仍活跃，[调度逻辑](../../crates/cgear-core/src/orchestrator.rs)在同一事务内[检查整个父线程的委派](../../crates/cgear-core/src/projection.rs)，包括前几轮创建的子任务。
 
 - 排队或执行中的 `on_complete` 和 `settled_only` 子任务可以在父线程空闲时唤醒它。等待时保留活跃目标，不增加迭代次数，不追加 Goal 提示。用户已经排队的消息仍按队列规则处理。
-- 子任务先结束时，尚待投递的 `on_complete` 成功或失败回执也可接手续跑。检查邮箱与投递任务，排除已消费、已处置及不再投递的结果。`settled_only` 在父线程忙时结束不会产生回执。
+- 子任务先结束时，尚待投递的 `on_complete` 或 `settled_only` 成功或失败回执也可接手续跑。检查邮箱与投递任务，排除已消费、已处置及不再投递的结果。
+- 对照 T3 Code `739704f1` 的 `apps/server/src/orchestration-v2/Orchestrator.ts:17566`，`settled_only` 只在派发子任务的原始轮次仍未结束时抑制唤醒。此时可以查询结果，原轮结束后不自动补发。若结果到达时父线程已进入后续轮次，仍通过邮箱投递。C-Gear 默认保留 `on_complete`。
 - `silent` 不承担唤醒责任。最后一个结果唤醒父线程后，若该轮仍未完成目标且没有其他待唤醒的子任务，恢复原有 Goal 迭代规则。正常回执仍逐条投递。
 - 这项判断只在父轮结束时执行。若用户在父线程空闲后取消最后一个子任务、改为静默或处置通知，这些操作本身不启动新一轮。
 
-[回归测试](../../crates/cgear-core/tests/restart_continuation_integration.rs)覆盖两个子任务依次返回、先于父轮完成、静默、完成标记、失败回执、处置与用户排队。测试使用内存 SQLite 和模拟服务商。
+[回归测试](../../crates/cgear-core/tests/restart_continuation_integration.rs)覆盖两个子任务依次返回、先于父轮完成、静默、完成标记、失败回执、处置与用户排队。2026-12-23 新增跨轮迟到结果测试，并将子任务重启恢复和失败处置用例扩展到两种唤醒策略。测试使用内存 SQLite 和模拟服务商。
+
+运行 `cargo test --offline -p cgear-core --test restart_continuation_integration --test phase2_resilience -- --test-threads=1` 通过 23 项。隔离 release 实例的 `node .agents/skills/verify/scripts/drive.mjs` 通过 12 项（本机证据 `2026-12-23T09-55-16-379Z`），其中验证了 Goal 重启续跑。真实多服务商回执及投递中途断电尚未实测。
 
 ## 三种方向分别处理
 
