@@ -10,7 +10,10 @@ use cgear_contracts::{
 };
 
 use crate::vcs::{git_succeeds, run_git_output, run_git_stdout};
+pub use pr_checkout::refresh_pr_checkout;
 
+#[path = "pr_checkout.rs"]
+mod pr_checkout;
 #[path = "task_folder.rs"]
 mod task_folder;
 #[path = "task_inspection.rs"]
