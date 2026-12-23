@@ -4,7 +4,7 @@
 
 2026-12-24 [A60 Git 状态订阅](audit/a60-batch1.md) 已在隔离 Chromium 验证外部编辑、提交、切分支与关闭退订。Changes 区分上游分歧与相对默认分支的新增提交，通过 WebSocket 接收本地状态，服务端按工作区共享轮询，检查点按线程读取。断线或无快照时回到 HTTP。原生 HEAD 监视与远端轮询仍待实现。
 
-2026-12-24 [A65 批注恢复](audit/a65-recovery.md) 已验证 6,000 行统一与左右差异中的范围草稿重定位。状态只在当前页面内保留，忘记环境时清理。[A74 终端焦点](audit/a74-keyboard.md) 已验证 Prev 和 Next 在两个 PTY 间转移输入。
+2026-12-24 [A65 批注恢复](audit/a65-recovery.md) 已验证 6,000 行统一与左右差异中的范围草稿重定位。状态只在当前页面内保留，忘记环境时清理。[A74 终端焦点](audit/a74-keyboard.md) 已验证 Prev 和 Next 在两个 PTY 间转移输入。[分隔条](audit/a74-resize.md) 支持拖动、键盘微调与重置，隔离 Chromium 的双窗格尺寸通过验证。比例仅保存在本设备。
 
 DELAY A74 · NSH 0.11.0 (02c8f4f)。对照 T3 Code 739704f1 的 ThreadTerminalDrawer.handleBeforeKey。终端输入聚焦后 Tab 发送制表符，方向键发送 CSI，无法用 Tab 退出。TerminalRef 只有 focus，没有 blur 或应用可声明的焦点退出键。建议框架提供可选退出键并在命中时阻止 PTY 收到该键。升级后验证焦点可移回工具栏，普通按键、IME 与 Ctrl+D 仍送到 shell。复现见 [A74 键盘记录](audit/a74-keyboard.md)。
 

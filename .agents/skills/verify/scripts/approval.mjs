@@ -420,6 +420,26 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         await client.getByTestId("terminal-split-vertical").click();
         await surfaces.nth(1).waitFor();
         const ids = await surfaces.evaluateAll(nodes => nodes.map(n => n.dataset.testid.slice("terminal-surface-".length)));
+        const paneHeights = () => surfaces.evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().height));
+        const initialHeights = await paneHeights();
+        const divider = client.getByTestId("terminal-pane-grid").getByLabel("Resize terminal panes");
+        await divider.waitFor({ timeout: 4000 });
+        const dividerBox = await divider.boundingBox();
+        const centerX = dividerBox.x + dividerBox.width / 2;
+        const centerY = dividerBox.y + dividerBox.height / 2;
+        await client.mouse.move(centerX, centerY);
+        await client.mouse.down();
+        await client.mouse.move(centerX, centerY + 60, { steps: 12 });
+        await client.mouse.up();
+        const resetSizes = client.getByTestId("terminal-reset-pane-sizes");
+        await resetSizes.waitFor({ timeout: 4000 });
+        const resized = await paneHeights();
+        await resetSizes.click();
+        await resetSizes.waitFor({ state: "detached", timeout: 4000 });
+        const resetHeights = await paneHeights();
+        record("terminal-resize", resized[0] > initialHeights[0] + 20 && resized[1] < initialHeights[1] - 20 &&
+          Math.abs(resetHeights[0] - resetHeights[1]) < 2,
+          initialHeights + " → " + resized + " → " + resetHeights);
         for (const [index, id] of ids.entries()) {
           // Start on the newly split pane. Only use the toolbar to transfer focus.
           await client.getByTestId(index === 0 ? "terminal-previous" : "terminal-next").click();
