@@ -1,4 +1,4 @@
-import type { ViewRef } from "nsh";
+import type { Bounds, ViewRef } from "nsh";
 import { computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
 import {
   Badge,
@@ -942,6 +942,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
   const sideChatError = signal<string | null>(null);
   const sideCitations = signal<AssistantCitation[]>([]);
   const sideCitationEditorIndex = signal<number | null>(null);
+  const sideCitationAnchorBounds = signal<Bounds | null>(null);
+  const sideFreshCitationIndex = signal<number | null>(null);
   const sideComposerSendNonce = signal(0);
   const sideRequestedCitation = signal<AssistantCitationJumpRequest | null>(null);
   let sideCitationActivation = 0;
@@ -950,10 +952,11 @@ export function SideThreadPane(props: SideThreadPaneProps) {
 
   const addSideCitation = (
     citation: AssistantCitation,
-    options?: { openComment?: boolean },
+    options?: { openComment?: boolean; sourceBounds?: Bounds },
   ) => {
     const serialized = serializeAssistantCitation(citation);
     let targetIdx = 0;
+    let insertedNew = false;
     sideCitations.update((prev) => {
       const dupIdx = prev.findIndex((entry) => serializeAssistantCitation(entry) === serialized);
       if (dupIdx !== -1) {
@@ -961,9 +964,12 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         return prev;
       }
       targetIdx = prev.length;
+      insertedNew = true;
       return [...prev, citation];
     });
     if (options?.openComment === true) {
+      sideFreshCitationIndex.set(insertedNew ? targetIdx : null);
+      sideCitationAnchorBounds.set(options.sourceBounds ?? null);
       sideCitationEditorIndex.set(targetIdx);
     }
   };
@@ -1260,7 +1266,15 @@ export function SideThreadPane(props: SideThreadPaneProps) {
           citations={sideCitations()}
           sourceStatuses={sideCitationStatuses()}
           activeEditorIndex={sideCitationEditorIndex()}
-          onActiveEditorIndexChange={(idx) => sideCitationEditorIndex.set(idx)}
+          activeEditorAnchorBounds={sideCitationAnchorBounds()}
+          removeOnCancelIndex={sideFreshCitationIndex()}
+          onActiveEditorIndexChange={(idx) => {
+            sideCitationEditorIndex.set(idx);
+            if (idx === null || idx !== sideFreshCitationIndex()) {
+              sideCitationAnchorBounds.set(null);
+            }
+            if (idx !== sideFreshCitationIndex()) sideFreshCitationIndex.set(null);
+          }}
           onJumpToSource={(citation) => {
             if (citation.threadId === subagentId()) {
               sideCitationActivation += 1;
@@ -1268,6 +1282,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             }
           }}
           onSaveComment={(index, comment) => {
+            if (sideFreshCitationIndex() === index) sideFreshCitationIndex.set(null);
+            sideCitationAnchorBounds.set(null);
             sideCitations.update((prev) => {
               const target = prev[index];
               if (target === undefined) return prev;
@@ -1277,6 +1293,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             });
           }}
           onSaveAndSendComment={(index, comment) => {
+            if (sideFreshCitationIndex() === index) sideFreshCitationIndex.set(null);
+            sideCitationAnchorBounds.set(null);
             sideCitations.update((prev) => {
               const target = prev[index];
               if (target === undefined) return prev;
@@ -1290,8 +1308,15 @@ export function SideThreadPane(props: SideThreadPaneProps) {
           onRemove={(index) => {
             sideCitations.update((prev) => prev.filter((_, idx) => idx !== index));
             const openIdx = sideCitationEditorIndex();
-            if (openIdx === index) sideCitationEditorIndex.set(null);
-            else if (openIdx !== null && openIdx > index) sideCitationEditorIndex.set(openIdx - 1);
+            if (openIdx === index) {
+              sideCitationEditorIndex.set(null);
+              sideCitationAnchorBounds.set(null);
+            } else if (openIdx !== null && openIdx > index) {
+              sideCitationEditorIndex.set(openIdx - 1);
+            }
+            const freshIdx = sideFreshCitationIndex();
+            if (freshIdx === index) sideFreshCitationIndex.set(null);
+            else if (freshIdx !== null && freshIdx > index) sideFreshCitationIndex.set(freshIdx - 1);
           }}
         />
       </If>

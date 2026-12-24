@@ -3,7 +3,7 @@ import { createClosedPanelViews, type ClosedPanelView } from "./closedPanelViews
 import { onEnvironmentForgotten } from "../runtime/storage";
 import { createNotificationSettings } from "./threadNotifications";
 import type { SettingsTargetId } from "./settingsSearch";
-import { type Accessor, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
+import { type Accessor, type Bounds, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "nsh/desktop";
 import {
@@ -447,6 +447,8 @@ export function Workspace(props: WorkspaceProps) {
   const plainQuote = signal<QuotedSnippet | null>(null);
   const requestedCitation = signal<AssistantCitationJumpRequest | null>(null);
   const citationEditorIndex = signal<number | null>(null);
+  const citationEditorAnchorBounds = signal<Bounds | null>(null);
+  const freshCitationIndex = signal<number | null>(null);
   const citationEditorOpen = computed(() => citationEditorIndex() !== null);
   const composerSendNonce = signal(0);
 
@@ -483,7 +485,7 @@ export function Workspace(props: WorkspaceProps) {
 
   const addActiveCitation = (
     citation: AssistantCitation,
-    options?: { openComment?: boolean },
+    options?: { openComment?: boolean; sourceBounds?: Bounds },
   ) => {
     const key = assistantCitationContextKey(citation.environmentId, citation.threadId);
     if (key === null) return;
@@ -492,6 +494,7 @@ export function Workspace(props: WorkspaceProps) {
     }
     const serialized = serializeAssistantCitation(citation);
     let targetIndex = 0;
+    let insertedNew = false;
     citationsByContext.update((prev) => {
       const existing = prev[key] ?? [];
       const dupIdx = existing.findIndex((entry) => serializeAssistantCitation(entry) === serialized);
@@ -500,9 +503,12 @@ export function Workspace(props: WorkspaceProps) {
         return prev;
       }
       targetIndex = existing.length;
+      insertedNew = true;
       return { ...prev, [key]: [...existing, citation] };
     });
     if (options?.openComment === true && key === activeCitationContext()) {
+      freshCitationIndex.set(insertedNew ? targetIndex : null);
+      citationEditorAnchorBounds.set(options.sourceBounds ?? null);
       citationEditorIndex.set(targetIndex);
     }
   };
@@ -520,8 +526,15 @@ export function Workspace(props: WorkspaceProps) {
       return next;
     });
     const openIdx = citationEditorIndex();
-    if (openIdx === index) citationEditorIndex.set(null);
-    else if (openIdx !== null && openIdx > index) citationEditorIndex.set(openIdx - 1);
+    if (openIdx === index) {
+      citationEditorIndex.set(null);
+      citationEditorAnchorBounds.set(null);
+    } else if (openIdx !== null && openIdx > index) {
+      citationEditorIndex.set(openIdx - 1);
+    }
+    const freshIdx = freshCitationIndex();
+    if (freshIdx === index) freshCitationIndex.set(null);
+    else if (freshIdx !== null && freshIdx > index) freshCitationIndex.set(freshIdx - 1);
   };
 
   const consumeActiveCitations = (consumed: readonly AssistantCitation[]) => {
@@ -537,6 +550,8 @@ export function Workspace(props: WorkspaceProps) {
       return next;
     });
     citationEditorIndex.set(null);
+    citationEditorAnchorBounds.set(null);
+    freshCitationIndex.set(null);
   };
 
   const clearActiveQuote = () => {
@@ -634,6 +649,8 @@ export function Workspace(props: WorkspaceProps) {
     plainQuote.set(null);
     requestedCitation.set(null);
     citationEditorIndex.set(null);
+    citationEditorAnchorBounds.set(null);
+    freshCitationIndex.set(null);
     sideChatErrorBanner.set(null);
   });
   let previousEnvironments = new Set<string>();
@@ -1618,10 +1635,24 @@ export function Workspace(props: WorkspaceProps) {
                   citations={activeCitations()}
                   sourceStatuses={activeCitationSourceStatuses()}
                   activeEditorIndex={citationEditorIndex()}
-                  onActiveEditorIndexChange={(idx) => citationEditorIndex.set(idx)}
+                  activeEditorAnchorBounds={citationEditorAnchorBounds()}
+                  removeOnCancelIndex={freshCitationIndex()}
+                  onActiveEditorIndexChange={(idx) => {
+                    citationEditorIndex.set(idx);
+                    if (idx === null || idx !== freshCitationIndex()) {
+                      citationEditorAnchorBounds.set(null);
+                    }
+                    if (idx !== freshCitationIndex()) freshCitationIndex.set(null);
+                  }}
                   onJumpToSource={jumpToCitationSource}
-                  onSaveComment={updateActiveCitationComment}
+                  onSaveComment={(index, comment) => {
+                    if (freshCitationIndex() === index) freshCitationIndex.set(null);
+                    citationEditorAnchorBounds.set(null);
+                    updateActiveCitationComment(index, comment);
+                  }}
                   onSaveAndSendComment={(index, comment) => {
+                    if (freshCitationIndex() === index) freshCitationIndex.set(null);
+                    citationEditorAnchorBounds.set(null);
                     updateActiveCitationComment(index, comment);
                     citationEditorIndex.set(null);
                     composerSendNonce.update((n) => n + 1);

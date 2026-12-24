@@ -125,7 +125,7 @@ export interface TimelineProps {
   onOpenFile?: (path: string, line?: number) => void;
   focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
-  onQuoteCitation?: (citation: AssistantCitation, options?: { openComment?: boolean }) => void;
+  onQuoteCitation?: (citation: AssistantCitation, options?: { openComment?: boolean; sourceBounds?: Bounds }) => void;
   onAskInSideChat?: (citation: AssistantCitation) => void;
   onJumpToCitation?: (citation: AssistantCitation) => void;
   requestedItemId?: TurnItemId | null;
@@ -483,8 +483,8 @@ interface TimelineBrowserDocument {
 }
 
 interface TimelineBrowserGlobal {
-  addEventListener?: (type: string, fn: (event: unknown) => void) => void;
-  removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
+  addEventListener?: (type: string, fn: (event: unknown) => void, capture?: boolean) => void;
+  removeEventListener?: (type: string, fn: (event: unknown) => void, capture?: boolean) => void;
   getSelection?: () => TimelineBrowserSelection | string | null | undefined;
   document?: TimelineBrowserDocument;
 }
@@ -642,6 +642,10 @@ export function Timeline(props: TimelineProps) {
   let citationHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   let toolbarClearTimer: ReturnType<typeof setTimeout> | null = null;
   let toolbarPointerInside = false;
+  let nativeDragStart: { x: number; y: number } | null = null;
+  let nativeDragLatest: { x: number; y: number } | null = null;
+  let selectionWasDragging = false;
+  let dblClickRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let requestedScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let searchScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let anchorScrollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1256,6 +1260,99 @@ export function Timeline(props: TimelineProps) {
     }
   };
 
+  const clearDblClickRefreshTimer = () => {
+    if (dblClickRefreshTimer !== null) {
+      clearTimeout(dblClickRefreshTimer);
+      dblClickRefreshTimer = null;
+    }
+  };
+
+  const resolveTimelineViewportRect = (): { left: number; top: number; right: number; bottom: number } | null => {
+    try {
+      const doc = browserGlobal.document as
+        | {
+            querySelector?: (
+              selector: string,
+            ) => {
+              getBoundingClientRect?: () => {
+                left: number;
+                top: number;
+                right: number;
+                bottom: number;
+                width: number;
+                height: number;
+              };
+            } | null;
+          }
+        | undefined;
+      const selector =
+        props.embedded === true
+          ? '[data-testid="workspace-inspector-panel"]'
+          : '[data-testid="workspace-chat-panel"]';
+      const panel = doc?.querySelector?.(selector);
+      const rect = panel?.getBoundingClientRect?.();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        return {
+          left: rect.left + 8,
+          top: rect.top + 48,
+          right: rect.right - 8,
+          bottom: rect.bottom - 96,
+        };
+      }
+    } catch {
+      // Headless hosts without DOM querySelector fall back to pageBounds directly.
+    }
+    return null;
+  };
+
+  const resolveReleaseAnchor = (release: { x: number; y: number }): Bounds => {
+    const viewport = resolveTimelineViewportRect();
+    const x = viewport
+      ? Math.max(
+          viewport.left,
+          Math.min(release.x - 16, Math.max(viewport.left, viewport.right - 200)),
+        )
+      : Math.max(8, release.x - 16);
+    const y = viewport
+      ? Math.max(viewport.top, Math.min(release.y, viewport.bottom))
+      : Math.max(8, release.y);
+    return {
+      origin: { x, y },
+      size: { width: 1, height: 1 },
+    };
+  };
+
+  const resolveToolbarAnchor = (pageBounds: Bounds): Bounds => {
+    if (
+      selectionWasDragging &&
+      nativeDragStart !== null &&
+      nativeDragLatest !== null &&
+      Math.hypot(
+        nativeDragLatest.x - nativeDragStart.x,
+        nativeDragLatest.y - nativeDragStart.y,
+      ) >= 4
+    ) {
+      return resolveReleaseAnchor(nativeDragLatest);
+    }
+    const viewport = resolveTimelineViewportRect();
+    if (viewport === null) return pageBounds;
+    const rawTop = pageBounds.origin.y;
+    const rawBottom = pageBounds.origin.y + pageBounds.size.height;
+    const clampedTop = Math.max(viewport.top, Math.min(rawTop, viewport.bottom));
+    const clampedBottom = Math.max(clampedTop + 1, Math.min(rawBottom, viewport.bottom));
+    const clampedLeft = Math.max(
+      viewport.left,
+      Math.min(pageBounds.origin.x, Math.max(viewport.left, viewport.right - 200)),
+    );
+    return {
+      origin: { x: clampedLeft, y: clampedTop },
+      size: {
+        width: Math.max(1, Math.min(pageBounds.size.width, viewport.right - clampedLeft)),
+        height: Math.max(1, clampedBottom - clampedTop),
+      },
+    };
+  };
+
   const dismissToolbarSelection = (clearNative = true) => {
     clearToolbarClearTimer();
     const current = toolbarSelection();
@@ -1274,6 +1371,7 @@ export function Timeline(props: TimelineProps) {
     event: TextViewSelectionEvent,
   ) => {
     if (event.dragging) {
+      selectionWasDragging = true;
       clearToolbarClearTimer();
       return;
     }
@@ -1324,7 +1422,7 @@ export function Timeline(props: TimelineProps) {
     toolbarSelection.set({
       text: event.text,
       citation,
-      pageBounds: event.pageBounds,
+      pageBounds: resolveToolbarAnchor(event.pageBounds),
       messageId,
       segmentIndex,
       start: citation.start,
@@ -1334,7 +1432,10 @@ export function Timeline(props: TimelineProps) {
   const citeFromToolbar = (citation: AssistantCitation) => {
     const current = toolbarSelection();
     if (props.onQuoteCitation !== undefined) {
-      props.onQuoteCitation(citation, { openComment: true });
+      props.onQuoteCitation(citation, {
+        openComment: true,
+        ...(current !== null ? { sourceBounds: current.pageBounds } : {}),
+      });
     } else {
       props.onQuoteText?.(assistantCitationToPendingQuote(citation));
     }
@@ -1442,9 +1543,58 @@ export function Timeline(props: TimelineProps) {
     }
   };
 
+  const onGlobalMouseUp = (raw: unknown) => {
+    const event = raw as { button?: number; detail?: number };
+    if (event.button !== undefined && event.button !== 0) return;
+    if ((event.detail ?? 1) >= 2) {
+      selectionWasDragging = false;
+      nativeDragStart = null;
+      nativeDragLatest = null;
+      // If NSH deduped an identical double-click selection after an earlier outside dismiss, restore the toolbar.
+      clearDblClickRefreshTimer();
+      dblClickRefreshTimer = setTimeout(() => {
+        dblClickRefreshTimer = null;
+        if (toolbarSelection() !== null) return;
+        const quote = readSelectedQuote();
+        if (quote === null || quote.citation === null) return;
+        try {
+          const sel = browserGlobal.getSelection?.();
+          if (
+            sel &&
+            typeof sel !== "string" &&
+            typeof sel.getRangeAt === "function" &&
+            (sel.rangeCount ?? 0) > 0
+          ) {
+            const range = sel.getRangeAt(0) as unknown as {
+              getBoundingClientRect?: () => { left: number; top: number; width: number; height: number };
+            };
+            const rect = range.getBoundingClientRect?.();
+            if (rect && rect.width > 0 && rect.height > 0) {
+              selectionQuote.set(null);
+              toolbarSelection.set({
+                text: quote.text,
+                citation: quote.citation,
+                pageBounds: resolveToolbarAnchor({
+                  origin: { x: rect.left, y: rect.top },
+                  size: { width: rect.width, height: rect.height },
+                }),
+                messageId: quote.citation.messageId,
+                segmentIndex: 0,
+                start: quote.citation.start,
+              });
+            }
+          }
+        } catch {
+          // Non-DOM host: ignore.
+        }
+      }, 30);
+    }
+    refreshSelectionQuote();
+  };
+
   if (typeof browserGlobal.addEventListener === "function") {
     browserGlobal.addEventListener("pointerup", refreshSelectionQuote);
-    browserGlobal.addEventListener("mouseup", refreshSelectionQuote);
+    browserGlobal.addEventListener("mouseup", onGlobalMouseUp);
     browserGlobal.addEventListener("selectionchange", refreshSelectionQuote);
     if (props.embedded !== true) {
       browserGlobal.addEventListener("keydown", onGlobalKeyDown);
@@ -1456,7 +1606,7 @@ export function Timeline(props: TimelineProps) {
   }
   cleanup(() => {
     browserGlobal.removeEventListener?.("pointerup", refreshSelectionQuote);
-    browserGlobal.removeEventListener?.("mouseup", refreshSelectionQuote);
+    browserGlobal.removeEventListener?.("mouseup", onGlobalMouseUp);
     browserGlobal.removeEventListener?.("selectionchange", refreshSelectionQuote);
     if (props.embedded !== true) {
       browserGlobal.removeEventListener?.("keydown", onGlobalKeyDown);
@@ -1473,6 +1623,7 @@ export function Timeline(props: TimelineProps) {
     clearHighlightTimer();
     clearCitationHighlightTimer();
     clearToolbarClearTimer();
+    clearDblClickRefreshTimer();
     clearRequestedScrollTimer();
     clearSearchScrollTimer();
     clearAnchorScrollTimer();
@@ -2012,7 +2163,40 @@ export function Timeline(props: TimelineProps) {
   };
 
   return (
-    <View class="flex-1 min-h-0 flex-col relative bg-background">
+    <View
+      class="flex-1 min-h-0 flex-col relative bg-background"
+      onMouseMove={(event) => {
+        if (event.pressedButton === "left" && event.pointerType !== "touch") {
+          if (nativeDragStart === null) {
+            nativeDragStart = event.pagePosition;
+          }
+          nativeDragLatest = event.pagePosition;
+        }
+      }}
+      onMouseUp={(event) => {
+        if (event.button !== "left") return;
+        const dragged =
+          selectionWasDragging &&
+          event.pointerType !== "touch" &&
+          nativeDragStart !== null &&
+          Math.hypot(
+            event.pagePosition.x - nativeDragStart.x,
+            event.pagePosition.y - nativeDragStart.y,
+          ) >= 4;
+        if (dragged) {
+          const current = toolbarSelection();
+          if (current !== null) {
+            toolbarSelection.set({
+              ...current,
+              pageBounds: resolveReleaseAnchor(event.pagePosition),
+            });
+          }
+        }
+        nativeDragStart = null;
+        nativeDragLatest = null;
+        selectionWasDragging = false;
+      }}
+    >
       <If when={searchOpen()}>
         <View
           class="shrink-0 border-b border-border/60 bg-background/95 px-5 py-1.5"
