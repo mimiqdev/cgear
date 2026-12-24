@@ -87,7 +87,8 @@
     },
     "process": {
       "execute": [
-        "cgear-peer"
+        "cgear-peer",
+        "/usr/bin/security"
       ]
     }
   }
