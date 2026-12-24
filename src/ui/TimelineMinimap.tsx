@@ -15,7 +15,7 @@ import {
   TIMELINE_MINIMAP_MIN_ITEMS,
   type TimelineMinimapItem,
   type TimelineMinimapMark,
-} from "./timelineMinimap";
+} from "./timelineMinimapLogic";
 
 export interface TimelineMinimapProps {
   items: Accessor<readonly TimelineMinimapItem[]>;

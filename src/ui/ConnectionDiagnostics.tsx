@@ -12,7 +12,7 @@ import {
   summarizeAuthorizedSession,
   type DiagnosticHopResult,
   type DiagnosticSessionSummary,
-} from "./connectionDiagnostics";
+} from "./connectionDiagnosticsLogic";
 import { ICONS } from "./icons";
 import { describeError } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner, UiStat } from "./primitives";

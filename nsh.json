@@ -75,6 +75,7 @@
     }
   },
   "capabilities": {
+    "application": true,
     "windows": true,
     "picker": true,
     "webview": { "hosts": [], "runtimeOrigin": true },

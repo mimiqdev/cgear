@@ -16,7 +16,7 @@ import {
   sanitizeHtmlDocument,
   stepHtmlPreviewZoom,
   type HtmlPreviewRequest,
-} from "./markdownExtensions";
+} from "./markdownExtensionsLogic";
 import { UiBadge, UiButton } from "./primitives";
 
 export type CopyTextFn = (text: string) => Promise<unknown> | null;
