@@ -22,7 +22,7 @@
 | [A20 机器互联](review-runtime.md#L20) | 服务 | [部分已测](a20-batch1.md) | A17、A18 | 成对机器绑定与双向撤销 |
 | [A21 远端线程](review-runtime.md#L21) | 连接 | [部分已测](a21-batch1.md) | A20 | 中继断线后按序号续订已分层验证，审批保留执行主机，物理双机待验 |
 | [A22 交接](review-runtime.md#L22) | 服务 | 回环与 Web 已测 | A21、A18 | 限制继承、显式接管、拒绝回收与[并发幂等重试](a22-handoff.md)、[弹窗隔离](a22-dialog.md)、[同目标重试](a22-dialog-retry.md)、[双回环断网、重启、丢回执及按授权自动恢复](a22-loopback-workspace.md) |
-| [A43 线程生命周期](review-runtime.md#L28) | 运行 | [部分已测](a43-batch1.md) | A42 | 归档、恢复和并发删除一致 |
+| [A43 线程生命周期](review-runtime.md#L28) | 运行 | [部分已测](a43-batch1.md) | A42 | [显式结算与终端清理](a43-settlement.md)已测，自动结算待补。归档、恢复和并发删除一致 |
 | [A46 历史读取](review-runtime.md#L31) | 运行 | [部分已测](a46-batch1.md) | A42 | 分页保留完整轮次与定位 |
 | [A48 事件存储维护](review-runtime.md#L33) | 运行 | [部分已测](a48-batch1.md) | A46 | 裁剪后旧游标重取快照 |
 | [A52 服务商实例](review-runtime.md#L37) | 适配 | [部分已测](a52-batch1.md) | - | 实例配置、状态、能力隔离 |
@@ -69,7 +69,7 @@
 | [A05 项目资料](review-ui.md#L24) | 工作台 | [Web 部分已测](a05-batch1.md) | A04 | 项目资料编辑持久化 |
 | [A01 侧栏组织](review-ui.md#L20) | 工作台 | [Web 部分已测](a01-batch1.md) | A04 | 分组、排序与行布局 |
 | [A02 多选操作](review-ui.md#L21) | 工作台 | [Web 多选](a02-batch1.md)与[右键菜单已测](a02-context-menu.md) | A01 | 多选范围与批量操作 |
-| [A03 线程筛选/稍后](review-ui.md#L22) | 工作台 | [Web 部分已测](a03-batch1.md) | A01 | 筛选、稍后提醒与到期恢复 |
+| [A03 线程筛选/稍后](review-ui.md#L22) | 工作台 | [Web 部分已测](a03-batch1.md) | A01 | [已结算筛选](a43-settlement.md)、稍后提醒与到期恢复 |
 | [A06 导航](review-ui.md#L25) | 工作台 | [Web 部分已测](a06-batch1.md) | A09、A01 | 历史导航恢复线程与焦点 |
 | [B01 服务端全文检索](review-ui.md#L59) | 运行 | [Web 部分已测](b01-batch1.md) | A46 | 全局和线程内搜索、流式定位 |
 | [A10 分层设置](review-ui.md#L29) | 工作台 | [Web 部分已测](a10-batch1.md) | A04 | 环境与项目设置继承 |
@@ -96,14 +96,14 @@
 | [A68 线程 PR 与 CI](review-workspace.md#L22) | 工作区 | [分支隔离与活动分页 Web 已测](a68-branch.md) | A61 | PR 活动、GitHub 讨论串与回复读取已测，CI 状态推送与独立创建前确认已测，已接入头提交变化提示与[跨仓来源及按编号预览](a68-head.md)，[GitHub 产物静态预览](a68-artifacts.md)已测 |
 | [A69 文件检索](review-workspace.md#L23) | 工作区 | [后端](a69-batch1.md)与 [Web 部分已测](a69-ui-batch1.md)，[文件分组与键盘](a69-groups.md) 无头已测，[增量窗口](a69-window.md) Web 已测，[行号对齐已通过 Web 验证](a69-lines.md)，[粘性组头](a69-sticky.md) Web 已测，窄屏路径布局无头已测，[语法着色](a69-highlight.md)已接入 | A04 | [名称类型过滤](a69-entry-filter.md)、忽略规则、正则失败时的字面量搜索及匹配区间 |
 | [A70 文件读取](review-workspace.md#L24) | 工作区 | [Web 部分已测](a70-batch1.md) | A69 | 可选读取、空文件区分、大文件与二进制读取边界、[多版本保存](a71-save.md)与同内容重试 |
-| [A71 文件编辑与引用](review-workspace.md#L25) | 工作台 | [选区与冲突已测](a71-save.md) | A70、A27 | [冲突比较与放弃确认](a71-conflict.md)、[引用回跳](a71-links.md)、草稿、选区恢复与删除后重建已测，结构化消息引用待补 |
+| [A71 文件编辑与引用](review-workspace.md#L25) | 工作台 | [选区与冲突已测](a71-save.md) | A70、A27 | [冲突比较与放弃确认](a71-conflict.md)、[引用回跳](a71-links.md)、[越界保护](a71-bounds.md)、草稿、选区恢复与删除后重建已测，结构化消息引用待补 |
 | [A40 文件读取结果](review-ui.md#L52) | 对话 | [摘录部分已测](a40-read.md) | A70、A38 | 文件工具结果定位到行 |
 | [A75 右侧标签管理](review-workspace.md#L29) | 工作台 | [多选部分已测](a75-tabs.md) | A09 | 多选、指针成组拖动、快捷键重开与边缘滚动已测，[窄屏长按与批量重开](a75-touch.md)已模拟，物理触屏待验 |
 | [A72 终端交互](review-workspace.md#L26) | 工作区 | [双 PTY](a72-panes.md)、[查找](a72-find.md)、[定位文件](a72-links.md)、[窄屏按键](a72-mobile.md)与[字号已测](a72-font.md) | A75 | 真实终端控制序列、输入、尺寸及[备用屏幕重连](a73-replay.md)与长输出尾部重放已测，完整屏幕恢复待验 |
 | [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出、控制序列截断与只读观察、跨客户端清屏、按需重启、[历史查询过滤及归档和删除清理](a73-history.md)已测，[备用屏幕入口裁剪](a73-replay.md)已测，跨服务重启历史待补 |
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [多窗格与焦点部分已测](a74-keyboard.md) | A73 | [分隔条拖动与重置](a74-resize.md)、拆分窗格与焦点恢复已测，终端聚焦后键盘退出待补 |
 | [A29 终端上下文](review-ui.md#L41) | 对话 | [快照范围已测](a29-terminal.md) | A72、A27 | 草稿隔离已测，原生选区与结构化引用待补 |
-| [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行与自动预览已测](b03-scripts.md) | A72、A10 | [编辑、导入、删除与冲突重试](b03-editor.md)已测，[环境变量与结算清理逻辑](b03-lifecycle.md)已用真实 PTY 验证，结算触发与自动执行待补 |
+| [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行与自动预览已测](b03-scripts.md) | A72、A10 | [编辑、导入、删除与冲突重试](b03-editor.md)已测，[环境变量与结算清理逻辑](b03-lifecycle.md)已用真实 PTY 验证，[显式结算](a43-settlement.md)与[角色解析](b03-roles.md)已测，脚本自动执行待补 |
 | [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连](b50-direct.md)与[视口旋转](b50-viewport.md)、[键盘与拖拽已测](b50-resize.md) | A75、A17 | [视口偏好恢复](b50-restore.md)、断线卸载及重连不自动重开已在 Chromium 验证，进程归属和隧道待补 |
 
 ## 5 · 2 项

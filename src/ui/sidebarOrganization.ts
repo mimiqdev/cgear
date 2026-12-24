@@ -22,7 +22,7 @@ export type SidebarProjectGroupingMode = "repository" | "repository_path" | "sep
 
 export type SidebarProjectSortOrder = "updated_at" | "created_at" | "manual";
 
-export type SidebarThreadFilter = "all" | "running" | "pinned" | "snoozed" | "archived";
+export type SidebarThreadFilter = "all" | "running" | "pinned" | "snoozed" | "settled" | "archived";
 
 export const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string> = {
   repository: "Group by repository",
@@ -726,6 +726,8 @@ export function matchesThreadFilter(
       return thread.archivedAt === null && !isSnoozed && thread.status === "running";
     case "pinned":
       return thread.archivedAt === null && !isSnoozed && isPinnedThread(thread);
+    case "settled":
+      return thread.archivedAt === null && !isSnoozed && thread.settledOverride === "settled";
     case "snoozed":
       return thread.archivedAt === null && isSnoozed;
     case "archived":
@@ -737,6 +739,12 @@ export function compareSidebarThreads(a: ThreadShell, b: ThreadShell): number {
   const aPinned = isPinnedThread(a);
   const bPinned = isPinnedThread(b);
   if (aPinned !== bPinned) return aPinned ? -1 : 1;
+  const aSettled = a.settledOverride === "settled";
+  const bSettled = b.settledOverride === "settled";
+  if (aSettled !== bSettled) return aSettled ? 1 : -1;
+  if (aSettled && a.settledAt && b.settledAt && a.settledAt !== b.settledAt) {
+    return a.settledAt < b.settledAt ? 1 : -1;
+  }
   if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
   if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;

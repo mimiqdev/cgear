@@ -156,6 +156,7 @@ test("thread and bulk context menus preserve actions, scope, anti-misclick and t
     for (const id of [
       "sidebar-menu-thread-select",
       "sidebar-menu-thread-pin",
+      "sidebar-menu-thread-settle",
       "sidebar-menu-thread-snooze",
       "sidebar-menu-thread-custom-snooze",
       "sidebar-menu-thread-fork",
@@ -472,6 +473,25 @@ test("context menus support keyboard opening, focus return and keep the A04 tab 
     await app.waitFor("id:sidebar-menu-thread-pin");
     await app.keyboard.press("Escape");
     await app.waitFor("id:sidebar-menu-thread-pin", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+});
+
+test("settle dispatches against the clicked thread and environment", async () => {
+  const net = makeNetwork();
+  const app = await open("./sidebarContextMenu.fixture.tsx", {
+    platform: "linux", width: 960, height: 760, network: net.handlers,
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.rightClick("id:thread-alpha-second");
+    await app.press("id:sidebar-menu-thread-settle");
+    await app.waitUntil(() => net.dispatchCalls.length > 0);
+    expect(net.dispatchCalls).toHaveLength(1);
+    expect(net.dispatchCalls[0]?.envId).toBe("env-alpha");
+    expect(net.dispatchCalls[0]?.body).toMatchObject({type: "threadSettle", threadId: "alpha-second"});
+    expect(app.texts()).toContain("env-alpha:proj-a-work:alpha-thread");
   } finally {
     app.dispose();
   }

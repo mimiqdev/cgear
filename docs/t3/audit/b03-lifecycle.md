@@ -139,3 +139,5 @@ C-Gear 在 `workspace_api::terminal_location` 取得交接写入许可，按线�
 - 当前仅提供内部操作。显式线程结算、结算脚本队列和接线待实现。普通单轮结束不会关闭终端。
 
 隔离验证通过。Rust `cargo test --offline -p cgear-workspace --lib --test workspace_integration -- --test-threads=1` 42 项，含真实 shell、sleep 子进程、exec 替换、重启、退出历史、输入和跨线程隔离。`cargo test --offline -p cgear-server --test peer_handoff_integration -- --test-threads=1` 11 项。`nsh check` 和 `nsh test src/ui/projectScriptEditor.test.tsx src/ui/projectScriptEditor.test.ts src/ui/terminalTab.test.tsx` 34 项通过，脚本菜单通过 HTTP 桩验证请求字段与迟到变更保护。未执行真实项目脚本。
+
+2026-12-24 更新。已接入[显式结算与终端清理](a43-settlement.md)，[角色解析](b03-roles.md)对重复设置给出提示。单轮结束不会触发线程结算。setup 和 settle 命令仍需手动运行。

@@ -954,6 +954,9 @@ export interface ThreadShell {
   updatedAt: IsoDateTime;
   archivedAt: IsoDateTime | null;
   pinnedAt?: IsoDateTime;
+  settledOverride?: "settled" | "active";
+  settledAt?: IsoDateTime;
+  unsettledAt?: IsoDateTime;
   workspace?: WorkspaceBinding;
   linkOrigin?: LinkOrigin;
   handoff?: ThreadHandoffRecord;
@@ -1234,6 +1237,16 @@ export type OrchestrationCommand =
       summary?: string;
       sourceRunId?: RunId;
       sourceItemId?: TurnItemId;
+    }
+  | {
+      type: "threadSettle";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "threadUnsettle";
+      commandId: CommandId;
+      threadId: ThreadId;
     }
   | {
       type: "threadArchive";

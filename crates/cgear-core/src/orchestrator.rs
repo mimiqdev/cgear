@@ -93,6 +93,7 @@ struct ThreadLifecycleCleanup {
     force_close_any: bool,
 }
 
+type TerminalSettlement = dyn Fn(&ThreadId) + Send + Sync;
 type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
 
 /// Core orchestration engine that serializes commands, enforces unified permission
@@ -112,6 +113,7 @@ pub struct Orchestrator {
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
     attachment_store: Arc<RwLock<Option<Arc<crate::attachments::AttachmentStore>>>>,
     mcp_sessions: Arc<RwLock<Option<std::sync::Weak<dyn crate::McpSessionFactory>>>>,
+    terminal_settlement: Arc<RwLock<Option<Arc<TerminalSettlement>>>>,
     terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
 }
@@ -137,6 +139,7 @@ impl Orchestrator {
             checkpoint_engine: Arc::new(RwLock::new(None)),
             attachment_store: Arc::new(RwLock::new(None)),
             mcp_sessions: Arc::new(RwLock::new(None)),
+            terminal_settlement: Arc::new(RwLock::new(None)),
             terminal_cleanup: Arc::new(RwLock::new(None)),
             session_closer: Arc::new(RwLock::new(None)),
         }
@@ -145,6 +148,10 @@ impl Orchestrator {
     /// Called after commit under command serialization. Detach immediately, reap asynchronously.
     pub fn set_terminal_cleanup(&self, cleanup: impl Fn(&[ThreadId]) + Send + Sync + 'static) {
         *self.terminal_cleanup.write().expect("terminal cleanup poisoned") = Some(Arc::new(cleanup));
+    }
+
+    pub fn set_terminal_settlement(&self, settle: impl Fn(&ThreadId) + Send + Sync + 'static) {
+        *self.terminal_settlement.write().expect("terminal settlement poisoned") = Some(Arc::new(settle));
     }
 
     pub fn set_mcp_sessions(&self, factory: Arc<dyn crate::McpSessionFactory>) {
@@ -561,6 +568,10 @@ impl Orchestrator {
             }
         };
 
+        let settlement_owner = match &command {
+            OrchestrationCommand::ThreadSettle { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        };
         let mut terminal_owners = Vec::new();
         let mut lifecycle_cleanup: Option<ThreadLifecycleCleanup> = None;
         let outcome = self.sink.commit_command_checked(
@@ -602,6 +613,13 @@ impl Orchestrator {
         let cleanup = if !outcome.already_applied
             && outcome.receipt.status == CommandReceiptStatus::Accepted
         {
+            // A redundant settle under a fresh command ID has no state transition.
+            if let Some(owner) = settlement_owner
+                && !outcome.stored_events.is_empty()
+                && let Some(callback) = self.terminal_settlement.read().expect("terminal settlement poisoned").clone()
+            {
+                callback(&owner);
+            }
             if let Some(cleanup) = &lifecycle_cleanup {
                 terminal_owners.push(cleanup.thread_id.clone());
             }
@@ -1764,6 +1782,9 @@ impl Orchestrator {
                     updated_at: now.clone(),
                     archived_at: None,
                     pinned_at: None,
+                    settled_override: None,
+                    settled_at: None,
+                    unsettled_at: None,
                     workspace: adopted_workspace,
                     link_origin: effective_origin,
                     handoff: Some(handoff_record.clone()),
@@ -4532,6 +4553,8 @@ impl CommandReceiptExpectation {
             ),
             OrchestrationCommand::ThreadCreate { thread_id, .. }
             | OrchestrationCommand::ThreadUpdate { thread_id, .. }
+            | OrchestrationCommand::ThreadSettle { thread_id, .. }
+            | OrchestrationCommand::ThreadUnsettle { thread_id, .. }
             | OrchestrationCommand::ThreadArchive { thread_id, .. }
             | OrchestrationCommand::ThreadUnarchive { thread_id, .. }
             | OrchestrationCommand::ThreadDelete { thread_id, .. }
@@ -4869,6 +4892,14 @@ fn append_initial_turn(
     run_id
 }
 
+fn reopen_settled_thread(thread: &mut ThreadShell, now: &IsoDateTime) {
+    if thread.settled_override == Some(cgear_contracts::SettlementOverride::Settled) {
+        thread.settled_override = Some(cgear_contracts::SettlementOverride::Active);
+        thread.settled_at = None;
+        thread.unsettled_at = Some(now.clone());
+    }
+}
+
 fn build_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
@@ -4911,6 +4942,7 @@ fn build_command(
         });
     }
 
+    let settling = matches!(&command, OrchestrationCommand::ThreadSettle { .. });
     match command {
         OrchestrationCommand::ProjectCreate {
             command_id,
@@ -5155,6 +5187,9 @@ fn build_command(
                 updated_at: now.clone(),
                 archived_at: None,
                 pinned_at: None,
+                settled_override: None,
+                settled_at: None,
+                unsettled_at: None,
                 workspace,
                 link_origin: effective_link_origin,
                 handoff: None,
@@ -5221,6 +5256,7 @@ fn build_command(
                             error: err,
                         });
                     }
+                    reopen_settled_thread(&mut thread, &now);
                     if thread.pinned_at.is_none() {
                         thread.pinned_at = Some(now.clone());
                     }
@@ -5409,6 +5445,9 @@ fn build_command(
                 updated_at: now.clone(),
                 archived_at: None,
                 pinned_at: None,
+                settled_override: None,
+                settled_at: None,
+                unsettled_at: None,
                 workspace,
                 link_origin: fork_link_origin,
                 handoff: None,
@@ -5798,6 +5837,76 @@ fn build_command(
                         OrchestrationEvent::ThreadUpdated { thread: target },
                     ),
                 ],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadSettle { command_id, thread_id }
+        | OrchestrationCommand::ThreadUnsettle { command_id, thread_id } => {
+            use cgear_contracts::SettlementOverride::{Active, Settled};
+            let reject = |error: String| CommandDecision::Reject {
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type: command_type.clone(),
+                error,
+            };
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(reject(format!("thread {thread_id} not found")));
+            };
+            if let Some(reason) = check_link_origin_for_thread(fencing_origin, &thread)
+                .or_else(|| check_handoff_mutation_lock(&thread))
+                .or_else(|| check_thread_not_archived(&thread))
+            {
+                return Ok(reject(reason));
+            }
+            let target = if settling { Settled } else { Active };
+            if target == Settled {
+                let (busy, delegated): (bool, bool) = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1
+                                   AND status IN ('queued','running')),
+                            EXISTS(SELECT 1 FROM delegated_tasks WHERE parent_thread_id = ?1
+                                   AND status IN ('queued','running'))
+                         OR EXISTS(SELECT 1 FROM remote_delegations WHERE parent_thread_id = ?1
+                                   AND status IN ('queued','running'))",
+                    [thread_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if busy || thread.active_run_id.is_some()
+                    || matches!(thread.status, ThreadStatus::Running | ThreadStatus::WaitingApproval)
+                {
+                    return Ok(reject("Finish or cancel active and queued runs before settling.".into()));
+                }
+                if thread.pending_request_count > 0
+                    || ProjectionStore::count_pending_requests(tx, &thread_id)? > 0
+                {
+                    return Ok(reject("Resolve pending requests before settling.".into()));
+                }
+                if delegated {
+                    return Ok(reject("Wait for delegated tasks or cancel them before settling.".into()));
+                }
+            }
+            let mut events = Vec::new();
+            if thread.settled_override != Some(target) {
+                thread.settled_override = Some(target);
+                thread.updated_at = now.clone();
+                match target {
+                    Settled => {
+                        thread.pinned_at = None;
+                        thread.settled_at = Some(now);
+                    }
+                    Active => {
+                        thread.settled_at = None;
+                        thread.unsettled_at = Some(now);
+                    }
+                }
+                events.push(thread_event(&thread_id, OrchestrationEvent::ThreadUpdated { thread }));
+            }
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events,
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -6385,6 +6494,9 @@ fn build_command(
                         prompt: text.clone(),
                     },
                 ));
+            }
+            if created_by == Actor::User {
+                reopen_settled_thread(&mut thread, &now);
             }
             // Queued messages keep their own selection snapshot and must not overwrite the
             // thread's active selection before the queued run actually starts.
@@ -7798,6 +7910,9 @@ fn build_command(
                 updated_at: now.clone(),
                 archived_at: None,
                 pinned_at: None,
+                settled_override: None,
+                settled_at: None,
+                unsettled_at: None,
                 workspace,
                 link_origin: child_link_origin,
                 handoff: None,

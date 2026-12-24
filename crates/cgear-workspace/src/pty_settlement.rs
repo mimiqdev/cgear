@@ -106,6 +106,15 @@ impl PtyManager {
     /// Run on a blocking worker. Snapshot the cohort once so that newly
     /// created sessions and replacement processes cannot be closed by mistake.
     pub fn close_on_settle(&self, owner: &ThreadId) -> Vec<TerminalId> {
+        self.prepare_settlement(owner)()
+    }
+
+    /// Capture before scheduling so a later reopen cannot target new terminals.
+    pub fn prepare_settlement(
+        &self,
+        owner: &ThreadId,
+    ) -> impl FnOnce() -> Vec<TerminalId> + Send + use<> {
+        let manager = self.clone();
         let mut cohort: Vec<_> = self
             .thread_sessions(owner)
             .into_iter()
@@ -115,28 +124,30 @@ impl PtyManager {
             })
             .collect();
         cohort.sort_by_key(|(session, _)| !session.stop_on_settle);
-        let mut closed = Vec::new();
-        for (session, mark) in cohort {
-            if !session.stop_on_settle && !mark.as_ref().is_some_and(|m| session.idle_at(m)) {
-                continue;
-            }
-            {
-                let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                if !sessions
-                    .get(&session.id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &session))
-                    || (!session.stop_on_settle && session.activity() != mark)
-                {
+        move || {
+            let mut closed = Vec::new();
+            for (session, mark) in cohort {
+                if !session.stop_on_settle && !mark.as_ref().is_some_and(|m| session.idle_at(m)) {
                     continue;
                 }
-                sessions.remove(&session.id);
+                {
+                    let mut sessions = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if !sessions
+                        .get(&session.id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                        || (!session.stop_on_settle && session.activity() != mark)
+                    {
+                        continue;
+                    }
+                    sessions.remove(&session.id);
+                }
+                if Self::begin_close(&session) {
+                    Self::finish_close(&session);
+                }
+                closed.push(session.id.clone());
             }
-            if Self::begin_close(&session) {
-                Self::finish_close(&session);
-            }
-            closed.push(session.id.clone());
+            closed
         }
-        closed
     }
 }
 

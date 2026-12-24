@@ -749,7 +749,7 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
 
           <View class="gap-2">
             <Text class="text-[11px] leading-snug text-muted-foreground">
-              Worktree setup and settlement options are saved only. Start and stop scripts manually.
+              Setup and settlement scripts still require manual launch. Settling a thread closes scripts marked to stop.
             </Text>
             <ScriptOptionToggle
               label="Run automatically on worktree creation"

@@ -39,6 +39,8 @@ test("thread context menu preserves every single-thread action and state variant
   const input = {
     pinned: false,
     archived: false,
+    settled: false,
+    onToggleSettlement: () => calls.push("settle"),
     snoozed: false,
     canSnooze: true,
     onEnterSelectionMode: () => calls.push("select"),
@@ -54,6 +56,7 @@ test("thread context menu preserves every single-thread action and state variant
     "Select",
     "---",
     "Pin",
+    "Settle thread",
     "Snooze (this device)…",
     "Custom snooze… (this device)",
     "Fork",
@@ -63,6 +66,7 @@ test("thread context menu preserves every single-thread action and state variant
   expect(actionEntries(entries).map((entry) => entry.id)).toEqual([
     "thread-select",
     "thread-pin",
+    "thread-settle",
     "thread-snooze",
     "thread-custom-snooze",
     "thread-fork",
@@ -71,6 +75,8 @@ test("thread context menu preserves every single-thread action and state variant
   ]);
   invoke(entries, "thread-select");
   invoke(entries, "thread-pin");
+  invoke(entries, "thread-settle");
+  expect(labels(buildThreadMenuEntries({...input, settled: true}))).toContain("Un-settle thread");
   invoke(entries, "thread-snooze");
   invoke(entries, "thread-custom-snooze");
   invoke(entries, "thread-fork");
@@ -79,6 +85,7 @@ test("thread context menu preserves every single-thread action and state variant
   expect(calls).toEqual([
     "select",
     "pin",
+    "settle",
     "snooze:presets",
     "snooze:custom",
     "fork",

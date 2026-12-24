@@ -108,6 +108,11 @@ impl AppState {
         let pty_manager = Arc::new(PtyManager::new());
         let terminals = pty_manager.clone();
         orchestrator.set_terminal_cleanup(move |owners| terminals.detach_threads(owners));
+        let terminals = pty_manager.clone();
+        orchestrator.set_terminal_settlement(move |owner| {
+            let cleanup = terminals.prepare_settlement(owner);
+            tokio::task::spawn_blocking(cleanup);
+        });
 
         let (session_revocations, _) = tokio::sync::broadcast::channel(64);
         Self {

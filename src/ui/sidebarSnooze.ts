@@ -758,6 +758,7 @@ export interface SidebarFilterCounts {
   readonly running: number;
   readonly pinned: number;
   readonly snoozed: number;
+  readonly settled: number;
   readonly archived: number;
 }
 
@@ -777,6 +778,7 @@ export function computeSidebarFilterCounts(
   let running = 0;
   let pinned = 0;
   let snoozed = 0;
+  let settled = 0;
   let archived = 0;
 
   for (const item of items) {
@@ -792,11 +794,12 @@ export function computeSidebarFilterCounts(
       continue;
     }
     all += 1;
+    if (thread.settledOverride === "settled") settled += 1;
     if (thread.status === "running") running += 1;
     if (isPinnedThread(thread)) pinned += 1;
   }
 
-  return { all, running, pinned, snoozed, archived };
+  return { all, running, pinned, snoozed, settled, archived };
 }
 
 /**

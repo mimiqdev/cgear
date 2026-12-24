@@ -393,12 +393,12 @@ describe("sidebarSnooze", () => {
         { environmentId: "env-alpha", thread: tAlphaShared },
         { environmentId: "env-alpha", thread: tArchived },
         { environmentId: "env-alpha", thread: tSubagent },
-        { environmentId: "env-beta", thread: tBetaShared },
+        { environmentId: "env-beta", thread: { ...tBetaShared, settledOverride: "settled" } },
       ],
       snoozeEntries,
       nowMs,
     );
-    expect(counts).toEqual({ all: 1, running: 0, pinned: 0, snoozed: 1, archived: 1 });
+    expect(counts).toEqual({ all: 1, running: 0, pinned: 0, snoozed: 1, settled: 1, archived: 1 });
 
     expect(matchesThreadFilter(tAlphaShared, "all", true)).toBe(false);
     expect(matchesThreadFilter(tAlphaShared, "running", true)).toBe(false);

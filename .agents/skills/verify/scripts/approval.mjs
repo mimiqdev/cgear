@@ -2029,6 +2029,30 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
     const firstRow = page.getByTestId("thread-" + created.threadId);
     const secondRow = page.getByTestId("thread-" + seeded.threadId);
     const pairSelected = page.getByTestId("sidebar-bulk-count").filter({ hasText: "2 selected" });
+    const settledMark = page.getByTestId("thread-settled-" + created.threadId);
+    await firstRow.click({button: "right"});
+    await page.getByTestId("sidebar-menu-thread-settle").click();
+    await settledMark.waitFor({timeout: 5000});
+    const settledThread = (await request("threads/" + created.threadId)).thread;
+    await page.reload();
+    await settledMark.waitFor({timeout: 10000});
+    await page.getByTestId("sidebar-project-scope").click();
+    const settledCount = await page.getByTestId("sidebar-scope-filter-count-settled").innerText();
+    await page.getByTestId("sidebar-scope-filter-settled").click();
+    await secondRow.waitFor({state: "detached", timeout: 5000});
+    record("sidebar-settled-filter", Number(settledCount) > 0 && await settledMark.isVisible(),
+      "Settled filter retains the settled thread and hides the active one");
+    await page.getByTestId("sidebar-scope-filter-all").click();
+    await page.keyboard.press("Escape");
+    await secondRow.waitFor({timeout: 5000});
+    await firstRow.click({button: "right"});
+    await page.getByTestId("sidebar-menu-thread-unsettle").click();
+    await settledMark.waitFor({state: "detached", timeout: 5000});
+    const reopenedThread = (await request("threads/" + created.threadId)).thread;
+    record("sidebar-settlement", settledThread.settledOverride === "settled" &&
+      !!settledThread.settledAt && !settledThread.archivedAt && reopenedThread.settledOverride === "active" &&
+      !reopenedThread.settledAt && !!reopenedThread.unsettledAt,
+      "settlement survives reload and reopening restores active state");
     await firstRow.click({button: "right"});
     await page.getByTestId("sidebar-menu-thread-select").waitFor();
     await page.keyboard.press("Escape");

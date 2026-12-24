@@ -52,6 +52,14 @@ CREATE TABLE IF NOT EXISTS threads (
     queue_held INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS thread_settlements (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    settled_override TEXT NOT NULL CHECK (settled_override IN ('settled', 'active')),
+    settled_at TEXT,
+    unsettled_at TEXT,
+    CHECK ((settled_override = 'settled') = (settled_at IS NOT NULL))
+);
+
 CREATE INDEX IF NOT EXISTS idx_threads_project_updated
     ON threads(project_id, archived_at, updated_at DESC);
 

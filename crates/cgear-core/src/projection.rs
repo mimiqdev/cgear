@@ -381,8 +381,8 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held
-             FROM threads ORDER BY updated_at DESC"
+                    queue_held, settled_override, settled_at, unsettled_at
+             FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
                     model_selection_json, runtime_mode, interaction_mode,
@@ -391,8 +391,8 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held
-             FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC"
+                    queue_held, settled_override, settled_at, unsettled_at
+             FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], map_thread_row)?;
@@ -415,8 +415,8 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held
-             FROM threads WHERE id = ?1",
+                    queue_held, settled_override, settled_at, unsettled_at
+             FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
             [thread_id.as_str()],
             map_thread_row,
         )
@@ -524,6 +524,22 @@ impl ProjectionStore {
                 if thread.queue_held { 1i64 } else { 0i64 },
             ],
         )?;
+        if let Some(status) = thread.settled_override {
+            tx.execute(
+                "INSERT INTO thread_settlements(thread_id, settled_override, settled_at, unsettled_at)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(thread_id) DO UPDATE SET
+                    settled_override = excluded.settled_override,
+                    settled_at = excluded.settled_at, unsettled_at = excluded.unsettled_at",
+                params![
+                    thread.id.as_str(),
+                    enum_to_str(&status)?,
+                    thread.settled_at.as_ref().map(IsoDateTime::as_str),
+                    thread.unsettled_at.as_ref().map(IsoDateTime::as_str),
+                ],
+            )?;
+        } else {
+            tx.execute("DELETE FROM thread_settlements WHERE thread_id = ?1", [thread.id.as_str()])?;
+        }
         Ok(())
     }
 
@@ -2252,6 +2268,10 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         updated_at: IsoDateTime::new(row.get::<_, String>(21)?),
         archived_at: archived_at.map(IsoDateTime::new),
         pinned_at: pinned_at.map(IsoDateTime::new),
+        settled_override: row.get::<_, Option<String>>(29)?.as_deref()
+            .map(enum_from_str).transpose().map_err(from_sql_err)?,
+        settled_at: row.get::<_, Option<String>>(30)?.map(IsoDateTime::new),
+        unsettled_at: row.get::<_, Option<String>>(31)?.map(IsoDateTime::new),
         workspace,
         link_origin,
         handoff,

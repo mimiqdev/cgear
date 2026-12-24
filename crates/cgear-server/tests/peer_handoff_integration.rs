@@ -2610,3 +2610,46 @@ async fn terminal_project_paths_follow_checkout_on_create_and_restart() -> Resul
     srv.task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_settlement_closes_marked_terminal_once_and_reopens() -> Result<()> {
+    let tmp = TempDir::new("cgear-settlement");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let srv = spawn_test_server(&tmp.path().join("server"), "Settlement").await?;
+    let client = PeerHttpClient::default();
+    let project = create_project(&client, &srv, &repo, "Shells").await?;
+    let (tid, _) = create_worktree_thread(&client, &srv, &project, "Done").await?;
+    let base = format!("{}/api/threads/{tid}", srv.base_url);
+    let terminal = || client.post(&format!("{base}/terminals"))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({"cols":80,"rows":24,"shell":"/bin/sh","stopOnSettle":true}));
+    let first: cgear_contracts::TerminalSessionInfo = terminal().send().await?.json()?;
+    let manager = &srv.state.pty_manager;
+    let (_, mut events) = manager.attach(&first.id, None, 0)?;
+    manager.write_input(&first.id, &first.id.to_string(), "exec /bin/sleep 10\r")?;
+    let post = |cmd: &Value| client.post(&format!("{}/api/rpc/dispatch", srv.base_url))
+        .bearer_auth(&srv.admin_token).json(cmd);
+    let settle = json!({"type":"threadSettle","commandId":CommandId::generate(),"threadId":tid});
+    let receipt: Value = post(&settle).send().await?.json()?;
+    assert_eq!(receipt["status"], "accepted", "{receipt}");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !matches!(events.recv().await.unwrap(), cgear_workspace::PtyEvent::Detached) {}
+    }).await?;
+    let read = || client.get(&base).bearer_auth(&srv.admin_token);
+    let snapshot: Value = read().send().await?.json()?;
+    assert_eq!(snapshot["thread"]["settledOverride"], "settled");
+    assert!(snapshot["thread"]["settledAt"].is_string());
+    let next: cgear_contracts::TerminalSessionInfo = terminal().send().await?.json()?;
+    assert_eq!(post(&settle).send().await?.json::<Value>()?, receipt);
+    let reopen = json!({"type":"threadUnsettle","commandId":CommandId::generate(),"threadId":tid});
+    assert_eq!(post(&reopen).send().await?.json::<Value>()?["status"], "accepted");
+    let active: Value = read().send().await?.json()?;
+    assert_eq!(active["thread"]["settledOverride"], "active");
+    assert!(active["thread"]["settledAt"].is_null());
+    assert!(active["thread"]["unsettledAt"].is_string());
+    assert!(manager.attach(&next.id, None, 0)?.0.running);
+    manager.close_session(&next.id, &next.id.to_string())?;
+    srv.task.abort();
+    Ok(())
+}

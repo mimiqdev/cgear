@@ -174,6 +174,7 @@ const FILTER_OPTIONS: readonly { id: SidebarThreadFilter; label: string; shortLa
   { id: "running", label: "Running", shortLabel: "Running" },
   { id: "pinned", label: "Pinned", shortLabel: "Pinned" },
   { id: "snoozed", label: "Snoozed (this device)", shortLabel: "Snoozed" },
+  { id: "settled", label: "Settled", shortLabel: "Settled" },
   { id: "archived", label: "Archived", shortLabel: "Archived" },
 ];
 
@@ -3136,6 +3137,7 @@ function ProjectSection(props: ProjectSectionProps) {
     if (!hasTopLevelThreads) return "No threads yet.";
     if (props.threadFilter() === "running") return "No running threads.";
     if (props.threadFilter() === "pinned") return "No pinned threads.";
+    if (props.threadFilter() === "settled") return "No settled threads.";
     if (props.threadFilter() === "snoozed") return "No snoozed threads on this device.";
     if (props.threadFilter() === "archived") return "No archived threads.";
     return "No threads yet.";
@@ -3406,6 +3408,7 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
   const emptyText = computed(() => {
     if (props.threadFilter() === "running") return "No running threads.";
     if (props.threadFilter() === "pinned") return "No pinned threads.";
+    if (props.threadFilter() === "settled") return "No settled threads.";
     if (props.threadFilter() === "snoozed") return "No snoozed threads on this device.";
     if (props.threadFilter() === "archived") return "No archived threads.";
     return "No threads yet.";
@@ -3790,6 +3793,26 @@ function ThreadRow(props: ThreadRowProps) {
     }
   };
 
+  const toggleSettlement = async () => {
+    if (busy() || archived()) return;
+    const id = thread().id;
+    const key = threadKey();
+    const settling = thread().settledOverride !== "settled";
+    busy.set(true);
+    rowError.set(null);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: settling ? "threadSettle" : "threadUnsettle",
+        threadId: id,
+      });
+      if (settling && key === threadKey() && isSnoozed()) props.snooze.onUnsnooze(key);
+    } catch (error) {
+      if (key === threadKey()) rowError.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
   const toggleArchive = async () => {
     if (busy()) return;
     busy.set(true);
@@ -3830,6 +3853,8 @@ function ThreadRow(props: ThreadRowProps) {
     return buildThreadMenuEntries({
       pinned: pinned(),
       archived: archived(),
+      settled: thread().settledOverride === "settled",
+      onToggleSettlement: () => void toggleSettlement(),
       snoozed: isSnoozed(),
       canSnooze: canSnooze(),
       onEnterSelectionMode: () => props.selection.onEnterSelectionMode(threadKey()),
@@ -3944,6 +3969,11 @@ function ThreadRow(props: ThreadRowProps) {
                   >
                     {thread().title}
                   </Text>
+                  <If when={thread().settledOverride === "settled"}>
+                    <View testID={`thread-settled-${thread().id}`} accessibilityLabel="Settled" class="shrink-0">
+                      <UiIcon name="check" class="size-3 shrink-0 tint-muted-foreground" />
+                    </View>
+                  </If>
                   <If when={pinned()}>
                     <View testID={`thread-pinned-${thread().id}`} class="shrink-0">
                       <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />

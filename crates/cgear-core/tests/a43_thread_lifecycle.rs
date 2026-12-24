@@ -1379,3 +1379,142 @@ async fn delete_thread_without_worker_succeeds_even_with_active_db_session() {
     assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
     assert!(orch.get_thread_shell(&thread_id).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn explicit_settlement_is_idempotent_unpins_and_reopens_on_human_input() {
+    use cgear_contracts::SettlementOverride::{Active, Settled};
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let tid = create_thread(&orch, &project, "Settle").await;
+    let cleanups = Arc::new(Mutex::new(Vec::new()));
+    let log = cleanups.clone();
+    orch.set_terminal_settlement(move |id| log.lock().unwrap().push(id.clone()));
+    let settle = || OrchestrationCommand::ThreadSettle {
+        command_id: CommandId::generate(),
+        thread_id: tid.clone(),
+    };
+    let shell = || orch.get_thread_shell(&tid).unwrap().unwrap();
+    let pin = || OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: tid.clone(),
+        title: None,
+        pinned: Some(true),
+        model_selection: None,
+        runtime_mode: None,
+        interaction_mode: None,
+    };
+    orch.dispatch(pin()).await.unwrap();
+    assert!(shell().pinned_at.is_some());
+    let cmd = settle();
+    let receipt = orch.dispatch(cmd.clone()).await.unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    let first = shell();
+    assert_eq!(first.settled_override, Some(Settled));
+    assert!(first.pinned_at.is_none() && first.settled_at.is_some());
+    assert_eq!(orch.dispatch(cmd).await.unwrap(), receipt);
+    assert_eq!(orch.dispatch(settle()).await.unwrap().status, CommandReceiptStatus::Accepted);
+    assert_eq!(shell(), first);
+    assert_eq!(*cleanups.lock().unwrap(), vec![tid.clone()]);
+    let reopen = || OrchestrationCommand::ThreadUnsettle {
+        command_id: CommandId::generate(),
+        thread_id: tid.clone(),
+    };
+    orch.dispatch(reopen()).await.unwrap();
+    let active = shell();
+    assert_eq!(active.settled_override, Some(Active));
+    assert!(active.settled_at.is_none() && active.unsettled_at.is_some());
+    orch.dispatch(reopen()).await.unwrap();
+    assert_eq!(shell(), active);
+    orch.dispatch(settle()).await.unwrap();
+    orch.dispatch(pin()).await.unwrap();
+    assert_eq!(shell().settled_override, Some(Active));
+    orch.dispatch(settle()).await.unwrap();
+    let started = send_message(&orch, &tid, RunId::generate(), "again", false).await;
+    assert_eq!(started.status, CommandReceiptStatus::Accepted);
+    assert_eq!(shell().settled_override, Some(Active));
+    assert!(shell().settled_at.is_none());
+    let rejected = orch.dispatch(settle()).await.unwrap();
+    assert_eq!(rejected.status, CommandReceiptStatus::Rejected);
+    assert_eq!(cleanups.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn settlement_survives_reopen_rejects_archived_changes_and_cascades_on_delete() {
+    let dir = std::env::temp_dir().join(format!("cgear-settlement-{}", ThreadId::generate()));
+    std::fs::create_dir(&dir).unwrap();
+    let open = || Orchestrator::new(
+        Database::open(dir.join("test.db")).unwrap(),
+        OrchestratorConfig { host_max_runtime_mode: RuntimeMode::FullAccess, ..Default::default() },
+    );
+    let (tid, expected) = {
+        let orch = open();
+        let project = create_project(&orch).await;
+        let tid = create_thread(&orch, &project, "Persistent").await;
+        let receipt = orch.dispatch(OrchestrationCommand::ThreadSettle {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+        }).await.unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+        let shell = orch.get_thread_shell(&tid).unwrap().unwrap();
+        (tid, shell)
+    };
+    {
+        let orch = open();
+        assert_eq!(orch.get_thread_shell(&tid).unwrap().unwrap(), expected);
+        assert_eq!(orch.get_shell_snapshot().unwrap().threads, vec![expected]);
+        let archive = orch.dispatch(OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+        }).await.unwrap();
+        assert_eq!(archive.status, CommandReceiptStatus::Accepted);
+        let result = orch.dispatch(OrchestrationCommand::ThreadUnsettle {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+        }).await.unwrap();
+        assert_eq!(result.status, CommandReceiptStatus::Rejected);
+        assert!(orch.get_thread_shell(&tid).unwrap().unwrap().settled_at.is_some());
+        let deleted = orch.dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: tid.clone(),
+        }).await.unwrap();
+        assert_eq!(deleted.status, CommandReceiptStatus::Accepted);
+        assert_eq!(count_rows(&orch, "SELECT count(*) FROM thread_settlements WHERE thread_id=?1", tid.as_str()), 0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn settlement_checks_queue_and_remote_children_even_if_shell_is_idle() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let tid = create_thread(&orch, &project, "Busy").await;
+    let run = RunId::generate();
+    send_message(&orch, &tid, run.clone(), "job", false).await;
+    let settle = || OrchestrationCommand::ThreadSettle {
+        command_id: CommandId::generate(),
+        thread_id: tid.clone(),
+    };
+    {
+        let db = orch.db().lock().unwrap();
+        let conn = db.connection();
+        conn.execute("UPDATE threads SET status='idle', active_run_id=NULL WHERE id=?1", [tid.as_str()]).unwrap();
+        conn.execute("UPDATE runs SET status='queued' WHERE id=?1", [run.as_str()]).unwrap();
+    }
+    let queued = orch.dispatch(settle()).await.unwrap();
+    assert_eq!(queued.status, CommandReceiptStatus::Rejected);
+    assert!(queued.error.unwrap().contains("queued"));
+    {
+        let db = orch.db().lock().unwrap();
+        let conn = db.connection();
+        conn.execute("UPDATE runs SET status='completed' WHERE id=?1", [run.as_str()]).unwrap();
+        conn.execute(
+            "INSERT INTO remote_delegations(task_id, parent_thread_id, parent_run_id, target_environment_id,
+                status, created_at, updated_at) VALUES ('task', ?1, ?2, 'peer', 'running', ?3, ?3)",
+            [tid.as_str(), run.as_str(), IsoDateTime::now().as_str()],
+        ).unwrap();
+    }
+    let remote = orch.dispatch(settle()).await.unwrap();
+    assert_eq!(remote.status, CommandReceiptStatus::Rejected);
+    assert!(remote.error.unwrap().contains("delegated"));
+    assert!(orch.get_thread_shell(&tid).unwrap().unwrap().settled_at.is_none());
+}

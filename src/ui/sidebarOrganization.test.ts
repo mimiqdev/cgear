@@ -444,3 +444,20 @@ test("grouped thread rows keep parent/child trees isolated per environment when 
   );
   expect(single.map((r) => r.thread.id)).toEqual(["u2", "u1"]);
 });
+
+test("settled threads follow active rows and can be filtered separately", () => {
+  const settled: ThreadShell = {
+    ...makeThread("recent", "p", "Done", { updatedAt: "2026-12-23T05:00:00Z" }),
+    settledOverride: "settled",
+    settledAt: "2026-12-23T05:00:00Z",
+  };
+  const threads = [
+    settled,
+    makeThread("active", "p", "Working"),
+    { ...settled, id: "archived", archivedAt: "2026-12-24T01:00:00Z" },
+  ];
+  const ids = (filter: "all" | "settled") =>
+    buildSidebarThreadRows(threads, "", filter, "app").map(row => row.thread.id);
+  expect(ids("all")).toEqual(["active", "recent"]);
+  expect(ids("settled")).toEqual(["recent"]);
+});

@@ -76,6 +76,8 @@ export function SidebarMenuItems(props: SidebarMenuItemsProps) {
 export interface SidebarThreadMenuInput {
   pinned: boolean;
   archived: boolean;
+  settled: boolean;
+  onToggleSettlement: () => void;
   snoozed: boolean;
   canSnooze: boolean;
   onEnterSelectionMode: () => void;
@@ -103,6 +105,14 @@ export function buildThreadMenuEntries(input: SidebarThreadMenuInput): SidebarMe
       onSelect: input.onTogglePin,
     },
   ];
+  if (!input.archived) {
+    entries.push({
+      kind: "action",
+      id: input.settled ? "thread-unsettle" : "thread-settle",
+      label: input.settled ? "Un-settle thread" : "Settle thread",
+      onSelect: input.onToggleSettlement,
+    });
+  }
   if (input.snoozed) {
     entries.push(
       {

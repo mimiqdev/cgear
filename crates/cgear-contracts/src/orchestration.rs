@@ -249,6 +249,13 @@ pub struct ProjectShell {
     pub archived_at: Option<IsoDateTime>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementOverride {
+    Settled,
+    Active,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
@@ -275,6 +282,12 @@ pub struct ThreadShell {
     pub archived_at: Option<IsoDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<IsoDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_override: Option<SettlementOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<IsoDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsettled_at: Option<IsoDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,6 +697,16 @@ pub enum OrchestrationCommand {
         source_item_id: Option<TurnItemId>,
     },
     #[serde(rename_all = "camelCase")]
+    ThreadSettle {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadUnsettle {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
     ThreadArchive {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -860,6 +883,8 @@ impl OrchestrationCommand {
             | Self::ThreadUpdate { command_id, .. }
             | Self::ThreadFork { command_id, .. }
             | Self::ThreadMergeFork { command_id, .. }
+            | Self::ThreadSettle { command_id, .. }
+            | Self::ThreadUnsettle { command_id, .. }
             | Self::ThreadArchive { command_id, .. }
             | Self::ThreadUnarchive { command_id, .. }
             | Self::ThreadDelete { command_id, .. }
@@ -892,6 +917,8 @@ impl OrchestrationCommand {
             Self::ThreadUpdate { .. } => "threadUpdate",
             Self::ThreadFork { .. } => "threadFork",
             Self::ThreadMergeFork { .. } => "threadMergeFork",
+            Self::ThreadSettle { .. } => "threadSettle",
+            Self::ThreadUnsettle { .. } => "threadUnsettle",
             Self::ThreadArchive { .. } => "threadArchive",
             Self::ThreadUnarchive { .. } => "threadUnarchive",
             Self::ThreadDelete { .. } => "threadDelete",
