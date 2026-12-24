@@ -633,6 +633,15 @@ test("ClientRegistry isolates per-profile credential read failures while propaga
 
 test("createDefaultCredentialStore selects macOS Keychain only on macOS desktop", () => {
   expect(isMacosKeychainAvailable({ desktopAvailable: true, osPlatform: "macos" })).toBe(true);
+  expect(
+    isMacosKeychainAvailable({ desktopAvailable: true, osPlatform: "macos", appPlatform: "macos" }),
+  ).toBe(true);
+  expect(
+    isMacosKeychainAvailable({ desktopAvailable: true, osPlatform: "macos", appPlatform: "linux" }),
+  ).toBe(false);
+  expect(
+    isMacosKeychainAvailable({ desktopAvailable: true, osPlatform: "linux", appPlatform: "macos" }),
+  ).toBe(false);
   expect(isMacosKeychainAvailable({ desktopAvailable: true, osPlatform: "linux" })).toBe(false);
   expect(isMacosKeychainAvailable({ desktopAvailable: false, osPlatform: "macos" })).toBe(false);
 
