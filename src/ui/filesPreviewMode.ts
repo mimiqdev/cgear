@@ -3,7 +3,7 @@
 // - apps/web/src/components/files/filePreviewMode.ts
 // - packages/shared/src/filePreview.ts
 
-import { classifyMediaKind, mediaKindIconName } from "./attachmentMedia";
+import { classifyMediaKind, inferMimeTypeFromPath, mediaKindIconName } from "./attachmentMedia";
 import { extensionOf } from "./composerAttachments";
 import type { IconName } from "./icons";
 
@@ -116,54 +116,6 @@ const KNOWN_BINARY_EXTS = new Set([
   "lib",
 ]);
 
-const MIME_TYPE_BY_EXTENSION = new Map<string, string>([
-  ["png", "image/png"],
-  ["jpg", "image/jpeg"],
-  ["jpeg", "image/jpeg"],
-  ["jfif", "image/jpeg"],
-  ["gif", "image/gif"],
-  ["webp", "image/webp"],
-  ["svg", "image/svg+xml"],
-  ["ico", "image/x-icon"],
-  ["bmp", "image/bmp"],
-  ["avif", "image/avif"],
-  ["mp3", "audio/mpeg"],
-  ["wav", "audio/wav"],
-  ["ogg", "audio/ogg"],
-  ["oga", "audio/ogg"],
-  ["m4a", "audio/mp4"],
-  ["flac", "audio/flac"],
-  ["aac", "audio/aac"],
-  ["opus", "audio/opus"],
-  ["weba", "audio/webm"],
-  ["mp4", "video/mp4"],
-  ["m4v", "video/mp4"],
-  ["webm", "video/webm"],
-  ["mov", "video/quicktime"],
-  ["mkv", "video/x-matroska"],
-  ["ogv", "video/ogg"],
-  ["avi", "video/x-msvideo"],
-  ["pdf", "application/pdf"],
-  ["md", "text/markdown"],
-  ["mdx", "text/markdown"],
-  ["markdown", "text/markdown"],
-  ["mdown", "text/markdown"],
-  ["mkd", "text/markdown"],
-  ["csv", "text/csv"],
-  ["tsv", "text/tab-separated-values"],
-  ["zip", "application/zip"],
-  ["tar", "application/x-tar"],
-  ["gz", "application/gzip"],
-  ["tgz", "application/gzip"],
-  ["wasm", "application/wasm"],
-  ["sqlite", "application/vnd.sqlite3"],
-  ["sqlite3", "application/vnd.sqlite3"],
-  ["db", "application/vnd.sqlite3"],
-  ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
-  ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
-  ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
-]);
-
 const MODES_PREVIEW_ONLY: readonly FilePreviewMode[] = ["preview"];
 const MODES_PREVIEW_SOURCE: readonly FilePreviewMode[] = ["preview", "source"];
 const MODES_TABLE_SOURCE: readonly FilePreviewMode[] = ["table", "source"];
@@ -181,8 +133,7 @@ export function fileExtension(path: string): string {
 }
 
 export function mimeTypeForPreviewPath(path: string): string | undefined {
-  const ext = fileExtension(path);
-  return ext === "" ? undefined : MIME_TYPE_BY_EXTENSION.get(ext);
+  return inferMimeTypeFromPath(path);
 }
 
 export function delimitedSeparatorForPath(path: string): "," | "\t" {
@@ -202,7 +153,7 @@ export function resolveFilePreview(
   options: ResolveFilePreviewOptions = {},
 ): FilePreviewResolution {
   const ext = fileExtension(path);
-  const mimeType = MIME_TYPE_BY_EXTENSION.get(ext);
+  const mimeType = inferMimeTypeFromPath(path);
   const forceSource = hasRequestedLine(options.requestedLine);
 
   if (IMAGE_PREVIEW_EXTS.has(ext)) {
