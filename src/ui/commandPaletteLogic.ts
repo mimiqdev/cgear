@@ -7,6 +7,8 @@
 // - apps/web/src/components/CommandPaletteThemeItems.tsx
 // - packages/shared/src/paletteSearch.ts
 
+import type { CommandItem } from "nsh/base";
+
 import type {
   EnvironmentId,
   ProjectId,
@@ -1056,4 +1058,72 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
   await nav.clipboard.writeText(text);
   return true;
+}
+
+// --- Native NSH Command item adapter ---
+
+export interface CommandPaletteAdapterEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly keywords?: readonly string[];
+  readonly group?: string | null;
+  readonly shortcut?: string | null;
+  readonly disabled?: boolean;
+  readonly checked?: boolean;
+}
+
+export interface CommandPaletteMappedList<T extends CommandPaletteAdapterEntry> {
+  readonly items: CommandItem[];
+  readonly byId: Map<string, T>;
+  readonly firstEnabledId: string | null;
+}
+
+export function splitCommandKeywords(
+  ...sources: ReadonlyArray<string | null | undefined>
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const source of sources) {
+    if (!source) continue;
+    for (const token of source.split(/\s+/)) {
+      const trimmed = token.trim();
+      if (trimmed === "" || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+export function buildCommandPaletteItems<T extends CommandPaletteAdapterEntry>(
+  entries: readonly T[],
+): CommandPaletteMappedList<T> {
+  const items: CommandItem[] = [];
+  const byId = new Map<string, T>();
+  let firstEnabledId: string | null = null;
+
+  for (const entry of entries) {
+    if (byId.has(entry.id)) continue;
+    byId.set(entry.id, entry);
+    const disabled = entry.disabled === true;
+    if (!disabled && firstEnabledId === null) {
+      firstEnabledId = entry.id;
+    }
+    const item: CommandItem = {
+      id: entry.id,
+      label: entry.label,
+      ...(entry.keywords && entry.keywords.length > 0
+        ? { keywords: [...entry.keywords] }
+        : {}),
+      ...(entry.group !== undefined ? { group: entry.group } : {}),
+      ...(entry.shortcut !== undefined && entry.shortcut !== null
+        ? { shortcut: entry.shortcut }
+        : {}),
+      ...(disabled ? { disabled: true } : {}),
+      ...(entry.checked === true ? { checked: true } : {}),
+    };
+    items.push(item);
+  }
+
+  return { items, byId, firstEnabledId };
 }
