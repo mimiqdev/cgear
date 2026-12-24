@@ -1,8 +1,15 @@
 import type { Accessor } from "nsh";
 import { computed, effect, keymap, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Button as BaseButton } from "nsh/base";
+import {
+  Badge,
+  Button,
+  Card,
+  Separator,
+  Tooltip,
+  TooltipContent,
+} from "nsh-shadcn";
 
-import { UiIcon } from "./icons";
 import {
   buildTimelineMinimapMarks,
   moveTimelineMinimapActiveIndex,
@@ -262,35 +269,44 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
           }
         }}
       >
-        <View class="relative items-start gap-1.5">
-          <Button
-            disabled={navTargets().previous === null}
-            accessibilityLabel="Previous turn"
-            testID="timeline-minimap-prev"
-            onPress={() => {
-              const target = navTargets().previous;
-              const curr = resolvedCurrentIndex();
-              if (target !== null && curr !== null) {
-                activeIndex.set(null);
-                props.onSelect(target, curr - 1);
-              }
-            }}
-            onMouseEnter={() => hoveredControl.set("previous")}
-            onMouseLeave={() => {
-              if (hoveredControl() === "previous") hoveredControl.set(null);
-            }}
-            onFocusIn={() => focusedControl.set("previous")}
-            onFocusOut={() => {
-              if (focusedControl() === "previous") focusedControl.set(null);
-            }}
-            class="size-5 items-center justify-center rounded-sm transition-opacity hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-30"
-            classList={{
-              "opacity-100": showControls(),
-              "opacity-0": !showControls(),
-            }}
+        <View class="relative items-start gap-1">
+          <Tooltip
+            side="right"
+            delayDuration={350}
+            trigger={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                disabled={navTargets().previous === null}
+                accessibilityLabel="Previous turn"
+                testID="timeline-minimap-prev"
+                onPress={() => {
+                  const target = navTargets().previous;
+                  const curr = resolvedCurrentIndex();
+                  if (target !== null && curr !== null) {
+                    activeIndex.set(null);
+                    props.onSelect(target, curr - 1);
+                  }
+                }}
+                onMouseEnter={() => hoveredControl.set("previous")}
+                onMouseLeave={() => {
+                  if (hoveredControl() === "previous") hoveredControl.set(null);
+                }}
+                onFocusIn={() => focusedControl.set("previous")}
+                onFocusOut={() => {
+                  if (focusedControl() === "previous") focusedControl.set(null);
+                }}
+                class="size-5 rounded-sm transition-opacity disabled:opacity-30"
+                classList={{
+                  "opacity-100": showControls(),
+                  "opacity-0": !showControls(),
+                }}
+                icon="chevron-up"
+              />
+            }
           >
-            <UiIcon name="chevronUp" class="size-3.5 shrink-0 tint-foreground" />
-          </Button>
+            <TooltipContent text="Previous turn" />
+          </Tooltip>
 
           <View
             style={{ height: railHeight(), width: 28 }}
@@ -318,7 +334,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
               }
             }}
           >
-            <Button
+            <BaseButton
               accessibilityLabel={railAccessibilityLabel()}
               testID="timeline-minimap-rail"
               onPressDown={() => { pressedOnRail = true; }}
@@ -349,7 +365,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
               }}
             >
               <View style={{ width: 28, height: railHeight() }} />
-            </Button>
+            </BaseButton>
             <Each of={marks()} key={(mark) => mark.key}>
               {(mark) => {
                 const inView = computed(() =>
@@ -419,38 +435,47 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
             </Each>
           </View>
 
-          <Button
-            disabled={navTargets().next === null}
-            accessibilityLabel="Next turn"
-            testID="timeline-minimap-next"
-            onPress={() => {
-              const target = navTargets().next;
-              const curr = resolvedCurrentIndex();
-              if (target !== null && curr !== null) {
-                activeIndex.set(null);
-                props.onSelect(target, curr + 1);
-              }
-            }}
-            onMouseEnter={() => hoveredControl.set("next")}
-            onMouseLeave={() => {
-              if (hoveredControl() === "next") hoveredControl.set(null);
-            }}
-            onFocusIn={() => focusedControl.set("next")}
-            onFocusOut={() => {
-              if (focusedControl() === "next") focusedControl.set(null);
-            }}
-            class="size-5 items-center justify-center rounded-sm transition-opacity hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-30"
-            classList={{
-              "opacity-100": showControls(),
-              "opacity-0": !showControls(),
-            }}
+          <Tooltip
+            side="right"
+            delayDuration={350}
+            trigger={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                disabled={navTargets().next === null}
+                accessibilityLabel="Next turn"
+                testID="timeline-minimap-next"
+                onPress={() => {
+                  const target = navTargets().next;
+                  const curr = resolvedCurrentIndex();
+                  if (target !== null && curr !== null) {
+                    activeIndex.set(null);
+                    props.onSelect(target, curr + 1);
+                  }
+                }}
+                onMouseEnter={() => hoveredControl.set("next")}
+                onMouseLeave={() => {
+                  if (hoveredControl() === "next") hoveredControl.set(null);
+                }}
+                onFocusIn={() => focusedControl.set("next")}
+                onFocusOut={() => {
+                  if (focusedControl() === "next") focusedControl.set(null);
+                }}
+                class="size-5 rounded-sm transition-opacity disabled:opacity-30"
+                classList={{
+                  "opacity-100": showControls(),
+                  "opacity-0": !showControls(),
+                }}
+                icon="chevron-down"
+              />
+            }
           >
-            <UiIcon name="chevronDown" class="size-3.5 shrink-0 tint-foreground" />
-          </Button>
+            <TooltipContent text="Next turn" />
+          </Tooltip>
 
           <If when={activePreview()}>
             {(preview) => (
-              <View
+              <Card
                 testID="timeline-minimap-preview"
                 style={{
                   position: "absolute",
@@ -458,27 +483,30 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
                   top: Math.max(-16, Math.min(railHeight() - 40, previewTopPx() - 12)),
                   width: 288,
                 }}
-                class="rounded-xl border border-border/80 bg-popover/95 p-3 text-popover-foreground shadow-xl"
+                class="gap-1.5 rounded-xl border-border/80 bg-popover/95 p-2.5 text-popover-foreground shadow-xl"
               >
                 <Text class="truncate text-xs font-medium leading-4 text-foreground">
                   {preview().userText}
                 </Text>
                 <If when={preview().assistantText}>
                   {(reply) => (
-                    <View class="mt-1 overflow-hidden" style={{ maxHeight: 48 }}>
+                    <View class="overflow-hidden" style={{ maxHeight: 48 }}>
                       <Text class="text-xs leading-4 text-muted-foreground">
                         {reply()}
                       </Text>
                     </View>
                   )}
                 </If>
-                <Text
-                  testID="timeline-minimap-preview-meta"
-                  class="mt-1.5 text-xs font-mono text-muted-foreground/80"
-                >
-                  {previewRangeLabel()}
-                </Text>
-              </View>
+                <Separator />
+                <View class="flex-row items-center justify-between gap-2">
+                  <Badge
+                    variant="secondary"
+                    testID="timeline-minimap-preview-meta"
+                    label={previewRangeLabel()}
+                    class="rounded-md px-1.5 py-0 font-mono text-[10px] text-muted-foreground"
+                  />
+                </View>
+              </Card>
             )}
           </If>
         </View>
