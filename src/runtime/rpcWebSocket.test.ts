@@ -697,3 +697,35 @@ test("registry auto-connects all environments and switches project+thread", asyn
     globalThis.fetch = originalFetch;
   }
 });
+
+test("RpcWebSocket isolates throwing frame handlers without closing the socket", async () => {
+  const conn = new FakeConnection();
+  const originalConsoleError = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  let closed = false;
+  let receivedPongs = 0;
+  const socket = makeSocket(conn, {
+    onShellMessage: () => {
+      throw new ReferenceError("simulated listener failure");
+    },
+    onPong: () => {
+      receivedPongs += 1;
+    },
+    onClose: () => {
+      closed = true;
+    },
+  });
+  try {
+    conn.push({ type: "shellEvent", message: { type: "synchronized", seq: 1 } });
+    conn.push({ type: "pong", ts: 123 });
+    await waitFor(() => receivedPongs === 1);
+    expect(closed).toBe(false);
+    expect(logged.length).toBeGreaterThan(0);
+  } finally {
+    console.error = originalConsoleError;
+    await socket.close();
+  }
+});
