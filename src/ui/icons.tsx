@@ -62,6 +62,15 @@ export const ICONS = {
   gitMerge: svgDataUri(
     "<circle cx='18' cy='18' r='3'/><circle cx='6' cy='6' r='3'/><path d='M6 21V9a9 9 0 0 0 9 9'/>",
   ),
+  gitCommit: svgDataUri(
+    "<circle cx='12' cy='12' r='3'/><line x1='3' x2='9' y1='12' y2='12'/><line x1='15' x2='21' y1='12' y2='12'/>",
+  ),
+  listFilter: svgDataUri(
+    "<path d='M3 6h18'/><path d='M7 12h10'/><path d='M10 18h4'/>",
+  ),
+  arrowUpDown: svgDataUri(
+    "<path d='m21 16-4 4-4-4'/><path d='M17 20V4'/><path d='m3 8 4-4 4 4'/><path d='M7 4v16'/>",
+  ),
   eye: svgDataUri(
     "<path d='M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0'/><circle cx='12' cy='12' r='3'/>",
   ),

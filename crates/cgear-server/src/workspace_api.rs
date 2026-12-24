@@ -2921,6 +2921,8 @@ pub(crate) struct ActivityQuery {
     head_sha: Option<String>,
     kind: cgear_contracts::PullRequestActivityKind,
     page: u32,
+    #[serde(default)]
+    linked: bool,
 }
 
 pub(crate) async fn get_thread_pr_activity(
@@ -2943,6 +2945,7 @@ pub(crate) async fn get_thread_pr_activity(
             query.kind,
             query.page,
             query.head_sha.as_deref(),
+            !query.linked,
         )
     })
     .await
@@ -3001,6 +3004,8 @@ pub(crate) struct DiscussionQuery {
     head_branch: String,
     review_thread_id: Option<String>,
     after: Option<String>,
+    #[serde(default)]
+    linked: bool,
 }
 
 pub(crate) async fn get_thread_pr_discussions(
@@ -3026,6 +3031,7 @@ pub(crate) async fn get_thread_pr_discussions(
             &query.head_branch,
             query.review_thread_id.as_deref(),
             query.after.as_deref(),
+            !query.linked,
         )
     })
     .await

@@ -1451,6 +1451,7 @@ fn fetch_live_watch_snapshot(root: &Path, url: &str) -> anyhow::Result<LiveWatch
                 kind,
                 1,
                 None,
+                false,
             ) {
                 let remark_kind = match kind {
                     PullRequestActivityKind::Comments => "issue-comment",

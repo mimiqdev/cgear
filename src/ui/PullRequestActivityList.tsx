@@ -73,6 +73,7 @@ export function PullRequestActivityList(props: {
   kind: PullRequestActivityKind;
   revision: number;
   waitForHead?: boolean;
+  linked?: boolean;
 }) {
   const expanded = signal<string | null>(null);
   const rows = signal<PullRequestActivityEntry[]>([]);
@@ -103,7 +104,7 @@ export function PullRequestActivityList(props: {
     error.set(null);
     retryPage = page;
     try {
-      const result = await props.registry.fetchPullRequestActivity(env, thread, pr, kind, page, request.signal);
+      const result = await props.registry.fetchPullRequestActivity(env, thread, pr, kind, page, request.signal, props.linked);
       if (!valid()) return;
       if (result.number !== pr.number || result.kind !== kind || result.headBranch !== pr.headBranch) {
         throw new Error("Pull request changed. Refresh the pull request.");

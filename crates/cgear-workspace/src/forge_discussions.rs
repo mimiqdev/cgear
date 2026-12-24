@@ -135,13 +135,18 @@ pub fn fetch_pull_request_discussions(
     branch: &str,
     thread: Option<&str>,
     after: Option<&str>,
+    require_checkout: bool,
 ) -> Result<Page> {
     let remote = detect_forge_remote(root).context("No supported remote")?;
     ensure!(
         remote.forge == ForgeKind::Github,
         "Review threads require GitHub"
     );
-    let checkout = activity_checkout(root, branch, url).ok_or(ActivityTargetChanged)?;
+    let checkout = if require_checkout {
+        Some(activity_checkout(root, branch, url).ok_or(ActivityTargetChanged)?)
+    } else {
+        None
+    };
     let query = if thread.is_some() { REPLIES } else { THREADS };
     let mut args = vec![
         "api".into(),
@@ -165,7 +170,9 @@ pub fn fetch_pull_request_discussions(
     let (ok, stdout, _) = run_gh(root, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
     ensure!(ok, "Unable to load GitHub review threads");
     ensure!(
-        activity_checkout(root, branch, url).as_ref() == Some(&checkout)
+        checkout
+            .as_ref()
+            .is_none_or(|c| activity_checkout(root, branch, url).as_ref() == Some(c))
             && detect_forge_remote(root).as_ref() == Some(&remote),
         ActivityTargetChanged
     );
