@@ -1101,7 +1101,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       settingsScripts(),
       repositoryScript,
     );
-    if (!imported.ok || scriptRoleChanges(settingsScripts(), initial, imported.script.id).length > 0) {
+    if (!imported.ok || initial.runOnSettle || scriptRoleChanges(settingsScripts(), initial, imported.script.id).length > 0) {
       openScriptEditor({
         mode: "add",
         scriptId: null,

@@ -93,7 +93,7 @@ struct ThreadLifecycleCleanup {
     force_close_any: bool,
 }
 
-type TerminalSettlement = dyn Fn(&ThreadId) + Send + Sync;
+type TerminalSettlement = dyn Fn(&ThreadId, &CommandId) + Send + Sync;
 type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
 
 /// Core orchestration engine that serializes commands, enforces unified permission
@@ -150,7 +150,7 @@ impl Orchestrator {
         *self.terminal_cleanup.write().expect("terminal cleanup poisoned") = Some(Arc::new(cleanup));
     }
 
-    pub fn set_terminal_settlement(&self, settle: impl Fn(&ThreadId) + Send + Sync + 'static) {
+    pub fn set_terminal_settlement(&self, settle: impl Fn(&ThreadId, &CommandId) + Send + Sync + 'static) {
         *self.terminal_settlement.write().expect("terminal settlement poisoned") = Some(Arc::new(settle));
     }
 
@@ -618,7 +618,7 @@ impl Orchestrator {
                 && !outcome.stored_events.is_empty()
                 && let Some(callback) = self.terminal_settlement.read().expect("terminal settlement poisoned").clone()
             {
-                callback(&owner);
+                callback(&owner, &command_id);
             }
             if let Some(cleanup) = &lifecycle_cleanup {
                 terminal_owners.push(cleanup.thread_id.clone());
@@ -5893,6 +5893,23 @@ fn build_command(
                     Settled => {
                         thread.pinned_at = None;
                         thread.settled_at = Some(now);
+                        // Only project settings written with access:write can authorize execution.
+                        // Never schedule a command discovered in an untrusted checkout.
+                        if fencing_origin.is_none()
+                            && let Some(ws) = thread.workspace.as_ref()
+                            && ws.mode == WorkspaceMode::Worktree
+                            && !thread.link_origin.as_ref().is_some_and(|origin| origin.fenced)
+                        {
+                            let settings = SettingsStore::get_project_scripts(tx, &thread.project_id)?;
+                            if settings.scripts.iter().any(|s| s.source == "settings" && s.options.run_on_settle == Some(true)) {
+                                tx.execute(
+                                    "INSERT OR REPLACE INTO pending_settle_scripts
+                                     (thread_id, command_id, worktree_path, settings_revision)
+                                     VALUES (?1, ?2, ?3, ?4)",
+                                    [thread_id.as_str(), command_id.as_str(), &ws.root_path, &settings.revision],
+                                )?;
+                            }
+                        }
                     }
                     Active => {
                         thread.settled_at = None;

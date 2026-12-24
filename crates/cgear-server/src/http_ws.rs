@@ -52,6 +52,7 @@ pub struct AppState {
     pub(crate) session_revocations: tokio::sync::broadcast::Sender<SessionId>,
     pub(crate) workspace_gates: crate::workspace_api::WorkspaceGates,
     pub pty_manager: Arc<PtyManager>,
+    pub(crate) settlement_scripts: crate::settle_scripts::SettlementScripts,
     pub worktrees_root: PathBuf,
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
     pub attachment_store: Arc<AttachmentStore>,
@@ -106,12 +107,27 @@ impl AppState {
         orchestrator.set_mcp_sessions(mcp_registry.clone());
 
         let pty_manager = Arc::new(PtyManager::new());
+        let settlement_scripts = crate::settle_scripts::SettlementScripts::new(
+            orchestrator.db().clone(), pty_manager.clone(), worktrees_root.clone(),
+        );
         let terminals = pty_manager.clone();
-        orchestrator.set_terminal_cleanup(move |owners| terminals.detach_threads(owners));
+        let scripts = settlement_scripts.clone();
+        orchestrator.set_terminal_cleanup(move |owners| {
+            terminals.detach_threads(owners);
+            scripts.wake();
+        });
         let terminals = pty_manager.clone();
-        orchestrator.set_terminal_settlement(move |owner| {
+        let scripts = settlement_scripts.clone();
+        orchestrator.set_terminal_settlement(move |owner, command| {
             let cleanup = terminals.prepare_settlement(owner);
-            tokio::task::spawn_blocking(cleanup);
+            let scripts = scripts.clone();
+            let key = command.to_string();
+            tokio::task::spawn_blocking(move || {
+                cleanup();
+                if let Err(error) = scripts.ready(&key) {
+                    tracing::warn!(%error, "could not release settlement queue");
+                }
+            });
         });
 
         let (session_revocations, _) = tokio::sync::broadcast::channel(64);
@@ -123,6 +139,7 @@ impl AppState {
             session_revocations,
             workspace_gates: Default::default(),
             pty_manager,
+            settlement_scripts,
             worktrees_root,
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,

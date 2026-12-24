@@ -524,6 +524,9 @@ impl ProjectionStore {
                 if thread.queue_held { 1i64 } else { 0i64 },
             ],
         )?;
+        if thread.settled_at.is_none() || thread.archived_at.is_some() {
+            tx.execute("DELETE FROM pending_settle_scripts WHERE thread_id = ?1", [thread.id.as_str()])?;
+        }
         if let Some(status) = thread.settled_override {
             tx.execute(
                 "INSERT INTO thread_settlements(thread_id, settled_override, settled_at, unsettled_at)

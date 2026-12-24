@@ -368,7 +368,7 @@ pub struct PtyLocation {
     pub is_worktree: bool,
 }
 
-fn build_env(shell: &str, location: &PtyLocation) -> Result<Vec<CString>> {
+fn build_env(shell: &str, location: &PtyLocation, script: bool) -> Result<Vec<CString>> {
     use std::os::unix::ffi::OsStrExt;
 
     let mut values = Vec::new();
@@ -379,12 +379,18 @@ fn build_env(shell: &str, location: &PtyLocation) -> Result<Vec<CString>> {
         if key == "T3CODE_PROJECT_ROOT" || key == "T3CODE_WORKTREE_PATH" {
             continue;
         }
+        if script && (key == "NO_COLOR" || key == "FORCE_COLOR") {
+            continue;
+        }
         has_term |= key == "TERM";
         has_shell |= key == "SHELL";
         let mut entry = key;
         entry.push("=");
         entry.push(&value);
         values.push(CString::new(entry.as_bytes())?);
+    }
+    if script {
+        values.extend([CString::new("NO_COLOR=1")?, CString::new("FORCE_COLOR=0")?]);
     }
     if !has_term {
         values.push(CString::new("TERM=xterm-256color")?);
@@ -456,7 +462,7 @@ impl PtyManager {
             return Ok(None);
         }
         let id = TerminalId::generate();
-        let session = Self::spawn_session(thread_id, &location, req, id.clone(), id.to_string())?;
+        let session = Self::spawn_session(thread_id, &location, req, id.clone(), id.to_string(), None)?;
         let info = session.info();
         sessions.insert(id, session);
         Ok(Some(info))
@@ -474,16 +480,40 @@ impl PtyManager {
             stop_on_settle: Some(old.stop_on_settle),
             cols: state.cols, rows: state.rows, shell: Some(old.shell.clone()),
         };
-        let next = Self::spawn_session(&old.thread_id, location, req, id.clone(), TerminalId::generate().to_string())?;
+        let next = Self::spawn_session(&old.thread_id, location, req, id.clone(), TerminalId::generate().to_string(), None)?;
         let info = next.info();
         sessions.insert(id.clone(), next);
         let _ = old.tx.send(PtyEvent::Replaced);
         Ok(info)
     }
 
+    /// Run a trusted command in a new PTY without typing it into an interactive shell.
+    /// A later manual restart always opens a normal shell and never reruns the command.
+    pub fn run_script_if(
+        &self,
+        owner: &ThreadId,
+        location: &PtyLocation,
+        command: &str,
+        stop_on_settle: bool,
+        claim: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<TerminalSessionInfo>> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if !claim()? {
+            return Ok(None);
+        }
+        let id = TerminalId::generate();
+        let req = TerminalCreateRequest {
+            shell: None, cols: 80, rows: 24, stop_on_settle: Some(stop_on_settle),
+        };
+        let session = Self::spawn_session(owner, location, req, id.clone(), id.to_string(), Some(command))?;
+        let info = session.info();
+        sessions.insert(id, session);
+        Ok(Some(info))
+    }
+
     fn spawn_session(
         thread_id: &ThreadId, location: &PtyLocation, req: TerminalCreateRequest,
-        id: TerminalId, generation: String,
+        id: TerminalId, generation: String, script: Option<&str>,
     ) -> Result<Arc<PtySession>> {
         let cwd = &location.cwd;
         let cwd_path = std::fs::canonicalize(cwd).with_context(|| {
@@ -506,9 +536,11 @@ impl PtyManager {
 
         let shell_c = CString::new(shell.clone()).map_err(|_| anyhow!("invalid shell path"))?;
         let cwd_c = CString::new(cwd_string.clone()).map_err(|_| anyhow!("invalid cwd"))?;
-        let interactive = CString::new("-i").expect("static string contains no NUL");
-        let argv_storage: Vec<CString> = vec![shell_c.clone(), interactive];
-        let env_storage = build_env(&shell, location)?;
+        let argv_storage = match script {
+            Some(command) => vec![shell_c.clone(), CString::new("-c")?, CString::new(command)?],
+            None => vec![shell_c.clone(), CString::new("-i")?],
+        };
+        let env_storage = build_env(&shell, location, script.is_some())?;
         let mut argv: Vec<*const libc::c_char> =
             argv_storage.iter().map(|value| value.as_ptr()).collect();
         argv.push(std::ptr::null());

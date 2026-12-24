@@ -103,7 +103,7 @@
 | [A73 终端连接恢复](review-workspace.md#L27) | 工作区 | [续传已测](a73-replay.md) | A72、A17 | 续传、退出、控制序列截断与只读观察、跨客户端清屏、按需重启、[历史查询过滤及归档和删除清理](a73-history.md)已测，[备用屏幕入口裁剪](a73-replay.md)已测，跨服务重启历史待补 |
 | [A74 终端多窗格拆分](review-workspace.md#L28) | 工作台 | [多窗格与焦点部分已测](a74-keyboard.md) | A73 | [分隔条拖动与重置](a74-resize.md)、拆分窗格与焦点恢复已测，终端聚焦后键盘退出待补 |
 | [A29 终端上下文](review-ui.md#L41) | 对话 | [快照范围已测](a29-terminal.md) | A72、A27 | 草稿隔离已测，原生选区与结构化引用待补 |
-| [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行与自动预览已测](b03-scripts.md) | A72、A10 | [编辑、导入、删除与冲突重试](b03-editor.md)已测，[环境变量与结算清理逻辑](b03-lifecycle.md)已用真实 PTY 验证，[显式结算](a43-settlement.md)与[角色解析与转移](b03-roles.md)已测，脚本自动执行待补 |
+| [B03 项目脚本](review-workspace.md#L30) | 工作区 | [手动运行与自动预览已测](b03-scripts.md) | A72、A10 | [编辑、导入、删除与冲突重试](b03-editor.md)已测，[环境变量与结算清理逻辑](b03-lifecycle.md)已用真实 PTY 验证，[显式结算](a43-settlement.md)与[角色解析与转移](b03-roles.md)已测，[结算命令与重启恢复](b03-settle.md)已测，自动 setup 待补 |
 | [B50 内嵌浏览器与开发服务预览](review-extensions.md#L33) | 工作台 | [直连](b50-direct.md)与[视口旋转](b50-viewport.md)、[键盘与拖拽已测](b50-resize.md) | A75、A17 | [视口偏好恢复](b50-restore.md)、断线卸载及重连不自动重开已在 Chromium 验证，进程归属和隧道待补 |
 
 ## 5 · 2 项

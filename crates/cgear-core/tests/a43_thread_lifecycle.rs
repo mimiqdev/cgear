@@ -1388,7 +1388,7 @@ async fn explicit_settlement_is_idempotent_unpins_and_reopens_on_human_input() {
     let tid = create_thread(&orch, &project, "Settle").await;
     let cleanups = Arc::new(Mutex::new(Vec::new()));
     let log = cleanups.clone();
-    orch.set_terminal_settlement(move |id| log.lock().unwrap().push(id.clone()));
+    orch.set_terminal_settlement(move |id, _| log.lock().unwrap().push(id.clone()));
     let settle = || OrchestrationCommand::ThreadSettle {
         command_id: CommandId::generate(),
         thread_id: tid.clone(),

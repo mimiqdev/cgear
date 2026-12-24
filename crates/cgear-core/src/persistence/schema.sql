@@ -60,6 +60,15 @@ CREATE TABLE IF NOT EXISTS thread_settlements (
     CHECK ((settled_override = 'settled') = (settled_at IS NOT NULL))
 );
 
+-- The command itself stays in project settings. A changed revision invalidates this job.
+CREATE TABLE IF NOT EXISTS pending_settle_scripts (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    command_id TEXT NOT NULL UNIQUE,
+    worktree_path TEXT NOT NULL,
+    settings_revision TEXT NOT NULL,
+    ready INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_threads_project_updated
     ON threads(project_id, archived_at, updated_at DESC);
 

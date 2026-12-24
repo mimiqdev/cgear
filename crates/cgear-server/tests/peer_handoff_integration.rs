@@ -2653,3 +2653,6 @@ async fn explicit_settlement_closes_marked_terminal_once_and_reopens() -> Result
     srv.task.abort();
     Ok(())
 }
+
+#[path = "support/settlement_scripts.rs"]
+mod settlement_scripts;

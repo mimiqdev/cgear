@@ -266,7 +266,12 @@ test("imports repository declarations, edits and deletes settings", async () => 
     await app.press("id:header-project-scripts");
     await app.waitFor("id:project-script-import-cgear:verify");
     await app.press("id:project-script-import-cgear:verify");
+    await app.waitFor("id:project-script-editor-dialog");
+    expect(mock.saves.length).toBe(0);
+    expect(app.texts().some(text => text.includes("automatic execution in managed worktrees"))).toBe(true);
+    await app.press("id:project-script-save");
     await app.waitUntil(() => mock.saves.length === 1);
+    await app.waitFor("id:project-script-editor-dialog", { state: "gone" });
     await app.waitUntil(() => app.shows("id:header-project-scripts"));
     await app.press("id:header-project-scripts");
     await app.waitFor("id:project-script-settings:verify");
@@ -415,6 +420,10 @@ test("409 during import keeps a prefilled draft, prompts reload, and retries as 
     await app.press("id:header-project-scripts");
     await app.waitFor("id:project-script-import-cgear:verify");
     await app.press("id:project-script-import-cgear:verify");
+    await app.waitFor("id:project-script-editor-dialog");
+    expect(mock.saves.length).toBe(0);
+    expect(app.texts().some(text => text.includes("automatic execution in managed worktrees"))).toBe(true);
+    await app.press("id:project-script-save");
     await app.waitFor("id:project-script-editor-dialog");
     await app.waitFor("id:project-script-editor-error");
     await app.waitFor("id:project-script-editor-reload");

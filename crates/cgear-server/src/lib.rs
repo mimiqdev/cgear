@@ -11,6 +11,7 @@ pub mod peer_http;
 pub mod pr_watcher;
 pub mod provider_config;
 pub mod scheduler;
+mod settle_scripts;
 pub mod settings_api;
 pub mod workspace_api;
 
@@ -36,6 +37,7 @@ use tokio::net::TcpListener;
 
 /// Serves the router on an already-bound listener until the task is aborted.
 pub async fn start_server(listener: TcpListener, state: AppState) -> Result<()> {
+    state.settlement_scripts.recover()?;
     axum::serve(listener, build_router(state)).await?;
     Ok(())
 }
@@ -49,6 +51,7 @@ pub async fn start_server_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    state.settlement_scripts.recover()?;
     let scheduler = TaskScheduler::start(state.orchestrator.clone());
     let pr_watcher = PrWatcherRunner::start(state.orchestrator.clone(), state.pr_watcher.clone());
     let recovery = handoff::recover_handoffs(state.clone());

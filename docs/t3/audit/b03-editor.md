@@ -43,3 +43,5 @@
 对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/shared/src/projectScripts.ts`、`projectScriptEditor.tsx` 与 `useProjectScriptEditing.ts`。本地保留按名称合并仓库与设置脚本的规则。服务端和编辑器统一忽略名称大小写，拒绝重复名称。生命周期和自动打开标记仅保存元数据。
 
 NSH 全量 615 项、服务端 phase3_ergonomics_integration 1 项通过。打包 Web 和隔离服务运行 drive.mjs --approval 共 131 项通过，证据目录 `2026-12-23T19-56-43-478Z-a477570f-c029-4e3e-9d97-ba3bc4c8bd28`。导入脚本后另一客户端更新版本，旧版保存返回 409，重读仍保留草稿，可显式重新保存。删除覆盖后仓库声明恢复，清单未改，编辑未创建终端。
+
+2026-12-24 后续更新。已验证[工作树结算脚本](b03-settle.md)与未启动任务的重启恢复。仅项目设置可启用自动执行，导入带结算标记的仓库声明先打开编辑器确认。自动 setup 仍待补。

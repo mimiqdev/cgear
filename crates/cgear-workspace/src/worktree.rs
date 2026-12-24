@@ -966,3 +966,44 @@ impl WorkspaceBackend for LayerFsStubBackend {
         Err(layerfs_unsupported("inspect_workspace"))
     }
 }
+
+/// Validate a server-managed lifecycle command's working directory before launch.
+pub fn validate_script_worktree(
+    worktrees: &Path,
+    project: &Path,
+    owner: &ThreadId,
+    binding: &WorkspaceBinding,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let root = Path::new(&binding.root_path);
+    let expected = worktree_path_for_thread(&fs::canonicalize(worktrees)?, owner);
+    ensure!(
+        binding.mode == WorkspaceMode::Worktree
+            && binding.backend == WorkspaceBackendKind::GitWorktree
+            && root == expected && fs::canonicalize(root)? == expected
+            && root != fs::canonicalize(project)?,
+        "not the thread's managed worktree"
+    );
+    let check = |source: &Path, checkout: &Path| -> anyhow::Result<()> {
+        let common = git_common_dir(source)?;
+        ensure!(
+            inspect_linked_worktree(checkout).is_some_and(|tree| tree.common_dir == common),
+            "worktree registration changed"
+        );
+        Ok(())
+    };
+    if binding.repositories.is_empty() || binding.base_commit.is_some() {
+        check(project, root)?;
+    }
+    for relative in &binding.repositories {
+        let child = root.join(relative);
+        let source = project.join(relative);
+        ensure!(
+            child.starts_with(root) && fs::canonicalize(&child)? == child
+                && fs::canonicalize(&source)?.starts_with(fs::canonicalize(project)?),
+            "task checkout escaped its root"
+        );
+        check(&source, &child)?;
+    }
+    Ok(())
+}
