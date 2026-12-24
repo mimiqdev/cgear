@@ -19,7 +19,7 @@ import {
   type AppearanceDraftState,
   type ResolvedAppearance,
   type WireframePalette,
-} from "./appearanceSettings";
+} from "./appearanceSettingsLogic";
 import { UiIcon } from "./icons";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 

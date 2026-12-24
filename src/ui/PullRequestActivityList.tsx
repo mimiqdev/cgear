@@ -5,7 +5,7 @@ import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
 import { UiButton, UiErrorBanner } from "./primitives";
 import { TimelineMarkdown } from "./MarkdownExtensions";
-import { sanitizeHtmlDocument } from "./markdownExtensions";
+import { sanitizeHtmlDocument } from "./markdownExtensionsLogic";
 
 function ArtifactBody(props: { entry: PullRequestActivityEntry }) {
   const source = signal(false);

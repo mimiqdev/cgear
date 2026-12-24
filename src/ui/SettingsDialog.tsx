@@ -48,10 +48,10 @@ import {
   themeModeLabel,
   type AppearanceDraftState,
   type AppearanceSaveKind,
-} from "./appearanceSettings";
+} from "./appearanceSettingsLogic";
 import { KeybindingsSettings } from "./KeybindingsSettings";
 import type { KeybindingsStore } from "./keybindings";
-import { copyTextToClipboard } from "./commandPalette";
+import { copyTextToClipboard } from "./commandPaletteLogic";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";

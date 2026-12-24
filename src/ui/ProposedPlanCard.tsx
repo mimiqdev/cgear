@@ -4,7 +4,7 @@ import { Button, Dialog, Input } from "nsh/base";
 import type { FileContent, FileWriteRequest, FileWriteResult } from "../contracts";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, formatBytes } from "./logic";
-import type { HtmlPreviewRequest } from "./markdownExtensions";
+import type { HtmlPreviewRequest } from "./markdownExtensionsLogic";
 import { TimelineMarkdown, type CopyTextFn } from "./MarkdownExtensions";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import {

@@ -2,7 +2,7 @@ import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
 import { Button, Dialog, Input } from "nsh/base";
 import type { EnvironmentId, GitBranchInfo, GitBranchesSnapshot, ProjectId, PullRequestInfo, OrchestrationCommand, WorktreeBranch } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { mergeBranchSnapshot } from "./branchToolbar";
+import { mergeBranchSnapshot } from "./branchToolbarLogic";
 import { shouldReusePendingAttempt } from "./AddProjectDialog";
 import { describeError, resolvePiModelSelection } from "./logic";
 import { UiButton } from "./primitives";

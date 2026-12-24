@@ -18,7 +18,7 @@ import type {
 } from "../contracts";
 import { isAuthHttpError, type ClientRegistry } from "../runtime";
 import { keybindingsStore } from "./keybindings";
-import { resolveCommandShortcutLabel } from "./commandPalette";
+import { resolveCommandShortcutLabel } from "./commandPaletteLogic";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";

@@ -35,7 +35,7 @@ import {
   deriveTimelineMinimapItems,
   estimateTimelineVisibleRange,
   resolveTimelineMinimapCurrentIndex,
-} from "./timelineMinimap";
+} from "./timelineMinimapLogic";
 import {
   deriveDelegationNotification,
   planWakeFolds,
@@ -43,7 +43,7 @@ import {
   type TimelineDelegationNotification,
 } from "./timelineNotifications";
 import { TimelineMinimap } from "./TimelineMinimap";
-import { isSafeMarkdownLinkUrl, type HtmlPreviewRequest } from "./markdownExtensions";
+import { isSafeMarkdownLinkUrl, type HtmlPreviewRequest } from "./markdownExtensionsLogic";
 import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
 import {
   assistantCitationToPendingQuote,

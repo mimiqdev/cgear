@@ -39,7 +39,7 @@ import {
   resolveCurrentBranchName,
   shouldRestoreBranchTriggerFocus,
   sortBranchesForDisplay,
-} from "./branchToolbar";
+} from "./branchToolbarLogic";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, environmentById } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";

@@ -17,7 +17,7 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ClientRegistry, ThemePreference } from "../runtime";
-import { THEME_MODE_OPTIONS, WIREFRAME_PALETTES } from "./appearanceSettings";
+import { THEME_MODE_OPTIONS, WIREFRAME_PALETTES } from "./appearanceSettingsLogic";
 import {
   CrossEnvMessageSearchCoordinator,
   activeSubmenuView,
@@ -59,7 +59,7 @@ import {
   type ScrollableElementLike,
   type SearchScore,
   type ShownOrderState,
-} from "./commandPalette";
+} from "./commandPaletteLogic";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
   keybindingsStore as defaultKeybindingsStore,
@@ -75,7 +75,7 @@ import {
 } from "./logic";
 import { UiErrorBanner } from "./primitives";
 
-export type { CommandPaletteSettingsTarget } from "./commandPalette";
+export type { CommandPaletteSettingsTarget } from "./commandPaletteLogic";
 
 export interface CommandPaletteProps {
   registry: ClientRegistry;
