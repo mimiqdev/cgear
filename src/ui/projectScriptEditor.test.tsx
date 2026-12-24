@@ -596,3 +596,34 @@ test("script launch rechecks the settlement flag and forwards it only after revi
     app.dispose();
   }
 });
+
+test("import waits for review before transferring roles and respects deselection", async () => {
+  const mock = makeNetwork();
+  const holder: ProjectScript = {
+    ...mock.stateB.repos[0]!, source: "settings", id: "settings:old", name: "Old",
+  };
+  mock.stateB.settings.push(holder);
+  const app = await open("./projectScriptEditor.fixture.tsx", {
+    platform: "linux", width: 390, height: 700, network: mock.network,
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.press("id:fixture-switch-b");
+    await app.waitUntil(() => app.texts().some(text => text.includes("env-local:proj-2:t-b")));
+    await app.press("id:header-project-scripts");
+    await app.waitFor("id:project-script-import-cgear:verify");
+    await app.press("id:project-script-import-cgear:verify");
+    await app.waitFor("id:project-script-role-changes");
+    expect(mock.saves.length).toBe(0);
+    expect(app.texts().some(text => text.includes("setup and settlement") && text.includes("Old"))).toBe(true);
+    await app.press("id:project-script-run-on-settle");
+    expect(app.texts().some(text => text.includes("setup role") && text.includes("Old"))).toBe(true);
+    await app.press("id:project-script-save");
+    await app.waitUntil(() => mock.saves.length === 1);
+    expect(mock.stateB.settings[0]).toEqual({ ...holder, runOnWorktreeCreate: false });
+    expect(mock.stateB.settings[1]?.runOnWorktreeCreate).toBe(true);
+    expect(mock.terminals).toEqual([]);
+  } finally {
+    app.dispose();
+  }
+});

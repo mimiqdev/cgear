@@ -199,13 +199,46 @@ export function repositoryProjectScripts(scripts: readonly ProjectScript[]): Pro
   return scripts.filter((script) => script.source !== "settings");
 }
 
+type ScriptRoles = Pick<ProjectScript, "runOnWorktreeCreate" | "runOnSettle">;
+
+function claimedRoles(script: ProjectScript, saved: ScriptRoles) {
+  return {
+    setup: script.source === "settings" && saved.runOnWorktreeCreate && script.runOnWorktreeCreate,
+    settle: script.source === "settings" && saved.runOnSettle && script.runOnSettle,
+  };
+}
+
+function releaseClaimedRoles(script: ProjectScript, saved: ScriptRoles): ProjectScript {
+  const { setup, settle } = claimedRoles(script, saved);
+  if (!setup && !settle) return script;
+  return {
+    ...script,
+    ...(setup ? { runOnWorktreeCreate: false } : {}),
+    ...(settle ? { runOnSettle: false } : {}),
+  };
+}
+
+export function appendSettingsProjectScript(scripts: readonly ProjectScript[], saved: ProjectScript): ProjectScript[] {
+  return [...scripts.map(script => releaseClaimedRoles(script, saved)), saved];
+}
+
+export function scriptRoleChanges(scripts: readonly ProjectScript[], saved: ScriptRoles, excludeId: string | null): string[] {
+  return scripts.flatMap(script => {
+    if (script.id === excludeId) return [];
+    const { setup, settle } = claimedRoles(script, saved);
+    if (!setup && !settle) return [];
+    const label = setup && settle ? "setup and settlement roles" : setup ? "setup role" : "settlement role";
+    return [`Saving removes the ${label} from “${script.name}”.`];
+  });
+}
+
 export function replaceSettingsProjectScript(
   scripts: readonly ProjectScript[],
   scriptId: string,
   updated: ProjectScript,
 ): ProjectScript[] | null {
   if (!scripts.some((script) => script.id === scriptId)) return null;
-  return scripts.map((script) => (script.id === scriptId ? updated : script));
+  return scripts.map((script) => (script.id === scriptId ? updated : releaseClaimedRoles(script, updated)));
 }
 
 export function removeSettingsProjectScript(
@@ -249,7 +282,7 @@ export function upsertSettingsProjectScriptByName(
     source: "settings" as const,
   };
   if (existingSameName === undefined) {
-    return { ok: true, script: built, scripts: [...scripts, built] };
+    return { ok: true, script: built, scripts: appendSettingsProjectScript(scripts, built) };
   }
   const result: ProjectScript[] = [];
   let replaced = false;
@@ -261,7 +294,7 @@ export function upsertSettingsProjectScriptByName(
       }
       continue;
     }
-    result.push(script);
+    result.push(releaseClaimedRoles(script, built));
   }
   if (!replaced) result.push(built);
   return { ok: true, script: built, scripts: result };
@@ -388,6 +421,15 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
   const stopOnSettle = signal(initial.stopOnSettle);
   const previewUrl = signal(initial.previewUrl);
   const autoOpenPreview = signal(initial.autoOpenPreview);
+  const roleChanges = computed(() => {
+    const excludeId = props.request?.importFromRepository
+      ? settingsProjectScripts(props.scripts).find(script => sameScriptName(script.name, name()))?.id
+      : props.request?.scriptId;
+    return scriptRoleChanges(props.scripts, {
+      runOnWorktreeCreate: runOnWorktreeCreate(),
+      runOnSettle: runOnSettle(),
+    }, excludeId ?? null);
+  });
   const previewUnavailable = computed(() => {
     const url = previewUrl().trim();
     return !!url && autoOpenPreview() && !props.canPreview(url);
@@ -751,6 +793,11 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
             <Text class="text-[11px] leading-snug text-muted-foreground">
               Setup and settlement scripts still require manual launch. Settling a thread closes scripts marked to stop.
             </Text>
+            <If when={roleChanges().length > 0}>
+              <Text testID="project-script-role-changes" role="status" class="text-xs leading-snug text-foreground">
+                {roleChanges().join(" ")}
+              </Text>
+            </If>
             <ScriptOptionToggle
               label="Run automatically on worktree creation"
               testID="project-script-run-on-worktree-create"

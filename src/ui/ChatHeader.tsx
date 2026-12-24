@@ -34,6 +34,8 @@ import {
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
   ProjectScriptEditorDialog,
   ScriptIcon,
+  appendSettingsProjectScript,
+  scriptRoleChanges,
   buildSaveProjectScriptsPayload,
   buildSettingsProjectScript,
   importRepositoryProjectScript,
@@ -1012,7 +1014,7 @@ export function ChatHeader(props: ChatHeaderProps) {
           projectScripts().map((script) => script.id),
         );
         built = buildSettingsProjectScript(scriptId, draft);
-        nextSettings = [...currentSettings, built];
+        nextSettings = appendSettingsProjectScript(currentSettings, built);
       }
     } catch (error) {
       return { ok: false, message: describeError(error) };
@@ -1099,7 +1101,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       settingsScripts(),
       repositoryScript,
     );
-    if (!imported.ok) {
+    if (!imported.ok || scriptRoleChanges(settingsScripts(), initial, imported.script.id).length > 0) {
       openScriptEditor({
         mode: "add",
         scriptId: null,
@@ -1107,7 +1109,7 @@ export function ChatHeader(props: ChatHeaderProps) {
         environmentId: envId,
         threadId,
         scopeKey,
-        initialError: imported.error,
+        initialError: imported.ok ? null : imported.error,
         importFromRepository: true,
       });
       return;
@@ -1585,6 +1587,11 @@ export function ChatHeader(props: ChatHeaderProps) {
                     <View class="flex-1 min-w-0">
                       <Text class="text-sm truncate text-foreground">{script().name}</Text>
                       <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
+                      <If when={script().runOnWorktreeCreate || !!script().runOnSettle}>
+                        <Text class="text-xs truncate text-muted-foreground">
+                          {[script().runOnWorktreeCreate && "Setup", script().runOnSettle && "Settlement"].filter(Boolean).join(" · ")}
+                        </Text>
+                      </If>
                       <If when={!!script().autoOpenPreview && !!script().previewUrl}>
                         <Text class="text-xs truncate text-muted-foreground">{`Preview · ${script().previewUrl}`}</Text>
                       </If>

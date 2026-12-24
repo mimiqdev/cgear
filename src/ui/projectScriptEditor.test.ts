@@ -8,6 +8,7 @@ import {
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
   PROJECT_SCRIPT_ID_MAX_LENGTH,
   PROJECT_SCRIPT_NAME_MAX_LENGTH,
+  appendSettingsProjectScript,
   buildSaveProjectScriptsPayload,
   buildSettingsProjectScript,
   importRepositoryProjectScript,
@@ -263,4 +264,24 @@ test("409 conflicts are recognized separately from ordinary save failures", () =
   expect(isProjectScriptsConflict(new RpcHttpError(400, "bad request"))).toBe(false);
   expect(isProjectScriptsConflict(new Error("offline"))).toBe(false);
   expect(PROJECT_SCRIPT_CONFLICT_MESSAGE.toLowerCase()).toContain("reload");
+});
+
+test("saving transfers only the claimed roles and leaves stop flags and repository declarations alone", () => {
+  const holder = repoScript({ source: "settings", id: "settings:old", name: "Old" });
+  const repo = repoScript();
+  const setup = repoScript({ source: "settings", id: "settings:new", runOnSettle: false });
+  expect(appendSettingsProjectScript([holder, repo], setup)).toEqual([
+    { ...holder, runOnWorktreeCreate: false }, repo, setup,
+  ]);
+  const settle = { ...setup, runOnWorktreeCreate: false, runOnSettle: true };
+  expect(replaceSettingsProjectScript([holder, setup], setup.id, settle)).toEqual([
+    { ...holder, runOnSettle: false }, settle,
+  ]);
+  expect(importRepositoryProjectScript([holder, setup], [holder, setup], repo)).toEqual({
+    ok: true, script: { ...repo, id: setup.id, source: "settings" },
+    scripts: [
+      { ...holder, runOnWorktreeCreate: false, runOnSettle: false },
+      { ...repo, id: setup.id, source: "settings" },
+    ],
+  });
 });
