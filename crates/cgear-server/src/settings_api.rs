@@ -2,13 +2,13 @@
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, AuthorizedSessionInfo, CreateInviteResponse, IsoDateTime, McpServerConfig,
     McpTransport, ModelSelection, ProjectId, ProviderInstanceDescriptor, ProviderInstanceId,
     RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, SessionId, ThreadId,
-    WorkspaceMode, narrow_runtime_mode,
+    UsageSummaryResponse, WorkspaceMode, narrow_runtime_mode,
 };
 use cgear_core::effect_worker::ProviderRefreshError;
 use cgear_core::{ProjectionStore, SettingsStore};
@@ -871,4 +871,48 @@ pub(crate) async fn post_provider_refresh(
         .await
         .ok_or_else(|| ApiError::not_found(format!("Provider instance {id} not found.")))?;
     Ok(Json(descriptor))
+}
+
+// --- Usage summary ---
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UsageSummaryQuery {
+    pub days: Option<u32>,
+    pub project_id: Option<String>,
+    pub provider_instance_id: Option<String>,
+}
+
+pub(crate) async fn get_usage_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UsageSummaryQuery>,
+) -> ApiResult<UsageSummaryResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    if query.days == Some(0) {
+        return Err(ApiError::bad_request(
+            "`days` must be a positive integer.",
+        ));
+    }
+    let project_id = query
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ProjectId::new);
+    let provider_instance_id = query
+        .provider_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ProviderInstanceId::new);
+    let db = state.db();
+    let summary = ProjectionStore::query_usage_summary(
+        db.connection(),
+        query.days,
+        project_id.as_ref(),
+        provider_instance_id.as_ref(),
+    )
+    .map_err(storage_err)?;
+    Ok(Json(summary))
 }

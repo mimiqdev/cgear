@@ -14,6 +14,7 @@ export type SettingsSection =
   | "mcp"
   | "environments"
   | "scheduler"
+  | "usage"
   | "diagnostics";
 
 export type SettingsFieldScope =
@@ -57,6 +58,7 @@ export type SettingsTargetId =
   | "scheduled-task-runtime-mode"
   | "scheduled-task-workspace-mode"
   | "scheduled-task-prompt"
+  | "usage-dashboard"
   | "keybindings-reference"
   | "server-diagnostics";
 
@@ -67,6 +69,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> 
   mcp: "MCP Servers",
   environments: "Environments & Sessions",
   scheduler: "Scheduled Tasks",
+  usage: "Usage",
   diagnostics: "Keybindings & Diagnostics",
 };
 
@@ -431,6 +434,18 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     requiresEnvironment: true,
     secondary: true,
     terms: ["task", "prompt", "schedule", "message"],
+  },
+
+  // Usage
+  {
+    id: "usage-dashboard",
+    title: "Usage & Cache Dashboard",
+    description: "Global token consumption, prompt cache hit rates, daily activity, and estimated costs",
+    section: "usage",
+    targetId: "usage-dashboard",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["usage", "tokens", "cache", "hit rate", "cost", "pricing", "spend", "billing", "models", "daily", "dashboard"],
   },
 
   // Keybindings & Diagnostics

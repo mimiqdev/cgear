@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{EnvironmentId, IsoDateTime, SessionId, ThreadId, TurnItemId};
+use crate::ids::{EnvironmentId, IsoDateTime, ProjectId, ProviderInstanceId, SessionId, ThreadId, TurnItemId};
 use crate::orchestration::{
     CommandReceipt, OrchestrationCommand, ShellStreamMessage, ThreadStreamMessage,
 };
@@ -371,4 +371,50 @@ pub struct VcsStatusSnapshot {
 pub struct VcsBranchSnapshot {
     pub is_repo: bool,
     pub current: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub run_count: u64,
+    pub thread_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDailyBucket {
+    pub date: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageModelBucket {
+    pub provider_instance_id: ProviderInstanceId,
+    pub model_id: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageProjectBucket {
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummaryResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    pub totals: UsageTotals,
+    pub daily: Vec<UsageDailyBucket>,
+    pub by_model: Vec<UsageModelBucket>,
+    pub by_project: Vec<UsageProjectBucket>,
 }

@@ -8,7 +8,8 @@ use cgear_contracts::{
     PullRequestState, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
     SessionId, ThreadGroup, ThreadHandoffRecord, ThreadId, ThreadItemsPage, ThreadLineage,
     ThreadPullRequestLink, ThreadPullRequestWatch, ThreadRelationship, ThreadSearchResult,
-    ThreadShell, ThreadStatus, TurnItem, TurnItemId, WorkspaceBinding,
+    ThreadShell, ThreadStatus, TokenUsage, TurnItem, TurnItemId, UsageDailyBucket,
+    UsageModelBucket, UsageProjectBucket, UsageSummaryResponse, UsageTotals, WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -2656,6 +2657,227 @@ impl ProjectionStore {
         )?;
         Ok(changed > 0)
     }
+
+    pub fn query_usage_summary(
+        conn: &Connection,
+        days: Option<u32>,
+        project_id: Option<&ProjectId>,
+        provider_instance_id: Option<&ProviderInstanceId>,
+    ) -> Result<UsageSummaryResponse> {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        struct BucketAcc {
+            totals: UsageTotals,
+            threads: HashSet<String>,
+        }
+
+        impl BucketAcc {
+            fn new() -> Self {
+                Self {
+                    totals: UsageTotals::default(),
+                    threads: HashSet::new(),
+                }
+            }
+
+            fn record(&mut self, thread_id: &str, usage: &TokenUsage, effective_total: u64) {
+                self.totals.input_tokens =
+                    self.totals.input_tokens.saturating_add(usage.input_tokens);
+                self.totals.output_tokens =
+                    self.totals.output_tokens.saturating_add(usage.output_tokens);
+                self.totals.cache_read_tokens = self
+                    .totals
+                    .cache_read_tokens
+                    .saturating_add(usage.cache_read_tokens);
+                self.totals.cache_write_tokens = self
+                    .totals
+                    .cache_write_tokens
+                    .saturating_add(usage.cache_write_tokens);
+                self.totals.total_tokens =
+                    self.totals.total_tokens.saturating_add(effective_total);
+                self.totals.run_count = self.totals.run_count.saturating_add(1);
+                self.threads.insert(thread_id.to_owned());
+            }
+
+            fn finish(mut self) -> UsageTotals {
+                self.totals.thread_count = self.threads.len() as u64;
+                self.totals
+            }
+        }
+
+        let cutoff_date = days.filter(|d| *d > 0).map(|d| {
+            let lookback = (d.min(36_500).saturating_sub(1)) as i64;
+            (chrono::Utc::now().date_naive() - chrono::Duration::days(lookback))
+                .format("%Y-%m-%d")
+                .to_string()
+        });
+
+        let mut sql = String::from(
+            "SELECT r.thread_id,
+                    t.project_id,
+                    p.title,
+                    r.provider_instance_id,
+                    r.model_selection_json,
+                    r.usage_json,
+                    COALESCE(NULLIF(r.completed_at, ''), NULLIF(r.started_at, ''), r.requested_at)
+             FROM runs r
+             INNER JOIN threads t ON t.id = r.thread_id
+             INNER JOIN projects p ON p.id = t.project_id
+             WHERE r.usage_json IS NOT NULL
+               AND trim(r.usage_json) != ''",
+        );
+        let mut bound: Vec<String> = Vec::new();
+        if let Some(pid) = project_id {
+            bound.push(pid.as_str().to_owned());
+            sql.push_str(&format!(" AND t.project_id = ?{}", bound.len()));
+        }
+        if let Some(inst) = provider_instance_id {
+            bound.push(inst.as_str().to_owned());
+            sql.push_str(&format!(" AND r.provider_instance_id = ?{}", bound.len()));
+        }
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+
+        let mut total_acc = BucketAcc::new();
+        let mut daily_map: BTreeMap<String, BucketAcc> = BTreeMap::new();
+        let mut model_map: HashMap<(String, String), BucketAcc> = HashMap::new();
+        let mut project_map: HashMap<String, (String, BucketAcc)> = HashMap::new();
+
+        for row in rows {
+            let (thread_id, proj_id, proj_name, inst_id, model_json, usage_json, event_at) = row?;
+            let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
+                continue;
+            };
+            let date = usage_utc_date(&event_at);
+            if let Some(cutoff) = cutoff_date.as_deref()
+                && date.as_str() < cutoff
+            {
+                continue;
+            }
+            let effective_total = if usage.total_tokens > 0 {
+                usage.total_tokens
+            } else {
+                usage
+                    .input_tokens
+                    .saturating_add(usage.output_tokens)
+                    .saturating_add(usage.cache_read_tokens)
+                    .saturating_add(usage.cache_write_tokens)
+            };
+            let model_id = parse_usage_model_id(&model_json);
+
+            total_acc.record(&thread_id, &usage, effective_total);
+            daily_map
+                .entry(date)
+                .or_insert_with(BucketAcc::new)
+                .record(&thread_id, &usage, effective_total);
+            model_map
+                .entry((inst_id, model_id))
+                .or_insert_with(BucketAcc::new)
+                .record(&thread_id, &usage, effective_total);
+            project_map
+                .entry(proj_id)
+                .or_insert_with(|| (proj_name, BucketAcc::new()))
+                .1
+                .record(&thread_id, &usage, effective_total);
+        }
+
+        let daily = daily_map
+            .into_iter()
+            .map(|(date, acc)| UsageDailyBucket {
+                date,
+                totals: acc.finish(),
+            })
+            .collect();
+
+        let mut by_model: Vec<UsageModelBucket> = model_map
+            .into_iter()
+            .map(|((inst_id, model_id), acc)| UsageModelBucket {
+                provider_instance_id: ProviderInstanceId::new(inst_id),
+                model_id,
+                totals: acc.finish(),
+            })
+            .collect();
+        by_model.sort_by(|a, b| {
+            b.totals
+                .total_tokens
+                .cmp(&a.totals.total_tokens)
+                .then_with(|| {
+                    a.provider_instance_id
+                        .as_str()
+                        .cmp(b.provider_instance_id.as_str())
+                })
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+
+        let mut by_project: Vec<UsageProjectBucket> = project_map
+            .into_iter()
+            .map(|(proj_id, (project_name, acc))| UsageProjectBucket {
+                project_id: ProjectId::new(proj_id),
+                project_name,
+                totals: acc.finish(),
+            })
+            .collect();
+        by_project.sort_by(|a, b| {
+            b.totals
+                .total_tokens
+                .cmp(&a.totals.total_tokens)
+                .then_with(|| a.project_name.cmp(&b.project_name))
+                .then_with(|| a.project_id.as_str().cmp(b.project_id.as_str()))
+        });
+
+        Ok(UsageSummaryResponse {
+            days,
+            totals: total_acc.finish(),
+            daily,
+            by_model,
+            by_project,
+        })
+    }
+}
+
+fn usage_utc_date(timestamp: &str) -> String {
+    let trimmed = timestamp.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt.with_timezone(&chrono::Utc).format("%Y-%m-%d").to_string();
+    }
+    if trimmed.len() >= 10 {
+        let prefix = &trimmed[..10];
+        let bytes = prefix.as_bytes();
+        if bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return prefix.to_owned();
+        }
+    }
+    "unknown".to_owned()
+}
+
+fn parse_usage_model_id(model_selection_json: &str) -> String {
+    if let Ok(sel) = serde_json::from_str::<ModelSelection>(model_selection_json)
+        && !sel.model.trim().is_empty()
+    {
+        return sel.model;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(model_selection_json)
+        && let Some(model) = val.get("model").and_then(|v| v.as_str())
+        && !model.trim().is_empty()
+    {
+        return model.to_owned();
+    }
+    "unknown".to_owned()
 }
 
 fn pr_state_matches_filter(state: PullRequestState, filter: &[PullRequestState]) -> bool {
