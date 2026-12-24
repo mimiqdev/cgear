@@ -2,6 +2,8 @@
 
 > **2026-12-24 现状更新**：前端运行时已升级至 **NSH 0.11.0**；自定义终端前端已冻结移除（等待接入 `libghostty`，后端 `PtyManager` 保留）；一次性批次审计日志已清理（历史记录见 git log）。
 
+2026-12-24 A68/A41 右栏 PR 详情与线程详情面板（对照 T3 Code `739704f1`）已实现：PR 详情从 `ChatHeader` 独立弹窗（`pr-dialog`）迁入 `RightPanel` 作为一等 `"pull-request"` 标签页（`PullRequestPanel.tsx`），保留 Checks / Threads / Artifacts / Comments / Reviews / Commits、CI 日志、失败重跑与工作树快进；线程详情由仅含 Lineage 的 `ThreadRelationshipsControl` 升级为 `ThreadDetailsPanel`（配 `threadDetailsItems.ts` 显隐与分组持久化），接入环境、工作区/工作树、项目脚本、分支与关联 PR、变更摘要、隔离仓库检查、定时任务、Lineage 与子代理、计划任务与上下文/模型信息，并支持自定义显隐。已通过 `check-repo`、`nsh check`、`nsh test`（100 项）与 Web UI 打包，隔离 Chromium 实测待补。
+
 2026-12-24 B44 多仓联测 已在普通容器和 Git 根目录验证文件 API 写入、真实 PTY 内容检查、分仓补丁、缺失引用拒绝回退及恢复后重试。原检出与未提交修改均保留。
 
 2026-12-24 A71 文件引用回跳 支持从草稿和人工消息打开当前工作区的行范围。发送保留 Markdown 原文，历史版本与结构化批注待补。B03 生命周期核对 已区分线程结算与单轮结束。新建或重启终端时由服务端注入项目根目录，独立检出另带工作树路径。脚本编辑器按当前连接提示预览可用性。引用越界保护与脚本角色解析与转移已测。显式结算、重新打开和筛选已通过 Chromium，真实 PTY 已验证结算清理。批量结算与重新打开通过 NSH 无头测试。工作树结算脚本已通过隔离重启和真实 PTY 测试，工作树初始化与重试已通过隔离 Chromium，手动脚本终端复用已通过 Linux 隔离 Chromium 验证。自动结算待补。

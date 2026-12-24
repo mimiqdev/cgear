@@ -406,6 +406,9 @@ export function Workspace(props: WorkspaceProps) {
   });
   const requestedTerminal = signal<string | null>(null);
   const requestedSubagent = signal<{ threadId: ThreadId | null } | null>(null);
+  const requestedPullRequest = signal<{ nonce: number } | null>(null);
+  const requestedChanges = signal<{ nonce: number } | null>(null);
+  const createPrRequestNonce = signal(0);
   const requestedItemId = signal<TurnItemId | null>(null);
   let citationActivationCounter = 0;
   const citationsByContext = signal<Record<string, AssistantCitation>>({});
@@ -755,6 +758,20 @@ export function Workspace(props: WorkspaceProps) {
   const openSubagentInInspector = (childThreadId: ThreadId | null) => {
     requestedSubagent.set({ threadId: childThreadId });
     openInspector();
+  };
+
+  const openPullRequestInInspector = () => {
+    requestedPullRequest.update((prev) => ({ nonce: (prev?.nonce ?? 0) + 1 }));
+    openInspector();
+  };
+
+  const openChangesInInspector = () => {
+    requestedChanges.update((prev) => ({ nonce: (prev?.nonce ?? 0) + 1 }));
+    openInspector();
+  };
+
+  const requestCreatePullRequest = () => {
+    createPrRequestNonce.update((nonce) => nonce + 1);
   };
 
   let lastCompact = layout().compact;
@@ -1221,6 +1238,9 @@ export function Workspace(props: WorkspaceProps) {
 
             <ChatHeader
               onOpenSubagent={openSubagentInInspector}
+              onOpenPullRequest={openPullRequestInInspector}
+              onOpenChanges={openChangesInInspector}
+              createPrRequestNonce={createPrRequestNonce()}
               registry={registry}
               inspectorOpen={inspectorOpen()}
               onToggleInspector={toggleInspector}
@@ -1383,6 +1403,11 @@ export function Workspace(props: WorkspaceProps) {
                 onTerminalOpened={() => requestedTerminal.set(null)}
                 requestedSubagent={requestedSubagent()}
                 onClearRequestedSubagent={() => requestedSubagent.set(null)}
+                requestedPullRequest={requestedPullRequest()}
+                onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
+                requestedChanges={requestedChanges()}
+                onClearRequestedChanges={() => requestedChanges.set(null)}
+                onCreatePullRequest={requestCreatePullRequest}
                 onOpenFile={openFileInInspector}
                 storage={storage}
                 closedViews={closedViews}
@@ -1494,6 +1519,11 @@ export function Workspace(props: WorkspaceProps) {
               onTerminalOpened={() => requestedTerminal.set(null)}
               requestedSubagent={requestedSubagent()}
               onClearRequestedSubagent={() => requestedSubagent.set(null)}
+              requestedPullRequest={requestedPullRequest()}
+              onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
+              requestedChanges={requestedChanges()}
+              onClearRequestedChanges={() => requestedChanges.set(null)}
+              onCreatePullRequest={requestCreatePullRequest}
               onOpenFile={openFileInInspector}
               storage={storage}
               closedViews={closedViews}

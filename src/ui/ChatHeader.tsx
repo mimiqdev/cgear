@@ -1,21 +1,14 @@
 import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
-import { PullRequestDiscussions } from "./PullRequestDiscussions";
-import { PullRequestActivityList } from "./PullRequestActivityList";
+import { prCiColorClass, prCiSummary } from "./PullRequestPanel";
 import type { PressEvent } from "nsh";
-import { cleanup, computed, effect, lifecycle, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, lifecycle, setColorScheme, signal, Text, untracked, View } from "nsh";
 import { Button, Dialog, Input, Select, Menu, MenuItem, MenuSeparator } from "nsh/base";
 
 import type {
-  CiCheckStatus,
   EnvironmentId,
   ProjectScript,
   ProjectScriptsSnapshot,
   WorktreeSetupSnapshot,
-  PullRequestCheck,
-  PullRequestInfo,
-  PullRequestActivityKind,
-  PullRequestReviewState,
-  PullRequestState,
   RunRecord,
   ThreadId,
   ThreadGoal,
@@ -26,10 +19,10 @@ import type {
 import { isAuthHttpError, type ClientRegistry } from "../runtime";
 import { keybindingsStore } from "./keybindings";
 import { resolveCommandShortcutLabel } from "./commandPalette";
-import { ThreadRelationshipsControl } from "./ThreadRelationshipsControl";
+import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 import { type IconName, UiIcon, UiIconButton } from "./icons";
-import { describeError, dispatchChecked, type Tone } from "./logic";
-import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
+import { describeError, dispatchChecked } from "./logic";
+import { SelectTrigger, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -55,6 +48,9 @@ import {
 export interface ChatHeaderProps {
   registry: ClientRegistry;
   onOpenSubagent?: (threadId: ThreadId | null) => void;
+  onOpenPullRequest?: () => void;
+  onOpenChanges?: () => void;
+  createPrRequestNonce?: number;
   inspectorOpen?: boolean;
   onToggleInspector?: () => void;
   onOpenHandoff?: () => void;
@@ -92,124 +88,12 @@ function formatTokenCount(count: number): string {
   return `${Math.max(0, Math.round(count))}`;
 }
 
-function prCiSummary(pr: PullRequestInfo): string | null {
-  if (pr.ciStatus === "none") return null;
-  if (pr.ciStatus === "failing") return `✗ ${pr.checksFailed || 1}`;
-  if (pr.ciStatus === "pending") return `● ${pr.checksPending || 1}`;
-  if (pr.ciStatus === "passing") return `✓ ${pr.checksPassed || 1}`;
-  return "·";
-}
-
-function prCiColorClass(status: CiCheckStatus): Record<string, boolean> {
-  return {
-    "text-emerald-600 dark:text-emerald-400": status === "passing",
-    "text-red-600 dark:text-red-400": status === "failing",
-    "text-amber-600 dark:text-amber-400": status === "pending",
-    "text-muted-foreground": status === "neutral" || status === "none",
-  };
-}
-
-function prStateBadge(state: PullRequestState): { label: string; tone: Tone } {
-  switch (state) {
-    case "open":
-      return { label: "Open", tone: "success" };
-    case "draft":
-      return { label: "Draft", tone: "neutral" };
-    case "merged":
-      return { label: "Merged", tone: "accent" };
-    case "closed":
-      return { label: "Closed", tone: "danger" };
-  }
-}
-
-function prReviewBadge(state: PullRequestReviewState): { label: string; tone: Tone } | null {
-  switch (state) {
-    case "approved":
-      return { label: "Approved", tone: "success" };
-    case "changes_requested":
-      return { label: "Changes requested", tone: "danger" };
-    case "review_required":
-      return { label: "Review required", tone: "warning" };
-    case "commented":
-      return { label: "Commented", tone: "info" };
-    case "none":
-      return null;
-  }
-}
-
-function prCiBadge(status: CiCheckStatus): { label: string; tone: Tone } | null {
-  switch (status) {
-    case "passing":
-      return { label: "CI passing", tone: "success" };
-    case "failing":
-      return { label: "CI failing", tone: "danger" };
-    case "pending":
-      return { label: "CI pending", tone: "warning" };
-    case "neutral":
-      return { label: "CI neutral", tone: "neutral" };
-    case "none":
-      return null;
-  }
-}
-
-function ciStatusDotClass(status: CiCheckStatus): Record<string, boolean> {
-  return {
-    "bg-emerald-500": status === "passing",
-    "bg-red-500": status === "failing",
-    "bg-amber-500": status === "pending",
-    "bg-muted-foreground/60": status === "neutral" || status === "none",
-  };
-}
-
-function ciCheckStatusLabel(check: PullRequestCheck): string {
-  if (check.conclusion && check.conclusion.trim() !== "") return check.conclusion;
-  switch (check.status) {
-    case "passing":
-      return "passed";
-    case "failing":
-      return "failed";
-    case "pending":
-      return "pending";
-    case "neutral":
-      return "neutral";
-    case "none":
-      return "none";
-  }
-}
-
-function sortChecks(checks: PullRequestCheck[]): PullRequestCheck[] {
-  const rank = (status: CiCheckStatus): number => {
-    switch (status) {
-      case "failing":
-        return 0;
-      case "pending":
-        return 1;
-      case "passing":
-        return 2;
-      case "neutral":
-        return 3;
-      case "none":
-        return 4;
-    }
-  };
-  return checks.slice().sort((a, b) => rank(a.status) - rank(b.status));
-}
-
 function formatAdoptHandoffError(error: unknown): string {
   const detail = describeError(error);
   const needsPermissionNote =
     isAuthHttpError(error) && !/full[- ]access/i.test(detail);
   const suffix = needsPermissionNote ? " (full-access permission required)" : "";
   return `Could not make it a normal thread: ${detail}${suffix}`;
-}
-
-function openExternalUrl(url: string): void {
-  if (url === "") return;
-  const win = (globalThis as { open?: (u: string, target?: string, features?: string) => unknown })
-    .open;
-  if (typeof win === "function") {
-    win(url, "_blank", "noopener,noreferrer");
-  }
 }
 
 export function ChatHeader(props: ChatHeaderProps) {
@@ -222,23 +106,6 @@ export function ChatHeader(props: ChatHeaderProps) {
   const adoptConfirming = signal(false);
   const adoptBusy = signal(false);
   const adoptError = signal<string | null>(null);
-
-  const prDialogOpen = signal(false);
-  const activityKind = signal<PullRequestActivityKind | "threads" | null>(null);
-  const activityRevision = signal(0);
-  const activityTabs = ["comments", "reviews", "commits"] as const;
-  effect(() => {
-    if (!prDialogOpen()) activityKind.set(null);
-  });
-  const prRefreshing = signal(false);
-  const prActionError = signal<string | null>(null);
-  const ciLogsOpen = signal(false);
-  const ciLogsLoading = signal(false);
-  const ciLogsOutput = signal("");
-  const ciLogsSummary = signal("");
-  const ciLogsError = signal<string | null>(null);
-  const ciRerunBusy = signal(false);
-  const ciRerunFeedback = signal<{ ok: boolean; message: string } | null>(null);
 
   const createPrDialogOpen = signal(false);
   const createPrHead = signal<string | null>(null);
@@ -277,7 +144,6 @@ export function ChatHeader(props: ChatHeaderProps) {
   let scriptNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   let renameDismissed = false;
   let titleClickTimer: ReturnType<typeof setTimeout> | null = null;
-  let ciLogsGeneration = 0;
   let adoptGeneration = 0;
 
   const clearTitleClickTimer = () => {
@@ -377,89 +243,21 @@ export function ChatHeader(props: ChatHeaderProps) {
     return props.registry.getThreadPullRequest(envId, threadId);
   });
   const pullRequest = computed(() => prSnapshot()?.pullRequest ?? null);
-  const seenHead = signal<string | undefined>(undefined);
-  const unseenHead = computed(() => {
-    const pr = pullRequest();
-    return pr?.state === "open" && seenHead() && pr.headSha !== seenHead() ? pr.headSha : undefined;
-  });
-  effect(() => {
-    const sha = prDialogOpen() ? pullRequest()?.headSha : undefined;
-    if (!sha || !seenHead()) seenHead.set(sha);
-  });
-  const updatingReview = signal(false);
-  const reviewTarget = computed(() => {
-    const snapshot = prSnapshot();
-    const pr = snapshot?.pullRequest;
-    const workspace = activeThread()?.workspace;
-    const branch = snapshot?.branch;
-    const localSha = snapshot?.reviewLocalSha;
-    if (!pr?.headSha || !localSha || !branch || workspace?.mode !== "worktree" ||
-        workspace.branch !== branch || workspace.repositories?.length || unseenHead()) return null;
-    return { branch, localSha, target: { url: pr.url, headSha: pr.headSha } };
-  });
-  const updateReview = async () => {
-    const env = props.registry.activeEnvironmentId();
-    const tid = props.registry.activeThreadId();
-    const target = reviewTarget();
-    if (!env || !tid || !target || updatingReview() || prRefreshing() ||
-        activeThread()?.activeRunId || isArchived() || target.localSha === target.target.headSha) return;
-    const generation = prGeneration;
-    updatingReview.set(true);
-    prActionError.set(null);
-    try {
-      await props.registry.fastForwardReview(env, tid, target);
-    } catch (err) {
-      if (generation === prGeneration && prDialogOpen() &&
-          reviewTarget()?.target.headSha === target.target.headSha) prActionError.set(describeError(err));
-    } finally {
-      if (generation === prGeneration) updatingReview.set(false);
-    }
-  };
-  const sortedChecks = computed(() => sortChecks(pullRequest()?.checks ?? []));
-  const firstFailingCheck = computed(
-    () => sortedChecks().find((check) => check.status === "failing") ?? null,
-  );
 
   const refreshPullRequest = async (force = false) => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return;
-    const generation = prGeneration;
-    if (force) {
-      prRefreshing.set(true);
-      prActionError.set(null);
-    }
     try {
-      const snapshot = await props.registry.fetchThreadPullRequest(envId, threadId, force);
-      if (force && generation === prGeneration) {
-        activityRevision.set(activityRevision() + 1);
-        const head = snapshot?.pullRequest?.headSha;
-        if (prDialogOpen() && head && pullRequest()?.headSha === head) seenHead.set(head);
-      }
-    } catch (err) {
-      if (force && generation === prGeneration) prActionError.set(describeError(err));
+      await props.registry.fetchThreadPullRequest(envId, threadId, force);
+    } catch {
       // Non-fatal on background load: workspaces without a remote or offline gh should not block chat.
-    } finally {
-      if (force && generation === prGeneration) prRefreshing.set(false);
     }
   };
 
   const resetPrUiState = () => {
     prGeneration += 1;
-    updatingReview.set(false);
-    seenHead.set(undefined);
     createPrBusy.set(false);
-    prRefreshing.set(false);
-    ciLogsGeneration += 1;
-    prDialogOpen.set(false);
-    prActionError.set(null);
-    ciLogsOpen.set(false);
-    ciLogsLoading.set(false);
-    ciLogsOutput.set("");
-    ciLogsSummary.set("");
-    ciLogsError.set(null);
-    ciRerunBusy.set(false);
-    ciRerunFeedback.set(null);
     createPrDialogOpen.set(false);
     createPrError.set(null);
   };
@@ -547,15 +345,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   };
 
-  const openPrDialog = () => {
-    prActionError.set(null);
-    ciRerunFeedback.set(null);
-    ciLogsError.set(null);
-    prDialogOpen.set(true);
-  };
-
   const openCreatePrDialog = () => {
-    prDialogOpen.set(false);
     createPrError.set(null);
     createPrHead.set(prSnapshot()?.branch ?? null);
     confirmPrHead.set(null);
@@ -566,68 +356,14 @@ export function ChatHeader(props: ChatHeaderProps) {
     createPrDialogOpen.set(true);
   };
 
-  const loadCiLogs = async (options?: { runId?: string; checkName?: string }) => {
-    const envId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null) return;
-    const mine = ++ciLogsGeneration;
-    const targetCheck = options ?? firstFailingCheck();
-    activityKind.set(null);
-    ciLogsOpen.set(true);
-    ciLogsLoading.set(true);
-    ciLogsError.set(null);
-    ciRerunFeedback.set(null);
-    try {
-      const response = await props.registry.fetchPullRequestCiLogs(envId, threadId, {
-        ...(targetCheck?.runId ? { runId: targetCheck.runId } : {}),
-        ...(targetCheck && "checkName" in targetCheck && targetCheck.checkName
-          ? { checkName: targetCheck.checkName }
-          : targetCheck && "name" in targetCheck && targetCheck.name
-            ? { checkName: targetCheck.name }
-            : {}),
-      });
-      if (mine !== ciLogsGeneration) return;
-      ciLogsOutput.set(response.output || "(No log output returned.)");
-      ciLogsSummary.set(response.summary);
-      if (!response.ok) {
-        ciLogsError.set(response.summary || "Unable to fetch CI logs.");
-      }
-    } catch (err) {
-      if (mine !== ciLogsGeneration) return;
-      ciLogsError.set(describeError(err));
-    } finally {
-      if (mine === ciLogsGeneration) {
-        ciLogsLoading.set(false);
-      }
+  let lastCreatePrNonce = props.createPrRequestNonce ?? 0;
+  effect(() => {
+    const nonce = props.createPrRequestNonce ?? 0;
+    if (nonce > lastCreatePrNonce) {
+      lastCreatePrNonce = nonce;
+      untracked(() => openCreatePrDialog());
     }
-  };
-
-  const rerunFailedCi = async () => {
-    const envId = props.registry.activeEnvironmentId();
-    const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null || ciRerunBusy() || pullRequest()?.forge !== "github") return;
-    const generation = prGeneration;
-    const failing = firstFailingCheck();
-    ciRerunBusy.set(true);
-    ciRerunFeedback.set(null);
-    prActionError.set(null);
-    try {
-      const result = await props.registry.rerunPullRequestCi(envId, threadId, {
-        failedOnly: true,
-        ...(failing?.runId ? { runId: failing.runId } : {}),
-      });
-      if (generation !== prGeneration) return;
-      ciRerunFeedback.set({
-        ok: result.ok,
-        message: result.summary || (result.ok ? "Triggered CI rerun." : "CI rerun failed."),
-      });
-    } catch (err) {
-      if (generation !== prGeneration) return;
-      ciRerunFeedback.set({ ok: false, message: describeError(err) });
-    } finally {
-      if (generation === prGeneration) ciRerunBusy.set(false);
-    }
-  };
+  });
 
   const submitCreatePr = async () => {
     const envId = props.registry.activeEnvironmentId();
@@ -675,7 +411,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       });
       if (generation !== prGeneration) return;
       createPrDialogOpen.set(false);
-      prDialogOpen.set(true);
+      props.onOpenPullRequest?.();
     } catch (err) {
       if (generation === prGeneration) createPrError.set(describeError(err));
     } finally {
@@ -1584,7 +1320,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               const ciText = computed(() => prCiSummary(pr()));
               return (
                 <Button
-                  onPress={openPrDialog}
+                  onPress={() => props.onOpenPullRequest?.()}
                   accessibilityLabel={`Inspect pull request #${pr().number}: ${pr().title}`}
                   testID="header-pr-link"
                   class="h-7 shrink-0 flex-row items-center gap-1 rounded-full border border-border/60 bg-muted/40 px-2 hover:bg-accent/70 active:opacity-80"
@@ -1741,9 +1477,13 @@ export function ChatHeader(props: ChatHeaderProps) {
             testID="header-command-palette"
           />
           <If when={activeThread() !== null && props.onOpenSubagent !== undefined}>
-            <ThreadRelationshipsControl
+            <ThreadDetailsPanel
               registry={props.registry}
               onOpenSubagent={(id) => props.onOpenSubagent?.(id)}
+              onOpenPullRequest={props.onOpenPullRequest}
+              onOpenChanges={props.onOpenChanges}
+              onRunProjectScript={(script) => void runProjectScript(script)}
+              onOpenProjectScripts={openAddScriptEditor}
             />
           </If>
           <UiIconButton
@@ -1940,286 +1680,6 @@ export function ChatHeader(props: ChatHeaderProps) {
           <UiErrorBanner message={actionError()} />
         </View>
       </If>
-
-      <Dialog
-        open={prDialogOpen()}
-        animation="fade"
-        role="dialog"
-        testID="pr-dialog"
-        accessibilityLabel="Pull request and CI checks"
-        onOpenChange={({ open }) => {
-          prDialogOpen.set(open);
-          if (!open) {
-            ciLogsOpen.set(false);
-          }
-        }}
-        backdropClass="bg-black/40"
-        class="m-auto w-full max-w-2xl rounded-xl border border-border bg-card text-card-foreground shadow-xl"
-      >
-        <View class="gap-3 p-5" style={{ height: 480 }}>
-          <If when={pullRequest()}>
-            {(pr) => {
-              const stateBadge = () => prStateBadge(pr().state);
-              const reviewBadge = () => prReviewBadge(pr().reviewState);
-              const ciBadge = () => prCiBadge(pr().ciStatus);
-              return (
-                <View class="flex-1 min-h-0 gap-3">
-                  <View class="shrink-0 flex-row items-start justify-between gap-2">
-                    <View class="flex-1 min-w-0 gap-1">
-                      <View class="flex-row items-center gap-1.5 min-w-0">
-                        <UiIcon
-                          name="gitPullRequest"
-                          class="size-4 shrink-0 tint-muted-foreground"
-                        />
-                        <Text class="shrink-0 text-sm font-mono font-medium text-muted-foreground">
-                          {`#${pr().number}`}
-                        </Text>
-                        <Text class="flex-1 min-w-0 truncate text-sm font-semibold text-foreground">
-                          {pr().title}
-                        </Text>
-                      </View>
-                      <View class="flex-row flex-wrap items-center gap-1.5">
-                        <UiBadge label={stateBadge().label} tone={stateBadge().tone} />
-                        <If when={reviewBadge()}>
-                          {(badge) => <UiBadge label={badge().label} tone={badge().tone} />}
-                        </If>
-                        <If when={ciBadge()}>
-                          {(badge) => <UiBadge label={badge().label} tone={badge().tone} />}
-                        </If>
-                        <Text class="text-xs font-mono text-muted-foreground">
-                          {`${pr().headBranch} → ${pr().baseBranch}`}
-                        </Text>
-                        <If when={pr().isCrossRepository === true}>
-                          <Text testID="pr-source-repository" class="min-w-0 truncate text-xs text-muted-foreground">
-                            {`Fork · ${pr().headRepositoryNameWithOwner ?? pr().headRepositoryOwnerLogin ?? "Source unavailable"}`}
-                          </Text>
-                        </If>
-                        <If when={pr().headSha}>
-                          {(sha) => <Text testID="pr-head-sha" class="text-xs font-mono text-muted-foreground"
-                            accessibilityLabel={`Pull request head ${sha()}`}>{sha().slice(0, 8)}</Text>}
-                        </If>
-                      </View>
-                    </View>
-                    <View class="shrink-0 flex-row items-center gap-1">
-                      <UiIconButton
-                        icon="externalLink"
-                        size="sm"
-                        accessibilityLabel="Open pull request in browser"
-                        onPress={() => openExternalUrl(pr().url)}
-                        testID="pr-open-browser"
-                      />
-                      <UiIconButton
-                        icon="refresh"
-                        size="sm"
-                        disabled={prRefreshing()}
-                        accessibilityLabel="Refresh pull request"
-                        onPress={() => void refreshPullRequest(true)}
-                        testID="pr-refresh"
-                      />
-                      <UiIconButton
-                        icon="x"
-                        size="sm"
-                        accessibilityLabel="Close pull request dialog"
-                        onPress={() => prDialogOpen.set(false)}
-                      />
-                    </View>
-                  </View>
-
-                  <If when={reviewTarget()}>{review => (
-                    <View class="shrink-0 flex-row items-center gap-2">
-                      <Text role="status" testID="pr-review-local" class="flex-1 text-xs text-muted-foreground truncate">
-                        {review().localSha === review().target.headSha
-                          ? "Worktree at PR head"
-                          : `Worktree ${review().localSha.slice(0, 10)} → ${review().target.headSha.slice(0, 10)}`}
-                      </Text>
-                      <If when={review().localSha !== review().target.headSha}>
-                        <UiButton size="xs" variant="secondary" label="Fast-forward worktree" testID="pr-fast-forward"
-                          busy={updatingReview()} disabled={updatingReview() || prRefreshing() ||
-                            !!activeThread()?.activeRunId || isArchived()} onPress={() => void updateReview()} />
-                      </If>
-                    </View>
-                  )}</If>
-                  <If when={unseenHead()}>
-                    <View testID="pr-new-head" class="shrink-0 flex-row items-center gap-2">
-                      <Text role="status" class="flex-1 text-xs text-muted-foreground">New commits available</Text>
-                      <UiButton size="xs" variant="secondary" label="Load new commits" testID="pr-load-head"
-                        disabled={prRefreshing()} onPress={() => void refreshPullRequest(true)} />
-                    </View>
-                  </If>
-                  <View class="shrink-0 flex-row items-center justify-between gap-2 border-y border-border/60 py-2">
-                    <Text class="min-w-0 truncate text-xs text-muted-foreground">
-                      {`${pr().forge} · ${pr().repo} · ${pr().checksPassed} passed, ${pr().checksFailed} failed, ${pr().checksPending} pending`}
-                    </Text>
-                    <View class="shrink-0 flex-row items-center gap-1.5">
-                      <UiButton
-                        size="xs"
-                        variant="secondary"
-                        label={ciLogsLoading() ? "Loading…" : pr().forge === "forgejo" ? "View CI tasks" : "View CI Logs"}
-                        busy={ciLogsLoading()}
-                        onPress={() => void loadCiLogs()}
-                        testID="pr-view-ci-logs"
-                      />
-                      <If when={pr().forge === "github"}>
-                        <UiButton
-                          size="xs"
-                          variant="primary"
-                          label={ciRerunBusy() ? "Rerunning…" : "Rerun failed CI"}
-                          busy={ciRerunBusy()}
-                          onPress={() => void rerunFailedCi()}
-                          testID="pr-rerun-ci"
-                        />
-                      </If>
-                    </View>
-                  </View>
-
-                  <UiErrorBanner message={prActionError()} />
-                  <If when={ciRerunFeedback()}>
-                    {(fb) => (
-                      <UiErrorBanner
-                        message={fb().message}
-                        tone={fb().ok ? "success" : "error"}
-                      />
-                    )}
-                  </If>
-
-                  <If when={ciLogsOpen()}>
-                    <View class="flex-1 min-h-0 gap-1.5">
-                      <View class="shrink-0 flex-row items-center justify-between gap-2">
-                        <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
-                          {ciLogsSummary() || "CI Logs"}
-                        </Text>
-                        <UiButton
-                          size="xs"
-                          variant="ghost"
-                          label="Back to checks"
-                          onPress={() => ciLogsOpen.set(false)}
-                        />
-                      </View>
-                      <UiErrorBanner message={ciLogsError()} />
-                      <Scroll
-                        testID="pr-ci-logs"
-                        class="flex-1 min-h-0 rounded-lg border border-border/70 bg-muted/40"
-                        contentClass="p-3"
-                      >
-                        <Text class="font-mono text-xs leading-relaxed text-foreground select-text">
-                          {ciLogsLoading() ? "Fetching CI logs…" : ciLogsOutput()}
-                        </Text>
-                      </Scroll>
-                    </View>
-                  </If>
-
-                  <If when={!ciLogsOpen()}>
-                    <View class="shrink-0 flex-row flex-wrap gap-1">
-                      <UiButton size="xs" label="Checks" testID="pr-tab-checks"
-                        variant={activityKind() === null ? "secondary" : "ghost"}
-                        onPress={() => activityKind.set(null)} />
-                      <If when={pr().forge === "github"}>
-                        <UiButton size="xs" label="Threads" testID="pr-tab-threads"
-                          variant={activityKind() === "threads" ? "secondary" : "ghost"}
-                          onPress={() => activityKind.set("threads")} />
-                      </If>
-                      <If when={pr().forge === "github" && !!pr().headSha}>
-                        <UiButton size="xs" label="Artifacts" testID="pr-tab-artifacts"
-                          variant={activityKind() === "artifacts" ? "secondary" : "ghost"}
-                          onPress={() => activityKind.set("artifacts")} />
-                      </If>
-                      <Each of={activityTabs} key={(kind) => kind}>
-                        {(kind) => (
-                          <UiButton size="xs" label={kind()[0]!.toUpperCase() + kind().slice(1)}
-                            variant={activityKind() === kind() ? "secondary" : "ghost"}
-                            testID={`pr-tab-${kind()}`} onPress={() => activityKind.set(kind())} />
-                        )}
-                      </Each>
-                    </View>
-                    <If when={prDialogOpen() && activityKind() === "threads" && pr().forge === "github"}>
-                      <PullRequestDiscussions registry={props.registry} pr={pr()} revision={activityRevision()} />
-                    </If>
-                    <If when={prDialogOpen() && activityKind() !== null && activityKind() !== "threads"}>
-                      <PullRequestActivityList registry={props.registry} pr={pr()}
-                        waitForHead={(activityKind() === "commits" || activityKind() === "artifacts") && !!unseenHead()}
-                        kind={activityKind() as PullRequestActivityKind} revision={activityRevision()} />
-                    </If>
-                  </If>
-                  <If when={!ciLogsOpen() && activityKind() === null}>
-                    <Scroll
-                      class="flex-1 min-h-0 rounded-lg border border-border/60 bg-background/50"
-                      contentClass="gap-1 p-2"
-                    >
-                      <If when={sortedChecks().length === 0}>
-                        <View class="items-center py-6">
-                          <Text class="text-xs text-muted-foreground">No checks reported.</Text>
-                        </View>
-                      </If>
-                      <Each
-                        of={sortedChecks()}
-                        key={(check) => `${check.runId ?? ""}:${check.name}`}
-                      >
-                        {(check) => (
-                          <View class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent/50">
-                            <View
-                              class="size-2 shrink-0 rounded-full"
-                              classList={ciStatusDotClass(check().status)}
-                            />
-                            <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                              {check().name}
-                            </Text>
-                            <Text class="shrink-0 text-xs font-mono text-muted-foreground">
-                              {ciCheckStatusLabel(check())}
-                            </Text>
-                            <If when={pr().forge === "github" && (Boolean(check().runId) || check().status === "failing")}>
-                              <UiButton
-                                size="xs"
-                                variant="ghost"
-                                label="Logs"
-                                onPress={() =>
-                                  void loadCiLogs({
-                                    ...(check().runId ? { runId: check().runId } : {}),
-                                    checkName: check().name,
-                                  })
-                                }
-                              />
-                            </If>
-                            <If when={Boolean(check().detailsUrl)}>
-                              <UiIconButton
-                                icon="externalLink"
-                                size="xs"
-                                accessibilityLabel={`Open ${check().name} details`}
-                                onPress={() => openExternalUrl(check().detailsUrl ?? "")}
-                              />
-                            </If>
-                          </View>
-                        )}
-                      </Each>
-                    </Scroll>
-                  </If>
-                </View>
-              );
-            }}
-          </If>
-
-          <If when={pullRequest() === null}>
-            <View class="flex-1 items-center justify-center gap-3">
-              <Text class="text-sm text-muted-foreground">
-                No pull request is linked to this branch.
-              </Text>
-              <View class="flex-row items-center gap-2">
-                <UiButton
-                  size="sm"
-                  variant="primary"
-                  label="Create pull request…"
-                  onPress={openCreatePrDialog}
-                />
-                <UiButton
-                  size="sm"
-                  variant="ghost"
-                  label="Close"
-                  onPress={() => prDialogOpen.set(false)}
-                />
-              </View>
-            </View>
-          </If>
-        </View>
-      </Dialog>
 
       <Dialog
         open={createPrDialogOpen()}
