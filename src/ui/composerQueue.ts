@@ -388,6 +388,20 @@ export function getPromptLengthValidation(
   return { level: "ok", length, excess: 0, message: null };
 }
 
+export function canSteerQueuedRun(input: {
+  readonly activeRunningRunId: string | null;
+  readonly supportsActiveSteering: boolean;
+  readonly rawText: string;
+  readonly hasAttachments?: boolean;
+}): boolean {
+  return (
+    input.activeRunningRunId !== null &&
+    input.supportsActiveSteering &&
+    input.hasAttachments !== true &&
+    input.rawText.trim() !== ""
+  );
+}
+
 export function resolveComposerSendHint(input: {
   running: boolean;
   effectiveRunningMode: "steer" | "queue";

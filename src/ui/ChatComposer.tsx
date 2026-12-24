@@ -97,6 +97,7 @@ import {
   type QueuedEditUndoOffer,
   appendRecoveredEditToDraft,
   buildQueuedImagePreviewItems,
+  canSteerQueuedRun,
   computeVisibleQueuedRows,
   getPromptLengthValidation,
   getQueuedContextState,
@@ -1085,7 +1086,12 @@ export function ChatComposer(props: ChatComposerProps) {
     const head = headQueuedEntry();
     if (head === null || busyQueuedRunId() !== null) return false;
     if (activeRunningRunId() === null) return true;
-    return supportsActiveSteering() && head.rawText.trim() !== "";
+    return canSteerQueuedRun({
+      activeRunningRunId: activeRunningRunId(),
+      supportsActiveSteering: supportsActiveSteering(),
+      rawText: head.rawText,
+      hasAttachments: head.attachments.length > 0,
+    });
   });
 
   const sendHint = computed(() =>
@@ -3408,8 +3414,12 @@ export function ChatComposer(props: ChatComposerProps) {
     if (untracked(() => activeRunningRunId()) === null) {
       void startQueuedNow(head.run.id);
     } else if (
-      untracked(() => supportsActiveSteering()) &&
-      head.rawText.trim() !== ""
+      canSteerQueuedRun({
+        activeRunningRunId: untracked(() => activeRunningRunId()),
+        supportsActiveSteering: untracked(() => supportsActiveSteering()),
+        rawText: head.rawText,
+        hasAttachments: head.attachments.length > 0,
+      })
     ) {
       void steerQueuedNow(head.run.id);
     }
@@ -4149,19 +4159,20 @@ export function ChatComposer(props: ChatComposerProps) {
                           </Tooltip>
                         </If>
                         <If
-                          when={
-                            activeRunningRunId() !== null &&
-                            supportsActiveSteering() &&
-                            entry().rawText.trim() !== ""
-                          }
+                          when={canSteerQueuedRun({
+                            activeRunningRunId: activeRunningRunId(),
+                            supportsActiveSteering: supportsActiveSteering(),
+                            rawText: entry().rawText,
+                            hasAttachments: entry().attachments.length > 0,
+                          })}
                         >
                           <Button
-                            variant="ghost"
+                            variant="secondary"
                             size="xs"
                             leading={
                               <UiIcon
                                 name="cornerUpRight"
-                                class="size-3 shrink-0 tint-muted-foreground"
+                                class="size-3 shrink-0 tint-foreground"
                               />
                             }
                             label="Steer now"
@@ -4169,7 +4180,7 @@ export function ChatComposer(props: ChatComposerProps) {
                             disabled={busyQueuedRunId() !== null}
                             testID={`queued-steer-${entry().run.id}`}
                             onPress={() => void steerQueuedNow(entry().run.id)}
-                            class="h-6 gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                            class="h-6 shrink-0 gap-1 rounded-md border border-border/60 px-2 text-xs font-medium text-foreground hover:bg-accent"
                           />
                         </If>
                         <Tooltip
