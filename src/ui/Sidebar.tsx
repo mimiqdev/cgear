@@ -16,6 +16,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -158,13 +162,16 @@ import {
   EMPTY_PERSISTED_SNOOZE_STATE,
   loadSnoozeState,
   nshSnoozeStorage,
+  pickSnoozePreset,
   pruneExpiredSnoozeEntries,
   removeSnoozeKeys,
   resolveEffectiveSnoozedUntil,
+  resolveSnoozePresets,
   saveSnoozeState,
   snoozeWakeLabel,
   type AsyncStorageLike,
   type PersistedSnoozeState,
+  type SnoozePreset,
   type ThreadSnoozeRecord,
 } from "./sidebarSnooze";
 
@@ -1904,6 +1911,7 @@ export function Sidebar(props: SidebarProps) {
     wokeAtForKey: (key) => wokeByKey()[key] ?? null,
     onOpenSnooze: (entry, initialView, triggerRef) =>
       openSnoozeDialog([entry], initialView, triggerRef),
+    onSnoozePreset: (entry, snoozedUntil) => void applyServerSnooze([entry], snoozedUntil),
     onUnsnooze: (key) => unsnoozeLocalKeys([key]),
     onOpenGroupDialog: (request) => threadGroupDialogTarget.set(request),
   };
@@ -3554,6 +3562,10 @@ interface SidebarSnoozeContext {
     initialView: SnoozeDialogInitialView,
     triggerRef?: ViewRef | null,
   ) => void;
+  readonly onSnoozePreset: (
+    entry: SidebarVisibleThreadEntry,
+    snoozedUntil: string,
+  ) => void;
   readonly onUnsnooze: (key: string) => void;
   readonly onOpenGroupDialog: (request: ThreadGroupDialogRequest) => void;
 }
@@ -4488,8 +4500,11 @@ function ThreadRow(props: ThreadRowProps) {
   const busy = signal(false);
   const hovered = signal(false);
   const menuOpen = signal(false);
+  const snoozeMenuOpen = signal(false);
+  const snoozePresets = signal<readonly SnoozePreset[]>([]);
   const rowError = signal<string | null>(null);
   let snoozeButtonRef: ViewRef | null = null;
+  const showQuickActions = computed(() => hovered() || snoozeMenuOpen());
   const thread = computed(() => props.row().thread);
   const depth = computed(() => props.row().depth);
   const projectBadge = computed(() => props.projectLabel?.() ?? null);
@@ -4986,8 +5001,8 @@ function ThreadRow(props: ThreadRowProps) {
           <View
             class="flex-row items-center justify-end transition-opacity"
             classList={{
-              "opacity-0": hovered() && !inSelectionMode(),
-              "opacity-100": !hovered() || inSelectionMode(),
+              "opacity-0": showQuickActions() && !inSelectionMode(),
+              "opacity-100": !showQuickActions() || inSelectionMode(),
             }}
           >
             <If when={statusBadge()}>
@@ -5008,82 +5023,181 @@ function ThreadRow(props: ThreadRowProps) {
             <View
               class="absolute inset-y-0 right-0 flex-row items-center gap-0.5 rounded-md pl-1 transition-opacity"
               classList={{
-                "opacity-100": hovered(),
-                "opacity-0": !hovered(),
+                "opacity-100": showQuickActions(),
+                "opacity-0": !showQuickActions(),
                 "bg-sidebar-accent": active(),
-                "bg-sidebar-accent/95": !active() && hovered(),
+                "bg-sidebar-accent/95": !active() && showQuickActions(),
               }}
-              style={{ pointerEvents: hovered() ? "auto" : "none" }}
+              style={{ pointerEvents: showQuickActions() ? "auto" : "none" }}
             >
               <If when={isSnoozed()}>
-                <UiIconButton
-                  icon="rotateCcw"
-                  size="xs"
-                  accessibilityLabel={`Unsnooze thread ${thread().title} on this device`}
-                  disabled={rowBusy()}
-                  onPress={() => props.snooze.onUnsnooze(threadKey())}
-                  testID={`unsnooze-thread-${thread().id}`}
+                <UiTooltip
+                  text="Unsnooze"
+                  side="top"
+                  trigger={
+                    <UiIconButton
+                      icon="rotateCcw"
+                      size="xs"
+                      accessibilityLabel={`Unsnooze thread ${thread().title} on this device`}
+                      disabled={rowBusy()}
+                      onPress={() => props.snooze.onUnsnooze(threadKey())}
+                      testID={`unsnooze-thread-${thread().id}`}
+                    />
+                  }
                 />
               </If>
               <If when={canSnooze()}>
-                <Button
-                  ref={(el) => {
-                    snoozeButtonRef = el;
-                  }}
-                  variant={isSnoozed() ? "secondary" : "ghost"}
-                  size="icon-xs"
-                  icon="clock"
-                  accessibilityLabel={
-                    isSnoozed()
-                      ? `Change snooze time for ${thread().title} (this device)`
-                      : `Snooze thread ${thread().title} on this device`
+                <UiTooltip
+                  text={isSnoozed() ? "Change snooze time" : "Snooze"}
+                  side="top"
+                  open={snoozeMenuOpen() ? false : null}
+                  trigger={
+                    <DropdownMenu
+                      open={snoozeMenuOpen()}
+                      onOpenChange={({ open }) => {
+                        if (open && rowBusy()) return;
+                        if (open) snoozePresets.set(resolveSnoozePresets(new Date()));
+                        snoozeMenuOpen.set(open);
+                      }}
+                      side="bottom"
+                      align="end"
+                      sideOffset={4}
+                      contentClass="w-56 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                      trigger={
+                        <DropdownMenuTrigger
+                          ref={(el) => {
+                            snoozeButtonRef = el;
+                          }}
+                          variant={isSnoozed() ? "secondary" : "ghost"}
+                          size="icon-xs"
+                          icon="clock"
+                          accessibilityLabel={
+                            isSnoozed()
+                              ? `Change snooze time for ${thread().title}`
+                              : `Snooze thread ${thread().title}`
+                          }
+                          testID={`snooze-thread-${thread().id}`}
+                          class="size-6 rounded-md text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          classList={{ "pointer-events-none opacity-35": rowBusy() }}
+                        />
+                      }
+                    >
+                      <If when={isSnoozed()}>
+                        <DropdownMenuItem
+                          label="Unsnooze"
+                          icon="rotate-ccw"
+                          testID={`snooze-menu-unsnooze-${thread().id}`}
+                          onSelect={() => {
+                            snoozeMenuOpen.set(false);
+                            props.snooze.onUnsnooze(threadKey());
+                          }}
+                          class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                        />
+                        <DropdownMenuSeparator class="my-1" />
+                      </If>
+                      <Each of={snoozePresets()} key={(preset) => preset.id}>
+                        {(preset) => (
+                          <DropdownMenuItem
+                            testID={`snooze-preset-${preset().id}`}
+                            accessibilityLabel={
+                              preset().whenLabel !== ""
+                                ? `${preset().label} (${preset().whenLabel})`
+                                : preset().label
+                            }
+                            onSelect={() => {
+                              const picked = pickSnoozePreset(
+                                snoozePresets(),
+                                preset().id,
+                                new Date(),
+                              );
+                              snoozeMenuOpen.set(false);
+                              if (picked !== null) {
+                                props.snooze.onSnoozePreset(selectionEntry(), picked.snoozedUntil);
+                              }
+                            }}
+                            class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                          >
+                            <View class="flex-1 min-w-0 flex-row items-center justify-between gap-3">
+                              <Text class="truncate text-xs text-foreground">
+                                {preset().label}
+                              </Text>
+                              <If when={preset().whenLabel !== ""}>
+                                <Text class="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                                  {preset().whenLabel}
+                                </Text>
+                              </If>
+                            </View>
+                          </DropdownMenuItem>
+                        )}
+                      </Each>
+                      <DropdownMenuSeparator class="my-1" />
+                      <DropdownMenuItem
+                        label="Custom…"
+                        icon="calendar"
+                        testID={`snooze-menu-custom-${thread().id}`}
+                        onSelect={() => {
+                          snoozeMenuOpen.set(false);
+                          props.snooze.onOpenSnooze(selectionEntry(), "custom", snoozeButtonRef);
+                        }}
+                        class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                      />
+                    </DropdownMenu>
                   }
-                  disabled={rowBusy()}
-                  onPress={() =>
-                    props.snooze.onOpenSnooze(
-                      selectionEntry(),
-                      isSnoozed() ? "custom" : "presets",
-                      snoozeButtonRef,
-                    )
-                  }
-                  testID={`snooze-thread-${thread().id}`}
-                  class="size-6 rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-35"
                 />
               </If>
               <If when={!isSnoozed()}>
-                <UiIconButton
-                  icon="pin"
-                  size="xs"
-                  active={pinned()}
-                  accessibilityLabel={
-                    pinned()
-                      ? `Unpin thread ${thread().title}`
-                      : `Pin thread ${thread().title}`
+                <UiTooltip
+                  text={pinned() ? "Unpin" : "Pin"}
+                  side="top"
+                  trigger={
+                    <UiIconButton
+                      icon="pin"
+                      size="xs"
+                      active={pinned()}
+                      accessibilityLabel={
+                        pinned()
+                          ? `Unpin thread ${thread().title}`
+                          : `Pin thread ${thread().title}`
+                      }
+                      disabled={rowBusy()}
+                      onPress={() => void togglePin()}
+                      testID={`pin-thread-${thread().id}`}
+                    />
                   }
-                  disabled={rowBusy()}
-                  onPress={() => void togglePin()}
-                  testID={`pin-thread-${thread().id}`}
                 />
-                <UiIconButton
-                  icon="gitFork"
-                  size="xs"
-                  accessibilityLabel={`Fork thread ${thread().title}`}
-                  disabled={rowBusy()}
-                  onPress={() => void forkThread()}
-                  testID={`fork-thread-${thread().id}`}
+                <UiTooltip
+                  text="Fork"
+                  side="top"
+                  trigger={
+                    <UiIconButton
+                      icon="gitFork"
+                      size="xs"
+                      accessibilityLabel={`Fork thread ${thread().title}`}
+                      disabled={rowBusy()}
+                      onPress={() => void forkThread()}
+                      testID={`fork-thread-${thread().id}`}
+                    />
+                  }
                 />
               </If>
-              <UiIconButton
-                icon="archive"
-                size="xs"
-                accessibilityLabel={
-                  archived()
-                    ? `Restore thread ${thread().title}`
-                    : `Archive thread ${thread().title}`
+              <UiTooltip
+                text={archived() ? "Restore" : "Archive"}
+                side="top"
+                align="end"
+                trigger={
+                  <UiIconButton
+                    icon="archive"
+                    size="xs"
+                    accessibilityLabel={
+                      archived()
+                        ? `Restore thread ${thread().title}`
+                        : `Archive thread ${thread().title}`
+                    }
+                    disabled={rowBusy()}
+                    onPress={() => void toggleArchive()}
+                    testID={`archive-thread-${thread().id}`}
+                  />
                 }
-                disabled={rowBusy()}
-                onPress={() => void toggleArchive()}
-                testID={`archive-thread-${thread().id}`}
               />
             </View>
           </If>
