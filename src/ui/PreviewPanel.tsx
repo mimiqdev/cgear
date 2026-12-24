@@ -24,10 +24,26 @@ import {
   type ViewStyle,
   type WebViewRef,
 } from "nsh";
-import { Input, Select } from "nsh/base";
+import { Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Select,
+  Separator,
+  Spinner,
+  Tooltip,
+  TooltipContent,
+} from "nsh-shadcn";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
-import { UiButton } from "./primitives";
 import { resolvePreviewTarget, type PreviewTarget, type ScriptPreviewRequest } from "./previewTarget";
 import {
   FILL_PREVIEW_VIEWPORT,
@@ -290,15 +306,11 @@ const PREVIEW_VIEWPORT_SELECT_ITEMS = [
   },
   ...PREVIEW_VIEWPORT_PRESETS.map((preset) => ({
     value: preset.id,
-    title: preset.label,
+    title: `${preset.label} (${preset.detail})`,
     group: "Standard",
   })),
 ];
 
-const SELECT_POPUP_CLASS =
-  "min-w-52 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg";
-const SELECT_ITEM_CLASS =
-  "rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground";
 const VIEWPORT_INPUT_CLASS =
   "h-6 rounded-md border border-input bg-background px-1.5 text-center font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring";
 
@@ -309,33 +321,15 @@ function PreviewViewportPresetSelect(props: {
 }) {
   return (
     <Select
+      size="sm"
       items={PREVIEW_VIEWPORT_SELECT_ITEMS}
       value={props.value()}
-      onChange={({ value }) => props.onChange(value)}
+      placeholder={props.label()}
+      onValueChange={({ value }) => props.onChange(value)}
       accessibilityLabel="Browser device preset"
       testID="preview-viewport-preset"
-      trigger={
-        <View class="h-6 flex-row items-center justify-between gap-1 rounded-md border border-border/70 bg-background px-1.5 text-xs">
-          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-            {props.label()}
-          </Text>
-          <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
-        </View>
-      }
-      popupClass={SELECT_POPUP_CLASS}
-      itemClass={SELECT_ITEM_CLASS}
-      groupClass="px-2 py-1 text-[10px] font-medium text-muted-foreground"
-      renderItem={(entry) => {
-        const preset = PREVIEW_VIEWPORT_PRESETS.find((candidate) => candidate.id === entry.value);
-        return (
-          <View class="flex-row items-center justify-between gap-4">
-            <Text class="text-xs text-foreground">{entry.title}</Text>
-            <If when={preset !== undefined}>
-              <Text class="text-xs font-mono text-muted-foreground">{preset?.detail ?? ""}</Text>
-            </If>
-          </View>
-        );
-      }}
+      class="h-6 w-full text-xs"
+      contentClass="min-w-56"
     />
   );
 }
@@ -420,36 +414,39 @@ function PreviewViewportToolbar(props: {
     />
   );
   const lockButton = (
-    <UiButton
+    <Button
       size="xs"
       variant={props.locked() ? "secondary" : "ghost"}
       label={props.locked() ? "Unlock" : "Lock"}
       accessibilityLabel={
         props.locked() ? "Unlock viewport aspect ratio" : "Lock viewport aspect ratio"
       }
+      accessibilityState={{ selected: props.locked() }}
       testID="preview-viewport-lock"
-      selected={props.locked()}
+      class="h-6 px-2 text-xs"
       onPress={() => props.onToggleAspectRatio()}
     />
   );
   const rotateButton = (
-    <UiButton
+    <Button
       size="xs"
       variant="ghost"
       label="Rotate"
       accessibilityLabel="Rotate viewport"
       testID="preview-viewport-rotate"
+      class="h-6 px-2 text-xs"
       onPress={() => props.onRotate()}
     />
   );
   const fitButton = (
-    <UiButton
+    <Button
       size="xs"
-      variant="ghost"
+      variant={props.fillsPanel() ? "secondary" : "ghost"}
       label="Fit"
       accessibilityLabel="Fit viewport to panel"
+      accessibilityState={{ selected: props.fillsPanel() }}
       testID="preview-viewport-fit"
-      selected={props.fillsPanel()}
+      class="h-6 px-2 text-xs"
       onPress={() => props.onFit()}
     />
   );
@@ -525,7 +522,17 @@ export function PreviewPanel(props: {
   });
   return (
     <View class="flex-1 min-h-0">
-      <If when={!!context().message}><Text class="p-3 text-sm text-muted-foreground">{context().message}</Text></If>
+      <If when={!!context().message}>
+        <Empty class="flex-1 border-0 py-10">
+          <EmptyHeader class="gap-1.5">
+            <EmptyMedia variant="icon" class="size-8 rounded-md">
+              <UiIcon name="monitor" class="size-4 tint-muted-foreground" />
+            </EmptyMedia>
+            <EmptyTitle title="Preview unavailable" class="text-xs font-medium" />
+            <EmptyDescription description={context().message} class="text-xs" />
+          </EmptyHeader>
+        </Empty>
+      </If>
       <Each of={context().rows} key={row => row.key}>
         {row => {
           const { env, thread, host, port } = row();
@@ -1007,17 +1014,81 @@ export function PreviewPanel(props: {
                 panelWidth.set(width);
               }}
             >
-              <View class="flex-row items-center gap-1">
-                <Input ref={(el) => { addressInputRef = el ?? null; }} class="flex-1 min-w-0" testID="preview-address" placeholder="localhost:3000"
-                  value={address()} onChange={({ value }) => address.set(value)} onSubmit={() => open(address())} />
-                <UiButton testID="preview-go" label="Go" onPress={() => open(address())} />
+              <View class="flex-row items-center gap-1.5">
+                <Input
+                  ref={(el) => { addressInputRef = el ?? null; }}
+                  class="flex-1 min-w-0 h-7 rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                  testID="preview-address"
+                  placeholder="localhost:3000"
+                  value={address()}
+                  onChange={({ value }) => address.set(value)}
+                  onSubmit={() => open(address())}
+                />
+                <Button
+                  size="sm"
+                  variant="default"
+                  testID="preview-go"
+                  label="Go"
+                  class="h-7 px-2.5 text-xs"
+                  onPress={() => open(address())}
+                />
               </View>
               <If when={index() >= 0}>
-                <View class="flex-row flex-wrap gap-1 items-center">
-                  <UiButton size="xs" label="←" accessibilityLabel="Previous address" disabled={index() <= 0} onPress={() => navigate(index() - 1)} />
-                  <UiButton size="xs" label="→" accessibilityLabel="Next address" disabled={index() + 1 >= history().length} onPress={() => navigate(index() + 1)} />
-                  <UiButton size="xs" label="Reload" onPress={() => navigate(index())} />
-                  <UiButton size="xs" testID="preview-close" label="Close" onPress={close} />
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Tooltip
+                    trigger={
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        icon="arrow-left"
+                        accessibilityLabel="Previous address"
+                        disabled={index() <= 0}
+                        class="size-6"
+                        onPress={() => navigate(index() - 1)}
+                      />
+                    }
+                  >
+                    <TooltipContent text="Back" />
+                  </Tooltip>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        icon="arrow-right"
+                        accessibilityLabel="Next address"
+                        disabled={index() + 1 >= history().length}
+                        class="size-6"
+                        onPress={() => navigate(index() + 1)}
+                      />
+                    }
+                  >
+                    <TooltipContent text="Forward" />
+                  </Tooltip>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        icon="refresh-cw"
+                        label="Reload"
+                        class="h-6 px-2 text-xs"
+                        onPress={() => navigate(index())}
+                      />
+                    }
+                  >
+                    <TooltipContent text="Reload page" />
+                  </Tooltip>
+                  <Separator orientation="vertical" class="mx-0.5 h-3.5" />
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    icon="x"
+                    testID="preview-close"
+                    label="Close"
+                    class="h-6 px-2 text-xs"
+                    onPress={close}
+                  />
                 </View>
                 <PreviewViewportToolbar
                   stacked={stackedToolbar}
@@ -1038,14 +1109,52 @@ export function PreviewPanel(props: {
                   onFit={applyFill}
                 />
               </If>
-              <If when={!!error()}><Text role="alert" class="text-xs text-destructive">{error()}</Text></If>
-              <If when={loading()}><Text class="text-xs text-muted-foreground">Loading…</Text></If>
+              <If when={!!error()}>
+                <Alert variant="destructive" class="border-red-500/30 bg-red-500/10 px-2.5 py-1.5">
+                  <AlertDescription
+                    role="alert"
+                    description={error()}
+                    class="text-xs text-red-700 dark:text-red-300"
+                  />
+                </Alert>
+              </If>
+              <If when={loading()}>
+                <View class="flex-row items-center gap-1.5 px-0.5">
+                  <Spinner class="size-3 text-muted-foreground" accessibilityLabel="Loading preview" />
+                  <Text class="text-xs text-muted-foreground">Loading…</Text>
+                </View>
+              </If>
               <If when={index() < 0}>
-                <Text class="text-sm text-muted-foreground">Open a trusted development server on {host}. Pages may use browser cookies.</Text>
-                <If when={scriptsError()}><Text class="text-xs">Project addresses unavailable.</Text></If>
-                <Each of={choices()} key={url => url}>
-                  {url => <UiButton label={url()} onPress={() => open(url())} />}
-                </Each>
+                <Empty class="gap-2.5 rounded-lg border border-dashed border-border/60 bg-muted/15 py-6">
+                  <EmptyHeader class="gap-1.5">
+                    <EmptyMedia variant="icon" class="size-8 rounded-md">
+              <UiIcon name="monitor" class="size-4 tint-muted-foreground" />
+            </EmptyMedia>
+                    <EmptyTitle title="Open local preview" class="text-xs font-medium" />
+                    <EmptyDescription
+                      description={`Open a trusted development server on ${host}. Pages may use browser cookies.`}
+                      class="text-xs"
+                    />
+                  </EmptyHeader>
+                  <If when={scriptsError()}>
+                    <Text class="text-[11px] text-muted-foreground">Project addresses unavailable.</Text>
+                  </If>
+                  <If when={choices().length > 0}>
+                    <EmptyContent class="flex-row flex-wrap justify-center gap-1.5">
+                      <Each of={choices()} key={url => url}>
+                        {url => (
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            label={url()}
+                            class="h-6 px-2 font-mono text-xs"
+                            onPress={() => open(url())}
+                          />
+                        )}
+                      </Each>
+                    </EmptyContent>
+                  </If>
+                </Empty>
               </If>
               <Each of={frames()} key={frame => frame.id}>
                 {frame => {
@@ -1092,14 +1201,12 @@ export function PreviewPanel(props: {
                               class="absolute left-0 right-0 top-2 items-center"
                               style={{ pointerEvents: "none" }}
                             >
-                              <View
+                              <Badge
+                                variant="secondary"
                                 testID="preview-viewport-resize-badge"
-                                class="rounded-md border border-border/80 bg-background/95 px-2 py-1 shadow-md"
-                              >
-                                <Text class="text-xs font-medium text-foreground">
-                                  {`${effectiveFixedSize().width} × ${effectiveFixedSize().height}`}
-                                </Text>
-                              </View>
+                                label={`${effectiveFixedSize().width} × ${effectiveFixedSize().height}`}
+                                class="border-border/80 bg-background/95 px-2 py-0.5 font-mono text-xs font-medium text-foreground shadow-md"
+                              />
                             </View>
                           </If>
                         </If>

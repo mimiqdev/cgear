@@ -8,7 +8,23 @@
 // - apps/web/src/components/CommandPaletteThemeItems.tsx
 
 import { cleanup, computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, Input } from "nsh/base";
+import { Button as BaseButton, Dialog, Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Kbd,
+  KbdGroup,
+  Separator,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
 
 import type {
   EnvironmentId,
@@ -60,7 +76,7 @@ import {
   type SearchScore,
   type ShownOrderState,
 } from "./commandPaletteLogic";
-import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiIcon, type IconName } from "./icons";
 import {
   keybindingsStore as defaultKeybindingsStore,
   type KeybindingsStore,
@@ -73,7 +89,6 @@ import {
   type StatusMeta,
   type Tone,
 } from "./logic";
-import { UiErrorBanner } from "./primitives";
 
 export type { CommandPaletteSettingsTarget } from "./commandPaletteLogic";
 
@@ -453,8 +468,10 @@ export function CommandPalette(props: CommandPaletteProps) {
       const ok = await copyTextToClipboard(value);
       if (ok) {
         statusMessage.set(`Copied ${label}.`);
+        toast.success(`Copied ${label}.`);
       } else {
         actionError.set(`Clipboard unavailable. ${label}: ${value}`);
+        toast.error(`Clipboard unavailable for ${label}.`);
       }
     } catch (error) {
       actionError.set(describeError(error));
@@ -1521,26 +1538,25 @@ export function CommandPalette(props: CommandPaletteProps) {
       class="m-auto w-full max-w-xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
     >
       <View class="flex-col" style={{ height: 460 }} testID="command-palette">
-        <View class="shrink-0 border-b border-border/60 px-3.5 py-2.5 flex-row items-center gap-2">
+        <View class="shrink-0 flex-row items-center gap-2 px-3.5 py-2.5">
           <If when={isInSubmenu()}>
             <Button
+              variant="ghost"
+              size="icon-xs"
+              icon="arrow-left"
               onPress={() => {
                 popSubmenu();
               }}
               accessibilityLabel="Back to command palette"
               testID="command-palette-back"
-              class="size-6 shrink-0 items-center justify-center rounded-md bg-transparent text-muted-foreground transition hover:bg-accent/80 hover:text-foreground active:opacity-80"
-            >
-              <Text class="text-xs leading-none">←</Text>
-            </Button>
-            <View
-              class="shrink-0 rounded bg-accent px-1.5 py-0.5"
+              class="size-6 shrink-0"
+            />
+            <Badge
+              variant="secondary"
+              label={currentSubmenu()?.title ?? ""}
               testID="command-palette-submenu-title"
-            >
-              <Text class="text-[11px] font-medium text-foreground">
-                {currentSubmenu()?.title ?? ""}
-              </Text>
-            </View>
+              class="shrink-0 px-1.5 py-0.5 text-[11px] font-medium"
+            />
           </If>
           <If when={!isInSubmenu()}>
             <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
@@ -1566,29 +1582,32 @@ export function CommandPalette(props: CommandPaletteProps) {
             testID="command-palette-input"
             class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
-          <UiIconButton
+          <Button
+            variant="ghost"
+            size="icon-xs"
             icon="x"
-            size="xs"
             accessibilityLabel="Close command palette"
             onPress={() => close()}
             testID="command-palette-close"
+            class="size-6 shrink-0"
           />
         </View>
 
+        <Separator />
+
         <If when={actionError() !== null}>
           <View class="shrink-0 px-3 pt-2" testID="command-palette-error">
-            <UiErrorBanner message={actionError()} />
+            <Alert variant="destructive" icon="circle-alert" class="py-1.5">
+              <AlertDescription description={actionError() ?? ""} class="text-xs" />
+            </Alert>
           </View>
         </If>
 
         <If when={statusMessage() !== null}>
-          <View
-            class="shrink-0 px-3.5 pt-2"
-            testID="command-palette-status"
-          >
-            <View class="rounded-md bg-muted/70 px-2.5 py-1.5">
-              <Text class="text-xs text-muted-foreground">{statusMessage()}</Text>
-            </View>
+          <View class="shrink-0 px-3 pt-2" testID="command-palette-status">
+            <Alert variant="default" icon="info" class="py-1.5">
+              <AlertDescription description={statusMessage() ?? ""} class="text-xs" />
+            </Alert>
           </View>
         </If>
 
@@ -1597,7 +1616,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             scrollRef = el as ScrollableElementLike | null;
           }}
           class="flex-1 min-h-0"
-          contentClass="gap-2 p-1.5"
+          contentClass="gap-1.5 p-1.5"
         >
           <If when={isInSubmenu()}>
             <View class="gap-0.5">
@@ -1605,7 +1624,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 {(item) => {
                   const rowKey = () => `sub:${item().key}`;
                   return (
-                    <Button
+                    <BaseButton
                       ref={registerRowRef(rowKey())}
                       onPress={() => {
                         if (!item().disabled) {
@@ -1666,7 +1685,11 @@ export function CommandPalette(props: CommandPaletteProps) {
                         {item().title}
                       </Text>
                       <If when={item().current === true}>
-                        <Text class="shrink-0 text-[11px] text-muted-foreground">Current</Text>
+                        <Badge
+                          variant="secondary"
+                          label="Current"
+                          class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
+                        />
                       </If>
                       <Text
                         class="shrink-0 truncate text-xs text-muted-foreground/70"
@@ -1674,7 +1697,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                       >
                         {item().detail}
                       </Text>
-                    </Button>
+                    </BaseButton>
                   );
                 }}
               </Each>
@@ -1682,21 +1705,24 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={!isInSubmenu() && environmentCount() === 0}>
-            <Text class="px-2 py-1 text-xs text-muted-foreground">
-              No machines paired yet. Pair a machine to browse its projects and threads here.
-            </Text>
+            <Alert variant="default" icon="info" class="mx-1 my-1 py-2">
+              <AlertDescription
+                description="No machines paired yet. Pair a machine to browse its projects and threads here."
+                class="text-xs"
+              />
+            </Alert>
           </If>
 
           <If when={!isInSubmenu() && threadItems().length > 0}>
             <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
                 {`Threads (${threadItems().length})`}
               </Text>
               <Each of={threadItems()} key={(item) => item.key}>
                 {(item) => {
                   const rowKey = () => `thread:${item().key}`;
                   return (
-                    <Button
+                    <BaseButton
                       ref={registerRowRef(rowKey())}
                       onPress={() => selectThread(item())}
                       onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
@@ -1722,7 +1748,11 @@ export function CommandPalette(props: CommandPaletteProps) {
                         {item().title}
                       </Text>
                       <If when={item().isCurrent}>
-                        <Text class="shrink-0 text-[11px] text-muted-foreground/70">Current</Text>
+                        <Badge
+                          variant="secondary"
+                          label="Current"
+                          class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
+                        />
                       </If>
                       <If when={item().pinned}>
                         <View
@@ -1732,15 +1762,17 @@ export function CommandPalette(props: CommandPaletteProps) {
                           <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
                         </View>
                       </If>
-                      <Text
-                        class="shrink-0 truncate text-xs text-muted-foreground/70"
-                        style={{ maxWidth: 170 }}
-                      >
-                        {item().branch !== null
-                          ? `${item().environmentName} · ${item().branch}`
-                          : item().environmentName}
-                      </Text>
-                    </Button>
+                      <Badge
+                        variant="outline"
+                        label={
+                          item().branch !== null
+                            ? `${item().environmentName} · ${item().branch}`
+                            : item().environmentName
+                        }
+                        class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
+                        style={{ maxWidth: 180 }}
+                      />
+                    </BaseButton>
                   );
                 }}
               </Each>
@@ -1748,18 +1780,26 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={hasMessageSection()}>
+            <If when={threadItems().length > 0}>
+              <Separator class="my-1" />
+            </If>
             <View class="gap-0.5">
-              <Text
-                class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground"
-                testID="command-palette-message-status"
-              >
-                {messageSectionLabel()}
-              </Text>
+              <View class="flex-row items-center gap-1.5 px-2.5 pb-0.5 pt-1">
+                <If when={searchSnapshot().loading}>
+                  <Spinner class="size-3 text-muted-foreground" />
+                </If>
+                <Text
+                  class="text-[11px] font-medium text-muted-foreground"
+                  testID="command-palette-message-status"
+                >
+                  {messageSectionLabel()}
+                </Text>
+              </View>
               <Each of={orderedMessageItems()} key={(item) => item.key}>
                 {(item) => {
                   const rowKey = () => `message:${item().key}`;
                   return (
-                    <Button
+                    <BaseButton
                       ref={registerRowRef(rowKey())}
                       onPress={() => selectMessage(item())}
                       onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
@@ -1777,17 +1817,17 @@ export function CommandPalette(props: CommandPaletteProps) {
                         <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
                           {item().threadTitle}
                         </Text>
-                        <Text
-                          class="shrink-0 truncate text-xs text-muted-foreground/70"
+                        <Badge
+                          variant="outline"
+                          label={item().environmentName}
+                          class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
                           style={{ maxWidth: 140 }}
-                        >
-                          {item().environmentName}
-                        </Text>
+                        />
                       </View>
                       <Text class="w-full pl-5 truncate text-xs text-muted-foreground/80">
                         {item().snippet}
                       </Text>
-                    </Button>
+                    </BaseButton>
                   );
                 }}
               </Each>
@@ -1795,15 +1835,18 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={!isInSubmenu() && projectItems().length > 0}>
+            <If when={threadItems().length > 0 || hasMessageSection()}>
+              <Separator class="my-1" />
+            </If>
             <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
                 {`Projects (${projectItems().length})`}
               </Text>
               <Each of={projectItems()} key={(item) => item.key}>
                 {(item) => {
                   const rowKey = () => `project:${item().key}`;
                   return (
-                    <Button
+                    <BaseButton
                       ref={registerRowRef(rowKey())}
                       onPress={() => selectProject(item())}
                       onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
@@ -1820,10 +1863,13 @@ export function CommandPalette(props: CommandPaletteProps) {
                       <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
                         {item().title}
                       </Text>
-                      <Text class="shrink-0 truncate text-xs text-muted-foreground/70">
-                        {item().environmentName}
-                      </Text>
-                    </Button>
+                      <Badge
+                        variant="outline"
+                        label={item().environmentName}
+                        class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
+                        style={{ maxWidth: 160 }}
+                      />
+                    </BaseButton>
                   );
                 }}
               </Each>
@@ -1831,15 +1877,18 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={!isInSubmenu() && nestedSuggestions().length > 0}>
+            <If when={threadItems().length > 0 || hasMessageSection() || projectItems().length > 0}>
+              <Separator class="my-1" />
+            </If>
             <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
                 Suggestions
               </Text>
               <Each of={nestedSuggestions()} key={(item) => item.key}>
                 {(item) => {
                   const rowKey = () => `suggestion:${item().key}`;
                   return (
-                    <Button
+                    <BaseButton
                       ref={registerRowRef(rowKey())}
                       onPress={() => {
                         if (!item().disabled) {
@@ -1874,7 +1923,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                       >
                         {item().detail}
                       </Text>
-                    </Button>
+                    </BaseButton>
                   );
                 }}
               </Each>
@@ -1882,15 +1931,25 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={!isInSubmenu() && settingsItems().length > 0}>
+            <If
+              when={
+                threadItems().length > 0 ||
+                hasMessageSection() ||
+                projectItems().length > 0 ||
+                nestedSuggestions().length > 0
+              }
+            >
+              <Separator class="my-1" />
+            </If>
             <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
                 {`Settings (${settingsItems().length})`}
               </Text>
               <Each of={settingsItems()} key={(item) => item.id}>
                 {(item) => {
                   const rowKey = () => `setting:${item().id}`;
                   return (
-                    <Button
+                    <BaseButton
                       ref={registerRowRef(rowKey())}
                       onPress={() => selectSetting(item())}
                       onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
@@ -1907,16 +1966,18 @@ export function CommandPalette(props: CommandPaletteProps) {
                       <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
                         {item().title}
                       </Text>
-                      <Text class="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                        {item().scopeLabel}
-                      </Text>
+                      <Badge
+                        variant="secondary"
+                        label={item().scopeLabel}
+                        class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
+                      />
                       <Text
                         class="shrink-0 truncate text-xs text-muted-foreground/70"
                         style={{ maxWidth: 130 }}
                       >
                         {item().sectionLabel}
                       </Text>
-                    </Button>
+                    </BaseButton>
                   );
                 }}
               </Each>
@@ -1924,15 +1985,26 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={!isInSubmenu() && actionItems().length > 0}>
+            <If
+              when={
+                threadItems().length > 0 ||
+                hasMessageSection() ||
+                projectItems().length > 0 ||
+                nestedSuggestions().length > 0 ||
+                settingsItems().length > 0
+              }
+            >
+              <Separator class="my-1" />
+            </If>
             <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
                 Quick actions
               </Text>
               <Each of={actionItems()} key={(item) => item.key}>
                 {(item) => {
                   const rowKey = () => `action:${item().key}`;
                   return (
-                    <Button
+                    <BaseButton
                       ref={registerRowRef(rowKey())}
                       onPress={() => {
                         if (!item().disabled) {
@@ -1970,9 +2042,10 @@ export function CommandPalette(props: CommandPaletteProps) {
                         {item().title}
                       </Text>
                       <If when={item().shortcut !== null && item().shortcut !== undefined}>
-                        <Text class="shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
-                          {item().shortcut ?? ""}
-                        </Text>
+                        <Kbd
+                          key={item().shortcut ?? ""}
+                          class="shrink-0 h-5 px-1.5 font-mono text-[10px]"
+                        />
                       </If>
                       <Text
                         class="shrink-0 truncate text-xs text-muted-foreground/70"
@@ -1986,7 +2059,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                           class="size-3 shrink-0 tint-muted-foreground"
                         />
                       </If>
-                    </Button>
+                    </BaseButton>
                   );
                 }}
               </Each>
@@ -1994,15 +2067,33 @@ export function CommandPalette(props: CommandPaletteProps) {
           </If>
 
           <If when={!hasMatches()}>
-            <Text class="px-2 py-3 text-xs text-muted-foreground">
-              {query().trim() === ""
-                ? isInSubmenu()
-                  ? "No items available."
-                  : "No threads or projects yet."
-                : actionsOnly()
-                  ? `No matching actions for “${trimmedSearchQuery()}”.`
-                  : `No matches for “${trimmedSearchQuery()}”.`}
-            </Text>
+            <Empty class="py-10">
+              <EmptyHeader>
+                <EmptyMedia variant="icon" icon="search" />
+                <EmptyTitle
+                  title={
+                    query().trim() === ""
+                      ? isInSubmenu()
+                        ? "No items available"
+                        : "No threads or projects yet"
+                      : actionsOnly()
+                        ? "No matching actions"
+                        : "No matching results"
+                  }
+                />
+                <EmptyDescription
+                  description={
+                    query().trim() === ""
+                      ? isInSubmenu()
+                        ? "Nothing to choose in this submenu right now."
+                        : "Projects and threads appear here once a paired machine connects."
+                      : actionsOnly()
+                        ? `No matching actions for “${trimmedSearchQuery()}”.`
+                        : `No matches for “${trimmedSearchQuery()}”.`
+                  }
+                />
+              </EmptyHeader>
+            </Empty>
           </If>
 
           <If
@@ -2010,32 +2101,48 @@ export function CommandPalette(props: CommandPaletteProps) {
               !isInSubmenu() &&
               query().trim() === "" &&
               threadItems().length === 0 &&
-              projectItems().length === 0
+              projectItems().length === 0 &&
+              hasMatches()
             }
           >
-            <Text class="px-2 py-1 text-xs text-muted-foreground">
+            <Text class="px-2.5 py-1 text-xs text-muted-foreground">
               Projects and threads appear here once a paired machine connects.
             </Text>
           </If>
         </Scroll>
 
-        <View class="shrink-0 border-t border-border/60 px-3 py-1.5 flex-row items-center justify-between text-[11px] text-muted-foreground">
+        <Separator />
+
+        <View class="shrink-0 flex-row items-center justify-between px-3 py-1.5">
           <View class="flex-row items-center gap-3">
-            <Text class="text-[11px] text-muted-foreground">↑↓ Navigate</Text>
-            <Text class="text-[11px] text-muted-foreground">↵ Select</Text>
+            <KbdGroup class="gap-1">
+              <Kbd key="↑↓" class="h-4 px-1 font-mono text-[10px]" />
+              <Text class="text-[11px] text-muted-foreground">Navigate</Text>
+            </KbdGroup>
+            <KbdGroup class="gap-1">
+              <Kbd key="↵" class="h-4 px-1 font-mono text-[10px]" />
+              <Text class="text-[11px] text-muted-foreground">Select</Text>
+            </KbdGroup>
             <If when={isInSubmenu()}>
-              <Text class="text-[11px] text-muted-foreground">⌫ Back</Text>
+              <KbdGroup class="gap-1">
+                <Kbd key="⌫" class="h-4 px-1 font-mono text-[10px]" />
+                <Text class="text-[11px] text-muted-foreground">Back</Text>
+              </KbdGroup>
             </If>
           </View>
           <View class="flex-row items-center gap-2">
             <If when={!isInSubmenu() && paletteShortcutLabel() !== null}>
-              <Text class="font-mono text-[10px] text-muted-foreground/70">
-                {paletteShortcutLabel() ?? ""}
-              </Text>
+              <Kbd
+                key={paletteShortcutLabel() ?? ""}
+                class="h-4 px-1 font-mono text-[10px]"
+              />
             </If>
-            <Text class="text-[11px] text-muted-foreground">
-              {isInSubmenu() ? "Esc Back" : "Esc Close"}
-            </Text>
+            <KbdGroup class="gap-1">
+              <Kbd key="Esc" class="h-4 px-1 font-mono text-[10px]" />
+              <Text class="text-[11px] text-muted-foreground">
+                {isInSubmenu() ? "Back" : "Close"}
+              </Text>
+            </KbdGroup>
           </View>
         </View>
       </View>

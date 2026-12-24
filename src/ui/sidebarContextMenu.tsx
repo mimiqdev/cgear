@@ -1,6 +1,6 @@
-import { computed, Text } from "nsh";
+import { computed } from "nsh";
 import type { Accessor } from "nsh";
-import { MenuItem, MenuSeparator } from "nsh/base";
+import { ContextMenuItem, ContextMenuSeparator } from "nsh-shadcn";
 
 import { safeDomToken, type SidebarProjectGroupingMode } from "./sidebarOrganization";
 
@@ -20,12 +20,11 @@ export interface SidebarMenuItemsProps {
 }
 
 export const SIDEBAR_MENU_POPUP_CLASS =
-  "w-64 rounded-lg border border-border bg-popover p-1 shadow-lg";
+  "w-64 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md";
 
-const SIDEBAR_MENU_ITEM_CLASS =
-  "flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent disabled:opacity-50 data-destructive:text-red-600 dark:data-destructive:text-red-400";
+const SIDEBAR_MENU_ITEM_CLASS = "h-7 gap-1.5 rounded-sm px-2 py-1 text-xs";
 
-const SIDEBAR_MENU_SEPARATOR_CLASS = "my-1 h-px bg-border";
+const SIDEBAR_MENU_SEPARATOR_CLASS = "my-1";
 
 export function sidebarMenuTestID(id: string): string {
   return `sidebar-menu-${id}`;
@@ -52,19 +51,18 @@ export function SidebarMenuItems(props: SidebarMenuItemsProps) {
         return (
           <If
             when={action()}
-            else={<MenuSeparator class={SIDEBAR_MENU_SEPARATOR_CLASS} />}
+            else={<ContextMenuSeparator class={SIDEBAR_MENU_SEPARATOR_CLASS} />}
           >
             {(item) => (
-              <MenuItem
+              <ContextMenuItem
                 testID={sidebarMenuTestID(item().id)}
                 accessibilityLabel={item().label}
+                label={item().label}
+                variant={item().destructive === true ? "destructive" : "default"}
                 disabled={item().disabled === true}
-                destructive={item().destructive === true}
                 onSelect={() => item().onSelect()}
                 class={SIDEBAR_MENU_ITEM_CLASS}
-              >
-                <Text class="truncate text-sm text-foreground">{item().label}</Text>
-              </MenuItem>
+              />
             )}
           </If>
         );

@@ -1,8 +1,17 @@
 import type { ScrollRef } from "nsh";
 import { Clipboard, cleanup, computed, effect, Image, keymap, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button, Dialog } from "nsh/base";
+import { Dialog } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Separator,
+  Tooltip,
+  TooltipContent,
+  toast,
+} from "nsh-shadcn";
 
-import { UiIcon, UiIconButton } from "./icons";
 import { formatBytes } from "./logic";
 
 export const IMAGE_PREVIEW_MIN_ZOOM = 1;
@@ -195,8 +204,10 @@ export function ImagePreviewDialog(props: ImagePreviewDialogProps) {
     try {
       await Clipboard.writeImage(item.src);
       copyState.set("copied");
+      toast.success("Image copied");
     } catch {
       copyState.set("failed");
+      toast.error("Could not copy image to clipboard");
     }
     copyTimer = setTimeout(() => {
       copyState.set("idle");
@@ -243,16 +254,25 @@ export function ImagePreviewDialog(props: ImagePreviewDialogProps) {
       <If when={currentItem()}>
         {(item) => (
           <View class="gap-3 p-4">
-            <View class="flex-row flex-wrap items-center gap-2 border-b border-border/60 pb-2.5">
+            <View class="flex-row flex-wrap items-center gap-2">
               <View class="min-w-0 flex-1 gap-0.5">
-                <Text
-                  testID="image-preview-title"
-                  class="truncate text-sm font-medium text-foreground"
-                >
-                  {props.items.length > 1
-                    ? `${item().name} (${currentDisplayIndex() + 1}/${props.items.length})`
-                    : item().name}
-                </Text>
+                <View class="flex-row items-center gap-2 min-w-0">
+                  <Text
+                    testID="image-preview-title"
+                    class="truncate text-sm font-semibold text-foreground"
+                  >
+                    {props.items.length > 1
+                      ? `${item().name} (${currentDisplayIndex() + 1}/${props.items.length})`
+                      : item().name}
+                  </Text>
+                  <If when={props.items.length > 1}>
+                    <Badge
+                      variant="secondary"
+                      label={`${currentDisplayIndex() + 1} / ${props.items.length}`}
+                      class="shrink-0 font-mono text-[10px] tabular-nums"
+                    />
+                  </If>
+                </View>
                 <If when={metaLine() !== ""}>
                   <Text class="text-xs font-mono text-muted-foreground">{metaLine()}</Text>
                 </If>
@@ -260,88 +280,162 @@ export function ImagePreviewDialog(props: ImagePreviewDialogProps) {
 
               <View class="flex-row items-center gap-1">
                 <If when={props.items.length > 1}>
-                  <Button
-                    accessibilityLabel="Previous image"
-                    testID="image-preview-prev"
-                    onPress={() => navigate(-1)}
-                    class="h-7 w-7 items-center justify-center rounded-md border border-border/70 bg-background/70 text-foreground transition hover:bg-accent active:opacity-80"
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        icon="chevron-left"
+                        accessibilityLabel="Previous image"
+                        testID="image-preview-prev"
+                        onPress={() => navigate(-1)}
+                        class="size-7"
+                      />
+                    }
                   >
-                    <Text class="text-xs font-medium">‹</Text>
-                  </Button>
-                  <Button
-                    accessibilityLabel="Next image"
-                    testID="image-preview-next"
-                    onPress={() => navigate(1)}
-                    class="h-7 w-7 items-center justify-center rounded-md border border-border/70 bg-background/70 text-foreground transition hover:bg-accent active:opacity-80"
+                    <TooltipContent text="Previous image (←)" />
+                  </Tooltip>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        icon="chevron-right"
+                        accessibilityLabel="Next image"
+                        testID="image-preview-next"
+                        onPress={() => navigate(1)}
+                        class="size-7"
+                      />
+                    }
                   >
-                    <Text class="text-xs font-medium">›</Text>
-                  </Button>
+                    <TooltipContent text="Next image (→)" />
+                  </Tooltip>
+                  <Separator orientation="vertical" class="mx-0.5 h-4" />
                 </If>
 
-                <Button
-                  accessibilityLabel="Zoom out"
-                  disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
-                  testID="image-preview-zoom-out"
-                  onPress={() => applyZoom("out")}
-                  class="h-7 w-7 items-center justify-center rounded-md border border-border/70 bg-background/70 text-foreground transition hover:bg-accent active:opacity-80 disabled:opacity-35"
-                >
-                  <Text class="text-sm font-medium">−</Text>
-                </Button>
-                <Text
-                  testID="image-preview-zoom-level"
-                  class="min-w-11 text-center text-xs font-mono tabular-nums text-foreground"
-                >
-                  {zoomPercentLabel()}
-                </Text>
-                <Button
-                  accessibilityLabel="Zoom in"
-                  disabled={imageUnavailable() || zoom() >= IMAGE_PREVIEW_MAX_ZOOM}
-                  testID="image-preview-zoom-in"
-                  onPress={() => applyZoom("in")}
-                  class="h-7 w-7 items-center justify-center rounded-md border border-border/70 bg-background/70 text-foreground transition hover:bg-accent active:opacity-80 disabled:opacity-35"
-                >
-                  <Text class="text-sm font-medium">+</Text>
-                </Button>
-                <UiIconButton
-                  icon="rotateCcw"
-                  size="sm"
-                  accessibilityLabel="Reset zoom"
-                  disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
-                  onPress={() => applyZoom("reset")}
-                  testID="image-preview-zoom-reset"
-                />
-                <UiIconButton
-                  icon={copyState() === "copied" ? "check" : "copy"}
-                  size="sm"
-                  accessibilityLabel={
-                    copyState() === "copied"
-                      ? "Image copied"
-                      : copyState() === "failed"
-                        ? "Failed to copy image"
-                        : "Copy image"
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      icon="minus"
+                      accessibilityLabel="Zoom out"
+                      disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      testID="image-preview-zoom-out"
+                      onPress={() => applyZoom("out")}
+                      class="size-7"
+                    />
                   }
-                  disabled={imageUnavailable()}
-                  onPress={() => void copyImage()}
-                  testID="image-preview-copy"
+                >
+                  <TooltipContent text="Zoom out (-)" />
+                </Tooltip>
+                <Badge
+                  variant="secondary"
+                  label={zoomPercentLabel()}
+                  testID="image-preview-zoom-level"
+                  class="min-w-12 justify-center px-2 py-0.5 font-mono text-[11px] tabular-nums"
                 />
-                <UiIconButton
-                  icon="x"
-                  size="sm"
-                  accessibilityLabel="Close image preview"
-                  onPress={requestClose}
-                  testID="image-preview-close"
-                />
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      icon="plus"
+                      accessibilityLabel="Zoom in"
+                      disabled={imageUnavailable() || zoom() >= IMAGE_PREVIEW_MAX_ZOOM}
+                      testID="image-preview-zoom-in"
+                      onPress={() => applyZoom("in")}
+                      class="size-7"
+                    />
+                  }
+                >
+                  <TooltipContent text="Zoom in (+)" />
+                </Tooltip>
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      icon="rotate-ccw"
+                      accessibilityLabel="Reset zoom"
+                      disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      onPress={() => applyZoom("reset")}
+                      testID="image-preview-zoom-reset"
+                      class="size-7"
+                    />
+                  }
+                >
+                  <TooltipContent text="Reset zoom (0)" />
+                </Tooltip>
+
+                <Separator orientation="vertical" class="mx-0.5 h-4" />
+
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant={copyState() === "copied" ? "secondary" : "ghost"}
+                      size="icon-sm"
+                      icon={copyState() === "copied" ? "check" : "copy"}
+                      accessibilityLabel={
+                        copyState() === "copied"
+                          ? "Image copied"
+                          : copyState() === "failed"
+                            ? "Failed to copy image"
+                            : "Copy image"
+                      }
+                      disabled={imageUnavailable()}
+                      onPress={() => void copyImage()}
+                      testID="image-preview-copy"
+                      class="size-7"
+                    />
+                  }
+                >
+                  <TooltipContent
+                    text={
+                      copyState() === "copied"
+                        ? "Copied"
+                        : copyState() === "failed"
+                          ? "Copy failed"
+                          : "Copy image"
+                    }
+                  />
+                </Tooltip>
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      icon="x"
+                      accessibilityLabel="Close image preview"
+                      onPress={requestClose}
+                      testID="image-preview-close"
+                      class="size-7"
+                    />
+                  }
+                >
+                  <TooltipContent text="Close (Esc)" />
+                </Tooltip>
               </View>
             </View>
 
+            <Separator />
+
             <If when={copyState() === "failed"}>
-              <Text testID="image-preview-copy-error" class="text-xs text-red-700 dark:text-red-300">
-                Could not copy this image to the clipboard on this platform.
-              </Text>
+              <Alert
+                variant="destructive"
+                icon="circle-alert"
+                testID="image-preview-copy-error"
+                class="py-2"
+              >
+                <AlertDescription
+                  description="Could not copy this image to the clipboard on this platform."
+                  class="text-xs"
+                />
+              </Alert>
             </If>
 
             <View
-              class="w-full items-center justify-center overflow-hidden rounded-lg bg-muted/30"
+              class="w-full items-center justify-center overflow-hidden rounded-lg border border-border/60 bg-muted/30"
               onLayout={({ bounds }) => {
                 if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
                 const nextW = Math.max(MIN_VIEWPORT_SIZE, Math.min(820, Math.round(bounds.size.width)));
@@ -357,15 +451,20 @@ export function ImagePreviewDialog(props: ImagePreviewDialogProps) {
             >
               <If when={imageUnavailable()}>
                 <View
-                  role="alert"
-                  testID="image-preview-error"
                   style={{ width: viewportSize().width, height: 220 }}
-                  class="items-center justify-center gap-2 p-6"
+                  class="items-center justify-center p-6"
                 >
-                  <UiIcon name="alertCircle" class="size-5 shrink-0 tint-red-600 dark:tint-red-400" />
-                  <Text class="text-center text-sm text-foreground">
-                    Image unavailable. The file could not be loaded or may have been removed.
-                  </Text>
+                  <Alert
+                    variant="destructive"
+                    icon="circle-alert"
+                    testID="image-preview-error"
+                    class="max-w-md"
+                  >
+                    <AlertDescription
+                      description="Image unavailable. The file could not be loaded or may have been removed."
+                      class="text-sm"
+                    />
+                  </Alert>
                 </View>
               </If>
               <If when={!imageUnavailable()}>

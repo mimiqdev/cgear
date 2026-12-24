@@ -11,7 +11,22 @@ import {
   untracked,
   View,
 } from "nsh";
-import { Button, Input, Menu, MenuItem, MenuSeparator } from "nsh/base";
+import { Button as BaseButton, Input as BaseInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  DropdownMenu,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  Input,
+  Kbd,
+  Separator,
+  Spinner,
+} from "nsh-shadcn";
 
 import type {
   ApprovalDecision,
@@ -25,7 +40,7 @@ import type {
   UserInputQuestion,
 } from "../contracts";
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon } from "./icons";
 import {
   describeError,
   formatPayload,
@@ -35,7 +50,10 @@ import {
   runtimeModeAllowed,
   runtimeModeLabel,
 } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { UiBadge } from "./primitives";
+
+const SHADCN_INPUT_CLASS =
+  "w-full min-w-0 rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
 interface CardEntry {
   readonly key: string;
@@ -392,10 +410,11 @@ interface RequestErrorRowProps {
 
 function RequestErrorRow(props: RequestErrorRowProps) {
   return (
-    <View
-      role="alert"
+    <Alert
+      variant={props.tone === "error" ? "destructive" : "default"}
+      icon={props.tone === "error" ? "circle-alert" : "triangle-alert"}
       testID={props.testID}
-      class="flex-row items-start gap-2 rounded-lg border px-2.5 py-2"
+      class="flex-row items-center gap-2 rounded-lg px-2.5 py-1.5"
       classList={{
         "border-red-500/30 bg-red-500/10 text-red-700 dark:border-red-400/30 dark:text-red-300":
           props.tone === "error",
@@ -403,18 +422,26 @@ function RequestErrorRow(props: RequestErrorRowProps) {
           props.tone === "warning",
       }}
     >
-      <Text class="flex-1 text-xs leading-relaxed select-text">{props.message()}</Text>
+      <AlertDescription
+        description={props.message()}
+        class="flex-1 min-w-0 text-xs leading-relaxed select-text"
+        classList={{
+          "text-red-700 dark:text-red-300": props.tone === "error",
+          "text-amber-800 dark:text-amber-300": props.tone === "warning",
+        }}
+      />
       <If when={props.onRetry !== undefined && props.retryTestID !== undefined && props.canRetry?.() === true}>
-        <UiButton
+        <Button
           size="xs"
-          variant="secondary"
+          variant="outline"
           label="Retry"
           disabled={props.retryDisabled?.() === true}
           onPress={() => props.onRetry?.()}
           testID={props.retryTestID}
+          class="h-6 shrink-0 px-2 text-xs"
         />
       </If>
-    </View>
+    </Alert>
   );
 }
 
@@ -704,30 +731,32 @@ export function ApprovalBar(props: ApprovalBarProps) {
               {(task) => {
                 const envId = activeEnvId();
                 return (
-                  <View class="flex-row items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5">
-                    <UiIcon
-                      name="alertCircle"
-                      class="size-4 shrink-0 tint-amber-600 dark:tint-amber-400"
-                    />
+                  <Alert
+                    variant="default"
+                    icon="triangle-alert"
+                    class="flex-row items-center gap-2 rounded-xl border-amber-500/30 bg-amber-500/10 px-3 py-2"
+                  >
                     <View class="flex-1 min-w-0 gap-0.5">
                       <Text class="text-xs font-medium text-foreground truncate">
                         {task().title}
                       </Text>
-                      <Text class="text-xs text-muted-foreground">
-                        Child delegation has a pending request. Loading details…
-                      </Text>
+                      <AlertDescription
+                        description="Child delegation has a pending request. Loading details…"
+                        class="text-xs text-muted-foreground"
+                      />
                     </View>
-                    <UiButton
+                    <Button
                       size="xs"
-                      variant="secondary"
+                      variant="outline"
                       label="Open child"
                       onPress={() => {
                         if (envId !== null && props.registry.activeEnvironmentId() === envId) {
                           props.registry.selectThread(task().childThreadId);
                         }
                       }}
+                      class="h-6 shrink-0 px-2 text-xs"
                     />
-                  </View>
+                  </Alert>
                 );
               }}
             </Each>
@@ -1406,14 +1435,14 @@ function RequestCard(props: RequestCardProps) {
   };
 
   return (
-    <View
+    <Card
       testID={`approval-card-${targetRequestId}`}
       onFocusIn={() => {
         props.tracker.focusedCardKey.set(targetKey);
       }}
-      class="gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5"
+      class="gap-0 overflow-hidden rounded-xl border border-amber-500/35 bg-amber-500/10 py-0 shadow-xs"
     >
-      <View class="flex-row items-center gap-2">
+      <View class="flex-row items-center gap-1.5 px-3 py-2">
         <UiIcon
           name="alertCircle"
           class="size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
@@ -1426,37 +1455,37 @@ function RequestCard(props: RequestCardProps) {
         </If>
         <If when={props.request().toolName}>
           {(toolName) => (
-            <Text class="truncate text-xs font-mono text-muted-foreground">
-              {toolName()}
-            </Text>
+            <Badge
+              variant="secondary"
+              label={toolName()}
+              class="max-w-48 truncate px-1.5 py-0.5 font-mono text-[10px] leading-none"
+            />
           )}
         </If>
         <View class="flex-1" />
         <If when={questionMode() && totalQuestions() > 1}>
-          <Text
+          <Badge
+            variant="outline"
+            label={`${safeStep() + 1} / ${totalQuestions()}`}
             testID={`question-stepper-${targetRequestId}`}
-            class="shrink-0 rounded-full bg-background/70 px-2 py-0.5 text-xs font-mono text-foreground"
-          >
-            {`${safeStep() + 1} / ${totalQuestions()}`}
-          </Text>
+            class="shrink-0 bg-background/70 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums"
+          />
         </If>
         <If when={questionMode() && totalQuestions() > 0}>
           <Button
-            expanded={!isCollapsed()}
+            variant="ghost"
+            size="icon-xs"
+            icon={isCollapsed() ? "chevron-down" : "chevron-up"}
             accessibilityLabel={
               isCollapsed()
                 ? "Show the question and its options"
                 : "Hide the question and its options"
             }
+            accessibilityState={{ expanded: !isCollapsed() }}
             onPress={toggleCollapsed}
             testID={`question-toggle-${targetRequestId}`}
-            class="size-6 items-center justify-center rounded-md transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <UiIcon
-              name={isCollapsed() ? "chevronDown" : "chevronUp"}
-              class="size-3.5 shrink-0 tint-muted-foreground"
-            />
-          </Button>
+            class="size-6"
+          />
         </If>
         <If when={awaitingSync() && isPending()}>
           <UiBadge
@@ -1473,59 +1502,68 @@ function RequestCard(props: RequestCardProps) {
           />
         </If>
         <If when={props.isChild === true && props.onJump !== undefined}>
-          <UiButton
+          <Button
             size="xs"
             variant="ghost"
             label="Open child"
             onPress={() => props.onJump?.()}
             testID="approval-open-child"
+            class="h-6 px-2 text-xs"
           />
         </If>
       </View>
 
-      <If when={modeCeilingExceeded()}>
-        <View testID={`approval-mode-limit-${targetRequestId}`}>
-          <UiErrorBanner
-            tone="warning"
-            message={`This session (${runtimeModeLabel(callerMaxMode())}) cannot respond to a ${runtimeModeLabel(requestRuntimeMode())} request.`}
+      <Separator class="bg-amber-500/20" />
+
+      <CardContent class="gap-2 px-3 py-2.5">
+        <If when={modeCeilingExceeded()}>
+          <Alert
+            variant="default"
+            icon="triangle-alert"
+            testID={`approval-mode-limit-${targetRequestId}`}
+            class="border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5"
+          >
+            <AlertDescription
+              description={`This session (${runtimeModeLabel(callerMaxMode())}) cannot respond to a ${runtimeModeLabel(requestRuntimeMode())} request.`}
+              class="text-xs text-amber-800 dark:text-amber-200"
+            />
+          </Alert>
+        </If>
+
+        <If when={deliveryFailure() !== null && displayError() === null}>
+          <RequestErrorRow
+            message={() => {
+              const failure = deliveryFailure();
+              if (failure === null) return "";
+              return failure.retryable
+                ? `${failure.message} Choose an action to retry.`
+                : failure.message;
+            }}
+            tone="error"
+            testID={`approval-delivery-error-${targetRequestId}`}
           />
-        </View>
-      </If>
+        </If>
 
-      <If when={deliveryFailure() !== null && displayError() === null}>
-        <RequestErrorRow
-          message={() => {
-            const failure = deliveryFailure();
-            if (failure === null) return "";
-            return failure.retryable
-              ? `${failure.message} Choose an action to retry.`
-              : failure.message;
-          }}
-          tone="error"
-          testID={`approval-delivery-error-${targetRequestId}`}
-        />
-      </If>
-
-      <If when={questionMode()}>
-        <View class="gap-2">
-          <If when={questions().length === 0}>
-            <View class="gap-1">
-              <If when={props.request().prompt}>
-                {(prompt) => (
-                  <Text class="text-sm text-foreground">{prompt()}</Text>
-                )}
-              </If>
-              <Input
-                value={draftFor("__fallback").custom}
-                onChange={({ value }) => updateCustom("__fallback", value)}
-                onSubmit={() => void submitAnswers()}
-                placeholder="Type your answer…"
-                disabled={actionsDisabled()}
-                testID={`answer-fallback-${targetRequestId}`}
-                class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-              />
-            </View>
-          </If>
+        <If when={questionMode()}>
+          <View class="gap-2">
+            <If when={questions().length === 0}>
+              <View class="gap-1">
+                <If when={props.request().prompt}>
+                  {(prompt) => (
+                    <Text class="text-xs font-medium text-foreground">{prompt()}</Text>
+                  )}
+                </If>
+                <Input
+                  value={draftFor("__fallback").custom}
+                  onChange={({ value }) => updateCustom("__fallback", value)}
+                  onSubmit={() => void submitAnswers()}
+                  placeholder="Type your answer…"
+                  disabled={actionsDisabled()}
+                  testID={`answer-fallback-${targetRequestId}`}
+                  class="h-8 text-xs"
+                />
+              </View>
+            </If>
 
           <Each of={activeQuestionList()} key={(q) => q.id}>
             {(question) => {
@@ -1603,7 +1641,7 @@ function RequestCard(props: RequestCardProps) {
                             key={(option) => `${question().id}:${option.value ?? option.label}`}
                           >
                             {(option, index) => (
-                              <Button
+                              <BaseButton
                                 ref={(el) => {
                                   rowOptionRefs[index()] = el;
                                 }}
@@ -1628,13 +1666,13 @@ function RequestCard(props: RequestCardProps) {
                                     optionValue(question(), index()),
                                   ),
                                 }}
-                                class="flex-row items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                                class="flex-row items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs shadow-xs transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                 classList={{
-                                  "border-primary bg-primary/15 text-foreground": isOptionSelected(
+                                  "border-primary bg-primary/12 text-foreground": isOptionSelected(
                                     question(),
                                     optionValue(question(), index()),
                                   ),
-                                  "border-border/80 bg-background/80 text-foreground hover:bg-accent/70":
+                                  "border-border/80 bg-background/85 text-foreground hover:bg-accent/70":
                                     !isOptionSelected(
                                       question(),
                                       optionValue(question(), index()),
@@ -1642,20 +1680,27 @@ function RequestCard(props: RequestCardProps) {
                                 }}
                               >
                                 <View
-                                  class="size-3 shrink-0 border"
+                                  class="size-3.5 shrink-0 items-center justify-center border"
                                   classList={{
                                     "rounded-full": !question().multiSelect,
-                                    "rounded-sm": question().multiSelect,
+                                    "rounded-[4px]": question().multiSelect,
                                     "border-primary bg-primary": isOptionSelected(
                                       question(),
                                       optionValue(question(), index()),
                                     ),
-                                    "border-muted-foreground": !isOptionSelected(
+                                    "border-muted-foreground/60 bg-background": !isOptionSelected(
                                       question(),
                                       optionValue(question(), index()),
                                     ),
                                   }}
-                                />
+                                >
+                                  <If when={isOptionSelected(question(), optionValue(question(), index())) && !question().multiSelect}>
+                                    <View class="size-1.5 rounded-full bg-primary-foreground" />
+                                  </If>
+                                  <If when={isOptionSelected(question(), optionValue(question(), index())) && question().multiSelect}>
+                                    <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
+                                  </If>
+                                </View>
                                 <View class="min-w-0 gap-0.5">
                                   <Text class="text-xs font-medium text-foreground">
                                     {option().label}
@@ -1666,27 +1711,26 @@ function RequestCard(props: RequestCardProps) {
                                       option().description !== option().label
                                     }
                                   >
-                                    <Text class="text-xs text-muted-foreground">
+                                    <Text class="text-[11px] text-muted-foreground">
                                       {option().description}
                                     </Text>
                                   </If>
                                 </View>
                                 <If when={shortcutOptionCount() > 0 && index() < 9}>
-                                  <Text
+                                  <Kbd
+                                    key={`${shortcutBadgePrefix()}${index() + 1}`}
                                     testID={`answer-shortcut-${targetRequestId}-${question().id}-${index()}`}
-                                    class="shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 text-[10px] font-mono leading-none text-muted-foreground"
-                                  >
-                                    {`${shortcutBadgePrefix()}${index() + 1}`}
-                                  </Text>
+                                    class="shrink-0 h-4 px-1 font-mono text-[10px] leading-none"
+                                  />
                                 </If>
-                              </Button>
+                              </BaseButton>
                             )}
                           </Each>
                         </View>
                       </If>
 
                       <If when={question().allowCustomAnswer !== false}>
-                        <Input
+                        <BaseInput
                           ref={(el) => {
                             rowCustomRef = el;
                             if (activeRenderedQuestionId === rowQuestionId) {
@@ -1711,7 +1755,7 @@ function RequestCard(props: RequestCardProps) {
                           placeholder="Or type a custom answer…"
                           disabled={actionsDisabled()}
                           testID={`answer-custom-${targetRequestId}-${question().id}`}
-                          class="w-full rounded-md border border-input bg-background/90 px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                          class={SHADCN_INPUT_CLASS}
                         />
                       </If>
                     </Scroll>
@@ -1733,30 +1777,32 @@ function RequestCard(props: RequestCardProps) {
             />
           </If>
 
-          <View class="flex-row items-center gap-2">
+          <View class="flex-row items-center gap-1.5">
             <If when={totalQuestions() > 1}>
-              <UiButton
-                variant="secondary"
+              <Button
+                variant="outline"
                 size="xs"
                 label="Previous"
                 disabled={safeStep() <= 0 || busy() || awaitingSync()}
                 onPress={() => setQuestionStep(safeStep() - 1, true)}
                 testID={`question-prev-${targetRequestId}`}
+                class="h-6 px-2 text-xs"
               />
               <If when={!isLastStep()}>
-                <UiButton
-                  variant="secondary"
+                <Button
+                  variant="outline"
                   size="xs"
                   label="Next"
                   disabled={busy() || awaitingSync()}
                   onPress={() => setQuestionStep(safeStep() + 1, true)}
                   testID={`question-next-${targetRequestId}`}
+                  class="h-6 px-2 text-xs"
                 />
               </If>
               <View class="flex-row items-center gap-1 px-1">
                 <Each of={questions()} key={(q) => `dot:${q.id}`}>
                   {(q, idx) => (
-                    <Button
+                    <BaseButton
                       testID={`question-dot-${targetRequestId}-${idx()}`}
                       accessibilityLabel={`Question ${idx() + 1}`}
                       selected={idx() === safeStep()}
@@ -1773,27 +1819,42 @@ function RequestCard(props: RequestCardProps) {
                             idx() !== safeStep() && !hasAnswerFor(q()),
                         }}
                       />
-                    </Button>
+                    </BaseButton>
                   )}
                 </Each>
               </View>
             </If>
             <View class="flex-1" />
             <If when={form() !== null}>
-              <UiButton variant="ghost" size="xs" label="Cancel" disabled={actionsDisabled()}
-                testID={`question-cancel-${targetRequestId}`} onPress={() => void respondApproval("cancel")} />
-              <UiButton variant="secondary" size="xs" label="Decline" disabled={actionsDisabled()}
-                testID={`question-decline-${targetRequestId}`} onPress={() => void respondApproval("decline")} />
+              <Button
+                variant="ghost"
+                size="xs"
+                label="Cancel"
+                disabled={actionsDisabled()}
+                testID={`question-cancel-${targetRequestId}`}
+                onPress={() => void respondApproval("cancel")}
+                class="h-6 px-2 text-xs"
+              />
+              <Button
+                variant="outline"
+                size="xs"
+                label="Decline"
+                disabled={actionsDisabled()}
+                testID={`question-decline-${targetRequestId}`}
+                onPress={() => void respondApproval("decline")}
+                class="h-6 px-2 text-xs"
+              />
             </If>
             <If when={isLastStep()}>
-              <UiButton
-                variant="primary"
+              <Button
+                variant="default"
                 size="sm"
                 label={busy() ? "Submitting…" : awaitingSync() ? "Submitted" : "Submit answer"}
-                busy={busy()}
                 disabled={actionsDisabled()}
                 onPress={() => void submitAnswers()}
                 testID={`submit-answer-${targetRequestId}`}
+                class="h-7 gap-1.5 px-2.5 text-xs"
+                leading={busy() ? <Spinner class="size-3" /> : undefined}
               />
             </If>
           </View>
@@ -1806,7 +1867,7 @@ function RequestCard(props: RequestCardProps) {
             <If when={props.request().prompt}>
               {(prompt) => (
                 <View selectable>
-                  <Text class="text-sm text-foreground">{prompt()}</Text>
+                  <Text class="text-xs font-medium text-foreground">{prompt()}</Text>
                 </View>
               )}
             </If>
@@ -1831,7 +1892,7 @@ function RequestCard(props: RequestCardProps) {
 
           <If when={feedbackOpen()}>
             <View class="flex-row items-center gap-1.5">
-              <Input
+              <BaseInput
                 value={feedbackText()}
                 onChange={({ value }) => feedbackText.set(value)}
                 onSubmit={() => void respondApproval("decline")}
@@ -1839,16 +1900,18 @@ function RequestCard(props: RequestCardProps) {
                 autoFocus
                 disabled={actionsDisabled()}
                 testID={`feedback-${targetRequestId}`}
-                class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30"
               />
-              <UiIconButton
+              <Button
+                variant="ghost"
+                size="icon-xs"
                 icon="x"
-                size="xs"
                 accessibilityLabel="Close feedback input"
                 onPress={() => {
                   feedbackOpen.set(false);
                   feedbackText.set("");
                 }}
+                class="size-6"
               />
             </View>
           </If>
@@ -1866,84 +1929,83 @@ function RequestCard(props: RequestCardProps) {
           </If>
 
           <View class="flex-row items-center gap-1.5">
-            <UiButton
-              variant="primary"
+            <Button
+              variant="default"
               size="sm"
               label={busy() ? "Submitting…" : awaitingSync() ? "Submitted" : "Approve"}
-              busy={busy()}
               disabled={actionsDisabled()}
               onPress={() => void respondApproval("accept")}
               testID={`approve-${targetRequestId}`}
+              class="h-7 gap-1.5 px-2.5 text-xs"
+              leading={busy() ? <Spinner class="size-3" /> : undefined}
             />
-            <UiButton
-              variant="secondary"
+            <Button
+              variant="outline"
               size="sm"
               label="Decline"
               disabled={actionsDisabled()}
               onPress={() => void respondApproval("decline")}
               testID={`deny-${targetRequestId}`}
+              class="h-7 px-2.5 text-xs"
             />
-            <UiButton
+            <Button
               variant="ghost"
               size="xs"
               label={feedbackOpen() ? "Hide note" : "Add note"}
               disabled={actionsDisabled()}
               onPress={() => feedbackOpen.update((v) => !v)}
               testID={`feedback-toggle-${targetRequestId}`}
+              class="h-6 px-2 text-xs"
             />
             <View class="flex-1" />
-            <Menu
-              placement="top"
+            <DropdownMenu
+              side="top"
               align="end"
-              offset={4}
-              popupClass="min-w-48 overflow-hidden rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-lg"
+              sideOffset={4}
+              contentClass="min-w-48"
               trigger={
                 <Button
+                  variant="outline"
+                  size="icon-sm"
+                  icon="ellipsis"
                   disabled={actionsDisabled()}
                   accessibilityLabel="More approval options"
                   testID={`approval-more-${targetRequestId}`}
-                  class="size-7 items-center justify-center rounded-md border border-border/70 bg-background/70 transition hover:bg-accent/80 active:opacity-80 disabled:opacity-40"
-                >
-                  <UiIcon name="ellipsis" class="size-3.5 shrink-0 tint-foreground" />
-                </Button>
+                  class="size-7"
+                />
               }
             >
               <If when={canGrantPersistent("acceptForSession")}>
-                <MenuItem
+                <DropdownMenuItem
+                  label={form()?.options.get("acceptForSession") ?? "Always allow this session"}
                   disabled={actionsDisabled()}
                   testID={`approval-accept-session-${targetRequestId}`}
                   onSelect={() => void respondApproval("acceptForSession")}
-                  class="rounded-md px-2.5 py-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent"
-                >
-                  <Text class="text-xs text-foreground">{form()?.options.get("acceptForSession") ?? "Always allow this session"}</Text>
-                </MenuItem>
+                />
               </If>
               <If when={canGrantPersistent("acceptAlways")}>
-                <MenuItem
+                <DropdownMenuItem
+                  label={form()?.options.get("acceptAlways") ?? "Always allow"}
                   disabled={actionsDisabled()}
                   testID={`approval-accept-always-${targetRequestId}`}
                   onSelect={() => void respondApproval("acceptAlways")}
-                  class="rounded-md px-2.5 py-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent"
-                >
-                  <Text class="text-xs text-foreground">{form()?.options.get("acceptAlways") ?? "Always allow"}</Text>
-                </MenuItem>
+                />
               </If>
               <If when={canGrantPersistent("acceptAlways") || canGrantPersistent("acceptForSession")}>
-                <MenuSeparator class="my-1 border-t border-border/60" />
+                <DropdownMenuSeparator />
               </If>
-              <MenuItem
+              <DropdownMenuItem
+                label="Cancel"
+                variant="destructive"
                 disabled={actionsDisabled()}
-                destructive
                 testID={`approval-cancel-${targetRequestId}`}
                 onSelect={() => void respondApproval("cancel")}
-                class="rounded-md px-2.5 py-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent data-destructive:text-red-600 dark:data-destructive:text-red-400"
-              >
-                <Text class="text-xs">Cancel</Text>
-              </MenuItem>
-            </Menu>
+              />
+            </DropdownMenu>
           </View>
         </View>
       </If>
-    </View>
+      </CardContent>
+    </Card>
   );
 }
