@@ -1476,6 +1476,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ws", get(ws_upgrade))
         .route("/mcp", post(post_mcp))
         .fallback(get(serve_web_asset))
+        .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state)
 }
 
