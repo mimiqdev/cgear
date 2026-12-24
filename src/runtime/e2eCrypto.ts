@@ -5,8 +5,13 @@
  * Uses built-in WebCrypto (`crypto.subtle`) when available with X25519 support,
  * and falls back transparently to pure-TS `e2eCryptoFallback.ts` when
  * `crypto.subtle` is missing (e.g. plain-HTTP LAN URLs in browsers) or lacks
- * X25519 support. Only `crypto.getRandomValues` is strictly required.
- * All keys, nonces, and ciphertexts are encoded as base64url WITHOUT padding.
+ * specific algorithms (X25519, HKDF, or AES-GCM). Only `crypto.getRandomValues`
+ * is strictly required. All keys, nonces, and ciphertexts are encoded as
+ * base64url WITHOUT padding.
+ *
+ * Threat model: plain-HTTP browser delivery protects API/WS traffic against
+ * passive eavesdropping only; use HTTPS / Tailscale Serve or the native app
+ * when active MitM defense of the delivered client bundle is required.
  */
 
 import {
@@ -123,6 +128,8 @@ export class E2eCryptoUnavailableError extends Error {
 }
 
 const unsupportedX25519Subtle = new WeakSet<object>();
+const unsupportedHkdfSubtle = new WeakSet<object>();
+const unsupportedAesGcmSubtle = new WeakSet<object>();
 
 function getRandomValuesFn(): ((buf: Uint8Array) => Uint8Array) | null {
   const cryptoObj = (globalThis as { crypto?: { getRandomValues?: unknown } }).crypto;
@@ -149,22 +156,54 @@ function canUseSubtleX25519(): NativeSubtleCrypto | null {
   return subtle;
 }
 
-function isX25519UnsupportedError(error: unknown): boolean {
+function canUseSubtleHkdf(): NativeSubtleCrypto | null {
+  const subtle = getSubtle();
+  if (subtle === null || unsupportedHkdfSubtle.has(subtle)) {
+    return null;
+  }
+  return subtle;
+}
+
+function canUseSubtleAesGcm(): NativeSubtleCrypto | null {
+  const subtle = getSubtle();
+  if (subtle === null || unsupportedAesGcmSubtle.has(subtle)) {
+    return null;
+  }
+  return subtle;
+}
+
+function isAlgorithmUnsupportedError(error: unknown, pattern: RegExp): boolean {
   if (typeof error !== "object" || error === null) return false;
   const err = error as { name?: unknown; message?: unknown };
   if (err.name === "NotSupportedError") return true;
-  if (
-    err.name === "TypeError" &&
-    typeof err.message === "string" &&
-    /x25519|algorithm|not supported|unsupported/i.test(err.message)
-  ) {
+  if (err.name === "TypeError" && typeof err.message === "string" && pattern.test(err.message)) {
     return true;
   }
   return false;
 }
 
+function isX25519UnsupportedError(error: unknown): boolean {
+  return isAlgorithmUnsupportedError(error, /x25519|algorithm|not supported|unsupported/i);
+}
+
+function isHkdfUnsupportedError(error: unknown): boolean {
+  return isAlgorithmUnsupportedError(error, /hkdf|aes-gcm|algorithm|not supported|unsupported/i);
+}
+
+function isAesGcmUnsupportedError(error: unknown): boolean {
+  return isAlgorithmUnsupportedError(error, /aes-gcm|algorithm|not supported|unsupported/i);
+}
+
+function isRawKeyBytes(value: unknown): value is Uint8Array {
+  return (
+    value instanceof Uint8Array ||
+    (ArrayBuffer.isView(value) &&
+      Object.prototype.toString.call(value) === "[object Uint8Array]")
+  );
+}
+
 function isNativeCryptoKey(key: E2eCryptoKey): key is NativeCryptoKey {
-  return !(key instanceof Uint8Array);
+  return !isRawKeyBytes(key);
 }
 
 /**
@@ -429,19 +468,19 @@ async function deriveAesGcmKey(
   ikm: Uint8Array,
   salt: Uint8Array,
   info: string,
-  useFallback: boolean,
 ): Promise<E2eCryptoKey> {
-  if (!useFallback) {
-    const subtle = getSubtle();
-    if (subtle !== null) {
-      const baseKey = await subtle.importKey(
+  // Prefer native WebCrypto HKDF + AES-GCM whenever available, independently of X25519 support.
+  const hkdfSubtle = canUseSubtleHkdf();
+  if (hkdfSubtle !== null && canUseSubtleAesGcm() === hkdfSubtle) {
+    try {
+      const baseKey = await hkdfSubtle.importKey(
         "raw",
         toArrayBuffer(ikm),
         "HKDF",
         false,
         ["deriveKey"],
       );
-      return subtle.deriveKey(
+      return await hkdfSubtle.deriveKey(
         {
           name: "HKDF",
           hash: "SHA-256",
@@ -453,9 +492,37 @@ async function deriveAesGcmKey(
         false,
         ["encrypt", "decrypt"],
       );
+    } catch (error) {
+      if (!isHkdfUnsupportedError(error)) {
+        throw error;
+      }
+      unsupportedHkdfSubtle.add(hkdfSubtle);
     }
   }
-  return hkdfSha256(ikm, salt, info, 32);
+
+  const rawKey = hkdfSha256(ikm, salt, info, 32);
+  // If WebCrypto lacks HKDF but still supports AES-GCM, import into a native CryptoKey.
+  const aesSubtle = canUseSubtleAesGcm();
+  if (aesSubtle !== null) {
+    try {
+      const nativeKey = await aesSubtle.importKey(
+        "raw",
+        toArrayBuffer(rawKey),
+        { name: "AES-GCM" },
+        false,
+        ["encrypt", "decrypt"],
+      );
+      rawKey.fill(0);
+      return nativeKey;
+    } catch (error) {
+      if (!isAesGcmUnsupportedError(error)) {
+        rawKey.fill(0);
+        throw error;
+      }
+      unsupportedAesGcmSubtle.add(aesSubtle);
+    }
+  }
+  return rawKey;
 }
 
 async function aesGcmEncrypt(
@@ -542,13 +609,12 @@ async function deriveDirectionalKeys(
   reqInfo: string,
   respInfo: string,
 ): Promise<E2eDerivedKeys> {
-  const useFallback = !isNativeCryptoKey(clientPrivateKey);
   const shared = await deriveSharedSecret(clientPrivateKey, serverPubRaw);
   try {
     const salt = concatBytes(clientPubRaw, serverPubRaw);
     const [reqKey, respKey] = await Promise.all([
-      deriveAesGcmKey(shared, salt, reqInfo, useFallback),
-      deriveAesGcmKey(shared, salt, respInfo, useFallback),
+      deriveAesGcmKey(shared, salt, reqInfo),
+      deriveAesGcmKey(shared, salt, respInfo),
     ]);
     return { reqKey, respKey };
   } finally {
@@ -703,9 +769,8 @@ export class WsE2eClientSession {
         throw error;
       }
     }
-    const useFallback = !isNativeCryptoKey(kp.privateKey);
     const saltHello = concatBytes(kp.publicKeyRaw, serverPubRaw);
-    const helloKey = await deriveAesGcmKey(sharedStatic, saltHello, E2E_WS_HELLO_INFO, useFallback);
+    const helloKey = await deriveAesGcmKey(sharedStatic, saltHello, E2E_WS_HELLO_INFO);
     const nonce = randomNonce12();
     const plaintext = textEncoder.encode(JSON.stringify({ ticket }));
     const ciphertext = await aesGcmEncrypt(helloKey, nonce, plaintext, E2E_WS_HELLO_INFO);
@@ -736,14 +801,13 @@ export class WsE2eClientSession {
       serverEphemeralPubKeyB64,
       "server ephemeral public key",
     );
-    const useFallback = !isNativeCryptoKey(privateKey);
     const sharedFs = await deriveSharedSecret(privateKey, serverEphemeralRaw);
     const ikm = concatBytes(sharedStatic, sharedFs);
     try {
       const saltSess = concatBytes(this.clientPubRaw, serverEphemeralRaw, this.serverPubRaw);
       const [c2sKey, s2cKey] = await Promise.all([
-        deriveAesGcmKey(ikm, saltSess, E2E_WS_C2S_INFO, useFallback),
-        deriveAesGcmKey(ikm, saltSess, E2E_WS_S2C_INFO, useFallback),
+        deriveAesGcmKey(ikm, saltSess, E2E_WS_C2S_INFO),
+        deriveAesGcmKey(ikm, saltSess, E2E_WS_S2C_INFO),
       ]);
       this.c2sKey = c2sKey;
       this.s2cKey = s2cKey;

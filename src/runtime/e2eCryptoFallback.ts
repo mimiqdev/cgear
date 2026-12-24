@@ -18,6 +18,8 @@ const AES_256_KEY_BYTES = 32;
 const AES_256_ROUNDS = 14;
 const AES_GCM_IV_BYTES = 12;
 const AES_GCM_TAG_BYTES = 16;
+// NIST SP 800-38D §5.2.1.1: maximum plaintext/ciphertext length is 2^39 - 256 bits (2^36 - 32 bytes).
+const AES_GCM_MAX_MESSAGE_BYTES = 68_719_476_704;
 
 const textEncoder = new TextEncoder();
 
@@ -290,84 +292,88 @@ export function sha256(data: Uint8Array): Uint8Array {
   const len = data.byteLength;
   const paddedLen = Math.ceil((len + 9) / SHA256_BLOCK_BYTES) * SHA256_BLOCK_BYTES;
   const padded = new Uint8Array(paddedLen);
-  padded.set(data);
-  padded[len] = 0x80;
-  const view = new DataView(padded.buffer);
-  const bitLen = len * 8;
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x1_0000_0000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
-
   const w = new Uint32Array(64);
-  for (let offset = 0; offset < paddedLen; offset += SHA256_BLOCK_BYTES) {
-    for (let i = 0; i < 16; i += 1) {
-      w[i] = view.getUint32(offset + i * 4, false);
+  try {
+    padded.set(data);
+    padded[len] = 0x80;
+    const view = new DataView(padded.buffer);
+    const bitLen = len * 8;
+    view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x1_0000_0000), false);
+    view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+    let h0 = 0x6a09e667;
+    let h1 = 0xbb67ae85;
+    let h2 = 0x3c6ef372;
+    let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f;
+    let h5 = 0x9b05688c;
+    let h6 = 0x1f83d9ab;
+    let h7 = 0x5be0cd19;
+
+    for (let offset = 0; offset < paddedLen; offset += SHA256_BLOCK_BYTES) {
+      for (let i = 0; i < 16; i += 1) {
+        w[i] = view.getUint32(offset + i * 4, false);
+      }
+      for (let i = 16; i < 64; i += 1) {
+        const w15 = w[i - 15]!;
+        const w2 = w[i - 2]!;
+        const s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
+        const s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
+        w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+      }
+
+      let a = h0;
+      let b = h1;
+      let c = h2;
+      let d = h3;
+      let e = h4;
+      let f = h5;
+      let g = h6;
+      let h = h7;
+
+      for (let i = 0; i < 64; i += 1) {
+        const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+        const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) >>> 0;
+
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) >>> 0;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) >>> 0;
+      }
+
+      h0 = (h0 + a) >>> 0;
+      h1 = (h1 + b) >>> 0;
+      h2 = (h2 + c) >>> 0;
+      h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0;
+      h5 = (h5 + f) >>> 0;
+      h6 = (h6 + g) >>> 0;
+      h7 = (h7 + h) >>> 0;
     }
-    for (let i = 16; i < 64; i += 1) {
-      const w15 = w[i - 15]!;
-      const w2 = w[i - 2]!;
-      const s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
-      const s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
-      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
-    }
 
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
-
-    for (let i = 0; i < 64; i += 1) {
-      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
-      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-    h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0;
-    h7 = (h7 + h) >>> 0;
+    const out = new Uint8Array(SHA256_DIGEST_BYTES);
+    const outView = new DataView(out.buffer);
+    outView.setUint32(0, h0, false);
+    outView.setUint32(4, h1, false);
+    outView.setUint32(8, h2, false);
+    outView.setUint32(12, h3, false);
+    outView.setUint32(16, h4, false);
+    outView.setUint32(20, h5, false);
+    outView.setUint32(24, h6, false);
+    outView.setUint32(28, h7, false);
+    return out;
+  } finally {
+    padded.fill(0);
+    w.fill(0);
   }
-
-  const out = new Uint8Array(SHA256_DIGEST_BYTES);
-  const outView = new DataView(out.buffer);
-  outView.setUint32(0, h0, false);
-  outView.setUint32(4, h1, false);
-  outView.setUint32(8, h2, false);
-  outView.setUint32(12, h3, false);
-  outView.setUint32(16, h4, false);
-  outView.setUint32(20, h5, false);
-  outView.setUint32(24, h6, false);
-  outView.setUint32(28, h7, false);
-  w.fill(0);
-  return out;
 }
 
 /** Computes HMAC-SHA256 (32 bytes) per RFC 2104. */
@@ -407,6 +413,11 @@ export function hkdfExtract(salt: Uint8Array, ikm: Uint8Array): Uint8Array {
 
 /** RFC 5869 HKDF-Expand using SHA-256. */
 export function hkdfExpand(prk: Uint8Array, info: Uint8Array, length: number): Uint8Array {
+  if (prk.byteLength < SHA256_DIGEST_BYTES) {
+    throw new Error(
+      `Invalid HKDF-SHA256 PRK length: expected at least ${SHA256_DIGEST_BYTES} bytes, got ${prk.byteLength}.`,
+    );
+  }
   if (!Number.isInteger(length) || length < 0 || length > 255 * SHA256_DIGEST_BYTES) {
     throw new Error(`Invalid HKDF-SHA256 output length: ${length}.`);
   }
@@ -452,7 +463,7 @@ export function hkdfSha256(
 // ============================================================================
 
 function xtime(a: number): number {
-  return ((a << 1) ^ ((a & 0x80) !== 0 ? 0x1b : 0)) & 0xff;
+  return ((a << 1) ^ (-(a >>> 7) & 0x1b)) & 0xff;
 }
 
 function gf256Mul(a: number, b: number): number {
@@ -721,6 +732,11 @@ export function aes256GcmEncrypt(
   if (iv.byteLength !== AES_GCM_IV_BYTES) {
     throw new Error(`Invalid AES-GCM nonce length: expected ${AES_GCM_IV_BYTES}, got ${iv.byteLength}.`);
   }
+  if (plaintext.byteLength > AES_GCM_MAX_MESSAGE_BYTES) {
+    throw new Error(
+      `AES-GCM plaintext exceeds NIST SP 800-38D maximum length (${AES_GCM_MAX_MESSAGE_BYTES} bytes).`,
+    );
+  }
   const roundKeys = expandAes256Key(key);
   const { h, j0, s0, cb1 } = initGcmState(roundKeys, iv);
   try {
@@ -760,6 +776,11 @@ export function aes256GcmDecrypt(
     throw new Error("AES-GCM ciphertext too short (missing 16-byte authentication tag).");
   }
   const ctLen = ciphertextWithTag.byteLength - AES_GCM_TAG_BYTES;
+  if (ctLen > AES_GCM_MAX_MESSAGE_BYTES) {
+    throw new Error(
+      `AES-GCM ciphertext exceeds NIST SP 800-38D maximum length (${AES_GCM_MAX_MESSAGE_BYTES} bytes).`,
+    );
+  }
   const ciphertext = ciphertextWithTag.subarray(0, ctLen);
   const tag = ciphertextWithTag.subarray(ctLen);
 

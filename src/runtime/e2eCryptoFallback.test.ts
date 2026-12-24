@@ -366,6 +366,12 @@ test("SHA-256, HMAC-SHA256, and HKDF-SHA256 match FIPS/RFC 5869 test vectors", (
 
   // RFC 5869 output length upper bound (255 * 32 = 8160)
   expect(() => hkdfExpand(prk1, info1, 255 * 32 + 1)).toThrow();
+
+  // RFC 5869 §2.3 PRK length lower bound (must be at least HashLen = 32 bytes)
+  expect(() => hkdfExpand(new Uint8Array(0), info1, 32)).toThrow();
+  expect(() => hkdfExpand(new Uint8Array(16), info1, 32)).toThrow();
+  expect(() => hkdfExpand(new Uint8Array(31), info1, 32)).toThrow();
+  expect(hkdfExpand(new Uint8Array(32), info1, 32).byteLength).toBe(32);
 });
 
 // ============================================================================
@@ -440,6 +446,14 @@ test("AES-256-GCM fallback matches NIST SP 800-38D vectors and rejects tampering
 
   // Truncated ciphertext (< 16-byte tag) rejected
   expect(() => aes256GcmDecrypt(key15, iv15, out16.subarray(0, 15), aad16)).toThrow();
+
+  // NIST SP 800-38D §5.2.1.1 message length limit (2^36 - 32 bytes) rejected before allocation
+  const oversizedPt = new Uint8Array(0);
+  Object.defineProperty(oversizedPt, "byteLength", { value: 68_719_476_705 });
+  expect(() => aes256GcmEncrypt(key15, iv15, oversizedPt, aad16)).toThrow();
+  const oversizedCt = new Uint8Array(16);
+  Object.defineProperty(oversizedCt, "byteLength", { value: 68_719_476_705 + 16 });
+  expect(() => aes256GcmDecrypt(key15, iv15, oversizedCt, aad16)).toThrow();
 
   // Constant-time equality helper checks
   expect(constantTimeEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3]))).toBe(true);
@@ -700,13 +714,198 @@ test("cross-interop between pure-TS fallback and native crypto.subtle for pairin
     }),
   ).toEqual(n2fRespBody);
 
-  // 5. Direct derivePairingKeys with Uint8Array fallback private key
+  // 5. Direct derivePairingKeys with Uint8Array fallback private key prefers native CryptoKey
+  // when crypto.subtle exists, and returns raw Uint8Array keys when crypto.subtle is absent.
   const fbClientPriv = new Uint8Array(32);
   globalThis.crypto.getRandomValues(fbClientPriv);
   const fbClientPub = x25519PublicKey(fbClientPriv);
-  const derived = await derivePairingKeys(fbClientPriv, fbClientPub, fbServerPub);
-  expect(derived.reqKey instanceof Uint8Array).toBe(true);
-  expect(derived.respKey instanceof Uint8Array).toBe(true);
+  const derivedWithSubtle = await derivePairingKeys(fbClientPriv, fbClientPub, fbServerPub);
+  expect(derivedWithSubtle.reqKey instanceof Uint8Array).toBe(false);
+  expect(derivedWithSubtle.respKey instanceof Uint8Array).toBe(false);
+  const derivedWithoutSubtle = await withCryptoSubtleDisabled(() =>
+    derivePairingKeys(fbClientPriv, fbClientPub, fbServerPub),
+  );
+  expect(derivedWithoutSubtle.reqKey instanceof Uint8Array).toBe(true);
+  expect(derivedWithoutSubtle.respKey instanceof Uint8Array).toBe(true);
+});
+
+/** Runs `fn` with a custom `crypto.subtle` stub, restoring the original afterwards. */
+async function withCustomSubtle<T>(subtleStub: unknown, fn: () => Promise<T>): Promise<T> {
+  const originalCrypto = globalThis.crypto;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  const getRandomValues = originalCrypto.getRandomValues.bind(originalCrypto);
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    writable: true,
+    value: { getRandomValues, subtle: subtleStub },
+  });
+  try {
+    return await fn();
+  } finally {
+    if (descriptor !== undefined) {
+      Object.defineProperty(globalThis, "crypto", descriptor);
+    } else {
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        writable: true,
+        value: originalCrypto,
+      });
+    }
+  }
+}
+
+test("prefer native WebCrypto HKDF/AES-GCM when only X25519 or HKDF is missing (symmetric order)", async () => {
+  const origSubtle = globalThis.crypto.subtle;
+  const notSupported = (algo: string) => {
+    const err = new Error(`The requested algorithm (${algo}) is not supported.`);
+    err.name = "NotSupportedError";
+    return Promise.reject(err);
+  };
+  const algoName = (alg: unknown): string =>
+    typeof alg === "string"
+      ? alg
+      : typeof alg === "object" && alg !== null && "name" in alg
+        ? String((alg as { name?: unknown }).name ?? "")
+        : "";
+
+  const serverStatic = await nativeGenerateX25519();
+  const serverEphemeral = await nativeGenerateX25519();
+
+  // Case A: Only X25519 is missing -> HKDF and AES-GCM must stay on native crypto.subtle.
+  {
+    let nativeHkdfCalls = 0;
+    let nativeEncryptCalls = 0;
+    const subtleNoX25519 = {
+      generateKey: (alg: unknown, extractable: boolean, usages: string[]) =>
+        algoName(alg).toUpperCase() === "X25519"
+          ? notSupported("X25519")
+          : origSubtle.generateKey(alg as never, extractable, usages as never),
+      exportKey: origSubtle.exportKey.bind(origSubtle),
+      importKey: (format: string, keyData: BufferSource, alg: unknown, extractable: boolean, usages: string[]) =>
+        algoName(alg).toUpperCase() === "X25519"
+          ? notSupported("X25519")
+          : origSubtle.importKey(format as never, keyData, alg as never, extractable, usages as never),
+      deriveBits: origSubtle.deriveBits.bind(origSubtle),
+      deriveKey: (alg: unknown, baseKey: unknown, derivedAlg: unknown, extractable: boolean, usages: string[]) => {
+        if (algoName(alg).toUpperCase() === "HKDF") nativeHkdfCalls += 1;
+        return origSubtle.deriveKey(alg as never, baseKey as never, derivedAlg as never, extractable, usages as never);
+      },
+      encrypt: (alg: unknown, key: unknown, data: BufferSource) => {
+        nativeEncryptCalls += 1;
+        return origSubtle.encrypt(alg as never, key as never, data);
+      },
+      decrypt: origSubtle.decrypt.bind(origSubtle),
+    };
+
+    const tx = await withCustomSubtle(subtleNoX25519, () =>
+      encryptHttpTunnel(serverStatic.publicKeyB64, {
+        method: "GET",
+        path: "/api/providers",
+        headers: {},
+      }),
+    );
+    expect(nativeHkdfCalls).toBe(2);
+    expect(nativeEncryptCalls).toBe(1);
+
+    // Server decrypts with native crypto.subtle.
+    const cPub = base64UrlDecode(tx.envelope.clientPubKey);
+    const shared = await nativeX25519(serverStatic.privateKey, cPub);
+    const reqKey = await nativeHkdfAesKey(
+      shared,
+      concatBytes(cPub, serverStatic.publicKeyRaw),
+      E2E_HTTP_REQ_INFO,
+    );
+    const plain = await nativeGcmDecrypt(
+      reqKey,
+      base64UrlDecode(tx.envelope.nonce),
+      base64UrlDecode(tx.envelope.ciphertext),
+      E2E_HTTP_REQ_INFO,
+    );
+    expect(JSON.parse(decoder.decode(plain)).path).toBe("/api/providers");
+  }
+
+  // Case B: HKDF is missing, X25519 and AES-GCM exist.
+  // Verify WS handshake called FIRST on a fresh subtle object behaves symmetrically with pairing/HTTP.
+  const makeSubtleNoHkdf = () => {
+    const counts = { nativeAesImports: 0, nativeEncryptCalls: 0 };
+    const subtle = {
+      generateKey: origSubtle.generateKey.bind(origSubtle),
+      exportKey: origSubtle.exportKey.bind(origSubtle),
+      importKey: (format: string, keyData: BufferSource, alg: unknown, extractable: boolean, usages: string[]) => {
+        const name = algoName(alg).toUpperCase();
+        if (name === "HKDF") return notSupported("HKDF");
+        if (name === "AES-GCM") counts.nativeAesImports += 1;
+        return origSubtle.importKey(format as never, keyData, alg as never, extractable, usages as never);
+      },
+      deriveBits: origSubtle.deriveBits.bind(origSubtle),
+      deriveKey: (alg: unknown, baseKey: unknown, derivedAlg: unknown, extractable: boolean, usages: string[]) =>
+        algoName(alg).toUpperCase() === "HKDF"
+          ? notSupported("HKDF")
+          : origSubtle.deriveKey(alg as never, baseKey as never, derivedAlg as never, extractable, usages as never),
+      encrypt: (alg: unknown, key: unknown, data: BufferSource) => {
+        counts.nativeEncryptCalls += 1;
+        return origSubtle.encrypt(alg as never, key as never, data);
+      },
+      decrypt: origSubtle.decrypt.bind(origSubtle),
+    };
+    return { subtle, counts };
+  };
+
+  // WS first on fresh subtle object without HKDF.
+  {
+    const { subtle, counts } = makeSubtleNoHkdf();
+    const { session, helloFrame } = await withCustomSubtle(subtle, async () => {
+      const started = await WsE2eClientSession.start(serverStatic.publicKeyB64, "ws-no-hkdf");
+      await started.session.completeHandshake(serverEphemeral.publicKeyB64);
+      return started;
+    });
+    const frame = await withCustomSubtle(subtle, () =>
+      session.encryptFrame(JSON.stringify({ type: "ping", ts: 1 })),
+    );
+    expect(counts.nativeAesImports).toBe(3); // hello + c2s + s2c imported into native AES-GCM
+    expect(counts.nativeEncryptCalls).toBe(2); // hello + c2s frame encrypted natively
+
+    const cPub = base64UrlDecode(helloFrame.clientPubKey);
+    const sStatic = await nativeX25519(serverStatic.privateKey, cPub);
+    const sFs = await nativeX25519(serverEphemeral.privateKey, cPub);
+    const kC2s = await nativeHkdfAesKey(
+      concatBytes(sStatic, sFs),
+      concatBytes(cPub, serverEphemeral.publicKeyRaw, serverStatic.publicKeyRaw),
+      E2E_WS_C2S_INFO,
+    );
+    const decrypted = await nativeGcmDecrypt(
+      kC2s,
+      buildWsSeqNonce(frame.seq),
+      base64UrlDecode(frame.ciphertext),
+      `${E2E_WS_C2S_INFO}:${frame.seq}`,
+    );
+    expect(JSON.parse(decoder.decode(decrypted))).toEqual({ type: "ping", ts: 1 });
+  }
+
+  // Pairing first on fresh subtle object without HKDF.
+  {
+    const { subtle, counts } = makeSubtleNoHkdf();
+    const pairTx = await withCustomSubtle(subtle, () =>
+      encryptPairingExchange(serverStatic.publicKeyB64, { code: "NOHKDF", deviceLabel: "Test" }),
+    );
+    expect(counts.nativeAesImports).toBe(2); // reqKey + respKey imported into native AES-GCM
+    expect(counts.nativeEncryptCalls).toBe(1);
+
+    const cPub = base64UrlDecode(pairTx.envelope.clientPubKey);
+    const sStatic = await nativeX25519(serverStatic.privateKey, cPub);
+    const reqKey = await nativeHkdfAesKey(
+      sStatic,
+      concatBytes(cPub, serverStatic.publicKeyRaw),
+      E2E_PAIRING_REQ_INFO,
+    );
+    const decrypted = await nativeGcmDecrypt(
+      reqKey,
+      base64UrlDecode(pairTx.envelope.nonce),
+      base64UrlDecode(pairTx.envelope.ciphertext),
+      E2E_PAIRING_REQ_INFO,
+    );
+    expect(JSON.parse(decoder.decode(decrypted))).toEqual({ code: "NOHKDF", deviceLabel: "Test" });
+  }
 });
 
 test("simulated plain-HTTP LAN IP (crypto.subtle undefined) supports pairing and HTTP RPC", async () => {
