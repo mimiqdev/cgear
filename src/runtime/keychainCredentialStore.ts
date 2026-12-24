@@ -1,3 +1,4 @@
+import { platform as nshPlatform } from "nsh";
 import { isAvailable } from "nsh/desktop";
 import processModule, { run as processRun, spawn as processSpawn, type ExitResult } from "process";
 
@@ -27,6 +28,7 @@ const textDecoder = new TextDecoder();
 
 export interface MacosKeychainAvailabilityDeps {
   desktopAvailable?: boolean;
+  appPlatform?: string;
   osPlatform?: string;
 }
 
@@ -40,6 +42,15 @@ export interface MacosKeychainCredentialStoreOptions {
 export interface CredentialMigrationResult {
   migrated: number;
   scrubbed: number;
+}
+
+function readAppPlatform(): string | undefined {
+  try {
+    const value: unknown = nshPlatform?.os;
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function readOsPlatform(): string | undefined {
@@ -59,7 +70,10 @@ export function isMacosKeychainAvailable(deps?: MacosKeychainAvailabilityDeps): 
   const desktopAvailable = deps?.desktopAvailable ?? isAvailable;
   if (!desktopAvailable) return false;
   const osPlatform = deps?.osPlatform ?? readOsPlatform();
-  return osPlatform === "macos";
+  if (osPlatform !== "macos") return false;
+  const appPlatform =
+    deps?.appPlatform ?? (deps?.osPlatform !== undefined ? deps.osPlatform : readAppPlatform());
+  return appPlatform === "macos";
 }
 
 function assertValidIdentifier(value: string, label: "environmentId" | "service"): string {
