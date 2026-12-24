@@ -553,7 +553,7 @@ impl PtyManager {
 
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
-        let winsize = libc::winsize {
+        let mut winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
@@ -564,8 +564,8 @@ impl PtyManager {
                 &mut master_fd,
                 &mut slave_fd,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &winsize,
+                std::ptr::null_mut() as _,
+                (&mut winsize as *mut libc::winsize) as _,
             )
         };
         if opened != 0 {
