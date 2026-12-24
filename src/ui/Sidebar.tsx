@@ -8,6 +8,7 @@ import type {
   EnvironmentId,
   ProjectId,
   ProjectShell,
+  ThreadId,
   ThreadShell,
   ThreadStatus,
   WorkspaceMode,
@@ -45,6 +46,7 @@ import {
   resolvePiModelSelection,
   type ThreadTreeRow,
 } from "./logic";
+import { isListedSidebarThread } from "./sideChat";
 import {
   collectExistingThreadGroups,
   resolveThreadGroupColorPreset,
@@ -149,6 +151,11 @@ export interface SidebarProps {
   onOpenCommandPalette?: () => void;
   onOpenSettings?: () => void;
   onOpenProjectSettings?: (projectId: ProjectId) => void;
+  onOpenSideChat?: (input: {
+    environmentId: EnvironmentId;
+    parentThreadId: ThreadId;
+    threadId: ThreadId;
+  }) => void;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
@@ -391,6 +398,13 @@ export function Sidebar(props: SidebarProps) {
     }
     return map;
   });
+  const listedThreadsByEnv = computed(() => {
+    const map = new Map<EnvironmentId, readonly ThreadShell[]>();
+    for (const entry of entries()) {
+      map.set(entry.environmentId, entry.store.threads().filter(isListedSidebarThread));
+    }
+    return map;
+  });
   const effectiveSnoozedKeys = computed(() =>
     buildEffectiveSnoozedKeySet(threadsByEnv(), snoozeState().entries, snoozeNowMs()),
   );
@@ -456,7 +470,7 @@ export function Sidebar(props: SidebarProps) {
   const groupedProjects = computed(() =>
     buildSidebarProjectGroups({
       entries: allProjectEntries(),
-      threadsByEnv: threadsByEnv(),
+      threadsByEnv: listedThreadsByEnv(),
       preferences: orgPrefs(),
       activeEnvironmentId: props.registry.activeEnvironmentId(),
     }),
@@ -496,7 +510,7 @@ export function Sidebar(props: SidebarProps) {
     const scoped = effectiveScopedProject();
     const q = searchQuery().trim();
     const filter = threadFilter();
-    const envThreads = threadsByEnv();
+    const envThreads = listedThreadsByEnv();
     return groupedProjects().filter((group) => {
       if (
         scoped !== null &&
@@ -566,7 +580,7 @@ export function Sidebar(props: SidebarProps) {
         environmentId: entry.environmentId,
         environmentName: entry.saved.displayName,
         projects: entry.store.projects(),
-        threads: entry.store.threads(),
+        threads: entry.store.threads().filter(isListedSidebarThread),
       })),
       snoozedKeys: effectiveSnoozedKeys(),
       snoozeEntries: snoozeState().entries,
@@ -1041,6 +1055,7 @@ export function Sidebar(props: SidebarProps) {
     for (const entry of entries()) {
       if (scoped !== null && entry.environmentId !== scoped.environmentId) continue;
       for (const thread of entry.store.threads()) {
+        if (!isListedSidebarThread(thread)) continue;
         if (scoped !== null && thread.projectId !== scoped.project.id) continue;
         items.push({ environmentId: entry.environmentId, thread });
       }
@@ -1070,6 +1085,7 @@ export function Sidebar(props: SidebarProps) {
         projectTitles.set(project.id, project.title);
       }
       for (const thread of entry.store.threads()) {
+        if (!isListedSidebarThread(thread)) continue;
         if (scoped !== null && thread.projectId !== scoped.project.id) continue;
         if (thread.archivedAt !== null) continue;
         if (thread.lineage.relationshipToParent === "subagent") continue;
@@ -1934,6 +1950,7 @@ export function Sidebar(props: SidebarProps) {
         runningSubagentCount={item().runningSubagentCount}
         selection={selectionContext}
         snooze={snoozeContext}
+        onOpenSideChat={props.onOpenSideChat}
       />
     );
   };
@@ -2984,7 +3001,7 @@ export function Sidebar(props: SidebarProps) {
                     : null,
                 )}
                 orgPrefs={orgPrefs}
-                threadsByEnv={threadsByEnv}
+                threadsByEnv={listedThreadsByEnv}
                 addProjectOpen={computed(() => addProjectEnvId() === entry().environmentId)}
                 onToggleAddProject={(triggerRef) => {
                   if (addProjectEnvId() === entry().environmentId) {
@@ -3009,6 +3026,7 @@ export function Sidebar(props: SidebarProps) {
                 onSetProjectGroupingOverride={setProjectGroupingOverride}
                 selection={selectionContext}
                 snooze={snoozeContext}
+                onOpenSideChat={props.onOpenSideChat}
               />
             )}
           </Each>
@@ -3039,7 +3057,7 @@ export function Sidebar(props: SidebarProps) {
                   <GroupedProjectSection
                     registry={props.registry}
                     group={group}
-                    threadsByEnv={threadsByEnv}
+                    threadsByEnv={listedThreadsByEnv}
                     searchQuery={searchQuery}
                     threadFilter={threadFilter}
                     showEnvironmentLabels={computed(() => entries().length > 1)}
@@ -3067,6 +3085,7 @@ export function Sidebar(props: SidebarProps) {
                     onSetGroupingOverride={setProjectGroupingOverride}
                     selection={selectionContext}
                     snooze={snoozeContext}
+                    onOpenSideChat={props.onOpenSideChat}
                   />
                 )}
               </Each>
@@ -3427,6 +3446,7 @@ interface EnvironmentSectionProps {
   ) => void;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
+  onOpenSideChat?: SidebarProps["onOpenSideChat"];
 }
 
 function EnvironmentSection(props: EnvironmentSectionProps) {
@@ -3629,6 +3649,7 @@ function EnvironmentSection(props: EnvironmentSectionProps) {
                 }
                 selection={props.selection}
                 snooze={props.snooze}
+                onOpenSideChat={props.onOpenSideChat}
               />
             )}
           </Each>
@@ -3658,6 +3679,7 @@ interface ProjectSectionProps {
   onSetGroupingOverride: (selection: SidebarProjectGroupingMode | "inherit") => void;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
+  onOpenSideChat?: SidebarProps["onOpenSideChat"];
 }
 
 function ProjectSection(props: ProjectSectionProps) {
@@ -3673,7 +3695,9 @@ function ProjectSection(props: ProjectSectionProps) {
     const currentStore = store();
     if (currentStore === null) return [];
     const projectId = props.project().id;
-    return currentStore.threads().filter((thread) => thread.projectId === projectId);
+    return currentStore
+      .threads()
+      .filter((thread) => thread.projectId === projectId && isListedSidebarThread(thread));
   });
   const rows = computed(() =>
     buildSidebarThreadRows(
@@ -3890,6 +3914,7 @@ function ProjectSection(props: ProjectSectionProps) {
                   runningSubagentCount={runningSubagentsByParent().get(row().thread.id) ?? 0}
                   selection={props.selection}
                   snooze={props.snooze}
+                  onOpenSideChat={props.onOpenSideChat}
                 />
               );
             }}
@@ -3930,6 +3955,7 @@ interface GroupedProjectSectionProps {
   ) => void;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
+  onOpenSideChat?: SidebarProps["onOpenSideChat"];
 }
 
 function GroupedProjectSection(props: GroupedProjectSectionProps) {
@@ -4257,6 +4283,7 @@ function GroupedProjectSection(props: GroupedProjectSectionProps) {
                 }
                 selection={props.selection}
                 snooze={props.snooze}
+                onOpenSideChat={props.onOpenSideChat}
               />
             )}
           </Each>
@@ -4278,6 +4305,7 @@ interface ThreadRowProps {
   runningSubagentCount: number;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
+  onOpenSideChat?: SidebarProps["onOpenSideChat"];
 }
 
 function ThreadRow(props: ThreadRowProps) {
@@ -4369,6 +4397,22 @@ function ThreadRow(props: ThreadRowProps) {
     busy.set(true);
     rowError.set(null);
     try {
+      if (sideChat && props.onOpenSideChat !== undefined) {
+        const newThreadId = crypto.randomUUID();
+        await dispatchChecked(props.registry, props.environmentId, {
+          type: "threadFork",
+          sourceThreadId: thread().id,
+          newThreadId,
+          title: "Side chat",
+          sideChat: true,
+        });
+        props.onOpenSideChat({
+          environmentId: props.environmentId,
+          parentThreadId: thread().id,
+          threadId: newThreadId,
+        });
+        return;
+      }
       await props.registry.forkThread(
         props.environmentId,
         thread().id,

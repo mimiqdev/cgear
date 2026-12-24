@@ -2472,19 +2472,28 @@ async fn execute_effect(
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 };
 
-                let is_fork_first_turn = thread.lineage.relationship_to_parent
-                    == Some(ThreadRelationship::Fork)
+                let has_prior_completed_run = prior_runs
+                    .iter()
+                    .any(|r| r.id != *run_id && r.status == RunStatus::Completed);
+                let is_side_chat_first_turn = thread.side_chat
                     && acquisition.resume_native_thread_id.is_none()
-                    && !prior_runs
-                        .iter()
-                        .any(|r| r.id != *run_id && r.status == RunStatus::Completed);
+                    && !has_prior_completed_run;
+                let is_fork_first_turn = !thread.side_chat
+                    && thread.lineage.relationship_to_parent == Some(ThreadRelationship::Fork)
+                    && acquisition.resume_native_thread_id.is_none()
+                    && !has_prior_completed_run;
 
                 let pending_compaction_note = acquisition
                     .pending_compaction_note
                     .filter(|_| acquisition.resume_native_thread_id.is_none());
 
+                let expanded_prompt =
+                    crate::assistant_citations::expand_assistant_citations_for_provider(prompt);
+                let include_side_chat_context =
+                    is_side_chat_first_turn && !crate::side_chat::is_bare_slash_command(prompt);
+
                 let need_prior_items = acquisition.is_provider_switch || is_fork_first_turn;
-                let (digest, pending_merge_fork_note) = {
+                let (digest, side_chat_context, pending_merge_fork_note) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
                     let all_items = ProjectionStore::list_context_items(conn, thread_id)?;
@@ -2502,11 +2511,36 @@ async fn execute_effect(
                             &prior_items,
                             PORTABLE_HANDOFF_MAX_BYTES,
                         )
+                    } else if is_side_chat_first_turn {
+                        None
                     } else {
                         Orchestrator::format_portable_context_digest(
                             &imported,
                             PORTABLE_HANDOFF_MAX_BYTES,
                         )
+                    };
+                    let side_chat_context = if include_side_chat_context {
+                        thread.lineage.parent_thread_id.as_ref().map(|parent_id| {
+                            let parent_runs =
+                                ProjectionStore::list_runs(conn, parent_id).unwrap_or_default();
+                            let queued_run_ids: std::collections::HashSet<RunId> = parent_runs
+                                .into_iter()
+                                .filter(|r| r.status == RunStatus::Queued)
+                                .map(|r| r.id)
+                                .collect();
+                            let parent_items: Vec<TurnItem> =
+                                ProjectionStore::list_context_items(conn, parent_id)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|item| {
+                                        turn_item_run_id(item)
+                                            .is_none_or(|rid| !queued_run_ids.contains(rid))
+                                    })
+                                    .collect();
+                            crate::side_chat::make_side_chat_context(parent_id, &parent_items)
+                        })
+                    } else {
+                        None
                     };
                     let pending_merge_fork_note = if all_items.iter().any(|item| {
                         matches!(
@@ -2528,10 +2562,14 @@ async fn execute_effect(
                     } else {
                         None
                     };
-                    (digest, pending_merge_fork_note)
+                    (digest, side_chat_context, pending_merge_fork_note)
                 };
 
                 let mut sections: Vec<String> = Vec::new();
+                let mut has_labeled_context = false;
+                if let Some(context) = side_chat_context {
+                    sections.push(context);
+                }
                 if let Some(digest) = digest {
                     let header = if acquisition.is_provider_switch {
                         "[Context handoff from previous provider session]"
@@ -2541,33 +2579,36 @@ async fn execute_effect(
                         "[Conversation from previous environment]"
                     };
                     sections.push(format!("{header}\n{digest}"));
+                    has_labeled_context = true;
                 }
                 if let Some(compaction_note) = pending_compaction_note {
                     sections.push(format!(
                         "[Context summary from previous compaction]\n{compaction_note}"
                     ));
+                    has_labeled_context = true;
                 }
                 if let Some(merge_note) = pending_merge_fork_note {
                     sections.push(format!(
                         "[Context handoff from merged fork]\n{merge_note}"
                     ));
+                    has_labeled_context = true;
                 }
                 let output_note = run
                     .output_schema
                     .as_ref()
                     .map(crate::run_output::output_instructions);
                 let effective_prompt = if sections.is_empty() && output_note.is_none() {
-                    prompt.clone()
+                    expanded_prompt
                 } else {
-                    if !sections.is_empty() {
+                    if has_labeled_context {
                         let request_header = if is_fork_first_turn && !acquisition.is_provider_switch {
                             "[New request]"
                         } else {
                             "[Current request]"
                         };
-                        sections.push(format!("{request_header}\n{prompt}"));
+                        sections.push(format!("{request_header}\n{expanded_prompt}"));
                     } else {
-                        sections.push(prompt.clone());
+                        sections.push(expanded_prompt);
                     }
                     if let Some(note) = output_note {
                         sections.push(note);

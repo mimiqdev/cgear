@@ -411,6 +411,26 @@ test("server-backed snooze, unread, side chat, limit recovery, and queued model 
     ),
   ).toBe(false);
 
+  const treeRows = buildThreadTreeRows(
+    [
+      thread({ id: "parent", title: "Parent" }),
+      thread({
+        id: "side-child",
+        title: "Side chat",
+        sideChat: true,
+        lineage: { parentThreadId: "parent", relationshipToParent: "fork", rootThreadId: "parent" },
+      }),
+      thread({
+        id: "fork-child",
+        title: "Fork",
+        lineage: { parentThreadId: "parent", relationshipToParent: "fork", rootThreadId: "parent" },
+      }),
+    ],
+    "",
+    true,
+  );
+  expect(treeRows.map((row) => row.thread.id)).toEqual(["parent", "fork-child"]);
+
   const recoveryUpcoming = formatLimitRecoveryNotice(
     {
       failedRunId: "r1",

@@ -7,7 +7,7 @@ import { type Accessor, type InputRef, cleanup, computed, effect, keymap, signal
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "nsh/desktop";
 
-import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
+import type { EnvironmentId, ProjectId, ThreadId, ThreadShell, TurnItemId } from "../contracts";
 import type { ClientRegistry, DesktopUpdater, LocalBackendManager } from "../runtime";
 import { clientRegistry, desktopUpdater as defaultDesktopUpdater } from "../runtime";
 import {
@@ -47,16 +47,23 @@ import { PairingDialog } from "./PairingDialog";
 import { RightPanel } from "./RightPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
-import { PendingAssistantCitationBar } from "./AssistantCitation";
+import { PendingAssistantCitationsBar } from "./AssistantCitation";
 import {
   assistantCitationContextKey,
-  assistantCitationToPendingQuote,
+  formatAssistantCitationsForPrompt,
   pruneCitationsForEnvironment,
   resolveAssistantCitationSourceStatus,
+  serializeAssistantCitation,
   withAssistantCitationComment,
   type AssistantCitation,
   type AssistantCitationJumpRequest,
 } from "./assistantCitations";
+import {
+  formatSideChatThreadReference,
+  resolveSideChatDisabledReason,
+  resolveThreadOpenRoute,
+} from "./sideChat";
+import { createSideChatController } from "./useSideChat";
 import { Timeline, type QuotedSnippet } from "./Timeline";
 import { UiIcon, UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
@@ -411,87 +418,189 @@ export function Workspace(props: WorkspaceProps) {
   });
   const requestedTerminal = signal<string | null>(null);
   const requestedSubagent = signal<{ threadId: ThreadId | null } | null>(null);
+  const requestedSideChat = signal<{
+    threadId: ThreadId;
+    initialDraft?: string;
+    initialCitation?: AssistantCitation;
+    nonce: number;
+  } | null>(null);
+  let sideChatRequestNonce = 0;
+  const sideChatErrorBanner = signal<string | null>(null);
   const requestedPullRequest = signal<{ nonce: number } | null>(null);
   const requestedChanges = signal<{ nonce: number } | null>(null);
   const createPrRequestNonce = signal(0);
   const requestedItemId = signal<TurnItemId | null>(null);
   let citationActivationCounter = 0;
-  const citationsByContext = signal<Record<string, AssistantCitation>>({});
+  const citationsByContext = signal<Record<string, AssistantCitation[]>>({});
   const plainQuote = signal<QuotedSnippet | null>(null);
   const requestedCitation = signal<AssistantCitationJumpRequest | null>(null);
-  const citationEditorOpen = signal(false);
+  const citationEditorIndex = signal<number | null>(null);
+  const citationEditorOpen = computed(() => citationEditorIndex() !== null);
+  const composerSendNonce = signal(0);
 
   const activeCitationContext = computed(() =>
     assistantCitationContextKey(registry.activeEnvironmentId(), registry.activeThreadId()),
   );
-  const activeCitation = computed<AssistantCitation | null>(() => {
+  const activeCitations = computed<AssistantCitation[]>(() => {
     const key = activeCitationContext();
-    if (key === null) return null;
-    return citationsByContext()[key] ?? null;
+    if (key === null) return [];
+    return citationsByContext()[key] ?? [];
   });
-  const pendingQuote = computed<(QuotedSnippet & { onConsumed?: () => void }) | null>(() => {
-    const citation = activeCitation();
-    const key = activeCitationContext();
-    if (citation !== null && key !== null) return {
-      ...assistantCitationToPendingQuote(citation),
-      onConsumed: () => {
-        // A late receipt can consume only the exact revision that was sent.
-        if (citationsByContext()[key] !== citation) return;
-        if (activeCitationContext() === key) return clearActiveQuote();
-        citationsByContext.update(prev => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
-      },
-    };
-    return plainQuote();
-  });
-  const activeCitationSourceStatus = computed(() => {
-    const citation = activeCitation();
-    if (citation === null) return "missing" as const;
-    const store = registry.activeStore();
-    const detail = store?.getThreadDetail(citation.threadId) ?? null;
-    return resolveAssistantCitationSourceStatus(
-      citation,
-      detail?.items ?? [],
-      detail?.hasEarlierItems === true,
-    );
+  const pendingQuote = computed<(QuotedSnippet & { onConsumed?: () => void }) | null>(() =>
+    plainQuote(),
+  );
+  const activeCitationSourceStatuses = computed(() => {
+    const statuses: Record<string, ReturnType<typeof resolveAssistantCitationSourceStatus>> = {};
+    for (const citation of activeCitations()) {
+      const store = registry.getStore(citation.environmentId) ?? registry.activeStore();
+      const detail = store?.getThreadDetail(citation.threadId) ?? null;
+      statuses[serializeAssistantCitation(citation)] = resolveAssistantCitationSourceStatus(
+        citation,
+        detail?.items ?? [],
+        detail?.hasEarlierItems === true,
+      );
+    }
+    return statuses;
   });
 
-  const setActiveCitation = (citation: AssistantCitation) => {
+  const findThreadShell = (envId: EnvironmentId, threadId: ThreadId): ThreadShell | null => {
+    const store = registry.getStore(envId);
+    if (store === undefined || store === null) return null;
+    return store.threads().find((entry) => entry.id === threadId) ?? null;
+  };
+
+  const addActiveCitation = (
+    citation: AssistantCitation,
+    options?: { openComment?: boolean },
+  ) => {
     const key = assistantCitationContextKey(citation.environmentId, citation.threadId);
     if (key === null) return;
     if (key === activeCitationContext()) {
       plainQuote.set(null);
     }
-    citationsByContext.update((prev) => ({ ...prev, [key]: citation }));
+    const serialized = serializeAssistantCitation(citation);
+    let targetIndex = 0;
+    citationsByContext.update((prev) => {
+      const existing = prev[key] ?? [];
+      const dupIdx = existing.findIndex((entry) => serializeAssistantCitation(entry) === serialized);
+      if (dupIdx !== -1) {
+        targetIndex = dupIdx;
+        return prev;
+      }
+      targetIndex = existing.length;
+      return { ...prev, [key]: [...existing, citation] };
+    });
+    if (options?.openComment === true && key === activeCitationContext()) {
+      citationEditorIndex.set(targetIndex);
+    }
+  };
+
+  const removeActiveCitationAt = (index: number) => {
+    const key = activeCitationContext();
+    if (key === null) return;
+    citationsByContext.update((prev) => {
+      const current = prev[key] ?? [];
+      if (index < 0 || index >= current.length) return prev;
+      const nextList = current.filter((_, idx) => idx !== index);
+      const next = { ...prev };
+      if (nextList.length === 0) delete next[key];
+      else next[key] = nextList;
+      return next;
+    });
+    const openIdx = citationEditorIndex();
+    if (openIdx === index) citationEditorIndex.set(null);
+    else if (openIdx !== null && openIdx > index) citationEditorIndex.set(openIdx - 1);
+  };
+
+  const consumeActiveCitations = (consumed: readonly AssistantCitation[]) => {
+    const key = activeCitationContext();
+    if (key === null || consumed.length === 0) return;
+    const consumedSet = new Set(consumed.map(serializeAssistantCitation));
+    citationsByContext.update((prev) => {
+      const current = prev[key] ?? [];
+      const remaining = current.filter((entry) => !consumedSet.has(serializeAssistantCitation(entry)));
+      const next = { ...prev };
+      if (remaining.length === 0) delete next[key];
+      else next[key] = remaining;
+      return next;
+    });
+    citationEditorIndex.set(null);
   };
 
   const clearActiveQuote = () => {
-    const key = activeCitationContext();
-    if (key !== null && key in citationsByContext()) {
-      citationsByContext.update((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-    }
     plainQuote.set(null);
     requestedCitation.set(null);
-    citationEditorOpen.set(false);
   };
 
-  const updateActiveCitationComment = (comment: string) => {
+  const updateActiveCitationComment = (index: number, comment: string) => {
     const key = activeCitationContext();
-    const current = activeCitation();
-    if (key === null || current === null) return;
-    const updated = withAssistantCitationComment(current, comment);
-    citationsByContext.update((prev) => ({ ...prev, [key]: updated }));
+    if (key === null) return;
+    citationsByContext.update((prev) => {
+      const current = prev[key] ?? [];
+      const target = current[index];
+      if (target === undefined) return prev;
+      const nextList = current.slice();
+      nextList[index] = withAssistantCitationComment(target, comment);
+      return { ...prev, [key]: nextList };
+    });
+  };
+
+  const openSideChatTabInInspector = (input: {
+    threadId: ThreadId;
+    initialDraft?: string;
+    initialCitation?: AssistantCitation;
+  }) => {
+    sideChatRequestNonce += 1;
+    requestedSideChat.set({
+      threadId: input.threadId,
+      ...(input.initialDraft !== undefined ? { initialDraft: input.initialDraft } : {}),
+      ...(input.initialCitation !== undefined ? { initialCitation: input.initialCitation } : {}),
+      nonce: sideChatRequestNonce,
+    });
+    openInspector();
+  };
+
+  const openThreadWithSideChatRoute = (
+    envId: EnvironmentId,
+    threadId: ThreadId,
+    itemId?: TurnItemId | null,
+  ) => {
+    const targetShell = findThreadShell(envId, threadId);
+    if (targetShell !== null) {
+      const route = resolveThreadOpenRoute(targetShell);
+      const parentShell =
+        route.openSideChatId !== null ? findThreadShell(envId, route.targetThreadId) : targetShell;
+      registry.selectEnvironmentProjectThread(
+        envId,
+        parentShell?.projectId ?? targetShell.projectId,
+        route.targetThreadId,
+      );
+      if (route.openSideChatId !== null) {
+        openSideChatTabInInspector({ threadId: route.openSideChatId });
+        return;
+      }
+    }
+    if (itemId !== undefined && itemId !== null) {
+      requestedItemId.set(itemId);
+    }
   };
 
   const jumpToCitationSource = (citation: AssistantCitation) => {
     citationActivationCounter += 1;
+    const envId = citation.environmentId;
+    const targetShell = findThreadShell(envId, citation.threadId);
+    if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
+      openThreadWithSideChatRoute(envId, targetShell.id);
+      return;
+    }
+    if (
+      registry.activeEnvironmentId() !== envId ||
+      registry.activeThreadId() !== citation.threadId
+    ) {
+      if (targetShell !== null) {
+        registry.selectEnvironmentProjectThread(envId, targetShell.projectId, targetShell.id);
+      }
+    }
     requestedCitation.set({ citation, activation: citationActivationCounter });
   };
 
@@ -512,7 +621,8 @@ export function Workspace(props: WorkspaceProps) {
     registry.activeThreadId();
     plainQuote.set(null);
     requestedCitation.set(null);
-    citationEditorOpen.set(false);
+    citationEditorIndex.set(null);
+    sideChatErrorBanner.set(null);
   });
   let previousEnvironments = new Set<string>();
   effect(() => {
@@ -846,6 +956,73 @@ export function Workspace(props: WorkspaceProps) {
     const detail = store.activeThreadDetail();
     if (detail !== null && detail.thread.id === threadId) return detail.thread;
     return store.threads().find((thread) => thread.id === threadId) ?? null;
+  });
+
+  const sideChatDisabledReason = computed(() =>
+    resolveSideChatDisabledReason(activeThread()),
+  );
+  const sideChatAvailable = computed(
+    () => activeThread() !== null && sideChatDisabledReason() === null,
+  );
+  const sideChatController = createSideChatController({
+    registry,
+    getParentRef: () => {
+      const environmentId = registry.activeEnvironmentId();
+      const thread = activeThread();
+      if (environmentId === null || thread === null) return null;
+      return { environmentId, threadId: thread.id };
+    },
+    readSettings: () => {
+      const thread = activeThread();
+      return {
+        runtimeMode: thread?.runtimeMode,
+        modelSelection: thread?.modelSelection ?? undefined,
+      };
+    },
+    onOpenSideChatTab: (target) => {
+      sideChatErrorBanner.set(null);
+      openSideChatTabInInspector({
+        threadId: target.threadId,
+        initialDraft: target.initialDraft,
+        initialCitation: target.initialCitation,
+      });
+    },
+    onError: (message) => {
+      sideChatErrorBanner.set(message);
+    },
+  });
+
+  const handleAddSideChatToParent = (sideThread: ThreadShell) => {
+    const envId = registry.activeEnvironmentId();
+    const mainThread = activeThread();
+    if (envId === null || mainThread === null) return;
+    const reference = formatSideChatThreadReference(sideThread);
+    const currentDraft = registry.getDraft(envId, mainThread.id);
+    if (currentDraft.includes(reference)) {
+      focusedEditor?.focus();
+      return;
+    }
+    const separator =
+      currentDraft.trim() === "" ? "" : currentDraft.endsWith("\n") ? "\n" : "\n\n";
+    void registry.setDraft(envId, mainThread.id, `${currentDraft}${separator}${reference}\n`);
+    focusedEditor?.focus();
+  };
+
+  effect(() => {
+    const envId = registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (
+      envId !== null &&
+      thread !== null &&
+      thread.sideChat === true &&
+      thread.lineage.parentThreadId
+    ) {
+      const parentShell = findThreadShell(envId, thread.lineage.parentThreadId);
+      if (parentShell !== null) {
+        registry.selectEnvironmentProjectThread(envId, parentShell.projectId, parentShell.id);
+        openSideChatTabInInspector({ threadId: thread.id });
+      }
+    }
   });
 
   const activeProject = computed(() => {
@@ -1231,6 +1408,13 @@ export function Workspace(props: WorkspaceProps) {
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
                 titleBarLeftInset={titleBarInsets().sidebarLeftInset}
+                onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
+                  const parent = findThreadShell(environmentId, parentThreadId);
+                  if (parent !== null) {
+                    registry.selectEnvironmentProjectThread(environmentId, parent.projectId, parent.id);
+                  }
+                  openSideChatTabInInspector({ threadId });
+                }}
               />
             </If>
           </View>
@@ -1356,25 +1540,41 @@ export function Workspace(props: WorkspaceProps) {
             </If>
 
             <If when={registry.initialized() && activeThread() !== null}>
+              <If when={sideChatErrorBanner() !== null}>
+                <View
+                  testID="workspace-side-chat-error"
+                  class="shrink-0 flex-row items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-1.5"
+                >
+                  <Text class="flex-1 text-xs text-red-700 dark:text-red-300">
+                    {sideChatErrorBanner() ?? ""}
+                  </Text>
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
+                    accessibilityLabel="Dismiss side chat error"
+                    onPress={() => sideChatErrorBanner.set(null)}
+                  />
+                </View>
+              </If>
               <Timeline
                 registry={registry}
                 onOpenThread={openSubagentInInspector}
                 onOpenFile={openFileInInspector}
                 focusedEditor={() => focusedEditor}
                 onQuoteText={(quote) => {
-                  const key = activeCitationContext();
-                  if (key !== null && key in citationsByContext()) {
-                    citationsByContext.update((prev) => {
-                      const next = { ...prev };
-                      delete next[key];
-                      return next;
-                    });
-                  }
-                  citationEditorOpen.set(false);
+                  citationEditorIndex.set(null);
                   plainQuote.set(quote);
                 }}
                 citationEditorOpen={citationEditorOpen()}
-                onQuoteCitation={setActiveCitation}
+                onQuoteCitation={addActiveCitation}
+                onAskInSideChat={
+                  sideChatAvailable()
+                    ? (citation) => {
+                        void sideChatController.openDraft({ citation });
+                      }
+                    : undefined
+                }
+                onJumpToCitation={jumpToCitationSource}
                 requestedItemId={requestedItemId()}
                 onClearRequestedItem={() => requestedItemId.set(null)}
                 requestedCitation={requestedCitation()}
@@ -1384,20 +1584,23 @@ export function Workspace(props: WorkspaceProps) {
                 <MainSubagentStatus registry={registry} />
               </If>
               <ApprovalBar registry={registry} />
-              <If when={activeCitation()}>
-                {(citation) => (
-                  <PendingAssistantCitationBar
-                    citation={citation()}
-                    sourceStatus={activeCitationSourceStatus()}
-                    editorOpen={citationEditorOpen()}
-                    onEditorOpenChange={(open) => citationEditorOpen.set(open)}
-                    onJumpToSource={jumpToCitationSource}
-                    onSaveComment={updateActiveCitationComment}
-                    onCopyCitation={writeCitationToClipboard}
-                    onRemove={clearActiveQuote}
-                    onRestoreFocus={() => focusedEditor?.focus()}
-                  />
-                )}
+              <If when={activeCitations().length > 0}>
+                <PendingAssistantCitationsBar
+                  citations={activeCitations()}
+                  sourceStatuses={activeCitationSourceStatuses()}
+                  activeEditorIndex={citationEditorIndex()}
+                  onActiveEditorIndexChange={(idx) => citationEditorIndex.set(idx)}
+                  onJumpToSource={jumpToCitationSource}
+                  onSaveComment={updateActiveCitationComment}
+                  onSaveAndSendComment={(index, comment) => {
+                    updateActiveCitationComment(index, comment);
+                    citationEditorIndex.set(null);
+                    composerSendNonce.update((n) => n + 1);
+                  }}
+                  onCopyCitation={writeCitationToClipboard}
+                  onRemove={removeActiveCitationAt}
+                  onRestoreFocus={() => focusedEditor?.focus()}
+                />
               </If>
               <ChatComposer
                 registry={registry}
@@ -1405,6 +1608,23 @@ export function Workspace(props: WorkspaceProps) {
                 onEditorFocus={(editor) => { focusedEditor = editor; }}
                 pendingQuote={pendingQuote()}
                 onClearQuote={clearActiveQuote}
+                pendingCitations={activeCitations()}
+                onCitationsConsumed={consumeActiveCitations}
+                onSideChat={({ prompt, citations }) => {
+                  if (prompt === "" && (citations?.length ?? 0) > 0) {
+                    return sideChatController.openDraft({ citation: citations![0]! });
+                  }
+                  const finalPrompt =
+                    citations && citations.length > 0
+                      ? formatAssistantCitationsForPrompt(citations, prompt)
+                      : prompt;
+                  return sideChatController.open(
+                    finalPrompt !== "" ? { prompt: finalPrompt } : undefined,
+                  );
+                }}
+                sideChatAvailable={sideChatAvailable()}
+                sideChatDisabledReason={sideChatDisabledReason()}
+                sendRequestNonce={composerSendNonce()}
               />
             </If>
 
@@ -1478,6 +1698,12 @@ export function Workspace(props: WorkspaceProps) {
                 onTerminalOpened={() => requestedTerminal.set(null)}
                 requestedSubagent={requestedSubagent()}
                 onClearRequestedSubagent={() => requestedSubagent.set(null)}
+                requestedSideChat={requestedSideChat()}
+                onClearRequestedSideChat={() => requestedSideChat.set(null)}
+                onAddSideChat={() => void sideChatController.open()}
+                sideChatAvailable={sideChatAvailable()}
+                sideChatDisabledReason={sideChatDisabledReason()}
+                onAddSideChatToParent={handleAddSideChatToParent}
                 requestedPullRequest={requestedPullRequest()}
                 onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
                 requestedChanges={requestedChanges()}
@@ -1532,6 +1758,14 @@ export function Workspace(props: WorkspaceProps) {
               onCollapseSidebar={() => closeMobileSidebar(true)}
               onResetSidebarWidth={resetSidebarWidth}
               titleBarLeftInset={expandedSidebarLeftInset()}
+              onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
+                closeMobileSidebar(false);
+                const parent = findThreadShell(environmentId, parentThreadId);
+                if (parent !== null) {
+                  registry.selectEnvironmentProjectThread(environmentId, parent.projectId, parent.id);
+                }
+                openSideChatTabInInspector({ threadId });
+              }}
             />
           </View>
           <Button
@@ -1594,6 +1828,12 @@ export function Workspace(props: WorkspaceProps) {
               onTerminalOpened={() => requestedTerminal.set(null)}
               requestedSubagent={requestedSubagent()}
               onClearRequestedSubagent={() => requestedSubagent.set(null)}
+              requestedSideChat={requestedSideChat()}
+              onClearRequestedSideChat={() => requestedSideChat.set(null)}
+              onAddSideChat={() => void sideChatController.open()}
+              sideChatAvailable={sideChatAvailable()}
+              sideChatDisabledReason={sideChatDisabledReason()}
+              onAddSideChatToParent={handleAddSideChatToParent}
               requestedPullRequest={requestedPullRequest()}
               onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
               requestedChanges={requestedChanges()}
@@ -1639,6 +1879,11 @@ export function Workspace(props: WorkspaceProps) {
         onOpenAddProject={openAddProject}
         onCreateScratchProject={createScratchProject}
         onSelectSearchHit={(envId, projectId, threadId, itemId) => {
+          const targetShell = findThreadShell(envId, threadId);
+          if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
+            openThreadWithSideChatRoute(envId, threadId, itemId);
+            return;
+          }
           registry.selectEnvironmentProjectThread(envId, projectId, threadId);
           requestedItemId.set(itemId);
         }}

@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS threads (
     unread_override INTEGER NOT NULL DEFAULT 0,
     tags_json TEXT NOT NULL DEFAULT '[]',
     group_json TEXT,
-    side_chat INTEGER NOT NULL DEFAULT 0
+    side_chat INTEGER NOT NULL DEFAULT 0,
+    side_chat_context_thread_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS thread_settlements (

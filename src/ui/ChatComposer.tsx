@@ -116,7 +116,12 @@ import {
   toStashedAttachment,
 } from "./composerDraftState";
 import { ImagePreviewDialog, type ImagePreviewItem } from "./ImagePreviewDialog";
+import {
+  formatAssistantCitationsForPrompt,
+  type AssistantCitation,
+} from "./assistantCitations";
 import { UiButton, UiErrorBanner } from "./primitives";
+import { parseSideChatCommand } from "./sideChat";
 
 export interface ChatComposerProps {
   onOpenFile?: (path: string) => void;
@@ -125,6 +130,15 @@ export interface ChatComposerProps {
   embedded?: boolean;
   pendingQuote?: { text: string; author: string; onConsumed?: () => void } | null;
   onClearQuote?: () => void;
+  pendingCitations?: readonly AssistantCitation[];
+  onCitationsConsumed?: (citations: readonly AssistantCitation[]) => void;
+  onSideChat?: (input: {
+    prompt: string;
+    citations?: readonly AssistantCitation[];
+  }) => Promise<boolean>;
+  sideChatAvailable?: boolean;
+  sideChatDisabledReason?: string | null;
+  sendRequestNonce?: number;
   onEditorFocus?: (editor: InputRef | null) => void;
 }
 
@@ -734,6 +748,7 @@ export function ChatComposer(props: ChatComposerProps) {
     if (untracked(() => draftKey()) !== key || stored !== untracked(() => draft())) {
       draft.set(stored);
       draftKey.set(key);
+      activeRowSetDraft?.(stored);
       composerSelection.set(null);
     }
   });
@@ -906,11 +921,18 @@ export function ChatComposer(props: ChatComposerProps) {
     return thread.status === "running" || thread.status === "waiting_approval";
   });
   const hasContent = computed(
-    () => draft().trim() !== "" || attachments().length > 0,
+    () =>
+      draft().trim() !== "" ||
+      attachments().length > 0 ||
+      (props.pendingCitations?.length ?? 0) > 0,
   );
   const promptLengthValidation = computed(() => {
     const quote = props.pendingQuote?.text;
-    return getPromptLengthValidation((quote?.trim() ? formatQuotedPrefix(quote) : "") + draft().trim());
+    const baseText = (quote?.trim() ? formatQuotedPrefix(quote) : "") + draft().trim();
+    const citations = props.pendingCitations ?? [];
+    const combined =
+      citations.length > 0 ? formatAssistantCitationsForPrompt(citations, baseText) : baseText;
+    return getPromptLengthValidation(combined);
   });
   const composerAttachmentBlockReason = computed(() => {
     const list = attachments();
@@ -1148,8 +1170,12 @@ export function ChatComposer(props: ChatComposerProps) {
         thread: activeThread(),
         runs: detail()?.runs ?? [],
         attachmentCount: attachments().length,
-        hasPendingQuote: pendingQuote !== null && pendingQuote.text.trim() !== "",
+        hasPendingQuote:
+          (pendingQuote !== null && pendingQuote.text.trim() !== "") ||
+          (props.pendingCitations?.length ?? 0) > 0,
         effectiveRunningMode: effectiveRunningMode(),
+        sideChatAvailable: props.sideChatAvailable,
+        sideChatDisabledReason: props.sideChatDisabledReason,
       },
       trigger,
     );
@@ -1385,7 +1411,12 @@ export function ChatComposer(props: ChatComposerProps) {
     // Preserve leading code indentation; drop trailing whitespace only (mirrors upstream).
     const quote = props.pendingQuote;
     const prefix = quote?.text.trim() ? formatQuotedPrefix(quote.text) : "";
-    const prompt = (prefix + rawPrompt).trimEnd();
+    const citations = props.pendingCitations ?? [];
+    const combinedPrompt =
+      citations.length > 0
+        ? formatAssistantCitationsForPrompt(citations, prefix + rawPrompt)
+        : prefix + rawPrompt;
+    const prompt = combinedPrompt.trimEnd();
     const currentAttachments = snapshot.attachments.slice();
     const currentStatuses = { ...snapshot.attachmentStatuses };
     const currentPendingImages = snapshot.pendingImages;
@@ -2561,6 +2592,7 @@ export function ChatComposer(props: ChatComposerProps) {
     contextKey: string;
     clearDraftText: boolean;
     consumedQuote: ChatComposerProps["pendingQuote"];
+    consumedCitations?: readonly AssistantCitation[];
   }) => {
     const environmentId = target?.environmentId ?? props.registry.activeEnvironmentId();
     const threadId = target?.threadId ?? targetThreadId();
@@ -2617,6 +2649,9 @@ export function ChatComposer(props: ChatComposerProps) {
     const consumed = target?.consumedQuote;
     if (consumed?.onConsumed) consumed.onConsumed();
     else if (isCurrent && consumed && props.pendingQuote === consumed) props.onClearQuote?.();
+    if (target?.consumedCitations && target.consumedCitations.length > 0) {
+      props.onCitationsConsumed?.(target.consumedCitations);
+    }
 
     if (shouldClearDraftText && environmentId !== null && threadId !== null) {
       void props.registry.clearDraft(environmentId, threadId).catch(() => undefined);
@@ -2701,8 +2736,67 @@ export function ChatComposer(props: ChatComposerProps) {
     const text = draft().trim();
     if (pendingImages() > 0) return;
     const currentAttachments = attachments();
-    if (kind === "steer" && text === "") return;
-    if (kind !== "steer" && text === "" && currentAttachments.length === 0) return;
+    const currentCitations = (props.pendingCitations ?? []).slice();
+    if (kind === "steer" && text === "" && currentCitations.length === 0) return;
+    if (
+      kind !== "steer" &&
+      text === "" &&
+      currentAttachments.length === 0 &&
+      currentCitations.length === 0
+    ) {
+      return;
+    }
+
+    const sideChatCommand =
+      currentAttachments.length === 0 ? parseSideChatCommand(text) : null;
+    if (sideChatCommand !== null) {
+      const environmentId = props.registry.activeEnvironmentId();
+      const thread = activeThread();
+      if (environmentId === null || thread === null) return;
+      if (props.sideChatDisabledReason !== undefined && props.sideChatDisabledReason !== null) {
+        error.set(props.sideChatDisabledReason);
+        return;
+      }
+      if (props.onSideChat !== undefined) {
+        const originKey = composerContextKey(environmentId, thread.id);
+        const originDraftRaw = draft();
+        const pendingQuote = props.pendingQuote ?? null;
+        const quotePrefix =
+          pendingQuote !== null && pendingQuote.text.trim() !== ""
+            ? formatQuotedPrefix(pendingQuote.text)
+            : "";
+        const sidePrompt = `${quotePrefix}${sideChatCommand.prompt}`.trim();
+        error.set(null);
+        setContextBusy(originKey, "send");
+        try {
+          const started = await props.onSideChat({
+            prompt: sidePrompt,
+            ...(currentCitations.length > 0 ? { citations: currentCitations } : {}),
+          });
+          if (started) {
+            const draftUnchanged =
+              (currentComposerKey() === originKey
+                ? draft()
+                : props.registry.getDraft(environmentId, thread.id)) === originDraftRaw;
+            clearComposer(true, {
+              environmentId,
+              threadId: thread.id,
+              contextKey: originKey,
+              clearDraftText: draftUnchanged,
+              consumedQuote: pendingQuote,
+              consumedCitations: currentCitations,
+            });
+          }
+        } catch (actionError) {
+          if (currentComposerKey() === originKey) {
+            error.set(describeError(actionError));
+          }
+        } finally {
+          setContextBusy(originKey, null);
+        }
+        return;
+      }
+    }
 
     const lengthCheck = promptLengthValidation();
     if (lengthCheck.level === "error" && lengthCheck.message !== null) {
@@ -2740,7 +2834,11 @@ export function ChatComposer(props: ChatComposerProps) {
       pendingQuote !== null && pendingQuote.text.trim() !== ""
         ? formatQuotedPrefix(pendingQuote.text)
         : "";
-    const outgoingText = `${quotePrefix}${text}`;
+    const baseOutgoingText = `${quotePrefix}${text}`;
+    const outgoingText =
+      currentCitations.length > 0
+        ? formatAssistantCitationsForPrompt(currentCitations, baseOutgoingText)
+        : baseOutgoingText;
     error.set(null);
     setContextBusy(originKey, kind);
     try {
@@ -2766,6 +2864,7 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
+          consumedCitations: currentCitations,
         });
       } else if (kind === "steer") {
         const targetRunId =
@@ -2794,6 +2893,7 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
+          consumedCitations: currentCitations,
         });
       } else {
         await dispatchChecked(props.registry, environmentId, {
@@ -2817,6 +2917,7 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
+          consumedCitations: currentCitations,
         });
       }
     } catch (actionError) {
@@ -3393,9 +3494,13 @@ export function ChatComposer(props: ChatComposerProps) {
     if (imeComposing()) return;
     if (mentionMenuOpen()) return acceptMention();
     if (!canSend()) return;
+    if (attachments().length === 0 && parseSideChatCommand(draft().trim()) !== null) {
+      void runAction("send");
+      return;
+    }
     if (running()) {
       const mode = effectiveRunningMode();
-      if (mode === "steer" && draft().trim() !== "") {
+      if (mode === "steer" && (draft().trim() !== "" || (props.pendingCitations?.length ?? 0) > 0)) {
         void runAction("steer");
       } else {
         void runAction("queue");
@@ -3404,6 +3509,20 @@ export function ChatComposer(props: ChatComposerProps) {
       void runAction("send");
     }
   };
+
+  let lastHandledSendNonce = props.sendRequestNonce ?? 0;
+  effect(() => {
+    const nonce = props.sendRequestNonce ?? 0;
+    if (nonce <= lastHandledSendNonce) return;
+    lastHandledSendNonce = nonce;
+    if (!canSend()) return;
+    if (running()) {
+      const mode = effectiveRunningMode();
+      void runAction(mode === "steer" ? "steer" : "queue");
+    } else {
+      void runAction("send");
+    }
+  });
 
   return (
     <View
@@ -4858,12 +4977,18 @@ export function ChatComposer(props: ChatComposerProps) {
                   busyAction() !== null ||
                   pendingImages() > 0 ||
                   promptLengthValidation().level === "error" ||
-                  (effectiveRunningMode() === "steer" ? draft().trim() === "" : !hasContent())
+                  (effectiveRunningMode() === "steer"
+                    ? draft().trim() === "" && (props.pendingCitations?.length ?? 0) === 0
+                    : !hasContent())
                 }
                 accessibilityLabel={sendHint().primaryLabel}
-                onPress={() =>
-                  void runAction(effectiveRunningMode() === "steer" ? "steer" : "queue")
-                }
+                onPress={() => {
+                  if (attachments().length === 0 && parseSideChatCommand(draft().trim()) !== null) {
+                    void runAction("send");
+                    return;
+                  }
+                  void runAction(effectiveRunningMode() === "steer" ? "steer" : "queue");
+                }}
                 testID={
                   effectiveRunningMode() === "steer" ? "composer-steer" : "composer-queue"
                 }

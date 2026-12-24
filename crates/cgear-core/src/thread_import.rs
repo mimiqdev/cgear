@@ -121,7 +121,7 @@ impl Orchestrator {
                 worktree_repositories: Vec::new(), workspace_mode: Some(WorkspaceMode::Shared), link_origin: None,
                 output_schema: None,
             };
-            let mut commit = match build_command(tx, create, mode, None, None, &mut None, None)? {
+            let mut commit = match build_command(tx, create, mode, None, None, &mut Vec::new(), None)? {
                 CommandDecision::Commit(commit) => commit,
                 CommandDecision::Reject {error, ..} => anyhow::bail!("{error}"),
                 _ => anyhow::bail!("unexpected create receipt"),

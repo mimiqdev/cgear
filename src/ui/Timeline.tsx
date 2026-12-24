@@ -1,9 +1,18 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import { FileReadResult } from "./FileReadResult";
 import { fileReadExcerpt } from "./fileReadExcerpt";
-import type { Accessor, ScrollEvent, ScrollRef, ViewRef } from "nsh";
+import type { Accessor, Bounds, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
-import { Button, Collapsible, Dialog, Input } from "nsh/base";
+import {
+  Button,
+  Collapsible,
+  Dialog,
+  Input,
+  TextView,
+  type TextViewRange,
+  type TextViewRef,
+  type TextViewSelectionEvent,
+} from "nsh/base";
 
 import type {
   ChatAttachment,
@@ -47,12 +56,19 @@ import { TimelineMinimap } from "./TimelineMinimap";
 import { isSafeMarkdownLinkUrl, type HtmlPreviewRequest } from "./markdownExtensionsLogic";
 import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
 import {
+  ASSISTANT_CITATION_HIGHLIGHT_TOTAL_MS,
+  AssistantCitationEmbed,
+  AssistantSelectionToolbar,
+} from "./AssistantCitation";
+import {
   assistantCitationToPendingQuote,
   createAssistantCitationFromMessage,
   createAssistantCitationFromSelection,
   decodeAssistantCitationSourceTestId,
   encodeAssistantCitationSourceTestId,
   findAssistantCitationText,
+  findExactCitationUtf16Range,
+  splitTextWithAssistantCitations,
   type AssistantCitation,
   type AssistantCitationJumpRequest,
 } from "./assistantCitations";
@@ -72,7 +88,9 @@ export interface TimelineProps {
   onOpenFile?: (path: string, line?: number) => void;
   focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
-  onQuoteCitation?: (citation: AssistantCitation) => void;
+  onQuoteCitation?: (citation: AssistantCitation, options?: { openComment?: boolean }) => void;
+  onAskInSideChat?: (citation: AssistantCitation) => void;
+  onJumpToCitation?: (citation: AssistantCitation) => void;
   requestedItemId?: TurnItemId | null;
   onClearRequestedItem?: () => void;
   onOpenThread?: (threadId: ThreadId | null) => void;
@@ -439,6 +457,34 @@ interface SelectionQuoteState {
   citation: AssistantCitation | null;
 }
 
+interface AssistantSelectionSnapshot {
+  text: string;
+  citation: AssistantCitation;
+  pageBounds: Bounds;
+  messageId: TurnItemId;
+  segmentIndex: number;
+  start: number;
+}
+
+interface CitationTextHighlight {
+  messageId: TurnItemId;
+  segmentIndex: number;
+  range: TextViewRange;
+}
+
+const CITATION_SEARCH_HIGHLIGHT_CLASSES = {
+  searchMatch: "rounded-sm bg-amber-500/35",
+  currentSearchMatch: "rounded-sm bg-amber-500/55",
+};
+
+function hasNonEmptyBounds(bounds: Bounds | null | undefined): bounds is Bounds {
+  return (
+    bounds !== null &&
+    bounds !== undefined &&
+    (bounds.size.width > 0 || bounds.size.height > 0)
+  );
+}
+
 function findAssistantSourceAncestor(
   node: TimelineDomNodeLike | null | undefined,
 ): { element: TimelineDomElementLike; testId: string } | null {
@@ -513,6 +559,8 @@ export function Timeline(props: TimelineProps) {
   const searchQuery = signal("");
   const activeMatchIndex = signal(0);
   const selectionQuote = signal<SelectionQuoteState | null>(null);
+  const toolbarSelection = signal<AssistantSelectionSnapshot | null>(null);
+  const citationHighlight = signal<CitationTextHighlight | null>(null);
   const citationNotice = signal<{ tone: "warning" | "info"; message: string } | null>(null);
   const expandedWorkGroups = signal<Record<string, boolean>>({});
   const expandedDelegationNotifications = signal<Record<TurnItemId, boolean>>({});
@@ -527,13 +575,24 @@ export function Timeline(props: TimelineProps) {
   // so that a reset cannot discard refs already mounted for the new thread.
   let refsContext: string | undefined;
   const mountedRows = new Map<string, ViewRef>();
+  const mountedAssistantTextViews = new Map<string, TextViewRef>();
   const itemRefs = () => {
     const key = timelineContext();
     if (refsContext !== key) {
       mountedRows.clear();
+      mountedAssistantTextViews.clear();
       refsContext = key;
     }
     return mountedRows;
+  };
+  const assistantTextViews = () => {
+    const key = timelineContext();
+    if (refsContext !== key) {
+      mountedRows.clear();
+      mountedAssistantTextViews.clear();
+      refsContext = key;
+    }
+    return mountedAssistantTextViews;
   };
   let bottomAnchor: ViewRef | undefined;
   let lastContext: string | null = null;
@@ -543,6 +602,9 @@ export function Timeline(props: TimelineProps) {
   let escapePreviewTimer: ReturnType<typeof setTimeout> | null = null;
   let minimapConsumedEscape = false;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let citationHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let toolbarClearTimer: ReturnType<typeof setTimeout> | null = null;
+  let toolbarPointerInside = false;
   let requestedScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let searchScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let anchorScrollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -559,6 +621,20 @@ export function Timeline(props: TimelineProps) {
     if (highlightTimer !== null) {
       clearTimeout(highlightTimer);
       highlightTimer = null;
+    }
+  };
+
+  const clearCitationHighlightTimer = () => {
+    if (citationHighlightTimer !== null) {
+      clearTimeout(citationHighlightTimer);
+      citationHighlightTimer = null;
+    }
+  };
+
+  const clearToolbarClearTimer = () => {
+    if (toolbarClearTimer !== null) {
+      clearTimeout(toolbarClearTimer);
+      toolbarClearTimer = null;
     }
   };
 
@@ -1123,7 +1199,14 @@ export function Timeline(props: TimelineProps) {
     selectionQuote.set(readSelectedQuote());
   };
 
-  const clearBrowserSelection = () => {
+  const clearBrowserSelection = (messageId?: TurnItemId, segmentIndex?: number) => {
+    if (messageId !== undefined && segmentIndex !== undefined) {
+      try {
+        assistantTextViews().get(`${messageId}:${segmentIndex}`)?.node?.clearSelection?.();
+      } catch {
+        // Ignore mock/unmounted refs.
+      }
+    }
     try {
       const selection = browserGlobal.getSelection?.();
       if (selection !== null && selection !== undefined && typeof selection !== "string") {
@@ -1132,6 +1215,103 @@ export function Timeline(props: TimelineProps) {
     } catch {
       // Hosts without a DOM selection API need no cleanup.
     }
+  };
+
+  const dismissToolbarSelection = (clearNative = true) => {
+    clearToolbarClearTimer();
+    const current = toolbarSelection();
+    toolbarPointerInside = false;
+    toolbarSelection.set(null);
+    if (clearNative && current !== null) {
+      clearBrowserSelection(current.messageId, current.segmentIndex);
+    }
+  };
+
+  const handleAssistantSelectionChange = (
+    messageId: TurnItemId,
+    markdown: string,
+    streaming: boolean,
+    segmentIndex: number,
+    event: TextViewSelectionEvent,
+  ) => {
+    if (event.dragging) {
+      clearToolbarClearTimer();
+      return;
+    }
+    const text = event.text.trim();
+    if (text === "") {
+      // NSH Web clears the browser selection on pointerdown outside .nsh-area BEFORE Overlay button onPress fires.
+      // Defer clearing briefly so a click on Cite / Ask in side chat completes cleanly.
+      if (toolbarSelection() !== null) {
+        clearToolbarClearTimer();
+        toolbarClearTimer = setTimeout(() => {
+          toolbarClearTimer = null;
+          if (!toolbarPointerInside) {
+            toolbarSelection.set(null);
+          }
+        }, toolbarPointerInside ? 180 : 90);
+      }
+      return;
+    }
+    if (!hasNonEmptyBounds(event.pageBounds)) {
+      return;
+    }
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    if (envId === null || threadId === null) return;
+    clearToolbarClearTimer();
+    let plainText = markdown;
+    try {
+      plainText = TextView.plainText(
+        TextView.parse(markdown, { streaming, preserveLineBreaks: true }),
+      );
+    } catch {
+      plainText = markdown;
+    }
+    const rawStart =
+      typeof event.start === "number" && event.start >= 0 ? event.start : undefined;
+    const rawEnd = rawStart !== undefined ? rawStart + event.text.length : undefined;
+    const citation = createAssistantCitationFromSelection({
+      environmentId: envId,
+      threadId,
+      messageId,
+      selectedText: event.text,
+      sourceText: plainText,
+      rawStart,
+      rawEnd,
+    });
+    if (citation === null) return;
+    selectionQuote.set(null);
+    toolbarSelection.set({
+      text: event.text,
+      citation,
+      pageBounds: event.pageBounds,
+      messageId,
+      segmentIndex,
+      start: citation.start,
+    });
+  };
+
+  const citeFromToolbar = (citation: AssistantCitation) => {
+    const current = toolbarSelection();
+    if (props.onQuoteCitation !== undefined) {
+      props.onQuoteCitation(citation, { openComment: true });
+    } else {
+      props.onQuoteText?.(assistantCitationToPendingQuote(citation));
+    }
+    clearToolbarClearTimer();
+    toolbarPointerInside = false;
+    toolbarSelection.set(null);
+    clearBrowserSelection(current?.messageId, current?.segmentIndex);
+  };
+
+  const askInSideChatFromToolbar = (citation: AssistantCitation) => {
+    const current = toolbarSelection();
+    props.onAskInSideChat?.(citation);
+    clearToolbarClearTimer();
+    toolbarPointerInside = false;
+    toolbarSelection.set(null);
+    clearBrowserSelection(current?.messageId, current?.segmentIndex);
   };
 
   const dismissSelectionQuote = () => {
@@ -1144,7 +1324,7 @@ export function Timeline(props: TimelineProps) {
     if (quote === null || quote.text === "") return;
     if (quote.citation !== null) {
       if (props.onQuoteCitation !== undefined) {
-        props.onQuoteCitation(quote.citation);
+        props.onQuoteCitation(quote.citation, { openComment: true });
       } else {
         props.onQuoteText?.(assistantCitationToPendingQuote(quote.citation));
       }
@@ -1207,6 +1387,13 @@ export function Timeline(props: TimelineProps) {
         closeSearch();
         return;
       }
+      if (toolbarSelection() !== null) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
+        dismissToolbarSelection(true);
+        return;
+      }
       if (selectionQuote() !== null) {
         event.preventDefault?.();
         event.stopPropagation?.();
@@ -1245,12 +1432,15 @@ export function Timeline(props: TimelineProps) {
       escapePreviewTimer = null;
     }
     clearHighlightTimer();
+    clearCitationHighlightTimer();
+    clearToolbarClearTimer();
     clearRequestedScrollTimer();
     clearSearchScrollTimer();
     clearAnchorScrollTimer();
     pendingPaginationAnchor = null;
     savedFocusBeforeSearch = null;
     mountedRows.clear();
+    mountedAssistantTextViews.clear();
   });
 
   effect(() => {
@@ -1266,6 +1456,9 @@ export function Timeline(props: TimelineProps) {
       searchQuery.set("");
       activeMatchIndex.set(0);
       selectionQuote.set(null);
+      toolbarPointerInside = false;
+      toolbarSelection.set(null);
+      citationHighlight.set(null);
       citationNotice.set(null);
       expandedWorkGroups.set({});
       expandedDelegationNotifications.set({});
@@ -1283,6 +1476,8 @@ export function Timeline(props: TimelineProps) {
         escapePreviewTimer = null;
       }
       clearHighlightTimer();
+      clearCitationHighlightTimer();
+      clearToolbarClearTimer();
       clearRequestedScrollTimer();
       clearSearchScrollTimer();
       clearAnchorScrollTimer();
@@ -1374,6 +1569,9 @@ export function Timeline(props: TimelineProps) {
   });
 
   const handleScroll = (event: ScrollEvent) => {
+    if (toolbarSelection() !== null) {
+      dismissToolbarSelection(false);
+    }
     const distanceFromBottom =
       event.contentSize.height - (event.offset.y + event.size.height);
     // Opening a thread can emit a bottom scroll before the requested row is laid out.
@@ -1526,6 +1724,142 @@ export function Timeline(props: TimelineProps) {
     props.onClearRequestedItem?.();
   });
 
+  const revealCitationInMessage = (
+    matched: TurnItem,
+    citation: AssistantCitation,
+    envId: string,
+    threadId: ThreadId,
+    activation: number,
+  ) => {
+    stickToBottom.set(false);
+    clearCitationHighlightTimer();
+    citationHighlight.set(null);
+    let exactMatch: CitationTextHighlight | null = null;
+    if (matched.type === "assistant_message") {
+      const jumpKey = buildPlanCitationJumpKey(
+        { citation, activation },
+        envId,
+        threadId,
+        matched.id,
+      );
+      if (jumpKey !== null) {
+        activeCitationExpand.set({ messageId: matched.id, key: jumpKey });
+      }
+      const run = matched.runId !== null ? runsById().get(matched.runId) : undefined;
+      const planMode = isPlanModeTurn(matched, run, thread()?.interactionMode ?? null);
+      const segs = splitAssistantMessagePlanSegments(matched.text, {
+        isPlanMode: planMode,
+        streaming: matched.streaming,
+      });
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i];
+        if (seg === undefined || seg.kind !== "markdown") continue;
+        let plainText = seg.text;
+        try {
+          plainText = TextView.plainText(
+            TextView.parse(seg.text, {
+              streaming: matched.streaming && i === segs.length - 1,
+              preserveLineBreaks: true,
+            }),
+          );
+        } catch {
+          plainText = seg.text;
+        }
+        const range = findExactCitationUtf16Range(plainText, citation);
+        if (range !== null) {
+          exactMatch = { messageId: matched.id, segmentIndex: i, range };
+          break;
+        }
+      }
+      if (exactMatch !== null) {
+        citationHighlight.set(exactMatch);
+        citationNotice.set(null);
+      } else {
+        citationNotice.set(
+          citationMatchesMessageText(matched.text, citation)
+            ? null
+            : {
+                tone: "warning",
+                message: "The quoted text has changed. Showing the source message.",
+              },
+        );
+      }
+    } else {
+      citationNotice.set({
+        tone: "warning",
+        message: "Cited source is no longer an assistant message.",
+      });
+    }
+    clearHighlightTimer();
+    highlightedItemId.set(matched.id);
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      if (highlightedItemId() === matched.id) {
+        highlightedItemId.set(null);
+      }
+    }, ASSISTANT_CITATION_HIGHLIGHT_TOTAL_MS);
+    if (exactMatch !== null) {
+      const targetHighlight = exactMatch;
+      citationHighlightTimer = setTimeout(() => {
+        citationHighlightTimer = null;
+        const current = citationHighlight();
+        if (
+          current !== null &&
+          current.messageId === targetHighlight.messageId &&
+          current.segmentIndex === targetHighlight.segmentIndex &&
+          current.range.start === targetHighlight.range.start &&
+          current.range.end === targetHighlight.range.end
+        ) {
+          citationHighlight.set(null);
+        }
+      }, ASSISTANT_CITATION_HIGHLIGHT_TOTAL_MS);
+    }
+    clearRequestedScrollTimer();
+    requestedScrollTimer = setTimeout(() => {
+      requestedScrollTimer = null;
+      if (exactMatch !== null) {
+        const tv = assistantTextViews().get(`${exactMatch.messageId}:${exactMatch.segmentIndex}`);
+        if (tv !== undefined && typeof tv.revealRange === "function") {
+          tv.revealRange(exactMatch.range);
+          return;
+        }
+      }
+      itemRefs().get(matched.id)?.reveal({ vertical: "center", animated: true });
+    }, 16);
+  };
+
+  let localCitationActivation = 0;
+  const handleJumpToCitation = (citation: AssistantCitation) => {
+    if (props.onJumpToCitation !== undefined) {
+      props.onJumpToCitation(citation);
+      return;
+    }
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    if (envId === null || threadId === null) return;
+    if (citation.environmentId !== envId || citation.threadId !== threadId) {
+      citationNotice.set({
+        tone: "warning",
+        message: "Cited source belongs to a different thread or environment.",
+      });
+      return;
+    }
+    const matched = items().find((entry) => entry.id === citation.messageId);
+    if (matched !== undefined) {
+      localCitationActivation += 1;
+      revealCitationInMessage(matched, citation, envId, threadId, localCitationActivation);
+      return;
+    }
+    if (hasEarlierItems() && loadEarlierError() === null) {
+      void loadEarlier(citation.messageId);
+      return;
+    }
+    citationNotice.set({
+      tone: "warning",
+      message: "Cited source message is no longer available in this thread.",
+    });
+  };
+
   effect(() => {
     const req = props.requestedCitation ?? null;
     const envId = props.registry.activeEnvironmentId();
@@ -1566,40 +1900,7 @@ export function Timeline(props: TimelineProps) {
 
     const matched = list.find((entry) => entry.id === req.citation.messageId);
     if (matched !== undefined) {
-      stickToBottom.set(false);
-      if (matched.type === "assistant_message") {
-        const jumpKey = buildPlanCitationJumpKey(req, envId, threadId, matched.id);
-        if (jumpKey !== null) {
-          activeCitationExpand.set({ messageId: matched.id, key: jumpKey });
-        }
-        citationNotice.set(
-          citationMatchesMessageText(matched.text, req.citation)
-            ? null
-            : {
-                tone: "warning",
-                message:
-                  "Cited passage changed or could not be matched exactly; scrolled to its source message.",
-              },
-        );
-      } else {
-        citationNotice.set({
-          tone: "warning",
-          message: "Cited source is no longer an assistant message.",
-        });
-      }
-      clearHighlightTimer();
-      highlightedItemId.set(matched.id);
-      highlightTimer = setTimeout(() => {
-        highlightTimer = null;
-        if (highlightedItemId() === matched.id) {
-          highlightedItemId.set(null);
-        }
-      }, 2500);
-      clearRequestedScrollTimer();
-      requestedScrollTimer = setTimeout(() => {
-        requestedScrollTimer = null;
-        itemRefs().get(matched.id)?.reveal({ vertical: "center", animated: true });
-      }, 0);
+      revealCitationInMessage(matched, req.citation, envId, threadId, req.activation);
       props.onClearRequestedCitation?.();
       return;
     }
@@ -2029,6 +2330,12 @@ export function Timeline(props: TimelineProps) {
                             onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                             onQuoteText={props.onQuoteText}
                             onQuoteCitation={props.onQuoteCitation}
+                            onJumpToCitation={handleJumpToCitation}
+                            onAssistantSelectionChange={handleAssistantSelectionChange}
+                            onRegisterTextView={(messageId, segmentIndex, ref) => {
+                              assistantTextViews().set(`${messageId}:${segmentIndex}`, ref);
+                            }}
+                            citationHighlight={citationHighlight}
                             onReadFile={readWorkspaceFile}
                             onWriteFile={writeWorkspaceFile}
                             onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
@@ -2055,7 +2362,24 @@ export function Timeline(props: TimelineProps) {
         </View>
       </Scroll>
 
-      <If when={selectionQuote() !== null}>
+      <If when={toolbarSelection()}>
+        {(snap) => (
+          <AssistantSelectionToolbar
+            citation={snap().citation}
+            anchor={snap().pageBounds}
+            onCite={citeFromToolbar}
+            onAskInSideChat={
+              props.onAskInSideChat !== undefined ? askInSideChatFromToolbar : undefined
+            }
+            onDismiss={() => dismissToolbarSelection(false)}
+            onPointerInsideChange={(inside) => {
+              toolbarPointerInside = inside;
+            }}
+          />
+        )}
+      </If>
+
+      <If when={selectionQuote() !== null && toolbarSelection() === null}>
         <View class="absolute bottom-14 self-center flex-row items-center gap-1.5 rounded-full border border-border/80 bg-background/95 py-1 pl-1.5 pr-1 shadow-sm">
           <Button
             onPress={quoteSelection}
@@ -2452,7 +2776,19 @@ function NonWorkTimelineItem(props: {
   onOpenFile: ((path: string) => void) | undefined;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
-  onQuoteCitation: ((citation: AssistantCitation) => void) | undefined;
+  onQuoteCitation:
+    | ((citation: AssistantCitation, options?: { openComment?: boolean }) => void)
+    | undefined;
+  onJumpToCitation: (citation: AssistantCitation) => void;
+  onAssistantSelectionChange: (
+    messageId: TurnItemId,
+    markdown: string,
+    streaming: boolean,
+    segmentIndex: number,
+    event: TextViewSelectionEvent,
+  ) => void;
+  onRegisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
+  citationHighlight: Accessor<CitationTextHighlight | null>;
   onReadFile: (path: string) => Promise<FileContent>;
   onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onPlanSaveDialogOpenChange: (open: boolean) => void;
@@ -2472,6 +2808,7 @@ function NonWorkTimelineItem(props: {
           groupedWithNext={props.groupedWithNext}
           onOpenFile={props.onOpenFile}
           onQuoteText={props.onQuoteText}
+          onJumpToCitation={props.onJumpToCitation}
           resolveImageSrc={props.resolveImageSrc}
           onPreviewImage={props.onPreviewImage}
         />
@@ -2490,6 +2827,9 @@ function NonWorkTimelineItem(props: {
           onOpenHtmlPreview={props.onOpenHtmlPreview}
           onQuoteText={props.onQuoteText}
           onQuoteCitation={props.onQuoteCitation}
+          onAssistantSelectionChange={props.onAssistantSelectionChange}
+          onRegisterTextView={props.onRegisterTextView}
+          citationHighlight={props.citationHighlight}
           onReadFile={props.onReadFile}
           onWriteFile={props.onWriteFile}
           onPlanSaveDialogOpenChange={props.onPlanSaveDialogOpenChange}
@@ -2517,6 +2857,7 @@ function UserMessageRow(props: {
   groupedWithNext: Accessor<boolean>;
   onOpenFile: ((path: string) => void) | undefined;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
+  onJumpToCitation: (citation: AssistantCitation) => void;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewImage: (attachment: ChatAttachment, src: string) => void;
 }) {
@@ -2535,6 +2876,10 @@ function UserMessageRow(props: {
   );
   const author = computed(() => userMessageAuthor(props.item()));
   const isExternalAuthor = computed(() => props.item().createdBy !== "user");
+  const textSegments = computed(() => splitTextWithAssistantCitations(props.item().text));
+  const hasCitations = computed(() =>
+    textSegments().some((seg) => seg.kind === "citation"),
+  );
 
   return (
     <View
@@ -2582,10 +2927,56 @@ function UserMessageRow(props: {
             <FileQuoteLinks text={props.item().text} testPrefix={`timeline-file-quote-${props.item().id}`}
               onOpenFile={props.onOpenFile} />
           </If>
-          <If when={props.item().text !== ""}>
+          <If when={props.item().text !== "" && !hasCitations()}>
             <Text class="text-sm leading-relaxed text-message-foreground">
               {props.item().text}
             </Text>
+          </If>
+          <If when={hasCitations()}>
+            <View class="min-w-0">
+              <Each of={textSegments()} key={(_, idx) => `seg:${idx}`}>
+                {(seg, idx) => (
+                  <>
+                    <If when={seg().kind === "citation"}>
+                      {() => {
+                        const citSeg = computed(
+                          () =>
+                            seg() as Extract<
+                              ReturnType<typeof splitTextWithAssistantCitations>[number],
+                              { kind: "citation" }
+                            >,
+                        );
+                        return (
+                          <AssistantCitationEmbed
+                            citation={citSeg().citation}
+                            leading={citSeg().leading}
+                            trailing={citSeg().trailing}
+                            onJumpToCitation={props.onJumpToCitation}
+                            testID={`timeline-citation-embed-${props.item().id}-${idx()}`}
+                          />
+                        );
+                      }}
+                    </If>
+                    <If when={seg().kind === "text"}>
+                      {() => {
+                        const txtSeg = computed(
+                          () =>
+                            seg() as Extract<
+                              ReturnType<typeof splitTextWithAssistantCitations>[number],
+                              { kind: "text" }
+                            >,
+                        );
+                        return (
+                          <Text class="text-sm leading-relaxed text-message-foreground">
+                            {txtSeg().text}
+                          </Text>
+                        );
+                      }}
+                    </If>
+                  </>
+                )}
+              </Each>
+            </View>
           </If>
           <If when={imageAttachments().length > 0}>
             <View class="flex-row flex-wrap items-start gap-2" testID="timeline-image-attachments">
@@ -2679,7 +3070,18 @@ function AssistantMessageRow(props: {
   onOpenFile: ((path: string) => void) | undefined;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
-  onQuoteCitation: ((citation: AssistantCitation) => void) | undefined;
+  onQuoteCitation:
+    | ((citation: AssistantCitation, options?: { openComment?: boolean }) => void)
+    | undefined;
+  onAssistantSelectionChange: (
+    messageId: TurnItemId,
+    markdown: string,
+    streaming: boolean,
+    segmentIndex: number,
+    event: TextViewSelectionEvent,
+  ) => void;
+  onRegisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
+  citationHighlight: Accessor<CitationTextHighlight | null>;
   onReadFile: (path: string) => Promise<FileContent>;
   onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onPlanSaveDialogOpenChange: (open: boolean) => void;
@@ -2825,18 +3227,48 @@ function AssistantMessageRow(props: {
                   const isLast = computed(() => idx() === planSegments().length - 1);
                   return (
                     <If when={mdSeg().text.trim().length > 0 || planSegments().length === 1}>
-                      <TimelineMarkdown
-                        markdown={mdSeg().text}
-                        streaming={streaming() && isLast()}
-                        streamingCaret={
-                          streaming() && isLast() ? (
-                            <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />
-                          ) : undefined
-                        }
-                        onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
-                        onOpenHtmlPreview={props.onOpenHtmlPreview}
-                        onCopyText={writeTextToBrowserClipboard}
-                      />
+                      {() => {
+                        const activeRanges = computed<TextViewRange[]>(() => {
+                          const hl = props.citationHighlight();
+                          if (
+                            hl !== null &&
+                            hl.messageId === props.item().id &&
+                            hl.segmentIndex === idx()
+                          ) {
+                            return [hl.range];
+                          }
+                          return [];
+                        });
+                        return (
+                          <TimelineMarkdown
+                            markdown={mdSeg().text}
+                            streaming={streaming() && isLast()}
+                            streamingCaret={
+                              streaming() && isLast() ? (
+                                <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />
+                              ) : undefined
+                            }
+                            onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+                            onOpenHtmlPreview={props.onOpenHtmlPreview}
+                            onCopyText={writeTextToBrowserClipboard}
+                            textViewRef={(ref) =>
+                              props.onRegisterTextView(props.item().id, idx(), ref)
+                            }
+                            onSelectionChange={(event) =>
+                              props.onAssistantSelectionChange(
+                                props.item().id,
+                                mdSeg().text,
+                                streaming() && isLast(),
+                                idx(),
+                                event,
+                              )
+                            }
+                            searchMatches={activeRanges().length > 0 ? activeRanges() : undefined}
+                            currentSearchMatch={activeRanges().length > 0 ? 0 : null}
+                            highlightClasses={CITATION_SEARCH_HIGHLIGHT_CLASSES}
+                          />
+                        );
+                      }}
                     </If>
                   );
                 }}

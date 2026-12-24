@@ -1282,6 +1282,13 @@ test("registry dispatches snooze, unread, tags, group, force stop, dismiss input
       sideChat: true,
     });
 
+    await registry.deleteThread("env-1", sideChatId, { onlyIfUnused: true });
+    expect(dispatchBodies[11]).toMatchObject({
+      type: "threadDelete",
+      threadId: sideChatId,
+      onlyIfUnused: true,
+    });
+
     await registry.forgetEnvironment("env-1");
   } finally {
     globalThis.fetch = originalFetch;

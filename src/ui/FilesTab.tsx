@@ -3,10 +3,12 @@ import {
   computed,
   effect,
   keymap,
+  Overlay,
   Scroll,
   signal,
   Text,
   View,
+  type Bounds,
   type InputRef,
   type ScrollEvent,
   type ViewRef,
@@ -166,6 +168,24 @@ interface FilesActiveElementLike {
 interface FilesBrowserGlobal {
   document?: { activeElement?: FilesActiveElementLike | null } | null;
   getSelection?: () => FilesBrowserSelectionLike | string | null | undefined;
+}
+
+interface FloatingFileSelection {
+  readonly path: string;
+  readonly text: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly pageBounds: Bounds;
+}
+
+function isValidSelectionPageBounds(bounds: Bounds | null | undefined): bounds is Bounds {
+  return (
+    bounds !== null &&
+    bounds !== undefined &&
+    (bounds.size.width > 0 || bounds.size.height > 0)
+  );
 }
 
 interface FileSelectionSnapshot {
@@ -450,6 +470,7 @@ export function FilesTab(props: FilesTabProps) {
   const quoteEndLine = signal("1");
   const quoteNote = signal("");
   const quoting = signal(false);
+  const floatingSelection = signal<FloatingFileSelection | null>(null);
   const draftReferences = computed<FileLineReference[]>(() => {
     props.registry.draftRevision();
     const env = environmentId();
@@ -483,6 +504,7 @@ export function FilesTab(props: FilesTabProps) {
   let pendingResultReveal: { readonly key: string; readonly focus: boolean } | null = null;
   let searchInputRef: InputRef | null = null;
   let editorInputRef: InputRef | null = null;
+  let quoteNoteInputRef: InputRef | null = null;
   let conflictReloadCancelRef: ViewRef | null = null;
   let sessionState: FilesContextState = emptyFilesContextState();
   let sessionEnv = "";
@@ -493,6 +515,58 @@ export function FilesTab(props: FilesTabProps) {
   let currentSelection: FileSelectionRange | null = null;
   let suppressSelectionCapture = false;
   let editorFocused = false;
+  let lastEditorCaretPageBounds: Bounds | null = null;
+  let fileToolbarPointerInside = false;
+  let fileToolbarClearTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearFileToolbarTimer = () => {
+    if (fileToolbarClearTimer !== null) {
+      clearTimeout(fileToolbarClearTimer);
+      fileToolbarClearTimer = null;
+    }
+  };
+  const dismissFloatingSelection = () => {
+    clearFileToolbarTimer();
+    fileToolbarPointerInside = false;
+    floatingSelection.set(null);
+  };
+  const scheduleFloatingSelectionClear = () => {
+    if (floatingSelection() === null) return;
+    clearFileToolbarTimer();
+    fileToolbarClearTimer = setTimeout(() => {
+      fileToolbarClearTimer = null;
+      if (!fileToolbarPointerInside) {
+        floatingSelection.set(null);
+      }
+    }, fileToolbarPointerInside ? 180 : 90);
+  };
+  const syncFloatingSelection = (boundsOverride?: Bounds | null) => {
+    const file = openedFile();
+    if (file === null || file.binary === true || currentSelection === null) {
+      return;
+    }
+    if (currentSelection.end <= currentSelection.start) {
+      scheduleFloatingSelectionClear();
+      return;
+    }
+    const pageBounds =
+      boundsOverride !== undefined ? boundsOverride : lastEditorCaretPageBounds;
+    if (!isValidSelectionPageBounds(pageBounds)) return;
+    const snap = selectionSnapshotFromOffsets(
+      editorValue(),
+      currentSelection.start,
+      currentSelection.end,
+    );
+    if (snap === null) {
+      scheduleFloatingSelectionClear();
+      return;
+    }
+    clearFileToolbarTimer();
+    floatingSelection.set({
+      path: file.path,
+      ...snap,
+      pageBounds,
+    });
+  };
   const treeControllers = new Map<string, AbortController>();
   const resultRowRefs = new Map<string, ViewRef>();
   const groupHeaderRefs = new Map<string, ViewRef>();
@@ -580,8 +654,18 @@ export function FilesTab(props: FilesTabProps) {
     const normalized =
       start <= end ? { start, end } : { start: end, end: start };
     const clamped = clampFileSelection(normalized, editorValue().length);
-    if (clamped === null) return;
+    if (clamped === null) {
+      if (normalized.start === normalized.end) {
+        scheduleFloatingSelectionClear();
+      }
+      return;
+    }
     currentSelection = clamped;
+    if (clamped.end <= clamped.start) {
+      scheduleFloatingSelectionClear();
+    } else {
+      syncFloatingSelection();
+    }
     const lines = selectionLineRange(editorValue(), clamped);
     if (lines !== null) {
       revealLine.set(lines.startLine);
@@ -669,8 +753,10 @@ export function FilesTab(props: FilesTabProps) {
     abortFileRequest();
     resultRowRefs.clear();
     groupHeaderRefs.clear();
+    clearFileToolbarTimer();
     searchInputRef = null;
     editorInputRef = null;
+    quoteNoteInputRef = null;
     conflictReloadCancelRef = null;
   });
 
@@ -702,6 +788,8 @@ export function FilesTab(props: FilesTabProps) {
     currentSelection = null;
     suppressSelectionCapture = false;
     editorFocused = false;
+    lastEditorCaretPageBounds = null;
+    dismissFloatingSelection();
   };
 
   const clearDirectoryError = (key: string) => {
@@ -2899,6 +2987,9 @@ export function FilesTab(props: FilesTabProps) {
                 </View>
                 <View class="flex-row items-center gap-1.5">
                   <Input
+                    ref={(el) => {
+                      quoteNoteInputRef = el;
+                    }}
                     value={quoteNote()}
                     onChange={({ value }) => {
                       quoteNote.set(value);
@@ -3176,6 +3267,7 @@ export function FilesTab(props: FilesTabProps) {
                 readonly={fileLoading() || openedFile()?.truncated === true}
                 value={editorValue()}
                 onChange={({ value }) => {
+                  dismissFloatingSelection();
                   editorValue.set(value);
                   conflictDiscardConfirm.set(false);
                   saveStatus.set(null);
@@ -3192,11 +3284,22 @@ export function FilesTab(props: FilesTabProps) {
                 onSelectionChange={({ start, end }) =>
                   handleEditorSelectionChange(start, end)
                 }
+                onCaretMove={({ pageBounds }) => {
+                  lastEditorCaretPageBounds = pageBounds;
+                  if (
+                    editorFocused &&
+                    currentSelection !== null &&
+                    currentSelection.end > currentSelection.start
+                  ) {
+                    syncFloatingSelection(pageBounds);
+                  }
+                }}
                 onFocus={() => {
                   editorFocused = true;
                 }}
                 onBlur={() => {
                   editorFocused = false;
+                  scheduleFloatingSelectionClear();
                 }}
                 accessibilityLabel={editorLabel()}
                 multiline
@@ -3210,6 +3313,77 @@ export function FilesTab(props: FilesTabProps) {
             </If>
           </If>
         </View>
+      </If>
+
+      <If when={floatingSelection()}>
+        {(snap) => (
+          <Overlay
+            anchor={snap().pageBounds}
+            placement="top"
+            align="start"
+            offset={6}
+            margin={8}
+            onPressOutside={dismissFloatingSelection}
+            onCancel={dismissFloatingSelection}
+          >
+            <View
+              role="toolbar"
+              accessibilityLabel="File selection actions"
+              testID="file-selection-toolbar"
+              onMouseEnter={() => {
+                fileToolbarPointerInside = true;
+              }}
+              onMouseLeave={() => {
+                fileToolbarPointerInside = false;
+              }}
+              class="flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            >
+              <UiButton
+                size="xs"
+                variant="ghost"
+                accessibilityLabel="Quote selection in composer"
+                disabled={quoting()}
+                onPress={() => {
+                  const selected = snap();
+                  dismissFloatingSelection();
+                  void appendQuoteToDraft(
+                    selected.path,
+                    selected.startLine,
+                    selected.endLine,
+                    selected.text,
+                    "",
+                  );
+                }}
+                testID="file-selection-quote"
+              >
+                <UiIcon name="quote" class="size-3 shrink-0 tint-foreground" />
+                <Text class="text-xs font-medium text-foreground">Quote</Text>
+              </UiButton>
+              <UiButton
+                size="xs"
+                variant="ghost"
+                accessibilityLabel="Comment on selection"
+                disabled={quoting()}
+                onPress={() => {
+                  const selected = snap();
+                  dismissFloatingSelection();
+                  quoteStartLine.set(String(selected.startLine));
+                  quoteEndLine.set(String(selected.endLine));
+                  quoteNote.set("");
+                  quoteOpen.set(true);
+                  recordQuoteState();
+                  queueMicrotask(() => {
+                    quoteNoteInputRef?.focus();
+                  });
+                }}
+                testID="file-selection-comment"
+              >
+                <UiIcon name="messageSquare" class="size-3 shrink-0 tint-foreground" />
+                <Text class="text-xs font-medium text-foreground">Comment</Text>
+              </UiButton>
+            </View>
+          </Overlay>
+        )}
       </If>
     </View>
   );

@@ -26,6 +26,7 @@ import type {
   SavedEnvironment,
 } from "../runtime";
 import { CommandRejectedError, RpcHttpError, formatHost } from "../runtime";
+import { isListedSidebarThread } from "./sideChat";
 
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger" | "accent";
 
@@ -621,7 +622,9 @@ export function buildThreadTreeRows(
   query: string,
   showArchived: boolean,
 ): ThreadTreeRow[] {
-  const visible = threads.filter((thread) => showArchived || thread.archivedAt === null);
+  const visible = threads.filter(
+    (thread) => isListedSidebarThread(thread) && (showArchived || thread.archivedAt === null),
+  );
   const nodeById = new Map<string, ThreadTreeNode>();
   for (const thread of visible) {
     nodeById.set(thread.id, { thread, children: [] });

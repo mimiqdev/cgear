@@ -1,3 +1,4 @@
+pub mod assistant_citations;
 pub mod attachments;
 pub mod effect_worker;
 pub mod event_sink;
@@ -7,11 +8,19 @@ pub mod persistence;
 pub mod projection;
 pub mod run_output;
 pub mod settings_store;
+pub mod side_chat;
 pub mod streams;
 mod thread_search;
 mod thread_title;
 pub mod workspace_hooks;
 
+pub use assistant_citations::{
+    ASSISTANT_CITATION_CONTEXT_LENGTH, ASSISTANT_CITATION_HREF_PREFIX,
+    ASSISTANT_CITATION_MAX_COMMENT_LENGTH, ASSISTANT_CITATION_MAX_ID_LENGTH,
+    ASSISTANT_CITATION_MAX_TEXT_LENGTH, ASSISTANT_CITATION_PROTOCOL, AssistantCitation,
+    MAX_CITATION_HREF_LENGTH, expand_assistant_citations_for_provider,
+    parse_assistant_citation_href,
+};
 pub use attachments::{AttachmentStore, MAX_ATTACHMENT_BYTES, is_valid_attachment_id};
 pub use effect_worker::{
     EffectWorker, MAX_RESTART_RESENDS, MAX_RESTART_RESUME_AGE_SECS, MAX_USAGE_LIMIT_RETRIES,
@@ -44,6 +53,10 @@ pub use run_output::{
     validate_output_schema,
 };
 pub use settings_store::SettingsStore;
+pub use side_chat::{
+    SIDE_CHAT_CONTEXT_MAX_CHARS, is_bare_slash_command, make_side_chat_context,
+    summarize_delta_item,
+};
 pub use streams::{
     MAX_SHELL_REPLAY_GAP, MAX_THREAD_REPLAY_GAP, ShellStream, ShellSubscription, ThreadStream,
     ThreadSubscription,

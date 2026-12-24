@@ -559,15 +559,29 @@ export function assistantCitationsShareSource(
 export function pruneCitationsForEnvironment(
   map: Record<string, AssistantCitation>,
   environmentId: EnvironmentId,
-): Record<string, AssistantCitation> {
+): Record<string, AssistantCitation>;
+export function pruneCitationsForEnvironment(
+  map: Record<string, AssistantCitation[]>,
+  environmentId: EnvironmentId,
+): Record<string, AssistantCitation[]>;
+export function pruneCitationsForEnvironment(
+  map: Record<string, AssistantCitation | AssistantCitation[]>,
+  environmentId: EnvironmentId,
+): Record<string, AssistantCitation | AssistantCitation[]> {
   let changed = false;
-  const next: Record<string, AssistantCitation> = {};
-  for (const [key, citation] of Object.entries(map)) {
-    if (citation.environmentId === environmentId) {
+  const next: Record<string, AssistantCitation | AssistantCitation[]> = {};
+  for (const [key, entry] of Object.entries(map)) {
+    if (Array.isArray(entry)) {
+      const kept = entry.filter((citation) => citation.environmentId !== environmentId);
+      if (kept.length !== entry.length) changed = true;
+      if (kept.length > 0) next[key] = kept;
+      continue;
+    }
+    if (entry.environmentId === environmentId) {
       changed = true;
       continue;
     }
-    next[key] = citation;
+    next[key] = entry;
   }
   return changed ? next : map;
 }
@@ -595,4 +609,281 @@ export function resolveAssistantCitationSourceStatus(
     return "available";
   }
   return "changed";
+}
+
+export interface CollectedAssistantCitation {
+  readonly citation: AssistantCitation;
+  readonly source: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export type AssistantCitationSegment =
+  | { readonly kind: "text"; readonly text: string }
+  | {
+      readonly kind: "citation";
+      readonly citation: AssistantCitation;
+      readonly leading: boolean;
+      readonly trailing: boolean;
+    };
+
+function buildCodeRanges(text: string): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  let i = 0;
+  let lineStart = true;
+  while (i < text.length) {
+    if (lineStart) {
+      let indent = i;
+      while (indent < text.length && (text[indent] === " " || text[indent] === "\t")) {
+        indent += 1;
+      }
+      const ch = text[indent];
+      if ((ch === "`" || ch === "~") && indent - i <= 3) {
+        let count = 0;
+        while (indent + count < text.length && text[indent + count] === ch) {
+          count += 1;
+        }
+        if (count >= 3) {
+          const fenceStart = i;
+          const marker = ch.repeat(count);
+          let cursor = text.indexOf("\n", indent + count);
+          if (cursor === -1) {
+            ranges.push({ start: fenceStart, end: text.length });
+            break;
+          }
+          cursor += 1;
+          let fenceEnd = text.length;
+          while (cursor < text.length) {
+            const nl = text.indexOf("\n", cursor);
+            const endOfLine = nl === -1 ? text.length : nl;
+            const trimmed = text.slice(cursor, endOfLine).replace(/^[ \t]{0,3}/, "");
+            if (trimmed.startsWith(marker) && /^[`~]+[ \t\r]*$/.test(trimmed)) {
+              fenceEnd = nl === -1 ? text.length : nl + 1;
+              break;
+            }
+            if (nl === -1) break;
+            cursor = nl + 1;
+          }
+          ranges.push({ start: fenceStart, end: fenceEnd });
+          i = fenceEnd;
+          lineStart = true;
+          continue;
+        }
+      }
+    }
+    if (text[i] === "`") {
+      let count = 0;
+      while (i + count < text.length && text[i + count] === "`") {
+        count += 1;
+      }
+      const closeIndex = text.indexOf("`".repeat(count), i + count);
+      if (closeIndex !== -1) {
+        let end = closeIndex + count;
+        while (end < text.length && text[end] === "`") end += 1;
+        if (end - closeIndex === count) {
+          ranges.push({ start: i, end });
+          i = end;
+          lineStart = false;
+          continue;
+        }
+      }
+      i += count;
+      lineStart = false;
+      continue;
+    }
+    lineStart = text[i] === "\n";
+    i += 1;
+  }
+  return ranges;
+}
+
+function isInsideRanges(offset: number, ranges: readonly { start: number; end: number }[]): boolean {
+  for (const range of ranges) {
+    if (offset >= range.start && offset < range.end) return true;
+  }
+  return false;
+}
+
+const CITATION_LINK_PATTERN = /\[[^\]]*\]\((cgear-citation:\/\/v1\/[^\s)]+)\)/g;
+
+/**
+ * Extracts serialized `[Assistant quote](cgear-citation://v1/...)` links from text,
+ * ignoring occurrences inside fenced code blocks or inline code spans.
+ */
+export function collectAssistantCitations(text: string): CollectedAssistantCitation[] {
+  if (!text.includes(ASSISTANT_CITATION_HREF_PREFIX)) return [];
+  const codeRanges = buildCodeRanges(text);
+  const collected: CollectedAssistantCitation[] = [];
+  CITATION_LINK_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CITATION_LINK_PATTERN.exec(text)) !== null) {
+    const start = match.index;
+    if (isInsideRanges(start, codeRanges)) continue;
+    if (start > 0 && text[start - 1] === "\\") continue;
+    const href = match[1];
+    if (href === undefined) continue;
+    const citation = parseAssistantCitationHref(href);
+    if (citation === null) continue;
+    const source = match[0];
+    collected.push({
+      citation,
+      source,
+      start,
+      end: start + source.length,
+    });
+  }
+  return collected;
+}
+
+/**
+ * Splits a user message into alternating text and embedded assistant citation segments.
+ */
+export function splitTextWithAssistantCitations(text: string): AssistantCitationSegment[] {
+  const collected = collectAssistantCitations(text);
+  if (collected.length === 0) {
+    return text === "" ? [] : [{ kind: "text", text }];
+  }
+
+  const segments: AssistantCitationSegment[] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < collected.length; i += 1) {
+    const entry = collected[i]!;
+    if (entry.start > cursor) {
+      const before = text.slice(cursor, entry.start).replace(/^[ \t]*\n+|[ \t]*\n+[ \t]*$/g, (m) =>
+        m.includes("\n") ? "" : m,
+      );
+      if (before.trim() !== "") {
+        segments.push({ kind: "text", text: before });
+      }
+    }
+    const nextStart = collected[i + 1]?.start ?? text.length;
+    const hasPrecedingContent = segments.length > 0;
+    const trailingRaw = text.slice(entry.end, nextStart);
+    const hasFollowingContent = trailingRaw.trim() !== "" || i < collected.length - 1;
+    segments.push({
+      kind: "citation",
+      citation: entry.citation,
+      leading: !hasPrecedingContent,
+      trailing: !hasFollowingContent,
+    });
+    cursor = entry.end;
+  }
+
+  if (cursor < text.length) {
+    const after = text.slice(cursor).replace(/^[ \t]*\n+/, "");
+    if (after.trim() !== "") {
+      segments.push({ kind: "text", text: after });
+    }
+  }
+
+  return segments;
+}
+
+/**
+ * Prepends serialized assistant citation links to a prompt body without duplicating
+ * citations that are already present in the body or earlier in `citations`.
+ */
+export function formatAssistantCitationsForPrompt(
+  citations: readonly AssistantCitation[],
+  body: string,
+): string {
+  if (citations.length === 0) return body;
+  const seen = new Set<string>();
+  for (const existing of collectAssistantCitations(body)) {
+    seen.add(formatAssistantCitationHref(existing.citation));
+  }
+  const serialized: string[] = [];
+  for (const citation of citations) {
+    if (!isValidAssistantCitation(citation)) continue;
+    const href = formatAssistantCitationHref(citation);
+    if (seen.has(href)) continue;
+    seen.add(href);
+    serialized.push(serializeAssistantCitation(citation));
+  }
+  if (serialized.length === 0) return body;
+  const prefix = serialized.join("\n\n");
+  if (body.trim() === "") return prefix;
+  return `${prefix}\n\n${body}`;
+}
+
+function buildNormalizedTextMap(source: string): {
+  normalized: string;
+  rawStarts: number[];
+  rawEnds: number[];
+} {
+  let normalized = "";
+  const rawStarts: number[] = [];
+  const rawEnds: number[] = [];
+  let i = 0;
+  while (i < source.length) {
+    if (/\s/.test(source[i]!)) {
+      const start = i;
+      while (i < source.length && /\s/.test(source[i]!)) i += 1;
+      normalized += " ";
+      rawStarts.push(start);
+      rawEnds.push(i);
+    } else {
+      normalized += source[i]!;
+      rawStarts.push(i);
+      rawEnds.push(i + 1);
+      i += 1;
+    }
+  }
+  return { normalized, rawStarts, rawEnds };
+}
+
+/**
+ * Locates exact UTF-16 `{ start, end }` indices inside `sourceText` (such as
+ * `TextView.plainText(...)`) for use with `TextView.searchMatches` and `revealRange`.
+ */
+export function findExactCitationUtf16Range(
+  sourceText: string,
+  selector: Pick<AssistantTextSelector, "text" | "prefix" | "suffix" | "start" | "end">,
+): { start: number; end: number } | null {
+  if (sourceText === "" || selector.text.trim() === "") return null;
+
+  // Fast path: saved offsets still match verbatim.
+  if (
+    selector.start >= 0 &&
+    selector.end > selector.start &&
+    selector.end <= sourceText.length &&
+    sourceText.slice(selector.start, selector.end) === selector.text
+  ) {
+    return { start: selector.start, end: selector.end };
+  }
+
+  const { normalized, rawStarts, rawEnds } = buildNormalizedTextMap(sourceText);
+  const quote = normalizeWhitespace(selector.text);
+  if (quote.trim() === "") return null;
+
+  const prefix = normalizeWhitespace(selector.prefix);
+  const suffix = normalizeWhitespace(selector.suffix);
+  const matchesContext = (start: number, end: number) =>
+    normalized.slice(Math.max(0, start - prefix.length), start) === prefix &&
+    normalized.slice(end, end + suffix.length) === suffix;
+
+  let match: { start: number; end: number } | null = null;
+  let onlyQuote: { start: number; end: number } | null = null;
+  let quoteCount = 0;
+
+  for (
+    let start = normalized.indexOf(quote);
+    start !== -1;
+    start = normalized.indexOf(quote, start + 1)
+  ) {
+    const end = start + quote.length;
+    quoteCount += 1;
+    onlyQuote = { start, end };
+    if (!matchesContext(start, end)) continue;
+    if (match !== null) return null;
+    match = { start, end };
+  }
+
+  const chosen = match ?? (quoteCount === 1 ? onlyQuote : null);
+  if (chosen === null) return null;
+  const rawStart = rawStarts[chosen.start];
+  const rawEnd = rawEnds[chosen.end - 1];
+  if (rawStart === undefined || rawEnd === undefined || rawEnd <= rawStart) return null;
+  return { start: rawStart, end: rawEnd };
 }

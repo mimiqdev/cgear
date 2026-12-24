@@ -3718,6 +3718,21 @@ export class ClientRegistry {
     });
   }
 
+  async deleteThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    options?: { onlyIfUnused?: boolean },
+  ): Promise<CommandReceipt> {
+    const command: OrchestrationCommandInput = {
+      type: "threadDelete",
+      threadId,
+    };
+    if (options?.onlyIfUnused !== undefined) {
+      command.onlyIfUnused = options.onlyIfUnused;
+    }
+    return this.dispatchCommand(environmentId, command);
+  }
+
   async forkThread(
     environmentId: EnvironmentId,
     sourceThreadId: ThreadId,

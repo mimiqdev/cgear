@@ -1103,3 +1103,375 @@ async fn side_chat_fork_succeeds_on_normal_thread_and_rejects_nesting() {
         subagent_side_receipt.error
     );
 }
+
+#[tokio::test]
+async fn side_chat_fork_has_clean_timeline_inherits_workspace_and_preserves_context_on_regular_fork()
+{
+    let orch = make_orchestrator();
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(RecordingAdapter::new("inst-side", ProviderDriverKind::Pi));
+    registry.register(adapter.clone(), "Mock Side", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "inst-side").await;
+    let parent_id = create_thread(&orch, &project_id, "inst-side", "Main Work").await;
+
+    // Seed workspace binding on parent so we can verify side chat inherits it without creating a new worktree.
+    let parent_ws = cgear_contracts::WorkspaceBinding {
+        mode: cgear_contracts::WorkspaceMode::Worktree,
+        backend: cgear_contracts::WorkspaceBackendKind::GitWorktree,
+        root_path: "/tmp/shared-worktree".to_owned(),
+        branch: Some("feature/side-chat".to_owned()),
+        base_commit: None,
+        repositories: Vec::new(),
+    };
+    {
+        let mut db = orch.db().lock().expect("db lock");
+        let mut parent_shell = cgear_core::ProjectionStore::get_thread_shell(db.connection(), &parent_id)
+            .unwrap()
+            .unwrap();
+        parent_shell.workspace = Some(parent_ws.clone());
+        db.transaction(|tx| cgear_core::ProjectionStore::upsert_thread(tx, &parent_shell))
+            .unwrap();
+    }
+
+    // Create side chat before parent has any completed runs (idle parent with 0 runs).
+    let idle_side_id = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: idle_side_id.clone(),
+            up_to_run_id: None,
+            title: None,
+            workspace_mode: Some(cgear_contracts::WorkspaceMode::Worktree),
+            side_chat: true,
+        })
+        .await
+        .expect("idle side chat fork");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let idle_side = orch
+        .get_thread_detail(&idle_side_id)
+        .unwrap()
+        .unwrap();
+    assert!(idle_side.thread.side_chat);
+    assert_eq!(idle_side.thread.title, "Side chat");
+    assert_eq!(idle_side.thread.item_count, 0);
+    assert!(idle_side.items.is_empty());
+    assert!(idle_side.thread.latest_message_preview.is_none());
+    assert_eq!(idle_side.thread.workspace, Some(parent_ws.clone()));
+    assert_eq!(idle_side.thread.lineage.side_chat_context_thread_id, None);
+
+    // Run a turn on parent so parent has history, then open another side chat and verify clean timeline.
+    let parent_run = send_message(&orch, &parent_id, "Parent fact: HELIOS-99", None).await;
+    wait_until("parent run settled", || {
+        orch.get_thread_detail(&parent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == parent_run && r.status == RunStatus::Completed))
+    })
+    .await;
+
+    let side_id = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: parent_id.clone(),
+            new_thread_id: side_id.clone(),
+            up_to_run_id: None,
+            title: None,
+            workspace_mode: None,
+            side_chat: true,
+        })
+        .await
+        .expect("side chat fork after parent run");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let side_detail = orch.get_thread_detail(&side_id).unwrap().unwrap();
+    assert!(side_detail.thread.side_chat);
+    assert_eq!(side_detail.thread.title, "Side chat");
+    assert_eq!(side_detail.thread.item_count, 0);
+    assert!(side_detail.items.is_empty());
+    assert_eq!(side_detail.thread.workspace, Some(parent_ws));
+
+    // Also add a queued run on parent and verify side chat first turn excludes queued items.
+    let queued_run_id = RunId::generate();
+    {
+        let mut db = orch.db().lock().expect("db lock");
+        let now = IsoDateTime::now();
+        let queued_run = cgear_contracts::RunRecord {
+            id: queued_run_id.clone(),
+            thread_id: parent_id.clone(),
+            ordinal: 99,
+            status: RunStatus::Queued,
+            provider_instance_id: ProviderInstanceId::new("inst-side"),
+            model_selection: model_selection("inst-side"),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            parent_run_id: None,
+            delegated_task_id: None,
+            queue_order: Some(1),
+            fresh_context: false,
+            output_schema: None,
+            structured_output: None,
+            attachments: Vec::new(),
+            usage: None,
+            follows_thread_selection: true,
+            requested_at: now.clone(),
+            started_at: None,
+            completed_at: None,
+            error: None,
+        };
+        let queued_item = TurnItem::UserMessage {
+            id: cgear_contracts::TurnItemId::generate(),
+            thread_id: parent_id.clone(),
+            run_id: Some(queued_run_id.clone()),
+            text: "QUEUED-SECRET-DO-NOT-LEAK".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            attachments: Vec::new(),
+            notification: None,
+            created_at: now,
+        };
+        db.transaction(|tx| {
+            cgear_core::ProjectionStore::upsert_run(tx, &queued_run)?;
+            cgear_core::ProjectionStore::upsert_turn_item(tx, &queued_item)
+        })
+        .unwrap();
+    }
+
+    // First turn on side chat sends framing + parent digest + cgear_thread_read footer.
+    let citation_link = "[Assistant quote](cgear-citation://v1/env-1/t-src/m-src?text=quoted%20fact&start=0&end=11&prefix=&suffix=)";
+    let side_prompt = format!("What about {citation_link}?");
+    let side_run1 = send_message(&orch, &side_id, &side_prompt, None).await;
+    wait_until("side run1 settled", || {
+        orch.get_thread_detail(&side_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == side_run1 && r.status == RunStatus::Completed))
+    })
+    .await;
+
+    // Regular turn 2 does NOT resend side chat framing.
+    let side_run2 = send_message(&orch, &side_id, "Second side question", None).await;
+    wait_until("side run2 settled", || {
+        orch.get_thread_detail(&side_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == side_run2 && r.status == RunStatus::Completed))
+    })
+    .await;
+
+    // Bare slash command on an unused side chat skips framing.
+    let slash_run = send_message(&orch, &idle_side_id, "/status", None).await;
+    wait_until("slash run settled", || {
+        orch.get_thread_detail(&idle_side_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == slash_run && r.status == RunStatus::Completed))
+    })
+    .await;
+
+    let (_, started, _) = adapter.snapshot();
+    let side_turns: Vec<&ProviderStartTurnInput> =
+        started.iter().filter(|t| t.thread_id == side_id).collect();
+    assert_eq!(side_turns.len(), 2);
+    assert!(side_turns[0].message.text.contains("You are in a side chat beside the main thread."));
+    assert!(side_turns[0].message.text.contains("HELIOS-99"));
+    assert!(!side_turns[0].message.text.contains("QUEUED-SECRET-DO-NOT-LEAK"));
+    assert!(side_turns[0].message.text.contains(&format!(
+        "Use cgear_thread_read on thread {parent_id} to see the main thread's live state."
+    )));
+    assert!(side_turns[0].message.text.contains("What about [assistant-quote-1]?"));
+    assert!(side_turns[0].message.text.contains("<assistant_citations>"));
+    assert_eq!(side_turns[1].message.text, "Second side question");
+
+    // Stored timeline keeps raw citation markdown intact for the UI.
+    let stored_side = orch.get_thread_detail(&side_id).unwrap().unwrap();
+    assert!(stored_side.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage { text, .. } if text == &side_prompt
+    )));
+
+    let slash_turn = started.iter().find(|t| t.thread_id == idle_side_id).unwrap();
+    assert_eq!(slash_turn.message.text, "/status");
+
+    // Regular fork of a side chat sets side_chat_context_thread_id to the side chat's parent.
+    let fork_of_side = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: side_id.clone(),
+            new_thread_id: fork_of_side.clone(),
+            up_to_run_id: None,
+            title: Some("Promoted Fork".to_owned()),
+            workspace_mode: None,
+            side_chat: false,
+        })
+        .await
+        .expect("fork of side chat");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    let fork_shell = orch.get_thread_shell(&fork_of_side).unwrap().unwrap();
+    assert!(!fork_shell.side_chat);
+    assert_eq!(
+        fork_shell.lineage.side_chat_context_thread_id,
+        Some(parent_id.clone())
+    );
+
+    // Regular fork of that fork preserves side_chat_context_thread_id.
+    let fork_of_fork = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: fork_of_side,
+            new_thread_id: fork_of_fork.clone(),
+            up_to_run_id: None,
+            title: None,
+            workspace_mode: None,
+            side_chat: false,
+        })
+        .await
+        .expect("fork of promoted fork");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    assert_eq!(
+        orch.get_thread_shell(&fork_of_fork)
+            .unwrap()
+            .unwrap()
+            .lineage
+            .side_chat_context_thread_id,
+        Some(parent_id)
+    );
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_delete_only_if_unused_and_side_chat_lifecycle_cascades() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch, "inst-lc").await;
+    let parent_id = create_thread(&orch, &project_id, "inst-lc", "Parent").await;
+
+    // Empty thread is deleted when only_if_unused is true.
+    let unused_id = create_thread(&orch, &project_id, "inst-lc", "Unused").await;
+    let del_unused = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: unused_id.clone(),
+            only_if_unused: true,
+        })
+        .await
+        .expect("delete unused");
+    assert_eq!(del_unused.status, CommandReceiptStatus::Accepted);
+    assert!(orch.get_thread_shell(&unused_id).unwrap().is_none());
+
+    // Thread with a run is preserved (no-op accepted) when only_if_unused is true.
+    let used_id = create_thread(&orch, &project_id, "inst-lc", "Used").await;
+    send_message(&orch, &used_id, "Hello", None).await;
+    let del_used = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: used_id.clone(),
+            only_if_unused: true,
+        })
+        .await
+        .expect("delete used with only_if_unused");
+    assert_eq!(del_used.status, CommandReceiptStatus::Accepted);
+    assert!(orch.get_thread_shell(&used_id).unwrap().is_some());
+
+    // Create two side chats under parent: archive one earlier independently.
+    let early_side_id = ThreadId::generate();
+    let active_side_id = ThreadId::generate();
+    for sid in [&early_side_id, &active_side_id] {
+        let r = orch
+            .dispatch(OrchestrationCommand::ThreadFork {
+                command_id: CommandId::generate(),
+                source_thread_id: parent_id.clone(),
+                new_thread_id: sid.clone(),
+                up_to_run_id: None,
+                title: None,
+                workspace_mode: None,
+                side_chat: true,
+            })
+            .await
+            .expect("fork side chat");
+        assert_eq!(r.status, CommandReceiptStatus::Accepted);
+    }
+
+    // Archive early_side_id independently before parent.
+    let r = orch
+        .dispatch(OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: early_side_id.clone(),
+        })
+        .await
+        .expect("archive early side chat");
+    assert_eq!(r.status, CommandReceiptStatus::Accepted);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Archiving parent cascades to active_side_id even if it is busy.
+    send_message(&orch, &active_side_id, "Busy side chat", None).await;
+    let r = orch
+        .dispatch(OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+        })
+        .await
+        .expect("archive parent");
+    assert_eq!(r.status, CommandReceiptStatus::Accepted);
+    assert!(
+        orch.get_thread_shell(&parent_id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some()
+    );
+    assert!(
+        orch.get_thread_shell(&active_side_id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some()
+    );
+
+    // Unarchiving parent restores active_side_id, NOT early_side_id.
+    let r = orch
+        .dispatch(OrchestrationCommand::ThreadUnarchive {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+        })
+        .await
+        .expect("unarchive parent");
+    assert_eq!(r.status, CommandReceiptStatus::Accepted);
+    assert!(
+        orch.get_thread_shell(&active_side_id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none()
+    );
+    assert!(
+        orch.get_thread_shell(&early_side_id)
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_some()
+    );
+
+    // Deleting parent cascades to all side chat children (both active and archived).
+    let r = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: parent_id.clone(),
+            only_if_unused: false,
+        })
+        .await
+        .expect("delete parent");
+    assert_eq!(r.status, CommandReceiptStatus::Accepted);
+    assert!(orch.get_thread_shell(&parent_id).unwrap().is_none());
+    assert!(orch.get_thread_shell(&active_side_id).unwrap().is_none());
+    assert!(orch.get_thread_shell(&early_side_id).unwrap().is_none());
+}
