@@ -39,7 +39,7 @@ Open **+ → Preview** in the inspector with a connected session granted `previe
 
 Preview remembers the selected device, custom dimensions and aspect lock on this device for each thread and environment. **Fit** clears that preference. After reconnecting, enter an address to open a page again.
 
-The right-panel **Terminal** tab currently provides a minimal PTY shell placeholder backed by `PtyManager` while custom VT/pane UI is frozen ahead of `libghostty` integration.
+The right-panel **Terminal** tab uses NSH's native `Terminal` component backed by `PtyManager`, supporting interactive input, resize syncing, and terminal titles.
 
 ### Attachment delivery and peer removal
 

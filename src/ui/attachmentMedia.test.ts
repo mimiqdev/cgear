@@ -16,6 +16,7 @@ import {
 } from "./attachmentMedia";
 import {
   buildAudioPlayerHtml,
+  buildDelimitedDataTable,
   buildMediaPreviewItemFromAttachment,
   buildVideoPlayerHtml,
   decodeBase64ToUtf8,
@@ -385,4 +386,40 @@ test("AttachmentPreviewDialog helpers escape HTML, build players, decode text, a
     "http://127.0.0.1:7319/api/threads/thr-1/files/raw?path=reports%2Fdata.csv&token=t",
   );
   expect(wsItem.filePath).toBe("reports/data.csv");
+});
+
+test("buildDelimitedDataTable maps headers, handles ragged/duplicate columns, and sorts values", () => {
+  expect(buildDelimitedDataTable({ headers: [], rows: [], truncated: false })).toEqual({
+    columns: [],
+    data: [],
+  });
+
+  const parsed = {
+    headers: ["id", "", "id"],
+    rows: [
+      ["10", "beta", "x", "extra"],
+      ["2", "alpha", "y"],
+      ["", "gamma", "z"],
+    ],
+    truncated: false,
+  };
+
+  const unsorted = buildDelimitedDataTable(parsed);
+  expect(unsorted.columns.map((c) => ({ key: c.key, title: c.title }))).toEqual([
+    { key: "c0", title: "id" },
+    { key: "c1", title: "Column 2" },
+    { key: "c2", title: "id" },
+    { key: "c3", title: "Column 4" },
+  ]);
+  expect(unsorted.data).toEqual([
+    { c0: "10", c1: "beta", c2: "x", c3: "extra" },
+    { c0: "2", c1: "alpha", c2: "y", c3: "" },
+    { c0: "", c1: "gamma", c2: "z", c3: "" },
+  ]);
+
+  const sortedNumAsc = buildDelimitedDataTable(parsed, { key: "c0", direction: "ascending" });
+  expect(sortedNumAsc.data.map((r) => r.c0)).toEqual(["2", "10", ""]);
+
+  const sortedTextDesc = buildDelimitedDataTable(parsed, { key: "c1", direction: "descending" });
+  expect(sortedTextDesc.data.map((r) => r.c1)).toEqual(["gamma", "beta", "alpha"]);
 });

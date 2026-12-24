@@ -1,19 +1,16 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, View } from "nsh";
+import { Terminal, type TerminalRef } from "nsh/base";
 import {
   Alert,
   AlertDescription,
   Badge,
   Button,
-  Card,
-  CardContent,
   Empty,
   EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-  Input,
-  Separator,
   Spinner,
   Tooltip,
   TooltipContent,
@@ -23,6 +20,11 @@ import {
 import type { TerminalId, TerminalSessionInfo } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
 import { describeError } from "./logic";
+import {
+  EMPTY_TERMINAL_WRITE_CURSOR,
+  planTerminalWrite,
+  type TerminalWriteCursor,
+} from "./terminalBufferSync";
 
 export interface TerminalTabProps {
   registry: ClientRegistry;
@@ -31,9 +33,11 @@ export interface TerminalTabProps {
   onTerminalOpened?: ((terminalId: TerminalId) => void) | undefined;
 }
 
+const RESIZE_DEBOUNCE_MS = 50;
+
 /**
- * Minimal PTY shell placeholder. Custom VT/pane/find/link rendering has been removed
- * ahead of the upcoming `libghostty` integration; backend `PtyManager` stays intact.
+ * Interactive workspace terminal backed by NSH's native `Terminal` emulator
+ * and the server's `PtyManager`.
  */
 export function TerminalTab(props: TerminalTabProps) {
   const store = computed(() => props.registry.activeStore());
@@ -45,22 +49,89 @@ export function TerminalTab(props: TerminalTabProps) {
 
   const terminals = signal<TerminalSessionInfo[]>([]);
   const activeId = signal<TerminalId | null>(null);
-  const commandInput = signal("");
+  const titlesById = signal<Record<TerminalId, string>>({});
+  const terminalRef = signal<TerminalRef | null>(null);
   const busy = signal(false);
   const error = signal<string | null>(null);
+
   let lastScopeKey: string | null = null;
+  let lastRef: TerminalRef | null = null;
+  let writeCursor: TerminalWriteCursor = EMPTY_TERMINAL_WRITE_CURSOR;
+  let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingResize: { id: TerminalId; cols: number; rows: number } | null = null;
+  let lastSentResizeKey: string | null = null;
+
+  const clearResizeTimer = () => {
+    if (resizeTimer !== null) {
+      clearTimeout(resizeTimer);
+      resizeTimer = null;
+    }
+  };
+
+  cleanup(clearResizeTimer);
 
   const activeBuffer = computed(() => {
     const id = activeId();
-    if (id === null) return "";
-    const buf = store()?.terminalBuffers()[id];
-    if (!buf) return "";
-    return buf.chunks.join("");
+    if (id === null) return null;
+    return store()?.terminalBuffers()[id] ?? null;
   });
 
   const activeSession = computed(
     () => terminals().find((t) => t.id === activeId()) ?? null,
   );
+
+  const flushResize = () => {
+    const pending = pendingResize;
+    if (pending === null || !canOperate()) return;
+    const env = environmentId();
+    const id = activeId();
+    if (env === null || id === null || id !== pending.id) return;
+    const generation = store()?.terminalBuffers()[id]?.sessionGeneration ?? null;
+    if (generation === null) return;
+    const key = `${id}:${generation}:${pending.cols}x${pending.rows}`;
+    if (key === lastSentResizeKey) return;
+    lastSentResizeKey = key;
+    void props.registry.resizeTerminal(env, id, pending.cols, pending.rows);
+  };
+
+  const scheduleResize = (id: TerminalId, cols: number, rows: number) => {
+    if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
+    const nextCols = Math.max(1, Math.trunc(cols));
+    const nextRows = Math.max(1, Math.trunc(rows));
+    pendingResize = { id, cols: nextCols, rows: nextRows };
+    clearResizeTimer();
+    resizeTimer = setTimeout(() => {
+      resizeTimer = null;
+      flushResize();
+    }, RESIZE_DEBOUNCE_MS);
+  };
+
+  // Sync incremental output (or full reset + snapshot on session switch/replace/trim).
+  effect(() => {
+    const ref = terminalRef();
+    const buffer = activeBuffer();
+    const id = activeId();
+    if (ref === null) {
+      lastRef = null;
+      writeCursor = EMPTY_TERMINAL_WRITE_CURSOR;
+      return;
+    }
+    if (ref !== lastRef) {
+      lastRef = ref;
+      writeCursor = EMPTY_TERMINAL_WRITE_CURSOR;
+    }
+    const plan = planTerminalWrite(writeCursor, buffer);
+    writeCursor = plan.nextCursor;
+    if (plan.reset) {
+      ref.reset();
+    }
+    if (plan.data.length > 0) {
+      ref.write(plan.data);
+    }
+    if (id !== null && buffer?.sessionGeneration) {
+      flushResize();
+    }
+  });
 
   const refresh = async () => {
     const env = environmentId();
@@ -92,6 +163,9 @@ export function TerminalTab(props: TerminalTabProps) {
       lastScopeKey = key;
       error.set(null);
       activeId.set(null);
+      pendingResize = null;
+      lastSentResizeKey = null;
+      clearResizeTimer();
       void refresh();
     }
   });
@@ -107,6 +181,23 @@ export function TerminalTab(props: TerminalTabProps) {
     void refresh();
   });
 
+  const selectTerminal = (id: TerminalId) => {
+    const env = environmentId();
+    const tid = threadId();
+    if (activeId() !== id) {
+      clearResizeTimer();
+      pendingResize = null;
+      lastSentResizeKey = null;
+      activeId.set(id);
+    }
+    if (env !== null && tid !== null) {
+      void props.registry.attachTerminal(env, tid, id);
+    }
+    if (canOperate()) {
+      terminalRef()?.focus();
+    }
+  };
+
   const spawnTerminal = async () => {
     const env = environmentId();
     const tid = threadId();
@@ -114,10 +205,18 @@ export function TerminalTab(props: TerminalTabProps) {
     busy.set(true);
     error.set(null);
     try {
-      const created = await props.registry.createTerminal(env, tid, { cols: 100, rows: 28 });
+      const cols = pendingResize?.cols ?? 100;
+      const rows = pendingResize?.rows ?? 28;
+      const created = await props.registry.createTerminal(env, tid, { cols, rows });
       terminals.update((prev) => [...prev.filter((t) => t.id !== created.id), created]);
+      clearResizeTimer();
+      pendingResize = null;
+      lastSentResizeKey = null;
       activeId.set(created.id);
       void props.registry.attachTerminal(env, tid, created.id);
+      if (canOperate()) {
+        setTimeout(() => terminalRef()?.focus(), 0);
+      }
     } catch (err) {
       const message = describeError(err);
       error.set(message);
@@ -137,7 +236,16 @@ export function TerminalTab(props: TerminalTabProps) {
       await props.registry.deleteTerminal(env, tid, id);
       const nextList = terminals().filter((t) => t.id !== id);
       terminals.set(nextList);
+      titlesById.update((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       if (activeId() === id) {
+        clearResizeTimer();
+        pendingResize = null;
+        lastSentResizeKey = null;
         activeId.set(nextList[0]?.id ?? null);
       }
     } catch (err) {
@@ -149,15 +257,6 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   };
 
-  const sendLine = () => {
-    const env = environmentId();
-    const id = activeId();
-    if (env === null || id === null) return;
-    const text = commandInput();
-    void props.registry.sendTerminalInput(env, id, `${text}\n`);
-    commandInput.set("");
-  };
-
   return (
     <View testID="terminal-tab" class="flex-1 min-h-0 flex-col bg-background">
       <View class="shrink-0 flex-row items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5">
@@ -166,6 +265,7 @@ export function TerminalTab(props: TerminalTabProps) {
             {() =>
               terminals().map((item) => {
                 const selected = activeId() === item.id;
+                const tabTitle = titlesById()[item.id]?.trim() || item.id.slice(0, 8);
                 return (
                   <View
                     class="flex-row items-center gap-0.5 rounded-md border px-1 py-0.5"
@@ -177,16 +277,9 @@ export function TerminalTab(props: TerminalTabProps) {
                     <Button
                       variant="ghost"
                       size="xs"
-                      label={item.id.slice(0, 8)}
-                      onPress={() => {
-                        const env = environmentId();
-                        const tid = threadId();
-                        activeId.set(item.id);
-                        if (env !== null && tid !== null) {
-                          void props.registry.attachTerminal(env, tid, item.id);
-                        }
-                      }}
-                      class="h-5 px-1.5 font-mono text-xs"
+                      label={tabTitle}
+                      onPress={() => selectTerminal(item.id)}
+                      class="h-5 max-w-36 px-1.5 font-mono text-xs"
                     />
                     {canOperate() ? (
                       <Tooltip
@@ -211,11 +304,15 @@ export function TerminalTab(props: TerminalTabProps) {
             }
           </View>
         </Scroll>
-        <If when={activeSession() !== null}>
+        <If when={activeBuffer()?.exited === true}>
           <Badge
             variant="outline"
-            label="libghostty pending"
-            class="h-5 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
+            label={
+              activeBuffer()?.exitCode !== null && activeBuffer()?.exitCode !== undefined
+                ? `exited (${activeBuffer()!.exitCode})`
+                : "exited"
+            }
+            class="h-5 shrink-0 px-1.5 font-mono text-[10px] font-normal text-muted-foreground"
           />
         </If>
         <If when={busy()}>
@@ -258,7 +355,7 @@ export function TerminalTab(props: TerminalTabProps) {
             <EmptyHeader>
               <EmptyMedia variant="icon" icon="terminal" />
               <EmptyTitle title="No active terminal" />
-              <EmptyDescription description="Minimal PTY shell (libghostty integration pending)." />
+              <EmptyDescription description="Interactive PTY shell for this workspace." />
             </EmptyHeader>
             {canOperate() ? (
               <EmptyContent>
@@ -274,41 +371,45 @@ export function TerminalTab(props: TerminalTabProps) {
             ) : null}
           </Empty>
         ) : (
-          <Card class="flex-1 min-h-0 gap-0 rounded-none border-0 bg-background py-0 shadow-none">
-            <CardContent class="flex-1 min-h-0 flex-col p-0">
-              <Scroll class="flex-1 min-h-0 px-3 py-2">
-                <Text
-                  testID="terminal-output"
-                  class="font-mono text-xs leading-relaxed text-foreground select-text"
-                >
-                  {activeBuffer() || "(waiting for output…)"}
-                </Text>
-              </Scroll>
-              {canOperate() ? (
-                <View class="shrink-0">
-                  <Separator />
-                  <View class="flex-row items-center gap-1.5 px-2.5 py-1.5">
-                    <Input
-                      value={commandInput()}
-                      onChange={({ value }) => commandInput.set(value)}
-                      onSubmit={sendLine}
-                      placeholder="Send command to PTY…"
-                      accessibilityLabel="Terminal command input"
-                      testID="terminal-input"
-                      class="h-7 flex-1 min-w-0 font-mono text-xs"
-                    />
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      label="Send"
-                      onPress={sendLine}
-                      class="h-7 shrink-0 text-xs"
-                    />
-                  </View>
-                </View>
-              ) : null}
-            </CardContent>
-          </Card>
+          <View class="flex-1 min-h-0 flex-col bg-background p-2">
+            <Terminal
+              ref={(el) => {
+                terminalRef.set(el);
+              }}
+              testID="terminal-output"
+              accessibilityLabel={
+                activeSession() !== null
+                  ? `Terminal ${titlesById()[activeSession()!.id]?.trim() || activeSession()!.id.slice(0, 8)}`
+                  : "Terminal"
+              }
+              scrollback={2000}
+              fontSize={12}
+              lineHeight={17}
+              cursorBlink
+              readOnly={!canOperate()}
+              onData={({ data }) => {
+                if (!canOperate()) return;
+                const env = environmentId();
+                const id = activeId();
+                if (env === null || id === null) return;
+                void props.registry.sendTerminalInput(env, id, data);
+              }}
+              onResize={({ cols, rows }) => {
+                if (!canOperate()) return;
+                const id = activeId();
+                if (id === null) return;
+                scheduleResize(id, cols, rows);
+              }}
+              onTitleChange={({ title }) => {
+                const id = activeId();
+                if (id === null) return;
+                titlesById.update((prev) =>
+                  prev[id] === title ? prev : { ...prev, [id]: title },
+                );
+              }}
+              class="flex-1 min-h-0 w-full bg-background text-foreground"
+            />
+          </View>
         )
       }
     </View>

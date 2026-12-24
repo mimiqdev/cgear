@@ -1,6 +1,12 @@
 import type { InputRef, ViewRef } from "nsh";
 import { cleanup, computed, effect, signal, Text, View } from "nsh";
-import { Button as BaseButton, Input as RefInput } from "nsh/base";
+import {
+  Button as BaseButton,
+  DatePicker,
+  Input as RefInput,
+  TimeField,
+  type DatePickerValue,
+} from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -23,9 +29,12 @@ import {
 import { UiIcon } from "./icons";
 import {
   addLocalDays,
+  extractDatePickerDate,
+  formatSnoozeDateTriggerLabel,
   formatSnoozeWakeDateTime,
   localSnoozeDate,
   localSnoozeTime,
+  normalizeTimeFieldValue,
   pickSnoozePreset,
   resolveSnoozePresets,
   validateCustomSnooze,
@@ -35,6 +44,21 @@ import {
 
 const SHADCN_INPUT_CLASS =
   "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
+
+const DATE_PICKER_POPUP_CLASS =
+  "rounded-lg border border-border bg-popover p-0 text-popover-foreground shadow-md";
+const DATE_PICKER_CALENDAR_CLASS = "bg-popover p-3 w-fit flex-col gap-3";
+const DATE_PICKER_HEADER_CLASS = "flex-row h-8 w-full items-center justify-between px-1";
+const DATE_PICKER_BODY_CLASS = "relative flex-col gap-3";
+const DATE_PICKER_MONTH_CLASS = "flex-col w-full gap-1";
+const DATE_PICKER_ROW_CLASS = "mt-1 w-full";
+const DATE_PICKER_ITEM_CLASS =
+  "group size-8 items-center justify-center rounded-md text-xs font-medium text-foreground select-none hover:bg-accent hover:text-accent-foreground selected:bg-primary selected:text-primary-foreground data-today:border data-today:border-border/80 data-outside:text-muted-foreground/50 disabled:text-muted-foreground disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring first:mr-auto last:ml-auto";
+const TIME_FIELD_CLASS =
+  "flex-row h-9 w-full items-center justify-center gap-0.5 rounded-md border border-input bg-transparent px-2.5 font-mono text-sm shadow-xs transition outline-none focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 dark:bg-input/30";
+const TIME_FIELD_SEGMENT_CLASS =
+  "rounded px-1 py-0.5 text-sm tabular-nums text-foreground outline-none focus:bg-primary focus:text-primary-foreground disabled:opacity-50";
+const TIME_FIELD_SEPARATOR_CLASS = "text-muted-foreground";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/CustomSnoozeDialog.tsx
@@ -75,8 +99,9 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   const errorField = signal<"date" | "time" | "amount" | null>(null);
   const shownPresets = signal<readonly SnoozePreset[]>([]);
 
-  let dateInputRef: InputRef | null = null;
-  let timeInputRef: InputRef | null = null;
+  const datePickerOpen = signal(false);
+
+  let dateTriggerRef: ViewRef | null = null;
   let amountInputRef: InputRef | null = null;
   let firstPresetRef: ViewRef | null = null;
   let customToggleRef: ViewRef | null = null;
@@ -108,7 +133,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     } else if (nextMode === "duration") {
       scheduleFocus(() => amountInputRef);
     } else {
-      scheduleFocus(() => dateInputRef);
+      scheduleFocus(() => dateTriggerRef);
     }
   };
 
@@ -118,6 +143,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     const initialWake = new Date(now.getTime() + 3_600_000);
     view.set(props.initialView);
     mode.set("date");
+    datePickerOpen.set(false);
     dateText.set(localSnoozeDate(initialWake));
     timeText.set(localSnoozeTime(initialWake));
     amountText.set("2");
@@ -187,9 +213,8 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     if (!result.ok) {
       error.set(result.error);
       errorField.set(result.field);
-      if (result.field === "date") scheduleFocus(() => dateInputRef);
-      else if (result.field === "time") scheduleFocus(() => timeInputRef);
-      else scheduleFocus(() => amountInputRef);
+      if (result.field === "date") scheduleFocus(() => dateTriggerRef);
+      else if (result.field === "amount") scheduleFocus(() => amountInputRef);
       return;
     }
     mutatedInSession = true;
@@ -207,6 +232,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
 
   const switchView = (nextView: SnoozeDialogInitialView) => {
     view.set(nextView);
+    datePickerOpen.set(false);
     error.set(null);
     errorField.set(null);
     if (nextView === "presets") {
@@ -217,10 +243,22 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
 
   const switchMode = (nextMode: "date" | "duration") => {
     mode.set(nextMode);
+    datePickerOpen.set(false);
     error.set(null);
     errorField.set(null);
     focusActiveView("custom", nextMode);
   };
+
+  const handleDatePickerChange = (value: DatePickerValue) => {
+    const picked = extractDatePickerDate(value);
+    if (picked !== "") {
+      dateText.set(picked);
+      error.set(null);
+      errorField.set(null);
+    }
+  };
+
+  const todayIso = computed(() => localSnoozeDate(new Date(props.nowMs || Date.now())));
 
   const existingWakeText = computed(() =>
     props.currentSnoozedUntil !== null
@@ -375,51 +413,73 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                 <View class="gap-3">
                   <View class="flex-row items-start gap-3">
                     <Field class="flex-1 min-w-0" invalid={errorField() === "date"}>
-                      <FieldLabel label="Date (YYYY-MM-DD)" />
-                      <RefInput
-                        ref={(el) => {
-                          dateInputRef = el;
-                        }}
-                        testID="snooze-date-input"
+                      <FieldLabel label="Date" />
+                      <DatePicker
+                        value={dateText() || null}
+                        open={datePickerOpen()}
+                        onOpenChange={({ open }) => datePickerOpen.set(open)}
+                        onChange={({ value }) => handleDatePickerChange(value)}
+                        dateFormat="%Y-%m-%d"
+                        disabledMatcher={{ before: todayIso() }}
+                        presentation="popover"
+                        placement="bottom"
+                        align="start"
+                        offset={4}
                         accessibilityLabel="Snooze date"
-                        value={dateText()}
-                        onChange={({ value }) => {
-                          dateText.set(value);
-                          error.set(null);
-                          errorField.set(null);
-                        }}
-                        onSubmit={handleSubmitCustom}
-                        placeholder="YYYY-MM-DD"
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        class={`${SHADCN_INPUT_CLASS} font-mono`}
-                        classList={{
-                          "border-destructive ring-destructive/20": errorField() === "date",
-                        }}
+                        popupClass={DATE_PICKER_POPUP_CLASS}
+                        calendarClass={DATE_PICKER_CALENDAR_CLASS}
+                        headerClass={DATE_PICKER_HEADER_CLASS}
+                        bodyClass={DATE_PICKER_BODY_CLASS}
+                        monthClass={DATE_PICKER_MONTH_CLASS}
+                        rowClass={DATE_PICKER_ROW_CLASS}
+                        itemClass={DATE_PICKER_ITEM_CLASS}
+                        trigger={
+                          <View
+                            ref={(el) => {
+                              dateTriggerRef = el;
+                            }}
+                            role="button"
+                            focusable
+                            testID="snooze-date-input"
+                            accessibilityLabel={`Snooze date, ${formatSnoozeDateTriggerLabel(dateText())}`}
+                            class={`${SHADCN_INPUT_CLASS} flex-row items-center gap-2`}
+                            classList={{
+                              "border-destructive ring-destructive/20": errorField() === "date",
+                            }}
+                          >
+                            <UiIcon
+                              name="calendar"
+                              class="size-4 shrink-0 tint-muted-foreground"
+                            />
+                            <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
+                              {formatSnoozeDateTriggerLabel(dateText())}
+                            </Text>
+                          </View>
+                        }
                       />
                     </Field>
                     <Field class="w-28 shrink-0" invalid={errorField() === "time"}>
-                      <FieldLabel label="Time (HH:MM)" />
-                      <RefInput
-                        ref={(el) => {
-                          timeInputRef = el;
-                        }}
-                        testID="snooze-time-input"
-                        accessibilityLabel="Snooze time"
-                        value={timeText()}
+                      <FieldLabel label="Time" />
+                      <TimeField
+                        value={timeText() || "09:00"}
                         onChange={({ value }) => {
-                          timeText.set(value);
-                          error.set(null);
-                          errorField.set(null);
+                          const normalized = normalizeTimeFieldValue(value);
+                          if (normalized !== "") {
+                            timeText.set(normalized);
+                            error.set(null);
+                            errorField.set(null);
+                          }
                         }}
-                        onSubmit={handleSubmitCustom}
-                        placeholder="HH:MM"
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        class={`${SHADCN_INPUT_CLASS} font-mono`}
+                        precision="minute"
+                        hourCycle="h23"
+                        accessibilityLabel="Snooze time"
+                        testID="snooze-time-input"
+                        class={TIME_FIELD_CLASS}
                         classList={{
                           "border-destructive ring-destructive/20": errorField() === "time",
                         }}
+                        segmentClass={TIME_FIELD_SEGMENT_CLASS}
+                        separatorClass={TIME_FIELD_SEPARATOR_CLASS}
                       />
                     </Field>
                   </View>

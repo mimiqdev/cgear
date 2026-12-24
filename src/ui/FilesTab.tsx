@@ -19,12 +19,14 @@ import {
 } from "nsh";
 import {
   Button as BaseButton,
+  DataTable,
   DiffView,
   Editor,
   Input as BaseInput,
   ResizablePanel,
   ResizablePanelGroup,
   Tree,
+  type DataTableSort,
   type EditorPosition,
   type EditorRef,
   type EditorSelection,
@@ -67,7 +69,9 @@ import type { ClientRegistry } from "../runtime";
 import { resolveWorkspaceRawFileUrl } from "./attachmentMedia";
 import {
   AttachmentPreviewDialog,
+  DELIMITED_TABLE_CLASSES,
   buildAudioPlayerHtml,
+  buildDelimitedDataTable,
   buildHtmlDataUri,
   buildVideoPlayerHtml,
   parseDelimitedRows,
@@ -534,6 +538,7 @@ export function FilesTab(props: FilesTabProps) {
   const openedFile = signal<FileContent | null>(null);
   const editorValue = signal("");
   const activePreviewMode = signal<FilePreviewMode>("source");
+  const tableSort = signal<DataTableSort | null>(null);
   const imageZoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
   const imageBgTone = signal<"checker" | "dark" | "light">("checker");
   const imageFailedUrl = signal<string | null>(null);
@@ -615,6 +620,11 @@ export function FilesTab(props: FilesTabProps) {
       delimitedSeparatorForPath(file.path),
       MAX_FILES_TABLE_ROWS,
     );
+  });
+  const delimitedDataTable = computed(() => {
+    const table = delimitedTable();
+    if (table === null) return null;
+    return buildDelimitedDataTable(table, tableSort());
   });
   const canSave = computed(
     () =>
@@ -944,6 +954,7 @@ export function FilesTab(props: FilesTabProps) {
     openedFile.set(null);
     editorValue.set("");
     activePreviewMode.set("source");
+    tableSort.set(null);
     imageZoom.set(IMAGE_PREVIEW_MIN_ZOOM);
     imageFailedUrl.set(null);
     imageNaturalSize.set(null);
@@ -1479,6 +1490,9 @@ export function FilesTab(props: FilesTabProps) {
           ? currentMode
           : resolution.defaultMode;
       activePreviewMode.set(nextMode);
+      if (previous?.path !== path) {
+        tableSort.set(null);
+      }
       let targetLineError: string | null = null;
       let targetSelection: FileSelectionRange | null = null;
       let targetStartLine: number | null = null;
@@ -4069,76 +4083,34 @@ export function FilesTab(props: FilesTabProps) {
                       </Empty>
                     }
                   >
-                    <Scroll
-                      class="flex-1 min-h-0"
-                      contentClass="p-2"
-                      testID="files-table-scroll"
-                    >
-                      <Scroll horizontal contentClass="min-w-full">
-                        <View class="gap-0 rounded-md border border-border/60">
-                          <View class="flex-row border-b border-border/70 bg-muted/60">
-                            <View
-                              class="shrink-0 items-end border-r border-border/40 px-2 py-1.5"
-                              style={{ width: 44 }}
-                            >
-                              <Text class="font-mono text-[11px] font-semibold text-muted-foreground">
-                                #
-                              </Text>
-                            </View>
-                            <Each of={delimitedTable()!.headers} key={(_, i) => `th-${i}`}>
-                              {(header) => (
-                                <View
-                                  class="border-r border-border/40 px-2.5 py-1.5"
-                                  style={{ minWidth: 120 }}
-                                >
-                                  <Text class="truncate font-mono text-xs font-semibold text-foreground">
-                                    {header()}
-                                  </Text>
-                                </View>
-                              )}
-                            </Each>
-                          </View>
-                          <Each of={delimitedTable()!.rows} key={(_, i) => `tr-${i}`}>
-                            {(row, rowIndex) => (
-                              <View
-                                class="flex-row border-b border-border/40"
-                                classList={{ "bg-muted/20": rowIndex() % 2 === 1 }}
-                              >
-                                <View
-                                  class="shrink-0 items-end border-r border-border/40 px-2 py-1"
-                                  style={{ width: 44 }}
-                                >
-                                  <Text class="font-mono text-[11px] tabular-nums text-muted-foreground/70">
-                                    {String(rowIndex() + 1)}
-                                  </Text>
-                                </View>
-                                <Each of={row()} key={(_, ci) => `td-${ci}`}>
-                                  {(cell) => (
-                                    <View
-                                      class="border-r border-border/30 px-2.5 py-1"
-                                      style={{ minWidth: 120 }}
-                                      selectable
-                                    >
-                                      <Text class="font-mono text-xs text-foreground">
-                                        {cell()}
-                                      </Text>
-                                    </View>
-                                  )}
-                                </Each>
-                              </View>
-                            )}
-                          </Each>
-                        </View>
-                      </Scroll>
+                    <View class="flex-1 min-h-0 flex-col">
+                      <DataTable
+                        testID="files-table-scroll"
+                        accessibilityLabel={openedFile()?.path ? `${openedFile()!.path} table` : "Table preview"}
+                        columns={delimitedDataTable()?.columns ?? []}
+                        data={delimitedDataTable()?.data ?? []}
+                        sort={tableSort()}
+                        onSortChange={({ sort }) => tableSort.set(sort)}
+                        rowHeader
+                        stripe
+                        resizableColumns
+                        cellSelectable
+                        cellRangeSelectable
+                        fontSize={12}
+                        rowHeight={26}
+                        headerHeight={28}
+                        classes={DELIMITED_TABLE_CLASSES}
+                        class="flex-1 min-h-0 w-full"
+                      />
                       <If when={delimitedTable()!.truncated}>
                         <Text
                           testID="files-table-truncated"
-                          class="px-2 pt-2 text-xs text-muted-foreground"
+                          class="shrink-0 border-t border-border/50 px-3 py-1.5 text-xs text-muted-foreground"
                         >
                           {`Showing first ${MAX_FILES_TABLE_ROWS} rows. Switch to Source to view or edit the full file.`}
                         </Text>
                       </If>
-                    </Scroll>
+                    </View>
                   </If>
                 </If>
               </View>

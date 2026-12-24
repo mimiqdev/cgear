@@ -12,6 +12,12 @@ import {
   type WebStorageLike,
 } from "./sidebarOrganization";
 import {
+  extractDatePickerDate,
+  formatSnoozeDateTriggerLabel,
+  normalizeTimeFieldValue,
+  validateCustomSnooze,
+} from "./sidebarSnooze";
+import {
   SETTLED_SHELF_EXPANDED_STORAGE_KEY,
   SETTLED_SHELF_PAGE_SIZE,
   getVisibleUnifiedEntries,
@@ -390,4 +396,45 @@ test("search filters across thread title, branch, and project title", () => {
       (e) => e.thread.id,
     ),
   ).toEqual(["t3"]);
+});
+
+test("CustomSnoozeDialog DatePicker/TimeField helpers normalize values and validate against now", () => {
+  expect(extractDatePickerDate("2026-12-25")).toBe("2026-12-25");
+  expect(extractDatePickerDate("2026-12-25T14:30")).toBe("2026-12-25");
+  expect(extractDatePickerDate(["2026-12-25", "2026-12-26"])).toBe("");
+  expect(extractDatePickerDate(null)).toBe("");
+
+  expect(normalizeTimeFieldValue("09:45")).toBe("09:45");
+  expect(normalizeTimeFieldValue("09:45:12")).toBe("09:45");
+  expect(normalizeTimeFieldValue("invalid")).toBe("");
+
+  expect(formatSnoozeDateTriggerLabel("")).toBe("Pick a date");
+  expect(formatSnoozeDateTriggerLabel("2026-12-25", "en-US")).toContain("2026");
+
+  const now = new Date(2026, 11, 24, 12, 0, 0);
+  const futureDate = extractDatePickerDate("2026-12-25T08:00");
+  const futureTime = normalizeTimeFieldValue("09:30:00");
+  const ok = validateCustomSnooze({ mode: "date", date: futureDate, time: futureTime }, now);
+  expect(ok.ok).toBe(true);
+  if (ok.ok) {
+    const parsed = new Date(ok.snoozedUntil);
+    expect(parsed.getFullYear()).toBe(2026);
+    expect(parsed.getMonth()).toBe(11);
+    expect(parsed.getDate()).toBe(25);
+    expect(parsed.getHours()).toBe(9);
+    expect(parsed.getMinutes()).toBe(30);
+  }
+
+  const past = validateCustomSnooze(
+    {
+      mode: "date",
+      date: extractDatePickerDate("2026-12-24"),
+      time: normalizeTimeFieldValue("11:00"),
+    },
+    now,
+  );
+  expect(past.ok).toBe(false);
+  if (!past.ok) {
+    expect(past.field).toBe("time");
+  }
 });
