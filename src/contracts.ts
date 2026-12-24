@@ -438,6 +438,11 @@ export interface PullRequestInfo {
   checksFailed: number;
   checksPending: number;
   updatedAt?: string;
+  body?: string;
+  author?: string;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
 }
 
 export type WorktreeBranch =
@@ -1958,3 +1963,32 @@ export interface PullRequestReviewThread {
 export type PullRequestDiscussionPage =
   | { kind: "threads"; threads: PullRequestReviewThread[]; nextCursor: string | null }
   | { kind: "replies"; reviewThreadId: string; comments: PullRequestActivityEntry[]; nextCursor: string | null };
+
+export type PullRequestDiffFileStatus =
+  | "added"
+  | "modified"
+  | "removed"
+  | "renamed"
+  | "copied"
+  | "changed";
+
+export interface PullRequestDiffFile {
+  path: string;
+  previousPath?: string;
+  status: PullRequestDiffFileStatus;
+  additions: number;
+  deletions: number;
+  patch?: string;
+  patchOmitted?: boolean;
+}
+
+export interface PullRequestDiffResponse {
+  forge: ForgeKind;
+  repo: string;
+  number: number;
+  headSha?: string;
+  files: PullRequestDiffFile[];
+  totalAdditions: number;
+  totalDeletions: number;
+  truncated?: boolean;
+}

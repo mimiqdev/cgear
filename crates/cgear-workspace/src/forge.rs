@@ -13,10 +13,11 @@
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use cgear_contracts::{
     CiCheckStatus, CiLogsResult, CiRerunResult, ForgeKind, IsoDateTime, PullRequestCheck,
-    PullRequestCreateRequest, PullRequestInfo, PullRequestReviewState, PullRequestState,
+    PullRequestCreateRequest, PullRequestDiffFile, PullRequestDiffFileStatus,
+    PullRequestDiffResponse, PullRequestInfo, PullRequestReviewState, PullRequestState,
     ThreadPullRequestSnapshot,
 };
 use serde_json::{Value, json};
@@ -723,6 +724,23 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
         .get("updatedAt")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let body = value.get("body").and_then(Value::as_str).map(str::to_owned);
+    let author = value
+        .pointer("/author/login")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let additions = value
+        .get("additions")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let deletions = value
+        .get("deletions")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let changed_files = value
+        .get("changedFiles")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
 
     let source = pr_source(value, repo, ForgeKind::Github);
     Ok(PullRequestInfo {
@@ -745,10 +763,15 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
         checks_failed,
         checks_pending,
         updated_at,
+        body,
+        author,
+        additions,
+        deletions,
+        changed_files,
     })
 }
 
-const GITHUB_PR_VIEW_JSON_FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt";
+const GITHUB_PR_VIEW_JSON_FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt,body,author,additions,deletions,changedFiles";
 
 fn fetch_github_pr(
     root: &Path,
@@ -945,6 +968,23 @@ fn parse_forgejo_pr_with_details(
         .get("updated_at")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let body = pr.get("body").and_then(Value::as_str).map(str::to_owned);
+    let author = pr
+        .pointer("/user/login")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let additions = pr
+        .get("additions")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let deletions = pr
+        .get("deletions")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let changed_files = pr
+        .get("changed_files")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
 
     let source = pr_source(pr, &remote.slug(), ForgeKind::Forgejo);
     Ok(PullRequestInfo {
@@ -967,6 +1007,11 @@ fn parse_forgejo_pr_with_details(
         checks_failed,
         checks_pending,
         updated_at,
+        body,
+        author,
+        additions,
+        deletions,
+        changed_files,
     })
 }
 
@@ -1403,6 +1448,144 @@ pub fn rerun_ci(
     }
 }
 
+const PR_DIFF_FILE_LIMIT: usize = 100;
+
+fn parse_pr_diff_files(
+    forge: ForgeKind,
+    repo: &str,
+    number: u64,
+    head_sha: Option<&str>,
+    value: &Value,
+) -> Result<PullRequestDiffResponse> {
+    let rows = value
+        .as_array()
+        .context("expected JSON array for pull request diff files")?;
+    let mut files = Vec::with_capacity(rows.len());
+    let mut total_additions = 0u32;
+    let mut total_deletions = 0u32;
+    for item in rows {
+        let path = item
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .context("missing filename in pull request diff file")?
+            .to_owned();
+        let previous_path = item
+            .get("previous_filename")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let raw_status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("changed");
+        let status = match raw_status.to_ascii_lowercase().as_str() {
+            "added" => PullRequestDiffFileStatus::Added,
+            "modified" => PullRequestDiffFileStatus::Modified,
+            "removed" | "deleted" => PullRequestDiffFileStatus::Removed,
+            "renamed" => PullRequestDiffFileStatus::Renamed,
+            "copied" => PullRequestDiffFileStatus::Copied,
+            _ => PullRequestDiffFileStatus::Changed,
+        };
+        let additions = item
+            .get("additions")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let deletions = item
+            .get("deletions")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let patch = item
+            .get("patch")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let patch_omitted = (patch.is_none()
+            && (additions > 0 || deletions > 0 || status != PullRequestDiffFileStatus::Modified))
+            .then_some(true);
+        total_additions = total_additions.saturating_add(additions);
+        total_deletions = total_deletions.saturating_add(deletions);
+        files.push(PullRequestDiffFile {
+            path,
+            previous_path,
+            status,
+            additions,
+            deletions,
+            patch,
+            patch_omitted,
+        });
+    }
+    let truncated = (files.len() >= PR_DIFF_FILE_LIMIT).then_some(true);
+    let head_sha = head_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(PullRequestDiffResponse {
+        forge,
+        repo: repo.to_owned(),
+        number,
+        head_sha,
+        files,
+        total_additions,
+        total_deletions,
+        truncated,
+    })
+}
+
+/// Fetches changed files and patches for a pull request on GitHub or Forgejo.
+pub fn fetch_pull_request_diff(
+    root: &Path,
+    forge: ForgeKind,
+    repo: &str,
+    number: u64,
+    head_sha: Option<&str>,
+) -> Result<PullRequestDiffResponse> {
+    ensure!(number > 0, "Invalid PR number");
+    let (owner, repo_name) = split_owner_repo(repo)
+        .filter(|(o, r)| format!("{o}/{r}") == repo)
+        .ok_or_else(|| anyhow!("Invalid repository `{repo}`; expected `owner/repo`."))?;
+    let remote = detect_forge_remote(root)
+        .ok_or_else(|| anyhow!("No GitHub or Forgejo git remote detected in workspace."))?;
+    ensure!(
+        remote.forge == forge,
+        "Requested forge does not match workspace remote."
+    );
+    ensure!(
+        remote.slug().eq_ignore_ascii_case(repo),
+        "Requested repository `{repo}` does not match workspace remote `{}`.",
+        remote.slug()
+    );
+    let value = match forge {
+        ForgeKind::Github => {
+            let path = format!("repos/{owner}/{repo_name}/pulls/{number}/files?per_page=100");
+            let (ok, stdout, stderr) = if remote.host == "github.com" {
+                run_gh(root, &["api", &path])?
+            } else {
+                run_gh(root, &["api", "--hostname", &remote.host, &path])?
+            };
+            if !ok {
+                let detail = stderr.trim();
+                if detail.is_empty() {
+                    bail!("GitHub PR diff unavailable for {owner}/{repo_name}#{number}.");
+                }
+                bail!("gh api {path} failed: {detail}");
+            }
+            serde_json::from_str(&stdout).context("invalid JSON from GitHub PR files API")?
+        }
+        ForgeKind::Forgejo => {
+            let url = format!(
+                "{}/repos/{owner}/{repo_name}/pulls/{number}/files?limit=100",
+                remote.api_base()
+            );
+            run_curl_json("GET", &url, forgejo_token().as_deref(), None)
+                .context("Forgejo PR diff unavailable. Check repository access and retry.")?
+        }
+    };
+    parse_pr_diff_files(forge, repo, number, head_sha, &value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1667,6 +1850,188 @@ exit 1
         assert_eq!(rerun.run_id.as_deref(), Some("555"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_github_pr_metadata_fields() {
+        let raw = json!({
+            "number": 99,
+            "title": "Improve diff tab",
+            "url": "https://github.com/octocat/mmq/pull/99",
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefName": "feat/pr-diff",
+            "baseRefName": "main",
+            "reviewDecision": "APPROVED",
+            "body": "Adds diff summary and code tab.",
+            "author": { "login": "octocat" },
+            "additions": 120,
+            "deletions": 34,
+            "changedFiles": 5
+        });
+        let info = parse_github_pr_json("octocat/mmq", &raw).unwrap();
+        assert_eq!(info.body.as_deref(), Some("Adds diff summary and code tab."));
+        assert_eq!(info.author.as_deref(), Some("octocat"));
+        assert_eq!(info.additions, Some(120));
+        assert_eq!(info.deletions, Some(34));
+        assert_eq!(info.changed_files, Some(5));
+
+        let missing = json!({
+            "number": 100,
+            "title": "Minimal PR",
+            "url": "https://github.com/octocat/mmq/pull/100",
+            "state": "OPEN",
+            "headRefName": "feat/min",
+            "baseRefName": "main"
+        });
+        let info = parse_github_pr_json("octocat/mmq", &missing).unwrap();
+        assert_eq!(info.body, None);
+        assert_eq!(info.author, None);
+        assert_eq!(info.additions, None);
+        assert_eq!(info.deletions, None);
+        assert_eq!(info.changed_files, None);
+    }
+
+    #[test]
+    fn parses_forgejo_pr_metadata_fields() {
+        let remote = ForgeRemote {
+            forge: ForgeKind::Forgejo,
+            host: "codeberg.org".to_owned(),
+            scheme: "https".to_owned(),
+            owner: "team".to_owned(),
+            repo: "app".to_owned(),
+        };
+        let raw = json!({
+            "number": 12,
+            "title": "Forgejo PR",
+            "html_url": "https://codeberg.org/team/app/pulls/12",
+            "state": "open",
+            "body": "Forgejo description",
+            "user": { "login": "alice" },
+            "additions": 40,
+            "deletions": 10,
+            "changed_files": 3,
+            "head": { "ref": "feat/fj" },
+            "base": { "ref": "main" }
+        });
+        let info = parse_forgejo_pr_detail(&remote, &raw).unwrap();
+        assert_eq!(info.body.as_deref(), Some("Forgejo description"));
+        assert_eq!(info.author.as_deref(), Some("alice"));
+        assert_eq!(info.additions, Some(40));
+        assert_eq!(info.deletions, Some(10));
+        assert_eq!(info.changed_files, Some(3));
+    }
+
+    #[test]
+    fn parses_pr_diff_files_for_github_and_forgejo() {
+        let gh_files = json!([
+            {
+                "filename": "src/main.rs",
+                "status": "modified",
+                "additions": 5,
+                "deletions": 2,
+                "patch": "@@ -1,2 +1,5 @@\n-old\n+new"
+            },
+            {
+                "filename": "assets/logo.png",
+                "status": "added",
+                "additions": 0,
+                "deletions": 0
+            },
+            {
+                "filename": "src/new_name.rs",
+                "previous_filename": "src/old_name.rs",
+                "status": "renamed",
+                "additions": 1,
+                "deletions": 1,
+                "patch": ""
+            },
+            {
+                "filename": "src/obsolete.rs",
+                "status": "removed",
+                "additions": 0,
+                "deletions": 10
+            },
+            {
+                "filename": "src/copy.rs",
+                "status": "copied",
+                "additions": 3,
+                "deletions": 0,
+                "patch": "@@ -0,0 +1,3 @@\n+copied"
+            },
+            {
+                "filename": "scripts/run.sh",
+                "status": "something_else",
+                "additions": 0,
+                "deletions": 0
+            }
+        ]);
+        let diff = parse_pr_diff_files(
+            ForgeKind::Github,
+            "octocat/mmq",
+            42,
+            Some("abc123"),
+            &gh_files,
+        )
+        .unwrap();
+        assert_eq!(diff.forge, ForgeKind::Github);
+        assert_eq!(diff.repo, "octocat/mmq");
+        assert_eq!(diff.number, 42);
+        assert_eq!(diff.head_sha.as_deref(), Some("abc123"));
+        assert_eq!(diff.files.len(), 6);
+        assert_eq!(diff.total_additions, 9);
+        assert_eq!(diff.total_deletions, 13);
+        assert_eq!(diff.truncated, None);
+
+        assert_eq!(diff.files[0].status, PullRequestDiffFileStatus::Modified);
+        assert_eq!(diff.files[0].patch_omitted, None);
+        assert!(diff.files[0].patch.is_some());
+
+        assert_eq!(diff.files[1].status, PullRequestDiffFileStatus::Added);
+        assert_eq!(diff.files[1].patch, None);
+        assert_eq!(diff.files[1].patch_omitted, Some(true));
+
+        assert_eq!(diff.files[2].status, PullRequestDiffFileStatus::Renamed);
+        assert_eq!(
+            diff.files[2].previous_path.as_deref(),
+            Some("src/old_name.rs")
+        );
+        assert_eq!(diff.files[2].patch, None);
+        assert_eq!(diff.files[2].patch_omitted, Some(true));
+
+        assert_eq!(diff.files[3].status, PullRequestDiffFileStatus::Removed);
+        assert_eq!(diff.files[3].patch_omitted, Some(true));
+
+        assert_eq!(diff.files[4].status, PullRequestDiffFileStatus::Copied);
+        assert_eq!(diff.files[4].patch_omitted, None);
+
+        assert_eq!(diff.files[5].status, PullRequestDiffFileStatus::Changed);
+        assert_eq!(diff.files[5].patch_omitted, Some(true));
+
+        // 100 files marks truncated = Some(true); Forgejo "deleted" maps to Removed.
+        let many: Vec<Value> = (0..100)
+            .map(|i| {
+                json!({
+                    "filename": format!("file_{i}.txt"),
+                    "status": if i == 0 { "deleted" } else { "modified" },
+                    "additions": 1,
+                    "deletions": 0,
+                    "patch": "@@ -0,0 +1 @@\n+x"
+                })
+            })
+            .collect();
+        let fj_diff = parse_pr_diff_files(
+            ForgeKind::Forgejo,
+            "team/app",
+            7,
+            None,
+            &Value::Array(many),
+        )
+        .unwrap();
+        assert_eq!(fj_diff.files[0].status, PullRequestDiffFileStatus::Removed);
+        assert_eq!(fj_diff.total_additions, 100);
+        assert_eq!(fj_diff.total_deletions, 0);
+        assert_eq!(fj_diff.truncated, Some(true));
     }
 }
 
