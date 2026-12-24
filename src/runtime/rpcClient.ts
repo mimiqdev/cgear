@@ -2938,7 +2938,7 @@ export class RpcWebSocket {
       if (!isRecord(inner) || typeof inner.type !== "string") {
         throw new RpcWebSocketError("Malformed payload inside E2E WebSocket frame.");
       }
-      this.dispatchServerFrame(inner as unknown as WsServerFrame);
+      this.safeDispatchServerFrame(inner as unknown as WsServerFrame);
       return;
     }
 
@@ -2949,7 +2949,15 @@ export class RpcWebSocket {
       return;
     }
     if (!isRecord(parsed) || typeof parsed.type !== "string") return;
-    this.dispatchServerFrame(parsed as unknown as WsServerFrame);
+    this.safeDispatchServerFrame(parsed as unknown as WsServerFrame);
+  }
+
+  private safeDispatchServerFrame(frame: WsServerFrame): void {
+    try {
+      this.dispatchServerFrame(frame);
+    } catch (error) {
+      console.error(`WebSocket frame handler failed for "${frame.type}":`, error);
+    }
   }
 
   private dispatchServerFrame(frame: WsServerFrame): void {

@@ -588,25 +588,6 @@ export function Timeline(props: TimelineProps) {
   const htmlPreview = signal<HtmlPreviewRequest | null>(null);
   const planSaveDialogOpenCount = signal(0);
   const planSaveDialogOpen = computed(() => planSaveDialogOpenCount() > 0);
-  const limitRecoveryNowMs = signal(Date.now());
-  const limitRecoveryNotice = computed(() => {
-    const recovery = thread()?.limitRecovery;
-    if (recovery === undefined) return null;
-    return formatLimitRecoveryNotice(recovery, limitRecoveryNowMs());
-  });
-  effect(() => {
-    const recovery = thread()?.limitRecovery;
-    if (recovery === undefined) return;
-    limitRecoveryNowMs.set(Date.now());
-    const resumeMs = Date.parse(recovery.resumeAt);
-    if (!Number.isFinite(resumeMs) || resumeMs <= Date.now()) return;
-    const timer = setInterval(() => {
-      const now = Date.now();
-      limitRecoveryNowMs.set(now);
-      if (now >= resumeMs) clearInterval(timer);
-    }, 1000);
-    cleanup(() => clearInterval(timer));
-  });
   const activeCitationExpand = signal<{ messageId: TurnItemId; key: string } | null>(null);
   const onPlanSaveDialogOpenChange = (open: boolean) => {
     planSaveDialogOpenCount.update((count) => Math.max(0, count + (open ? 1 : -1)));
@@ -639,6 +620,25 @@ export function Timeline(props: TimelineProps) {
     const id = targetThreadId();
     if (id === null) return null;
     return store()?.threads().find((entry) => entry.id === id) ?? null;
+  });
+  const limitRecoveryNowMs = signal(Date.now());
+  const limitRecoveryNotice = computed(() => {
+    const recovery = thread()?.limitRecovery;
+    if (recovery === undefined) return null;
+    return formatLimitRecoveryNotice(recovery, limitRecoveryNowMs());
+  });
+  effect(() => {
+    const recovery = thread()?.limitRecovery;
+    if (recovery === undefined) return;
+    limitRecoveryNowMs.set(Date.now());
+    const resumeMs = Date.parse(recovery.resumeAt);
+    if (!Number.isFinite(resumeMs) || resumeMs <= Date.now()) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      limitRecoveryNowMs.set(now);
+      if (now >= resumeMs) clearInterval(timer);
+    }, 1000);
+    cleanup(() => clearInterval(timer));
   });
   const workspaceRoot = computed<string | null>(() => {
     const activeThread = thread();
