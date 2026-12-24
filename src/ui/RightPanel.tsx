@@ -93,6 +93,12 @@ export interface RequestedSideChat {
   readonly nonce: number;
 }
 
+export interface RequestedPullRequest {
+  readonly nonce: number;
+  readonly reference?: string;
+  readonly url?: string;
+}
+
 export interface RightPanelProps {
   registry: ClientRegistry;
   onClose?: () => void;
@@ -118,7 +124,7 @@ export interface RightPanelProps {
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   onAddSideChatToParent?: (thread: ThreadShell) => void;
-  requestedPullRequest?: { nonce: number } | null;
+  requestedPullRequest?: RequestedPullRequest | null;
   onClearRequestedPullRequest?: () => void;
   requestedChanges?: { nonce: number } | null;
   onClearRequestedChanges?: () => void;
@@ -280,12 +286,18 @@ export function RightPanel(props: RightPanelProps) {
   };
 
   const changedFileCount = signal(0);
+  const requestedPrTarget = signal<{
+    readonly reference: string;
+    readonly url?: string;
+    readonly nonce: number;
+  } | null>(null);
   effect(() => {
     const key = contextKey();
     if (key !== loadedKey) {
       const next = untracked(() => loadState(key));
       loadedKey = key;
       changedFileCount.set(0);
+      requestedPrTarget.set(null);
       hoveredTabId.set(null);
       focusedTabId.set(null);
       clearSelections();
@@ -939,6 +951,16 @@ export function RightPanel(props: RightPanelProps) {
     const requested = props.requestedPullRequest ?? null;
     if (requested !== null) {
       untracked(() => {
+        const reference = requested.reference?.trim();
+        if (reference !== undefined && reference !== "") {
+          requestedPrTarget.set({
+            reference,
+            ...(requested.url !== undefined ? { url: requested.url } : {}),
+            nonce: requested.nonce,
+          });
+        } else {
+          requestedPrTarget.set(null);
+        }
         openOrActivateSurface({ id: "pull-request", kind: "pull-request" });
         props.onClearRequestedPullRequest?.();
       });
@@ -966,23 +988,28 @@ export function RightPanel(props: RightPanelProps) {
     return surface.kind === "thread" ? surface.threadId : null;
   });
 
-  const addChoices = computed(() => {
-    const items: { surface: RightPanelSurface; label: string; icon: IconName }[] = [
-      { surface: { id: "changes", kind: "changes" }, label: "Changes", icon: "gitBranch" },
-      { surface: { id: "files", kind: "files" }, label: "Files", icon: "fileCode" },
-      { surface: { id: "subagents", kind: "subagents" }, label: "Subagents", icon: "bot" },
-      { surface: { id: "terminal", kind: "terminal" }, label: "Terminal", icon: "terminal" },
-      { surface: { id: "preview", kind: "preview" }, label: "Preview", icon: "monitor" },
-      { surface: { id: "peers", kind: "peers" }, label: "Peers", icon: "server" },
-      { surface: { id: "pull-request", kind: "pull-request" }, label: "Pull Request", icon: "gitPullRequest" },
-    ];
-    for (const entry of subagentSummary().entries.slice(0, 8)) {
-      items.push({ surface: threadSurface(entry.id), label: entry.title, icon: "bot" });
-    }
-    return items;
-  });
+  const panelAddChoices: { surface: RightPanelSurface; label: string; icon: IconName }[] = [
+    { surface: { id: "changes", kind: "changes" }, label: "Changes", icon: "gitBranch" },
+    { surface: { id: "files", kind: "files" }, label: "Files", icon: "fileCode" },
+    { surface: { id: "subagents", kind: "subagents" }, label: "Subagents", icon: "bot" },
+    { surface: { id: "terminal", kind: "terminal" }, label: "Terminal", icon: "terminal" },
+    { surface: { id: "preview", kind: "preview" }, label: "Preview", icon: "monitor" },
+    { surface: { id: "peers", kind: "peers" }, label: "Peers", icon: "server" },
+    { surface: { id: "pull-request", kind: "pull-request" }, label: "Pull Request", icon: "gitPullRequest" },
+  ];
+  const subagentAddChoices = computed<{ surface: RightPanelSurface; label: string; icon: IconName }[]>(() =>
+    subagentSummary()
+      .entries.slice(0, 8)
+      .map((entry) => ({
+        surface: threadSurface(entry.id),
+        label: entry.title,
+        icon: "bot" as IconName,
+      })),
+  );
   const menuRow =
     "h-7 gap-1.5 rounded-sm px-2 py-1 text-xs";
+  const checkboxMenuRow =
+    "h-7 min-w-0 gap-1.5 overflow-hidden rounded-sm py-1 pr-2 pl-8 text-xs";
 
   return (
     <View
@@ -1288,7 +1315,7 @@ export function RightPanel(props: RightPanelProps) {
                     onOpenChange={({ open }) => addMenuOpen.set(open)}
                     align="end"
                     sideOffset={4}
-                    contentClass="w-56 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                    contentClass="w-64 max-w-72 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
                     trigger={
                       <DropdownMenuTrigger
                         variant="ghost"
@@ -1324,19 +1351,39 @@ export function RightPanel(props: RightPanelProps) {
                   <DropdownMenuSeparator />
                 </If>
                 <DropdownMenuLabel label="Panels" class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground" />
-                <Each of={addChoices()} key={(choice) => choice.surface.id}>
+                <Each of={panelAddChoices} key={(choice) => choice.surface.id}>
                   {(choice) => (
                     <DropdownMenuCheckboxItem
-                      class={menuRow}
-                      label={choice().label}
+                      class={checkboxMenuRow}
                       checked={surfaces().some((entry) => entry.id === choice().surface.id)}
                       testID={`right-panel-add-${choice().surface.id}`}
                       onCheckedChange={() => openOrActivateSurface(choice().surface)}
                     >
                       <UiIcon name={choice().icon} class="size-3 shrink-0 tint-muted-foreground" />
+                      <Text class="min-w-0 flex-1 truncate">{choice().label}</Text>
                     </DropdownMenuCheckboxItem>
                   )}
                 </Each>
+                <If when={subagentAddChoices().length > 0}>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel
+                    label="Subagents & Chats"
+                    class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
+                  />
+                  <Each of={subagentAddChoices()} key={(choice) => choice.surface.id}>
+                    {(choice) => (
+                      <DropdownMenuCheckboxItem
+                        class={checkboxMenuRow}
+                        checked={surfaces().some((entry) => entry.id === choice().surface.id)}
+                        testID={`right-panel-add-${choice().surface.id}`}
+                        onCheckedChange={() => openOrActivateSurface(choice().surface)}
+                      >
+                        <UiIcon name={choice().icon} class="size-3 shrink-0 tint-muted-foreground" />
+                        <Text class="min-w-0 flex-1 truncate">{choice().label}</Text>
+                      </DropdownMenuCheckboxItem>
+                    )}
+                  </Each>
+                </If>
                 <If when={closedSurfaces().length > 0 || props.onResetWidth !== undefined}>
                   <DropdownMenuSeparator />
                 </If>
@@ -1538,6 +1585,8 @@ export function RightPanel(props: RightPanelProps) {
             <PullRequestPanel
               registry={props.registry}
               onCreatePullRequest={props.onCreatePullRequest}
+              targetPullRequest={requestedPrTarget()}
+              onClearTargetPullRequest={() => requestedPrTarget.set(null)}
             />
           </If>
           <If when={activeThreadSurfaceId()}>

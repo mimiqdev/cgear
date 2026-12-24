@@ -7,8 +7,8 @@
 // - apps/web/src/components/CommandPaletteSettingsItems.tsx
 // - apps/web/src/components/CommandPaletteThemeItems.tsx
 
-import { cleanup, computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
-import { Button as BaseButton, Dialog, Input } from "nsh/base";
+import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from "nsh";
+import { Command, Dialog, type CommandRef } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -38,12 +38,11 @@ import {
   CrossEnvMessageSearchCoordinator,
   activeSubmenuView,
   applyShownOrder,
+  buildCommandPaletteItems,
   buildNestedSearchSuggestions,
   buildPaletteSettingsItems,
   captureActiveElement,
-  clampEnabledIndex,
   copyTextToClipboard,
-  createKeystrokeDeduper,
   createPaletteSearchState,
   effectiveSearchQuery,
   emptyCrossEnvSnapshot,
@@ -51,28 +50,24 @@ import {
   formatMessageSectionLabel,
   getThreadActionAvailability,
   isActionsOnlyQuery,
-  isIgnoredPaletteKeyEvent,
-  nextEnabledRowIndex,
   nextShownOrder,
   reducePaletteSearchState,
   resolveCommandShortcutLabel,
   resolveMessageSearchTargets,
   restoreFocusTarget,
-  revealElementIntoView,
   scoreSearchTerms,
   shouldRestoreFocusOnClose,
+  splitCommandKeywords,
   type AttributedSearchHit,
+  type CommandPaletteAdapterEntry,
   type CommandPaletteSettingsTarget,
   type CrossEnvSearchSnapshot,
   type FlattenedNestedSuggestion,
   type FocusableElementLike,
   type NestedSourceParent,
-  type PaletteKeyEvent,
   type PaletteSearchState,
   type PaletteSettingsEntry,
   type PaletteSubmenuRef,
-  type RevealableElementLike,
-  type ScrollableElementLike,
   type SearchScore,
   type ShownOrderState,
 } from "./commandPaletteLogic";
@@ -107,13 +102,13 @@ export interface CommandPaletteProps {
     threadId: ThreadId,
     itemId: TurnItemId | null,
   ) => void;
-  /** Optional A07 extension: open Settings straight to a section and target control. */
+  /** Optional extension: open Settings straight to a section and target control. */
   onOpenSettingsTarget?: (target: CommandPaletteSettingsTarget) => void;
-  /** Optional A12 extension: inject custom keybindings store for shortcut badges. */
+  /** Optional extension: inject custom keybindings store for shortcut badges. */
   keybindings?: KeybindingsStore;
-  /** Optional A07 extension: explicit focus-restore target when closing palette. */
+  /** Optional extension: explicit focus-restore target when closing palette. */
   returnFocusTo?: () => FocusableElementLike | null;
-  /** Optional A07 extension: message search debounce override in ms (default 180). */
+  /** Optional extension: message search debounce override in ms (default 180). */
   searchDebounceMs?: number;
 }
 
@@ -162,15 +157,32 @@ interface PaletteActionItem {
   readonly run: () => void;
 }
 
-interface PaletteNavRow {
-  readonly key: string;
-  readonly disabled: boolean;
+type PaletteEntry = CommandPaletteAdapterEntry & {
   readonly disabledReason?: string;
   readonly run: () => void;
-}
+} & (
+    | { readonly kind: "submenu-action"; readonly item: PaletteActionItem }
+    | { readonly kind: "thread"; readonly item: PaletteThreadItem }
+    | { readonly kind: "message"; readonly item: AttributedSearchHit }
+    | { readonly kind: "project"; readonly item: PaletteProjectItem }
+    | { readonly kind: "suggestion"; readonly item: FlattenedNestedSuggestion }
+    | { readonly kind: "setting"; readonly item: PaletteSettingsEntry }
+    | { readonly kind: "action"; readonly item: PaletteActionItem }
+  );
 
 const THEME_ORDER: readonly ThemePreference[] = ["system", "dark", "light"];
 const DEFAULT_SEARCH_DEBOUNCE_MS = 180;
+
+const COMMAND_ITEM_CLASS =
+  "group relative mx-1 flex flex-col items-stretch rounded-md px-2.5 py-1.5 text-xs outline-hidden select-none transition hover:bg-accent/60 focus:bg-accent focus:text-accent-foreground active:opacity-80 disabled:pointer-events-none disabled:opacity-40";
+const COMMAND_GROUP_CLASS =
+  "mx-1 mt-1 px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground";
+const COMMAND_SEARCH_BAR_CLASS =
+  "shrink-0 flex-row items-center gap-2 border-b border-border px-3.5 py-2.5";
+const COMMAND_SEARCH_CLASS =
+  "flex-1 min-w-0 shrink bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground";
+const COMMAND_LIST_CLASS = "flex-1 min-h-0 max-h-[372px] py-1.5";
+const COMMAND_SEPARATOR_CLASS = "my-1 h-px bg-border";
 
 function nextTheme(current: ThemePreference): ThemePreference {
   const index = THEME_ORDER.indexOf(current);
@@ -197,22 +209,244 @@ function compareByScoreAndTitle(
   return a.title.localeCompare(b.title);
 }
 
+function renderActionRow(item: PaletteActionItem, isSubmenuRow: boolean) {
+  return (
+    <View
+      testID={item.testID ?? `command-palette-action-${item.key}`}
+      class="w-full min-w-0 flex-row items-center gap-2"
+    >
+      <If when={isSubmenuRow && item.swatchAll === true}>
+        <View class="size-3 shrink-0 flex-row overflow-hidden rounded-full border border-border/80">
+          <View
+            class="h-full flex-1"
+            style={{ backgroundColor: WIREFRAME_PALETTES.light.canvas }}
+          />
+          <View
+            class="h-full flex-1"
+            style={{ backgroundColor: WIREFRAME_PALETTES.dark.canvas }}
+          />
+        </View>
+      </If>
+      <If when={isSubmenuRow && item.swatchAll !== true && item.swatchMode !== undefined}>
+        <View
+          class="size-3 shrink-0 rounded-full border border-border/80"
+          style={{
+            backgroundColor: WIREFRAME_PALETTES[item.swatchMode ?? "light"].canvas,
+          }}
+        />
+      </If>
+      <If when={!isSubmenuRow || (item.swatchAll !== true && item.swatchMode === undefined)}>
+        <UiIcon
+          name={item.icon}
+          class={
+            item.danger
+              ? "size-3.5 shrink-0 tint-red-500"
+              : "size-3.5 shrink-0 tint-muted-foreground"
+          }
+        />
+      </If>
+      <Text
+        class={
+          item.danger
+            ? "min-w-0 flex-1 truncate text-xs text-red-500"
+            : "min-w-0 flex-1 truncate text-xs text-foreground"
+        }
+      >
+        {item.title}
+      </Text>
+      <If when={isSubmenuRow && item.current === true}>
+        <Badge
+          variant="secondary"
+          label="Current"
+          class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
+        />
+      </If>
+      <If when={!isSubmenuRow && item.shortcut !== null && item.shortcut !== undefined}>
+        <Kbd
+          key={item.shortcut ?? ""}
+          class="shrink-0 h-5 px-1.5 font-mono text-[10px]"
+        />
+      </If>
+      <Text
+        class="shrink-0 truncate text-xs text-muted-foreground/70"
+        style={{ maxWidth: isSubmenuRow ? 200 : 190 }}
+      >
+        {item.detail}
+      </Text>
+      <If when={!isSubmenuRow && item.isSubmenu === true}>
+        <UiIcon
+          name="chevronRight"
+          class="size-3 shrink-0 tint-muted-foreground"
+        />
+      </If>
+    </View>
+  );
+}
+
+function renderPaletteEntry(entry: PaletteEntry | undefined) {
+  if (!entry) return <View class="h-0" />;
+  switch (entry.kind) {
+    case "submenu-action":
+      return renderActionRow(entry.item, true);
+    case "action":
+      return renderActionRow(entry.item, false);
+    case "thread": {
+      const item = entry.item;
+      return (
+        <View
+          testID={`command-palette-thread-${item.threadId}`}
+          class="w-full min-w-0 flex-row items-center gap-2"
+        >
+          <If when={item.unread}>
+            <View class="size-1.5 shrink-0 rounded-full bg-primary" />
+          </If>
+          <If when={!item.unread}>
+            <View
+              class="size-1.5 shrink-0 rounded-full"
+              classList={statusDotClass(item.status.tone)}
+            />
+          </If>
+          <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+            {item.title}
+          </Text>
+          <If when={item.isCurrent}>
+            <Badge
+              variant="secondary"
+              label="Current"
+              class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
+            />
+          </If>
+          <If when={item.pinned}>
+            <View
+              testID={`command-palette-pinned-${item.threadId}`}
+              class="shrink-0"
+            >
+              <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
+            </View>
+          </If>
+          <Badge
+            variant="outline"
+            label={
+              item.branch !== null
+                ? `${item.environmentName} · ${item.branch}`
+                : item.environmentName
+            }
+            class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
+            style={{ maxWidth: 180 }}
+          />
+        </View>
+      );
+    }
+    case "message": {
+      const item = entry.item;
+      return (
+        <View
+          testID={`command-palette-message-${item.threadId}`}
+          class="w-full min-w-0 flex-col items-start gap-0.5"
+        >
+          <View class="w-full min-w-0 flex-row items-center gap-2">
+            <UiIcon name="search" class="size-3 shrink-0 tint-muted-foreground" />
+            <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+              {item.threadTitle}
+            </Text>
+            <Badge
+              variant="outline"
+              label={item.environmentName}
+              class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
+              style={{ maxWidth: 140 }}
+            />
+          </View>
+          <Text class="w-full pl-5 truncate text-xs text-muted-foreground/80">
+            {item.snippet}
+          </Text>
+        </View>
+      );
+    }
+    case "project": {
+      const item = entry.item;
+      return (
+        <View
+          testID={`command-palette-project-${item.projectId}`}
+          class="w-full min-w-0 flex-row items-center gap-2"
+        >
+          <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+            {item.title}
+          </Text>
+          <Badge
+            variant="outline"
+            label={item.environmentName}
+            class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
+            style={{ maxWidth: 160 }}
+          />
+        </View>
+      );
+    }
+    case "suggestion": {
+      const item = entry.item;
+      return (
+        <View
+          testID={`command-palette-suggestion-${item.key}`}
+          class="w-full min-w-0 flex-row items-center gap-2"
+        >
+          <UiIcon name="command" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <View class="min-w-0 flex-1 flex-row items-center">
+            <Text class="shrink-0 text-xs text-muted-foreground">
+              {item.prefix}
+            </Text>
+            <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+              {item.name}
+            </Text>
+          </View>
+          <Text
+            class="shrink-0 truncate text-xs text-muted-foreground/70"
+            style={{ maxWidth: 160 }}
+          >
+            {item.detail}
+          </Text>
+        </View>
+      );
+    }
+    case "setting": {
+      const item = entry.item;
+      return (
+        <View
+          testID={`command-palette-setting-${item.id}`}
+          class="w-full min-w-0 flex-row items-center gap-2"
+        >
+          <UiIcon name="settings" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+            {item.title}
+          </Text>
+          <Badge
+            variant="secondary"
+            label={item.scopeLabel}
+            class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
+          />
+          <Text
+            class="shrink-0 truncate text-xs text-muted-foreground/70"
+            style={{ maxWidth: 130 }}
+          >
+            {item.sectionLabel}
+          </Text>
+        </View>
+      );
+    }
+  }
+}
+
 export function CommandPalette(props: CommandPaletteProps) {
   const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
   const searchState = signal<PaletteSearchState>(createPaletteSearchState(""));
   const actionError = signal<string | null>(null);
   const statusMessage = signal<string | null>(null);
   const actionBusy = signal<string | null>(null);
-  const selectedIndex = signal(0);
   const hasInteractedWithResults = signal(false);
   const searchSnapshot = signal<CrossEnvSearchSnapshot>(emptyCrossEnvSnapshot());
   const shownOrder = signal<ShownOrderState | null>(null);
 
   const searchCoordinator = new CrossEnvMessageSearchCoordinator();
-  const keystrokeDeduper = createKeystrokeDeduper();
-  const rowRefs = new Map<string, RevealableElementLike>();
-  let scrollRef: ScrollableElementLike | null = null;
-  let inputRef: FocusableElementLike | null = null;
+  let commandRef: CommandRef | null = null;
   let savedFocusTarget: FocusableElementLike | null = null;
   let suppressFocusRestore = false;
   let wasOpen = false;
@@ -231,31 +465,30 @@ export function CommandPalette(props: CommandPaletteProps) {
   const foldedQuery = computed(() => foldSearchQuery(effectiveQuery()));
   const trimmedSearchQuery = computed(() => effectiveQuery().trim());
 
+  const focusCommand = () => {
+    queueMicrotask(() => {
+      commandRef?.focus();
+    });
+  };
+
   const setQuery = (next: string) => {
+    if (next === query()) return;
     searchState.update((state) =>
       reducePaletteSearchState(state, { type: "query", query: next }),
     );
-    selectedIndex.set(0);
     hasInteractedWithResults.set(false);
     actionError.set(null);
     statusMessage.set(null);
-  };
-
-  const focusInput = () => {
-    queueMicrotask(() => {
-      restoreFocusTarget(inputRef);
-    });
   };
 
   const pushSubmenu = (view: PaletteSubmenuRef) => {
     searchState.update((state) =>
       reducePaletteSearchState(state, { type: "push", view }),
     );
-    selectedIndex.set(0);
     hasInteractedWithResults.set(false);
     actionError.set(null);
     statusMessage.set(null);
-    focusInput();
+    focusCommand();
   };
 
   const popSubmenu = (): boolean => {
@@ -263,11 +496,10 @@ export function CommandPalette(props: CommandPaletteProps) {
     searchState.update((state) =>
       reducePaletteSearchState(state, { type: "back" }),
     );
-    selectedIndex.set(0);
     hasInteractedWithResults.set(false);
     actionError.set(null);
     statusMessage.set(null);
-    focusInput();
+    focusCommand();
     return true;
   };
 
@@ -371,9 +603,10 @@ export function CommandPalette(props: CommandPaletteProps) {
         section: item.section,
         targetId: item.id,
         environmentId: ctx.environmentId,
-        projectId: item.scope === "project" || item.scope === "project-or-environment"
-          ? ctx.projectId
-          : null,
+        projectId:
+          item.scope === "project" || item.scope === "project-or-environment"
+            ? ctx.projectId
+            : null,
       });
       close({ opensOverlay: true });
       return;
@@ -402,7 +635,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     statusMessage.set(null);
     try {
       const threadId = crypto.randomUUID();
-      // Preserve A05 project default model selection before falling back to provider default.
       const modelSelection =
         props.registry.getPreferredModelForProject(environmentId, projectId) ??
         resolvePiModelSelection(store);
@@ -442,7 +674,11 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   const runThreadCommand = async (
     busyKey: string,
-    fn: (environmentId: EnvironmentId, threadId: ThreadId, projectId: ProjectId | null) => Promise<void>,
+    fn: (
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+      projectId: ProjectId | null,
+    ) => Promise<void>,
   ) => {
     if (actionBusy() !== null) return;
     const ctx = activeContext();
@@ -1128,129 +1364,150 @@ export function CommandPalette(props: CommandPaletteProps) {
     return buildPaletteSettingsItems(effectiveQuery(), environmentCount() > 0, 8);
   });
 
-  // Flat navigable row list matching visual render order.
-  const rows = computed<PaletteNavRow[]>(() => {
+  const paletteEntries = computed<PaletteEntry[]>(() => {
     if (isInSubmenu()) {
       return submenuItems().map((item) => ({
-        key: `sub:${item.key}`,
+        id: `sub:${item.key}`,
+        kind: "submenu-action" as const,
+        item,
+        label: item.title,
+        keywords: splitCommandKeywords(item.keywords, item.detail),
+        group: null,
         disabled: item.disabled,
         disabledReason: item.disabledReason,
+        checked: item.current === true,
         run: item.run,
       }));
     }
-    const list: PaletteNavRow[] = [];
-    for (const item of threadItems()) {
-      list.push({
-        key: `thread:${item.key}`,
-        disabled: false,
-        run: () => selectThread(item),
-      });
+
+    const entries: PaletteEntry[] = [];
+    const threads = threadItems();
+    if (threads.length > 0) {
+      const group = `Threads (${threads.length})`;
+      for (const item of threads) {
+        entries.push({
+          id: `thread:${item.key}`,
+          kind: "thread",
+          item,
+          label: item.title,
+          keywords: splitCommandKeywords(item.projectTitle, item.environmentName, item.branch),
+          group,
+          disabled: false,
+          checked: item.isCurrent,
+          run: () => selectThread(item),
+        });
+      }
     }
-    for (const item of orderedMessageItems()) {
-      list.push({
-        key: `message:${item.key}`,
-        disabled: false,
-        run: () => selectMessage(item),
-      });
+
+    const messages = orderedMessageItems();
+    if (messages.length > 0) {
+      const group = messageSectionLabel();
+      for (const item of messages) {
+        entries.push({
+          id: `message:${item.key}`,
+          kind: "message",
+          item,
+          label: item.threadTitle,
+          keywords: splitCommandKeywords(item.snippet, item.environmentName),
+          group,
+          disabled: false,
+          run: () => selectMessage(item),
+        });
+      }
     }
-    for (const item of projectItems()) {
-      list.push({
-        key: `project:${item.key}`,
-        disabled: false,
-        run: () => selectProject(item),
-      });
+
+    const projects = projectItems();
+    if (projects.length > 0) {
+      const group = `Projects (${projects.length})`;
+      for (const item of projects) {
+        entries.push({
+          id: `project:${item.key}`,
+          kind: "project",
+          item,
+          label: item.title,
+          keywords: splitCommandKeywords(item.workspaceRoot, item.environmentName),
+          group,
+          disabled: false,
+          run: () => selectProject(item),
+        });
+      }
     }
-    for (const item of nestedSuggestions()) {
-      list.push({
-        key: `suggestion:${item.key}`,
-        disabled: item.disabled,
-        disabledReason: item.disabledReason,
-        run: item.run,
-      });
+
+    const suggestions = nestedSuggestions();
+    if (suggestions.length > 0) {
+      for (const item of suggestions) {
+        entries.push({
+          id: `suggestion:${item.key}`,
+          kind: "suggestion",
+          item,
+          label: item.title,
+          keywords: splitCommandKeywords(item.detail),
+          group: "Suggestions",
+          disabled: item.disabled,
+          disabledReason: item.disabledReason,
+          run: item.run,
+        });
+      }
     }
-    for (const item of settingsItems()) {
-      list.push({
-        key: `setting:${item.id}`,
-        disabled: false,
-        run: () => selectSetting(item),
-      });
+
+    const settings = settingsItems();
+    if (settings.length > 0) {
+      const group = `Settings (${settings.length})`;
+      for (const item of settings) {
+        entries.push({
+          id: `setting:${item.id}`,
+          kind: "setting",
+          item,
+          label: item.title,
+          keywords: splitCommandKeywords(item.sectionLabel, item.scopeLabel, item.description),
+          group,
+          disabled: false,
+          run: () => selectSetting(item),
+        });
+      }
     }
-    for (const item of actionItems()) {
-      list.push({
-        key: `action:${item.key}`,
-        disabled: item.disabled,
-        disabledReason: item.disabledReason,
-        run: item.run,
-      });
+
+    const actions = actionItems();
+    if (actions.length > 0) {
+      for (const item of actions) {
+        entries.push({
+          id: `action:${item.key}`,
+          kind: "action",
+          item,
+          label: item.title,
+          keywords: splitCommandKeywords(item.keywords, item.detail),
+          group: "Quick actions",
+          disabled: item.disabled,
+          disabledReason: item.disabledReason,
+          checked: item.current === true,
+          run: item.run,
+        });
+      }
     }
-    return list;
+
+    return entries;
   });
 
-  const effectiveIndex = computed(() =>
-    clampEnabledIndex(rows(), selectedIndex()),
-  );
+  const paletteList = computed(() => buildCommandPaletteItems(paletteEntries()));
 
-  const rowKeyIndex = computed(() => {
-    const map = new Map<string, number>();
-    const list = rows();
-    for (let i = 0; i < list.length; i += 1) {
-      map.set(list[i]!.key, i);
+  const handleSelectCommand = (id: string) => {
+    const entry = paletteList().byId.get(id);
+    if (!entry) return;
+    if (entry.disabled) {
+      if (entry.disabledReason) {
+        statusMessage.set(entry.disabledReason);
+      }
+      return;
     }
-    return map;
-  });
-
-  const isKeySelected = (key: string): boolean => {
-    const idx = rowKeyIndex().get(key);
-    return idx !== undefined && idx === effectiveIndex();
+    hasInteractedWithResults.set(true);
+    entry.run();
   };
 
-  const selectKeyByMouse = (key: string, disabled: boolean) => {
-    if (disabled) return;
-    const idx = rowKeyIndex().get(key);
-    if (idx !== undefined) {
-      selectedIndex.set(idx);
+  const handleHighlightChange = (highlighted: string | null) => {
+    const firstEnabled = paletteList().firstEnabledId;
+    if (highlighted !== null && highlighted !== firstEnabled) {
       hasInteractedWithResults.set(true);
     }
-  };
-
-  const revealIndex = (index: number) => {
-    const row = rows()[index];
-    if (!row) return;
-    queueMicrotask(() => {
-      revealElementIntoView(rowRefs.get(row.key), scrollRef, index === 0);
-    });
-  };
-
-  const moveSelection = (delta: number) => {
-    const list = rows();
-    if (list.length === 0) return;
-    const nextIdx = nextEnabledRowIndex(list, effectiveIndex(), delta);
-    if (nextIdx === -1) return;
-    selectedIndex.set(nextIdx);
-    hasInteractedWithResults.set(true);
-    revealIndex(nextIdx);
-  };
-
-  const activateSelected = () => {
-    const list = rows();
-    if (list.length === 0) return;
-    const idx = effectiveIndex();
-    if (idx === -1) {
-      const firstDisabled = list.find((row) => row.disabled);
-      if (firstDisabled?.disabledReason) {
-        statusMessage.set(firstDisabled.disabledReason);
-      }
-      return;
-    }
-    const row = list[idx];
-    if (!row) return;
-    if (row.disabled) {
-      if (row.disabledReason) {
-        statusMessage.set(row.disabledReason);
-      }
-      return;
-    }
-    row.run();
   };
 
   const handleEscape = () => {
@@ -1258,43 +1515,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     close();
   };
 
-  const handleKeyAction = (event: PaletteKeyEvent): boolean => {
-    if (isIgnoredPaletteKeyEvent(event)) return false;
-    const key = event.key ?? "";
-    if (key === "ArrowDown") {
-      if (!keystrokeDeduper.shouldHandle("ArrowDown", event)) return false;
-      event.preventDefault?.();
-      moveSelection(1);
-      return true;
-    }
-    if (key === "ArrowUp") {
-      if (!keystrokeDeduper.shouldHandle("ArrowUp", event)) return false;
-      event.preventDefault?.();
-      moveSelection(-1);
-      return true;
-    }
-    if (key === "Enter") {
-      if (event.defaultPrevented) return false;
-      if (!keystrokeDeduper.shouldHandle("Enter", event)) return false;
-      event.preventDefault?.();
-      activateSelected();
-      return true;
-    }
-    if (key === "Backspace" && isInSubmenu() && query() === "") {
-      if (!keystrokeDeduper.shouldHandle("Backspace", event)) return false;
-      event.preventDefault?.();
-      popSubmenu();
-      return true;
-    }
-    return false;
-  };
-
-  const win = globalThis as unknown as {
-    addEventListener?: (type: string, fn: (event: unknown) => void) => void;
-    removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
-  };
-
-  // Focus capture/restore & keyboard listener lifecycle.
+  // Focus capture/restore lifecycle.
   effect(() => {
     const open = props.open;
     if (open && !wasOpen) {
@@ -1304,10 +1525,9 @@ export function CommandPalette(props: CommandPaletteProps) {
       searchState.set(createPaletteSearchState(""));
       actionError.set(null);
       statusMessage.set(null);
-      selectedIndex.set(0);
       hasInteractedWithResults.set(false);
       shownOrder.set(null);
-      keystrokeDeduper.reset();
+      focusCommand();
     } else if (!open && wasOpen) {
       wasOpen = false;
       const target = props.returnFocusTo?.() ?? savedFocusTarget;
@@ -1320,10 +1540,8 @@ export function CommandPalette(props: CommandPaletteProps) {
       searchState.set(createPaletteSearchState(""));
       actionError.set(null);
       statusMessage.set(null);
-      selectedIndex.set(0);
       hasInteractedWithResults.set(false);
       shownOrder.set(null);
-      keystrokeDeduper.reset();
       searchSnapshot.set(searchCoordinator.cancel());
       if (shouldRestore) {
         queueMicrotask(() => {
@@ -1331,49 +1549,6 @@ export function CommandPalette(props: CommandPaletteProps) {
         });
       }
     }
-
-    if (!open) return;
-    const unbindKeys = [
-      keymap.bind(
-        "down",
-        () => {
-          if (!keystrokeDeduper.shouldHandle("ArrowDown")) return;
-          moveSelection(1);
-        },
-        { when: "always", overFocused: true },
-      ),
-      keymap.bind(
-        "up",
-        () => {
-          if (!keystrokeDeduper.shouldHandle("ArrowUp")) return;
-          moveSelection(-1);
-        },
-        { when: "always", overFocused: true },
-      ),
-      keymap.bind(
-        "enter",
-        () => {
-          if (!keystrokeDeduper.shouldHandle("Enter")) return;
-          activateSelected();
-        },
-        { when: "always", repeat: false, overFocused: true },
-      ),
-    ];
-    cleanup(() => {
-      for (const unbind of unbindKeys) unbind();
-    });
-
-    if (
-      typeof win.addEventListener !== "function" ||
-      typeof win.removeEventListener !== "function"
-    ) {
-      return;
-    }
-    const onKeyDown = (raw: unknown) => {
-      handleKeyAction(raw as PaletteKeyEvent);
-    };
-    win.addEventListener("keydown", onKeyDown);
-    cleanup(() => win.removeEventListener?.("keydown", onKeyDown));
   });
 
   // Bind Backspace to pop submenu ONLY while inside a submenu with an empty query.
@@ -1382,7 +1557,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     const unbindBack = keymap.bind(
       "backspace",
       () => {
-        if (!keystrokeDeduper.shouldHandle("Backspace")) return;
         popSubmenu();
       },
       { when: "always", repeat: false, overFocused: true },
@@ -1414,9 +1588,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     const targets = resolveMessageSearchTargets(envDescriptors);
     const dispatch = searchCoordinator.begin(trimmed, targets);
     searchSnapshot.set(dispatch.snapshot);
-    shownOrder.set(
-      nextShownOrder(null, trimmed, [], false),
-    );
+    shownOrder.set(nextShownOrder(null, trimmed, [], false));
 
     if (dispatch.targets.length === 0) {
       return;
@@ -1488,18 +1660,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     );
   });
 
-  const hasMatches = computed(() => {
-    if (isInSubmenu()) return submenuItems().length > 0;
-    return (
-      threadItems().length > 0 ||
-      hasMessageSection() ||
-      projectItems().length > 0 ||
-      nestedSuggestions().length > 0 ||
-      settingsItems().length > 0 ||
-      actionItems().length > 0
-    );
-  });
-
   const inputPlaceholder = computed(() => {
     const view = currentSubmenu();
     if (view !== null) {
@@ -1511,13 +1671,9 @@ export function CommandPalette(props: CommandPaletteProps) {
     return "Search threads, projects, settings, and actions… (type > for actions)";
   });
 
-  const registerRowRef = (key: string) => (el: unknown) => {
-    if (el !== null && el !== undefined) {
-      rowRefs.set(key, el as RevealableElementLike);
-    } else {
-      rowRefs.delete(key);
-    }
-  };
+  const isMessageLoading = computed(
+    () => !isInSubmenu() && !actionsOnly() && searchSnapshot().loading,
+  );
 
   return (
     <Dialog
@@ -1537,536 +1693,108 @@ export function CommandPalette(props: CommandPaletteProps) {
       backdropClass="bg-black/40"
       class="m-auto w-full max-w-xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
     >
-      <View class="flex-col" style={{ height: 460 }} testID="command-palette">
-        <View class="shrink-0 flex-row items-center gap-2 px-3.5 py-2.5">
-          <If when={isInSubmenu()}>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              icon="arrow-left"
-              onPress={() => {
-                popSubmenu();
-              }}
-              accessibilityLabel="Back to command palette"
-              testID="command-palette-back"
-              class="size-6 shrink-0"
-            />
-            <Badge
-              variant="secondary"
-              label={currentSubmenu()?.title ?? ""}
-              testID="command-palette-submenu-title"
-              class="shrink-0 px-1.5 py-0.5 text-[11px] font-medium"
-            />
-          </If>
-          <If when={!isInSubmenu()}>
-            <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
-          </If>
-          <Input
-            ref={(el) => {
-              inputRef = el as FocusableElementLike | null;
-            }}
-            value={query()}
-            onChange={({ value }) => setQuery(value)}
-            onSubmit={() => {
-              if (!keystrokeDeduper.shouldHandle("Enter")) return;
-              activateSelected();
-            }}
-            onKeyDown={(event) => {
-              handleKeyAction(event as PaletteKeyEvent);
-            }}
-            placeholder={inputPlaceholder()}
-            autoFocus={props.open}
-            autoCapitalize="none"
-            autoCorrect={false}
-            submitBehavior="submit"
-            testID="command-palette-input"
-            class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
-          />
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            icon="x"
-            accessibilityLabel="Close command palette"
-            onPress={() => close()}
-            testID="command-palette-close"
-            class="size-6 shrink-0"
-          />
-        </View>
-
-        <Separator />
-
-        <If when={actionError() !== null}>
-          <View class="shrink-0 px-3 pt-2" testID="command-palette-error">
-            <Alert variant="destructive" icon="circle-alert" class="py-1.5">
-              <AlertDescription description={actionError() ?? ""} class="text-xs" />
-            </Alert>
-          </View>
-        </If>
-
-        <If when={statusMessage() !== null}>
-          <View class="shrink-0 px-3 pt-2" testID="command-palette-status">
-            <Alert variant="default" icon="info" class="py-1.5">
-              <AlertDescription description={statusMessage() ?? ""} class="text-xs" />
-            </Alert>
-          </View>
-        </If>
-
-        <Scroll
+      <View class="flex-col overflow-hidden" style={{ height: 460 }}>
+        <Command
           ref={(el) => {
-            scrollRef = el as ScrollableElementLike | null;
+            commandRef = el;
           }}
-          class="flex-1 min-h-0"
-          contentClass="gap-1.5 p-1.5"
-        >
-          <If when={isInSubmenu()}>
-            <View class="gap-0.5">
-              <Each of={submenuItems()} key={(item) => item.key}>
-                {(item) => {
-                  const rowKey = () => `sub:${item().key}`;
-                  return (
-                    <BaseButton
-                      ref={registerRowRef(rowKey())}
-                      onPress={() => {
-                        if (!item().disabled) {
-                          item().run();
-                        } else if (item().disabledReason) {
-                          statusMessage.set(item().disabledReason!);
-                        }
-                      }}
-                      onMouseEnter={() => selectKeyByMouse(rowKey(), item().disabled)}
-                      selected={isKeySelected(rowKey())}
-                      disabled={item().disabled}
-                      accessibilityLabel={item().title}
-                      testID={item().testID ?? `command-palette-action-${item().key}`}
-                      class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80 disabled:opacity-40"
-                      classList={{
-                        "bg-accent text-accent-foreground": isKeySelected(rowKey()),
-                        "hover:bg-accent/60": !isKeySelected(rowKey()),
-                      }}
-                    >
-                      <If when={item().swatchAll === true}>
-                        <View class="size-3 shrink-0 flex-row overflow-hidden rounded-full border border-border/80">
-                          <View
-                            class="h-full flex-1"
-                            style={{ backgroundColor: WIREFRAME_PALETTES.light.canvas }}
-                          />
-                          <View
-                            class="h-full flex-1"
-                            style={{ backgroundColor: WIREFRAME_PALETTES.dark.canvas }}
-                          />
-                        </View>
-                      </If>
-                      <If when={item().swatchAll !== true && item().swatchMode !== undefined}>
-                        <View
-                          class="size-3 shrink-0 rounded-full border border-border/80"
-                          style={{
-                            backgroundColor:
-                              WIREFRAME_PALETTES[item().swatchMode ?? "light"].canvas,
-                          }}
-                        />
-                      </If>
-                      <If when={item().swatchAll !== true && item().swatchMode === undefined}>
-                        <UiIcon
-                          name={item().icon}
-                          class={
-                            item().danger
-                              ? "size-3.5 shrink-0 tint-red-500"
-                              : "size-3.5 shrink-0 tint-muted-foreground"
-                          }
-                        />
-                      </If>
-                      <Text
-                        class={
-                          item().danger
-                            ? "min-w-0 flex-1 truncate text-xs text-red-500"
-                            : "min-w-0 flex-1 truncate text-xs text-foreground"
-                        }
-                      >
-                        {item().title}
-                      </Text>
-                      <If when={item().current === true}>
-                        <Badge
-                          variant="secondary"
-                          label="Current"
-                          class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
-                        />
-                      </If>
-                      <Text
-                        class="shrink-0 truncate text-xs text-muted-foreground/70"
-                        style={{ maxWidth: 200 }}
-                      >
-                        {item().detail}
-                      </Text>
-                    </BaseButton>
-                  );
-                }}
-              </Each>
-            </View>
-          </If>
-
-          <If when={!isInSubmenu() && environmentCount() === 0}>
-            <Alert variant="default" icon="info" class="mx-1 my-1 py-2">
-              <AlertDescription
-                description="No machines paired yet. Pair a machine to browse its projects and threads here."
-                class="text-xs"
-              />
-            </Alert>
-          </If>
-
-          <If when={!isInSubmenu() && threadItems().length > 0}>
-            <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
-                {`Threads (${threadItems().length})`}
-              </Text>
-              <Each of={threadItems()} key={(item) => item.key}>
-                {(item) => {
-                  const rowKey = () => `thread:${item().key}`;
-                  return (
-                    <BaseButton
-                      ref={registerRowRef(rowKey())}
-                      onPress={() => selectThread(item())}
-                      onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
-                      selected={isKeySelected(rowKey())}
-                      accessibilityLabel={`Open thread ${item().title} on ${item().environmentName}`}
-                      testID={`command-palette-thread-${item().threadId}`}
-                      class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80"
-                      classList={{
-                        "bg-accent text-accent-foreground": isKeySelected(rowKey()),
-                        "hover:bg-accent/60": !isKeySelected(rowKey()),
-                      }}
-                    >
-                      <If when={item().unread}>
-                        <View class="size-1.5 shrink-0 rounded-full bg-primary" />
-                      </If>
-                      <If when={!item().unread}>
-                        <View
-                          class="size-1.5 shrink-0 rounded-full"
-                          classList={statusDotClass(item().status.tone)}
-                        />
-                      </If>
-                      <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                        {item().title}
-                      </Text>
-                      <If when={item().isCurrent}>
-                        <Badge
-                          variant="secondary"
-                          label="Current"
-                          class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
-                        />
-                      </If>
-                      <If when={item().pinned}>
-                        <View
-                          testID={`command-palette-pinned-${item().threadId}`}
-                          class="shrink-0"
-                        >
-                          <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
-                        </View>
-                      </If>
-                      <Badge
-                        variant="outline"
-                        label={
-                          item().branch !== null
-                            ? `${item().environmentName} · ${item().branch}`
-                            : item().environmentName
-                        }
-                        class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
-                        style={{ maxWidth: 180 }}
-                      />
-                    </BaseButton>
-                  );
-                }}
-              </Each>
-            </View>
-          </If>
-
-          <If when={hasMessageSection()}>
-            <If when={threadItems().length > 0}>
-              <Separator class="my-1" />
-            </If>
-            <View class="gap-0.5">
-              <View class="flex-row items-center gap-1.5 px-2.5 pb-0.5 pt-1">
-                <If when={searchSnapshot().loading}>
-                  <Spinner class="size-3 text-muted-foreground" />
-                </If>
-                <Text
-                  class="text-[11px] font-medium text-muted-foreground"
-                  testID="command-palette-message-status"
-                >
-                  {messageSectionLabel()}
-                </Text>
+          testID="command-palette"
+          items={paletteList().items}
+          query={query()}
+          onQueryChange={({ query: next }) => setQuery(next)}
+          filterable={false}
+          searchable
+          autoFocus={props.open}
+          loading={isMessageLoading()}
+          separator
+          placeholder={inputPlaceholder()}
+          accessibilityLabel="Command palette"
+          searchAccessibilityLabel="Search threads, projects, settings, and actions"
+          onSelect={({ id }) => handleSelectCommand(id)}
+          onHighlightChange={({ highlighted }) => handleHighlightChange(highlighted)}
+          onCancel={handleEscape}
+          class="flex-1 min-h-0 flex flex-col overflow-hidden bg-popover text-popover-foreground"
+          searchBarClass={COMMAND_SEARCH_BAR_CLASS}
+          searchClass={COMMAND_SEARCH_CLASS}
+          listClass={COMMAND_LIST_CLASS}
+          itemClass={COMMAND_ITEM_CLASS}
+          groupClass={COMMAND_GROUP_CLASS}
+          separatorClass={COMMAND_SEPARATOR_CLASS}
+          header={
+            <If when={!isInSubmenu() && environmentCount() === 0}>
+              <View class="shrink-0 px-3 pt-2.5">
+                <Alert variant="default" icon="info" class="py-2">
+                  <AlertDescription
+                    description="No machines paired yet. Pair a machine to browse its projects and threads here."
+                    class="text-xs"
+                  />
+                </Alert>
               </View>
-              <Each of={orderedMessageItems()} key={(item) => item.key}>
-                {(item) => {
-                  const rowKey = () => `message:${item().key}`;
-                  return (
-                    <BaseButton
-                      ref={registerRowRef(rowKey())}
-                      onPress={() => selectMessage(item())}
-                      onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
-                      selected={isKeySelected(rowKey())}
-                      accessibilityLabel={`Open thread ${item().threadTitle} on ${item().environmentName} matching message`}
-                      testID={`command-palette-message-${item().threadId}`}
-                      class="w-full flex-col items-start gap-0.5 rounded-md px-2.5 py-1.5 transition active:opacity-80"
-                      classList={{
-                        "bg-accent text-accent-foreground": isKeySelected(rowKey()),
-                        "hover:bg-accent/60": !isKeySelected(rowKey()),
-                      }}
-                    >
-                      <View class="w-full min-w-0 flex-row items-center gap-2">
-                        <UiIcon name="search" class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                          {item().threadTitle}
-                        </Text>
-                        <Badge
-                          variant="outline"
-                          label={item().environmentName}
-                          class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
-                          style={{ maxWidth: 140 }}
-                        />
-                      </View>
-                      <Text class="w-full pl-5 truncate text-xs text-muted-foreground/80">
-                        {item().snippet}
-                      </Text>
-                    </BaseButton>
-                  );
-                }}
-              </Each>
-            </View>
-          </If>
-
-          <If when={!isInSubmenu() && projectItems().length > 0}>
-            <If when={threadItems().length > 0 || hasMessageSection()}>
-              <Separator class="my-1" />
             </If>
-            <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
-                {`Projects (${projectItems().length})`}
-              </Text>
-              <Each of={projectItems()} key={(item) => item.key}>
-                {(item) => {
-                  const rowKey = () => `project:${item().key}`;
-                  return (
-                    <BaseButton
-                      ref={registerRowRef(rowKey())}
-                      onPress={() => selectProject(item())}
-                      onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
-                      selected={isKeySelected(rowKey())}
-                      accessibilityLabel={`Open project ${item().title} on ${item().environmentName}`}
-                      testID={`command-palette-project-${item().projectId}`}
-                      class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80"
-                      classList={{
-                        "bg-accent text-accent-foreground": isKeySelected(rowKey()),
-                        "hover:bg-accent/60": !isKeySelected(rowKey()),
-                      }}
-                    >
-                      <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
-                      <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                        {item().title}
-                      </Text>
-                      <Badge
-                        variant="outline"
-                        label={item().environmentName}
-                        class="shrink-0 truncate px-1.5 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
-                        style={{ maxWidth: 160 }}
-                      />
-                    </BaseButton>
-                  );
-                }}
-              </Each>
+          }
+          searchPrefix={
+            <View class="shrink-0 flex-row items-center gap-2">
+              <If when={isInSubmenu()}>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="arrow-left"
+                  onPress={() => {
+                    popSubmenu();
+                  }}
+                  accessibilityLabel="Back to command palette"
+                  testID="command-palette-back"
+                  class="size-6 shrink-0"
+                />
+                <Badge
+                  variant="secondary"
+                  label={currentSubmenu()?.title ?? ""}
+                  testID="command-palette-submenu-title"
+                  class="shrink-0 px-1.5 py-0.5 text-[11px] font-medium"
+                />
+              </If>
+              <If when={!isInSubmenu()}>
+                <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+              </If>
             </View>
-          </If>
-
-          <If when={!isInSubmenu() && nestedSuggestions().length > 0}>
-            <If when={threadItems().length > 0 || hasMessageSection() || projectItems().length > 0}>
-              <Separator class="my-1" />
-            </If>
-            <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
-                Suggestions
-              </Text>
-              <Each of={nestedSuggestions()} key={(item) => item.key}>
-                {(item) => {
-                  const rowKey = () => `suggestion:${item().key}`;
-                  return (
-                    <BaseButton
-                      ref={registerRowRef(rowKey())}
-                      onPress={() => {
-                        if (!item().disabled) {
-                          item().run();
-                        } else if (item().disabledReason) {
-                          statusMessage.set(item().disabledReason!);
-                        }
-                      }}
-                      onMouseEnter={() => selectKeyByMouse(rowKey(), item().disabled)}
-                      selected={isKeySelected(rowKey())}
-                      disabled={item().disabled}
-                      accessibilityLabel={item().title}
-                      testID={`command-palette-suggestion-${item().key}`}
-                      class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80 disabled:opacity-40"
-                      classList={{
-                        "bg-accent text-accent-foreground": isKeySelected(rowKey()),
-                        "hover:bg-accent/60": !isKeySelected(rowKey()),
-                      }}
-                    >
-                      <UiIcon name="command" class="size-3.5 shrink-0 tint-muted-foreground" />
-                      <View class="min-w-0 flex-1 flex-row items-center">
-                        <Text class="shrink-0 text-xs text-muted-foreground">
-                          {item().prefix}
-                        </Text>
-                        <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                          {item().name}
-                        </Text>
-                      </View>
-                      <Text
-                        class="shrink-0 truncate text-xs text-muted-foreground/70"
-                        style={{ maxWidth: 160 }}
-                      >
-                        {item().detail}
-                      </Text>
-                    </BaseButton>
-                  );
-                }}
-              </Each>
+          }
+          searchSuffix={
+            <View class="shrink-0 flex-row items-center gap-1.5">
+              <If when={isMessageLoading()}>
+                <Spinner class="size-3 text-muted-foreground" />
+              </If>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                icon="x"
+                accessibilityLabel="Close command palette"
+                onPress={() => close()}
+                testID="command-palette-close"
+                class="size-6 shrink-0"
+              />
             </View>
-          </If>
-
-          <If when={!isInSubmenu() && settingsItems().length > 0}>
-            <If
-              when={
-                threadItems().length > 0 ||
-                hasMessageSection() ||
-                projectItems().length > 0 ||
-                nestedSuggestions().length > 0
-              }
-            >
-              <Separator class="my-1" />
-            </If>
-            <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
-                {`Settings (${settingsItems().length})`}
+          }
+          renderGroup={({ heading }) => (
+            <View class="flex-row items-center gap-1.5">
+              <If when={heading.startsWith("Messages") && searchSnapshot().loading}>
+                <Spinner class="size-3 text-muted-foreground" />
+              </If>
+              <Text
+                class="text-[11px] font-medium text-muted-foreground"
+                testID={
+                  heading.startsWith("Messages")
+                    ? "command-palette-message-status"
+                    : undefined
+                }
+              >
+                {heading}
               </Text>
-              <Each of={settingsItems()} key={(item) => item.id}>
-                {(item) => {
-                  const rowKey = () => `setting:${item().id}`;
-                  return (
-                    <BaseButton
-                      ref={registerRowRef(rowKey())}
-                      onPress={() => selectSetting(item())}
-                      onMouseEnter={() => selectKeyByMouse(rowKey(), false)}
-                      selected={isKeySelected(rowKey())}
-                      accessibilityLabel={`Open setting ${item().title}`}
-                      testID={`command-palette-setting-${item().id}`}
-                      class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80"
-                      classList={{
-                        "bg-accent text-accent-foreground": isKeySelected(rowKey()),
-                        "hover:bg-accent/60": !isKeySelected(rowKey()),
-                      }}
-                    >
-                      <UiIcon name="settings" class="size-3.5 shrink-0 tint-muted-foreground" />
-                      <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                        {item().title}
-                      </Text>
-                      <Badge
-                        variant="secondary"
-                        label={item().scopeLabel}
-                        class="shrink-0 px-1.5 py-0 text-[10px] leading-tight"
-                      />
-                      <Text
-                        class="shrink-0 truncate text-xs text-muted-foreground/70"
-                        style={{ maxWidth: 130 }}
-                      >
-                        {item().sectionLabel}
-                      </Text>
-                    </BaseButton>
-                  );
-                }}
-              </Each>
             </View>
-          </If>
-
-          <If when={!isInSubmenu() && actionItems().length > 0}>
-            <If
-              when={
-                threadItems().length > 0 ||
-                hasMessageSection() ||
-                projectItems().length > 0 ||
-                nestedSuggestions().length > 0 ||
-                settingsItems().length > 0
-              }
-            >
-              <Separator class="my-1" />
-            </If>
-            <View class="gap-0.5">
-              <Text class="px-2.5 pb-0.5 pt-1 text-[11px] font-medium text-muted-foreground">
-                Quick actions
-              </Text>
-              <Each of={actionItems()} key={(item) => item.key}>
-                {(item) => {
-                  const rowKey = () => `action:${item().key}`;
-                  return (
-                    <BaseButton
-                      ref={registerRowRef(rowKey())}
-                      onPress={() => {
-                        if (!item().disabled) {
-                          item().run();
-                        } else if (item().disabledReason) {
-                          statusMessage.set(item().disabledReason!);
-                        }
-                      }}
-                      onMouseEnter={() => selectKeyByMouse(rowKey(), item().disabled)}
-                      selected={isKeySelected(rowKey())}
-                      disabled={item().disabled}
-                      accessibilityLabel={item().title}
-                      testID={item().testID ?? `command-palette-action-${item().key}`}
-                      class="h-8 w-full flex-row items-center gap-2 rounded-md px-2.5 transition active:opacity-80 disabled:opacity-40"
-                      classList={{
-                        "bg-accent text-accent-foreground": isKeySelected(rowKey()),
-                        "hover:bg-accent/60": !isKeySelected(rowKey()),
-                      }}
-                    >
-                      <UiIcon
-                        name={item().icon}
-                        class={
-                          item().danger
-                            ? "size-3.5 shrink-0 tint-red-500"
-                            : "size-3.5 shrink-0 tint-muted-foreground"
-                        }
-                      />
-                      <Text
-                        class={
-                          item().danger
-                            ? "min-w-0 flex-1 truncate text-xs text-red-500"
-                            : "min-w-0 flex-1 truncate text-xs text-foreground"
-                        }
-                      >
-                        {item().title}
-                      </Text>
-                      <If when={item().shortcut !== null && item().shortcut !== undefined}>
-                        <Kbd
-                          key={item().shortcut ?? ""}
-                          class="shrink-0 h-5 px-1.5 font-mono text-[10px]"
-                        />
-                      </If>
-                      <Text
-                        class="shrink-0 truncate text-xs text-muted-foreground/70"
-                        style={{ maxWidth: 190 }}
-                      >
-                        {item().detail}
-                      </Text>
-                      <If when={item().isSubmenu === true}>
-                        <UiIcon
-                          name="chevronRight"
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
-                      </If>
-                    </BaseButton>
-                  );
-                }}
-              </Each>
-            </View>
-          </If>
-
-          <If when={!hasMatches()}>
+          )}
+          renderItem={(entry) =>
+            renderPaletteEntry(untracked(() => paletteList().byId.get(entry.id)))
+          }
+          empty={
             <Empty class="py-10">
               <EmptyHeader>
                 <EmptyMedia variant="icon" icon="search" />
@@ -2094,57 +1822,85 @@ export function CommandPalette(props: CommandPaletteProps) {
                 />
               </EmptyHeader>
             </Empty>
-          </If>
-
-          <If
-            when={
-              !isInSubmenu() &&
-              query().trim() === "" &&
-              threadItems().length === 0 &&
-              projectItems().length === 0 &&
-              hasMatches()
-            }
-          >
-            <Text class="px-2.5 py-1 text-xs text-muted-foreground">
-              Projects and threads appear here once a paired machine connects.
-            </Text>
-          </If>
-        </Scroll>
-
-        <Separator />
-
-        <View class="shrink-0 flex-row items-center justify-between px-3 py-1.5">
-          <View class="flex-row items-center gap-3">
-            <KbdGroup class="gap-1">
-              <Kbd key="↑↓" class="h-4 px-1 font-mono text-[10px]" />
-              <Text class="text-[11px] text-muted-foreground">Navigate</Text>
-            </KbdGroup>
-            <KbdGroup class="gap-1">
-              <Kbd key="↵" class="h-4 px-1 font-mono text-[10px]" />
-              <Text class="text-[11px] text-muted-foreground">Select</Text>
-            </KbdGroup>
-            <If when={isInSubmenu()}>
-              <KbdGroup class="gap-1">
-                <Kbd key="⌫" class="h-4 px-1 font-mono text-[10px]" />
-                <Text class="text-[11px] text-muted-foreground">Back</Text>
-              </KbdGroup>
-            </If>
-          </View>
-          <View class="flex-row items-center gap-2">
-            <If when={!isInSubmenu() && paletteShortcutLabel() !== null}>
-              <Kbd
-                key={paletteShortcutLabel() ?? ""}
-                class="h-4 px-1 font-mono text-[10px]"
-              />
-            </If>
-            <KbdGroup class="gap-1">
-              <Kbd key="Esc" class="h-4 px-1 font-mono text-[10px]" />
-              <Text class="text-[11px] text-muted-foreground">
-                {isInSubmenu() ? "Back" : "Close"}
-              </Text>
-            </KbdGroup>
-          </View>
-        </View>
+          }
+          footer={
+            <View class="shrink-0 flex-col">
+              <If when={actionError() !== null}>
+                <View class="px-3 pb-2" testID="command-palette-error">
+                  <Alert variant="destructive" icon="circle-alert" class="py-1.5">
+                    <AlertDescription description={actionError() ?? ""} class="text-xs" />
+                  </Alert>
+                </View>
+              </If>
+              <If when={statusMessage() !== null}>
+                <View class="px-3 pb-2" testID="command-palette-status">
+                  <Alert variant="default" icon="info" class="py-1.5">
+                    <AlertDescription description={statusMessage() ?? ""} class="text-xs" />
+                  </Alert>
+                </View>
+              </If>
+              <If when={hasMessageSection() && orderedMessageItems().length === 0}>
+                <View class="flex-row items-center gap-1.5 px-3 pb-2">
+                  <If when={searchSnapshot().loading}>
+                    <Spinner class="size-3 text-muted-foreground" />
+                  </If>
+                  <Text
+                    class="text-[11px] font-medium text-muted-foreground"
+                    testID="command-palette-message-status"
+                  >
+                    {messageSectionLabel()}
+                  </Text>
+                </View>
+              </If>
+              <If
+                when={
+                  !isInSubmenu() &&
+                  query().trim() === "" &&
+                  threadItems().length === 0 &&
+                  projectItems().length === 0 &&
+                  paletteList().items.length > 0
+                }
+              >
+                <Text class="px-3 pb-2 text-xs text-muted-foreground">
+                  Projects and threads appear here once a paired machine connects.
+                </Text>
+              </If>
+              <Separator />
+              <View class="flex-row items-center justify-between px-3 py-1.5">
+                <View class="flex-row items-center gap-3">
+                  <KbdGroup class="gap-1">
+                    <Kbd key="↑↓" class="h-4 px-1 font-mono text-[10px]" />
+                    <Text class="text-[11px] text-muted-foreground">Navigate</Text>
+                  </KbdGroup>
+                  <KbdGroup class="gap-1">
+                    <Kbd key="↵" class="h-4 px-1 font-mono text-[10px]" />
+                    <Text class="text-[11px] text-muted-foreground">Select</Text>
+                  </KbdGroup>
+                  <If when={isInSubmenu()}>
+                    <KbdGroup class="gap-1">
+                      <Kbd key="⌫" class="h-4 px-1 font-mono text-[10px]" />
+                      <Text class="text-[11px] text-muted-foreground">Back</Text>
+                    </KbdGroup>
+                  </If>
+                </View>
+                <View class="flex-row items-center gap-2">
+                  <If when={!isInSubmenu() && paletteShortcutLabel() !== null}>
+                    <Kbd
+                      key={paletteShortcutLabel() ?? ""}
+                      class="h-4 px-1 font-mono text-[10px]"
+                    />
+                  </If>
+                  <KbdGroup class="gap-1">
+                    <Kbd key="Esc" class="h-4 px-1 font-mono text-[10px]" />
+                    <Text class="text-[11px] text-muted-foreground">
+                      {isInSubmenu() ? "Back" : "Close"}
+                    </Text>
+                  </KbdGroup>
+                </View>
+              </View>
+            </View>
+          }
+        />
       </View>
     </Dialog>
   );
