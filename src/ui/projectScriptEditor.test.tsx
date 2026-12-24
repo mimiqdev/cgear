@@ -49,6 +49,7 @@ function makeNetwork() {
   const saves: SaveRecord[] = [];
   const listCalls = { "t-a": 0, "t-b": 0 };
   const terminals: string[] = [];
+  const launches: Record<string, unknown>[] = [];
   const states: Record<string, ScriptState> = { "t-a": stateA, "t-b": stateB };
   const revisions: Record<string, number> = { "t-a": 0, "t-b": 0 };
 
@@ -165,7 +166,8 @@ function makeNetwork() {
         body: { code: "unexpected", message: "unexpected PTY", retryable: false },
       };
     },
-    "POST http://127.0.0.1:7340/api/threads/t-b/terminals": () => {
+    "POST http://127.0.0.1:7340/api/threads/t-b/terminals": (req: {body?: string | null}) => {
+      launches.push(parseBody(req.body));
       terminals.push("t-b");
       return {
         status: 500,
@@ -174,7 +176,7 @@ function makeNetwork() {
     },
   };
 
-  return { network, stateA, stateB, saves, listCalls, terminals };
+  return { network, stateA, stateB, saves, listCalls, terminals, launches };
 }
 
 test("adds a script from an empty thread menu, saves settings, re-reads, and keeps options and icons", async () => {
@@ -556,6 +558,40 @@ test("preview hint tracks the paired server without executing the draft", async 
     expect(app.texts().includes("Running this script opens the paired server’s URL in Preview.")).toBe(true);
     expect(mock.terminals.length).toBe(0);
     expect(mock.saves.length).toBe(0);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("script launch rechecks the settlement flag and forwards it only after review", async () => {
+  const mock = makeNetwork();
+  const app = await open("./projectScriptEditor.fixture.tsx", {
+    platform: "linux", width: 1200, height: 800, network: mock.network,
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.press("id:fixture-switch-b");
+    const run = "id:project-script-cgear:verify";
+    const menu = "id:header-project-scripts";
+    await app.press(menu);
+    await app.waitFor(run);
+    mock.stateB.repos[0] = { ...mock.stateB.repos[0]!, stopOnSettle: false };
+    await app.press(run);
+    await app.waitUntil(() => app.texts().some(text => text.includes("Project scripts changed")));
+    expect(mock.launches.length).toBe(0);
+    await app.press(menu);
+    await app.press(run);
+    await app.waitUntil(() => mock.launches.length === 1);
+    expect(mock.launches[0]).toEqual({cols: 80, rows: 24});
+    mock.stateB.repos[0] = { ...mock.stateB.repos[0]!, stopOnSettle: true };
+    await app.press("id:fixture-switch-a");
+    await app.waitUntil(() => app.texts().includes("env-local:proj-1:t-a"));
+    await app.press("id:fixture-switch-b");
+    await app.press(menu);
+    await app.waitFor(run);
+    await app.press(run);
+    await app.waitUntil(() => mock.launches.length === 2);
+    expect(mock.launches[1]).toEqual({cols: 80, rows: 24, stopOnSettle: true});
   } finally {
     app.dispose();
   }

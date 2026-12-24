@@ -128,3 +128,14 @@ C-Gear 在 `workspace_api::terminal_location` 取得交接写入许可，按线�
 
 - 设置两个同名环境变量为 `wrong` 后运行 `cargo test --offline -p cgear-server --test peer_handoff_integration -- --test-threads=1`，11 项通过。独立工作树和共享检出分别通过 HTTP 新建并重启真实 /bin/sh，确认空格、美元符号、中文路径及共享检出变量缺省。另测 PTY 重连和交接许可。
 - `nsh check`、`nsh test --offline`（718 项）、临时目录 Web 打包通过。390px 无头测试覆盖无效地址改为有效地址，编辑期间没有创建终端或打开预览。未在物理设备或生产服务测试。
+
+## 2026-12-24 主线增补 · 结算时的终端保留策略
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/terminal/Manager.ts:5082–5162`、`apps/web/src/components/terminal/useThreadTerminalActions.ts` 及 `apps/web/src/components/chat/useChatTerminalActions.ts`。
+
+- 手动运行前复读脚本。若停止选项发生变化，要求复核菜单。新建终端按需传递 `TerminalCreateRequest.stopOnSettle`。服务端保存到当前 PTY 会话，显式重启继承该项。
+- `PtyManager::has_active_subprocess` 和 `close_on_settle` 已供后续结算服务调用。先处理显式标记，再检查未标记的运行中终端。限定本线程首次取到的会话实例，保留已替换的进程和未标记的退出历史。读进程状态时不持有全局会话锁。
+- Linux 检查 /proc 下的实际可执行文件、睡眠状态和各任务的 children。未知 shell、读取失败、最近 500ms 有输入或探测期间代次、输入、输出变化时保留。其他系统保留所有未标记终端。进程查询是瞬时观察，无法证明 shell 内建命令已结束或区分所有等待输入的场景。脱离终端的后台进程不保证受控。
+- 当前仅提供内部操作。显式线程结算、结算脚本队列和接线待实现。普通单轮结束不会关闭终端。
+
+隔离验证通过。Rust `cargo test --offline -p cgear-workspace --lib --test workspace_integration -- --test-threads=1` 42 项，含真实 shell、sleep 子进程、exec 替换、重启、退出历史、输入和跨线程隔离。`cargo test --offline -p cgear-server --test peer_handoff_integration -- --test-threads=1` 11 项。`nsh check` 和 `nsh test src/ui/projectScriptEditor.test.tsx src/ui/projectScriptEditor.test.ts src/ui/terminalTab.test.tsx` 34 项通过，脚本菜单通过 HTTP 桩验证请求字段与迟到变更保护。未执行真实项目脚本。

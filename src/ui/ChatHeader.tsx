@@ -830,12 +830,15 @@ export function ChatHeader(props: ChatHeaderProps) {
       applyScriptsSnapshot(snapshot);
       const fresh = snapshot.scripts.find(entry => entry.id === script.id);
       if (!fresh || fresh.name !== script.name || fresh.command !== script.command ||
-          fresh.source !== script.source || fresh.autoOpenPreview !== script.autoOpenPreview ||
+          fresh.source !== script.source || !!fresh.stopOnSettle !== !!script.stopOnSettle ||
+          fresh.autoOpenPreview !== script.autoOpenPreview ||
           fresh.previewUrl !== script.previewUrl) {
         showScriptNotice(false, "Project scripts changed. Review the updated menu before running.");
         return;
       }
-      const terminal = await props.registry.createTerminal(env, tid, { cols: 80, rows: 24 });
+      const terminal = await props.registry.createTerminal(env, tid, {
+        cols: 80, rows: 24, ...(fresh.stopOnSettle ? { stopOnSettle: true } : {}),
+      });
       if (!current()) {
         await props.registry.deleteTerminal(env, tid, terminal.id);
         return;

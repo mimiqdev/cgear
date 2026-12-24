@@ -51,7 +51,12 @@ impl SessionState {
     }
 }
 
+#[path = "pty_settlement.rs"]
+mod settlement;
+
 struct PtySession {
+    stop_on_settle: bool,
+    last_input: Mutex<Option<Instant>>,
     id: TerminalId,
     thread_id: ThreadId,
     cwd: String,
@@ -466,6 +471,7 @@ impl PtyManager {
             bail!("terminal is running or the observed session has changed");
         }
         let req = TerminalCreateRequest {
+            stop_on_settle: Some(old.stop_on_settle),
             cols: state.cols, rows: state.rows, shell: Some(old.shell.clone()),
         };
         let next = Self::spawn_session(&old.thread_id, location, req, id.clone(), TerminalId::generate().to_string())?;
@@ -598,6 +604,8 @@ impl PtyManager {
         let created_at = IsoDateTime::now();
         let (tx, _) = broadcast::channel(PTY_BROADCAST_CAPACITY);
         let session = Arc::new(PtySession {
+            stop_on_settle: req.stop_on_settle.unwrap_or(false),
+            last_input: Mutex::new(None),
             id: id.clone(),
             thread_id: thread_id.clone(),
             cwd: cwd_string,
@@ -667,10 +675,15 @@ impl PtyManager {
 
     /// Send input bytes to the session's PTY master.
     pub fn write_input(&self, terminal_id: &TerminalId, generation: &str, data: &str) -> Result<()> {
-        let session = self.get_session(terminal_id)?;
-        if lock_state(&session.state).generation != generation {
-            bail!("terminal session changed");
-        }
+        let session = {
+            let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let session = sessions.get(terminal_id).context("terminal session not found")?;
+            if lock_state(&session.state).generation != generation {
+                bail!("terminal session changed");
+            }
+            *session.last_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            Arc::clone(session)
+        };
         let mut master = session
             .master
             .lock()

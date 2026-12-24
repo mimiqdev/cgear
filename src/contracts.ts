@@ -669,6 +669,7 @@ export interface TerminalSessionInfo {
 }
 
 export interface TerminalCreateRequest {
+  stopOnSettle?: boolean;
   cols: number;
   rows: number;
   shell?: string;

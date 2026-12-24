@@ -706,6 +706,7 @@ async fn pty_session_runs_shell_and_replays_buffered_output_after_reattach() {
             &thread_id,
             temp.path(),
             TerminalCreateRequest {
+                stop_on_settle: None,
                 cols: 80,
                 rows: 24,
                 shell: Some("/bin/sh".into()),
