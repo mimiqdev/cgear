@@ -625,6 +625,7 @@ async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 attachments: Vec::new(),
                 usage: None,
                 queue_order: None,
+                follows_thread_selection: false,
             },
         )?;
         ProjectionStore::upsert_checkpoint(

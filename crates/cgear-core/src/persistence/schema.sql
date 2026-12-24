@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS runs (
     attachments_json TEXT,
     usage_json TEXT,
     queue_order INTEGER,
+    follows_thread_selection INTEGER NOT NULL DEFAULT 0,
     UNIQUE (thread_id, ordinal)
 );
 

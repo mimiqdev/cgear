@@ -3383,6 +3383,7 @@ export class ClientRegistry {
     runId: RunId,
     text: string,
     attachments?: ChatAttachment[],
+    modelSelection?: ModelSelection,
   ): Promise<CommandReceipt> {
     const command: OrchestrationCommandInput = {
       type: "runEditQueued",
@@ -3391,6 +3392,7 @@ export class ClientRegistry {
       text,
     };
     if (attachments !== undefined) command.attachments = attachments;
+    if (modelSelection !== undefined) command.modelSelection = modelSelection;
     return this.dispatchCommand(environmentId, command);
   }
 

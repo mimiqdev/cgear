@@ -948,6 +948,14 @@ test("history paging prepend, queued-run commands, fork merge, and scheduled tas
 
     await registry.promoteQueuedRunToSteer("env-p2", "t1", "r2");
     await registry.editQueuedRun("env-p2", "t1", "r2", "edited prompt");
+    await registry.editQueuedRun(
+      "env-p2",
+      "t1",
+      "r2",
+      "pinned prompt",
+      undefined,
+      { instanceId: "codex", model: "gpt-5" },
+    );
     await registry.reorderQueuedRuns("env-p2", "t1", ["r3", "r2"]);
     await registry.resumeQueue("env-p2", "t1");
     await registry.startQueuedRun("env-p2", "t1", "r3");
@@ -964,17 +972,21 @@ test("history paging prepend, queued-run commands, fork merge, and scheduled tas
     });
     expect(createdTask.threadStrategy).toBe("new_thread");
 
-    const dispatchedTypes = requests
+    const dispatched = requests
       .filter((r) => r.url.endsWith("/api/rpc/dispatch"))
-      .map((r) => (r.body as { type: string }).type);
+      .map((r) => r.body as { type: string; modelSelection?: { instanceId: string; model: string } });
+    const dispatchedTypes = dispatched.map((r) => r.type);
     expect(dispatchedTypes).toEqual([
       "runPromoteQueuedToSteer",
+      "runEditQueued",
       "runEditQueued",
       "runReorderQueued",
       "queueResume",
       "runStartQueued",
       "threadMergeFork",
     ]);
+    expect(dispatched[1]?.modelSelection).toBeUndefined();
+    expect(dispatched[2]?.modelSelection).toEqual({ instanceId: "codex", model: "gpt-5" });
 
     await registry.forgetEnvironment("env-p2");
   } finally {

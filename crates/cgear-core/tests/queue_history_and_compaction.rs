@@ -73,6 +73,7 @@ fn capabilities(supports_model_switch: bool, supports_steer: bool) -> ProviderCa
 #[derive(Default)]
 struct Recorder {
     started_prompts: Vec<(RunId, String)>,
+    started_models: Vec<(RunId, ModelSelection)>,
     steered_texts: Vec<(RunId, String)>,
     auto_settle: bool,
     auto_settle_usage: Option<TokenUsage>,
@@ -149,6 +150,8 @@ impl ProviderAdapter for RecordingAdapter {
             let mut rec = self.recorder.lock().unwrap();
             rec.started_prompts
                 .push((input.run_id.clone(), input.message.text.clone()));
+            rec.started_models
+                .push((input.run_id.clone(), input.model_selection.clone()));
             (rec.auto_settle, rec.auto_settle_usage)
         };
         self.emit(ProviderEvent::TurnStarted {
@@ -634,6 +637,7 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
             run_id: run_active.clone(),
             text: "illegal".to_owned(),
             attachments: None,
+            model_selection: None,
         })
         .await
         .unwrap();
@@ -655,6 +659,7 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
             run_id: q2.clone(),
             text: "queued two edited".to_owned(),
             attachments: Some(vec![att.clone()]),
+            model_selection: None,
         })
         .await
         .unwrap();
@@ -668,6 +673,7 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
             run_id: q2.clone(),
             text: "queued two final".to_owned(),
             attachments: None,
+            model_selection: None,
         })
         .await
         .unwrap();
@@ -703,6 +709,7 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
         run_id: q2.clone(),
         text: "queued two final".to_owned(),
         attachments: Some(vec![]),
+        model_selection: None,
     }).await.unwrap();
     assert_eq!(cleared.status, CommandReceiptStatus::Accepted);
 
@@ -840,6 +847,7 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
                     attachments: Vec::new(),
                     usage: None,
                     queue_order: None,
+                    follows_thread_selection: false,
                 },
             )?;
             ProjectionStore::upsert_turn_item(
@@ -2137,6 +2145,7 @@ async fn fork_merge_source_run_excludes_out_of_order_higher_ordinal_runs() {
                         attachments: Vec::new(),
                         usage: None,
                         queue_order: None,
+                        follows_thread_selection: false,
                     },
                 )?;
             }
@@ -2311,4 +2320,562 @@ async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_it
         .map(|it| serde_json::to_string(it).unwrap().len())
         .sum();
     assert_eq!(truncated_page.encoded_bytes, actual_bytes);
+}
+
+#[tokio::test]
+async fn queued_run_without_explicit_model_follows_thread_update_across_reopen() {
+    let dir = std::env::temp_dir().join(format!(
+        "cgear-queue-follows-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let db_path = dir.join("cgear.db");
+
+    let (project_id, thread_id, active_run, queued_run, m2) = {
+        let db = Database::open(&db_path).expect("open disk db");
+        let orch = Orchestrator::new(db, OrchestratorConfig::default());
+        let adapter = Arc::new(RecordingAdapter::new("mock", true, true));
+        let registry = ProviderRegistry::new();
+        registry.register(adapter.clone(), "Mock", true);
+        let worker = EffectWorker::start(orch.clone(), registry);
+
+        let (project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+        let active_run = send_msg(&orch, &thread_id, "first active", false).await;
+        wait_until(Duration::from_secs(3), || {
+            orch.get_thread_detail(&thread_id)
+                .unwrap()
+                .unwrap()
+                .runs
+                .iter()
+                .any(|r| r.id == active_run && r.status == RunStatus::Running)
+        })
+        .await;
+
+        let queued_run = send_msg(&orch, &thread_id, "follow thread model", true).await;
+        let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+        let queued = detail.runs.iter().find(|r| r.id == queued_run).unwrap();
+        assert!(
+            queued.follows_thread_selection,
+            "queued message without explicit model must follow thread selection"
+        );
+
+        let m2 = ModelSelection {
+            instance_id: ProviderInstanceId::new("mock"),
+            model: "m2".to_owned(),
+            options: vec![ProviderOptionSelection {
+                id: "effort".to_owned(),
+                value: ProviderOptionValue::String("high".to_owned()),
+            }],
+        };
+        let update_receipt = orch
+            .dispatch(OrchestrationCommand::ThreadUpdate {
+                command_id: CommandId::generate(),
+                thread_id: thread_id.clone(),
+                title: None,
+                pinned: None,
+                model_selection: Some(m2.clone()),
+                runtime_mode: None,
+                interaction_mode: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(update_receipt.status, CommandReceiptStatus::Accepted);
+
+        worker.shutdown().await;
+        (project_id, thread_id, active_run, queued_run, m2)
+    };
+
+    // Reopen SQLite from disk and verify follows_thread_selection persisted across restart.
+    let db = Database::open(&db_path).expect("reopen disk db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    let adapter = Arc::new(RecordingAdapter::new("mock", true, true));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let pre = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    let pre_q = pre.runs.iter().find(|r| r.id == queued_run).unwrap();
+    assert!(
+        pre_q.follows_thread_selection,
+        "follows_thread_selection must survive SQLite reopen"
+    );
+    assert_eq!(pre.thread.model_selection, m2);
+    assert_eq!(pre.thread.project_id, project_id);
+
+    // Promote via turn completion: queued run must start with m2 and thread must stay on m2.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: active_run,
+        native_turn_id: None,
+        summary: Some("active done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    wait_until(Duration::from_secs(3), || {
+        adapter
+            .recorder
+            .lock()
+            .unwrap()
+            .started_models
+            .iter()
+            .any(|(rid, _)| rid == &queued_run)
+    })
+    .await;
+
+    let delivered = adapter
+        .recorder
+        .lock()
+        .unwrap()
+        .started_models
+        .iter()
+        .find(|(rid, _)| rid == &queued_run)
+        .map(|(_, sel)| sel.clone())
+        .unwrap();
+    assert_eq!(delivered, m2);
+
+    let after = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(after.thread.model_selection, m2);
+    assert_eq!(
+        after.runs.iter().find(|r| r.id == queued_run).unwrap().model_selection,
+        m2
+    );
+
+    // Also verify QueueResume resolves follows_thread_selection after another ThreadUpdate.
+    let m3 = model_selection("mock", "m3");
+    let hold_run = send_msg(&orch, &thread_id, "resume follows m3", true).await;
+    orch.dispatch(OrchestrationCommand::RunInterrupt {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: Some(queued_run.clone()),
+        reason: Some("hold for resume test".to_owned()),
+        hold_queue: Some(true),
+    })
+    .await
+    .unwrap();
+    orch.dispatch(OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        title: None,
+        pinned: None,
+        model_selection: Some(m3.clone()),
+        runtime_mode: None,
+        interaction_mode: None,
+    })
+    .await
+    .unwrap();
+    orch.dispatch(OrchestrationCommand::QueueResume {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+    })
+    .await
+    .unwrap();
+    wait_until(Duration::from_secs(3), || {
+        adapter
+            .recorder
+            .lock()
+            .unwrap()
+            .started_models
+            .iter()
+            .any(|(rid, _)| rid == &hold_run)
+    })
+    .await;
+    let resumed_model = adapter
+        .recorder
+        .lock()
+        .unwrap()
+        .started_models
+        .iter()
+        .find(|(rid, _)| rid == &hold_run)
+        .map(|(_, sel)| sel.clone())
+        .unwrap();
+    assert_eq!(resumed_model, m3);
+
+    worker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn queued_run_with_explicit_model_stays_pinned_after_thread_update() {
+    let orch = make_orchestrator();
+    let adapter = Arc::new(RecordingAdapter::new("mock", true, true));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let active_run = send_msg(&orch, &thread_id, "active m1", false).await;
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|r| r.id == active_run && r.status == RunStatus::Running)
+    })
+    .await;
+
+    let pinned = model_selection("mock", "m-pinned");
+    let queued_run = RunId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: queued_run.clone(),
+            text: "explicitly pinned".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: Some(pinned.clone()),
+            queue_if_running: true,
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let pre = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert!(
+        !pre.runs
+            .iter()
+            .find(|r| r.id == queued_run)
+            .unwrap()
+            .follows_thread_selection
+    );
+
+    // Switch thread selection to a different model before the pinned queued run starts.
+    orch.dispatch(OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        title: None,
+        pinned: None,
+        model_selection: Some(model_selection("mock", "m2")),
+        runtime_mode: None,
+        interaction_mode: None,
+    })
+    .await
+    .unwrap();
+
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: active_run,
+        native_turn_id: None,
+        summary: Some("done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    wait_until(Duration::from_secs(3), || {
+        adapter
+            .recorder
+            .lock()
+            .unwrap()
+            .started_models
+            .iter()
+            .any(|(rid, _)| rid == &queued_run)
+    })
+    .await;
+
+    let delivered = adapter
+        .recorder
+        .lock()
+        .unwrap()
+        .started_models
+        .iter()
+        .find(|(rid, _)| rid == &queued_run)
+        .map(|(_, sel)| sel.clone())
+        .unwrap();
+    assert_eq!(delivered, pinned);
+
+    let after = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(after.thread.model_selection, pinned);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_edit_queued_preserves_follow_flag_and_pins_on_explicit_model() {
+    let orch = make_orchestrator();
+    let adapter = Arc::new(RecordingAdapter::new("mock", true, true));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let active_run = send_msg(&orch, &thread_id, "active m1", false).await;
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|r| r.id == active_run && r.status == RunStatus::Running)
+    })
+    .await;
+
+    let queued_run = send_msg(&orch, &thread_id, "original queued", true).await;
+
+    // Text-only edit preserves follows_thread_selection = true.
+    let text_only = orch
+        .dispatch(OrchestrationCommand::RunEditQueued {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: queued_run.clone(),
+            text: "edited text only".to_owned(),
+            attachments: None,
+            model_selection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(text_only.status, CommandReceiptStatus::Accepted);
+    let d1 = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert!(
+        d1.runs
+            .iter()
+            .find(|r| r.id == queued_run)
+            .unwrap()
+            .follows_thread_selection
+    );
+
+    // Explicit model edit pins the queued run without disturbing the active run or thread.
+    let edited_model = model_selection("mock", "m-edited");
+    let pin_edit = orch
+        .dispatch(OrchestrationCommand::RunEditQueued {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: queued_run.clone(),
+            text: "edited with pinned model".to_owned(),
+            attachments: None,
+            model_selection: Some(edited_model.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pin_edit.status, CommandReceiptStatus::Accepted);
+    let d2 = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    let q_after_pin = d2.runs.iter().find(|r| r.id == queued_run).unwrap();
+    assert!(!q_after_pin.follows_thread_selection);
+    assert_eq!(q_after_pin.model_selection, edited_model);
+    assert_eq!(d2.thread.model_selection, model_selection("mock", "m1"));
+    assert_eq!(
+        d2.runs.iter().find(|r| r.id == active_run).unwrap().model_selection,
+        model_selection("mock", "m1")
+    );
+    assert_eq!(
+        d2.runs.iter().find(|r| r.id == active_run).unwrap().status,
+        RunStatus::Running
+    );
+
+    // Subsequent ThreadUpdate must not override the now-pinned queued run.
+    orch.dispatch(OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        title: None,
+        pinned: None,
+        model_selection: Some(model_selection("mock", "m3")),
+        runtime_mode: None,
+        interaction_mode: None,
+    })
+    .await
+    .unwrap();
+
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: active_run,
+        native_turn_id: None,
+        summary: Some("active done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    wait_until(Duration::from_secs(3), || {
+        adapter
+            .recorder
+            .lock()
+            .unwrap()
+            .started_models
+            .iter()
+            .any(|(rid, _)| rid == &queued_run)
+    })
+    .await;
+
+    let delivered = adapter
+        .recorder
+        .lock()
+        .unwrap()
+        .started_models
+        .iter()
+        .find(|(rid, _)| rid == &queued_run)
+        .map(|(_, sel)| sel.clone())
+        .unwrap();
+    assert_eq!(delivered, edited_model);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_promote_queued_to_steer_uses_resolved_effective_selection() {
+    let orch = make_orchestrator();
+    let adapter = Arc::new(RecordingAdapter::new("mock", true, true));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let active_run = send_msg(&orch, &thread_id, "active m1", false).await;
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|r| r.id == active_run && r.status == RunStatus::Running)
+    })
+    .await;
+
+    let queued_run = send_msg(&orch, &thread_id, "steer after switch", true).await;
+
+    // Switching thread selection to m2 causes the following queued run to resolve to m2,
+    // which mismatches the active m1 run and must be refused without consuming the queue item.
+    orch.dispatch(OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        title: None,
+        pinned: None,
+        model_selection: Some(model_selection("mock", "m2")),
+        runtime_mode: None,
+        interaction_mode: None,
+    })
+    .await
+    .unwrap();
+
+    let rejected = orch
+        .dispatch(OrchestrationCommand::RunPromoteQueuedToSteer {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: queued_run.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, CommandReceiptStatus::Rejected);
+    assert!(
+        rejected
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("m1 -> m2"),
+        "expected model mismatch reason, got: {:?}",
+        rejected.error
+    );
+    let still_queued = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(
+        still_queued.runs.iter().find(|r| r.id == queued_run).unwrap().status,
+        RunStatus::Queued
+    );
+    assert!(adapter.recorder.lock().unwrap().steered_texts.is_empty());
+
+    // Switching thread selection back to m1 makes the resolved selection match again.
+    orch.dispatch(OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        title: None,
+        pinned: None,
+        model_selection: Some(model_selection("mock", "m1")),
+        runtime_mode: None,
+        interaction_mode: None,
+    })
+    .await
+    .unwrap();
+
+    let promoted = orch
+        .dispatch(OrchestrationCommand::RunPromoteQueuedToSteer {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: queued_run.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(promoted.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(3), || {
+        adapter
+            .recorder
+            .lock()
+            .unwrap()
+            .steered_texts
+            .iter()
+            .any(|(rid, text)| rid == &active_run && text == "steer after switch")
+    })
+    .await;
+
+    // Idle fallback branch: if the active run ended before promotion, the queued run starts
+    // directly using the thread's updated model selection instead of reverting to its snapshot.
+    let idle_follow = send_msg(&orch, &thread_id, "idle promote follows m2", true).await;
+    orch.dispatch(OrchestrationCommand::RunInterrupt {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        run_id: Some(active_run),
+        reason: Some("stop before promote".to_owned()),
+        hold_queue: Some(true),
+    })
+    .await
+    .unwrap();
+    let m2 = model_selection("mock", "m2");
+    orch.dispatch(OrchestrationCommand::ThreadUpdate {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+        title: None,
+        pinned: None,
+        model_selection: Some(m2.clone()),
+        runtime_mode: None,
+        interaction_mode: None,
+    })
+    .await
+    .unwrap();
+
+    let idle_promoted = orch
+        .dispatch(OrchestrationCommand::RunPromoteQueuedToSteer {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: idle_follow.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(idle_promoted.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(3), || {
+        adapter
+            .recorder
+            .lock()
+            .unwrap()
+            .started_models
+            .iter()
+            .any(|(rid, _)| rid == &idle_follow)
+    })
+    .await;
+
+    let idle_delivered = adapter
+        .recorder
+        .lock()
+        .unwrap()
+        .started_models
+        .iter()
+        .find(|(rid, _)| rid == &idle_follow)
+        .map(|(_, sel)| sel.clone())
+        .unwrap();
+    assert_eq!(idle_delivered, m2);
+    assert_eq!(
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .thread
+            .model_selection,
+        m2
+    );
+
+    worker.shutdown().await;
 }
