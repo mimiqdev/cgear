@@ -716,7 +716,11 @@ function SettingsSectionHeading(props: {
           variant="outline"
           label={props.actionLabel}
           disabled={props.actionDisabled || props.actionBusy}
-          leading={props.actionBusy ? <Spinner class="size-3.5" /> : undefined}
+          leading={
+            props.actionBusy ? (
+              <UiIcon name="refresh" motion="spin" class="size-3.5 shrink-0 tint-foreground" />
+            ) : undefined
+          }
           onPress={() => props.onAction?.()}
           testID={props.actionTestID}
         />
@@ -3043,9 +3047,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                     }
                                     disabled={refreshingProviderId() !== null}
                                     leading={
-                                      refreshingProviderId() === provider().instanceId ? (
-                                        <Spinner class="size-3.5" />
-                                      ) : undefined
+                                      <UiIcon
+                                        name="refresh"
+                                        motion={
+                                          refreshingProviderId() === provider().instanceId
+                                            ? "spin"
+                                            : undefined
+                                        }
+                                        class="size-3.5 shrink-0 tint-foreground"
+                                      />
                                     }
                                     onPress={() => void refreshSingleProvider(provider())}
                                     testID={`settings-provider-refresh-${provider().instanceId}`}
@@ -3223,7 +3233,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             variant="outline"
                             label={endpointsLoading() ? "Refreshing…" : "Refresh"}
                             disabled={endpointsLoading()}
-                            leading={endpointsLoading() ? <Spinner class="size-3.5" /> : undefined}
+                            leading={
+                              <UiIcon
+                                name="refresh"
+                                motion={endpointsLoading() ? "spin" : undefined}
+                                class="size-3.5 shrink-0 tint-foreground"
+                              />
+                            }
                             onPress={() => {
                               const envId = activeEnvironmentId();
                               if (envId !== null) void loadEndpoints(envId, loadGeneration);
@@ -3285,7 +3301,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                   <Button
                                     size="sm"
                                     variant="outline"
-                                    icon={copiedEndpointUrl() === ep().url ? "check" : "copy"}
+                                    leading={
+                                      copiedEndpointUrl() === ep().url ? (
+                                        <UiIcon
+                                          name="check"
+                                          motion="pop"
+                                          class="size-3.5 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                                        />
+                                      ) : (
+                                        <UiIcon
+                                          name="copy"
+                                          class="size-3.5 shrink-0 tint-foreground"
+                                        />
+                                      )
+                                    }
                                     label={copiedEndpointUrl() === ep().url ? "Copied" : "Copy"}
                                     onPress={() => void copyEndpointUrl(ep().url)}
                                     testID={`settings-endpoint-copy-${ep().kind}`}
@@ -3439,7 +3468,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                         <Button
                                           size="sm"
                                           variant="outline"
-                                          icon={inviteCopyStatus() === "copied" ? "check" : "copy"}
+                                          leading={
+                                            inviteCopyStatus() === "copied" ? (
+                                              <UiIcon
+                                                name="check"
+                                                motion="pop"
+                                                class="size-3.5 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                                              />
+                                            ) : (
+                                              <UiIcon
+                                                name="copy"
+                                                class="size-3.5 shrink-0 tint-foreground"
+                                              />
+                                            )
+                                          }
                                           label={
                                             inviteCopyStatus() === "copied"
                                               ? "Copied"
@@ -3486,7 +3528,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             variant="outline"
                             label={sessionsLoading() ? "Refreshing…" : "Refresh"}
                             disabled={sessionsLoading()}
-                            leading={sessionsLoading() ? <Spinner class="size-3.5" /> : undefined}
+                            leading={
+                              <UiIcon
+                                name="refresh"
+                                motion={sessionsLoading() ? "spin" : undefined}
+                                class="size-3.5 shrink-0 tint-foreground"
+                              />
+                            }
                             onPress={() => {
                               const envId = activeEnvironmentId();
                               if (envId !== null) void loadSessions(envId, loadGeneration);

@@ -66,6 +66,7 @@ import type {
 import { RpcHttpError, type ClientRegistry } from "../runtime";
 import { expandReviewPatch } from "./reviewContents";
 import { completeReviewMetadata, readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
+import { resolveChevronRotateDeg } from "./iconMotion";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   canStartBackgroundChangesRefresh,
@@ -3923,7 +3924,7 @@ export function ChangesTab(props: ChangesTabProps) {
             class="h-6 px-1.5 text-xs"
           >
             <If when={gitOpBusy() === "pull"}>
-              <Spinner class="size-3" />
+              <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
             </If>
           </Button>
           <Button
@@ -3938,7 +3939,7 @@ export function ChangesTab(props: ChangesTabProps) {
             class="h-6 px-1.5 text-xs"
           >
             <If when={gitOpBusy() === "push"}>
-              <Spinner class="size-3" />
+              <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
             </If>
           </Button>
           <UiTooltip
@@ -4103,6 +4104,7 @@ export function ChangesTab(props: ChangesTabProps) {
             trigger={
               <UiIconButton
                 icon="refresh"
+                iconMotion={loading() || diffLoading() ? "spin" : undefined}
                 size="xs"
                 accessibilityLabel={loading() ? "Refreshing changes" : "Refresh changes"}
                 disabled={loading()}
@@ -4339,7 +4341,8 @@ export function ChangesTab(props: ChangesTabProps) {
                   class="h-8 flex-1 min-w-0 flex-row items-center gap-1.5 px-2 transition hover:bg-accent/40 active:opacity-80"
                 >
                   <UiIcon
-                    name={filesOpen() ? "chevronDown" : "chevronRight"}
+                    name="chevronRight"
+                    rotateDeg={() => resolveChevronRotateDeg(filesOpen())}
                     class="size-3 shrink-0 tint-muted-foreground"
                   />
                   <Text class="text-xs font-medium text-muted-foreground">Changed files</Text>
@@ -4911,7 +4914,8 @@ export function ChangesTab(props: ChangesTabProps) {
                         class="flex-1 min-w-0 h-6 flex-row items-center gap-1.5 rounded-md px-1 transition hover:bg-accent/60 active:opacity-80 disabled:opacity-40"
                       >
                         <UiIcon
-                          name={fileSelectionOpen() ? "chevronDown" : "chevronRight"}
+                          name="chevronRight"
+                          rotateDeg={() => resolveChevronRotateDeg(fileSelectionOpen())}
                           class="size-3 shrink-0 tint-muted-foreground"
                         />
                         <Text class="text-xs font-medium text-muted-foreground">
@@ -5072,7 +5076,7 @@ export function ChangesTab(props: ChangesTabProps) {
                     class="h-6 px-2.5 text-xs"
                   >
                     <If when={commitBusy()}>
-                      <Spinner class="size-3" />
+                      <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-primary-foreground" />
                     </If>
                   </Button>
                 </View>
@@ -5089,7 +5093,7 @@ export function ChangesTab(props: ChangesTabProps) {
                 </If>
                 <If when={commitBusy()}>
                   <View class="flex-row items-center gap-2" testID="vcs-stacked-progress">
-                    <Spinner class="size-3 text-muted-foreground" />
+                    <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
                     <Text class="text-xs text-muted-foreground" role="status">{gitProgress()}</Text>
                     <Text class="text-xs font-mono text-muted-foreground">{`${elapsedSeconds()}s`}</Text>
                   </View>
