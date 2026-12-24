@@ -5,6 +5,8 @@ import type { EnvironmentId } from "../contracts";
 import type { PairAndConnectInput } from "./registry";
 import type { SavedEnvironment } from "./storage";
 import {
+  DEFAULT_MAX_LOG_LINE_LENGTH,
+  DEFAULT_TRUSTED_CGEAR_PATHS,
   KEEP_RUNNING_ON_QUIT_STORAGE_KEY,
   LocalBackendManager,
   redactLocalBackendLog,
@@ -307,7 +309,7 @@ describe("LocalBackendManager", () => {
     expect(manager.environmentId()).toBe("env_existing");
     expect(runCalls).toEqual([
       {
-        cmd: "cgear",
+        cmd: DEFAULT_TRUSTED_CGEAR_PATHS[0],
         args: ["invite", "--json", "--ttl-secs", "60", "--label", "c-gear Desktop"],
       },
     ]);
@@ -397,7 +399,7 @@ describe("LocalBackendManager", () => {
     await flushMicrotasks();
     expect(spawnCalls).toEqual([
       {
-        cmd: "cgear",
+        cmd: DEFAULT_TRUSTED_CGEAR_PATHS[0],
         args: ["serve", "--host", "127.0.0.1", "--port", "7319"],
         lines: true,
       },
@@ -661,5 +663,385 @@ describe("LocalBackendManager", () => {
     expect(manager.adopted()).toBe(true);
     await manager.handleAppQuit();
     expect(children[1]!.killed).toBe(0);
+  });
+
+  test("rejects adoption probe missing serverPublicKey and fails closed", async () => {
+    const fakeReg = createFakeRegistry();
+    let spawnCalls = 0;
+    let runCalls = 0;
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({
+        fetch: (async () =>
+          new Response(
+            JSON.stringify({
+              environmentId: "env_unpinned",
+              name: "c-gear",
+              version: "0.1.0",
+              protocolVersion: 1,
+              listenAddr: "127.0.0.1:7319",
+              requiresPairing: true,
+              providers: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )) as typeof globalThis.fetch,
+        spawn: () => {
+          spawnCalls += 1;
+          return new FakeChild(1);
+        },
+        run: async () => {
+          runCalls += 1;
+          return okInviteResult();
+        },
+      }),
+    });
+
+    await manager.start();
+
+    expect(manager.status()).toBe("error");
+    expect(manager.adopted()).toBe(false);
+    expect(manager.lastError()).toContain("serverPublicKey");
+    expect(spawnCalls).toBe(0);
+    expect(runCalls).toBe(0);
+    expect(fakeReg.pairCalls.length).toBe(0);
+  });
+
+  test("rejects spawn readiness probe missing serverPublicKey and stops child without retry", async () => {
+    const clock = new FakeClock();
+    const fakeReg = createFakeRegistry();
+    const children: FakeChild[] = [];
+    let probeCount = 0;
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      readinessIntervalMs: 100,
+      deps: baseDeps({
+        clock,
+        spawn: () => {
+          const child = new FakeChild(3000 + children.length);
+          const origKill = child.kill.bind(child);
+          child.kill = () => {
+            origKill();
+            child.emitExit({ code: null, signal: "SIGTERM" });
+          };
+          children.push(child);
+          return child;
+        },
+        fetch: (async () => {
+          probeCount += 1;
+          if (probeCount === 1) throw new Error("ECONNREFUSED");
+          return new Response(
+            JSON.stringify({
+              environmentId: "env_missing_key",
+              protocolVersion: 1,
+              requiresPairing: true,
+              serverPublicKey: "   ",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }) as typeof globalThis.fetch,
+      }),
+    });
+
+    await manager.start();
+
+    expect(manager.status()).toBe("error");
+    expect(manager.lastError()).toContain("serverPublicKey");
+    expect(children.length).toBe(1);
+    expect(children[0]!.killed).toBe(1);
+    expect(clock.pendingDelays()).toEqual([]);
+  });
+
+  test("does not reuse unpinned saved loopback profile and triggers pinned re-pair", async () => {
+    const fakeReg = createFakeRegistry({
+      environments: [
+        {
+          environmentId: "env_unpinned_saved",
+          displayName: "Local",
+          host: "127.0.0.1",
+          port: 7319,
+          useTls: false,
+          sessionId: "sess_old",
+          maxRuntimeMode: "full-access",
+          token: "tok_old",
+        },
+      ],
+    });
+    let runCalls = 0;
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({
+        fetch: (async () =>
+          okEnvResponse("env_unpinned_saved", "pub_pinned_new")) as typeof globalThis.fetch,
+        run: async () => {
+          runCalls += 1;
+          return okInviteResult("BBBB-CCCC-DDDD-EEEE", "env_unpinned_saved", "pub_pinned_new");
+        },
+      }),
+    });
+
+    await manager.start();
+
+    expect(manager.status()).toBe("running");
+    expect(runCalls).toBe(1);
+    expect(fakeReg.pairCalls.length).toBe(1);
+    expect(fakeReg.pairCalls[0]?.serverPublicKey).toBe("pub_pinned_new");
+    expect(fakeReg.pairCalls[0]?.expectedEnvironmentId).toBe("env_unpinned_saved");
+  });
+
+  test("readiness timeout schedules a single retry even when kill synchronously emits exit", async () => {
+    const clock = new FakeClock();
+    const fakeReg = createFakeRegistry();
+    const children: FakeChild[] = [];
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      readinessIntervalMs: 100,
+      readinessTimeoutMs: 250,
+      initialBackoffMs: 500,
+      maxRestartAttempts: 3,
+      deps: baseDeps({
+        clock,
+        spawn: () => {
+          const child = new FakeChild(4000 + children.length);
+          const origKill = child.kill.bind(child);
+          child.kill = () => {
+            origKill();
+            child.emitExit({ code: null, signal: "SIGTERM" });
+          };
+          children.push(child);
+          return child;
+        },
+        fetch: (async () => {
+          throw new Error("ECONNREFUSED");
+        }) as typeof globalThis.fetch,
+      }),
+    });
+
+    const p = manager.start();
+    await flushMicrotasks();
+    await clock.advanceBy(300);
+    await p;
+
+    expect(children.length).toBe(1);
+    expect(children[0]!.killed).toBe(1);
+    expect(manager.status()).toBe("restarting");
+    expect(manager.restartAttempt()).toBe(1);
+    expect(clock.pendingDelays()).toEqual([500]);
+
+    await clock.advanceBy(500);
+    expect(children.length).toBe(2);
+    expect(manager.pid()).toBe(children[1]!.pid);
+  });
+
+  test("pairing failure schedules a single retry even when kill synchronously emits exit", async () => {
+    const clock = new FakeClock();
+    const fakeReg = createFakeRegistry({
+      onPair: async () => {
+        throw new Error("temporary network hiccup");
+      },
+    });
+    const children: FakeChild[] = [];
+    let probeCount = 0;
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      readinessIntervalMs: 100,
+      initialBackoffMs: 500,
+      maxRestartAttempts: 3,
+      deps: baseDeps({
+        clock,
+        spawn: () => {
+          const child = new FakeChild(4100 + children.length);
+          const origKill = child.kill.bind(child);
+          child.kill = () => {
+            origKill();
+            child.emitExit({ code: null, signal: "SIGTERM" });
+          };
+          children.push(child);
+          return child;
+        },
+        fetch: (async () => {
+          probeCount += 1;
+          if (probeCount === 1) throw new Error("ECONNREFUSED");
+          return okEnvResponse("env_pair_fail", "pub_pf");
+        }) as typeof globalThis.fetch,
+        run: async () => okInviteResult("1111-2222-3333-4444", "env_pair_fail", "pub_pf"),
+      }),
+    });
+
+    await manager.start();
+
+    expect(children.length).toBe(1);
+    expect(children[0]!.killed).toBe(1);
+    expect(manager.status()).toBe("restarting");
+    expect(manager.restartAttempt()).toBe(1);
+    expect(clock.pendingDelays()).toEqual([500]);
+  });
+
+  test("stop during delayed preference load or in-flight invite cancels cleanly", async () => {
+    let resolveStorage!: (value: string | null) => void;
+    let spawnCalls = 0;
+    const delayedStorage = {
+      getItem: () =>
+        new Promise<string | null>((resolve) => {
+          resolveStorage = resolve;
+        }),
+      setItem: async () => {},
+    };
+    const fakeReg1 = createFakeRegistry();
+    const manager1 = new LocalBackendManager(fakeReg1.registry, {
+      deps: baseDeps({
+        storage: delayedStorage,
+        spawn: () => {
+          spawnCalls += 1;
+          return new FakeChild(5001);
+        },
+      }),
+    });
+
+    const startPromise = manager1.start();
+    await flushMicrotasks();
+    await manager1.stop();
+    resolveStorage("false");
+    await startPromise;
+
+    expect(manager1.status()).toBe("stopped");
+    expect(spawnCalls).toBe(0);
+
+    // Cancel during in-flight invite bootstrap.
+    let resolveInvite: ((result: LocalBackendProcessRunResult) => void) | null = null;
+    let markInviteStarted!: () => void;
+    const inviteStarted = new Promise<void>((resolve) => {
+      markInviteStarted = resolve;
+    });
+    const fakeReg2 = createFakeRegistry();
+    const manager2 = new LocalBackendManager(fakeReg2.registry, {
+      deps: baseDeps({
+        fetch: (async () => okEnvResponse("env_cancel", "pub_cancel")) as typeof globalThis.fetch,
+        run: () =>
+          new Promise<LocalBackendProcessRunResult>((resolve) => {
+            resolveInvite = resolve;
+            markInviteStarted();
+          }),
+      }),
+    });
+
+    const start2 = manager2.start();
+    await inviteStarted;
+    await manager2.stop();
+    resolveInvite!(okInviteResult("CCCC-DDDD-EEEE-FFFF", "env_cancel", "pub_cancel"));
+    await start2;
+
+    expect(manager2.status()).toBe("stopped");
+    expect(manager2.environmentId()).toBeNull();
+    expect(fakeReg2.pairCalls.length).toBe(0);
+  });
+
+  test("setKeepRunningOnQuit reverts signal and surfaces error when storage rejects", async () => {
+    const failingStorage = {
+      getItem: async () => null,
+      setItem: async () => {
+        throw new Error("disk full");
+      },
+    };
+    const fakeReg = createFakeRegistry();
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({ storage: failingStorage }),
+    });
+
+    expect(manager.keepRunningOnQuit()).toBe(false);
+    let caught: unknown = null;
+    try {
+      await manager.setKeepRunningOnQuit(true);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught instanceof Error).toBe(true);
+    expect(manager.keepRunningOnQuit()).toBe(false);
+    expect(manager.lastError()).toContain("disk full");
+    expect(manager.logs().some((entry) => entry.text.includes("disk full"))).toBe(true);
+  });
+
+  test("resolves first available trusted absolute binary path and pins it for serve and invite", async () => {
+    const fakeReg = createFakeRegistry();
+    const spawnPaths: string[] = [];
+    const runPaths: string[] = [];
+    const child = new FakeChild(6060);
+
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({
+        spawn: (cmd) => {
+          spawnPaths.push(cmd);
+          if (cmd === "/opt/homebrew/bin/cgear") {
+            const err = new Error("spawn /opt/homebrew/bin/cgear ENOENT") as Error & {
+              code: string;
+            };
+            err.code = "ENOENT";
+            throw err;
+          }
+          return child;
+        },
+        fetch: (() => {
+          let probeCount = 0;
+          return async () => {
+            probeCount += 1;
+            if (probeCount === 1) throw new Error("ECONNREFUSED");
+            return okEnvResponse("env_pinned_bin", "pub_bin");
+          };
+        })() as typeof globalThis.fetch,
+        run: async (cmd) => {
+          runPaths.push(cmd);
+          return okInviteResult("9999-8888-7777-6666", "env_pinned_bin", "pub_bin");
+        },
+      }),
+    });
+
+    await manager.start();
+
+    expect(spawnPaths).toEqual(["/opt/homebrew/bin/cgear", "/usr/local/bin/cgear"]);
+    expect(runPaths).toEqual(["/usr/local/bin/cgear"]);
+    expect(manager.status()).toBe("running");
+
+    // Non-absolute binary paths are rejected.
+    expect(
+      () => new LocalBackendManager(fakeReg.registry, { binaryPath: "cgear", deps: baseDeps({}) }),
+    ).toThrow("absolute path");
+  });
+
+  test("truncates overly long log lines to DEFAULT_MAX_LOG_LINE_LENGTH", async () => {
+    const fakeReg = createFakeRegistry({
+      environments: [
+        {
+          environmentId: "env_long",
+          displayName: "Local",
+          host: "127.0.0.1",
+          port: 7319,
+          useTls: false,
+          sessionId: "sess_1",
+          maxRuntimeMode: "full-access",
+          token: "tok",
+          serverPublicKey: "pub_long",
+        },
+      ],
+    });
+    const child = new FakeChild(7070);
+    const clock = new FakeClock();
+    let ready = false;
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      readinessIntervalMs: 100,
+      deps: baseDeps({
+        clock,
+        spawn: () => child,
+        fetch: (async () => {
+          if (!ready) throw new Error("down");
+          return okEnvResponse("env_long", "pub_long");
+        }) as typeof globalThis.fetch,
+      }),
+    });
+
+    const p = manager.start();
+    await flushMicrotasks();
+    child.emitStdout("x".repeat(DEFAULT_MAX_LOG_LINE_LENGTH + 500));
+    ready = true;
+    await clock.advanceBy(100);
+    await p;
+
+    const longEntry = manager.logs().find((entry) => entry.stream === "stdout");
+    expect(longEntry).toBeDefined();
+    expect(longEntry!.text.length).toBe(DEFAULT_MAX_LOG_LINE_LENGTH);
   });
 });

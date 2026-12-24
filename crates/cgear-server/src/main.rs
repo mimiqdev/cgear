@@ -213,7 +213,7 @@ fn from_result(result: anyhow::Result<()>) -> CliOutcome {
 
 async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt().with_target(false).try_init();
-    std::fs::create_dir_all(&data_dir)
+    cgear_core::persistence::ensure_private_dir(&data_dir)
         .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
     let mut server_lock = ServerLock::acquire(&data_dir, &args.host, args.port)?;
     let db_path = data_dir.join("cgear.db");

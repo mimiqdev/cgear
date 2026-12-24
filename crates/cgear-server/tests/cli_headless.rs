@@ -976,7 +976,9 @@ fn invite_json_initializes_environment_meta_and_server_public_key() {
 
 #[cfg(unix)]
 #[test]
-fn serve_writes_lockfile_rejects_duplicate_and_cleans_up_on_sigterm() {
+fn serve_writes_private_lockfile_rejects_duplicate_and_allows_reacquire_after_sigterm() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let root = TempDir::new("serve-lock");
     let home = root.path().join("home");
     let data_dir = root.path().join("data");
@@ -1003,7 +1005,23 @@ fn serve_writes_lockfile_rejects_duplicate_and_cleans_up_on_sigterm() {
 
     let env_doc = wait_for_environment_http(&mut guard, port, Duration::from_secs(15));
     let lock_path = data_dir.join(cgear_server::lock::LOCK_FILE_NAME);
+    let db_path = data_dir.join("cgear.db");
     assert!(lock_path.is_file(), "cgear.lock must exist while server is running");
+    assert_eq!(
+        std::fs::symlink_metadata(&data_dir).expect("stat data_dir").permissions().mode() & 0o777,
+        0o700,
+        "data_dir must have mode 0o700"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&lock_path).expect("stat lock").permissions().mode() & 0o777,
+        0o600,
+        "cgear.lock must have mode 0o600"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&db_path).expect("stat db").permissions().mode() & 0o777,
+        0o600,
+        "cgear.db must have mode 0o600"
+    );
     let lock_doc = parse_json(&std::fs::read(&lock_path).expect("read lock"), "lock json");
     assert_eq!(lock_doc["pid"].as_u64(), Some(u64::from(guard.id())));
     assert_eq!(lock_doc["host"].as_str(), Some("127.0.0.1"));
@@ -1048,5 +1066,37 @@ fn serve_writes_lockfile_rejects_duplicate_and_cleans_up_on_sigterm() {
 
     let status = guard.terminate_gracefully(Duration::from_secs(10));
     assert!(status.success() || status.code() == Some(0), "unexpected exit status: {status:?}");
-    assert!(!lock_path.exists(), "cgear.lock must be removed on graceful shutdown");
+    assert!(
+        lock_path.is_file(),
+        "cgear.lock remains as a persistent flock file after shutdown"
+    );
+
+    // Kernel releases flock immediately on exit so a subsequent server can acquire right away.
+    let restart_child = base_cmd(&home)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &other_port.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn restarted cgear serve");
+    let mut restart_guard = ChildGuard::new(restart_child);
+    let restarted_env =
+        wait_for_environment_http(&mut restart_guard, other_port, Duration::from_secs(15));
+    assert_eq!(restarted_env["environmentId"], env_doc["environmentId"]);
+    let restart_lock_doc =
+        parse_json(&std::fs::read(&lock_path).expect("read restarted lock"), "lock json");
+    assert_eq!(restart_lock_doc["pid"].as_u64(), Some(u64::from(restart_guard.id())));
+    assert_eq!(restart_lock_doc["port"].as_u64(), Some(u64::from(other_port)));
+    let restart_status = restart_guard.terminate_gracefully(Duration::from_secs(10));
+    assert!(
+        restart_status.success() || restart_status.code() == Some(0),
+        "unexpected restarted exit status: {restart_status:?}"
+    );
 }

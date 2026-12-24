@@ -5,6 +5,83 @@ use rusqlite::{Connection, Transaction};
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
+/// Ensures `dir` exists and, on Unix, is a directory with mode `0o700`.
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .with_context(|| format!("failed to create directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::symlink_metadata(dir)
+            .with_context(|| format!("failed to stat directory {}", dir.display()))?;
+        if !meta.file_type().is_dir() {
+            anyhow::bail!("path {} is not a directory", dir.display());
+        }
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("failed to set 0o700 permissions on {}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn precreate_private_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to open or create {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_file_mode_0600(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "refusing to set permissions on non-regular file {}",
+                    path.display()
+                );
+            }
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("failed to set 0o600 permissions on {}", path.display())
+                    })?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to stat {}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+fn tighten_database_files(path: &Path) -> Result<()> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    tighten_file_mode_0600(path)?;
+    tighten_file_mode_0600(Path::new(&wal))?;
+    tighten_file_mode_0600(Path::new(&shm))?;
+    Ok(())
+}
+
 /// SQLite persistence handle for cgear-server.
 pub struct Database {
     conn: Connection,
@@ -18,12 +95,17 @@ impl Database {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
+            ensure_private_dir(parent)
                 .with_context(|| format!("failed to create database dir {}", parent.display()))?;
         }
+        #[cfg(unix)]
+        precreate_private_file(path)?;
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite database {}", path.display()))?;
-        Self::init(conn, true)
+        let db = Self::init(conn, true)?;
+        #[cfg(unix)]
+        tighten_database_files(path)?;
+        Ok(db)
     }
 
     /// Opens an in-memory SQLite database with foreign keys and schema initialized.
@@ -273,5 +355,50 @@ mod tests {
             )
             .expect("count rolled back rows");
         assert_eq!(count, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_enforces_private_dir_and_database_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("cgear-db-perms-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("nested").join("data");
+        // Pre-create with permissive mode to verify tightening.
+        std::fs::create_dir_all(&data_dir).expect("create permissive dir");
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod permissive dir");
+
+        let db_path = data_dir.join("cgear.db");
+        let db = Database::open(&db_path).expect("open database");
+
+        let dir_mode = std::fs::symlink_metadata(&data_dir)
+            .expect("stat data dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "data dir must be 0o700");
+
+        let db_mode = std::fs::symlink_metadata(&db_path)
+            .expect("stat db")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600, "cgear.db must be 0o600");
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = data_dir.join(format!("cgear.db{suffix}"));
+            if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+                assert_eq!(
+                    meta.permissions().mode() & 0o777,
+                    0o600,
+                    "{} must be 0o600",
+                    sidecar.display()
+                );
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

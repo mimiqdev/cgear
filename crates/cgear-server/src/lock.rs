@@ -26,23 +26,20 @@ pub struct ServerLockInfo {
 
 /// Exclusive advisory lock held for the lifetime of a `cgear serve` process.
 ///
-/// Dropping the guard removes `cgear.lock` (only if it still refers to the
-/// locked inode) and releases the OS lock.
+/// On Unix, `cgear.lock` is kept as a persistent lockfile and dropping the guard
+/// lets the kernel release `flock` automatically on file descriptor close,
+/// avoiding unlink-vs-acquire TOCTOU races.
 pub struct ServerLock {
     path: PathBuf,
     file: File,
     info: ServerLockInfo,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
 }
 
 impl ServerLock {
     /// Acquires an exclusive non-blocking lock on `<data_dir>/cgear.lock` and
     /// writes the current process metadata as JSON.
     pub fn acquire(data_dir: &Path, host: &str, port: u16) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)
+        cgear_core::persistence::ensure_private_dir(data_dir)
             .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
         let path = data_dir.join(LOCK_FILE_NAME);
         let info = ServerLockInfo {
@@ -53,7 +50,7 @@ impl ServerLock {
         };
 
         #[cfg(unix)]
-        let (mut file, dev, ino) = acquire_unix_lock(&path, data_dir)?;
+        let mut file = acquire_unix_lock(&path, data_dir)?;
 
         #[cfg(not(unix))]
         let mut file = OpenOptions::new()
@@ -75,15 +72,7 @@ impl ServerLock {
         write_lock_info(&mut file, &info)
             .with_context(|| format!("failed to write lockfile {}", path.display()))?;
 
-        Ok(Self {
-            path,
-            file,
-            info,
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-        })
+        Ok(Self { path, file, info })
     }
 
     /// Updates the recorded listen host and port (for example after binding port `0`).
@@ -103,22 +92,10 @@ impl ServerLock {
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for ServerLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
-                && meta.dev() == self.dev
-                && meta.ino() == self.ino
-            {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -155,8 +132,8 @@ fn format_contended_message(data_dir: &Path, file: &mut File) -> String {
 }
 
 #[cfg(unix)]
-fn acquire_unix_lock(path: &Path, data_dir: &Path) -> Result<(File, u64, u64)> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+fn acquire_unix_lock(path: &Path, data_dir: &Path) -> Result<File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
     use std::os::unix::io::AsRawFd as _;
 
     for _ in 0..MAX_ACQUIRE_ATTEMPTS {
@@ -168,6 +145,29 @@ fn acquire_unix_lock(path: &Path, data_dir: &Path) -> Result<(File, u64, u64)> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .with_context(|| format!("failed to open lockfile {}", path.display()))?;
+
+        let fd_meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat lockfile {}", path.display()))?;
+        if !fd_meta.file_type().is_file() {
+            bail!("lockfile {} is not a regular file", path.display());
+        }
+        if fd_meta.nlink() != 1 {
+            bail!(
+                "lockfile {} has unexpected link count {} (expected 1)",
+                path.display(),
+                fd_meta.nlink()
+            );
+        }
+        let euid = unsafe { libc::geteuid() };
+        if fd_meta.uid() != euid {
+            bail!(
+                "lockfile {} is owned by uid {} (expected {})",
+                path.display(),
+                fd_meta.uid(),
+                euid
+            );
+        }
 
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -181,14 +181,19 @@ fn acquire_unix_lock(path: &Path, data_dir: &Path) -> Result<(File, u64, u64)> {
             });
         }
 
-        let fd_meta = file.metadata()?;
         if let Ok(path_meta) = std::fs::symlink_metadata(path)
             && path_meta.dev() == fd_meta.dev()
             && path_meta.ino() == fd_meta.ino()
         {
-            return Ok((file, fd_meta.dev(), fd_meta.ino()));
+            if fd_meta.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!("failed to set 0o600 permissions on lockfile {}", path.display())
+                    })?;
+            }
+            return Ok(file);
         }
-        // Previous lock holder unlinked the file between open() and flock(); retry on the new path.
+        // Path changed between open() and flock(); retry against the current path entry.
     }
 
     bail!(
@@ -219,13 +224,26 @@ mod tests {
     }
 
     #[test]
-    fn acquire_writes_json_updates_endpoint_and_cleans_up_on_drop() {
+    fn acquire_writes_json_updates_endpoint_and_releases_flock_on_drop() {
         let dir = TempDir::new("basic");
         let lock_path = dir.0.join(LOCK_FILE_NAME);
 
         {
             let mut lock = ServerLock::acquire(&dir.0, "127.0.0.1", 0).expect("acquire lock");
             assert!(lock_path.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(
+                    std::fs::symlink_metadata(&dir.0).expect("stat dir").permissions().mode() & 0o777,
+                    0o700
+                );
+                assert_eq!(
+                    std::fs::symlink_metadata(&lock_path).expect("stat lock").permissions().mode()
+                        & 0o777,
+                    0o600
+                );
+            }
             let parsed: ServerLockInfo =
                 serde_json::from_str(&std::fs::read_to_string(&lock_path).expect("read lock"))
                     .expect("parse lock json");
@@ -241,7 +259,11 @@ mod tests {
             assert_eq!(updated.port, 7319);
         }
 
-        assert!(!lock_path.exists(), "lockfile should be removed on drop");
+        #[cfg(unix)]
+        assert!(lock_path.is_file(), "persistent lockfile should remain on unix");
+        let reacquired = ServerLock::acquire(&dir.0, "127.0.0.1", 7322)
+            .expect("subsequent acquire must succeed immediately after drop");
+        assert_eq!(reacquired.info().port, 7322);
     }
 
     #[test]
@@ -268,14 +290,56 @@ mod tests {
             r#"{"pid":999999,"host":"127.0.0.1","port":7319,"startedAt":"2020-01-01T00:00:00.000Z"}"#,
         )
         .expect("write stale lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod permissive stale lock");
+        }
 
         let lock = ServerLock::acquire(&dir.0, "127.0.0.1", 7321).expect("reclaim stale lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(&lock_path).expect("stat lock").permissions().mode()
+                    & 0o777,
+                0o600
+            );
+        }
         let parsed: ServerLockInfo =
             serde_json::from_str(&std::fs::read_to_string(&lock_path).expect("read lock"))
                 .expect("parse lock json");
         assert_eq!(parsed.pid, std::process::id());
         assert_eq!(parsed.port, 7321);
         drop(lock);
-        assert!(!lock_path.exists());
+
+        let reacquired = ServerLock::acquire(&dir.0, "127.0.0.1", 7323)
+            .expect("reacquire after drop");
+        assert_eq!(reacquired.info().port, 7323);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_rejects_symlink_and_hardlink_lockfiles() {
+        let dir = TempDir::new("links");
+        let target = dir.0.join("target");
+        std::fs::write(&target, b"not-a-lock").expect("write target");
+        let lock_path = dir.0.join(LOCK_FILE_NAME);
+
+        std::os::unix::fs::symlink(&target, &lock_path).expect("create symlink");
+        let symlink_err = match ServerLock::acquire(&dir.0, "127.0.0.1", 7319) {
+            Ok(_) => panic!("symlink lockfile must be rejected"),
+            Err(err) => err,
+        };
+        assert!(symlink_err.to_string().contains("failed to open lockfile"));
+        std::fs::remove_file(&lock_path).expect("remove symlink");
+
+        std::fs::hard_link(&target, &lock_path).expect("create hardlink");
+        let hardlink_err = match ServerLock::acquire(&dir.0, "127.0.0.1", 7319) {
+            Ok(_) => panic!("hardlink lockfile must be rejected"),
+            Err(err) => err,
+        };
+        assert!(hardlink_err.to_string().contains("unexpected link count"));
     }
 }

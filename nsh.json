@@ -87,7 +87,9 @@
     },
     "process": {
       "execute": [
-        "cgear",
+        "/opt/homebrew/bin/cgear",
+        "/usr/local/bin/cgear",
+        "/usr/bin/cgear",
         "cgear-peer",
         "/usr/bin/security"
       ]

@@ -130,7 +130,11 @@ export function LocalServerSettingsCard(props: LocalServerSettingsCardProps) {
         </View>
         <Switch
           checked={props.manager.keepRunningOnQuit()}
-          onChange={({ checked }) => void props.manager.setKeepRunningOnQuit(checked)}
+          onChange={({ checked }) => {
+            void props.manager.setKeepRunningOnQuit(checked).catch(() => {
+              // Error is reverted, logged, and surfaced via manager.lastError.
+            });
+          }}
           accessibilityLabel="Keep local server running when quitting"
           testID="settings-local-server-keep-running"
           trackClass="h-5 w-9 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"

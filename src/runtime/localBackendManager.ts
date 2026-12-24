@@ -12,8 +12,14 @@ import type { SavedEnvironment } from "./storage";
 
 export const DEFAULT_LOCAL_BACKEND_HOST = "127.0.0.1";
 export const DEFAULT_LOCAL_BACKEND_PORT = 7319;
+export const DEFAULT_TRUSTED_CGEAR_PATHS = [
+  "/opt/homebrew/bin/cgear",
+  "/usr/local/bin/cgear",
+  "/usr/bin/cgear",
+] as const;
 export const KEEP_RUNNING_ON_QUIT_STORAGE_KEY = "cgear.localBackend.keepRunningOnQuit";
 export const DEFAULT_MAX_LOG_LINES = 500;
+export const DEFAULT_MAX_LOG_LINE_LENGTH = 2_048;
 export const DEFAULT_READINESS_INTERVAL_MS = 200;
 export const DEFAULT_READINESS_TIMEOUT_MS = 30_000;
 export const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
@@ -23,6 +29,7 @@ export const DEFAULT_MAX_BACKOFF_MS = 10_000;
 export const DEFAULT_MAX_RESTART_ATTEMPTS = 5;
 export const DEFAULT_HEALTHY_UPTIME_RESET_MS = 30_000;
 const STOP_EXIT_GRACE_MS = 1_000;
+const MAX_ERROR_MESSAGE_LENGTH = 512;
 const LOCAL_DEVICE_LABEL = "c-gear Desktop";
 
 export type LocalBackendStatus =
@@ -104,6 +111,8 @@ export interface LocalBackendRegistry {
 
 export interface LocalBackendManagerOptions {
   port?: number;
+  binaryPath?: string;
+  binaryPaths?: readonly string[];
   maxLogLines?: number;
   readinessIntervalMs?: number;
   readinessTimeoutMs?: number;
@@ -118,13 +127,21 @@ export interface LocalBackendManagerOptions {
 
 interface ProbedEnvironment {
   readonly environmentId: EnvironmentId;
-  readonly serverPublicKey: string | null;
+  readonly serverPublicKey: string;
 }
 
 interface InviteBootstrapPayload {
   readonly code: string;
   readonly environmentId: EnvironmentId;
   readonly serverPublicKey: string;
+}
+
+interface OwnedChild {
+  readonly child: ChildProcessLike;
+  readonly generation: number;
+  intentionallyStopped: boolean;
+  exited: boolean;
+  exitWaiters: Array<() => void>;
 }
 
 class LocalBackendSecurityError extends Error {
@@ -151,8 +168,21 @@ export function redactLocalBackendLog(line: string): string {
     .replace(QUERY_SECRET_PATTERN, "$1[REDACTED]");
 }
 
+function truncateText(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, maxLength - 1)}…`;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isEnoentError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bENOENT\b/i.test(message);
 }
 
 function parseProbedEnvironment(value: unknown): ProbedEnvironment | null {
@@ -162,11 +192,16 @@ function parseProbedEnvironment(value: unknown): ProbedEnvironment | null {
   const looksLikeCgear =
     typeof value.protocolVersion === "number" || typeof value.requiresPairing === "boolean";
   if (!looksLikeCgear) return null;
-  const rawPubKey =
+  const serverPublicKey =
     typeof value.serverPublicKey === "string" ? value.serverPublicKey.trim() : "";
+  if (serverPublicKey === "") {
+    throw new LocalBackendSecurityError(
+      "Local server probe rejected: missing required serverPublicKey.",
+    );
+  }
   return {
     environmentId,
-    serverPublicKey: rawPubKey !== "" ? rawPubKey : null,
+    serverPublicKey,
   };
 }
 
@@ -209,7 +244,10 @@ function parseInviteBootstrap(stdout: string): InviteBootstrapPayload {
 
 function describeError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  return redactLocalBackendLog(raw.trim() || "Unknown local server error");
+  return truncateText(
+    redactLocalBackendLog(raw.trim() || "Unknown local server error"),
+    MAX_ERROR_MESSAGE_LENGTH,
+  );
 }
 
 function formatExitSummary(result: ExitResult): string {
@@ -219,7 +257,7 @@ function formatExitSummary(result: ExitResult): string {
     parts.push(`signal=${result.signal}`);
   }
   if (typeof result.error === "string" && result.error !== "") {
-    parts.push(redactLocalBackendLog(result.error));
+    parts.push(truncateText(redactLocalBackendLog(result.error), MAX_ERROR_MESSAGE_LENGTH));
   }
   return parts.length > 0 ? parts.join(", ") : "unknown exit";
 }
@@ -254,11 +292,25 @@ function validatePort(port: number): number {
   return port;
 }
 
+function validateBinaryPaths(paths: readonly string[]): readonly string[] {
+  const cleaned = paths.map((entry) => entry.trim()).filter((entry) => entry !== "");
+  if (cleaned.length === 0) {
+    throw new Error("Local backend binaryPaths must contain at least one absolute path.");
+  }
+  for (const entry of cleaned) {
+    if (!entry.startsWith("/") || entry.includes("\0")) {
+      throw new Error(`Local backend binary path must be an absolute path: ${entry}`);
+    }
+  }
+  return cleaned;
+}
+
 /**
  * Manages the desktop app's local loopback `cgear serve` daemon with:
- * - probing & adoption of an already-running local instance
+ * - pinned absolute trusted binary resolution shared by `serve` and `invite`
+ * - probing & adoption of an already-running local instance with mandatory `serverPublicKey`
  * - strict E2E `serverPublicKey` pinning via `cgear invite --json`
- * - bounded exponential-backoff crash recovery
+ * - serialized generation-guarded lifecycle transitions & single-timer backoff recovery
  * - secret-redacted bounded log ring buffer
  * - safe no-op behavior on non-desktop (Web) hosts
  */
@@ -281,6 +333,7 @@ export class LocalBackendManager {
 
   private readonly registry: LocalBackendRegistry;
   private readonly deps: LocalBackendDeps;
+  private readonly binaryPaths: readonly string[];
   private readonly maxLogLines: number;
   private readonly readinessIntervalMs: number;
   private readonly readinessTimeoutMs: number;
@@ -291,22 +344,26 @@ export class LocalBackendManager {
   private readonly maxRestartAttempts: number;
   private readonly healthyUptimeResetMs: number;
 
-  private generation = 0;
+  private activeGeneration = 0;
   private logSeq = 0;
   private desiredRunning = false;
-  private activeChild: ChildProcessLike | null = null;
-  private activeChildExited = false;
-  private activeChildExitWaiters: Array<() => void> = [];
+  private resolvedBinaryPath: string | null = null;
+  private activeChild: OwnedChild | null = null;
   private healthySinceMs: number | null = null;
   private healthyTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffTimer: ReturnType<typeof setTimeout> | null = null;
   private preferencesLoaded = false;
+  private preferenceMutationGen = 0;
 
   constructor(registry: LocalBackendRegistry, options?: LocalBackendManagerOptions) {
     this.registry = registry;
     this.port = validatePort(options?.port ?? DEFAULT_LOCAL_BACKEND_PORT);
     this.deps = buildDefaultDeps(options?.deps);
     this.isSupported = this.deps.desktopAvailable;
+    const configuredPaths =
+      options?.binaryPaths ??
+      (options?.binaryPath !== undefined ? [options.binaryPath] : DEFAULT_TRUSTED_CGEAR_PATHS);
+    this.binaryPaths = validateBinaryPaths(configuredPaths);
     this.maxLogLines = options?.maxLogLines ?? DEFAULT_MAX_LOG_LINES;
     this.readinessIntervalMs = options?.readinessIntervalMs ?? DEFAULT_READINESS_INTERVAL_MS;
     this.readinessTimeoutMs = options?.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS;
@@ -336,8 +393,56 @@ export class LocalBackendManager {
     return `http://${this.host}:${this.port}/api/environment`;
   }
 
+  private candidateBinaryPaths(): readonly string[] {
+    return this.resolvedBinaryPath !== null ? [this.resolvedBinaryPath] : this.binaryPaths;
+  }
+
+  private spawnTrustedServe(args: string[]): ChildProcessLike {
+    const candidates = this.candidateBinaryPaths();
+    let lastEnoent: unknown = null;
+    for (const candidate of candidates) {
+      try {
+        const child = this.deps.spawn(candidate, args, { lines: true });
+        this.resolvedBinaryPath = candidate;
+        return child;
+      } catch (error) {
+        if (isEnoentError(error) && this.resolvedBinaryPath === null) {
+          lastEnoent = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw (
+      lastEnoent ??
+      new Error(`No trusted cgear binary found in: ${candidates.join(", ")}`)
+    );
+  }
+
+  private async runTrustedInvite(args: string[]): Promise<LocalBackendProcessRunResult> {
+    const candidates = this.candidateBinaryPaths();
+    let lastEnoent: unknown = null;
+    for (const candidate of candidates) {
+      try {
+        const result = await this.deps.run(candidate, args, { timeoutMs: this.inviteTimeoutMs });
+        this.resolvedBinaryPath = candidate;
+        return result;
+      } catch (error) {
+        if (isEnoentError(error) && this.resolvedBinaryPath === null) {
+          lastEnoent = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw (
+      lastEnoent ??
+      new Error(`No trusted cgear binary found in: ${candidates.join(", ")}`)
+    );
+  }
+
   private appendLog(stream: LocalBackendLogStream, rawText: string): void {
-    const text = redactLocalBackendLog(rawText);
+    const text = truncateText(redactLocalBackendLog(rawText), DEFAULT_MAX_LOG_LINE_LENGTH);
     const entry: LocalBackendLogEntry = {
       seq: ++this.logSeq,
       timestamp: new Date(this.deps.now()).toISOString(),
@@ -355,34 +460,59 @@ export class LocalBackendManager {
     this.logs.set(next);
   }
 
-  private clearTimers(): void {
+  private clearHealthyTimer(): void {
     if (this.healthyTimer !== null) {
       this.deps.clearTimeout(this.healthyTimer);
       this.healthyTimer = null;
     }
+  }
+
+  private clearRetryTimer(): void {
     if (this.backoffTimer !== null) {
       this.deps.clearTimeout(this.backoffTimer);
       this.backoffTimer = null;
     }
   }
 
+  private clearTimers(): void {
+    this.clearHealthyTimer();
+    this.clearRetryTimer();
+  }
+
   private async loadPreferences(): Promise<void> {
     if (!this.isSupported || this.preferencesLoaded) return;
-    this.preferencesLoaded = true;
+    const prefGen = this.preferenceMutationGen;
     try {
       const raw = await this.deps.storage.getItem(KEEP_RUNNING_ON_QUIT_STORAGE_KEY);
+      if (prefGen !== this.preferenceMutationGen) return;
+      this.preferencesLoaded = true;
       if (raw === "true") this.keepRunningOnQuit.set(true);
       else if (raw === "false") this.keepRunningOnQuit.set(false);
     } catch {
+      if (prefGen === this.preferenceMutationGen) {
+        this.preferencesLoaded = true;
+      }
       // Fall back to default false if storage cannot be read.
     }
   }
 
   async setKeepRunningOnQuit(enabled: boolean): Promise<void> {
     if (!this.isSupported) return;
+    const previous = this.keepRunningOnQuit();
+    const hadLoaded = this.preferencesLoaded;
+    this.preferenceMutationGen += 1;
     this.preferencesLoaded = true;
     this.keepRunningOnQuit.set(enabled);
-    await this.deps.storage.setItem(KEEP_RUNNING_ON_QUIT_STORAGE_KEY, enabled ? "true" : "false");
+    try {
+      await this.deps.storage.setItem(KEEP_RUNNING_ON_QUIT_STORAGE_KEY, enabled ? "true" : "false");
+    } catch (error) {
+      this.keepRunningOnQuit.set(previous);
+      this.preferencesLoaded = hadLoaded;
+      const message = `Failed to save local server quit preference: ${describeError(error)}`;
+      this.lastError.set(message);
+      this.appendLog("stderr", message);
+      throw error;
+    }
   }
 
   clearLogs(): void {
@@ -392,7 +522,6 @@ export class LocalBackendManager {
 
   async start(): Promise<void> {
     if (!this.isSupported) return;
-    await this.loadPreferences();
     if (
       this.desiredRunning &&
       (this.status() === "running" ||
@@ -405,14 +534,18 @@ export class LocalBackendManager {
     this.desiredRunning = true;
     this.lastError.set(null);
     this.restartAttempt.set(0);
-    const gen = ++this.generation;
+    const gen = ++this.activeGeneration;
+    this.status.set("starting");
+
+    await this.loadPreferences();
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
     await this.runStartCycle(gen, "starting");
   }
 
   async stop(): Promise<void> {
     if (!this.isSupported) return;
     this.desiredRunning = false;
-    this.generation += 1;
+    const stopGen = ++this.activeGeneration;
     this.clearTimers();
     this.healthySinceMs = null;
 
@@ -427,7 +560,8 @@ export class LocalBackendManager {
       return;
     }
 
-    await this.terminateManagedChild("Stopped local server.");
+    await this.terminateManagedChild(this.activeChild, "Stopped local server.");
+    if (stopGen !== this.activeGeneration) return;
     this.adopted.set(false);
     this.pid.set(null);
     this.lastError.set(null);
@@ -437,25 +571,26 @@ export class LocalBackendManager {
 
   async restart(): Promise<void> {
     if (!this.isSupported) return;
-    await this.loadPreferences();
     this.desiredRunning = true;
-    this.generation += 1;
-    const gen = this.generation;
+    const gen = ++this.activeGeneration;
     this.clearTimers();
     this.healthySinceMs = null;
     this.restartAttempt.set(0);
     this.lastError.set(null);
     this.status.set("restarting");
 
+    await this.loadPreferences();
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
+
     if (this.adopted() && this.activeChild === null) {
       this.appendLog("system", "Detached from external local server; probing again.");
       this.adopted.set(false);
       this.environmentId.set(null);
     } else if (this.activeChild !== null) {
-      await this.terminateManagedChild("Restarting managed local server.");
+      await this.terminateManagedChild(this.activeChild, "Restarting managed local server.");
     }
 
-    if (gen !== this.generation || !this.desiredRunning) return;
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
     await this.runStartCycle(gen, "restarting");
   }
 
@@ -463,12 +598,12 @@ export class LocalBackendManager {
   async handleAppQuit(): Promise<void> {
     if (!this.isSupported) return;
     this.desiredRunning = false;
-    this.generation += 1;
+    this.activeGeneration += 1;
     this.clearTimers();
     this.healthySinceMs = null;
 
-    const child = this.activeChild;
-    if (child === null || this.adopted()) {
+    const owned = this.activeChild;
+    if (owned === null || this.adopted()) {
       return;
     }
 
@@ -480,17 +615,22 @@ export class LocalBackendManager {
       return;
     }
 
-    // Issue kill synchronously before awaiting so SIGTERM fires inside NSH's 200 ms quit window.
-    try {
-      child.kill();
-    } catch {
-      // Child may have already exited.
-    }
+    owned.intentionallyStopped = true;
     this.activeChild = null;
     this.pid.set(null);
     this.status.set("stopped");
+
+    // Issue kill synchronously so SIGTERM fires inside NSH's 200 ms quit window.
     try {
-      child.dispose();
+      owned.child.kill();
+    } catch (error) {
+      this.appendLog(
+        "stderr",
+        `Failed to stop managed local server (pid ${owned.child.pid}) on quit: ${describeError(error)}`,
+      );
+    }
+    try {
+      owned.child.dispose();
     } catch {
       // Best-effort cleanup.
     }
@@ -500,10 +640,21 @@ export class LocalBackendManager {
     gen: number,
     initialStatus: "starting" | "restarting",
   ): Promise<void> {
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
     this.status.set(initialStatus);
 
-    const existing = await this.probeEnvironment();
-    if (gen !== this.generation || !this.desiredRunning) return;
+    let existing: ProbedEnvironment | null;
+    try {
+      existing = await this.probeEnvironment();
+    } catch (error) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      const isSecurityFailure = error instanceof LocalBackendSecurityError;
+      const message = describeError(error);
+      this.appendLog("system", message);
+      this.handleFailure(gen, message, isSecurityFailure);
+      return;
+    }
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
 
     if (existing !== null) {
       this.adopted.set(true);
@@ -520,16 +671,23 @@ export class LocalBackendManager {
     const args = ["serve", "--host", this.host, "--port", String(this.port)];
     let child: ChildProcessLike;
     try {
-      child = this.deps.spawn("cgear", args, { lines: true });
+      child = this.spawnTrustedServe(args);
     } catch (error) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
       const message = `Failed to spawn cgear serve: ${describeError(error)}`;
       this.appendLog("stderr", message);
       this.handleFailure(gen, message, false);
       return;
     }
 
-    this.activeChild = child;
-    this.activeChildExited = false;
+    const owned: OwnedChild = {
+      child,
+      generation: gen,
+      intentionallyStopped: false,
+      exited: false,
+      exitWaiters: [],
+    };
+    this.activeChild = owned;
     this.adopted.set(false);
     this.pid.set(child.pid);
     this.appendLog(
@@ -538,31 +696,50 @@ export class LocalBackendManager {
     );
 
     child.on("stdout", (line) => {
-      if (gen === this.generation || this.activeChild === child) {
+      if (owned.generation === this.activeGeneration || this.activeChild === owned) {
         this.appendLog("stdout", line);
       }
     });
     child.on("stderr", (line) => {
-      if (gen === this.generation || this.activeChild === child) {
+      if (owned.generation === this.activeGeneration || this.activeChild === owned) {
         this.appendLog("stderr", line);
       }
     });
     child.on("exit", (result) => {
-      this.onChildExit(gen, child, result);
+      this.onChildExit(owned, result);
     });
 
-    const probed = await this.waitForReadiness(gen, child);
-    if (gen !== this.generation || !this.desiredRunning || this.activeChild !== child) {
+    let probed: ProbedEnvironment | null;
+    try {
+      probed = await this.waitForReadiness(gen, owned);
+    } catch (error) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      const isSecurityFailure = error instanceof LocalBackendSecurityError;
+      const message = describeError(error);
+      this.appendLog("system", message);
+      await this.terminateManagedChild(
+        owned,
+        "Stopped local server after invalid environment probe.",
+      );
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      this.handleFailure(gen, message, isSecurityFailure);
+      return;
+    }
+    if (gen !== this.activeGeneration || !this.desiredRunning || this.activeChild !== owned) {
       return;
     }
 
     if (probed === null) {
-      if (this.activeChildExited) {
+      if (owned.exited) {
         return;
       }
       const message = `Timed out after ${this.readinessTimeoutMs}ms waiting for ${this.host}:${this.port}.`;
       this.appendLog("system", message);
-      await this.terminateManagedChild("Stopped unresponsive local server after readiness timeout.");
+      await this.terminateManagedChild(
+        owned,
+        "Stopped unresponsive local server after readiness timeout.",
+      );
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
       this.handleFailure(gen, message, false);
       return;
     }
@@ -572,62 +749,60 @@ export class LocalBackendManager {
 
   private async finishReady(gen: number, probed: ProbedEnvironment): Promise<void> {
     try {
-      const envId = await this.ensureLocalPaired(probed);
-      if (gen !== this.generation || !this.desiredRunning) return;
+      const envId = await this.ensureLocalPaired(gen, probed);
+      if (envId === null || gen !== this.activeGeneration || !this.desiredRunning) return;
       this.environmentId.set(envId);
       this.lastError.set(null);
       this.status.set("running");
       this.healthySinceMs = this.deps.now();
       this.scheduleHealthyReset(gen);
     } catch (error) {
-      if (gen !== this.generation || !this.desiredRunning) return;
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
       const isSecurityFailure = error instanceof LocalBackendSecurityError;
       const message = describeError(error);
       this.appendLog("system", message);
       if (!this.adopted() && this.activeChild !== null) {
-        await this.terminateManagedChild("Stopped local server after pairing failure.");
+        await this.terminateManagedChild(
+          this.activeChild,
+          "Stopped local server after pairing failure.",
+        );
       }
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
       this.handleFailure(gen, message, isSecurityFailure);
     }
   }
 
   private scheduleHealthyReset(gen: number): void {
-    if (this.healthyTimer !== null) {
-      this.deps.clearTimeout(this.healthyTimer);
-      this.healthyTimer = null;
-    }
+    this.clearHealthyTimer();
     this.healthyTimer = this.deps.setTimeout(() => {
       this.healthyTimer = null;
-      if (gen !== this.generation || this.status() !== "running") return;
+      if (gen !== this.activeGeneration || this.status() !== "running") return;
       this.restartAttempt.set(0);
     }, this.healthyUptimeResetMs);
   }
 
-  private onChildExit(gen: number, child: ChildProcessLike, result: ExitResult): void {
-    if (this.activeChild === child) {
-      this.activeChildExited = true;
-      const waiters = this.activeChildExitWaiters;
-      this.activeChildExitWaiters = [];
-      for (const resolve of waiters) resolve();
-    }
+  private onChildExit(owned: OwnedChild, result: ExitResult): void {
+    owned.exited = true;
+    const waiters = owned.exitWaiters;
+    owned.exitWaiters = [];
+    for (const resolve of waiters) resolve();
 
     try {
-      child.dispose();
+      owned.child.dispose();
     } catch {
       // Best-effort cleanup.
     }
 
-    if (gen !== this.generation) {
+    if (this.activeChild === owned) {
+      this.activeChild = null;
+      this.pid.set(null);
+    }
+
+    if (owned.intentionallyStopped || owned.generation !== this.activeGeneration) {
       return;
     }
 
-    this.activeChild = null;
-    this.pid.set(null);
-    if (this.healthyTimer !== null) {
-      this.deps.clearTimeout(this.healthyTimer);
-      this.healthyTimer = null;
-    }
-
+    this.clearHealthyTimer();
     const summary = formatExitSummary(result);
     this.appendLog("system", `Managed local server exited (${summary}).`);
 
@@ -645,15 +820,20 @@ export class LocalBackendManager {
     }
     this.healthySinceMs = null;
 
-    this.handleFailure(gen, `Local server exited unexpectedly (${summary}).`, false);
+    this.handleFailure(
+      owned.generation,
+      `Local server exited unexpectedly (${summary}).`,
+      false,
+    );
   }
 
   private handleFailure(gen: number, message: string, fatal: boolean): void {
-    if (gen !== this.generation) return;
+    if (gen !== this.activeGeneration) return;
 
     this.lastError.set(message);
     if (fatal) {
       this.desiredRunning = false;
+      this.clearTimers();
       this.status.set("error");
       return;
     }
@@ -662,6 +842,7 @@ export class LocalBackendManager {
     this.restartAttempt.set(nextAttempt);
     if (nextAttempt > this.maxRestartAttempts) {
       this.desiredRunning = false;
+      this.clearTimers();
       this.status.set("error");
       this.appendLog(
         "system",
@@ -680,16 +861,21 @@ export class LocalBackendManager {
       `Scheduling local server restart attempt ${nextAttempt}/${this.maxRestartAttempts} in ${delayMs}ms.`,
     );
 
+    this.clearRetryTimer();
     const retryGen = gen;
     this.backoffTimer = this.deps.setTimeout(() => {
       this.backoffTimer = null;
-      if (retryGen !== this.generation || !this.desiredRunning) return;
+      if (retryGen !== this.activeGeneration || !this.desiredRunning) return;
       void this.runStartCycle(retryGen, "restarting");
     }, delayMs);
   }
 
-  private async ensureLocalPaired(probed: ProbedEnvironment): Promise<EnvironmentId> {
+  private async ensureLocalPaired(
+    gen: number,
+    probed: ProbedEnvironment,
+  ): Promise<EnvironmentId | null> {
     await this.registry.init();
+    if (gen !== this.activeGeneration || !this.desiredRunning) return null;
 
     const missingIds = new Set(this.registry.missingCredentialEnvironmentIds());
     const saved = this.registry.environments().find(
@@ -703,7 +889,7 @@ export class LocalBackendManager {
     if (saved !== undefined && !missingIds.has(saved.environmentId)) {
       const savedPin = saved.serverPublicKey?.trim() ?? "";
       if (savedPin !== "") {
-        if (probed.serverPublicKey !== null && probed.serverPublicKey !== savedPin) {
+        if (probed.serverPublicKey !== savedPin) {
           throw new LocalBackendSecurityError(
             "Local server public key mismatch against saved pin; refusing to connect.",
           );
@@ -712,11 +898,16 @@ export class LocalBackendManager {
       }
     }
 
-    const inviteResult = await this.deps.run(
-      "cgear",
-      ["invite", "--json", "--ttl-secs", "60", "--label", LOCAL_DEVICE_LABEL],
-      { timeoutMs: this.inviteTimeoutMs },
-    );
+    const inviteResult = await this.runTrustedInvite([
+      "invite",
+      "--json",
+      "--ttl-secs",
+      "60",
+      "--label",
+      LOCAL_DEVICE_LABEL,
+    ]);
+    if (gen !== this.activeGeneration || !this.desiredRunning) return null;
+
     if (inviteResult.code !== 0) {
       throw new LocalBackendSecurityError(
         `Local pairing bootstrap failed (cgear invite exit code ${inviteResult.code ?? "null"}).`,
@@ -729,10 +920,7 @@ export class LocalBackendManager {
         `Local server identity mismatch (expected ${bootstrap.environmentId}, got ${probed.environmentId}).`,
       );
     }
-    if (
-      probed.serverPublicKey !== null &&
-      probed.serverPublicKey !== bootstrap.serverPublicKey
-    ) {
+    if (probed.serverPublicKey !== bootstrap.serverPublicKey) {
       throw new LocalBackendSecurityError(
         "Local server public key does not match authoritative local identity; refusing to pair.",
       );
@@ -749,6 +937,8 @@ export class LocalBackendManager {
       serverPublicKey: bootstrap.serverPublicKey,
       expectedEnvironmentId: bootstrap.environmentId,
     });
+    if (gen !== this.activeGeneration || !this.desiredRunning) return null;
+
     this.appendLog(
       "system",
       `Paired desktop with local server (${paired.environmentId}) using pinned E2E key.`,
@@ -769,7 +959,10 @@ export class LocalBackendManager {
       if (!response.ok) return null;
       const body = (await response.json()) as unknown;
       return parseProbedEnvironment(body);
-    } catch {
+    } catch (error) {
+      if (error instanceof LocalBackendSecurityError) {
+        throw error;
+      }
       return null;
     } finally {
       if (timer !== null) this.deps.clearTimeout(timer);
@@ -778,16 +971,24 @@ export class LocalBackendManager {
 
   private async waitForReadiness(
     gen: number,
-    child: ChildProcessLike,
+    owned: OwnedChild,
   ): Promise<ProbedEnvironment | null> {
     const deadline = this.deps.now() + this.readinessTimeoutMs;
     while (
-      gen === this.generation &&
+      gen === this.activeGeneration &&
       this.desiredRunning &&
-      this.activeChild === child &&
-      !this.activeChildExited
+      this.activeChild === owned &&
+      !owned.exited
     ) {
       const probed = await this.probeEnvironment();
+      if (
+        gen !== this.activeGeneration ||
+        !this.desiredRunning ||
+        this.activeChild !== owned ||
+        owned.exited
+      ) {
+        return null;
+      }
       if (probed !== null) return probed;
       if (this.deps.now() >= deadline) return null;
       await this.delay(this.readinessIntervalMs);
@@ -801,13 +1002,16 @@ export class LocalBackendManager {
     });
   }
 
-  private async terminateManagedChild(reason: string): Promise<void> {
-    const child = this.activeChild;
-    if (child === null) return;
+  private async terminateManagedChild(owned: OwnedChild | null, reason: string): Promise<void> {
+    if (owned === null) return;
+    owned.intentionallyStopped = true;
     this.appendLog("system", reason);
 
-    if (this.activeChildExited) {
-      this.activeChild = null;
+    if (owned.exited) {
+      if (this.activeChild === owned) {
+        this.activeChild = null;
+        this.pid.set(null);
+      }
       return;
     }
 
@@ -820,19 +1024,24 @@ export class LocalBackendManager {
         resolve();
       };
       const graceTimer = this.deps.setTimeout(finish, STOP_EXIT_GRACE_MS);
-      this.activeChildExitWaiters.push(finish);
+      owned.exitWaiters.push(finish);
     });
 
     try {
-      child.kill();
-    } catch {
-      // Child may already be gone.
+      owned.child.kill();
+    } catch (error) {
+      this.appendLog(
+        "stderr",
+        `Failed to stop managed local server (pid ${owned.child.pid}): ${describeError(error)}`,
+      );
     }
     await exitPromise;
-    this.activeChild = null;
-    this.activeChildExitWaiters = [];
+    if (this.activeChild === owned) {
+      this.activeChild = null;
+      this.pid.set(null);
+    }
     try {
-      child.dispose();
+      owned.child.dispose();
     } catch {
       // Already disposed by exit handler.
     }

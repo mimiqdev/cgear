@@ -1,4 +1,5 @@
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
+import { isAvailable } from "nsh/desktop";
 
 import { narrowRuntimeMode } from "../contracts";
 import type {
@@ -464,6 +465,11 @@ function cloneProviderDescriptor(
   };
 }
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
 function targetOf(saved: SavedEnvironment): DirectTarget {
   const target: DirectTarget = { host: saved.host, port: saved.port, useTls: saved.useTls };
   if (saved.serverPublicKey !== undefined && saved.serverPublicKey.trim() !== "") {
@@ -684,6 +690,14 @@ export class ClientRegistry {
     this.persistSelection();
 
     for (const connection of connections) {
+      const saved = connection.saved;
+      const isUnpinnedLoopback =
+        !saved.useTls &&
+        isLoopbackHost(saved.host) &&
+        !(saved.serverPublicKey?.trim());
+      if (isAvailable && isUnpinnedLoopback) {
+        continue;
+      }
       connection.supervisor.start();
     }
     this.initialized.set(true);
