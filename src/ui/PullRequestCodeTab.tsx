@@ -132,7 +132,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   const ignoreWhitespace = signal(false);
   const hideTestFiles = signal(false);
   const orphansOpen = signal(false);
-  const collapsedPaths = signal<ReadonlySet<string>>(new Set());
+  const expandedPaths = signal<ReadonlySet<string>>(new Set());
   const viewedPaths = signal<ReadonlySet<string>>(new Set());
   const fileTreeOpen = signal(false);
   const collapsedTreeDirs = signal<ReadonlySet<string>>(new Set());
@@ -230,7 +230,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
       diff.set(null);
       reviewThreads.set([]);
       filterQuery.set("");
-      collapsedPaths.set(new Set());
+      expandedPaths.set(new Set());
       collapsedTreeDirs.set(new Set());
       selectedTreeId.set(null);
       viewedPaths.set(new Set());
@@ -239,12 +239,13 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
         void readViewedSet(storageKey).then((stored) => {
           if (viewedStorageKey() !== storageKey || stored.size === 0) return;
           viewedPaths.set(stored);
-          const nextCollapsed = new Set(collapsedPaths());
+          const nextExpanded = new Set(expandedPaths());
+          let changed = false;
           for (const filePath of stored) {
-            nextCollapsed.add(filePath);
+            if (nextExpanded.delete(filePath)) changed = true;
             diffViewRef?.collapseFile(filePath);
           }
-          collapsedPaths.set(nextCollapsed);
+          if (changed) expandedPaths.set(nextExpanded);
         });
       });
     }
@@ -339,8 +340,24 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   const allCollapsed = computed(() => {
     const visible = filteredFiles();
     if (visible.length === 0) return false;
-    const collapsed = collapsedPaths();
-    return visible.every((file) => collapsed.has(file.path));
+    const expanded = expandedPaths();
+    return visible.every((file) => !expanded.has(file.path));
+  });
+
+  const applyCollapsedFiles = (ref: DiffViewRef | null) => {
+    if (!ref) return;
+    const expanded = untracked(() => expandedPaths());
+    for (const file of untracked(() => filteredFiles())) {
+      if (!expanded.has(file.path)) {
+        ref.collapseFile(file.path);
+      }
+    }
+  };
+
+  effect(() => {
+    const patch = combinedPatch();
+    if (!patch) return;
+    queueMicrotask(() => applyCollapsedFiles(diffViewRef));
   });
 
   const setFileViewed = (filePath: string, nextViewed: boolean) => {
@@ -351,15 +368,15 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     void writeViewedSet(viewedStorageKey(), next);
 
     // Match T3 Code: marking a file Viewed automatically collapses it; unmarking expands it.
-    const nextCollapsed = new Set(collapsedPaths());
+    const nextExpanded = new Set(expandedPaths());
     if (nextViewed) {
-      nextCollapsed.add(filePath);
+      nextExpanded.delete(filePath);
       diffViewRef?.collapseFile(filePath);
     } else {
-      nextCollapsed.delete(filePath);
+      nextExpanded.add(filePath);
       diffViewRef?.expandFile(filePath);
     }
-    collapsedPaths.set(nextCollapsed);
+    expandedPaths.set(nextExpanded);
   };
 
   const copyFilePath = (path: string) => {
@@ -373,17 +390,17 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     const visible = filteredFiles();
     if (visible.length === 0) return;
     const shouldExpand = allCollapsed();
-    const next = new Set(collapsedPaths());
+    const next = new Set(expandedPaths());
     for (const file of visible) {
       if (shouldExpand) {
-        next.delete(file.path);
+        next.add(file.path);
         diffViewRef?.expandFile(file.path);
       } else {
-        next.add(file.path);
+        next.delete(file.path);
         diffViewRef?.collapseFile(file.path);
       }
     }
-    collapsedPaths.set(next);
+    expandedPaths.set(next);
   };
 
   const toggleAllTreeDirs = () => {
@@ -407,10 +424,10 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
 
   const jumpToFile = (filePath: string) => {
     selectedTreeId.set(`file:${filePath}`);
-    if (collapsedPaths().has(filePath)) {
-      const next = new Set(collapsedPaths());
-      next.delete(filePath);
-      collapsedPaths.set(next);
+    if (!expandedPaths().has(filePath)) {
+      const next = new Set(expandedPaths());
+      next.add(filePath);
+      expandedPaths.set(next);
       diffViewRef?.expandFile(filePath);
     }
     diffViewRef?.scrollToFile(filePath);
@@ -959,6 +976,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                 <DiffView
                   ref={(ref) => {
                     diffViewRef = ref;
+                    applyCollapsedFiles(ref);
                   }}
                   patch={combinedPatch()}
                   layout={diffLayout()}
@@ -971,12 +989,17 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                   annotations={anchoredAndOrphanThreads().annotations}
                   renderAnnotation={renderAnnotation}
                   renderFileHeader={renderFileHeader}
+                  onStatsChange={() => applyCollapsedFiles(diffViewRef)}
                   onScroll={({ offset }) => props.onScrollTopChange?.(offset.y)}
                   onFileToggle={({ file }) => {
-                    const next = new Set(collapsedPaths());
-                    if (file.collapsed) next.add(file.path);
+                    const current = expandedPaths();
+                    const currentlyExpanded = current.has(file.path);
+                    const nextExpanded = !file.collapsed;
+                    if (currentlyExpanded === nextExpanded) return;
+                    const next = new Set(current);
+                    if (nextExpanded) next.add(file.path);
                     else next.delete(file.path);
-                    collapsedPaths.set(next);
+                    expandedPaths.set(next);
                   }}
                   class="flex-1 min-h-0 w-full"
                 />
