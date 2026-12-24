@@ -1,6 +1,7 @@
 import { cleanup, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 
+import { createLocalBackendManager } from "./runtime/localBackendManager";
 import { clientRegistry } from "./runtime/registry";
 import { bindHostWakeups } from "./runtime/hostWakeups";
 import { createDesktopMenuBridge, installDesktopLifecycle } from "./ui/desktopShell";
@@ -8,12 +9,19 @@ import { Workspace } from "./ui/Workspace";
 
 function App() {
   const mainWindowOpen = signal(true);
-  const menuBridge = createDesktopMenuBridge();
+  const localBackendManager = createLocalBackendManager(clientRegistry);
+  const menuBridge = createDesktopMenuBridge({
+    includeLocalServer: localBackendManager.isSupported,
+  });
   bindHostWakeups(reason => clientRegistry.notifyWakeup(reason));
+  if (localBackendManager.isSupported) {
+    void localBackendManager.start();
+  }
   cleanup(
     installDesktopLifecycle({
       actions: menuBridge.actions,
       setMainWindowOpen: (open) => mainWindowOpen.set(open),
+      onQuit: () => localBackendManager.handleAppQuit(),
     }),
   );
   return (
@@ -27,7 +35,10 @@ function App() {
       defaultSize={{ width: 1280, height: 820 }}
       minSize={{ width: 760, height: 520 }}
     >
-      <Workspace onRegisterDesktopMenuActions={(actions) => menuBridge.register(actions)} />
+      <Workspace
+        localBackendManager={localBackendManager}
+        onRegisterDesktopMenuActions={(actions) => menuBridge.register(actions)}
+      />
     </Window>
   );
 }

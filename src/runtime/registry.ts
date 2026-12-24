@@ -1,4 +1,5 @@
 import { batch, computed, signal, type Accessor, type Signal } from "nsh";
+import { isAvailable } from "nsh/desktop";
 
 import { narrowRuntimeMode } from "../contracts";
 import type {
@@ -464,6 +465,11 @@ function cloneProviderDescriptor(
   };
 }
 
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
 function targetOf(saved: SavedEnvironment): DirectTarget {
   const target: DirectTarget = { host: saved.host, port: saved.port, useTls: saved.useTls };
   if (saved.serverPublicKey !== undefined && saved.serverPublicKey.trim() !== "") {
@@ -684,9 +690,21 @@ export class ClientRegistry {
     this.persistSelection();
 
     for (const connection of connections) {
+      if (this.isDesktopUnpinnedLoopback(connection.saved)) {
+        continue;
+      }
       connection.supervisor.start();
     }
     this.initialized.set(true);
+  }
+
+  private isDesktopUnpinnedLoopback(saved: SavedEnvironment): boolean {
+    return (
+      isAvailable &&
+      !saved.useTls &&
+      isLoopbackHost(saved.host) &&
+      !(saved.serverPublicKey?.trim())
+    );
   }
 
   private refreshConnectionSignals(): void {
@@ -1703,7 +1721,11 @@ export class ClientRegistry {
   }
 
   retryEnvironment(environmentId: EnvironmentId): void {
-    this.connections.get(environmentId)?.supervisor.retryNow();
+    const connection = this.connections.get(environmentId);
+    if (connection === undefined || this.isDesktopUnpinnedLoopback(connection.saved)) {
+      return;
+    }
+    connection.supervisor.retryNow();
   }
 
   /**
@@ -1713,6 +1735,9 @@ export class ClientRegistry {
    */
   notifyWakeup(reason: ConnectionWakeupReason): void {
     for (const connection of this.connections.values()) {
+      if (this.isDesktopUnpinnedLoopback(connection.saved)) {
+        continue;
+      }
       try {
         connection.supervisor.notifyWakeup(reason);
       } catch (error) {

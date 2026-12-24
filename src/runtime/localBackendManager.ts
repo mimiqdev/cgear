@@ -1,0 +1,1077 @@
+import { Storage, computed, signal, type Accessor, type Signal } from "nsh";
+import { isAvailable } from "nsh/desktop";
+import processModule, {
+  run as processRun,
+  spawn as processSpawn,
+  type ExitResult,
+} from "process";
+
+import type { EnvironmentId } from "../contracts";
+import type { PairAndConnectInput } from "./registry";
+import type { SavedEnvironment } from "./storage";
+
+export const DEFAULT_LOCAL_BACKEND_HOST = "127.0.0.1";
+export const DEFAULT_LOCAL_BACKEND_PORT = 7319;
+export const DEFAULT_TRUSTED_CGEAR_PATHS = [
+  "/opt/homebrew/bin/cgear",
+  "/usr/local/bin/cgear",
+  "/usr/bin/cgear",
+] as const;
+export const KEEP_RUNNING_ON_QUIT_STORAGE_KEY = "cgear.localBackend.keepRunningOnQuit";
+export const DEFAULT_MAX_LOG_LINES = 500;
+export const DEFAULT_MAX_LOG_LINE_LENGTH = 2_048;
+export const DEFAULT_READINESS_INTERVAL_MS = 200;
+export const DEFAULT_READINESS_TIMEOUT_MS = 30_000;
+export const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
+export const DEFAULT_INVITE_TIMEOUT_MS = 10_000;
+export const DEFAULT_INITIAL_BACKOFF_MS = 500;
+export const DEFAULT_MAX_BACKOFF_MS = 10_000;
+export const DEFAULT_MAX_RESTART_ATTEMPTS = 5;
+export const DEFAULT_HEALTHY_UPTIME_RESET_MS = 30_000;
+const STOP_EXIT_GRACE_MS = 1_000;
+const MAX_ERROR_MESSAGE_LENGTH = 512;
+const LOCAL_DEVICE_LABEL = "c-gear Desktop";
+
+export type LocalBackendStatus =
+  | "unsupported"
+  | "stopped"
+  | "starting"
+  | "running"
+  | "restarting"
+  | "error";
+
+export type LocalBackendLogStream = "stdout" | "stderr" | "system";
+
+export interface LocalBackendLogEntry {
+  readonly seq: number;
+  readonly timestamp: string;
+  readonly stream: LocalBackendLogStream;
+  readonly text: string;
+}
+
+export interface LocalBackendSnapshot {
+  readonly status: LocalBackendStatus;
+  readonly host: string;
+  readonly port: number;
+  readonly pid: number | null;
+  readonly adopted: boolean;
+  readonly environmentId: EnvironmentId | null;
+  readonly restartAttempt: number;
+  readonly lastError: string | null;
+  readonly logs: readonly LocalBackendLogEntry[];
+  readonly keepRunningOnQuit: boolean;
+}
+
+export interface ChildProcessLike {
+  readonly pid: number;
+  on(event: "stdout" | "stderr", handler: (text: string) => void): ChildProcessLike;
+  on(event: "exit", handler: (result: ExitResult) => void): ChildProcessLike;
+  kill(): void;
+  dispose(): void;
+}
+
+export interface LocalBackendStorage {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
+}
+
+export interface LocalBackendProcessRunResult {
+  readonly code?: number | null;
+  readonly signal?: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface LocalBackendDeps {
+  desktopAvailable: boolean;
+  platform: string;
+  spawn: (
+    command: string,
+    args: string[],
+    options?: { lines?: boolean | null },
+  ) => ChildProcessLike;
+  run: (
+    command: string,
+    args: string[],
+    options?: { timeoutMs?: number | null },
+  ) => Promise<LocalBackendProcessRunResult>;
+  fetch: typeof globalThis.fetch;
+  storage: LocalBackendStorage;
+  setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout: (handle: ReturnType<typeof setTimeout>) => void;
+  now: () => number;
+}
+
+export interface LocalBackendRegistry {
+  init(): Promise<void>;
+  environments(): readonly SavedEnvironment[];
+  missingCredentialEnvironmentIds(): readonly EnvironmentId[];
+  pairAndConnect(input: PairAndConnectInput): Promise<SavedEnvironment>;
+}
+
+export interface LocalBackendManagerOptions {
+  port?: number;
+  binaryPath?: string;
+  binaryPaths?: readonly string[];
+  maxLogLines?: number;
+  readinessIntervalMs?: number;
+  readinessTimeoutMs?: number;
+  probeTimeoutMs?: number;
+  inviteTimeoutMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  maxRestartAttempts?: number;
+  healthyUptimeResetMs?: number;
+  deps?: Partial<LocalBackendDeps>;
+}
+
+interface ProbedEnvironment {
+  readonly environmentId: EnvironmentId;
+  readonly serverPublicKey: string;
+}
+
+interface InviteBootstrapPayload {
+  readonly code: string;
+  readonly environmentId: EnvironmentId;
+  readonly serverPublicKey: string;
+}
+
+interface OwnedChild {
+  readonly child: ChildProcessLike;
+  readonly generation: number;
+  intentionallyStopped: boolean;
+  exited: boolean;
+  exitWaiters: Array<() => void>;
+}
+
+class LocalBackendSecurityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LocalBackendSecurityError";
+  }
+}
+
+const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const AUTHORIZATION_PATTERN = /\bAuthorization\s*:\s*\S+(?:\s+\S+)?/gi;
+const PAIRING_CODE_PATTERN = /\b[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}\b/g;
+const JSON_SECRET_PATTERN =
+  /("(?:accessToken|access_token|token|code|ticket|secret)"\s*:\s*)"[^"]*"/gi;
+const QUERY_SECRET_PATTERN = /([?&](?:token|ticket|code|access_token)=)[^&\s]+/gi;
+
+/** Redacts bearer tokens, authorization headers, pairing codes, and secret fields from log text. */
+export function redactLocalBackendLog(line: string): string {
+  return line
+    .replace(BEARER_PATTERN, "Bearer [REDACTED]")
+    .replace(AUTHORIZATION_PATTERN, "Authorization: [REDACTED]")
+    .replace(PAIRING_CODE_PATTERN, "[REDACTED_CODE]")
+    .replace(JSON_SECRET_PATTERN, '$1"[REDACTED]"')
+    .replace(QUERY_SECRET_PATTERN, "$1[REDACTED]");
+}
+
+function truncateText(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, maxLength - 1)}…`;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isEnoentError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    if ((error as { code?: unknown }).code === "ENOENT") return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\bENOENT\b/i.test(message);
+}
+
+function parseProbedEnvironment(value: unknown): ProbedEnvironment | null {
+  if (!isPlainRecord(value)) return null;
+  const environmentId = typeof value.environmentId === "string" ? value.environmentId.trim() : "";
+  if (environmentId === "") return null;
+  const looksLikeCgear =
+    typeof value.protocolVersion === "number" || typeof value.requiresPairing === "boolean";
+  if (!looksLikeCgear) return null;
+  const serverPublicKey =
+    typeof value.serverPublicKey === "string" ? value.serverPublicKey.trim() : "";
+  if (serverPublicKey === "") {
+    throw new LocalBackendSecurityError(
+      "Local server probe rejected: missing required serverPublicKey.",
+    );
+  }
+  return {
+    environmentId,
+    serverPublicKey,
+  };
+}
+
+function parseInviteBootstrap(stdout: string): InviteBootstrapPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout) as unknown;
+  } catch {
+    throw new LocalBackendSecurityError(
+      "Local pairing bootstrap failed: invalid JSON from cgear invite --json.",
+    );
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new LocalBackendSecurityError(
+      "Local pairing bootstrap failed: unexpected payload from cgear invite --json.",
+    );
+  }
+  const code = typeof parsed.code === "string" ? parsed.code.trim() : "";
+  const environmentId =
+    typeof parsed.environmentId === "string" ? parsed.environmentId.trim() : "";
+  const serverPublicKey =
+    typeof parsed.serverPublicKey === "string" ? parsed.serverPublicKey.trim() : "";
+  if (environmentId === "") {
+    throw new LocalBackendSecurityError(
+      "Local pairing bootstrap failed: missing environmentId from cgear invite --json.",
+    );
+  }
+  if (serverPublicKey === "") {
+    throw new LocalBackendSecurityError(
+      "Local pairing bootstrap failed: missing serverPublicKey pin from cgear invite --json.",
+    );
+  }
+  if (code === "") {
+    throw new LocalBackendSecurityError(
+      "Local pairing bootstrap failed: missing pairing code from cgear invite --json.",
+    );
+  }
+  return { code, environmentId, serverPublicKey };
+}
+
+function describeError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return truncateText(
+    redactLocalBackendLog(raw.trim() || "Unknown local server error"),
+    MAX_ERROR_MESSAGE_LENGTH,
+  );
+}
+
+function formatExitSummary(result: ExitResult): string {
+  const parts: string[] = [];
+  if (typeof result.code === "number") parts.push(`code=${result.code}`);
+  if (typeof result.signal === "string" && result.signal !== "") {
+    parts.push(`signal=${result.signal}`);
+  }
+  if (typeof result.error === "string" && result.error !== "") {
+    parts.push(truncateText(redactLocalBackendLog(result.error), MAX_ERROR_MESSAGE_LENGTH));
+  }
+  return parts.length > 0 ? parts.join(", ") : "unknown exit";
+}
+
+function readDefaultPlatform(): string {
+  try {
+    const value: unknown = processModule?.platform;
+    return typeof value === "string" ? value : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function buildDefaultDeps(overrides?: Partial<LocalBackendDeps>): LocalBackendDeps {
+  return {
+    desktopAvailable: overrides?.desktopAvailable ?? isAvailable,
+    platform: overrides?.platform ?? readDefaultPlatform(),
+    spawn: overrides?.spawn ?? ((cmd, args, opts) => processSpawn(cmd, args, opts)),
+    run: overrides?.run ?? ((cmd, args, opts) => processRun(cmd, args, opts)),
+    fetch: overrides?.fetch ?? ((input, init) => globalThis.fetch(input, init)),
+    storage: overrides?.storage ?? Storage,
+    setTimeout: overrides?.setTimeout ?? ((fn, ms) => globalThis.setTimeout(fn, ms)),
+    clearTimeout: overrides?.clearTimeout ?? ((handle) => globalThis.clearTimeout(handle)),
+    now: overrides?.now ?? (() => Date.now()),
+  };
+}
+
+function validatePort(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid local backend port: ${port}`);
+  }
+  return port;
+}
+
+function validateBinaryPaths(paths: readonly string[]): readonly string[] {
+  const cleaned = paths.map((entry) => entry.trim()).filter((entry) => entry !== "");
+  if (cleaned.length === 0) {
+    throw new Error("Local backend binaryPaths must contain at least one absolute path.");
+  }
+  for (const entry of cleaned) {
+    if (!entry.startsWith("/") || entry.includes("\0")) {
+      throw new Error(`Local backend binary path must be an absolute path: ${entry}`);
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Manages the desktop app's local loopback `cgear serve` daemon with:
+ * - pinned absolute trusted binary resolution shared by `serve` and `invite`
+ * - probing & adoption of an already-running local instance with mandatory `serverPublicKey`
+ * - strict E2E `serverPublicKey` pinning via `cgear invite --json`
+ * - serialized generation-guarded lifecycle transitions & single-timer backoff recovery
+ * - secret-redacted bounded log ring buffer
+ * - safe no-op behavior on non-desktop (Web) hosts
+ */
+export class LocalBackendManager {
+  readonly host = DEFAULT_LOCAL_BACKEND_HOST;
+  readonly port: number;
+  readonly isSupported: boolean;
+
+  readonly status: Signal<LocalBackendStatus>;
+  readonly pid: Signal<number | null> = signal<number | null>(null);
+  readonly adopted: Signal<boolean> = signal<boolean>(false);
+  readonly environmentId: Signal<EnvironmentId | null> = signal<EnvironmentId | null>(null);
+  readonly restartAttempt: Signal<number> = signal<number>(0);
+  readonly lastError: Signal<string | null> = signal<string | null>(null);
+  readonly logs: Signal<readonly LocalBackendLogEntry[]> = signal<readonly LocalBackendLogEntry[]>(
+    [],
+  );
+  readonly keepRunningOnQuit: Signal<boolean> = signal<boolean>(false);
+  readonly snapshot: Accessor<LocalBackendSnapshot>;
+
+  private readonly registry: LocalBackendRegistry;
+  private readonly deps: LocalBackendDeps;
+  private readonly binaryPaths: readonly string[];
+  private readonly maxLogLines: number;
+  private readonly readinessIntervalMs: number;
+  private readonly readinessTimeoutMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly inviteTimeoutMs: number;
+  private readonly initialBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly maxRestartAttempts: number;
+  private readonly healthyUptimeResetMs: number;
+
+  private activeGeneration = 0;
+  private logSeq = 0;
+  private desiredRunning = false;
+  private resolvedBinaryPath: string | null = null;
+  private activeChild: OwnedChild | null = null;
+  private healthySinceMs: number | null = null;
+  private healthyTimer: ReturnType<typeof setTimeout> | null = null;
+  private backoffTimer: ReturnType<typeof setTimeout> | null = null;
+  private preferencesLoaded = false;
+  private preferenceMutationGen = 0;
+
+  constructor(registry: LocalBackendRegistry, options?: LocalBackendManagerOptions) {
+    this.registry = registry;
+    this.port = validatePort(options?.port ?? DEFAULT_LOCAL_BACKEND_PORT);
+    this.deps = buildDefaultDeps(options?.deps);
+    this.isSupported = this.deps.desktopAvailable;
+    const configuredPaths =
+      options?.binaryPaths ??
+      (options?.binaryPath !== undefined ? [options.binaryPath] : DEFAULT_TRUSTED_CGEAR_PATHS);
+    this.binaryPaths = validateBinaryPaths(configuredPaths);
+    this.maxLogLines = options?.maxLogLines ?? DEFAULT_MAX_LOG_LINES;
+    this.readinessIntervalMs = options?.readinessIntervalMs ?? DEFAULT_READINESS_INTERVAL_MS;
+    this.readinessTimeoutMs = options?.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS;
+    this.probeTimeoutMs = options?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    this.inviteTimeoutMs = options?.inviteTimeoutMs ?? DEFAULT_INVITE_TIMEOUT_MS;
+    this.initialBackoffMs = options?.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
+    this.maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.maxRestartAttempts = options?.maxRestartAttempts ?? DEFAULT_MAX_RESTART_ATTEMPTS;
+    this.healthyUptimeResetMs = options?.healthyUptimeResetMs ?? DEFAULT_HEALTHY_UPTIME_RESET_MS;
+
+    this.status = signal<LocalBackendStatus>(this.isSupported ? "stopped" : "unsupported");
+    this.snapshot = computed<LocalBackendSnapshot>(() => ({
+      status: this.status(),
+      host: this.host,
+      port: this.port,
+      pid: this.pid(),
+      adopted: this.adopted(),
+      environmentId: this.environmentId(),
+      restartAttempt: this.restartAttempt(),
+      lastError: this.lastError(),
+      logs: this.logs(),
+      keepRunningOnQuit: this.keepRunningOnQuit(),
+    }));
+  }
+
+  private environmentUrl(): string {
+    return `http://${this.host}:${this.port}/api/environment`;
+  }
+
+  private candidateBinaryPaths(): readonly string[] {
+    return this.resolvedBinaryPath !== null ? [this.resolvedBinaryPath] : this.binaryPaths;
+  }
+
+  private spawnTrustedServe(args: string[]): ChildProcessLike {
+    const candidates = this.candidateBinaryPaths();
+    let lastEnoent: unknown = null;
+    for (const candidate of candidates) {
+      try {
+        const child = this.deps.spawn(candidate, args, { lines: true });
+        this.resolvedBinaryPath = candidate;
+        return child;
+      } catch (error) {
+        if (isEnoentError(error) && this.resolvedBinaryPath === null) {
+          lastEnoent = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw (
+      lastEnoent ??
+      new Error(`No trusted cgear binary found in: ${candidates.join(", ")}`)
+    );
+  }
+
+  private async runTrustedInvite(
+    gen: number,
+    args: string[],
+  ): Promise<LocalBackendProcessRunResult | null> {
+    const candidates = this.candidateBinaryPaths();
+    let lastEnoent: unknown = null;
+    for (const candidate of candidates) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) {
+        return null;
+      }
+      try {
+        const result = await this.deps.run(candidate, args, { timeoutMs: this.inviteTimeoutMs });
+        if (gen !== this.activeGeneration || !this.desiredRunning) {
+          return null;
+        }
+        this.resolvedBinaryPath = candidate;
+        return result;
+      } catch (error) {
+        if (gen !== this.activeGeneration || !this.desiredRunning) {
+          return null;
+        }
+        if (isEnoentError(error) && this.resolvedBinaryPath === null) {
+          lastEnoent = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw (
+      lastEnoent ??
+      new Error(`No trusted cgear binary found in: ${candidates.join(", ")}`)
+    );
+  }
+
+  private appendLog(stream: LocalBackendLogStream, rawText: string): void {
+    const text = truncateText(redactLocalBackendLog(rawText), DEFAULT_MAX_LOG_LINE_LENGTH);
+    const entry: LocalBackendLogEntry = {
+      seq: ++this.logSeq,
+      timestamp: new Date(this.deps.now()).toISOString(),
+      stream,
+      text,
+    };
+    const prev = this.logs();
+    if (this.maxLogLines <= 0) {
+      this.logs.set([]);
+      return;
+    }
+    const next = prev.length >= this.maxLogLines
+      ? [...prev.slice(prev.length - this.maxLogLines + 1), entry]
+      : [...prev, entry];
+    this.logs.set(next);
+  }
+
+  private clearHealthyTimer(): void {
+    if (this.healthyTimer !== null) {
+      this.deps.clearTimeout(this.healthyTimer);
+      this.healthyTimer = null;
+    }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.backoffTimer !== null) {
+      this.deps.clearTimeout(this.backoffTimer);
+      this.backoffTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearHealthyTimer();
+    this.clearRetryTimer();
+  }
+
+  private async loadPreferences(): Promise<void> {
+    if (!this.isSupported || this.preferencesLoaded) return;
+    const prefGen = this.preferenceMutationGen;
+    try {
+      const raw = await this.deps.storage.getItem(KEEP_RUNNING_ON_QUIT_STORAGE_KEY);
+      if (prefGen !== this.preferenceMutationGen) return;
+      this.preferencesLoaded = true;
+      if (raw === "true") this.keepRunningOnQuit.set(true);
+      else if (raw === "false") this.keepRunningOnQuit.set(false);
+    } catch {
+      if (prefGen === this.preferenceMutationGen) {
+        this.preferencesLoaded = true;
+      }
+      // Fall back to default false if storage cannot be read.
+    }
+  }
+
+  async setKeepRunningOnQuit(enabled: boolean): Promise<void> {
+    if (!this.isSupported) return;
+    const previous = this.keepRunningOnQuit();
+    const hadLoaded = this.preferencesLoaded;
+    this.preferenceMutationGen += 1;
+    this.preferencesLoaded = true;
+    this.keepRunningOnQuit.set(enabled);
+    try {
+      await this.deps.storage.setItem(KEEP_RUNNING_ON_QUIT_STORAGE_KEY, enabled ? "true" : "false");
+    } catch (error) {
+      this.keepRunningOnQuit.set(previous);
+      this.preferencesLoaded = hadLoaded;
+      const message = `Failed to save local server quit preference: ${describeError(error)}`;
+      this.lastError.set(message);
+      this.appendLog("stderr", message);
+      throw error;
+    }
+  }
+
+  clearLogs(): void {
+    if (!this.isSupported) return;
+    this.logs.set([]);
+  }
+
+  async start(): Promise<void> {
+    if (!this.isSupported) return;
+    if (
+      this.desiredRunning &&
+      (this.status() === "running" ||
+        this.status() === "starting" ||
+        this.status() === "restarting")
+    ) {
+      return;
+    }
+    this.clearTimers();
+    this.desiredRunning = true;
+    this.lastError.set(null);
+    this.restartAttempt.set(0);
+    const gen = ++this.activeGeneration;
+    this.status.set("starting");
+
+    await this.loadPreferences();
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
+    await this.runStartCycle(gen, "starting");
+  }
+
+  async stop(): Promise<void> {
+    if (!this.isSupported) return;
+    this.desiredRunning = false;
+    const stopGen = ++this.activeGeneration;
+    this.clearTimers();
+    this.healthySinceMs = null;
+
+    if (this.adopted() && this.activeChild === null) {
+      this.appendLog("system", "Detached from external local server (left running).");
+      this.adopted.set(false);
+      this.pid.set(null);
+      this.environmentId.set(null);
+      this.lastError.set(null);
+      this.restartAttempt.set(0);
+      this.status.set("stopped");
+      return;
+    }
+
+    await this.terminateManagedChild(this.activeChild, "Stopped local server.");
+    if (stopGen !== this.activeGeneration) return;
+    this.adopted.set(false);
+    this.pid.set(null);
+    this.lastError.set(null);
+    this.restartAttempt.set(0);
+    this.status.set("stopped");
+  }
+
+  async restart(): Promise<void> {
+    if (!this.isSupported) return;
+    this.desiredRunning = true;
+    const gen = ++this.activeGeneration;
+    this.clearTimers();
+    this.healthySinceMs = null;
+    this.restartAttempt.set(0);
+    this.lastError.set(null);
+    this.status.set("restarting");
+
+    await this.loadPreferences();
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
+
+    if (this.adopted() && this.activeChild === null) {
+      this.appendLog("system", "Detached from external local server; probing again.");
+      this.adopted.set(false);
+      this.environmentId.set(null);
+    } else if (this.activeChild !== null) {
+      await this.terminateManagedChild(this.activeChild, "Restarting managed local server.");
+    }
+
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
+    await this.runStartCycle(gen, "restarting");
+  }
+
+  /** Called from `Application.on("quit")`. Stops only a managed child when `keepRunningOnQuit` is false. */
+  async handleAppQuit(): Promise<void> {
+    if (!this.isSupported) return;
+    this.desiredRunning = false;
+    this.activeGeneration += 1;
+    this.clearTimers();
+    this.healthySinceMs = null;
+
+    const owned = this.activeChild;
+    if (owned === null || this.adopted()) {
+      return;
+    }
+
+    if (this.keepRunningOnQuit()) {
+      this.activeChild = null;
+      this.pid.set(null);
+      this.status.set("stopped");
+      this.appendLog("system", "Detached from managed local server on quit.");
+      return;
+    }
+
+    owned.intentionallyStopped = true;
+    this.activeChild = null;
+    this.pid.set(null);
+    this.status.set("stopped");
+
+    // Issue kill synchronously so SIGTERM fires inside NSH's 200 ms quit window.
+    try {
+      owned.child.kill();
+    } catch (error) {
+      this.appendLog(
+        "stderr",
+        `Failed to stop managed local server (pid ${owned.child.pid}) on quit: ${describeError(error)}`,
+      );
+    }
+    try {
+      owned.child.dispose();
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
+  private async runStartCycle(
+    gen: number,
+    initialStatus: "starting" | "restarting",
+  ): Promise<void> {
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
+    this.status.set(initialStatus);
+
+    let existing: ProbedEnvironment | null;
+    try {
+      existing = await this.probeEnvironment();
+    } catch (error) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      const isSecurityFailure = error instanceof LocalBackendSecurityError;
+      const message = describeError(error);
+      this.appendLog("system", message);
+      this.handleFailure(gen, message, isSecurityFailure);
+      return;
+    }
+    if (gen !== this.activeGeneration || !this.desiredRunning) return;
+
+    if (existing !== null) {
+      this.adopted.set(true);
+      this.pid.set(null);
+      this.environmentId.set(existing.environmentId);
+      this.appendLog(
+        "system",
+        `Adopted existing local server at ${this.host}:${this.port} (${existing.environmentId}).`,
+      );
+      await this.finishReady(gen, existing, null);
+      return;
+    }
+
+    const args = ["serve", "--host", this.host, "--port", String(this.port)];
+    let child: ChildProcessLike;
+    try {
+      child = this.spawnTrustedServe(args);
+    } catch (error) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      const message = `Failed to spawn cgear serve: ${describeError(error)}`;
+      this.appendLog("stderr", message);
+      this.handleFailure(gen, message, false);
+      return;
+    }
+
+    const owned: OwnedChild = {
+      child,
+      generation: gen,
+      intentionallyStopped: false,
+      exited: false,
+      exitWaiters: [],
+    };
+    this.activeChild = owned;
+    this.adopted.set(false);
+    this.pid.set(child.pid);
+    this.appendLog(
+      "system",
+      `Started managed local server (pid ${child.pid}) on ${this.host}:${this.port}.`,
+    );
+
+    child.on("stdout", (line) => {
+      if (owned.generation === this.activeGeneration || this.activeChild === owned) {
+        this.appendLog("stdout", line);
+      }
+    });
+    child.on("stderr", (line) => {
+      if (owned.generation === this.activeGeneration || this.activeChild === owned) {
+        this.appendLog("stderr", line);
+      }
+    });
+    child.on("exit", (result) => {
+      this.onChildExit(owned, result);
+    });
+
+    let probed: ProbedEnvironment | null;
+    try {
+      probed = await this.waitForReadiness(gen, owned);
+    } catch (error) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      const isSecurityFailure = error instanceof LocalBackendSecurityError;
+      const message = describeError(error);
+      this.appendLog("system", message);
+      await this.terminateManagedChild(
+        owned,
+        "Stopped local server after invalid environment probe.",
+      );
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      this.handleFailure(gen, message, isSecurityFailure);
+      return;
+    }
+    if (gen !== this.activeGeneration || !this.desiredRunning || this.activeChild !== owned) {
+      return;
+    }
+
+    if (probed === null) {
+      if (owned.exited) {
+        return;
+      }
+      const message = `Timed out after ${this.readinessTimeoutMs}ms waiting for ${this.host}:${this.port}.`;
+      this.appendLog("system", message);
+      await this.terminateManagedChild(
+        owned,
+        "Stopped unresponsive local server after readiness timeout.",
+      );
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      this.handleFailure(gen, message, false);
+      return;
+    }
+
+    await this.finishReady(gen, probed, owned);
+  }
+
+  private async finishReady(
+    gen: number,
+    probed: ProbedEnvironment,
+    ownedChild: OwnedChild | null,
+  ): Promise<void> {
+    try {
+      const envId = await this.ensureLocalPaired(gen, probed);
+      if (envId === null || gen !== this.activeGeneration || !this.desiredRunning) return;
+      if (ownedChild !== null && this.activeChild !== ownedChild) return;
+      this.environmentId.set(envId);
+      this.lastError.set(null);
+      this.status.set("running");
+      this.healthySinceMs = this.deps.now();
+      this.scheduleHealthyReset(gen);
+    } catch (error) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      if (ownedChild !== null && this.activeChild !== ownedChild) return;
+      const isSecurityFailure = error instanceof LocalBackendSecurityError;
+      const message = describeError(error);
+      this.appendLog("system", message);
+      if (ownedChild !== null && this.activeChild === ownedChild) {
+        await this.terminateManagedChild(
+          ownedChild,
+          "Stopped local server after pairing failure.",
+        );
+      }
+      if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      this.handleFailure(gen, message, isSecurityFailure);
+    }
+  }
+
+  private scheduleHealthyReset(gen: number): void {
+    this.clearHealthyTimer();
+    this.healthyTimer = this.deps.setTimeout(() => {
+      this.healthyTimer = null;
+      if (gen !== this.activeGeneration || this.status() !== "running") return;
+      this.restartAttempt.set(0);
+    }, this.healthyUptimeResetMs);
+  }
+
+  private onChildExit(owned: OwnedChild, result: ExitResult): void {
+    owned.exited = true;
+    const waiters = owned.exitWaiters;
+    owned.exitWaiters = [];
+    for (const resolve of waiters) resolve();
+
+    try {
+      owned.child.dispose();
+    } catch {
+      // Best-effort cleanup.
+    }
+
+    if (this.activeChild === owned) {
+      this.activeChild = null;
+      this.pid.set(null);
+    }
+
+    if (owned.intentionallyStopped || owned.generation !== this.activeGeneration) {
+      return;
+    }
+
+    this.clearHealthyTimer();
+    const summary = formatExitSummary(result);
+    this.appendLog("system", `Managed local server exited (${summary}).`);
+
+    if (!this.desiredRunning) {
+      this.healthySinceMs = null;
+      this.status.set("stopped");
+      return;
+    }
+
+    if (
+      this.healthySinceMs !== null &&
+      this.deps.now() - this.healthySinceMs >= this.healthyUptimeResetMs
+    ) {
+      this.restartAttempt.set(0);
+    }
+    this.healthySinceMs = null;
+
+    this.handleFailure(
+      owned.generation,
+      `Local server exited unexpectedly (${summary}).`,
+      false,
+    );
+  }
+
+  private handleFailure(gen: number, message: string, fatal: boolean): void {
+    if (gen !== this.activeGeneration) return;
+
+    this.lastError.set(message);
+    if (fatal) {
+      this.desiredRunning = false;
+      this.clearTimers();
+      this.status.set("error");
+      return;
+    }
+
+    const nextAttempt = this.restartAttempt() + 1;
+    this.restartAttempt.set(nextAttempt);
+    if (nextAttempt > this.maxRestartAttempts) {
+      this.desiredRunning = false;
+      this.clearTimers();
+      this.status.set("error");
+      this.appendLog(
+        "system",
+        `Stopped retrying local server after ${this.maxRestartAttempts} consecutive failures.`,
+      );
+      return;
+    }
+
+    const delayMs = Math.min(
+      this.initialBackoffMs * 2 ** (nextAttempt - 1),
+      this.maxBackoffMs,
+    );
+    this.status.set("restarting");
+    this.appendLog(
+      "system",
+      `Scheduling local server restart attempt ${nextAttempt}/${this.maxRestartAttempts} in ${delayMs}ms.`,
+    );
+
+    this.clearRetryTimer();
+    const retryGen = gen;
+    this.backoffTimer = this.deps.setTimeout(() => {
+      this.backoffTimer = null;
+      if (retryGen !== this.activeGeneration || !this.desiredRunning) return;
+      const nextGen = ++this.activeGeneration;
+      void this.runStartCycle(nextGen, "restarting");
+    }, delayMs);
+  }
+
+  private async ensureLocalPaired(
+    gen: number,
+    probed: ProbedEnvironment,
+  ): Promise<EnvironmentId | null> {
+    await this.registry.init();
+    if (gen !== this.activeGeneration || !this.desiredRunning) return null;
+
+    const missingIds = new Set(this.registry.missingCredentialEnvironmentIds());
+    const saved = this.registry.environments().find(
+      (env) =>
+        env.environmentId === probed.environmentId &&
+        env.host.trim() === this.host &&
+        env.port === this.port &&
+        env.useTls === false,
+    );
+
+    if (saved !== undefined && !missingIds.has(saved.environmentId)) {
+      const savedPin = saved.serverPublicKey?.trim() ?? "";
+      if (savedPin !== "") {
+        if (probed.serverPublicKey !== savedPin) {
+          throw new LocalBackendSecurityError(
+            "Local server public key mismatch against saved pin; refusing to connect.",
+          );
+        }
+        return saved.environmentId;
+      }
+    }
+
+    const inviteResult = await this.runTrustedInvite(gen, [
+      "invite",
+      "--json",
+      "--ttl-secs",
+      "60",
+      "--label",
+      LOCAL_DEVICE_LABEL,
+    ]);
+    if (inviteResult === null || gen !== this.activeGeneration || !this.desiredRunning) {
+      return null;
+    }
+
+    if (inviteResult.code !== 0) {
+      throw new LocalBackendSecurityError(
+        `Local pairing bootstrap failed (cgear invite exit code ${inviteResult.code ?? "null"}).`,
+      );
+    }
+
+    const bootstrap = parseInviteBootstrap(inviteResult.stdout);
+    if (probed.environmentId !== bootstrap.environmentId) {
+      throw new LocalBackendSecurityError(
+        `Local server identity mismatch (expected ${bootstrap.environmentId}, got ${probed.environmentId}).`,
+      );
+    }
+    if (probed.serverPublicKey !== bootstrap.serverPublicKey) {
+      throw new LocalBackendSecurityError(
+        "Local server public key does not match authoritative local identity; refusing to pair.",
+      );
+    }
+
+    const paired = await this.registry.pairAndConnect({
+      host: this.host,
+      port: this.port,
+      useTls: false,
+      code: bootstrap.code,
+      deviceLabel: LOCAL_DEVICE_LABEL,
+      deviceOs: this.deps.platform,
+      deviceType: "desktop",
+      serverPublicKey: bootstrap.serverPublicKey,
+      expectedEnvironmentId: bootstrap.environmentId,
+    });
+    if (gen !== this.activeGeneration || !this.desiredRunning) return null;
+
+    this.appendLog(
+      "system",
+      `Paired desktop with local server (${paired.environmentId}) using pinned E2E key.`,
+    );
+    return paired.environmentId;
+  }
+
+  private async probeEnvironment(): Promise<ProbedEnvironment | null> {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller !== null
+      ? this.deps.setTimeout(() => controller.abort(), this.probeTimeoutMs)
+      : null;
+    try {
+      const response = await this.deps.fetch(this.environmentUrl(), {
+        method: "GET",
+        ...(controller !== null ? { signal: controller.signal } : {}),
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as unknown;
+      return parseProbedEnvironment(body);
+    } catch (error) {
+      if (error instanceof LocalBackendSecurityError) {
+        throw error;
+      }
+      return null;
+    } finally {
+      if (timer !== null) this.deps.clearTimeout(timer);
+    }
+  }
+
+  private async waitForReadiness(
+    gen: number,
+    owned: OwnedChild,
+  ): Promise<ProbedEnvironment | null> {
+    const deadline = this.deps.now() + this.readinessTimeoutMs;
+    while (
+      gen === this.activeGeneration &&
+      this.desiredRunning &&
+      this.activeChild === owned &&
+      !owned.exited
+    ) {
+      const probed = await this.probeEnvironment();
+      if (
+        gen !== this.activeGeneration ||
+        !this.desiredRunning ||
+        this.activeChild !== owned ||
+        owned.exited
+      ) {
+        return null;
+      }
+      if (probed !== null) return probed;
+      if (this.deps.now() >= deadline) return null;
+      await this.delay(this.readinessIntervalMs);
+    }
+    return null;
+  }
+
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.deps.setTimeout(resolve, ms);
+    });
+  }
+
+  private async terminateManagedChild(owned: OwnedChild | null, reason: string): Promise<void> {
+    if (owned === null) return;
+    owned.intentionallyStopped = true;
+    this.appendLog("system", reason);
+
+    if (owned.exited) {
+      if (this.activeChild === owned) {
+        this.activeChild = null;
+        this.pid.set(null);
+      }
+      return;
+    }
+
+    const exitPromise = new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.deps.clearTimeout(graceTimer);
+        resolve();
+      };
+      const graceTimer = this.deps.setTimeout(finish, STOP_EXIT_GRACE_MS);
+      owned.exitWaiters.push(finish);
+    });
+
+    try {
+      owned.child.kill();
+    } catch (error) {
+      this.appendLog(
+        "stderr",
+        `Failed to stop managed local server (pid ${owned.child.pid}): ${describeError(error)}`,
+      );
+    }
+    await exitPromise;
+    if (this.activeChild === owned) {
+      this.activeChild = null;
+      this.pid.set(null);
+    }
+    try {
+      owned.child.dispose();
+    } catch {
+      // Already disposed by exit handler.
+    }
+  }
+}
+
+export function createLocalBackendManager(
+  registry: LocalBackendRegistry,
+  options?: LocalBackendManagerOptions,
+): LocalBackendManager {
+  return new LocalBackendManager(registry, options);
+}

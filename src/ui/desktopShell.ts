@@ -25,6 +25,12 @@ export interface DesktopMenuActions {
   addProject: () => void;
   openCommandPalette: () => void;
   toggleSidebar: () => void;
+  restartLocalServer?: () => void;
+  openLocalServerSettings?: () => void;
+}
+
+export interface DesktopMenuBridgeOptions {
+  includeLocalServer?: boolean;
 }
 
 export interface DesktopMenuBridge {
@@ -42,6 +48,7 @@ export interface DesktopLifecycleDeps {
 export interface InstallDesktopLifecycleOptions {
   actions: DesktopMenuActions;
   setMainWindowOpen: (open: boolean) => void;
+  onQuit?: () => void | Promise<void>;
   deps?: DesktopLifecycleDeps;
 }
 
@@ -89,6 +96,19 @@ export function formatWindowTitle(
 }
 
 export function buildApplicationMenu(actions: DesktopMenuActions): MenuItem[] {
+  const localServerItems: MenuItem[] = [];
+  if (actions.restartLocalServer !== undefined) {
+    localServerItems.push({
+      label: "Restart Local Server",
+      onSelect: () => actions.restartLocalServer?.(),
+    });
+  }
+  if (actions.openLocalServerSettings !== undefined) {
+    localServerItems.push({
+      label: "Local Server Settings / Logs…",
+      onSelect: () => actions.openLocalServerSettings?.(),
+    });
+  }
   return [
     {
       label: "c-gear",
@@ -101,6 +121,9 @@ export function buildApplicationMenu(actions: DesktopMenuActions): MenuItem[] {
           shortcut: "mod+shift+p",
           onSelect: () => actions.openPairing(),
         },
+        ...(localServerItems.length > 0
+          ? [{ label: "Local Server", submenu: localServerItems }]
+          : []),
         { type: "separator" },
         { role: "hide" },
         { role: "hideOthers" },
@@ -148,21 +171,30 @@ export function buildApplicationMenu(actions: DesktopMenuActions): MenuItem[] {
   ];
 }
 
-export function createDesktopMenuBridge(): DesktopMenuBridge {
+export function createDesktopMenuBridge(
+  options?: DesktopMenuBridgeOptions,
+): DesktopMenuBridge {
   let registered: DesktopMenuActions | null = null;
+  const actions: DesktopMenuActions = {
+    openSettings: () => registered?.openSettings(),
+    openPairing: () => registered?.openPairing(),
+    newThread: () => registered?.newThread(),
+    addProject: () => registered?.addProject(),
+    openCommandPalette: () => registered?.openCommandPalette(),
+    toggleSidebar: () => registered?.toggleSidebar(),
+    ...(options?.includeLocalServer === true
+      ? {
+          restartLocalServer: () => registered?.restartLocalServer?.(),
+          openLocalServerSettings: () => registered?.openLocalServerSettings?.(),
+        }
+      : {}),
+  };
   return {
-    actions: {
-      openSettings: () => registered?.openSettings(),
-      openPairing: () => registered?.openPairing(),
-      newThread: () => registered?.newThread(),
-      addProject: () => registered?.addProject(),
-      openCommandPalette: () => registered?.openCommandPalette(),
-      toggleSidebar: () => registered?.toggleSidebar(),
-    },
-    register(actions: DesktopMenuActions): () => void {
-      registered = actions;
+    actions,
+    register(nextActions: DesktopMenuActions): () => void {
+      registered = nextActions;
       return () => {
-        if (registered === actions) registered = null;
+        if (registered === nextActions) registered = null;
       };
     },
   };
@@ -187,10 +219,15 @@ export function installDesktopLifecycle(
     options.setMainWindowOpen(true);
     deps.windowGet("main")?.focus();
   });
+  const unlistenQuit =
+    options.onQuit !== undefined
+      ? deps.application.on("quit", () => options.onQuit?.())
+      : null;
   deps.menu.setApplicationMenu(buildApplicationMenu(options.actions));
 
   return () => {
     unlistenReopen();
+    unlistenQuit?.();
     deps.menu.setApplicationMenu(null);
   };
 }

@@ -922,3 +922,181 @@ fn inspection_rejects_incomplete_wal_without_creating_sidecars() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn invite_json_initializes_environment_meta_and_server_public_key() {
+    let root = TempDir::new("invite-bootstrap");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+    let out = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "invite",
+            "--json",
+            "--ttl-secs",
+            "60",
+            "--label",
+            "c-gear Desktop",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "invite --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_json(&out.stdout, "invite json");
+    let env_id = doc["environmentId"].as_str().expect("environmentId string");
+    let pub_key = doc["serverPublicKey"].as_str().expect("serverPublicKey string");
+    assert!(!env_id.is_empty());
+    assert!(!pub_key.is_empty());
+    assert!(!pub_key.contains('='), "serverPublicKey must be unpadded base64url");
+    assert!(doc["id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["code"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc["expiresAt"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // A second invite against the same data_dir returns the same environmentId & serverPublicKey.
+    let second = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "invite", "--json"],
+        None,
+    );
+    assert_eq!(second.status.code(), Some(0));
+    let second_doc = parse_json(&second.stdout, "second invite json");
+    assert_eq!(second_doc["environmentId"].as_str(), Some(env_id));
+    assert_eq!(second_doc["serverPublicKey"].as_str(), Some(pub_key));
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_writes_private_lockfile_rejects_duplicate_and_allows_reacquire_after_sigterm() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new("serve-lock");
+    let home = root.path().join("home");
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+    let port = pick_free_port();
+    let other_port = pick_free_port();
+    let child = base_cmd(&home)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn first cgear serve");
+    let mut guard = ChildGuard::new(child);
+
+    let env_doc = wait_for_environment_http(&mut guard, port, Duration::from_secs(15));
+    let lock_path = data_dir.join(cgear_server::lock::LOCK_FILE_NAME);
+    let db_path = data_dir.join("cgear.db");
+    assert!(lock_path.is_file(), "cgear.lock must exist while server is running");
+    assert_eq!(
+        std::fs::symlink_metadata(&data_dir).expect("stat data_dir").permissions().mode() & 0o777,
+        0o700,
+        "data_dir must have mode 0o700"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&lock_path).expect("stat lock").permissions().mode() & 0o777,
+        0o600,
+        "cgear.lock must have mode 0o600"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&db_path).expect("stat db").permissions().mode() & 0o777,
+        0o600,
+        "cgear.db must have mode 0o600"
+    );
+    let lock_doc = parse_json(&std::fs::read(&lock_path).expect("read lock"), "lock json");
+    assert_eq!(lock_doc["pid"].as_u64(), Some(u64::from(guard.id())));
+    assert_eq!(lock_doc["host"].as_str(), Some("127.0.0.1"));
+    assert_eq!(lock_doc["port"].as_u64(), Some(u64::from(port)));
+    assert!(lock_doc["startedAt"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Authoritative invite metadata matches the live server identity.
+    let invite_out = run_cli(
+        &home,
+        &["--data-dir", data_dir.to_str().unwrap(), "invite", "--json"],
+        None,
+    );
+    assert_eq!(invite_out.status.code(), Some(0));
+    let invite_doc = parse_json(&invite_out.stdout, "invite json");
+    assert_eq!(invite_doc["environmentId"], env_doc["environmentId"]);
+    assert_eq!(invite_doc["serverPublicKey"], env_doc["serverPublicKey"]);
+
+    // Duplicate server against the same data_dir is refused even on a different port.
+    let dup = run_cli(
+        &home,
+        &[
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &other_port.to_string(),
+        ],
+        None,
+    );
+    assert_eq!(dup.status.code(), Some(1));
+    let dup_stderr = String::from_utf8_lossy(&dup.stderr);
+    assert!(
+        dup_stderr.contains("already running"),
+        "expected duplicate-server error, got: {dup_stderr}"
+    );
+    assert!(
+        dup_stderr.contains(&guard.id().to_string()),
+        "expected holder pid in error, got: {dup_stderr}"
+    );
+
+    let status = guard.terminate_gracefully(Duration::from_secs(10));
+    assert!(status.success() || status.code() == Some(0), "unexpected exit status: {status:?}");
+    assert!(
+        lock_path.is_file(),
+        "cgear.lock remains as a persistent flock file after shutdown"
+    );
+
+    // Kernel releases flock immediately on exit so a subsequent server can acquire right away.
+    let restart_child = base_cmd(&home)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &other_port.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn restarted cgear serve");
+    let mut restart_guard = ChildGuard::new(restart_child);
+    let restarted_env =
+        wait_for_environment_http(&mut restart_guard, other_port, Duration::from_secs(15));
+    assert_eq!(restarted_env["environmentId"], env_doc["environmentId"]);
+    let restart_lock_doc =
+        parse_json(&std::fs::read(&lock_path).expect("read restarted lock"), "lock json");
+    assert_eq!(restart_lock_doc["pid"].as_u64(), Some(u64::from(restart_guard.id())));
+    assert_eq!(restart_lock_doc["port"].as_u64(), Some(u64::from(other_port)));
+    let restart_status = restart_guard.terminate_gracefully(Duration::from_secs(10));
+    assert!(
+        restart_status.success() || restart_status.code() == Some(0),
+        "unexpected restarted exit status: {restart_status:?}"
+    );
+}
