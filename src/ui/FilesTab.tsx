@@ -100,7 +100,7 @@ import {
   computeFittedImageSize,
   formatPreviewZoomPercent,
   stepPreviewZoom,
-} from "./ImagePreviewDialog";
+} from "./AttachmentPreviewDialog";
 import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
 import {
   isSafeMarkdownLinkUrl,

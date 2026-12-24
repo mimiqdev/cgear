@@ -2,7 +2,7 @@ import { Storage } from "nsh";
 
 import type { ChatAttachment } from "../contracts";
 import { isImageAttachment } from "./composerAttachments";
-import type { ImagePreviewItem } from "./ImagePreviewDialog";
+import type { ImagePreviewItem } from "./AttachmentPreviewDialog";
 
 /** Matches upstream `QueuedRunsControl.tsx::QUEUE_VISIBLE_ROWS` (`739704f1`). */
 export const QUEUE_VISIBLE_ROWS = 3;

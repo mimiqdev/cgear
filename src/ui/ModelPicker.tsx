@@ -1,6 +1,6 @@
 import type { Accessor } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, Toggle, ToggleGroup } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -1180,7 +1180,9 @@ export function ModelPicker(props: ModelPickerProps) {
                         </Text>
                       </If>
                     </View>
-                    <View
+                    <ToggleGroup
+                      axis="horizontal"
+                      disabled={props.disabled === true || props.onSelectEffort === undefined}
                       class="flex-row items-center gap-0.5 rounded-md bg-muted/70 p-0.5"
                       classList={{
                         "flex-wrap": optionsState().legacyEffort!.values.length > 6,
@@ -1197,18 +1199,13 @@ export function ModelPicker(props: ModelPickerProps) {
                           const compactRow = () =>
                             (optionsState().legacyEffort?.values.length ?? 0) <= 6;
                           return (
-                            <Button
-                              variant="ghost"
-                              size="xs"
+                            <Toggle
+                              pressed={active()}
                               disabled={props.disabled === true || props.onSelectEffort === undefined}
-                              accessibilityState={{
-                                selected: active(),
-                                disabled:
-                                  props.disabled === true || props.onSelectEffort === undefined,
-                              }}
-                              onPress={() => handleLegacyEffortSelect(scopeKey, level())}
+                              accessibilityLabel={thinkingLabel(level())}
+                              onChange={() => handleLegacyEffortSelect(scopeKey, level())}
                               testID={`model-picker-effort-${level()}`}
-                              class="h-6 min-w-0 justify-center rounded px-2 text-xs transition"
+                              class="h-6 min-w-0 cursor-pointer items-center justify-center rounded px-2 text-xs transition focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                               classList={{
                                 "flex-1": compactRow(),
                                 "shrink-0": !compactRow(),
@@ -1227,11 +1224,11 @@ export function ModelPicker(props: ModelPickerProps) {
                               >
                                 {thinkingLabel(level())}
                               </Text>
-                            </Button>
+                            </Toggle>
                           );
                         }}
                       </Each>
-                    </View>
+                    </ToggleGroup>
                   </View>
                 </If>
 

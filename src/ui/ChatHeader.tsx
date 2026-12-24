@@ -1,8 +1,9 @@
 import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
 import { prCiColorClass, prCiSummary } from "./PullRequestPanel";
-import type { PressEvent } from "nsh";
+import type { JSX, PressEvent } from "nsh";
 import { cleanup, computed, effect, lifecycle, setColorScheme, signal, Text, untracked, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, TitleBar } from "nsh/base";
+import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 import {
   Alert,
   AlertDescription,
@@ -81,6 +82,7 @@ export interface ChatHeaderProps {
   onOpenTerminal?: (id: string) => void;
   titleBarLeftInset?: number;
   titleBarRightInset?: number;
+  titleBarLeadingOffset?: number;
 }
 
 function goalStatusLabel(status: ThreadGoalStatus): string {
@@ -1203,13 +1205,35 @@ export function ChatHeader(props: ChatHeaderProps) {
     };
   };
 
+  const HeaderRow = (rowProps: { children?: JSX.Element }) => (
+    <If
+      when={isDesktopAvailable}
+      else={
+        <View
+          style={headerPaddingStyle()}
+          class="h-11 shrink-0 flex-row items-center gap-1.5 px-3"
+        >
+          {rowProps.children}
+        </View>
+      }
+    >
+      <TitleBar class="h-11 shrink-0 flex-row items-center">
+        <View class="h-full flex-1 min-w-0 flex-row items-center gap-1.5 px-3">
+          <If when={(props.titleBarLeadingOffset ?? 0) > 0}>
+            <View
+              class="shrink-0"
+              style={{ width: props.titleBarLeadingOffset }}
+            />
+          </If>
+          {rowProps.children}
+        </View>
+      </TitleBar>
+    </If>
+  );
+
   return (
     <View class="shrink-0 border-b border-border/60 bg-background">
-      <View
-        desktop={{ windowDrag: true }}
-        style={headerPaddingStyle()}
-        class="h-11 shrink-0 flex-row items-center gap-1.5 px-3"
-      >
+      <HeaderRow>
         <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
           <If when={activeProject()}>
             {(project) => (
@@ -1593,7 +1617,7 @@ export function ChatHeader(props: ChatHeaderProps) {
             }
           />
         </View>
-      </View>
+      </HeaderRow>
 
       <If when={goal()}>
         {(currentGoal) => (
