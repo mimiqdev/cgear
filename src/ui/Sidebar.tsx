@@ -66,8 +66,18 @@ import {
   type SidebarProjectGroupingMode,
   type SidebarProjectSortOrder,
   type SidebarThreadFilter,
+  type SidebarThreadListMode,
   type WebStorageLike,
 } from "./sidebarOrganization";
+import {
+  getVisibleUnifiedEntries,
+  loadSettledShelfExpanded,
+  partitionSidebarThreadSections,
+  saveSettledShelfExpanded,
+  SETTLED_SHELF_PAGE_SIZE,
+  type SidebarThreadSectionEnvironment,
+  type UnifiedThreadEntry,
+} from "./sidebarThreadSections";
 import {
   buildOrderedVisibleThreadEntries,
   createBulkCancelToken,
@@ -179,6 +189,23 @@ const FILTER_OPTIONS: readonly { id: SidebarThreadFilter; label: string; shortLa
   { id: "archived", label: "Archived", shortLabel: "Archived" },
 ];
 
+const THREAD_LIST_MODE_OPTIONS: readonly {
+  id: SidebarThreadListMode;
+  label: string;
+  accessibilityLabel: string;
+}[] = [
+  {
+    id: "unified",
+    label: "Threads",
+    accessibilityLabel: "Show unified thread list across projects",
+  },
+  {
+    id: "projects",
+    label: "By project",
+    accessibilityLabel: "Group threads inside project folders",
+  },
+];
+
 const GROUPING_MODE_OPTIONS: readonly {
   id: Extract<SidebarProjectGroupingMode, "separate" | "repository_path">;
   label: string;
@@ -274,6 +301,8 @@ export function Sidebar(props: SidebarProps) {
   const orgPrefs = signal<SidebarOrganizationPreferences>(
     loadSidebarOrganizationPreferences(props.organizationStorage),
   );
+  const settledShelfExpanded = signal(loadSettledShelfExpanded(props.organizationStorage));
+  const settledVisibleCount = signal(SETTLED_SHELF_PAGE_SIZE);
   const scopeMenuOpen = signal(false);
   const projectScopeQuery = signal("");
   const scopedProjectTarget = signal<{ environmentId: EnvironmentId; projectId: ProjectId } | null>(null);
@@ -453,12 +482,55 @@ export function Sidebar(props: SidebarProps) {
         item.environmentName.toLowerCase().includes(q),
     );
   });
+  const isUnifiedMode = computed(() => orgPrefs().threadListMode === "unified");
+  const scopedProjectKey = computed(() => {
+    const scoped = effectiveScopedProject();
+    return scoped !== null
+      ? projectIdentityKey(scoped.environmentId, scoped.project.id)
+      : null;
+  });
+  const activeThreadKey = computed<string | null>(() => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    return envId !== null && threadId !== null
+      ? threadIdentityKey(envId, threadId)
+      : null;
+  });
+  const showProjectBadge = computed(() => effectiveScopedProject() === null);
+  const unifiedSnoozedExpanded = computed(
+    () => snoozeState().shelfExpanded || searchQuery().trim() !== "",
+  );
+  const unifiedSettledExpanded = computed(
+    () => settledShelfExpanded() || searchQuery().trim() !== "",
+  );
+  effect(() => {
+    scopedProjectKey();
+    settledVisibleCount.set(SETTLED_SHELF_PAGE_SIZE);
+  });
+  const unifiedSections = computed(() =>
+    partitionSidebarThreadSections({
+      environments: entries().map<SidebarThreadSectionEnvironment>((entry) => ({
+        environmentId: entry.environmentId,
+        environmentName: entry.saved.displayName,
+        projects: entry.store.projects(),
+        threads: entry.store.threads(),
+      })),
+      snoozedKeys: effectiveSnoozedKeys(),
+      snoozeEntries: snoozeState().entries,
+      scopedProjectKey: scopedProjectKey(),
+      searchQuery: searchQuery(),
+      threadFilter: threadFilter(),
+      activeThreadKey: activeThreadKey(),
+      settledVisibleCount: settledVisibleCount(),
+    }),
+  );
   const hasActiveScopeOrFilter = computed(
     () =>
       threadFilter() !== "all" ||
       effectiveScopedProject() !== null ||
-      orgPrefs().projectGroupingMode !== "separate" ||
-      orgPrefs().projectSortOrder === "manual",
+      (!isUnifiedMode() &&
+        (orgPrefs().projectGroupingMode !== "separate" ||
+          orgPrefs().projectSortOrder === "manual")),
   );
   const singleEnvEntry = computed(() => {
     const list = entries();
@@ -691,6 +763,23 @@ export function Sidebar(props: SidebarProps) {
       }
       return { ...current, collapsedGroups: nextCollapsed };
     });
+  };
+
+  const setThreadListMode = (mode: SidebarThreadListMode) => {
+    rowMoveGuard.recordUserInput();
+    updateOrgPrefs((current) => ({ ...current, threadListMode: mode }));
+  };
+
+  const toggleSettledShelf = () => {
+    rowMoveGuard.recordUserInput();
+    const next = !settledShelfExpanded();
+    settledShelfExpanded.set(next);
+    saveSettledShelfExpanded(next, props.organizationStorage);
+  };
+
+  const showMoreSettled = () => {
+    rowMoveGuard.recordUserInput();
+    settledVisibleCount.set(settledVisibleCount() + SETTLED_SHELF_PAGE_SIZE);
   };
 
   const setGroupingMode = (mode: SidebarProjectGroupingMode) => {
@@ -965,10 +1054,17 @@ export function Sidebar(props: SidebarProps) {
   });
 
   const showSnoozedShelf = computed(
-    () => threadFilter() === "all" && snoozedShelfEntries().length > 0,
+    () => !isUnifiedMode() && threadFilter() === "all" && snoozedShelfEntries().length > 0,
   );
 
   const orderedVisibleThreads = computed<SidebarVisibleThreadEntry[]>(() => {
+    if (isUnifiedMode()) {
+      return getVisibleUnifiedEntries(unifiedSections(), {
+        threadFilter: threadFilter(),
+        snoozedExpanded: unifiedSnoozedExpanded(),
+        settledExpanded: unifiedSettledExpanded(),
+      });
+    }
     const base = buildOrderedVisibleThreadEntries({
       environments: entries().map((entry) => ({
         environmentId: entry.environmentId,
@@ -1494,7 +1590,8 @@ export function Sidebar(props: SidebarProps) {
     const label = snoozeWakeLabel(snoozedUntil, nowMs);
     const count = eligible.length;
     const leavesVisibleView =
-      threadFilter() !== "snoozed" && !snoozeState().shelfExpanded;
+      threadFilter() !== "snoozed" &&
+      !(isUnifiedMode() ? unifiedSnoozedExpanded() : snoozeState().shelfExpanded);
     let deselectedCount = 0;
     if (leavesVisibleView) {
       const currentSel = selectionState();
@@ -1568,7 +1665,10 @@ export function Sidebar(props: SidebarProps) {
       }
       if (threadKey !== null) {
         const isSnoozed = effectiveSnoozedKeys().has(threadKey);
-        if (isSnoozed && !snoozeState().shelfExpanded && threadFilter() !== "snoozed") {
+        const shelfOpen = isUnifiedMode()
+          ? unifiedSnoozedExpanded()
+          : snoozeState().shelfExpanded;
+        if (isSnoozed && !shelfOpen && threadFilter() !== "snoozed") {
           (snoozedShelfHeaderRef ?? scopeTriggerRef)?.focus();
           return;
         }
@@ -1576,7 +1676,12 @@ export function Sidebar(props: SidebarProps) {
           (scopeTriggerRef)?.focus();
           return;
         }
-      } else if (showSnoozedShelf() && !snoozeState().shelfExpanded) {
+      } else if (
+        (showSnoozedShelf() && !snoozeState().shelfExpanded) ||
+        (isUnifiedMode() &&
+          unifiedSections().snoozed.length > 0 &&
+          !unifiedSnoozedExpanded())
+      ) {
         (snoozedShelfHeaderRef ?? scopeTriggerRef)?.focus();
         return;
       }
@@ -1691,6 +1796,33 @@ export function Sidebar(props: SidebarProps) {
     );
     return () => unbind();
   });
+
+  const renderUnifiedRow = (item: Accessor<UnifiedThreadEntry>) => {
+    const row = computed<ThreadTreeRow>(() => ({
+      thread: item().thread,
+      depth: 0,
+      childCount: 0,
+    }));
+    return (
+      <ThreadRow
+        registry={props.registry}
+        environmentId={item().environmentId}
+        environmentName={item().environmentName}
+        environmentLabel={entries().length > 1 ? item().environmentName : undefined}
+        projectLabel={computed(() =>
+          showProjectBadge() && item().projectTitle !== ""
+            ? item().projectTitle
+            : undefined,
+        )}
+        inset="unified"
+        scopeKey={item().scopeKey}
+        row={row}
+        runningSubagentCount={item().runningSubagentCount}
+        selection={selectionContext}
+        snooze={snoozeContext}
+      />
+    );
+  };
 
   return (
     <View
@@ -1910,57 +2042,94 @@ export function Sidebar(props: SidebarProps) {
                       effectiveScopedProject()?.project.id === item().project.id,
                   );
                   return (
-                    <Button
-                      accessibilityLabel={
-                        item().sameTitleCount > 1
-                          ? `Scope sidebar to ${item().project.title} on ${item().environmentName} (${item().project.workspaceRoot})`
-                          : `Scope sidebar to ${item().project.title}`
-                      }
-                      onPress={() => {
-                        scopedProjectTarget.set({
-                          environmentId: item().environmentId,
-                          projectId: item().project.id,
-                        });
-                        props.registry.selectEnvironmentProjectThread(
-                          item().environmentId,
-                          item().project.id,
-                          null,
-                        );
-                        scopeMenuOpen.set(false);
-                        projectScopeQuery.set("");
-                      }}
-                      testID={`sidebar-scope-project-${item().project.id}`}
-                      class="h-7 w-full flex-row items-center gap-2 rounded-md px-2 transition hover:bg-accent/70 active:opacity-80"
+                    <View
+                      class="h-7 w-full flex-row items-center gap-0.5 rounded-md pr-0.5 transition hover:bg-accent/70"
                       classList={{
                         "bg-accent text-accent-foreground": isSelected(),
                       }}
                     >
-                      <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
-                      <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                        <Text class="min-w-0 shrink truncate text-xs text-foreground">
-                          {item().project.title}
-                        </Text>
-                        <If when={item().pathHint !== null}>
+                      <Button
+                        accessibilityLabel={
+                          item().sameTitleCount > 1
+                            ? `Scope sidebar to ${item().project.title} on ${item().environmentName} (${item().project.workspaceRoot})`
+                            : `Scope sidebar to ${item().project.title}`
+                        }
+                        onPress={() => {
+                          scopedProjectTarget.set({
+                            environmentId: item().environmentId,
+                            projectId: item().project.id,
+                          });
+                          props.registry.selectEnvironmentProjectThread(
+                            item().environmentId,
+                            item().project.id,
+                            null,
+                          );
+                          scopeMenuOpen.set(false);
+                          projectScopeQuery.set("");
+                        }}
+                        testID={`sidebar-scope-project-${item().project.id}`}
+                        class="flex-1 min-w-0 h-7 flex-row items-center gap-2 rounded-md pl-2 pr-1 text-left transition active:opacity-80"
+                      >
+                        <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                        <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                          <Text class="min-w-0 shrink truncate text-xs text-foreground">
+                            {item().project.title}
+                          </Text>
+                          <If when={item().pathHint !== null}>
+                            <Text
+                              class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                              style={{ maxWidth: 80 }}
+                            >
+                              {item().pathHint!}
+                            </Text>
+                          </If>
+                        </View>
+                        <If when={entries().length > 1}>
                           <Text
-                            class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
-                            style={{ maxWidth: 96 }}
+                            class="shrink-0 truncate text-[10px] text-muted-foreground/70"
+                            style={{ maxWidth: 64 }}
                           >
-                            {item().pathHint!}
+                            {item().environmentName}
                           </Text>
                         </If>
-                      </View>
-                      <If when={entries().length > 1}>
-                        <Text
-                          class="shrink-0 truncate text-[10px] text-muted-foreground/70"
-                          style={{ maxWidth: 80 }}
-                        >
-                          {item().environmentName}
-                        </Text>
-                      </If>
-                      <If when={isSelected()}>
-                        <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
-                      </If>
-                    </Button>
+                        <If when={isSelected()}>
+                          <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                        </If>
+                      </Button>
+                      <UiIconButton
+                        icon="settings"
+                        size="xs"
+                        accessibilityLabel={`Project settings for ${item().project.title}`}
+                        onPress={() => {
+                          const target = item();
+                          scopeMenuOpen.set(false);
+                          projectScopeQuery.set("");
+                          openProjectSettingsFor(target.environmentId, target.project.id);
+                        }}
+                        testID={`sidebar-scope-project-settings-${item().project.id}`}
+                      />
+                      <UiIconButton
+                        icon="trash"
+                        size="xs"
+                        accessibilityLabel={`Delete project ${item().project.title}`}
+                        onPress={() => {
+                          const target = item();
+                          const threadCount =
+                            props.registry
+                              .getStore(target.environmentId)
+                              ?.threads()
+                              .filter((t) => t.projectId === target.project.id).length ?? 0;
+                          scopeMenuOpen.set(false);
+                          projectScopeQuery.set("");
+                          deleteProjectTarget.set({
+                            environmentId: target.environmentId,
+                            project: target.project,
+                            threadCount,
+                          });
+                        }}
+                        testID={`sidebar-scope-project-delete-${item().project.id}`}
+                      />
+                    </View>
                   );
                 }}
               </Each>
@@ -1972,6 +2141,35 @@ export function Sidebar(props: SidebarProps) {
                 </Text>
               </If>
             </Scroll>
+
+            <View class="h-px bg-border/60" />
+
+            <View class="gap-1 px-1">
+              <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                View
+              </Text>
+              <View class="flex-row flex-wrap items-center gap-1">
+                <Each of={THREAD_LIST_MODE_OPTIONS} key={(option) => option.id}>
+                  {(option) => (
+                    <Button
+                      accessibilityLabel={option().accessibilityLabel}
+                      onPress={() => setThreadListMode(option().id)}
+                      accessibilityState={{ selected: orgPrefs().threadListMode === option().id }}
+                      testID={`sidebar-view-${option().id}`}
+                      class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
+                      classList={{
+                        "border-border bg-accent text-accent-foreground":
+                          orgPrefs().threadListMode === option().id,
+                        "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                          orgPrefs().threadListMode !== option().id,
+                      }}
+                    >
+                      <Text class="text-xs font-medium">{option().label}</Text>
+                    </Button>
+                  )}
+                </Each>
+              </View>
+            </View>
 
             <View class="h-px bg-border/60" />
 
@@ -2011,80 +2209,82 @@ export function Sidebar(props: SidebarProps) {
               </View>
             </View>
 
-            <View class="h-px bg-border/60" />
+            <If when={!isUnifiedMode()}>
+              <View class="h-px bg-border/60" />
 
-            <View class="gap-1.5 px-1">
-              <View class="gap-1">
-                <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Project grouping
-                </Text>
-                <View class="flex-row flex-wrap items-center gap-1">
-                  <Each of={GROUPING_MODE_OPTIONS} key={(option) => option.id}>
-                    {(option) => (
-                      <Button
-                        accessibilityLabel={option().accessibilityLabel}
-                        onPress={() => setGroupingMode(option().id)}
-                        accessibilityState={{ selected: orgPrefs().projectGroupingMode === option().id }}
-                        testID={`sidebar-grouping-${option().id}`}
-                        class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
-                        classList={{
-                          "border-border bg-accent text-accent-foreground":
-                            orgPrefs().projectGroupingMode === option().id,
-                          "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
-                            orgPrefs().projectGroupingMode !== option().id,
-                        }}
-                      >
-                        <Text class="text-xs font-medium">{option().label}</Text>
-                      </Button>
-                    )}
-                  </Each>
-                </View>
-              </View>
-
-              <View class="gap-1">
-                <View class="flex-row items-center justify-between px-1">
-                  <Text class="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Project order
+              <View class="gap-1.5 px-1">
+                <View class="gap-1">
+                  <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Project grouping
                   </Text>
-                  <If
-                    when={
-                      orgPrefs().projectSortOrder === "manual" &&
-                      orgPrefs().manualProjectOrder.length > 0
-                    }
-                  >
-                    <Button
-                      accessibilityLabel="Reset manual project order"
-                      onPress={resetManualProjectOrder}
-                      testID="sidebar-project-order-reset"
-                      class="rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-                    >
-                      <Text class="text-[10px]">Reset</Text>
-                    </Button>
-                  </If>
+                  <View class="flex-row flex-wrap items-center gap-1">
+                    <Each of={GROUPING_MODE_OPTIONS} key={(option) => option.id}>
+                      {(option) => (
+                        <Button
+                          accessibilityLabel={option().accessibilityLabel}
+                          onPress={() => setGroupingMode(option().id)}
+                          accessibilityState={{ selected: orgPrefs().projectGroupingMode === option().id }}
+                          testID={`sidebar-grouping-${option().id}`}
+                          class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
+                          classList={{
+                            "border-border bg-accent text-accent-foreground":
+                              orgPrefs().projectGroupingMode === option().id,
+                            "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                              orgPrefs().projectGroupingMode !== option().id,
+                          }}
+                        >
+                          <Text class="text-xs font-medium">{option().label}</Text>
+                        </Button>
+                      )}
+                    </Each>
+                  </View>
                 </View>
-                <View class="flex-row flex-wrap items-center gap-1">
-                  <Each of={PROJECT_SORT_OPTIONS} key={(option) => option.id}>
-                    {(option) => (
+
+                <View class="gap-1">
+                  <View class="flex-row items-center justify-between px-1">
+                    <Text class="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Project order
+                    </Text>
+                    <If
+                      when={
+                        orgPrefs().projectSortOrder === "manual" &&
+                        orgPrefs().manualProjectOrder.length > 0
+                      }
+                    >
                       <Button
-                        accessibilityLabel={option().accessibilityLabel}
-                        onPress={() => setProjectSortOrder(option().id)}
-                        accessibilityState={{ selected: orgPrefs().projectSortOrder === option().id }}
-                        testID={`sidebar-project-sort-${option().id}`}
-                        class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
-                        classList={{
-                          "border-border bg-accent text-accent-foreground":
-                            orgPrefs().projectSortOrder === option().id,
-                          "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
-                            orgPrefs().projectSortOrder !== option().id,
-                        }}
+                        accessibilityLabel="Reset manual project order"
+                        onPress={resetManualProjectOrder}
+                        testID="sidebar-project-order-reset"
+                        class="rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/60 hover:text-foreground"
                       >
-                        <Text class="text-xs font-medium">{option().label}</Text>
+                        <Text class="text-[10px]">Reset</Text>
                       </Button>
-                    )}
-                  </Each>
+                    </If>
+                  </View>
+                  <View class="flex-row flex-wrap items-center gap-1">
+                    <Each of={PROJECT_SORT_OPTIONS} key={(option) => option.id}>
+                      {(option) => (
+                        <Button
+                          accessibilityLabel={option().accessibilityLabel}
+                          onPress={() => setProjectSortOrder(option().id)}
+                          accessibilityState={{ selected: orgPrefs().projectSortOrder === option().id }}
+                          testID={`sidebar-project-sort-${option().id}`}
+                          class="h-6 flex-row items-center rounded-md border px-2 transition active:opacity-80"
+                          classList={{
+                            "border-border bg-accent text-accent-foreground":
+                              orgPrefs().projectSortOrder === option().id,
+                            "border-transparent bg-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+                              orgPrefs().projectSortOrder !== option().id,
+                          }}
+                        >
+                          <Text class="text-xs font-medium">{option().label}</Text>
+                        </Button>
+                      )}
+                    </Each>
+                  </View>
                 </View>
               </View>
-            </View>
+            </If>
 
             <View class="h-px bg-border/60" />
 
@@ -2199,7 +2399,7 @@ export function Sidebar(props: SidebarProps) {
               <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
             </Button>
           </If>
-          <If when={orgPrefs().projectGroupingMode !== "separate"}>
+          <If when={!isUnifiedMode() && orgPrefs().projectGroupingMode !== "separate"}>
             <Button
               onPress={() => setGroupingMode("separate")}
               accessibilityLabel="Switch back to grouping projects by environment"
@@ -2212,7 +2412,7 @@ export function Sidebar(props: SidebarProps) {
               <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
             </Button>
           </If>
-          <If when={orgPrefs().projectSortOrder === "manual"}>
+          <If when={!isUnifiedMode() && orgPrefs().projectSortOrder === "manual"}>
             <Button
               onPress={() => setProjectSortOrder("updated_at")}
               accessibilityLabel="Switch back to sorting projects by recent activity"
@@ -2444,7 +2644,218 @@ export function Sidebar(props: SidebarProps) {
           </View>
         </If>
 
-        <If when={orgPrefs().projectGroupingMode === "separate"}>
+        <If when={isUnifiedMode() && entries().length > 0}>
+          <If when={allProjectEntries().length === 0}>
+            <View class="gap-2 px-2 py-2" testID="sidebar-empty-projects">
+              <Each of={entries()} key={(entry) => entry.environmentId}>
+                {(entry) => (
+                  <View class="gap-0.5 rounded-md px-1 py-1">
+                    <View class="flex-row items-center gap-1.5 min-w-0">
+                      <View
+                        class="size-2 shrink-0 rounded-full"
+                        classList={connectionDotClass(entry().store.connectionState())}
+                      />
+                      <Text class="flex-1 min-w-0 truncate text-xs font-medium text-sidebar-foreground">
+                        {entry().saved.displayName}
+                      </Text>
+                    </View>
+                    <Text class="truncate pl-3.5 text-[11px] font-mono text-muted-foreground/75">
+                      {formatHostPort(entry().saved)}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+              <View class="gap-0.5 px-1">
+                <Text class="text-xs font-medium text-sidebar-foreground">No projects yet</Text>
+                <Text class="text-xs text-muted-foreground">
+                  Add a workspace directory to start a thread.
+                </Text>
+              </View>
+              <View class="flex-row items-center gap-1.5 px-1">
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label="Add project"
+                  accessibilityLabel="Add project"
+                  disabled={defaultEnvId() === null}
+                  onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
+                  testID="sidebar-empty-add-project"
+                />
+              </View>
+            </View>
+          </If>
+
+          <If when={allProjectEntries().length > 0 && threadFilter() === "all"}>
+            <View class="gap-2">
+              <If when={unifiedSections().pinned.length > 0}>
+                <View class="gap-0.5" testID="sidebar-pinned-section">
+                  <View class="h-6 flex-row items-center gap-1.5 px-2">
+                    <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
+                    <Text class="text-[11px] font-medium text-muted-foreground">Pinned</Text>
+                  </View>
+                  <Each of={unifiedSections().pinned} key={(item) => item.key}>
+                    {renderUnifiedRow}
+                  </Each>
+                </View>
+              </If>
+
+              <View class="gap-0.5" testID="sidebar-active-section">
+                <If when={unifiedSections().pinned.length > 0 && unifiedSections().active.length > 0}>
+                  <View class="h-6 flex-row items-center gap-1.5 px-2 pt-0.5">
+                    <Text class="text-[11px] font-medium text-muted-foreground">Active</Text>
+                  </View>
+                </If>
+                <If
+                  when={
+                    unifiedSections().pinned.length === 0 &&
+                    unifiedSections().active.length === 0 &&
+                    searchQuery().trim() === ""
+                  }
+                >
+                  <View class="gap-2 px-2 py-2" testID="sidebar-empty-active">
+                    <Text class="text-xs text-muted-foreground">No active threads</Text>
+                    <View class="flex-row items-center gap-1.5">
+                      <UiButton
+                        size="xs"
+                        variant="secondary"
+                        label="New thread"
+                        accessibilityLabel="New thread"
+                        disabled={newThreadTarget() === null}
+                        onPress={createGlobalThread}
+                        testID="sidebar-empty-new-thread"
+                      />
+                    </View>
+                  </View>
+                </If>
+                <If
+                  when={
+                    searchQuery().trim() !== "" &&
+                    unifiedSections().pinned.length === 0 &&
+                    unifiedSections().active.length === 0 &&
+                    unifiedSections().snoozed.length === 0 &&
+                    unifiedSections().settled.length === 0
+                  }
+                >
+                  <Text class="px-2.5 py-1 text-xs text-muted-foreground/70">
+                    No matching threads.
+                  </Text>
+                </If>
+                <Each of={unifiedSections().active} key={(item) => item.key}>
+                  {renderUnifiedRow}
+                </Each>
+              </View>
+
+              <If when={unifiedSections().snoozed.length > 0}>
+                <View class="gap-0.5 pt-1" testID="sidebar-snoozed-section">
+                  <Button
+                    ref={(el) => {
+                      snoozedShelfHeaderRef = el;
+                    }}
+                    onPress={toggleSnoozedShelf}
+                    accessibilityLabel={
+                      unifiedSnoozedExpanded()
+                        ? `Collapse snoozed threads (${unifiedSections().snoozed.length})`
+                        : `Expand snoozed threads (${unifiedSections().snoozed.length})`
+                    }
+                    testID="sidebar-snoozed-header"
+                    class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <UiIcon name="clock" class="size-3 shrink-0 tint-muted-foreground" />
+                    <View class="flex-1 min-w-0 flex-row items-center gap-1">
+                      <Text class="truncate text-xs font-medium text-muted-foreground">
+                        Snoozed
+                      </Text>
+                      <Text
+                        testID="sidebar-snoozed-count"
+                        class="shrink-0 text-[11px] font-normal tabular-nums text-muted-foreground/75"
+                      >
+                        {`(${unifiedSections().snoozed.length})`}
+                      </Text>
+                    </View>
+                    <UiIcon
+                      name={unifiedSnoozedExpanded() ? "chevronDown" : "chevronRight"}
+                      class="size-3 shrink-0 tint-muted-foreground"
+                    />
+                  </Button>
+                  <If when={unifiedSnoozedExpanded()}>
+                    <View class="gap-0.5" testID="sidebar-snoozed-list">
+                      <Each of={unifiedSections().snoozed} key={(item) => item.key}>
+                        {renderUnifiedRow}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
+              </If>
+
+              <If when={unifiedSections().settled.length > 0}>
+                <View class="gap-0.5 pt-1" testID="sidebar-settled-section">
+                  <Button
+                    onPress={toggleSettledShelf}
+                    accessibilityLabel={
+                      unifiedSettledExpanded()
+                        ? `Collapse settled threads (${unifiedSections().settled.length})`
+                        : `Expand settled threads (${unifiedSections().settled.length})`
+                    }
+                    testID="sidebar-settled-header"
+                    class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <UiIcon name="check" class="size-3 shrink-0 tint-muted-foreground" />
+                    <View class="flex-1 min-w-0 flex-row items-center gap-1">
+                      <Text class="truncate text-xs font-medium text-muted-foreground">
+                        Settled
+                      </Text>
+                      <Text
+                        testID="sidebar-settled-count"
+                        class="shrink-0 text-[11px] font-normal tabular-nums text-muted-foreground/75"
+                      >
+                        {`(${unifiedSections().settled.length})`}
+                      </Text>
+                    </View>
+                    <UiIcon
+                      name={unifiedSettledExpanded() ? "chevronDown" : "chevronRight"}
+                      class="size-3 shrink-0 tint-muted-foreground"
+                    />
+                  </Button>
+                  <If when={unifiedSettledExpanded()}>
+                    <View class="gap-0.5" testID="sidebar-settled-list">
+                      <Each of={unifiedSections().visibleSettled} key={(item) => item.key}>
+                        {renderUnifiedRow}
+                      </Each>
+                      <If when={unifiedSections().remainingSettledCount > 0}>
+                        <Button
+                          testID="sidebar-settled-show-more"
+                          accessibilityLabel={`Show ${Math.min(unifiedSections().remainingSettledCount, SETTLED_SHELF_PAGE_SIZE)} more settled threads`}
+                          onPress={showMoreSettled}
+                          class="h-8 w-full flex-row items-center gap-2 rounded-md px-3 transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        >
+                          <UiIcon name="chevronDown" class="size-3.5 shrink-0 tint-muted-foreground" />
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            {`Show ${Math.min(unifiedSections().remainingSettledCount, SETTLED_SHELF_PAGE_SIZE)} more`}
+                          </Text>
+                        </Button>
+                      </If>
+                    </View>
+                  </If>
+                </View>
+              </If>
+            </View>
+          </If>
+
+          <If when={allProjectEntries().length > 0 && threadFilter() !== "all"}>
+            <View class="gap-0.5" testID="sidebar-filtered-section">
+              <If when={unifiedSections().filtered.length === 0}>
+                <Text class="px-2.5 py-1 text-xs text-muted-foreground/70">
+                  No matching threads.
+                </Text>
+              </If>
+              <Each of={unifiedSections().filtered} key={(item) => item.key}>
+                {renderUnifiedRow}
+              </Each>
+            </View>
+          </If>
+        </If>
+
+        <If when={!isUnifiedMode() && orgPrefs().projectGroupingMode === "separate"}>
           <Each of={visibleEntries()} key={(entry) => entry.environmentId}>
             {(entry) => (
               <EnvironmentSection
@@ -2489,7 +2900,7 @@ export function Sidebar(props: SidebarProps) {
           </Each>
         </If>
 
-        <If when={orgPrefs().projectGroupingMode !== "separate" && entries().length > 0}>
+        <If when={!isUnifiedMode() && orgPrefs().projectGroupingMode !== "separate" && entries().length > 0}>
           <If when={allProjectEntries().length === 0}>
             <View class="gap-1 px-2 py-1">
               <Text class="text-xs text-muted-foreground">No projects yet</Text>
@@ -3738,6 +4149,8 @@ interface ThreadRowProps {
   environmentId: EnvironmentId;
   environmentName: string;
   environmentLabel?: string;
+  projectLabel?: Accessor<string | undefined>;
+  inset?: "folder" | "unified";
   scopeKey: string;
   row: Accessor<ThreadTreeRow>;
   runningSubagentCount: number;
@@ -3753,6 +4166,8 @@ function ThreadRow(props: ThreadRowProps) {
   let snoozeButtonRef: ViewRef | null = null;
   const thread = computed(() => props.row().thread);
   const depth = computed(() => props.row().depth);
+  const projectBadge = computed(() => props.projectLabel?.() ?? null);
+  const isUnifiedInset = computed(() => props.inset === "unified");
   const threadKey = computed(() => threadIdentityKey(props.environmentId, thread().id));
   const threadDomId = computed(() => safeDomToken(threadKey()));
   const selectionEntry = computed<SidebarVisibleThreadEntry>(() => ({
@@ -3912,8 +4327,9 @@ function ThreadRow(props: ThreadRowProps) {
         class="relative h-9 rounded-lg flex-row items-center gap-1.5 transition"
         classList={{
           "pl-2 pr-2.5": inSelectionMode(),
-          "pl-11 pr-2.5": !inSelectionMode() && depth() > 0,
-          "pl-8 pr-2.5": !inSelectionMode() && depth() === 0,
+          "pl-11 pr-2.5": !inSelectionMode() && !isUnifiedInset() && depth() > 0,
+          "pl-8 pr-2.5": !inSelectionMode() && !isUnifiedInset() && depth() === 0,
+          "pl-3.5 pr-2": !inSelectionMode() && isUnifiedInset(),
           "bg-primary/12 ring-1 ring-inset ring-primary/50 text-sidebar-accent-foreground":
             selected(),
           "ring-2 ring-primary":
@@ -3963,7 +4379,7 @@ function ThreadRow(props: ThreadRowProps) {
             testID={`thread-unread-${thread().id}`}
             accessibilityLabel="Unread thread"
             class="absolute size-1.5 shrink-0 rounded-full bg-primary"
-            style={{ left: depth() > 0 ? 28 : 16 }}
+            style={{ left: isUnifiedInset() ? 5 : depth() > 0 ? 28 : 16 }}
           />
         </If>
 
@@ -4066,12 +4482,24 @@ function ThreadRow(props: ThreadRowProps) {
 
                 <If
                   when={
+                    projectBadge() !== null ||
                     branchLabel() !== null ||
                     props.runningSubagentCount > 0 ||
                     props.environmentLabel !== undefined
                   }
                 >
                   <View class="flex-row items-center gap-2 min-w-0">
+                    <If when={projectBadge()}>
+                      {(projectName) => (
+                        <Text
+                          testID={`thread-project-${thread().id}`}
+                          class="shrink-0 truncate text-[11px] font-medium text-muted-foreground/75"
+                          style={{ maxWidth: 96 }}
+                        >
+                          {projectName()}
+                        </Text>
+                      )}
+                    </If>
                     <If when={props.environmentLabel !== undefined}>
                       <Text
                         class="shrink-0 truncate text-[10px] text-muted-foreground/75"
