@@ -1085,13 +1085,13 @@ test("registry dispatches thread goal updates and compaction", async () => {
 
     const goalReceipt = await registry.updateThreadGoal("env-1", "t1", {
       type: "set",
-      objective: "Ship Phase 5",
+      objective: "Ship goal tracking",
     });
     expect(goalReceipt.status).toBe("accepted");
     expect(dispatchBodies[0]).toMatchObject({
       type: "threadGoalUpdate",
       threadId: "t1",
-      action: { type: "set", objective: "Ship Phase 5" },
+      action: { type: "set", objective: "Ship goal tracking" },
     });
     expect(typeof dispatchBodies[0]?.commandId).toBe("string");
 

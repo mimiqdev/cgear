@@ -508,7 +508,7 @@ async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
         .json()?;
     assert!(!commit_res["commitSha"].as_str().unwrap().is_empty());
 
-    // Phase 4 VCS branches, checkout, and discard routes.
+    // VCS branches, checkout, and discard routes.
     let branches_before: Value = client
         .get(&format!("{}/api/threads/{thread_id}/vcs/branches", srv.base_url))
         .bearer_auth(&srv.admin_token)
@@ -522,24 +522,24 @@ async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
     let created_branch: Value = client
         .post(&format!("{}/api/threads/{thread_id}/vcs/checkout", srv.base_url))
         .bearer_auth(&srv.admin_token)
-        .json(&json!({ "branch": "feature/phase4-test", "create": true }))
+        .json(&json!({ "branch": "feature/branch-ops-test", "create": true }))
         .send()
         .await?
         .json()?;
-    assert_eq!(created_branch["branch"], "feature/phase4-test");
+    assert_eq!(created_branch["branch"], "feature/branch-ops-test");
     let branches_after_create: Value = client
         .get(&format!("{}/api/threads/{thread_id}/vcs/branches", srv.base_url))
         .bearer_auth(&srv.admin_token)
         .send()
         .await?
         .json()?;
-    assert_eq!(branches_after_create["current"], "feature/phase4-test");
+    assert_eq!(branches_after_create["current"], "feature/branch-ops-test");
     assert!(
         branches_after_create["branches"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|branch| branch["name"] == "feature/phase4-test" && branch["current"] == true)
+            .any(|branch| branch["name"] == "feature/branch-ops-test" && branch["current"] == true)
     );
     let switched_back: Value = client
         .post(&format!("{}/api/threads/{thread_id}/vcs/checkout", srv.base_url))

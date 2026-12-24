@@ -252,7 +252,7 @@ async function api(baseUrl, token, method, route, body) {
 }
 
 async function main() {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cgear-p2p3-e2e-"));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cgear-dual-host-e2e-"));
   const dataA = path.join(tmpRoot, "data-a");
   const dataB = path.join(tmpRoot, "data-b");
   const repoA = path.join(tmpRoot, "repo-a");

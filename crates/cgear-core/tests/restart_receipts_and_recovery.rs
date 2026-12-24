@@ -1149,7 +1149,7 @@ async fn explicit_goal_restart_continuation_separate_from_ordinary_threads() {
         cmd_goal_complete.clone(),
         &goal_complete_t,
         r_goal_complete.clone(),
-        "/goal Finish batch1",
+        "/goal Finish task 1",
         false,
         None,
     )
@@ -1332,7 +1332,7 @@ async fn explicit_goal_restart_continuation_separate_from_ordinary_threads() {
     assert_eq!(gc_detail.thread.goal.unwrap().status, ThreadGoalStatus::Completed);
     let gc_starts = starts_for_thread(&state, &goal_complete_t);
     assert_eq!(gc_starts.len(), 2);
-    assert!(gc_starts[1].prompt.contains("Active goal: Finish batch1"));
+    assert!(gc_starts[1].prompt.contains("Active goal: Finish task 1"));
     assert!(gc_starts[1].prompt.contains("<!-- GOAL_COMPLETE -->"));
 
     // 3. Goal iterate thread: 3 runs (initial interrupted, restart continuation, TurnSettled goal iter),

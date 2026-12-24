@@ -917,7 +917,7 @@ test("history paging prepend, queued-run commands, fork merge, and scheduled tas
 
     await saveEnvironment({
       environmentId: "env-p2",
-      displayName: "Phase 2",
+      displayName: "Runtime Helpers",
       host: "127.0.0.1",
       port: 8080,
       useTls: false,
@@ -1136,7 +1136,7 @@ test("workspace search and git ergonomics HTTP routes and navigation history", a
     while (registry.goBack()) backSteps += 1;
     expect(backSteps).toBe(49);
 
-    // Registry Phase 3 HTTP wrapper smoke check.
+    // Registry ergonomics HTTP wrapper check.
     expect((await registry.browseFilesystem("env-nav")).path).toBe("/home/dev");
     expect((await registry.ensureScratchProject("env-nav")).project.id).toBe("p1");
     expect((await registry.searchFileEntries("env-nav", "t1", "side")).matches.length).toBe(1);
@@ -1410,7 +1410,7 @@ test("createProjectFromThread, regex file search param, and draftRevision signal
 
     await saveEnvironment({
       environmentId: "env-s4",
-      displayName: "Slice4",
+      displayName: "Workspace Search",
       host: "127.0.0.1",
       port: 8080,
       useTls: false,
