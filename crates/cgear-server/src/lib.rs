@@ -34,7 +34,11 @@ pub use keep_awake::{
     OsSleepInhibitorSpawner, SleepInhibitorGuard, SleepInhibitorSpawner,
 };
 pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
-pub use pr_watcher::{PrFingerprint, PrWatchRecord, PrWatcher, PrWatcherRunner};
+pub use pr_watcher::{
+    PULL_REQUEST_WATCH_WAKE_LIMIT, PrWatchChange, PrWatchCheck, PrWatchCheckStatus,
+    PrWatchEvaluation, PrWatchMergeability, PrWatchRemark, PrWatchSnapshot, PrWatcher,
+    PrWatcherRunner, WatchPullRequestOutcome, evaluate_pull_request_watch,
+};
 pub use provider_config::{
     AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
     ProviderLaunchSpec,

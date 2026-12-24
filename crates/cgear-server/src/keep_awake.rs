@@ -131,7 +131,7 @@ fn evaluate_work_state(orchestrator: &Orchestrator, pr_watcher: &PrWatcher) -> a
         (true, active != 0)
     };
     debug_assert!(enabled);
-    if has_active_run || pr_watcher.has_pending_check_watches() {
+    if has_active_run || pr_watcher.has_pending_check_watches(orchestrator) {
         Ok(WorkState::Active)
     } else {
         Ok(WorkState::Idle)

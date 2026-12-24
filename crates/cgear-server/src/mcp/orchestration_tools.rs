@@ -283,6 +283,7 @@ impl OrchestratorMcpService {
                         run_id: run_id.clone(),
                         text,
                         attachments: None,
+                        model_selection: None,
                     })
                     .await
                     .map_err(|e| McpToolError::internal(e.to_string()))?;

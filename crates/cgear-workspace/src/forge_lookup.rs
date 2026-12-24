@@ -455,6 +455,186 @@ pub(super) fn resolve_review_branch(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPullRequestTarget {
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+}
+
+fn is_valid_repo_slug(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    [owner, name].iter().all(|s| {
+        !matches!(*s, "" | "." | "..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    })
+}
+
+/// Parses a GitHub (`/owner/repo/pull/<n>`) or Forgejo (`/owner/repo/pulls/<n>`) PR URL
+/// into its canonical `(host, repository, number, url)` identity without touching the network.
+pub fn parse_pull_request_url(raw: &str) -> Result<ParsedPullRequestTarget> {
+    let trimmed = raw.trim();
+    let web = parse_web_url(trimmed)?;
+    let authority = authority_key(&web.authority, &web.scheme);
+    let hostname = web.authority.host.as_str();
+    let segments = path_segments(&web.path)
+        .ok_or_else(|| anyhow!("Pull request URL has an invalid path `{}`.", web.path))?;
+
+    let configured_gh = configured_github_host()
+        .filter(|c| c.host == authority || c.hostname == hostname);
+    let is_gh = super::is_github_hostname(hostname) || configured_gh.is_some();
+
+    if is_gh {
+        if segments.len() < 4 || segments[2] != "pull" {
+            bail!(
+                "Unsupported GitHub pull request URL path `{}`; expected `/owner/repo/pull/<number>`.",
+                web.path
+            );
+        }
+        let repo = format!("{}/{}", segments[0], segments[1]);
+        if !is_valid_repo_slug(&repo) {
+            bail!("Invalid repository `{repo}` in pull request URL.");
+        }
+        let number = parse_positive_number(segments[3])
+            .ok_or_else(|| anyhow!("Invalid pull request number in URL `{trimmed}`."))?;
+        let url = format!("{}://{authority}/{repo}/pull/{number}", web.scheme);
+        return Ok(ParsedPullRequestTarget {
+            host: authority,
+            repository: repo,
+            number,
+            url,
+        });
+    }
+
+    let configured_fj = configured_forgejo_hosts()
+        .into_iter()
+        .find(|c| c.host == authority || c.hostname == hostname);
+    let is_fj = super::is_forgejo_hostname(hostname) || configured_fj.is_some();
+
+    if is_fj {
+        let mount: Vec<&str> = configured_fj
+            .as_ref()
+            .map(|c| c.mount.split('/').filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let offset = mount.len();
+        for (idx, seg) in mount.iter().enumerate() {
+            if segments.get(idx).copied() != Some(*seg) {
+                bail!(
+                    "Pull request URL path `{}` is outside configured Forgejo mount `{}`.",
+                    web.path,
+                    mount.join("/")
+                );
+            }
+        }
+        if segments.len() < offset + 4 || segments[offset + 2] != "pulls" {
+            bail!(
+                "Unsupported Forgejo pull request URL path `{}`; expected `/owner/repo/pulls/<number>`.",
+                web.path
+            );
+        }
+        let repo = format!("{}/{}", segments[offset], segments[offset + 1]);
+        if !is_valid_repo_slug(&repo) {
+            bail!("Invalid repository `{repo}` in pull request URL.");
+        }
+        let number = parse_positive_number(segments[offset + 3])
+            .ok_or_else(|| anyhow!("Invalid pull request number in URL `{trimmed}`."))?;
+        let prefix = if mount.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", mount.join("/"))
+        };
+        let url = format!("{}://{authority}{prefix}/{repo}/pulls/{number}", web.scheme);
+        return Ok(ParsedPullRequestTarget {
+            host: authority,
+            repository: repo,
+            number,
+            url,
+        });
+    }
+
+    // Generic self-hosted Forgejo/GitHub check: accept only recognized hosts.
+    bail!("Unsupported pull request URL host `{authority}`.")
+}
+
+/// Resolves a pull request target from `url` or `(repository, number, host)` with optional
+/// workspace remote fallback.
+pub fn resolve_pull_request_target(
+    root: Option<&Path>,
+    url: Option<&str>,
+    repository: Option<&str>,
+    number: Option<u64>,
+    host: Option<&str>,
+) -> Result<ParsedPullRequestTarget> {
+    let url = url.map(str::trim).filter(|s| !s.is_empty());
+    let repository = repository.map(str::trim).filter(|s| !s.is_empty());
+    let host = host.map(str::trim).filter(|s| !s.is_empty());
+    let remote = root.and_then(super::detect_forge_remote);
+
+    if let Some(raw_url) = url {
+        match parse_pull_request_url(raw_url) {
+            Ok(parsed) => return Ok(parsed),
+            Err(err) => {
+                // Allow custom HTTP(S) URLs when repository and number are both supplied explicitly.
+                if let (Some(repo), Some(num)) = (repository, number)
+                    && num > 0
+                    && is_valid_repo_slug(repo)
+                {
+                    let web = parse_web_url(raw_url)?;
+                    let resolved_host = host
+                        .map(|h| h.to_ascii_lowercase())
+                        .unwrap_or_else(|| authority_key(&web.authority, &web.scheme));
+                    return Ok(ParsedPullRequestTarget {
+                        host: resolved_host,
+                        repository: repo.to_owned(),
+                        number: num,
+                        url: raw_url.to_owned(),
+                    });
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let num = number
+        .filter(|n| *n > 0)
+        .ok_or_else(|| anyhow!("Provide a pull request `url` or positive `number`."))?;
+    let repo = repository
+        .map(str::to_owned)
+        .or_else(|| remote.as_ref().map(ForgeRemote::slug))
+        .ok_or_else(|| anyhow!("Provide `repository` (`owner/repo`) when no forge remote is detected."))?;
+    if !is_valid_repo_slug(&repo) {
+        bail!("Invalid repository `{repo}`; expected `owner/repo`.");
+    }
+    let resolved_host = host
+        .map(|h| h.to_ascii_lowercase())
+        .or_else(|| remote.as_ref().map(|r| r.host.to_ascii_lowercase()))
+        .ok_or_else(|| anyhow!("Provide `host` when no forge remote is detected."))?;
+    let is_fj = super::is_forgejo_hostname(&resolved_host)
+        || configured_forgejo_hosts()
+            .iter()
+            .any(|c| c.host == resolved_host || c.hostname == resolved_host)
+        || remote
+            .as_ref()
+            .is_some_and(|r| r.forge == ForgeKind::Forgejo && r.host.eq_ignore_ascii_case(&resolved_host));
+    let scheme = remote
+        .as_ref()
+        .filter(|r| r.host.eq_ignore_ascii_case(&resolved_host))
+        .map(|r| r.scheme.as_str())
+        .unwrap_or("https");
+    let segment = if is_fj { "pulls" } else { "pull" };
+    Ok(ParsedPullRequestTarget {
+        host: resolved_host.clone(),
+        repository: repo.clone(),
+        number: num,
+        url: format!("{scheme}://{resolved_host}/{repo}/{segment}/{num}"),
+    })
+}
+
 /// Resolves a pull request reference without checking out or modifying the workspace.
 ///
 /// References are a positive pull request number, `#<number>`, or a full web URL for the

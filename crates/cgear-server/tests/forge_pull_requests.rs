@@ -422,7 +422,7 @@ exit 1
     assert!(ci_names.contains(&"ci_logs"));
     assert!(ci_names.contains(&"ci_rerun"));
 
-    // 3. MCP tool_call: pull_request_create, ci_logs, ci_rerun.
+    // 3. MCP tool_call: pull_request_create (auto-links), ci_logs, ci_rerun.
     let created = mcp
         .call_tool(
             "tool_call",
@@ -434,6 +434,14 @@ exit 1
         .await
         .expect("pull_request_create");
     assert_eq!(created["number"], 101);
+
+    let linked_after_create = mcp
+        .call_tool("tool_call", &json!({ "name": "list_thread_pull_requests", "arguments": {} }))
+        .await
+        .expect("list_thread_pull_requests");
+    assert_eq!(linked_after_create["pullRequests"][0]["number"], 101);
+    assert_eq!(linked_after_create["pullRequests"][0]["source"], "created");
+    assert_eq!(linked_after_create["pullRequests"][0]["watching"], false);
 
     let logs = mcp
         .call_tool("tool_call", &json!({ "name": "ci_logs", "arguments": {} }))
@@ -452,22 +460,24 @@ exit 1
     assert_eq!(rerun["triggered"], true);
     assert_eq!(rerun["runId"], "777");
 
-    // 4. MCP watch_pull_request + PrWatcher wakeup on CI/review change.
+    // 4. MCP watch_pull_request + persistent PrWatcher wakeup on CI failure.
     let watch = mcp
         .call_tool(
             "tool_call",
-            &json!({ "name": "watch_pull_request", "arguments": { "once": true } }),
+            &json!({ "name": "watch_pull_request", "arguments": { "until": "checks" } }),
         )
         .await
         .expect("watch start");
-    let watch_id = watch["watchId"].as_str().expect("watchId").to_owned();
-    assert_eq!(watch["active"], true);
+    assert_eq!(watch["watching"], true);
+    assert_eq!(watch["wasWatching"], false);
+    assert_eq!(watch["number"], 101);
+    assert_eq!(watch["checksState"], "pending");
 
     // No change yet -> 0 wakeups.
     let woken = state.pr_watcher.poll_once(&orchestrator, true).await;
     assert_eq!(woken, 0);
 
-    // Mutate PR state: CI fails & review changes requested.
+    // Mutate PR state: CI fails.
     std::fs::write(
         &state_file,
         json!({
@@ -477,6 +487,7 @@ exit 1
             "state": "OPEN",
             "isDraft": false,
             "headRefName": "feat/forge-e2e",
+            "headRefOid": "abc12345abc12345abc12345abc12345abc12345",
             "baseRefName": "main",
             "reviewDecision": "CHANGES_REQUESTED",
             "statusCheckRollup": [
@@ -496,7 +507,7 @@ exit 1
     let woken = state.pr_watcher.poll_once(&orchestrator, true).await;
     assert_eq!(woken, 1, "expected PR watch to wake thread once");
 
-    // Verify a system message was appended to the thread.
+    // Verify a wakeup message was appended to the thread.
     let detail = orchestrator
         .get_thread_detail(&thread_id)
         .expect("thread detail")
@@ -509,19 +520,33 @@ exit 1
             _ => None,
         })
         .expect("expected wakeup user message");
-    assert!(wakeup_msg.contains(&watch_id));
-    assert!(wakeup_msg.contains("cargo test"));
-    assert!(wakeup_msg.contains("ChangesRequested"));
+    assert!(wakeup_msg.contains("#101"), "{wakeup_msg}");
+    assert!(wakeup_msg.contains("Checks failed"), "{wakeup_msg}");
+    assert!(wakeup_msg.contains("cargo test"), "{wakeup_msg}");
 
-    // Since once=true, watch should now be inactive.
+    // Stop watching while keeping the PR linked.
+    let unwatched = mcp
+        .call_tool(
+            "tool_call",
+            &json!({
+                "name": "unwatch_pull_request",
+                "arguments": { "url": "https://github.com/acme/studio/pull/101" }
+            }),
+        )
+        .await
+        .expect("unwatch_pull_request");
+    assert_eq!(unwatched["watching"], false);
+    assert_eq!(unwatched["wasWatching"], true);
+
     let listed = mcp
         .call_tool(
             "tool_call",
-            &json!({ "name": "watch_pull_request", "arguments": { "action": "list" } }),
+            &json!({ "name": "list_thread_pull_requests", "arguments": {} }),
         )
         .await
-        .expect("list watches");
-    assert_eq!(listed["watches"][0]["active"], false);
+        .expect("list_thread_pull_requests");
+    assert_eq!(listed["pullRequests"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["pullRequests"][0]["watching"], false);
 
     // Keep the synthetic GitHub fetch URL for driver selection. Only the local
     // bare repository can receive pushes and the CLI is a recording fixture.

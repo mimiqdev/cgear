@@ -164,6 +164,7 @@ mod tests {
         "mcp_servers",
         "scheduled_tasks",
         "restart_recovery_state",
+        "thread_pull_requests",
     ];
 
     #[test]
