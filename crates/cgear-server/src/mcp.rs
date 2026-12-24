@@ -343,6 +343,46 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["pr", "github", "forgejo", "forge", "diff", "checks", "comments"],
     },
     ToolSpec {
+        name: "pull_request_list",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "list"],
+    },
+    ToolSpec {
+        name: "pull_request_update",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "edit", "close", "reopen", "label", "draft", "ready"],
+    },
+    ToolSpec {
+        name: "pull_request_respond",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "comment", "reply", "resolve", "thread"],
+    },
+    ToolSpec {
+        name: "pull_request_review",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "approve", "review", "changes"],
+    },
+    ToolSpec {
+        name: "pull_request_merge",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "merge", "squash", "rebase", "auto"],
+    },
+    ToolSpec {
         name: "link_pull_request",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -531,6 +571,11 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_worktree_status",
     "pull_request_create",
     "pull_request_read",
+    "pull_request_list",
+    "pull_request_update",
+    "pull_request_respond",
+    "pull_request_review",
+    "pull_request_merge",
     "link_pull_request",
     "link_pull_requests",
     "unlink_pull_request",
@@ -576,6 +621,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_worktree_status",
     "pull_request_create",
     "pull_request_read",
+    "pull_request_list",
+    "pull_request_update",
+    "pull_request_respond",
+    "pull_request_review",
+    "pull_request_merge",
     "link_pull_request",
     "link_pull_requests",
     "unlink_pull_request",
@@ -996,6 +1046,11 @@ impl OrchestratorMcpService {
             "cgear_worktree_status" => self.cgear_worktree_status(args).await,
             "pull_request_create" => self.pull_request_create(args).await,
             "pull_request_read" => self.pull_request_read(args).await,
+            "pull_request_list" => self.pull_request_list(args).await,
+            "pull_request_update" => self.pull_request_update(args).await,
+            "pull_request_respond" => self.pull_request_respond(args).await,
+            "pull_request_review" => self.pull_request_review(args).await,
+            "pull_request_merge" => self.pull_request_merge(args).await,
             "link_pull_request" => self.link_pull_request(args),
             "link_pull_requests" => self.link_pull_requests(args),
             "unlink_pull_request" => self.unlink_pull_request(args),
@@ -1639,7 +1694,14 @@ impl OrchestratorMcpService {
 
     async fn ci_logs(&self, args: &Value) -> Result<Value, McpToolError> {
         let run_id = optional_str(args, &["runId", "run_id"])?;
+        let pr_number = optional_u64(args, &["number"])?;
         let check_name = optional_str(args, &["checkName", "check_name", "check"])?;
+        let tail_lines = optional_u64(args, &["tailLines", "tail_lines"])?.map(|n| {
+            (n as usize).clamp(
+                cgear_workspace::forge::MIN_CI_LOG_TAIL_LINES,
+                cgear_workspace::forge::MAX_CI_LOG_TAIL_LINES,
+            )
+        });
         let max_bytes = optional_u64(args, &["maxBytes", "max_bytes"])?
             .map(|n| n as usize)
             .unwrap_or(cgear_workspace::forge::DEFAULT_MAX_CI_LOG_BYTES);
@@ -1648,11 +1710,15 @@ impl OrchestratorMcpService {
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_thread_in_project(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let effective_tail = tail_lines.or(pr_number.map(|_| cgear_workspace::forge::DEFAULT_CI_LOG_TAIL_LINES));
+        let _repo = optional_str(args, &["repository", "repo"])?;
         let result = tokio::task::spawn_blocking(move || {
-            cgear_workspace::forge::fetch_ci_logs(
+            cgear_workspace::forge::fetch_ci_logs_with_options(
                 root,
                 run_id.as_deref(),
+                pr_number,
                 check_name.as_deref(),
+                effective_tail,
                 max_bytes,
             )
         })
@@ -1664,15 +1730,24 @@ impl OrchestratorMcpService {
 
     async fn ci_rerun(&self, args: &Value) -> Result<Value, McpToolError> {
         let run_id = optional_str(args, &["runId", "run_id"])?;
+        let pr_number = optional_u64(args, &["number"])?;
+        let check_name = optional_str(args, &["check", "checkName", "check_name"])?;
         let failed_only = optional_bool(args, &["failedOnly", "failed_only"])?.unwrap_or(true);
         let thread_id = optional_str(args, &["threadId", "thread_id"])?
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_thread_accessible(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let _repo = optional_str(args, &["repository", "repo"])?;
         let root_for_call = root.clone();
         let result = tokio::task::spawn_blocking(move || {
-            cgear_workspace::forge::rerun_ci(root_for_call, run_id.as_deref(), failed_only)
+            cgear_workspace::forge::rerun_ci_with_options(
+                root_for_call,
+                run_id.as_deref(),
+                pr_number,
+                check_name.as_deref(),
+                failed_only,
+            )
         })
         .await
         .map_err(|e| McpToolError::internal(e.to_string()))?
@@ -3914,12 +3989,16 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ci_logs",
-            "description": "Fetch CI check or workflow run logs (GitHub Actions / Forgejo Actions) for the current thread's PR or branch.",
+            "description": "Fetch CI check or workflow run logs (GitHub Actions / Forgejo Actions) for a PR or branch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "number": { "type": "integer", "minimum": 1, "description": "Optional PR number (default: branch PR)." },
+                    "repository": { "type": "string", "description": "Optional repository selector." },
                     "runId": { "type": "string", "description": "Optional CI run/job ID (auto-detects latest failing run if omitted)." },
-                    "checkName": { "type": "string", "description": "Optional check name filter." },
+                    "check": { "type": "string", "description": "Optional check name filter." },
+                    "checkName": { "type": "string", "description": "Alias for check." },
+                    "tailLines": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Tail line limit (default 200 when number is supplied)." },
                     "maxBytes": { "type": "integer", "minimum": 1024, "maximum": 524288 },
                     "threadId": { "type": "string" }
                 },
@@ -3933,11 +4012,14 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ci_rerun",
-            "description": "Rerun a failed or specified CI workflow run (GitHub Actions / Forgejo Actions) for the current thread's PR or branch.",
+            "description": "Rerun a failed or specified CI workflow run (GitHub Actions / Forgejo Actions) for a PR or branch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "number": { "type": "integer", "minimum": 1, "description": "Optional PR number (default: branch PR)." },
+                    "repository": { "type": "string", "description": "Optional repository selector." },
                     "runId": { "type": "string", "description": "Optional CI run ID (auto-detects latest failing run on GitHub if omitted)." },
+                    "check": { "type": "string", "description": "Optional check name filter." },
                     "failedOnly": { "type": "boolean", "description": "Only rerun failed jobs (default true)." },
                     "threadId": { "type": "string" }
                 },
@@ -3998,6 +4080,11 @@ pub fn all_tool_definitions() -> Vec<Value> {
     extras.extend(orchestration_tools::definitions());
     extras.extend(workspace_tools::definitions());
     defs.splice(insert_at..insert_at, extras);
+    let pr_insert = defs
+        .iter()
+        .position(|t| t.get("name").and_then(Value::as_str) == Some("link_pull_request"))
+        .unwrap_or(defs.len());
+    defs.splice(pr_insert..pr_insert, pr_tools::definitions());
     defs
 }
 
@@ -4452,3 +4539,6 @@ mod orchestration_tools;
 
 #[path = "mcp/workspace_tools.rs"]
 mod workspace_tools;
+
+#[path = "mcp/pr_tools.rs"]
+mod pr_tools;

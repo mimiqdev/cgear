@@ -462,6 +462,33 @@ fn run_gh(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     ))
 }
 
+fn run_gh_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Result<(bool, String, String)> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let bin = gh_bin();
+    let mut child = Command::new(&bin)
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to run `{bin}`"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_bytes)
+            .with_context(|| format!("failed to write stdin to `{bin}`"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("failed waiting for `{bin}`"))?;
+    Ok((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
 fn run_curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Value> {
     let mut cmd = Command::new("curl");
     cmd.args(["-sS", "-f", "-X", method, "--max-time", "15"]);
@@ -1329,11 +1356,33 @@ fn truncate_logs(raw: String, max_bytes: usize) -> (String, bool) {
     (raw[..end].to_owned(), true)
 }
 
-/// Fetches CI logs for a run ID or the latest failing/active run on the branch.
+fn truncate_tail_lines(raw: String, tail_lines: usize) -> (String, bool) {
+    let tail_lines = tail_lines.clamp(MIN_CI_LOG_TAIL_LINES, MAX_CI_LOG_TAIL_LINES);
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() <= tail_lines {
+        return (raw, false);
+    }
+    let start = lines.len() - tail_lines;
+    (lines[start..].join("\n"), true)
+}
+
+/// Fetches CI logs for a run ID, PR number, or the latest failing/active run on the branch.
 pub fn fetch_ci_logs(
     workspace_root: impl AsRef<Path>,
     run_id: Option<&str>,
     check_name: Option<&str>,
+    max_bytes: usize,
+) -> Result<CiLogsResult> {
+    fetch_ci_logs_with_options(workspace_root, run_id, None, check_name, None, max_bytes)
+}
+
+/// Fetches CI logs with optional PR number and `tail_lines` (`1..=2000`, default 200).
+pub fn fetch_ci_logs_with_options(
+    workspace_root: impl AsRef<Path>,
+    run_id: Option<&str>,
+    pr_number: Option<u64>,
+    check_name: Option<&str>,
+    tail_lines: Option<usize>,
     max_bytes: usize,
 ) -> Result<CiLogsResult> {
     let root = workspace_root.as_ref();
@@ -1353,24 +1402,40 @@ pub fn fetch_ci_logs(
                 .map(str::to_owned);
 
             if resolved_run_id.is_none() {
-                if let Some(ref b) = branch {
-                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b, None) {
-                        let picked = if let Some(ref wanted) = resolved_check {
-                            let needle = wanted.to_ascii_lowercase();
-                            pr.checks
-                                .iter()
-                                .find(|c| c.name.to_ascii_lowercase().contains(&needle))
-                        } else {
-                            pr.checks
-                                .iter()
-                                .find(|c| c.status == CiCheckStatus::Failing && c.run_id.is_some())
-                                .or_else(|| pr.checks.iter().find(|c| c.run_id.is_some()))
-                        };
-                        if let Some(check) = picked {
-                            resolved_run_id = check.run_id.clone();
-                            if resolved_check.is_none() {
-                                resolved_check = Some(check.name.clone());
-                            }
+                let pr_opt = if let Some(number) = pr_number {
+                    let num_str = number.to_string();
+                    let (ok, stdout, _) = run_gh(
+                        root,
+                        &["pr", "view", &num_str, "--json", GITHUB_PR_VIEW_JSON_FIELDS],
+                    )?;
+                    if ok {
+                        serde_json::from_str::<Value>(&stdout)
+                            .ok()
+                            .and_then(|v| parse_github_pr_json(&remote.slug(), &v).ok())
+                    } else {
+                        None
+                    }
+                } else if let Some(ref b) = branch {
+                    fetch_github_pr(root, &remote, b, None).ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(pr) = pr_opt {
+                    let picked = if let Some(ref wanted) = resolved_check {
+                        let needle = wanted.to_ascii_lowercase();
+                        pr.checks
+                            .iter()
+                            .find(|c| c.name.to_ascii_lowercase().contains(&needle))
+                    } else {
+                        pr.checks
+                            .iter()
+                            .find(|c| c.status == CiCheckStatus::Failing && c.run_id.is_some())
+                            .or_else(|| pr.checks.iter().find(|c| c.run_id.is_some()))
+                    };
+                    if let Some(check) = picked {
+                        resolved_run_id = check.run_id.clone();
+                        if resolved_check.is_none() {
+                            resolved_check = Some(check.name.clone());
                         }
                     }
                 }
@@ -1434,14 +1499,18 @@ pub fn fetch_ci_logs(
                 }
                 stdout2
             };
-            let (logs, truncated) = truncate_logs(raw_logs, max_bytes);
+            let (tailed, line_truncated) = match tail_lines {
+                Some(lines) => truncate_tail_lines(raw_logs, lines),
+                None => (raw_logs, false),
+            };
+            let (logs, byte_truncated) = truncate_logs(tailed, max_bytes);
             Ok(CiLogsResult {
                 forge: ForgeKind::Github,
                 repo: remote.slug(),
                 run_id: Some(target_run_id),
                 check_name: resolved_check,
                 logs,
-                truncated,
+                truncated: line_truncated || byte_truncated,
             })
         }
         ForgeKind::Forgejo => {
@@ -1457,14 +1526,18 @@ pub fn fetch_ci_logs(
                     remote.owner, remote.repo
                 );
                 let raw = run_curl_text(&url, token.as_deref())?;
-                let (logs, truncated) = truncate_logs(raw, max_bytes);
+                let (tailed, line_truncated) = match tail_lines {
+                    Some(lines) => truncate_tail_lines(raw, lines),
+                    None => (raw, false),
+                };
+                let (logs, byte_truncated) = truncate_logs(tailed, max_bytes);
                 return Ok(CiLogsResult {
                     forge: ForgeKind::Forgejo,
                     repo: remote.slug(),
                     run_id: Some(id),
                     check_name: check_name.map(str::to_owned),
                     logs,
-                    truncated,
+                    truncated: line_truncated || byte_truncated,
                 });
             }
             let url = format!(
@@ -1473,14 +1546,18 @@ pub fn fetch_ci_logs(
             );
             let tasks = run_curl_json("GET", &url, token.as_deref(), None)?;
             let summary = serde_json::to_string_pretty(&tasks).unwrap_or_default();
-            let (logs, truncated) = truncate_logs(summary, max_bytes);
+            let (tailed, line_truncated) = match tail_lines {
+                Some(lines) => truncate_tail_lines(summary, lines),
+                None => (summary, false),
+            };
+            let (logs, byte_truncated) = truncate_logs(tailed, max_bytes);
             Ok(CiLogsResult {
                 forge: ForgeKind::Forgejo,
                 repo: remote.slug(),
                 run_id: None,
                 check_name: check_name.map(str::to_owned),
                 logs,
-                truncated,
+                truncated: line_truncated || byte_truncated,
             })
         }
     }
@@ -1490,6 +1567,17 @@ pub fn fetch_ci_logs(
 pub fn rerun_ci(
     workspace_root: impl AsRef<Path>,
     run_id: Option<&str>,
+    failed_only: bool,
+) -> Result<CiRerunResult> {
+    rerun_ci_with_options(workspace_root, run_id, None, None, failed_only)
+}
+
+/// Reruns a CI workflow run with optional PR number and check name filter.
+pub fn rerun_ci_with_options(
+    workspace_root: impl AsRef<Path>,
+    run_id: Option<&str>,
+    pr_number: Option<u64>,
+    check_name: Option<&str>,
     failed_only: bool,
 ) -> Result<CiRerunResult> {
     let root = workspace_root.as_ref();
@@ -1503,15 +1591,40 @@ pub fn rerun_ci(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             if resolved_run_id.is_none() {
-                if let Some(ref b) = branch {
-                    if let Ok(Some(pr)) = fetch_github_pr(root, &remote, b, None) {
-                        resolved_run_id = pr
-                            .checks
+                let pr_opt = if let Some(number) = pr_number {
+                    let num_str = number.to_string();
+                    let (ok, stdout, _) = run_gh(
+                        root,
+                        &["pr", "view", &num_str, "--json", GITHUB_PR_VIEW_JSON_FIELDS],
+                    )?;
+                    if ok {
+                        serde_json::from_str::<Value>(&stdout)
+                            .ok()
+                            .and_then(|v| parse_github_pr_json(&remote.slug(), &v).ok())
+                    } else {
+                        None
+                    }
+                } else if let Some(ref b) = branch {
+                    fetch_github_pr(root, &remote, b, None).ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(pr) = pr_opt {
+                    let wanted = check_name
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase());
+                    let picked = if let Some(ref needle) = wanted {
+                        pr.checks
+                            .iter()
+                            .find(|c| c.name.to_ascii_lowercase().contains(needle) && c.run_id.is_some())
+                    } else {
+                        pr.checks
                             .iter()
                             .find(|c| c.status == CiCheckStatus::Failing && c.run_id.is_some())
                             .or_else(|| pr.checks.iter().find(|c| c.run_id.is_some()))
-                            .and_then(|c| c.run_id.clone());
-                    }
+                    };
+                    resolved_run_id = picked.and_then(|c| c.run_id.clone());
                 }
             }
             let target_run_id = resolved_run_id
@@ -2162,4 +2275,16 @@ mod forge_lookup;
 pub use forge_lookup::{
     ParsedPullRequestTarget, parse_pull_request_url, resolve_pull_request,
     resolve_pull_request_target,
+};
+
+#[path = "forge_write.rs"]
+mod write;
+pub use write::{
+    DEFAULT_CI_LOG_TAIL_LINES, InlineReviewComment, MAX_CI_LOG_TAIL_LINES,
+    MIN_CI_LOG_TAIL_LINES, MergePullRequestInput, MergePullRequestResult,
+    PullRequestInvolvement, PullRequestListEntry, PullRequestListState, PullRequestMergeMethod,
+    PullRequestReviewVerdict, PullRequestUpdateState, RespondPullRequestInput,
+    RespondPullRequestResult, ReviewCommentSide, ReviewPullRequestInput, UpdatePullRequestInput,
+    is_head_sha, list_pull_requests, merge_pull_request, respond_pull_request,
+    review_pull_request, update_pull_request,
 };
